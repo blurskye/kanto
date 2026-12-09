@@ -21,7 +21,10 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BACKEND = {"kanto-api", "kanto-runtime", "kanto-daemon"}
-FRONTEND = {"kanto-client", "kanto-frontend-shared", "kanto-ui", "kanto-cli"}
+DATABASE = {"sqlx", "rusqlite"}
+FRONTEND = {
+    "kanto-client", "kanto-frontend-shared", "kanto-ui", "kanto-cli", "kanto-desktop-native",
+}
 # Reuse the existing test-item scanner rather than exempting an API source just
 # because a later fixture imports the real client.
 _spec = importlib.util.spec_from_file_location("db_boundary", ROOT / "scripts/check-db-boundary.py")
@@ -33,8 +36,8 @@ CLEAN = {
     "frontends/shared/Cargo.toml",
     "frontends/cli/Cargo.toml",
     "frontends/graphical/shared/Cargo.toml",
-    "frontends/graphical/desktop/Cargo.toml",
-    "frontends/graphical/mobile/Cargo.toml",
+    "frontends/native/desktop/Cargo.toml",
+    "frontends/native/mobile_bridge/Cargo.toml",
     "shared/platform/Cargo.toml",
     "shared/transport/iroh/Cargo.toml",
 }
@@ -48,15 +51,14 @@ ENTRY = {
 # Source scans close the hole a manifest-only check leaves: a crate can reach a
 # backend owner without naming it in its own manifest.
 SOURCE_SCAN = {
-    "frontends/client/src": BACKEND,
     "frontends/shared/src": BACKEND,
     "frontends/cli/src": BACKEND,
     "frontends/graphical/shared/src": BACKEND,
     "shared/platform/src": BACKEND | FRONTEND,
     "shared/transport/iroh/src": BACKEND | FRONTEND,
     "frontends/graphical/web/src": {"kanto-api", "kanto-runtime"},
-    "frontends/graphical/desktop/src": BACKEND,
-    "frontends/graphical/mobile/src": BACKEND,
+    "frontends/native/desktop/src": BACKEND,
+    "frontends/native/mobile_bridge/src": BACKEND,
 }
 SOURCE_SUFFIXES = {".rs", ".toml"}
 RUST_CRATE_NAMES = {name.replace("-", "_"): name for name in BACKEND}
@@ -64,12 +66,18 @@ RUST_CRATE_NAMES = {name.replace("-", "_"): name for name in BACKEND}
 
 def direct_dependencies(manifest: dict, *, production_only: bool = False) -> set[str]:
     names: set[str] = set()
+    workspace_dependencies = None
     sections = ("dependencies", "build-dependencies") if production_only else (
         "dependencies", "dev-dependencies", "build-dependencies"
     )
     for owner in (manifest, *manifest.get("target", {}).values()):
         for section in sections:
             for name, value in owner.get(section, {}).items():
+                if isinstance(value, dict) and value.get("workspace"):
+                    if workspace_dependencies is None:
+                        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
+                        workspace_dependencies = workspace["workspace"]["dependencies"]
+                    value = workspace_dependencies[name]
                 names.add(value.get("package", name) if isinstance(value, dict) else name)
     return names
 
@@ -84,6 +92,9 @@ def scan_manifest(relative: str, forbidden: set[str] = BACKEND) -> list[str]:
     if found:
         failures.append(f"{relative}: forbidden owner dependency {sorted(found)}")
     features = manifest.get("features", {})
+    package_name = manifest.get("package", {}).get("name")
+    if "server" in features and package_name in ("kanto-desktop-native", "kanto-mobile-bridge"):
+        failures.append(f"{relative}: client-only launcher must not declare a server feature")
     for name, entries in features.items():
         for entry in entries:
             if isinstance(entry, str) and entry.removeprefix("dep:").split("/")[0].rstrip("?") in forbidden:
@@ -133,33 +144,17 @@ def scan_ingress_manifest() -> list[str]:
 def main() -> int:
     failures: list[str] = []
     for relative in sorted(CLEAN):
-        forbidden = BACKEND | FRONTEND if relative.startswith("shared/") else BACKEND
+        forbidden = BACKEND
+        if relative.startswith("shared/"):
+            forbidden = forbidden | FRONTEND
+        if relative == "frontends/client/Cargo.toml":
+            forbidden = forbidden | DATABASE
         failures.extend(scan_manifest(relative, forbidden))
 
     for relative in sorted(ENTRY):
-        path = ROOT / relative
-        if not path.exists():
-            failures.append(f"{relative}: missing manifest")
-            continue
-        manifest = tomllib.loads(path.read_text())
-        # Composition of the daemon is a native/hosting concern only.
-        if "kanto-api" in direct_dependencies(manifest) or "kanto-runtime" in direct_dependencies(
-            manifest
-        ):
-            failures.append(f"{relative}: entry point imports backend implementation directly")
-        wasm = manifest.get("target", {}).get('cfg(target_arch = "wasm32")', {})
-        wasm_deps: set[str] = set()
-        for section in ("dependencies", "dev-dependencies", "build-dependencies"):
-            wasm_deps |= set(wasm.get(section, {}))
-        leaked = wasm_deps & BACKEND
-        if leaked:
-            failures.append(f"{relative}: browser graph pulls backend {sorted(leaked)}")
-        features = manifest.get("features", {})
-        for name, entries in features.items():
-            if name.startswith("wasm") or "web" in name:
-                for entry in entries:
-                    if isinstance(entry, str) and entry.split("/")[0] in BACKEND:
-                        failures.append(f"{relative}: feature {name} pulls {entry}")
+        # check-client-boundary.sh browser owns the resolved wasm graph,
+        # including the daemon that only the server build may compose.
+        failures.extend(scan_manifest(relative, {"kanto-api", "kanto-runtime"}))
 
     for relative, forbidden in sorted(SOURCE_SCAN.items()):
         failures.extend(scan_sources(relative, forbidden))

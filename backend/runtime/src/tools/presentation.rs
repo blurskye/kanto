@@ -27,6 +27,18 @@ pub(crate) async fn for_request(
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> ToolPresentation {
     let mut view = for_installed(call, &request.installed_tools).await;
+    let edits_files = matches!(call.name.as_str(), "file_patch" | "file_write")
+        || (call.name == "lsp" && call.arguments["operation"].as_str() == Some("rename"));
+    // Editor jumps name the owner's project (and optional human worktree).
+    // A bot's changes are reviewed through its recorded copy, not that link.
+    if edits_files && request.bot_id().is_none() {
+        view.edit_checkout = request.project_directory_id().map(|id| {
+            kanto_contracts::tools::project::EditCheckout {
+                project_directory_id: id.to_owned(),
+                worktree: request.worktree.as_ref().map(|tree| tree.path.clone()),
+            }
+        });
+    }
     if let Some(tool) = crate::tools::exported::bound_presentation(request, &call.name) {
         view.title = tool.label;
         view.kind = tool.presentation;
@@ -48,7 +60,7 @@ pub async fn presentation(call: &ToolCall) -> ToolPresentation {
     const MAX_DIFF_PREVIEW_BYTES: usize = 256 * 1024;
 
     let (kind, title) = match call.name.as_str() {
-        "list_files" | "glob" | "list_projects" | "project_list" => {
+        "glob" | "list_projects" | "project_list" => {
             (ToolPresentationKind::List, "List".to_owned())
         }
         "grep" => (ToolPresentationKind::Search, "Search files".to_owned()),
@@ -86,6 +98,10 @@ pub async fn presentation(call: &ToolCall) -> ToolPresentation {
         "subagent_start" | "subagent_list" | "subagent_message" | "subagent_stop" => {
             (ToolPresentationKind::Delegate, "Delegate".to_owned())
         }
+        crate::runs::project_agent::NAME => (
+            ToolPresentationKind::Delegate,
+            "Message project agent".to_owned(),
+        ),
         "browser" => (
             ToolPresentationKind::Other,
             crate::browser::tools::presentation(&call.arguments).0,
@@ -100,6 +116,7 @@ pub async fn presentation(call: &ToolCall) -> ToolPresentation {
         version: 1,
         parent_call_id: None,
         script_method: None,
+        script_result: None,
         kind,
         title,
         target,
@@ -119,6 +136,7 @@ pub async fn presentation(call: &ToolCall) -> ToolPresentation {
             })
             .flatten(),
         project_details: None,
+        edit_checkout: None,
         question: None,
         bot_asks: Vec::new(),
         piece: None,
@@ -174,6 +192,9 @@ pub fn outcome(result: &ProjectToolResult) -> kanto_contracts::runs::ToolOutcome
 }
 
 pub fn complete_presentation(presentation: &mut ToolPresentation, result: &ProjectToolResult) {
+    if presentation.parent_call_id.is_some() {
+        presentation.script_result = Some(script_result(result));
+    }
     presentation.sources = result.sources.clone();
     presentation.project_details = result.project_details.clone();
     if presentation.kind == ToolPresentationKind::Edit {
@@ -187,6 +208,61 @@ pub fn complete_presentation(presentation: &mut ToolPresentation, result: &Proje
                 _ => format!("{} files", files.len() + omitted_files),
             });
         }
+    }
+}
+
+fn script_result(result: &ProjectToolResult) -> String {
+    if !result.ok {
+        return "Failed".into();
+    }
+    // Report a count, not arbitrary command text or provider output.
+    for line in result.output.lines().rev() {
+        let mut words = line.split_ascii_whitespace();
+        while let Some(word) = words.next() {
+            if let Ok(count) = word.parse::<u32>() {
+                if words
+                    .next()
+                    .is_some_and(|status| status.trim_end_matches([',', ';']) == "passed")
+                {
+                    return format!("{count} passed");
+                }
+            }
+        }
+    }
+    match result.output.lines().count() {
+        0 => "Done".into(),
+        1 => "1 line".into(),
+        count => format!("{count} lines"),
+    }
+}
+
+#[test]
+fn script_results_are_short_and_do_not_copy_tool_output() {
+    let mut nested = ToolPresentation {
+        parent_call_id: Some("script".into()),
+        ..Default::default()
+    };
+    let mut ordinary = ToolPresentation::default();
+    for (output, expected) in [
+        ("private contents\nother contents", "2 lines"),
+        ("tests: 4 passed; 0 failed", "4 passed"),
+    ] {
+        let result = ProjectToolResult {
+            output: output.into(),
+            ok: true,
+            sources: None,
+            project_details: None,
+        };
+        complete_presentation(&mut nested, &result);
+        complete_presentation(&mut ordinary, &result);
+        assert_eq!(
+            serde_json::to_value(&nested).unwrap()["script_result"],
+            expected
+        );
+        assert!(serde_json::to_value(&ordinary)
+            .unwrap()
+            .get("script_result")
+            .is_none());
     }
 }
 
@@ -243,26 +319,54 @@ pub fn plan_markdown(arguments: &Value) -> Option<String> {
 
 pub fn presentation_arguments(arguments: &Value) -> Value {
     const MAX_ARGUMENT_BYTES: usize = 16 * 1024;
-    if serde_json::to_vec(arguments).map_or(usize::MAX, |value| value.len()) <= MAX_ARGUMENT_BYTES {
+
+    struct Limit(usize);
+
+    impl std::io::Write for Limit {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let fits = |value: &Value| serde_json::to_writer(Limit(MAX_ARGUMENT_BYTES), value).is_ok();
+    let omitted = || Value::String("Arguments omitted because they exceed 16 KB.".into());
+    if fits(arguments) {
         return arguments.clone();
     }
     let Some(arguments) = arguments.as_object() else {
-        return Value::String("Arguments omitted because they exceed 16 KB.".into());
+        return omitted();
     };
-    Value::Object(
-        arguments
-            .iter()
-            .map(|(key, value)| {
-                let summary = match value {
-                    Value::String(value) => Value::String(format!("<{} bytes>", value.len())),
-                    Value::Array(value) => Value::String(format!("<{} items>", value.len())),
-                    Value::Object(value) => Value::String(format!("<{} fields>", value.len())),
-                    value => value.clone(),
-                };
-                (key.clone(), summary)
-            })
-            .collect(),
-    )
+    // Count each field in its final JSON form before copying its key.
+    let mut remaining = Limit(MAX_ARGUMENT_BYTES - 2); // Opening and closing braces.
+    let mut summary = serde_json::Map::new();
+    for (key, value) in arguments {
+        let value = match value {
+            Value::String(value) => Value::String(format!("<{} bytes>", value.len())),
+            Value::Array(value) => Value::String(format!("<{} items>", value.len())),
+            Value::Object(value) => Value::String(format!("<{} fields>", value.len())),
+            value => value.clone(),
+        };
+        let punctuation = if summary.is_empty() { 1 } else { 2 }; // Colon and comma.
+        let Some(bytes) = remaining.0.checked_sub(punctuation) else {
+            return omitted();
+        };
+        remaining.0 = bytes;
+        if serde_json::to_writer(&mut remaining, key).is_err()
+            || serde_json::to_writer(&mut remaining, &value).is_err()
+        {
+            return omitted();
+        }
+        summary.insert(key.clone(), value);
+    }
+    Value::Object(summary)
 }
 
 pub fn display_tool_name(name: &str) -> String {
@@ -277,6 +381,12 @@ pub fn display_tool_name(name: &str) -> String {
 pub fn tool_target(call: &ToolCall) -> Option<String> {
     if call.name == "browser" {
         return crate::browser::tools::presentation(&call.arguments).1;
+    }
+    if call.name == crate::runs::project_agent::NAME {
+        return call.arguments["project_id"]
+            .as_str()
+            .filter(|id| id.len() <= 256)
+            .map(str::to_owned);
     }
     if matches!(call.name.as_str(), "file_read" | "file_write") {
         // File operations preserve the actual path, including valid filename spaces.
@@ -330,7 +440,7 @@ pub fn inference_output<'a>(
     result: &'a ProjectToolResult,
 ) -> std::borrow::Cow<'a, str> {
     if call.name == "exec" {
-        if let Some(output) = codemode_inference_output(&result.output) {
+        if let Some(output) = crate::tools::codemode::inference_output(&result.output) {
             return output.into();
         }
     }
@@ -402,30 +512,6 @@ pub fn failed(output: impl Into<String>) -> ProjectToolResult {
         sources: None,
         project_details: None,
     }
-}
-
-/// The exec audit's model-facing output, when the payload is a version-1 audit.
-fn codemode_inference_output(output: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Audit {
-        version: u8,
-        #[allow(dead_code)]
-        code: String,
-        #[allow(dead_code)]
-        timeout_seconds: u64,
-        model: serde_json::Value,
-        #[allow(dead_code)]
-        calls: Vec<serde_json::Value>,
-    }
-    let audit: Audit = serde_json::from_str(output).ok()?;
-    (audit.version == 1).then(|| {
-        audit
-            .model
-            .get("text")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| audit.model.to_string())
-    })
 }
 
 /// Long command output keeps a bounded head and tail for the model.

@@ -1,12 +1,14 @@
 //! Configured restrictions intersect actual authority. Never claims shell confinement from cwd.
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{
         queries::{credentials::named as authority, tool_policy_settings as q},
         Database,
     },
 };
 use kanto_contracts::tools::policy::*;
+
+pub use crate::storage::db::queries::tool_policy_settings::ToolPolicyRevisionConflict;
 
 #[derive(Debug)]
 pub(crate) struct BlockedByRule;
@@ -18,6 +20,17 @@ impl std::fmt::Display for BlockedByRule {
 }
 
 impl std::error::Error for BlockedByRule {}
+
+#[derive(Debug)]
+pub struct InvalidToolPolicy;
+
+impl std::fmt::Display for InvalidToolPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid tool policy")
+    }
+}
+
+impl std::error::Error for InvalidToolPolicy {}
 
 #[derive(Clone)]
 pub struct ToolPolicies {
@@ -51,19 +64,43 @@ impl ToolPolicies {
     }
     pub async fn save(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         request: SaveToolPolicy,
     ) -> anyhow::Result<ToolPolicyView> {
+        let principal = caller.principal();
+        caller.require_resources(&self.database, principal.user_id(), &caller.custody())?;
         anyhow::ensure!(
             principal.is_admin(),
             "Tool settings require administrator access."
         );
-        validate(&request.policy)?;
+        anyhow::ensure!(
+            (0..i64::MAX).contains(&request.expected_revision),
+            InvalidToolPolicy
+        );
+        validate(&request.policy).map_err(|error| error.context(InvalidToolPolicy))?;
         let mut tx = self.database.write_transaction().await?;
+        caller.verify_in_transaction(&mut tx).await?;
         authority::authorize(&mut tx, principal.user_id(), None, true).await?;
+        let before = crate::tools::installed::enabled_count(&mut tx, principal.user_id()).await?;
+        let keys: Vec<_> = request
+            .policy
+            .rules
+            .iter()
+            .filter(|rule| ToolApproval::for_tool(&rule.tool) == ToolApproval::Off)
+            .map(|rule| rule.tool.as_str())
+            .collect();
+        anyhow::ensure!(
+            q::installed_count(&mut tx, principal.user_id(), &keys, false).await? == keys.len(),
+            InvalidToolPolicy
+        );
         let mut view = q::save(&mut tx, principal.user_id(), &request).await?;
-        tx.commit().await?;
+        crate::tools::installed::check_limits(&mut tx, principal.user_id(), before).await?;
         view.tools = crate::tools::registry::supported_tool_names();
+        anyhow::ensure!(
+            serde_json::to_vec(&view)?.len() <= kanto_contracts::MAX_JSON_RESPONSE_BYTES,
+            "Tool permissions are too large."
+        );
+        tx.commit().await?;
         Ok(view)
     }
     /// Common admission calls inside its existing writer; never supplied by public intent.
@@ -112,16 +149,10 @@ impl ToolPolicies {
         tool: &str,
         project: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.checked(principal, captured_revision, project, |policy| match policy
-            .rules
-            .iter()
-            .find(|r| r.tool == tool)
-        {
-            Some(rule) => ensure_usable(rule),
-            None => Ok(()),
-        })
-        .await
+        self.require_rule(principal, project, captured_revision, tool)
+            .await
     }
+
     pub(crate) async fn require_rule(
         &self,
         principal: &str,
@@ -129,8 +160,25 @@ impl ToolPolicies {
         captured_revision: i64,
         tool: &str,
     ) -> anyhow::Result<()> {
+        self.approval(principal, project, captured_revision, tool)
+            .await
+            .map(|_| ())
+    }
+
+    /// Resolve the approval at the admitted revision. Off is always a refusal.
+    pub(crate) async fn approval(
+        &self,
+        principal: &str,
+        project: Option<&str>,
+        captured_revision: i64,
+        tool: &str,
+    ) -> anyhow::Result<ToolApproval> {
         self.checked(principal, captured_revision, project, |policy| {
-            check_rule(policy.rules.iter().find(|rule| rule.tool == tool))
+            let approval = policy.approval(tool);
+            if !approval.is_on() {
+                return Err(BlockedByRule.into());
+            }
+            Ok(approval)
         })
         .await
     }
@@ -154,90 +202,25 @@ impl ToolPolicies {
         tx.commit().await?;
         Ok(value)
     }
-    pub(crate) async fn current_bot(
-        &self,
-        request: &crate::runs::context::AdmittedRunRequest,
-    ) -> anyhow::Result<Option<kanto_contracts::bots::Bot>> {
-        if request.connector_delegation.is_some() {
-            return Ok(None);
-        }
-        let Some(bot) = request.bot_id.as_deref() else {
-            return Ok(None);
-        };
-        let principal = request
-            .execution_principal
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("Bot does not belong to this account."))?;
-        crate::storage::db::queries::bots::by_id(&self.database, principal, bot)
-            .await?
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("This chat's bot no longer exists."))
-    }
-
-    pub(crate) async fn bot_tool_scopes(
-        &self,
-        request: &crate::runs::context::AdmittedRunRequest,
-        call: &kanto_contracts::providers::wire::ToolCall,
-    ) -> anyhow::Result<Vec<kanto_contracts::bots::BotScope>> {
-        use crate::policy::access::{call_effect, Effect};
-        use kanto_contracts::bots::BotScope;
-        let effect = call_effect(call);
-        if !matches!(effect, Effect::ScopedFileEdit | Effect::SandboxedCommand) {
-            return Ok(Vec::new());
-        }
-        let Some(bot) = self.current_bot(request).await? else {
-            return Ok(Vec::new());
-        };
-        let mut asks = Vec::new();
-        if effect == Effect::SandboxedCommand && bot.ask_first.contains(&BotScope::Commands) {
-            asks.push(BotScope::Commands);
-        }
-        if let Some(project) = request.project_directory_id() {
-            let specific = BotScope::Project(project.to_owned());
-            if bot.ask_first.contains(&specific) {
-                asks.push(specific);
-            } else if bot.ask_first.contains(&BotScope::AllProjects) {
-                asks.push(BotScope::AllProjects);
-            }
-        }
-        Ok(asks)
-    }
-
-    /// The effect owner rechecks the exact call's grants just before starting.
-    pub(crate) async fn require_bot(
-        &self,
-        run: &str,
-        request: &crate::runs::context::AdmittedRunRequest,
-        call: &kanto_contracts::providers::wire::ToolCall,
-    ) -> anyhow::Result<()> {
-        use crate::storage::db::queries::runs::bot_asks;
-        use kanto_contracts::bots::BotAskAnswer;
-        let scopes = self.bot_tool_scopes(request, call).await?;
-        if !scopes.is_empty() {
-            let mut tx = self.database.transaction().await?;
-            for scope in &scopes {
-                anyhow::ensure!(
-                    bot_asks::find_in(&mut tx, run, Some(&call.id), scope)
-                        .await?
-                        .and_then(|ask| ask.answer)
-                        == Some(BotAskAnswer::Allowed),
-                    crate::runs::bot_asks::DENIED
-                );
-            }
-        }
-        Ok(())
-    }
 }
 pub fn validate(policy: &ToolPolicy) -> anyhow::Result<()> {
-    anyhow::ensure!(policy.rules.len() <= 256, "Too many tool rules.");
+    anyhow::ensure!(policy.rules.len() <= MAX_TOOL_RULES, "Too many tool rules.");
     let mut names = std::collections::BTreeSet::new();
     for r in &policy.rules {
         anyhow::ensure!(
+            r.previous_approval.is_none()
+                || (r.approval == ToolApproval::Off
+                    && r.previous_approval == Some(ToolApproval::AlwaysAllow)),
+            "Only a switched-off tool can remember Always allow."
+        );
+        anyhow::ensure!(
             !r.tool.is_empty()
                 && r.tool.len() <= 512
-                && r.tool
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+                && r.tool.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'-' | b'_' | b'.' | b':')
+                        || (b == b'~' && r.tool.starts_with("extension:"))
+                })
                 && names.insert(&r.tool),
             "Invalid or duplicate tool identity."
         );
@@ -288,31 +271,18 @@ fn relative_path(path: &str) -> bool {
             .split('/')
             .all(|p| !p.is_empty() && p != "." && p != "..")
 }
-fn check_rule(rule: Option<&ToolRule>) -> anyhow::Result<()> {
-    if rule.is_some_and(|r| r.rule == RuleChoice::Block) {
-        return Err(BlockedByRule.into());
-    }
-    Ok(())
-}
-fn ensure_usable(r: &ToolRule) -> anyhow::Result<()> {
-    check_rule(Some(r))?;
-    anyhow::ensure!(r.enabled && r.granted, "Tool is disabled or not granted.");
-    Ok(())
-}
 /// Argument restrictions remain effect-time checks; unconditional refusals hide the tool.
 pub(crate) fn catalog_allows(policy: &ToolPolicy, tool: &str) -> bool {
-    policy
-        .rules
-        .iter()
-        .find(|rule| rule.tool == tool)
-        .is_none_or(|rule| ensure_usable(rule).is_ok())
+    policy.approval(tool).is_on()
 }
 
 pub fn intersect(policy: &ToolPolicy, tool: &str, e: &MeasuredEffect<'_>) -> anyhow::Result<()> {
+    if !policy.approval(tool).is_on() {
+        return Err(BlockedByRule.into());
+    }
     let Some(r) = policy.rules.iter().find(|r| r.tool == tool) else {
         return Ok(());
     };
-    ensure_usable(r)?;
     if let Some(projects) = &r.projects {
         anyhow::ensure!(
             e.project.is_some_and(|p| projects.iter().any(|v| v == p)),
@@ -346,12 +316,26 @@ pub fn intersect(policy: &ToolPolicy, tool: &str, e: &MeasuredEffect<'_>) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn policy_fixture() -> (
+        crate::storage::db::test_support::Fixture,
+        crate::resources::RuntimeResources,
+    ) {
+        let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
+        crate::storage::db::test_support::seed_user(&fixture.database, "owner").await;
+        let store = crate::storage::installed::DurableStore::from_test_database(
+            fixture.database.clone(),
+            fixture.root.clone(),
+        );
+        let resources =
+            crate::resources::RuntimeResources::from_store(store, &fixture.root).unwrap();
+        (fixture, resources)
+    }
+
     fn rule() -> ToolRule {
         ToolRule {
             tool: "file_read".into(),
-            enabled: true,
-            granted: true,
-            rule: RuleChoice::Allow,
+            approval: ToolApproval::Default,
+            previous_approval: None,
             projects: Some(vec!["p".into()]),
             paths: Some(vec!["src".into()]),
             programs: None,
@@ -371,16 +355,19 @@ mod tests {
     }
     #[tokio::test]
     async fn current_policy_revision_and_disabled_principal_gate_the_next_effect() {
-        let fixture = crate::storage::db::queries::extension_settings::fixture().await;
-        let owner = ToolPolicies::new(fixture.0.clone());
-        let p = Principal::verified("owner".into(), "admin".into());
+        let (fixture, resources) = policy_fixture().await;
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
+        let owner = ToolPolicies::new(fixture.database.clone());
+        let p = caller.principal();
         let mut r = rule();
         r.projects = None;
         let mut e = measured();
         e.project = None;
         let first = owner
             .save(
-                &p,
+                &caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
@@ -392,17 +379,22 @@ mod tests {
             .await
             .unwrap();
         assert!(owner
-            .require(p.user_id(), 0, "file_read", &e)
+            .require(caller.principal().user_id(), 0, "file_read", &e)
             .await
             .is_err());
         assert!(owner
-            .require(p.user_id(), first.revision, "file_read", &e)
+            .require(
+                caller.principal().user_id(),
+                first.revision,
+                "file_read",
+                &e
+            )
             .await
             .is_ok());
-        r.enabled = false;
+        r.set_on(false);
         let disabled = owner
             .save(
-                &p,
+                &caller,
                 SaveToolPolicy {
                     expected_revision: first.revision,
                     policy: ToolPolicy {
@@ -413,10 +405,10 @@ mod tests {
             )
             .await
             .unwrap();
-        r.enabled = true;
+        r.set_on(true);
         let restored = owner
             .save(
-                &p,
+                &caller,
                 SaveToolPolicy {
                     expected_revision: disabled.revision,
                     policy: ToolPolicy {
@@ -429,22 +421,38 @@ mod tests {
             .unwrap();
         assert!(
             owner
-                .require(p.user_id(), first.revision, "file_read", &e)
+                .require(
+                    caller.principal().user_id(),
+                    first.revision,
+                    "file_read",
+                    &e
+                )
                 .await
                 .is_err(),
             "A-B-A must not restore a captured permission revision"
         );
-        fixture.revoke(p.user_id()).await;
+        crate::storage::db::queries::settings_fixtures::disable_principal(
+            &fixture.database,
+            p.user_id(),
+        )
+        .await;
         assert!(owner
-            .require(p.user_id(), restored.revision, "file_read", &e)
+            .require(
+                caller.principal().user_id(),
+                restored.revision,
+                "file_read",
+                &e
+            )
             .await
             .is_err());
     }
     #[tokio::test]
     async fn skill_reads_pass_project_and_path_restrictions_but_not_a_disabled_tool() {
-        let fixture = crate::storage::db::queries::extension_settings::fixture().await;
-        let owner = ToolPolicies::new(fixture.0.clone());
-        let principal = Principal::verified("owner".into(), "admin".into());
+        let (fixture, resources) = policy_fixture().await;
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
+        let owner = ToolPolicies::new(fixture.database.clone());
         let mut revision = 0;
         for (projects, paths, enabled, allowed) in [
             (None, None, true, true),
@@ -456,10 +464,10 @@ mod tests {
             let mut rule = rule();
             rule.projects = projects;
             rule.paths = paths;
-            rule.enabled = enabled;
+            rule.set_on(enabled);
             revision = owner
                 .save(
-                    &principal,
+                    &caller,
                     SaveToolPolicy {
                         expected_revision: revision,
                         policy: ToolPolicy {
@@ -483,7 +491,7 @@ mod tests {
     #[test]
     fn enabled_does_not_grant_and_cwd_does_not_confine() {
         let mut r = rule();
-        r.granted = false;
+        r.set_on(false);
         assert!(intersect(
             &ToolPolicy {
                 internet: true,
@@ -493,7 +501,7 @@ mod tests {
             &measured()
         )
         .is_err());
-        r.granted = true;
+        r.set_on(true);
         let mut e = measured();
         e.path_confined = false;
         assert!(intersect(
@@ -526,7 +534,7 @@ mod tests {
             rules: vec![rule()],
         };
         assert!(intersect(&policy, "file_read", &measured()).is_ok());
-        policy.rules[0].enabled = false;
+        policy.rules[0].set_on(false);
         assert!(intersect(&policy, "file_read", &measured()).is_err());
     }
 }

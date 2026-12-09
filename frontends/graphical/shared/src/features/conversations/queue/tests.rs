@@ -46,6 +46,19 @@ fn queue_waits_for_exact_runs_and_admits_fifo_once() {
 }
 
 #[test]
+fn a_ready_queue_cannot_send_the_item_being_edited() {
+    let mut queue = Queue::default();
+    let first = item(1, "old");
+    queue.push(first.clone(), "current");
+    queue.editing = Some((first.reference.clone(), "new".into()));
+
+    queue.settle("current", RunEnding::Completed);
+
+    assert!(queue.next().is_none());
+    assert!(!queue.begin(&first.reference));
+}
+
+#[test]
 fn queue_preserves_unsent_rows_on_stop_failure_and_unobserved_completion() {
     for ending in [Some(RunEnding::Cancelled), Some(RunEnding::Failed), None] {
         let mut queue = Queue::default();

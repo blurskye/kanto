@@ -64,6 +64,7 @@ void main() {
           body: DiffView(
             file: DiffFile(
               path: 'test.py',
+              after: 'limit = 24\nunpaired = 30\n',
               lines: [
                 DiffLine(oldLine: 1, kind: 'remove', text: 'limit = 12'),
                 DiffLine(newLine: 1, kind: 'add', text: 'limit = 24'),

@@ -12,6 +12,8 @@ use dioxus::fullstack::JsonStream;
 #[cfg(feature = "server")]
 use dioxus::prelude::dioxus_server;
 use dioxus::prelude::{dioxus_fullstack, post, ServerFnError};
+#[cfg(feature = "server")]
+use kanto_runtime::providers::inference::admission::IntentBounds;
 
 #[cfg(all(test, feature = "server"))]
 mod compaction_tests;
@@ -37,7 +39,9 @@ pub async fn send_provider_chat(
 ) -> Result<ChatResponse, ServerFnError> {
     let resources =
         crate::resources::current().map_err(|error| ServerFnError::new(error.to_string()))?;
-    send_chat(&resources, &caller, &operation_id, elapsed_seconds, request)
+    let bounds = IntentBounds::new(&operation_id, elapsed_seconds)
+        .map_err(|error| ServerFnError::new(error.to_string()))?;
+    send_chat(&resources, &caller, bounds, request)
         .await
         .map_err(|error| {
             if error.downcast_ref::<ProviderStopped>().is_some() {
@@ -56,7 +60,9 @@ pub async fn stream_provider_chat(
 ) -> Result<JsonStream<ChatStreamEvent>, ServerFnError> {
     let resources =
         crate::resources::current().map_err(|error| ServerFnError::new(error.to_string()))?;
-    stream_chat(resources, caller.0, operation_id, elapsed_seconds, request)
+    let bounds = IntentBounds::new(&operation_id, elapsed_seconds)
+        .map_err(|error| ServerFnError::new(error.to_string()))?;
+    stream_chat(resources, caller.0, bounds, request)
         .await
         .map_err(|error| ServerFnError::new(error.to_string()))
 }
@@ -68,17 +74,12 @@ pub use kanto_runtime::providers::inference::direct::{send_chat, ProviderStopped
 pub async fn stream_chat(
     resources: crate::resources::RuntimeResources,
     caller: kanto_runtime::identity::caller::AuthenticatedCaller,
-    operation_id: String,
-    elapsed_seconds: u32,
+    bounds: IntentBounds,
     request: ChatRequest,
 ) -> anyhow::Result<JsonStream<ChatStreamEvent>> {
     Ok(JsonStream::new(
         kanto_runtime::providers::inference::direct::stream_chat(
-            resources,
-            caller,
-            operation_id,
-            elapsed_seconds,
-            request,
+            resources, caller, bounds, request,
         )
         .await?,
     ))

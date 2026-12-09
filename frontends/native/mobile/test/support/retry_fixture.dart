@@ -6,7 +6,7 @@ import 'package:kanto/src/rust/api.dart' as api;
 import 'fake_bridge.dart';
 
 class RetryFixture extends FakeBridge {
-  RetryFixture() : super(history: const api.ChatHistory(
+  RetryFixture() : super(history: const api.ChatHistory(writers: [], times: [],
     rows: [
       api.ChatRow.user(
         id: 'message', text: 'Summarize the project', attachments: [], steered: false,

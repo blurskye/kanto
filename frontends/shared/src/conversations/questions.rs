@@ -47,29 +47,37 @@ impl AnswerDraft {
             selected.sort_unstable();
         }
     }
+    pub fn answer(&self, index: usize, question: &Question) -> Result<Vec<String>, &'static str> {
+        let typed = self.other[index].trim();
+        let values = match question.kind {
+            QuestionKind::Text | QuestionKind::Number => vec![typed.to_owned()],
+            QuestionKind::Checkbox => vec![self.other[index].clone()],
+            QuestionKind::Choice if question.allow_other && !typed.is_empty() => {
+                vec![typed.to_owned()]
+            }
+            QuestionKind::Choice => self.selected[index]
+                .iter()
+                .filter_map(|&index| {
+                    question
+                        .options
+                        .get(index)
+                        .map(|option| option.label.clone())
+                })
+                .collect(),
+        };
+        AskUser {
+            questions: vec![question.clone()],
+        }
+        .validate_answers(std::slice::from_ref(&values))?;
+        Ok(values)
+    }
+
     pub fn answers(&self, questions: &[Question]) -> Result<Vec<Vec<String>>, &'static str> {
-        let answers: Vec<Vec<String>> = questions
+        questions
             .iter()
             .enumerate()
-            .map(|(i, q)| match q.kind {
-                QuestionKind::Text | QuestionKind::Number => {
-                    vec![self.other[i].trim().to_owned()]
-                }
-                QuestionKind::Checkbox => vec![self.other[i].clone()],
-                QuestionKind::Choice if q.allow_other && !self.other[i].trim().is_empty() => {
-                    vec![self.other[i].clone()]
-                }
-                QuestionKind::Choice => self.selected[i]
-                    .iter()
-                    .filter_map(|&index| q.options.get(index).map(|o| o.label.clone()))
-                    .collect(),
-            })
-            .collect();
-        AskUser {
-            questions: questions.to_vec(),
-        }
-        .validate_answers(&answers)?;
-        Ok(answers)
+            .map(|(index, question)| self.answer(index, question))
+            .collect()
     }
 }
 
@@ -120,7 +128,7 @@ mod tests {
             vec![vec!["Blue"], vec!["Olives", "Cheese"]]
         );
         d.choose(&input.questions, 1, 0);
-        d.other[0] = "Green".into();
+        d.other[0] = " Green ".into();
         assert_eq!(
             input.format_answers(&d.answers(&input.questions).unwrap()),
             "\"Color?\" = [\"Green\"]\n\"Toppings?\" = [\"Cheese\"]"

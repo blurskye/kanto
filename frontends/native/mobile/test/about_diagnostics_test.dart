@@ -3,9 +3,8 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/about_page.dart';
-import 'package:kanto/src/settings/diagnostics_page.dart';
-import 'package:kanto/src/settings/settings_widgets.dart';
 import 'package:kanto/src/settings/settings_form_dialog.dart';
 
 import 'package:kanto/src/theme.dart';
@@ -38,13 +37,22 @@ class _RecoveringAboutBridge extends FakeBridge {
   Future<String> serverLicences(String machineId) async {
     if (++licenceReads == 1) throw StateError('private licence read');
     if (licenceReads == 2) return super.serverLicences(machineId);
-    return '{"complete":true,"notices":[{"package":"Test package","version":"1","expression":"MIT","notice":"Exact notice Ω\\r\\n"},{"package":"Recovered","version":"2","expression":"MIT","notice":"Exact second notice"}]}';
+    return '{"build_id":"build-two","complete":true,"notices":[{"package":"Recovered","version":"2","expression":"MIT","notice":"Exact second notice"}]}';
   }
 }
 
 void main() {
   if (autoUpdateGoldenFiles) setUpAll(loadPhoneFonts);
-  testWidgets('diagnostics fetches only the safe bundle on request', (
+  const package = MethodChannel('bot.kanto.flutter/app');
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(package, (_) async => '0.1.0');
+  });
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(package, null);
+  });
+  testWidgets('Server health reads the safe report only on request', (
     tester,
   ) async {
     if (autoUpdateGoldenFiles) {
@@ -53,7 +61,13 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
     }
-    final bridge = FakeBridge();
+    final bridge = FakeBridge()
+      ..diagnosticsValue = const api.DiagnosticsView(
+        runtimeId: 'runtime-one',
+        endpointId: 'endpoint-one',
+        address: 'relay.example:443',
+        protocolVersion: 1,
+      );
     final bundle =
         jsonDecode(bridge.diagnosticsBundleValue) as Map<String, dynamic>;
     bundle['observed_at'] = 1793664000;
@@ -73,23 +87,31 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
     );
-    await pump(tester, DiagnosticsPage(bridge: bridge, machineId: 'desk'));
+    await pump(tester, AboutUpdatesPage(bridge: bridge, machineId: 'desk'));
 
     expect(bridge.diagnosticsBundleCalls, 0);
-    expect(find.text('No diagnostics yet.'), findsOneWidget);
-    await tester.tap(find.text('Refresh'));
+    expect(bridge.diagnosticsCalls, 0);
+    expect(find.text('Server health'), findsOneWidget);
+    expect(find.text('Copy report'), findsNothing);
+    await tester.tap(find.text('Run check'));
     await tester.pumpAndSettle();
     expect(bridge.diagnosticsBundleCalls, 1);
-    expect(bridge.diagnosticsCalls, 0);
-    expect(find.text('Storage · Done'), findsOneWidget);
-    final context = tester.element(find.byType(DiagnosticsPage));
+    expect(bridge.diagnosticsCalls, 1);
+    final context = tester.element(find.byType(AboutUpdatesPage));
     final l10n = MaterialLocalizations.of(context);
     final local = DateTime.fromMillisecondsSinceEpoch(1793664000000);
     final when =
         '${l10n.formatShortDate(local)}, '
         '${l10n.formatTimeOfDay(TimeOfDay.fromDateTime(local))}';
-    expect(find.text('Version 0.1.0 · checked $when'), findsOneWidget);
-    expect(find.text('$when · Activity · Failed'), findsOneWidget);
+    expect(find.text('Checked $when'), findsOneWidget);
+    expect(find.text('Connected to relay.example:443'), findsOneWidget);
+    expect(find.text('Check again'), findsOneWidget);
+    // A check that works stays quiet; a failed event gets one row.
+    expect(find.text('Storage'), findsNothing);
+    expect(find.text('Available'), findsNothing);
+    expect(find.text('Activity'), findsOneWidget);
+    expect(find.text('Failed'), findsOneWidget);
+    expect(find.textContaining(' · '), findsNothing);
     for (final raw in [
       'SQLite is available',
       'Messages are left out',
@@ -107,22 +129,24 @@ void main() {
     await tester.tap(find.text('Copy report'));
     await tester.pump();
     expect(jsonDecode(copied as String), bundle);
+    expect(find.text('Copied'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(find.text('Copy report'), findsOneWidget);
   });
 
-  testWidgets('a rejected refresh retains the report and shows one toast', (
+  testWidgets('a rejected check keeps the last report and shows one toast', (
     tester,
   ) async {
     final bridge = FakeBridge();
-    await pump(tester, DiagnosticsPage(bridge: bridge, machineId: 'desk'));
-    expect(bridge.diagnosticsBundleCalls, 0);
-    await tester.tap(find.text('Refresh'));
+    await pump(tester, AboutUpdatesPage(bridge: bridge, machineId: 'desk'));
+    await tester.tap(find.text('Run check'));
     await tester.pumpAndSettle();
     bridge.diagnosticsBundleValue = 'private diagnostic failure';
-    await tester.tap(find.text('Refresh'));
+    await tester.tap(find.text('Check again'));
     await tester.pumpAndSettle();
     expect(bridge.diagnosticsBundleCalls, 2);
-    expect(find.text('Storage · Done'), findsOneWidget);
-    expect(find.text("Couldn't check. Try again."), findsOneWidget);
+    expect(find.text('Server connection'), findsOneWidget);
+    expect(find.text("Couldn't reach the machine."), findsOneWidget);
     expect(find.textContaining('private diagnostic failure'), findsNothing);
   });
 
@@ -136,12 +160,22 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
     expect(bridge.metadataReads, 2);
-    expect(find.text('Version 0.1.0'), findsOneWidget);
-    expect(find.text('No update for this install'), findsOneWidget);
-    expect(find.text('Managed by whoever installed Kanto'), findsNothing);
-    expect(find.text('0.1.0'), findsNothing);
+    // A manual install says who updates it and offers no button.
+    expect(find.text('Managed by whoever installed Kanto'), findsOneWidget);
     expect(find.text('Check for updates'), findsNothing);
     expect(find.text('Licences'), findsOneWidget);
+    expect(find.text('App licences'), findsNothing);
+    expect(find.text('Server licences'), findsNothing);
+
+    await tester.ensureVisible(find.text('Installation details'));
+    await tester.pump();
+    await tester.tap(find.text('Installation details'));
+    await tester.pumpAndSettle();
+    expect(find.text('Kanto app'), findsOneWidget);
+    expect(find.text('Kanto server'), findsOneWidget);
+    expect(find.text('0.1.0'), findsNWidgets(2));
+    expect(find.text('build-one'), findsOneWidget);
+    expect(find.text('Linux'), findsOneWidget);
   });
 
   FakeBridge updateBridge() => FakeBridge()
@@ -167,6 +201,8 @@ void main() {
       ..updateOutcomeValue =
           '{"state":"applied","installed":{"version":"0.1.1"}}';
     await review(tester, bridge);
+    bridge.updateSettingsValue =
+        '{"runtime_id":"server-one","revision":8,"daemon":{"version":"0.1.1"},"update_support":{"state":"installation_owner","policy":"review"}}';
     await tester.tap(find.text('Update server').last);
     await tester.pumpAndSettle();
     final request =
@@ -177,7 +213,9 @@ void main() {
     expect(request['operation_id'], startsWith('phone-update-'));
     expect(find.text('Updated to 0.1.1.'), findsOneWidget);
     expect(find.text('Version 0.1.1'), findsOneWidget);
-    expect(find.text('0.1.0'), findsOneWidget);
+    await tester.tap(find.text('Check for updates'));
+    await tester.pumpAndSettle();
+    expect(bridge.updateChecks, [7, 8]);
   });
 
   testWidgets('a blocked update uses one safe toast', (tester) async {
@@ -194,7 +232,7 @@ void main() {
     await tester.tap(find.text('Update server').last);
     await tester.pumpAndSettle();
     expect(bridge.updateApplies, hasLength(1));
-    expect(find.text("Couldn't update. Try again."), findsOneWidget);
+    expect(find.text("Couldn't update."), findsOneWidget);
     if (autoUpdateGoldenFiles) {
       await expectLater(
         find.byType(MaterialApp),
@@ -210,12 +248,8 @@ void main() {
       ..updatePreviewValue =
           '{"expected_revision":7,"candidate_id":"candidate-one","preview_id":"preview-one","impact":{"explanation":"Server restarts"},"can_apply":false,"blocked_reason":"Finish unsent work first."}';
     await review(tester, bridge);
-    expect(find.text('Finish unsent work first.'), findsNothing);
-    expect(find.text('Server restarts'), findsNothing);
-    expect(
-      find.text('Server restarts; the Kanto app reconnects'),
-      findsOneWidget,
-    );
+    expect(find.text('Finish unsent work first.'), findsOneWidget);
+    expect(find.text('Server restarts'), findsOneWidget);
     expect(find.widgetWithText(FilledButton, 'Update server'), findsNothing);
     expect(bridge.updateApplies, isEmpty);
   });
@@ -229,7 +263,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(SettingsFormDialog), findsOneWidget);
     expect(find.textContaining('Connection lost.'), findsNothing);
-    expect(find.text("Couldn't save. Try again."), findsNothing);
+    expect(find.text("Couldn't save."), findsNothing);
     expect(
       tester
           .widget<FilledButton>(
@@ -239,7 +273,8 @@ void main() {
       isNull,
     );
     expect(bridge.updateApplies, hasLength(1));
-    await tester.tap(find.text('Cancel'));
+    // The sheet closes on a tap outside it.
+    await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
     expect(find.text("The last update wasn't confirmed"), findsOneWidget);
     await tester.tap(find.text('Check'));
@@ -250,56 +285,48 @@ void main() {
     expect(bridge.updateApplies, hasLength(1));
   });
 
-  testWidgets('embedded Diagnostics heading aligns with other headings', (
+  testWidgets('the Diagnostics heading lines up with Update server', (
     tester,
   ) async {
     await pump(tester, AboutUpdatesPage(bridge: updateBridge(), machineId: 'desk'));
-    final diagnostics = tester.getTopLeft(find.text('Diagnostics')).dx;
-    expect(diagnostics, 20);
-    expect(diagnostics, tester.getTopLeft(find.text('Update server')).dx);
+    expect(
+      tester.getTopLeft(find.text('Diagnostics')).dx,
+      tester.getTopLeft(find.text('Update server')).dx,
+    );
   });
 
-  testWidgets('licences keep real notices and quietly complete the list', (
+  testWidgets('licences keep this app and reload the server notices', (
     tester,
   ) async {
     final bridge = _RecoveringAboutBridge();
     await pump(tester, AboutUpdatesPage(bridge: bridge, machineId: 'desk'));
+    await tester.ensureVisible(find.text('Licences'));
+    await tester.pump();
     await tester.tap(find.text('Licences'));
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't check."), findsNothing);
+    expect(find.text('This app').hitTestable(), findsOneWidget);
+    // The first read failed on its own: no error, just a way to try again.
+    expect(find.text("Couldn't check server licences."), findsNothing);
     expect(find.textContaining('private licence read'), findsNothing);
-    await tester.pump(const Duration(seconds: 1));
+    expect(bridge.licenceReads, 1);
+
+    await tester.tap(find.text('Try again'));
     await tester.pumpAndSettle();
-    expect(
-      find.descendant(
-        of: find.byType(SettingsFormDialog),
-        matching: find.text('Licences'),
-      ),
-      findsOneWidget,
-    );
-    expect(find.text('List may be incomplete'), findsNothing);
+    expect(bridge.licenceReads, 2);
+    expect(find.text('Try again'), findsNothing);
+    expect(find.text('List may be incomplete'), findsOneWidget);
     await tester.tap(find.text('Test package 1 · MIT'));
     await tester.pumpAndSettle();
     expect(find.text('Exact notice Ω\r\n'), findsOneWidget);
-    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Copy'), findsOneWidget);
+
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Licences'));
     await tester.pumpAndSettle();
     expect(bridge.licenceReads, 3);
-    expect(find.text('Exact notice Ω\r\n'), findsOneWidget);
+    expect(find.text('List may be incomplete'), findsNothing);
+    expect(find.text('Test package 1 · MIT'), findsNothing);
     expect(find.text('Recovered 2 · MIT'), findsOneWidget);
-  });
-
-  testWidgets('storage says it runs on the computer', (tester) async {
-    await pump(
-      tester,
-      const SettingsUnsupportedPage(
-        title: 'Storage & data',
-        reason: 'Storage and cleanup run on the computer.',
-      ),
-    );
-
-    expect(
-      find.text('Storage and cleanup run on the computer.'),
-      findsOneWidget,
-    );
   });
 }

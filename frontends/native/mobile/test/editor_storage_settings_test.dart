@@ -2,9 +2,9 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/settings/editor_terminal_page.dart';
-import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/settings/phone_settings_detail.dart';
 import 'package:kanto/src/settings/storage_data_page.dart';
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> pump(WidgetTester tester, Widget page) async {
@@ -54,13 +54,7 @@ void main() {
       expect(bridge.editorReads, 2);
       await tester.tap(find.byType(Switch));
       await tester.pumpAndSettle();
-      expect(
-        find.widgetWithText(
-          PhoneSettingsToast,
-          "Couldn't save the Vim setting. Try again.",
-        ),
-        findsOneWidget,
-      );
+      expect(bannerWith("Couldn't save the Vim setting."), findsOneWidget);
       expect(find.textContaining('Settings changed elsewhere.'), findsNothing);
       expect(tester.widget<Switch>(find.byType(Switch)).value, isFalse);
       expect(bridge.vimWrites, 1);
@@ -114,7 +108,7 @@ void main() {
       );
       await tester.enterText(
         find.byType(TextFormField).at(1),
-        '--wait\n--new-window',
+        r'["--wait", "multi\nline", ""]',
       );
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
@@ -123,7 +117,7 @@ void main() {
       expect(saved['revision'], 1);
       expect(saved['preferences']['editor']['external_editor'], {
         'executable': '/opt/editor with spaces',
-        'arguments': ['--wait', '--new-window'],
+        'arguments': ['--wait', 'multi\nline', ''],
       });
       expect(saved['preferences']['editor']['code_tools'], false);
       expect(find.text('/opt/editor with spaces'), findsOneWidget);
@@ -138,7 +132,7 @@ void main() {
     await tester.enterText(find.byType(TextFormField).first, '/bin/zsh');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
     expect(find.textContaining('Settings changed elsewhere.'), findsNothing);
     expect(
       tester
@@ -168,7 +162,7 @@ void main() {
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(find.text('That language is already set up.'), findsOneWidget);
-    await tester.tap(find.text('Cancel'));
+    await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
     await tester.tap(find.text('rust'));
     await tester.pumpAndSettle();
@@ -200,8 +194,14 @@ void main() {
     );
     expect(find.text('1.1 MB'), findsOneWidget);
     expect(find.text('At least 256 KB'), findsOneWidget);
+    expect(find.text('2 · 512 B'), findsOneWidget);
     expect(find.text('/var/lib/kanto/attachments'), findsNothing);
     expect(find.text('Local'), findsOneWidget);
-    expect(find.textContaining('30 days'), findsOneWidget);
+    expect(
+      find.text(
+        'Manual cleanup can remove usage snapshots and provider response events older than 30 days.',
+      ),
+      findsOneWidget,
+    );
   });
 }

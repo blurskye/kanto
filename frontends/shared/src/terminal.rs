@@ -7,6 +7,6 @@ mod session;
 
 pub use keys::{encode_key, valid_paste, Key, KeyName};
 pub use session::{
-    check_snapshot, fit_size, Call, NotSent, Outcome, TerminalFailure, TerminalReply,
-    TerminalRequest, TerminalSession,
+    check_snapshot, fit_size, snapshot_answers, Call, NotSent, Outcome, TerminalFailure,
+    TerminalReply, TerminalRequest, TerminalSession,
 };

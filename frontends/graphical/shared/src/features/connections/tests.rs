@@ -131,7 +131,13 @@ fn root_projects_accepted_account_after_form_and_receiver_disposal() {
     let (send, receive) = futures_channel::oneshot::channel();
     dom.in_scope(control.borrow().child.unwrap(), || {
         let operation = capture(app);
-        drop(operation.run(|_| async move { receive.await.unwrap() }, upsert));
+        drop(operation.run(
+            |_| async move { receive.await.unwrap() },
+            |app, account| {
+                upsert(app, account);
+                Ok(())
+            },
+        ));
     });
     control.borrow().show.unwrap().set(false);
     pump(&mut dom);
@@ -156,7 +162,13 @@ fn held_account_results_reject_account_and_project_aba_and_root_disposal() {
             let mut app = control.borrow().app.unwrap();
             let (send, receive) = futures_channel::oneshot::channel();
             dom.in_scope(control.borrow().child.unwrap(), || {
-                drop(capture(app).run(|_| async move { receive.await.unwrap() }, upsert));
+                drop(capture(app).run(
+                    |_| async move { receive.await.unwrap() },
+                    |app, account| {
+                        upsert(app, account);
+                        Ok(())
+                    },
+                ));
             });
             pump(&mut dom);
             app.with_mut(|app| {
@@ -183,7 +195,13 @@ fn held_account_results_reject_account_and_project_aba_and_root_disposal() {
             assert!(app.peek().auth.accounts.is_empty());
             let (send, receive) = futures_channel::oneshot::channel();
             dom.in_scope(control.borrow().child.unwrap(), || {
-                drop(capture(app).run(|_| async move { receive.await.unwrap() }, upsert));
+                drop(capture(app).run(
+                    |_| async move { receive.await.unwrap() },
+                    |app, account| {
+                        upsert(app, account);
+                        Ok(())
+                    },
+                ));
             });
             pump(&mut dom);
             drop(dom);
@@ -442,23 +460,6 @@ fn metadata_publication_preserves_direct_pins_disabled_profiles_and_composer_byt
     assert_eq!(state.chat.input, "日本語\r\n👩‍💻\n\n");
     assert!(state.agents == profiles);
     assert_eq!(state.empty_runtime, default);
-}
-
-#[test]
-fn credential_drafts_are_provider_local_and_do_not_require_global_state() {
-    let mut drafts = CredentialDrafts::default();
-    assert_eq!(
-        drafts.switch("a".into(), "b", "A".into(), "synthetic-a".into()),
-        (String::new(), String::new())
-    );
-    assert_eq!(
-        drafts.switch("b".into(), "a", "B".into(), "synthetic-b".into()),
-        ("A".into(), "synthetic-a".into())
-    );
-    assert_eq!(
-        drafts.switch("a".into(), "b", "A2".into(), "new-a".into()),
-        ("B".into(), "synthetic-b".into())
-    );
 }
 
 #[test]

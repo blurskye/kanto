@@ -66,6 +66,9 @@ impl Editor {
             .as_ref()
             .is_none_or(|p| p.configuration != self.draft)
     }
+    pub fn has_edits(&self) -> bool {
+        self.dirty() || !self.invalid_numbers.is_empty()
+    }
     pub fn request(&self) -> SavePool {
         SavePool {
             pool_id: self.base.as_ref().map(|p| p.id.clone()),
@@ -77,6 +80,21 @@ impl Editor {
         IdentityCapture {
             aliases: self.alias_keys.clone(),
             targets: self.target_keys.clone(),
+        }
+    }
+    pub fn update_clean(&mut self, view: &PoolView) {
+        if self.source.current()
+            && !self.has_edits()
+            && !self.activity.composing
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|base| base.id == view.id && base.revision < view.revision)
+        {
+            self.draft = view.configuration.clone();
+            self.base = Some(view.clone());
+            self.activity.edited();
+            self.rekey();
         }
     }
     pub fn acknowledge(&mut self, view: PoolView, submitted: &Edit, identities: &IdentityCapture) {
@@ -160,7 +178,7 @@ fn apply_ack(
 }
 /// The slug a pool name gives: lowercase letters and digits, with each run of
 /// other characters becoming one dash. The backend accepts at most 80 characters.
-fn slug_from_name(name: &str) -> String {
+pub(super) fn slug_from_name(name: &str) -> String {
     let mut slug = String::new();
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
@@ -172,6 +190,15 @@ fn slug_from_name(name: &str) -> String {
     slug.truncate(80);
     slug.trim_end_matches('-').to_owned()
 }
+fn renamed_slug(draft: &PoolDraft, name: &str) -> String {
+    let slug = slug_from_name(name);
+    if slug.is_empty() && slug_from_name(&draft.label).is_empty() {
+        draft.slug.clone()
+    } else {
+        slug
+    }
+}
+
 fn join_member(draft: &mut PoolDraft, provider_id: &str, account_id: &str) {
     let present = draft
         .members
@@ -212,6 +239,7 @@ pub(super) struct State {
     pub editors: BTreeMap<String, Editor>,
     pub selected: Option<String>,
     pub pending: bool,
+    pub pending_editor: Option<String>,
     pub error: Option<String>,
     pub unconfirmed: bool,
     pub conflict: Option<PoolView>,
@@ -223,10 +251,13 @@ pub(super) struct State {
     /// Bounded read-only projections from the SAME account owner, never another store/editor.
     pub account_lists:
         BTreeMap<String, Vec<kanto_contracts::providers::accounts::ProviderAccountView>>,
-    /// Wide layout: model lists read for the accounts a pool routes to. `None`
-    /// while the read is in flight or after it failed, so it is asked once.
-    pub route_catalogs:
-        BTreeMap<(String, String), Option<kanto_contracts::providers::catalog::AccountCatalog>>,
+    pub route_catalogs: BTreeMap<(String, String), RouteCatalog>,
+}
+
+pub(super) enum RouteCatalog {
+    Loading,
+    Failed,
+    Loaded(kanto_contracts::providers::catalog::AccountCatalog),
 }
 impl Default for State {
     fn default() -> Self {
@@ -242,6 +273,7 @@ impl Default for State {
             editors: BTreeMap::new(),
             selected: None,
             pending: false,
+            pending_editor: None,
             error: None,
             unconfirmed: false,
             conflict: None,
@@ -259,6 +291,29 @@ impl State {
     pub fn editor(&self) -> Option<&Editor> {
         self.selected.as_ref().and_then(|key| self.editors.get(key))
     }
+    pub fn close_editor(&mut self) {
+        self.selected = None;
+        self.prune_closed_editors();
+    }
+    pub fn prune_closed_editors(&mut self) {
+        self.editors.retain(|key, editor| {
+            self.selected.as_ref() == Some(key)
+                || self.pending_editor.as_ref() == Some(key)
+                || ((self.unconfirmed || self.conflict.is_some())
+                    && self.conflict_key.as_ref() == Some(key))
+                || editor.has_edits()
+                || editor.activity.composing
+        });
+    }
+    pub fn sync_clean_editors(&mut self, view: &PoolView) {
+        for (key, editor) in &mut self.editors {
+            if self.pending_editor.as_ref() != Some(key)
+                && !(self.unconfirmed && self.conflict_key.as_ref() == Some(key))
+            {
+                editor.update_clean(view);
+            }
+        }
+    }
     pub fn edit(&mut self, change: impl FnOnce(&mut PoolDraft)) {
         let Some(key) = self.selected.clone() else {
             return;
@@ -275,9 +330,24 @@ impl State {
         let new_pool = self.editor().is_some_and(|editor| editor.base.is_none());
         self.edit(|draft| {
             if new_pool {
-                draft.slug = slug_from_name(&name);
+                draft.slug = renamed_slug(draft, &name);
             }
             draft.label = name;
+        });
+    }
+    pub fn set_new_slug(&mut self, slug: String, rename_alias: bool) {
+        if !self.editor().is_some_and(|editor| editor.base.is_none()) {
+            return;
+        }
+        self.edit(|draft| {
+            if rename_alias {
+                for alias in &mut draft.aliases {
+                    if alias.slug == draft.slug {
+                        alias.slug = slug.clone();
+                    }
+                }
+            }
+            draft.slug = slug;
         });
     }
     pub fn remove_member(&mut self, index: usize) {
@@ -376,16 +446,13 @@ impl State {
         let new_pool = self.editor().is_some_and(|editor| editor.base.is_none());
         self.edit(|draft| {
             let slug = if new_pool {
-                slug_from_name(&name)
+                renamed_slug(draft, &name)
             } else {
                 draft.slug.clone()
             };
             for alias in &mut draft.aliases {
                 if alias.label == draft.label {
                     alias.label = name.clone();
-                }
-                if alias.declared_identity == draft.label {
-                    alias.declared_identity = name.clone();
                 }
                 if new_pool && alias.slug == draft.slug {
                     alias.slug = slug.clone();
@@ -410,7 +477,7 @@ impl State {
                 editor.draft.aliases.push(AliasDraft {
                     id: None,
                     slug,
-                    declared_identity: label.clone(),
+                    declared_identity: String::new(),
                     label,
                     requirements: Default::default(),
                     targets: vec![],
@@ -457,6 +524,53 @@ impl State {
             leave_member(draft, &previous.0, &previous.1);
         });
     }
+    /// Moves a route within its alias: the order the pool tries accounts in.
+    pub fn move_route(&mut self, alias: usize, from: usize, to: usize) {
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        let Some(editor) = self.editors.get_mut(&key) else {
+            return;
+        };
+        let Some(targets) = editor.draft.aliases.get_mut(alias).map(|a| &mut a.targets) else {
+            return;
+        };
+        if from == to || from >= targets.len() || to >= targets.len() {
+            return;
+        }
+        let route = targets.remove(from);
+        targets.insert(to, route);
+        if let Some(keys) = editor.target_keys.get_mut(alias) {
+            if from < keys.len() && to < keys.len() {
+                let moved = keys.remove(from);
+                keys.insert(to, moved);
+            }
+        }
+        editor.activity.edited();
+        self.preflight = None;
+    }
+    /// An alias with no model identity takes its first route's model: the
+    /// wide page has no identity field, every route serves one model.
+    pub fn fill_identities(&mut self) {
+        let needed = self.editor().is_some_and(|editor| {
+            editor.draft.aliases.iter().any(|alias| {
+                alias.declared_identity.trim().is_empty()
+                    && alias.targets.iter().any(|t| !t.model_id.is_empty())
+            })
+        });
+        if needed {
+            self.edit(|draft| {
+                for alias in &mut draft.aliases {
+                    if alias.declared_identity.trim().is_empty() {
+                        if let Some(target) = alias.targets.iter().find(|t| !t.model_id.is_empty())
+                        {
+                            alias.declared_identity = target.model_id.clone();
+                        }
+                    }
+                }
+            });
+        }
+    }
     /// Removes a route, and its account from the members once no route uses it.
     pub fn remove_route(&mut self, alias: usize, target: usize) {
         let account = self.editor().and_then(|e| {
@@ -473,27 +587,30 @@ impl State {
         self.edit(|draft| leave_member(draft, &provider_id, &account_id));
     }
     pub fn merge_page(&mut self, incoming: PoolPage) {
-        if let Some(existing) = &mut self.page {
-            for pool in incoming.pools {
-                if let Some(row) = existing.pools.iter_mut().find(|p| p.id == pool.id) {
-                    *row = pool;
-                } else {
-                    existing.pools.push(pool);
-                }
-            }
-            existing.next_after = incoming.next_after;
-        } else {
-            self.page = Some(incoming);
+        for pool in incoming.pools {
+            self.publish(pool);
         }
+        self.page.get_or_insert_with(empty_page).next_after = incoming.next_after;
     }
     pub fn publish(&mut self, view: PoolView) {
-        if let Some(page) = &mut self.page {
-            if let Some(row) = page.pools.iter_mut().find(|p| p.id == view.id) {
-                *row = view;
-            } else {
-                page.pools.push(view);
+        let page = self.page.get_or_insert_with(empty_page);
+        if let Some(row) = page.pools.iter_mut().find(|p| p.id == view.id) {
+            if row.revision > view.revision {
+                return;
             }
+            *row = view.clone();
+        } else {
+            page.pools.push(view.clone());
         }
+
+        self.sync_clean_editors(&view);
+    }
+}
+
+fn empty_page() -> PoolPage {
+    PoolPage {
+        pools: Vec::new(),
+        next_after: None,
     }
 }
 

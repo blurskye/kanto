@@ -1,41 +1,78 @@
-//! Shared picture controls for agent and bot settings.
-use super::decode;
+//! Shared picture controls for the device and bot settings.
+use super::Picture;
 use crate::theme::{px, Theme};
+use base64::Engine as _;
 use gpui::{
-    div, prelude::*, AnimationExt, AnyElement, ClickEvent, Context, ObjectFit, Render, Window,
+    div, prelude::*, AnimationExt, AnyElement, App, ClickEvent, Context, ElementId, ObjectFit,
+    Render, Window,
 };
-use std::io::Read;
+use image::{ImageDecoder, Pixel};
 
-pub(crate) fn portrait(icon: &str, name: &str, large: bool, theme: Theme) -> gpui::Div {
-    let size = if large { 104. } else { 30. };
-    let picture = kanto_contracts::avatars::raster(icon)
-        .then(|| decode(icon))
-        .flatten();
-    div()
-        .size(px(size))
-        .flex_none()
-        .rounded_full()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(if large { theme.panel } else { theme.raised })
-        .when(large, |s| {
-            s.border_1().border_color(theme.line).text_size(px(36.))
-        })
-        .when(!large, |s| s.text_size(px(13.)).text_color(theme.secondary))
-        .child(match picture {
-            Some(image) => gpui::img(image)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_default()
-                .into_any_element(),
-        })
+pub(crate) fn portrait(
+    key: impl Into<ElementId>,
+    icon: &str,
+    name: &str,
+    large: bool,
+    theme: Theme,
+) -> impl IntoElement {
+    Portrait {
+        key: key.into(),
+        source: kanto_contracts::avatars::raster(icon).then(|| icon.to_owned()),
+        initial: name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_default(),
+        large,
+        theme,
+    }
+}
+
+#[derive(IntoElement)]
+struct Portrait {
+    key: ElementId,
+    source: Option<String>,
+    initial: String,
+    large: bool,
+    theme: Theme,
+}
+
+impl RenderOnce for Portrait {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            key,
+            source,
+            initial,
+            large,
+            theme,
+        } = self;
+        let size = if large { 104. } else { 30. };
+        let picture = source.as_deref().and_then(|source| {
+            window
+                .use_keyed_state(key, cx, |_, _| Picture::default())
+                .update(cx, |picture, _| picture.image(source))
+        });
+        div()
+            .size(px(size))
+            .flex_none()
+            .rounded_full()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if large { theme.panel } else { theme.raised })
+            .when(large, |s| {
+                s.border_1().border_color(theme.line).text_size(px(36.))
+            })
+            .when(!large, |s| s.text_size(px(13.)).text_color(theme.secondary))
+            .child(match picture {
+                Some(image) => gpui::img(image)
+                    .size_full()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element(),
+                None => initial.into_any_element(),
+            })
+    }
 }
 
 pub(crate) struct Controls<T> {
@@ -167,10 +204,115 @@ impl<T: 'static> Controls<T> {
     }
 }
 
+impl<T: 'static> Controls<T> {
+    /// A detail page's hero: the 40px face is a button with New look, Upload picture and
+    /// Remove picture.
+    pub(crate) fn hero(
+        self,
+        preview: impl IntoElement,
+        open: bool,
+        set_open: fn(&mut T, bool, &mut Context<T>),
+        theme: Theme,
+        cx: &mut Context<T>,
+    ) -> AnyElement {
+        let Self {
+            has_picture,
+            busy,
+            saving,
+            rejected,
+            upload,
+            remove,
+            shuffle,
+        } = self;
+        let enabled = !busy && !saving;
+        let face = div()
+            .id("avatar-hero")
+            .size(px(40.))
+            .flex_none()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |s| {
+                s.cursor_pointer().active(|s| s.opacity(0.85)).on_click(
+                    cx.listener(move |page, _: &ClickEvent, _, cx| set_open(page, !open, cx)),
+                )
+            })
+            .tooltip(|_, cx| cx.new(|_| Tooltip("Change picture")).into())
+            .child(if busy {
+                glyph(true, theme)
+            } else {
+                preview.into_any_element()
+            });
+        let menu = (open && enabled).then(|| {
+            let mut menu = crate::dropdown::surface(theme).min_w(px(180.));
+            if let Some(shuffle) = shuffle.filter(|_| !has_picture) {
+                menu = menu.child(
+                    crate::dropdown::row("avatar-new-look", theme)
+                        .child(crate::dropdown::row_icon(crate::icons::LU_DICES, theme))
+                        .child(crate::dropdown::label("New look", None, theme))
+                        .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            set_open(page, false, cx);
+                            shuffle(page, cx);
+                        })),
+                );
+            }
+            menu = menu.child(
+                crate::dropdown::row("avatar-upload-picture", theme)
+                    .child(crate::dropdown::row_icon(crate::icons::KIT_IMAGE, theme))
+                    .child(crate::dropdown::label("Upload picture…", None, theme))
+                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                        set_open(page, false, cx);
+                        upload(page, cx);
+                    })),
+            );
+            if has_picture {
+                menu = menu.child(
+                    crate::dropdown::row("avatar-remove-picture", theme)
+                        .foreground(theme.danger, theme.danger, theme.danger)
+                        .child(crate::icons::icon(
+                            crate::icons::KIT_X,
+                            px(14.),
+                            theme.danger,
+                        ))
+                        .child(crate::dropdown::label("Remove picture", None, theme))
+                        .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            set_open(page, false, cx);
+                            remove(page, cx);
+                        })),
+                );
+            }
+            menu.into_any_element()
+        });
+        let trigger = crate::dropdown::floating(
+            face,
+            menu,
+            crate::dropdown::Placement::Below { end: false },
+            px(4.),
+            cx.listener(move |page, _, _, cx| set_open(page, false, cx)),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(trigger)
+            .when(rejected, |s| {
+                s.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.danger)
+                        .child("Choose an image file."),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 struct Tooltip(&'static str);
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(6.)).py(px(4.)).text_size(px(11.)).child(self.0)
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::tooltip::body(self.0, window)
     }
 }
 
@@ -211,21 +353,25 @@ pub(crate) fn choose<T: 'static>(
     cx.spawn(async move |this, cx| {
         let result = match picked.await {
             Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                Some(path) => Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            let file = std::fs::File::open(path).map_err(|_| ())?;
-                            let mut bytes = Vec::new();
-                            file.take(512 * 1024 * 1024 + 1)
-                                .read_to_end(&mut bytes)
-                                .map_err(|_| ())?;
-                            if bytes.len() > 512 * 1024 * 1024 {
-                                return Err(());
-                            }
-                            convert(&bytes)
+                Some(path) => {
+                    let Ok(reading) = this.update(cx, |_, cx| {
+                        crate::net::spawn(cx, async move {
+                            tokio::task::spawn_blocking(move || {
+                                let (file, size) =
+                                    crate::local_file::open_regular(&path).map_err(|_| ())?;
+                                let bytes =
+                                    crate::local_file::read_bounded(file, size, MAX_INPUT_BYTES)
+                                        .map_err(|_| ())?;
+                                convert(&bytes)
+                            })
+                            .await
+                            .map_err(|_| ())?
                         })
-                        .await,
-                ),
+                    }) else {
+                        return;
+                    };
+                    Some(reading.await)
+                }
                 None => None,
             },
             Ok(Ok(None)) => None,
@@ -237,14 +383,23 @@ pub(crate) fn choose<T: 'static>(
     .detach();
 }
 
-use base64::Engine as _;
-use image::{ImageDecoder, Pixel};
+const MAX_INPUT_BYTES: usize = 512 * 1024 * 1024;
 
 fn convert(bytes: &[u8]) -> Result<String, ()> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| ())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder().map_err(|_| ())?;
+    let (width, height) = decoder.dimensions();
+    limits.check_dimensions(width, height).map_err(|_| ())?;
+    // from_decoder does not reserve the decoded output as ImageReader::decode does.
+    limits.reserve(decoder.total_bytes()).map_err(|_| ())?;
+    decoder.set_limits(limits).map_err(|_| ())?;
     let orientation = decoder.orientation().map_err(|_| ())?;
     let mut image = image::DynamicImage::from_decoder(decoder).map_err(|_| ())?;
     image.apply_orientation(orientation);

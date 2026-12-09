@@ -8,18 +8,10 @@
 use crate::features::agents::state::AgentStore;
 use crate::features::bots::state::BotStore;
 use crate::features::conversations::state::ChatState;
-use crate::features::extensions::ExtensionStore;
 use crate::features::projects::state::ProjectState;
 use crate::features::provider_catalog::state::{
     AuthStore, PersistedRuntimeSelection, RuntimeState,
 };
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AppPlatform {
-    Web,
-    Desktop,
-    Mobile,
-}
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct AppState {
@@ -46,7 +38,6 @@ pub(crate) struct AppState {
     pub(crate) default_runtime_edit: crate::features::draft::Edit,
     pub(crate) preferences: kanto_contracts::configuration::AppPreferences,
     pub(crate) auth: AuthStore,
-    pub(crate) extensions: ExtensionStore,
     pub(crate) settings: crate::features::configuration::state::SettingsState,
     pub(crate) ui: UiState,
     pub(crate) workspace: crate::features::workspace::State,
@@ -74,7 +65,6 @@ impl Default for AppState {
             default_runtime_edit: Default::default(),
             preferences: kanto_contracts::configuration::AppPreferences::default(),
             auth: AuthStore::default(),
-            extensions: ExtensionStore::default(),
             settings: Default::default(),
             ui: UiState::default(),
             workspace: Default::default(),
@@ -124,10 +114,17 @@ pub(crate) struct UiState {
     pub(crate) sidebar_mode: SidebarMode,
     pub(crate) desktop_sidebar_collapsed: bool,
     pub(crate) desktop_scheduled: bool,
+    pub(crate) dashboard_tab: Option<crate::features::workspace::tabs::DashboardTab>,
+    /// The Scheduled tab's place in the strip, while it is open.
+    pub(crate) scheduled_tab: Option<usize>,
     pub(crate) developer_mode: bool,
-    pub(crate) shortcut_status: Option<String>,
-    pub(crate) shortcut_status_generation: u64,
+    /// The one toast (wide) or top banner (phone) a failed action shows.
+    pub(crate) notice: crate::features::notice::Notice,
     pub(crate) project_load_error: Option<String>,
+    /// Bumped when a recovered draft is restored or discarded.
+    pub(crate) recovered_revision: u64,
+    /// Bumped when Media & voice is saved, so the mic reads it again.
+    pub(crate) media_revision: u64,
 }
 
 impl Default for UiState {
@@ -142,10 +139,13 @@ impl Default for UiState {
             sidebar_mode: SidebarMode::default(),
             desktop_sidebar_collapsed: false,
             desktop_scheduled: false,
+            dashboard_tab: None,
+            scheduled_tab: None,
             developer_mode: false,
-            shortcut_status: None,
-            shortcut_status_generation: 0,
+            notice: Default::default(),
             project_load_error: None,
+            recovered_revision: 0,
+            media_revision: 0,
         }
     }
 }
@@ -156,13 +156,12 @@ pub(crate) enum CommandSurface {
     Shortcuts,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModalView {
     CreateBot,
     Search,
-    Projects,
     CreateProject,
     OpenDirectory,
-    Agents,
     Settings,
+    RecoveredDrafts,
 }

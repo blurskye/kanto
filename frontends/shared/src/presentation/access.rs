@@ -21,9 +21,7 @@ pub const fn title(scope: AccessScope) -> &'static str {
 pub const fn hint(scope: AccessScope) -> &'static str {
     match scope {
         AccessScope::ReadOnly => "Reads the project. Can’t change anything.",
-        AccessScope::WorkspaceWrite => {
-            "Edits and runs commands in the project. Can’t change anything outside it."
-        }
+        AccessScope::WorkspaceWrite => "Edits project files. Approved network access is separate.",
         AccessScope::AutoReview => {
             "Works anywhere on this computer. A reviewer agent blocks risky commands."
         }
@@ -34,7 +32,7 @@ pub const fn hint(scope: AccessScope) -> &'static str {
 pub const fn short(scope: AccessScope) -> &'static str {
     match scope {
         AccessScope::ReadOnly => "Read only",
-        AccessScope::WorkspaceWrite => "Project only",
+        AccessScope::WorkspaceWrite => "Project edits",
         AccessScope::AutoReview => "Reviewed",
         AccessScope::FullAccess => "Anywhere",
     }
@@ -58,8 +56,8 @@ mod tests {
                 (
                     AccessScope::WorkspaceWrite,
                     "Workspace write",
-                    "Edits and runs commands in the project. Can’t change anything outside it.",
-                    "Project only",
+                    "Edits project files. Approved network access is separate.",
+                    "Project edits",
                 ),
                 (
                     AccessScope::AutoReview,

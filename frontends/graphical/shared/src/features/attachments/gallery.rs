@@ -73,19 +73,35 @@ pub(crate) fn SavedFilesLibrary(
         deleting.set(false);
         load_library(app, false);
     }));
-    let rows = {
+    let (rows, advanced, loading, more) = {
         let state = app.read();
-        if state.attachment_state.scope == library::scope(&state) {
-            state.attachment_state.library.clone()
+        let library = &state.attachment_state;
+        if library.scope == library::scope(&state) {
+            (
+                library.library.clone(),
+                library.library_start.is_some(),
+                library.library_loading,
+                library.library_more,
+            )
         } else {
-            Vec::new()
+            (Vec::new(), false, false, false)
         }
     };
-    let count = selected.read().len();
-    let attach_rows = rows.clone();
+    let visible = rows
+        .iter()
+        .map(|row| row.file.id.clone())
+        .collect::<BTreeSet<_>>();
+    let count = selected.read().intersection(&visible).count();
+    use_effect(use_reactive!(|visible| {
+        if !selected.peek().is_subset(&visible) {
+            selected.write().retain(|id| visible.contains(id));
+            confirming.set(false);
+        }
+    }));
     let attach_target = target.clone();
     let delete_target = target.clone();
     let delete_source = run_view::capture(app);
+    let attach_source = delete_source.clone();
     rsx! {
         Div { class: "saved-gallery",
             onkeydown: move |event: KeyboardEvent| if event.key() == Key::Escape && confirming() {
@@ -99,10 +115,20 @@ pub(crate) fn SavedFilesLibrary(
                 Div { class: "saved-gallery-actions",
                     Button { r#type: "button", disabled: count == 0 || deleting(),
                         onclick: move |_| {
+                            if !attach_source.authority_current() { return; }
                             let ids = selected.peek().clone();
                             let mut state = app.write();
-                            let files = attach_rows.iter().filter(|a| ids.contains(&a.file.id)).map(|a| &a.file);
-                            if !attach_saved(&mut state, &attach_target, files) { return; }
+                            if state.attachment_state.scope != library::scope(&state) { return; }
+                            let files = state.attachment_state.library.iter()
+                                .filter(|a| ids.contains(&a.file.id))
+                                .map(|a| a.file.clone())
+                                .collect::<Vec<_>>();
+                            if files.len() != ids.len() { return; }
+                            if let Err(error) = attach_saved(&mut state, &attach_target, &files) {
+                                drop(state);
+                                crate::features::notice::show(app, error);
+                                return;
+                            }
                             drop(state);
                             selected.write().clear(); selecting.set(false); on_attach.call(());
                         }, "Attach"
@@ -128,27 +154,33 @@ pub(crate) fn SavedFilesLibrary(
                             let source = delete_source.clone(); let target = delete_target.clone();
                             let ticket = operation.peek().clone();
                             deleting.set(true);
-                            spawn(async move {
+                            source.clone().spawn(async move {
+                                let still_open = || operation.try_peek().is_ok_and(|current| *current == ticket);
+                                let scratch_chat = target.project.is_none().then_some(target.chat);
                                 let result = async {
                                     let endpoint = source.connection.endpoint.as_ref().map_err(Clone::clone)?;
+                                    let directory = target.directory(&app.peek()).ok_or(ClientError::StaleContext)?;
                                     for id in ids {
-                                        if !source.authority_current() || !target.current(&app.peek()) { return Err(ClientError::StaleContext); }
-                                        endpoint.retire_attachment(target.directory(&app.peek()).ok_or(ClientError::InvalidRequest)?, id.clone()).await?;
-                                        if !source.authority_current() || !target.current(&app.peek()) { return Err(ClientError::StaleContext); }
+                                        if !still_open() || !source.authority_current() || !target.current(&app.peek()) {
+                                            return Err(ClientError::StaleContext);
+                                        }
+                                        endpoint.retire_attachment(directory.clone(), id.clone()).await?;
+                                        if !source.authority_current() { return Err(ClientError::StaleContext); }
                                         app.with_mut(|state| {
-                                            library::invalidate(state);
-                                            state.attachment_state.cache.videos.remove(&id);
-                                            state.attachment_state.library.retain(|a| a.file.id != id);
+                                            library::retired(state, &directory, &id);
+                                            state.attachment_state.previews.retain(|p| p.stored_id.as_deref() != Some(id.as_str()));
+                                            retire_from_drafts(state, &directory, scratch_chat, &id);
                                         });
-                                        remove(app, &id);
-                                        selected.write().remove(&id);
+                                        if still_open() && target.current(&app.peek()) {
+                                            selected.write().remove(&id);
+                                        }
                                     }
                                     Ok::<_, ClientError>(())
                                 }.await;
-                                if *operation.peek() != ticket { return; }
+                                if !still_open() { return; }
                                 deleting.set(false); confirming.set(false);
                                 if source.authority_current() && target.current(&app.peek()) {
-                                    if let Err(error) = result { app.write().chat.attachment_error = Some(format!("Could not delete every selected file: {error}")); }
+                                    if let Err(error) = result { crate::features::notice::show(app, format!("Could not delete every selected file: {error}")); }
                                     if selected.peek().is_empty() { selecting.set(false); }
                                 }
                             });
@@ -186,12 +218,18 @@ pub(crate) fn SavedFilesLibrary(
                     GalleryTile { key: "{a.file.id}", app, file: a.file, selecting, selected, disabled: confirming() || deleting(), on_attach }
                 }
             }
-            if app.read().attachment_state.library_more {
-                Button { r#type: "button", class: "saved-gallery-more", disabled: app.read().attachment_state.library_loading,
+            if advanced {
+                Button { r#type: "button", class: "saved-gallery-more", disabled: loading || confirming() || deleting(),
+                    onclick: move |_| library::restart(app), "First page"
+                }
+            }
+            if more {
+                Button { r#type: "button", class: "saved-gallery-more", disabled: loading || confirming() || deleting(),
                     onclick: move |_| load_library(app, true), "More"
                 }
             }
             RetainedDrafts { app }
+            crate::features::recovered_drafts::RecoveryEntry { app }
         }
     }
 }
@@ -200,13 +238,17 @@ fn attach_saved<'a>(
     state: &mut AppState,
     target: &Target,
     files: impl IntoIterator<Item = &'a StoredAttachment>,
-) -> bool {
+) -> Result<(), &'static str> {
     if !target.current(state)
         || state.chat.loading_chat
         || state.chat.conversation_pending
         || state.projects.pending.is_some()
     {
-        return false;
+        return Err("The chat changed. Choose the files again.");
+    }
+    let files = files.into_iter().collect::<Vec<_>>();
+    if files.iter().any(|file| file.exceeds_model_image_limit()) {
+        return Err(LARGE_IMAGE_SAVED);
     }
     for file in files {
         if !state.chat.attachments.iter().any(|a| a.id == file.id) {
@@ -214,7 +256,7 @@ fn attach_saved<'a>(
         }
     }
     state.chat.draft_activity.edited();
-    true
+    Ok(())
 }
 
 #[derive(Default)]
@@ -315,7 +357,11 @@ fn GalleryTile(
                         if !ids.remove(&toggle_id) { ids.insert(toggle_id.clone()); }
                     } else {
                         let mut state = app.write();
-                        if !attach_saved(&mut state, &target, [&attached_file]) { return; }
+                        if let Err(error) = attach_saved(&mut state, &target, [&attached_file]) {
+                            drop(state);
+                            crate::features::notice::show(app, error);
+                            return;
+                        }
                         drop(state); on_attach.call(());
                     }
                 },
@@ -327,7 +373,7 @@ fn GalleryTile(
                     crate::components::shared::icons::MatchIcon { name: if file.is_image() { "image" } else { "file" } }
                 }
                 if file.is_video() { span { class: "attachment-video-badge", aria_hidden: "true", "▶" } }
-                if selecting() { span { class: "saved-gallery-check", aria_hidden: "true", if active { "✓" } } }
+                if selecting() { span { class: "saved-gallery-check", if active { crate::components::shared::icons::LineIcon { size: 12, path { d: "M20 6 9 17l-5-5" } } } } }
             }
             if !file.is_image() { span { class: "saved-gallery-filename", title: "{file.name}", "{file.name}" } }
         }
@@ -342,9 +388,9 @@ fn RetainedDrafts(mut app: Signal<AppState>) -> Element {
         .drafts
         .iter()
         .filter(|d| {
-            Some(&d.0) == state.auth.binding.as_ref()
-                && Some(&d.1) == workspace::directory_id(&state).as_ref()
-                && d.2 == state.chat.selected_chat
+            Some(&d.binding) == state.auth.binding.as_ref()
+                && Some(&d.directory) == workspace::directory_id(&state).as_ref()
+                && d.chat == state.chat.selected_chat
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -358,9 +404,11 @@ fn RetainedDrafts(mut app: Signal<AppState>) -> Element {
                 let draft = draft.clone();
                 move |_| {
                     let mut s = app.write();
-                    if s.chat.conversation_pending || s.projects.pending.is_some() || !s.chat.input.is_empty() || !s.chat.attachments.is_empty() || s.chat.draft_activity.composing || s.attachment_state.pending > 0 || s.auth.binding.as_ref() != Some(&draft.0) || workspace::directory_id(&s).as_ref() != Some(&draft.1) || s.chat.selected_chat != draft.2 { return; }
+                    if s.chat.conversation_pending || s.projects.pending.is_some() || !s.chat.input.is_empty() || !s.chat.attachments.is_empty() || s.chat.draft_activity.composing || s.attachment_state.pending > 0 || s.auth.binding.as_ref() != Some(&draft.binding) || workspace::directory_id(&s).as_ref() != Some(&draft.directory) || s.chat.selected_chat != draft.chat { return; }
                     if let Some(i) = s.attachment_state.drafts.iter().position(|d| d == &draft) {
-                        s.attachment_state.drafts.remove(i); s.chat.input = draft.3.clone(); s.chat.attachments = draft.4.clone(); s.chat.draft_activity.edited();
+                        let draft = s.attachment_state.drafts.remove(i);
+                        s.chat.input = draft.input; s.chat.attachments = draft.files; s.chat.draft_activity.edited();
+                        if draft.removed_saved_file { s.ui.notice.show(RETIRED_FILE_REMOVED.into()); }
                     }
                 }
             }, "Restore draft" }
@@ -387,8 +435,8 @@ mod tests {
         let target = Target::capture(&state);
         let a = file("a");
         let b = file("b");
-        assert!(attach_saved(&mut state, &target, [&a]));
-        assert!(attach_saved(&mut state, &target, [&a, &b, &a]));
+        assert!(attach_saved(&mut state, &target, [&a]).is_ok());
+        assert!(attach_saved(&mut state, &target, [&a, &b, &a]).is_ok());
         assert_eq!(state.chat.attachments, vec![a, b]);
         assert_eq!(state.chat.input, "keep my draft");
         assert!(state.attachment_state.viewing.is_none());
@@ -399,10 +447,10 @@ mod tests {
         let mut state = AppState::default();
         let target = Target::capture(&state);
         state.chat.conversation_pending = true;
-        assert!(!attach_saved(&mut state, &target, [&file("a")]));
+        assert!(attach_saved(&mut state, &target, [&file("a")]).is_err());
         state.chat.conversation_pending = false;
         state.projects.selected_id = Some("other".into());
-        assert!(!attach_saved(&mut state, &target, [&file("a")]));
+        assert!(attach_saved(&mut state, &target, [&file("a")]).is_err());
         assert!(state.chat.attachments.is_empty());
     }
     #[test]

@@ -79,7 +79,16 @@ pub(super) fn apply_agent_event(
         match change {
             MessageChange::Added { index, content } => {
                 let message = &projection.run.messages[index];
-                let id = push_message(app, role(message.role), content, message.tool.clone());
+                let role = if update.notice == Some(index) {
+                    if update.ending == Some(RunEnding::Cancelled) {
+                        MessageRole::Stopped
+                    } else {
+                        MessageRole::Error
+                    }
+                } else {
+                    role(message.role)
+                };
+                let id = push_message(app, role, content, message.tool.clone());
                 projection.rows.insert(index, id);
             }
             MessageChange::Appended { index, offset } => {
@@ -96,6 +105,7 @@ pub(super) fn apply_agent_event(
             MessageChange::Completed(index) => {
                 mark_message_completed(app, live, projection.rows[&index])
             }
+            MessageChange::Paused(_) => flush_live(app, live),
             MessageChange::Promoted(index) => {
                 promote_thinking_message(app, live, projection.rows[&index])
             }
@@ -103,6 +113,7 @@ pub(super) fn apply_agent_event(
                 let projected = &projection.run.messages[index];
                 let id = projection.rows[&index];
                 app.with_mut(|state| {
+                    state.chat.settle_tool_question(projected.tool.as_ref());
                     if let Some(message) = state
                         .chat
                         .messages
@@ -118,6 +129,13 @@ pub(super) fn apply_agent_event(
             MessageChange::Flush => flush_live(app, live),
         }
     }
+    let streaming_thought = projection
+        .run
+        .streaming_thought()
+        .map(|index| projection.rows[&index]);
+    if app.peek().chat.streaming_thought != streaming_thought {
+        app.write().chat.streaming_thought = streaming_thought;
+    }
     if update.context_usage_changed {
         app.with_mut(|state| state.chat.context_usage = projection.run.context_usage.clone());
     }
@@ -130,9 +148,18 @@ pub(super) fn apply_agent_event(
         crate::features::projects::refresh_chat_project(app);
     }
     if let Some(ending) = update.ending {
+        if matches!(
+            event,
+            AgentEvent::RunFailed { stop: None, .. } | AgentEvent::RunInterrupted { .. }
+        ) {
+            push_message(
+                app,
+                MessageRole::Assistant,
+                kanto_frontend_shared::conversations::run_projection::RUN_FAILED_TEXT.into(),
+                None,
+            );
+        }
         record_run_ending(app, chat_id, ending);
-        // A new chat is named while its first run ends; reload the list for it.
-        app.with_mut(crate::features::projects::state::invalidate_chat_list_epoch);
     }
     if update.clear_pending {
         clear_pending_run(app, chat_id);

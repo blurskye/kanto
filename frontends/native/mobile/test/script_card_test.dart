@@ -2,9 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/chat/script_card.dart';
-import 'package:kanto/src/color_tokens.dart';
-import 'package:kanto/src/icons.dart';
 import 'package:kanto/src/rust/api.dart';
+import 'package:kanto/src/sidebar/sidebar_parts.dart' show WorkEnd, WorkMark;
 import 'package:kanto/src/theme.dart';
 
 import 'support/script_fixture.dart';
@@ -51,7 +50,7 @@ void main() {
     expect(find.byTooltip('Copy script'), findsOneWidget);
   });
 
-  testWidgets('the script head folds and unfolds', (tester) async {
+  testWidgets('the script head folds and unfolds the code', (tester) async {
     var expanded = true;
     await tester.pumpWidget(
       MaterialApp(
@@ -68,16 +67,21 @@ void main() {
         ),
       ),
     );
-    expect(find.text('Output'), findsOneWidget);
-    await tester.tap(find.textContaining('Ran a script'));
+    final code = find.byKey(const ValueKey('script-code-block'));
+    expect(code, findsOneWidget);
+    expect(find.text('4 calls'), findsOneWidget);
+    await tester.tap(find.text('Script'));
     await tester.pumpAndSettle();
-    expect(find.text('Output'), findsNothing);
-    await tester.tap(find.textContaining('Ran a script'));
+    expect(code, findsNothing);
+    // The calls and the result stay while the code is folded.
+    expect(find.byKey(const ValueKey('script-calls')), findsOneWidget);
+    expect(find.byKey(const ValueKey('script-output')), findsOneWidget);
+    await tester.tap(find.text('Script'));
     await tester.pumpAndSettle();
-    expect(find.text('Output'), findsOneWidget);
+    expect(code, findsOneWidget);
   });
 
-  testWidgets('failed count only appears when a nested call failed', (
+  testWidgets('a failed call is marked on its row and opens its error', (
     tester,
   ) async {
     for (final failed in [false, true]) {
@@ -109,23 +113,25 @@ void main() {
           ),
         ),
       );
-      expect(find.text('1 failed'), failed ? findsOneWidget : findsNothing);
-      final icon = tester.element(
+      // One quiet marker: no failure count in the head.
+      expect(find.text('1 failed'), findsNothing);
+      expect(find.text('1 call'), findsOneWidget);
+      final mark = tester.widget<WorkMark>(
         find.descendant(
           of: find.byKey(const ValueKey('script-calls')),
-          matching: find.byType(WebIcon),
+          matching: find.byType(WorkMark),
         ),
       );
-      final colors = KantoColors.of(icon);
-      expect(
-        DefaultTextStyle.of(icon).style.color,
-        failed ? colors.danger : colors.success,
-      );
+      expect(mark.end, failed ? WorkEnd.failed : WorkEnd.done);
       expect(find.text('notes'), findsOneWidget);
       expect(find.textContaining('private call marker'), findsNothing);
       expect(find.byTooltip('Copy script'), findsOneWidget);
-      expect(find.byTooltip('Copy script output'), findsOneWidget);
       expect(find.text('Show all 13 lines'), findsOneWidget);
+      if (failed) {
+        await tester.tap(find.text('file.read'));
+        await tester.pumpAndSettle();
+        expect(find.text('private call marker'), findsOneWidget);
+      }
     }
   });
 
@@ -146,6 +152,7 @@ void main() {
     final output = find.byKey(const ValueKey('script-output'));
     expect(tester.widget<SelectableText>(output).data!.split('\n').length, 8);
     await tester.ensureVisible(find.text('Show all 13 lines'));
+    await tester.pump();
     await tester.tap(find.text('Show all 13 lines'));
     await tester.pumpAndSettle();
     expect(tester.widget<SelectableText>(output).data, recordedScript.output);

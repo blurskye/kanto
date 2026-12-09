@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
@@ -29,6 +31,8 @@ class _DiffViewState extends State<DiffView> {
   api.DiffFile? _highlighted;
   KantoColors? _colors;
   final Map<api.DiffLine, String> _counterparts = {};
+  int _columns = 0;
+  int _digits = 1;
 
   @override
   void didUpdateWidget(covariant DiffView oldWidget) {
@@ -57,6 +61,19 @@ class _DiffViewState extends State<DiffView> {
         widget.file.path,
         colors,
       );
+      _columns = 0;
+      _digits = 1;
+      for (final line in lines) {
+        var columns = 0;
+        for (final unit in line.text.codeUnits) {
+          columns += unit == 9 ? 8 : (unit < 128 ? 1 : 2);
+        }
+        _columns = math.max(_columns, columns);
+        _digits = math.max(
+          _digits,
+          math.max(line.oldLine ?? 0, line.newLine ?? 0).toString().length,
+        );
+      }
       _counterparts.clear();
       for (var i = 0; i < lines.length;) {
         if (lines[i].kind == 'context') {
@@ -78,7 +95,27 @@ class _DiffViewState extends State<DiffView> {
       _colors = colors;
     }
     final written = lines.every((line) => line.oldLine == null);
-    final children = <Widget>[];
+    final wrap = codeWrap(context);
+    final font = TextStyle(
+      fontFamily: codeFontFamily(context),
+      fontSize: 11,
+      height: 1.75,
+    );
+    final measure = TextPainter(
+      text: TextSpan(
+        text: '0' * _digits,
+        style: DefaultTextStyle.of(context).style.merge(font),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout();
+    final numberWidth = math.max(30.0, measure.width.ceilToDouble() + 8);
+    final cellWidth = measure.width / _digits;
+    measure.dispose();
+
+    // Non-source rows refer to the same context block as their toggle.
+    final rows = <({int line, bool toggle})>[];
+    final folds = <int, int>{};
     for (var i = 0; i < lines.length;) {
       final start = i;
       if (lines[i].kind == 'context') {
@@ -88,56 +125,117 @@ class _DiffViewState extends State<DiffView> {
         final length = i - start;
         if (length > 4 && !widget.full && !_open.contains(start)) {
           if (start > 0) {
-            children.add(_line(context, lines[start], colors, written));
-            children.add(_line(context, lines[start + 1], colors, written));
+            rows.add((line: start, toggle: false));
+            rows.add((line: start + 1, toggle: false));
           }
           final count =
               length - (start > 0 ? 2 : 0) - (i < lines.length ? 2 : 0);
-          children.add(
-            Semantics(
-              expanded: false,
-              child: InkWell(
-                onTap: () => setState(() => _open.add(start)),
-                child: Container(
-                  height: 44,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    border: Border.symmetric(
-                      horizontal: BorderSide(color: colors.border),
-                    ),
-                  ),
-                  child: Text(
-                    '··· $count unchanged lines · Show',
-                    style: TextStyle(color: colors.textMuted, fontSize: 11),
-                  ),
-                ),
-              ),
-            ),
-          );
+          folds[start] = count;
+          rows.add((line: start, toggle: true));
           if (i < lines.length) {
-            children.add(_line(context, lines[i - 2], colors, written));
-            children.add(_line(context, lines[i - 1], colors, written));
+            rows.add((line: i - 2, toggle: false));
+            rows.add((line: i - 1, toggle: false));
           }
         } else {
           for (var index = start; index < i; index++) {
-            children.add(_line(context, lines[index], colors, written));
+            rows.add((line: index, toggle: false));
           }
           if (length > 4 && !widget.full) {
-            children.add(
-              TextButton(
-                onPressed: () => setState(() => _open.remove(start)),
-                child: Text(
-                  'Changes only',
-                  style: TextStyle(color: colors.textMuted, fontSize: 11),
-                ),
-              ),
-            );
+            rows.add((line: start, toggle: true));
           }
         }
       } else {
-        children.add(_line(context, lines[i++], colors, written));
+        rows.add((line: i++, toggle: false));
       }
     }
+    final useList = rows.length > 120;
+    Widget rowAt(int index) {
+      final row = rows[index];
+      if (!row.toggle) {
+        return _line(
+          lines[row.line],
+          colors,
+          written,
+          wrap || useList,
+          numberWidth,
+          font,
+        );
+      }
+      final start = row.line;
+      final count = folds[start];
+      if (count == null) {
+        return TextButton(
+          onPressed: () => setState(() => _open.remove(start)),
+          child: Text(
+            'Changes only',
+            style: TextStyle(color: colors.textMuted, fontSize: 11),
+          ),
+        );
+      }
+      return Semantics(
+        expanded: false,
+        child: InkWell(
+          onTap: () => setState(() => _open.add(start)),
+          child: Container(
+            height: 44,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              border: Border.symmetric(
+                horizontal: BorderSide(color: colors.border),
+              ),
+            ),
+            child: Text(
+              '··· $count unchanged lines · Show',
+              style: TextStyle(color: colors.textMuted, fontSize: 11),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final Widget body;
+    if (useList) {
+      final list = SizedBox(
+        height: 360,
+        child: ListView.builder(
+          primary: false,
+          padding: EdgeInsets.zero,
+          itemCount: rows.length,
+          itemBuilder: (context, index) => rowAt(index),
+        ),
+      );
+      body = wrap
+          ? list
+          : LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: SizedBox(
+                  width: math.max(
+                    constraints.maxWidth,
+                    numberWidth + 28 + cellWidth * (_columns + 2),
+                  ),
+                  child: list,
+                ),
+              ),
+            );
+    } else {
+      final column = Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [for (var i = 0; i < rows.length; i++) rowAt(i)],
+      );
+      body = wrap
+          ? column
+          : LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minWidth: constraints.maxWidth),
+                  child: IntrinsicWidth(child: column),
+                ),
+              ),
+            );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -151,22 +249,7 @@ class _DiffViewState extends State<DiffView> {
           ),
         Padding(
           padding: const EdgeInsets.symmetric(vertical: 12),
-          child: codeWrap(context)
-              ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)
-              : SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(
-                minWidth: MediaQuery.sizeOf(context).width - 28,
-              ),
-              child: IntrinsicWidth(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: children,
-                ),
-              ),
-            ),
-          ),
+          child: body,
         ),
         if (widget.file.newlineNote != null)
           Padding(
@@ -180,7 +263,14 @@ class _DiffViewState extends State<DiffView> {
     );
   }
 
-  Widget _line(BuildContext context, api.DiffLine line, KantoColors colors, bool written) {
+  Widget _line(
+    api.DiffLine line,
+    KantoColors colors,
+    bool written,
+    bool constrainCode,
+    double numberWidth,
+    TextStyle font,
+  ) {
     final removed = !written && line.kind == 'remove';
     final added = !written && line.kind == 'add';
     final number = removed ? line.oldLine : line.newLine;
@@ -195,7 +285,8 @@ class _DiffViewState extends State<DiffView> {
             spans,
             line.text,
             counterpart,
-            (removed ? colors.danger : colors.success).withValues(alpha: 0.22),
+            (removed ? colors.diffRemoveText : colors.diffAddText)
+                .withValues(alpha: 0.22),
           )
         : spans;
     final code = SelectableText.rich(
@@ -209,12 +300,7 @@ class _DiffViewState extends State<DiffView> {
           ...emphasized,
         ],
       ),
-      style: TextStyle(
-        fontFamily: codeFontFamily(context),
-        color: colors.textSecondary,
-        fontSize: 11,
-        height: 1.75,
-      ),
+      style: font.copyWith(color: colors.textSecondary),
     );
     return Container(
       decoration: BoxDecoration(
@@ -226,7 +312,7 @@ class _DiffViewState extends State<DiffView> {
         border: removed || added
             ? Border(
                 left: BorderSide(
-                  color: removed ? colors.danger : colors.success,
+                  color: removed ? colors.diffRemoveText : colors.diffAddText,
                   width: 3,
                 ),
               )
@@ -236,25 +322,23 @@ class _DiffViewState extends State<DiffView> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
-            width: 30,
+            width: numberWidth,
             padding: const EdgeInsets.only(right: 8),
             child: Text(
               '${number ?? ''}',
               textAlign: TextAlign.right,
-              style: TextStyle(
-                fontFamily: codeFontFamily(context),
+              maxLines: 1,
+              style: font.copyWith(
                 color: removed
-                    ? colors.danger
+                    ? colors.diffRemoveText
                     : added
-                    ? colors.success
+                    ? colors.diffAddText
                     : colors.textMuted,
-                fontSize: 11,
-                height: 1.75,
               ),
             ),
           ),
           const SizedBox(width: 8),
-          if (codeWrap(context)) Expanded(child: code) else code,
+          if (constrainCode) Expanded(child: code) else code,
           const SizedBox(width: 12),
         ],
       ),

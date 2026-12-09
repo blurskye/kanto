@@ -1,40 +1,27 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:typed_data';
-import 'dart:io';
-import 'dart:math' as math;
 
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
+import '../loading_spinner.dart';
+import '../mock_icons.dart';
 import '../rust/api.dart' as api;
 import 'appearance_colors.dart';
 import 'focus_settings_dialog.dart';
 import 'phone_preferences.dart';
 import 'phone_settings_detail.dart'
-    show PhoneSettingsDetail, PhoneSettingsSection;
-import 'phone_settings_shell.dart' hide PhoneSettingsSection;
+    show PhoneSettingsDetail, PhoneSettingsTile;
+import 'phone_settings_dropdown.dart';
+import 'phone_settings_shell.dart';
+import 'settings_widgets.dart';
 
+/// Appearance, after the mock's AppearancePanel on a phone: colour scheme,
+/// themes, interface, typography and how tool calls show. It all saves on
+/// this phone at once.
 class AppearancePage extends StatefulWidget {
-  const AppearancePage({
-    super.key,
-    required this.bridge,
-    this.pickImage = _pickImage,
-  });
+  const AppearancePage({super.key, required this.bridge});
   final KantoBridge bridge;
-  final Future<Uint8List?> Function() pickImage;
-
-  static Future<Uint8List?> _pickImage() async {
-    final result = await FilePicker.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['png', 'jpg', 'jpeg', 'gif', 'webp'],
-    );
-    final path = result.isEmpty ? null : result.single.path;
-    if (path == null) return null;
-    return File(path).readAsBytes();
-  }
 
   @override
   State<AppearancePage> createState() => _AppearancePageState();
@@ -82,140 +69,58 @@ class _AppearancePageState extends State<AppearancePage> {
     }
   }
 
-  Future<void> _image(PhonePreferences preferences) async {
-    final finish = _feedback.begin(context);
-    const unreadable = "Couldn't read that image.";
-    final Uint8List? bytes;
-    try {
-      bytes = await widget.pickImage();
-    } catch (_) {
-      finish(unreadable);
-      return;
-    }
-    if (!mounted || bytes == null) return;
-    if (bytes.length > 4 * 1024 * 1024) {
-      finish('Choose an image smaller than 4 MB.');
-      return;
-    }
-    final mime = bytes.length > 12 && bytes[0] == 0x89 && bytes[1] == 0x50
-        ? 'png'
-        : bytes.length > 3 && bytes[0] == 0xff && bytes[1] == 0xd8
-        ? 'jpeg'
-        : bytes.length > 6 &&
-              ascii.decode(bytes.sublist(0, 3), allowInvalid: true) == 'GIF'
-        ? 'gif'
-        : bytes.length > 12 &&
-              ascii.decode(bytes.sublist(0, 4), allowInvalid: true) == 'RIFF' &&
-              ascii.decode(bytes.sublist(8, 12), allowInvalid: true) == 'WEBP'
-        ? 'webp'
-        : null;
-    if (mime == null) {
-      finish('Choose a PNG, JPEG, WebP or GIF image.');
-      return;
-    }
-    final saved = await preferences.update(
-      preferences.value!.copyWith(
-        background: 'data:image/$mime;base64,${base64Encode(bytes)}',
-        backgroundOpacity: 30,
-      ),
-    );
-    finish(saved ? null : PhoneSettingsFeedback.saveFailure);
-  }
-
-  Future<void> _customAccent(PhonePreferences preferences) async {
-    final text = TextEditingController(
-      text: (preferences.value!.accent ?? 0x2f80ed)
-          .toRadixString(16)
-          .padLeft(6, '0'),
-    );
-    String? error;
-    _feedback.begin(context);
-    final color = await showFocusSettingsDialog<int>(
-      context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('Custom accent color'),
-          content: TextField(
-            controller: text,
-            maxLength: 7,
-            decoration: InputDecoration(
-              labelText: 'Hex color',
-              prefixText: '#',
-              errorText: error,
-            ),
+  /// A card row with its title above a full-width segmented choice, as the
+  /// mock's phone rows with segments.
+  Widget _control(String title, Widget child) => Padding(
+    padding: const EdgeInsets.fromLTRB(10.8, 9, 10.8, 9),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(
+            fontSize: 12.6,
+            height: 1.35,
+            fontWeight: FontWeight.w500,
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () {
-                final raw = text.text.replaceFirst('#', '');
-                final color = RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(raw)
-                    ? int.tryParse(raw, radix: 16)
-                    : null;
-                if (color == null) {
-                  update(() => error = 'Enter six hexadecimal digits.');
-                  return;
-                }
-                Navigator.pop(context, color);
-              },
-              child: const Text('Save'),
-            ),
-          ],
         ),
-      ),
-    );
-    text.dispose();
-    if (mounted && color != null) {
-      await _feedback.save(
-        context,
-        preferences,
-        preferences.value!.copyWith(accent: color),
-      );
-    }
-  }
-
-  Widget _control(String title, Widget child, {bool colorRow = false}) =>
-      Padding(
-        padding: colorRow
-            ? const EdgeInsets.symmetric(horizontal: 11, vertical: 8)
-            : const EdgeInsets.all(11),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text(
-              title,
-              style: TextStyle(
-                fontSize: colorRow ? 12.6 : 13,
-                height: colorRow ? 1.5 : null,
-                fontWeight: colorRow ? FontWeight.w400 : FontWeight.w500,
-              ),
-            ),
-            SizedBox(height: colorRow ? 7.2 : 8),
-            child,
-          ],
-        ),
-      );
+        const SizedBox(height: 7.2),
+        child,
+      ],
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     final preferences = PhonePreferencesScope.of(context);
     final value = preferences.value;
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final options = _options;
-    Future<void> save(api.DevicePreferences next) =>
-        _feedback.save(context, preferences, next);
+    Future<void> save(PreferenceEdit edit) =>
+        _feedback.save(context, preferences, edit);
     return PhoneSettingsDetail(
       title: 'Appearance',
       referenceStyle: true,
       topPadding: 16,
       surfaceColor: focusSettingsBackground(context),
       children: [
-        if (value == null && !preferences.loaded)
-          const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+        if (preferences.invalid)
+          PhoneSettingsTile(
+            title: 'Saved phone settings are invalid',
+            trailing: PhoneRowButton(
+              label: 'Reset settings',
+              onPressed: preferences.resetting
+                  ? null
+                  : () async {
+                      final finish = _feedback.begin(context);
+                      if (!await preferences.reset()) {
+                        finish("Couldn't reset phone settings.");
+                      }
+                    },
+            ),
+          )
+        else if (value == null && !preferences.loaded)
+          const LoadingSpinner('Loading'),
         if (value != null) ...[
           PhoneSettingsSection(
             title: 'Color scheme',
@@ -237,7 +142,7 @@ class _AppearancePageState extends State<AppearancePage> {
                         borderRadius: BorderRadius.circular(12),
                         hoverColor: colors.hover,
                         mouseCursor: SystemMouseCursors.click,
-                        onTap: () => save(value.copyWith(theme: theme)),
+                        onTap: () => save((saved) => saved.copyWith(theme: theme)),
                         child: Ink(
                           padding: const EdgeInsets.all(7),
                           decoration: BoxDecoration(
@@ -249,24 +154,34 @@ class _AppearancePageState extends State<AppearancePage> {
                                   : colors.border,
                             ),
                           ),
-                          child: Column(
+                          child: Stack(
                             children: [
-                              SizedBox(
-                                height: 58,
-                                child: _SchemePreview(theme: theme),
+                              Column(
+                                children: [
+                                  SizedBox(
+                                    height: 57.6,
+                                    child: _SchemePreview(theme: theme),
+                                  ),
+                                  const SizedBox(height: 7),
+                                  Text(
+                                    label,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w400,
+                                      height: 1.5,
+                                      color: value.theme == theme
+                                          ? colors.textPrimary
+                                          : colors.textMuted,
+                                    ),
+                                  ),
+                                ],
                               ),
-                              const SizedBox(height: 7),
-                              Text(
-                                label,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w400,
-                                  height: 1.5,
-                                  color: value.theme == theme
-                                      ? colors.textPrimary
-                                      : colors.textMuted,
+                              if (value.theme == theme)
+                                const Positioned(
+                                  right: 0,
+                                  bottom: 1,
+                                  child: _Picked(),
                                 ),
-                              ),
                             ],
                           ),
                         ),
@@ -284,11 +199,11 @@ class _AppearancePageState extends State<AppearancePage> {
             child: Column(
               children: [
                 for (var row = 0; row < 3; row++) ...[
-                  if (row > 0) const SizedBox(height: 11),
+                  if (row > 0) const SizedBox(height: 10.8),
                   Row(
                     children: [
                       for (var col = 0; col < 2; col++) ...[
-                        if (col > 0) const SizedBox(width: 10),
+                        if (col > 0) const SizedBox(width: 10.8),
                         Expanded(
                           child: _PaletteCard(
                             index: row * 2 + col,
@@ -304,211 +219,162 @@ class _AppearancePageState extends State<AppearancePage> {
             ),
           ),
           PhoneSettingsSection(
-            title: 'Colors',
+            title: 'Interface',
             referenceStyle: true,
             child: PhoneSettingsCard(
               children: [
-                _control(
-                  'Accent color',
-                  Wrap(
-                    spacing: 3.5,
-                    runSpacing: 3.5,
-                    children: [
-                      for (final accent in [
-                        null,
-                        0x3b82f6,
-                        0x8b5cf6,
-                        0xec4899,
-                        0xef4444,
-                        0xf59e0b,
-                        0x10b981,
-                      ])
-                        _AccentSwatch(
-                          label: accent == null
-                              ? 'Theme accent'
-                              : 'Accent #${accent.toRadixString(16)}',
-                          selected: value.accent == accent,
-                          color: accent == null
-                              ? paletteAccent(
-                                  dark ? value.themeDark : value.themeLight,
-                                  dark,
-                                )
-                              : Color(0xff000000 | accent),
-                          onPressed: () => save(
-                            value.copyWith(
-                              accent: accent,
-                              clearAccent: accent == null,
-                            ),
-                          ),
-                        ),
-                      _AccentSwatch(
-                        label: 'Custom accent color',
-                        selected:
-                            value.accent != null &&
-                            !const [
-                              0x3b82f6,
-                              0x8b5cf6,
-                              0xec4899,
-                              0xef4444,
-                              0xf59e0b,
-                              0x10b981,
-                            ].contains(value.accent),
-                        color: value.accent == null
-                            ? null
-                            : Color(0xff000000 | value.accent!),
-                        custom: true,
-                        onPressed: () => _customAccent(preferences),
-                      ),
+                if (options != null)
+                  PhoneSettingsDropdown<int>(
+                    key: ValueKey('scale ${value.scale}'),
+                    row: true,
+                    title: 'Size',
+                    initialValue: value.scale,
+                    items: [
+                      for (final scale in {...options.scales, value.scale})
+                        DropdownMenuItem(value: scale, child: Text('$scale%')),
                     ],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(scale: v)),
                   ),
-                  colorRow: true,
+                _control(
+                  'Density',
+                  PhoneSettingsChoices<bool>(
+                    expand: true,
+                    value: value.compact ?? false,
+                    options: const [(false, 'Comfortable'), (true, 'Compact')],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(compact: v)),
+                  ),
                 ),
                 _control(
-                  'Diff colors',
-                  PhoneSettingsChoices<int>(
-                    value: value.diffColors ?? 0,
-                    fontSize: 10.8,
-                    segmentSpacing: 1.8,
-                    groupPadding: 1.8,
-                    letterSpacing: -.063,
+                  'Chat width',
+                  PhoneSettingsChoices<api.PhoneChatWidth>(
+                    expand: true,
+                    value: value.chatWidth,
                     options: const [
-                      (0, 'Default'),
-                      (1, 'Colorblind'),
-                      (2, 'High contrast'),
+                      (api.PhoneChatWidth.reading, 'Reading'),
+                      (api.PhoneChatWidth.wide, 'Wide'),
                     ],
-                    onChanged: (v) => save(value.copyWith(diffColors: v)),
-                  ),
-                  colorRow: true,
-                ),
-              ],
-            ),
-          ),
-          PhoneSettingsSection(
-            title: 'Chat background',
-            child: PhoneSettingsCard(
-              children: [
-                if (value.background != null)
-                  Padding(
-                    padding: const EdgeInsets.all(11),
-                    child: Image.memory(
-                      base64Decode(value.background!.split(',').last),
-                      height: 120,
-                      fit: BoxFit.cover,
-                      opacity: AlwaysStoppedAnimation(
-                        (value.backgroundOpacity ?? 30) / 100,
-                      ),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.all(11),
-                  child: OutlinedButton.icon(
-                    onPressed: () => _image(preferences),
-                    icon: const Icon(Icons.image_outlined, size: 18),
-                    label: Text(
-                      value.background == null
-                          ? 'Choose an image or GIF'
-                          : 'Replace image or GIF',
-                    ),
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(chatWidth: v)),
                   ),
                 ),
-                if (value.background != null) ...[
-                  _control(
-                    'Opacity',
-                    Slider(
-                      min: 10,
-                      max: 100,
-                      divisions: 18,
-                      label: '${value.backgroundOpacity ?? 30}%',
-                      value: (value.backgroundOpacity ?? 30).toDouble(),
-                      onChanged: (v) => save(
-                        preferences.value!.copyWith(
-                          backgroundOpacity: v.round(),
-                        ),
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () =>
-                        save(value.copyWith(clearBackground: true)),
-                    child: const Text('Remove'),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (options != null)
-            PhoneSettingsSection(
-              title: 'Interface',
-              child: PhoneSettingsCard(
-                children: [
-                  _control(
-                    'Interface scale',
-                    PhoneSettingsChoices<int>(
-                      value: value.scale,
-                      options: [
-                        for (final scale in options.scales) (scale, '$scale%'),
-                      ],
-                      onChanged: (v) => save(value.copyWith(scale: v)),
-                    ),
-                  ),
-                  _control(
-                    'Code size',
-                    Row(
-                      children: [
-                        IconButton(
-                          tooltip: 'Decrease code size',
-                          icon: const Icon(Icons.remove, size: 16),
-                          onPressed: value.codeSize > options.codeSizeMin
-                              ? () => save(
-                                  value.copyWith(codeSize: value.codeSize - 1),
-                                )
-                              : null,
-                        ),
-                        Text('${value.codeSize}px'),
-                        IconButton(
-                          tooltip: 'Increase code size',
-                          icon: const Icon(Icons.add, size: 16),
-                          onPressed: value.codeSize < options.codeSizeMax
-                              ? () => save(
-                                  value.copyWith(codeSize: value.codeSize + 1),
-                                )
-                              : null,
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          PhoneSettingsSection(
-            title: 'Reduced motion',
-            child: PhoneSettingsCard(
-              children: [
                 _control(
-                  'Reduced motion',
+                  'Reduce motion',
                   PhoneSettingsChoices<api.PhoneMotion>(
+                    expand: true,
                     value: value.motion,
                     options: const [
                       (api.PhoneMotion.system, 'System'),
                       (api.PhoneMotion.reduced, 'On'),
                       (api.PhoneMotion.full, 'Off'),
                     ],
-                    onChanged: (v) => save(value.copyWith(motion: v)),
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(motion: v)),
                   ),
                 ),
               ],
             ),
           ),
           PhoneSettingsSection(
-            title: 'Density and layout',
+            title: 'Typography',
+            referenceStyle: true,
+            child: PhoneSettingsCard(
+              children: [
+                PhoneSettingsDropdown<api.PhoneCodeFont>(
+                  key: ValueKey('font ${value.codeFont}'),
+                  row: true,
+                  title: 'Code font',
+                  subtitle: 'Code, diffs and the terminal',
+                  initialValue: value.codeFont ?? api.PhoneCodeFont.system,
+                  items: const [
+                    DropdownMenuItem(
+                      value: api.PhoneCodeFont.system,
+                      child: Text('Default'),
+                    ),
+                    DropdownMenuItem(
+                      value: api.PhoneCodeFont.jetBrainsMono,
+                      child: Text('JetBrains Mono'),
+                    ),
+                  ],
+                  onChanged: (v) =>
+                      save((saved) => saved.copyWith(codeFont: v)),
+                ),
+                if (options != null)
+                  PhoneSettingsDropdown<int>(
+                    key: ValueKey('code ${value.codeSize}'),
+                    row: true,
+                    title: 'Code size',
+                    initialValue: value.codeSize,
+                    items: [
+                      for (final size in {
+                        for (
+                          var px = options.codeSizeMin;
+                          px <= options.codeSizeMax;
+                          px++
+                        )
+                          px,
+                        value.codeSize,
+                      })
+                        DropdownMenuItem(value: size, child: Text('$size px')),
+                    ],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(codeSize: v)),
+                  ),
+                SettingsSwitchRow(
+                  title: 'Wrap long lines',
+                  note: 'In code, diffs and file previews',
+                  value: value.codeWrap ?? false,
+                  onChanged: (v) =>
+                      save((saved) => saved.copyWith(codeWrap: v)),
+                ),
+              ],
+            ),
+          ),
+          PhoneSettingsSection(
+            title: 'Tool calls',
+            referenceStyle: true,
             child: PhoneSettingsCard(
               children: [
                 _control(
-                  'Density',
-                  PhoneSettingsChoices<bool>(
-                    value: value.compact ?? false,
-                    options: const [(false, 'Comfortable'), (true, 'Compact')],
-                    onChanged: (v) => save(value.copyWith(compact: v)),
+                  'Show tool calls',
+                  PhoneSettingsChoices<api.PhoneToolCallView>(
+                    expand: true,
+                    value: value.toolCalls,
+                    options: const [
+                      (api.PhoneToolCallView.compressed, 'Compact'),
+                      (api.PhoneToolCallView.minimal, 'Minimal'),
+                      (api.PhoneToolCallView.full, 'Full'),
+                    ],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(toolCalls: v)),
+                  ),
+                ),
+                _control(
+                  'Show thinking',
+                  PhoneSettingsChoices<api.PhoneThinkingView>(
+                    expand: true,
+                    value: value.thinking,
+                    options: const [
+                      (api.PhoneThinkingView.compressed, 'Compact'),
+                      (api.PhoneThinkingView.compact, 'Minimal'),
+                      (api.PhoneThinkingView.full, 'Full'),
+                    ],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(thinking: v)),
+                  ),
+                ),
+                _control(
+                  'Show scripts as',
+                  PhoneSettingsChoices<api.PhoneCodemodeCallView>(
+                    expand: true,
+                    value: value.codemodeCalls,
+                    options: const [
+                      (api.PhoneCodemodeCallView.script, 'Script'),
+                      (api.PhoneCodemodeCallView.tools, 'Tools'),
+                    ],
+                    onChanged: (v) =>
+                        save((saved) => saved.copyWith(codemodeCalls: v)),
                   ),
                 ),
               ],
@@ -520,6 +386,9 @@ class _AppearancePageState extends State<AppearancePage> {
   }
 }
 
+/// A theme's card, after the mock's: the theme's window in light and in
+/// dark. The card picks the theme for both modes; each half picks that mode
+/// only.
 class _PaletteCard extends StatelessWidget {
   const _PaletteCard({
     required this.index,
@@ -528,72 +397,112 @@ class _PaletteCard extends StatelessWidget {
   });
   final int index;
   final api.DevicePreferences value;
-  final ValueChanged<api.DevicePreferences> save;
+  final ValueChanged<PreferenceEdit> save;
+
+  bool _uses(bool dark) =>
+      ((dark ? value.themeDark : value.themeLight) ?? 0) == index;
+
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    return SizedBox(
-      height: 113,
-      child: Ink(
-        decoration: BoxDecoration(
-          color: colors.panel,
-          border: Border.all(color: colors.border),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(12),
-          hoverColor: colors.hover,
-          mouseCursor: SystemMouseCursors.click,
-          onTap: () =>
-              save(value.copyWith(themeLight: index, themeDark: index)),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(11, 13, 11, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    for (final dark in [false, true]) ...[
-                      if (dark) const SizedBox(width: 10),
-                      Semantics(
-                        selected:
-                            (dark ? value.themeDark : value.themeLight) ==
-                                index ||
-                            (dark ? value.themeDark : value.themeLight) ==
-                                    null &&
-                                index == 0,
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: () => save(
-                            dark
-                                ? value.copyWith(themeDark: index)
-                                : value.copyWith(themeLight: index),
-                          ),
-                          child: _Orb(
-                            index: index,
-                            dark: dark,
-                            selected:
-                                ((dark ? value.themeDark : value.themeLight) ??
-                                    0) ==
-                                index,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  paletteNames[index],
-                  style: const TextStyle(
-                    fontSize: 12,
-                    height: 1.5,
-                    fontWeight: FontWeight.w400,
-                  ),
-                ),
-              ],
+    final light = _uses(false), dark = _uses(true);
+    final any = light || dark, both = light && dark;
+    return Semantics(
+      button: true,
+      selected: both,
+      label: 'Use ${paletteNames[index]} for light and dark',
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        hoverColor: colors.hover,
+        mouseCursor: SystemMouseCursors.click,
+        onTap: () =>
+            save((saved) => saved.copyWith(themeLight: index, themeDark: index)),
+        child: Ink(
+          padding: const EdgeInsets.fromLTRB(10.8, 9, 10.8, 9),
+          decoration: BoxDecoration(
+            color: colors.panel,
+            border: Border.all(
+              color: any ? colors.textPrimary : colors.border,
             ),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Stack(
+            children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(7),
+                    child: SizedBox(
+                      height: 57.6,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (final half in [false, true])
+                            Expanded(
+                              child: Semantics(
+                                button: true,
+                                selected: _uses(half),
+                                label:
+                                    'Use ${paletteNames[index]} in '
+                                    '${half ? 'dark' : 'light'} mode',
+                                child: GestureDetector(
+                                  behavior: HitTestBehavior.opaque,
+                                  onTap: () => save(
+                                    (saved) => half
+                                        ? saved.copyWith(themeDark: index)
+                                        : saved.copyWith(themeLight: index),
+                                  ),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      _MiniWindow.theme(index, dark: half),
+                                      if (_uses(half) && !both)
+                                        Positioned(
+                                          top: 4.5,
+                                          left: 4.5,
+                                          child: _ModeMark(
+                                            index: index,
+                                            dark: half,
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 7.2),
+                  Text.rich(
+                    TextSpan(
+                      text: paletteNames[index],
+                      children: [
+                        if (any && !both)
+                          TextSpan(
+                            text: light ? '  Light mode' : '  Dark mode',
+                            style: TextStyle(
+                              color: colors.textMuted,
+                              fontSize: 10.8,
+                              fontWeight: FontWeight.w400,
+                            ),
+                          ),
+                      ],
+                    ),
+                    style: TextStyle(
+                      color: colors.textPrimary,
+                      fontSize: 11.7,
+                      height: 1.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+              if (any)
+                const Positioned(right: 0, bottom: 1, child: _Picked()),
+            ],
           ),
         ),
       ),
@@ -601,74 +510,47 @@ class _PaletteCard extends StatelessWidget {
   }
 }
 
-class _Orb extends StatelessWidget {
-  const _Orb({required this.index, required this.dark, required this.selected});
-  final int index;
-  final bool dark;
-  final bool selected;
+/// The mock's picked mark: a small filled circle with a check.
+class _Picked extends StatelessWidget {
+  const _Picked();
+
   @override
   Widget build(BuildContext context) {
-    final accent = paletteAccent(index, dark);
     final colors = KantoColors.of(context);
-    return Tooltip(
-      message: 'Use ${paletteNames[index]} in ${dark ? 'dark' : 'light'} mode',
-      child: SizedBox(
-        width: 60,
-        height: 60,
-        child: Stack(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(5),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: selected
-                    ? Border.all(color: colors.textPrimary, width: 2)
-                    : null,
-              ),
-              child: Container(
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    center: const Alignment(-.36, -.44),
-                    radius: 1,
-                    colors: dark
-                        ? [
-                            accent,
-                            Color.lerp(accent, const Color(0xff101014), .6)!,
-                            const Color(0xff0c0c10),
-                          ]
-                        : [
-                            Colors.white,
-                            Color.lerp(accent, Colors.white, .78)!,
-                            Color.lerp(accent, Colors.white, .3)!,
-                          ],
-                    stops: dark ? const [0, .55, 1] : const [0, .45, 1],
-                  ),
-                ),
-              ),
-            ),
-            if (selected)
-              Positioned(
-                right: 0,
-                bottom: 0,
-                child: Container(
-                  width: 18,
-                  height: 18,
-                  decoration: BoxDecoration(
-                    color: colors.panel,
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(
-                    dark ? Icons.dark_mode_outlined : Icons.light_mode_outlined,
-                    size: 12,
-                  ),
-                ),
-              ),
-          ],
-        ),
+    return Container(
+      width: 16.2,
+      height: 16.2,
+      decoration: BoxDecoration(
+        color: colors.textPrimary,
+        shape: BoxShape.circle,
       ),
+      alignment: Alignment.center,
+      child: MockIcon('check', size: 10.8, color: colors.canvas),
     );
   }
+}
+
+/// The sun or moon on the one half a theme is used for.
+class _ModeMark extends StatelessWidget {
+  const _ModeMark({required this.index, required this.dark});
+  final int index;
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    width: 16.2,
+    height: 16.2,
+    decoration: BoxDecoration(
+      color: paletteAccent(index, dark),
+      shape: BoxShape.circle,
+    ),
+    alignment: Alignment.center,
+    child: MockIcon(
+      dark ? 'moon' : 'sun',
+      size: 9.9,
+      color: const Color(0xffffffff),
+    ),
+  );
 }
 
 class _SchemePreview extends StatelessWidget {
@@ -676,115 +558,156 @@ class _SchemePreview extends StatelessWidget {
   final api.PhoneTheme theme;
   @override
   Widget build(BuildContext context) {
-    if (theme == api.PhoneTheme.system) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(7),
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            const _SchemePreview(theme: api.PhoneTheme.light),
-            ClipRect(
-              clipper: _DarkHalf(),
-              child: const _SchemePreview(theme: api.PhoneTheme.dark),
-            ),
-          ],
-        ),
-      );
-    }
-    final dark = theme == api.PhoneTheme.dark;
-    final bar = Color(dark ? 0xff3a3d44 : 0xffc6cbd3);
-    Widget line(double width, {Color? color}) => Container(
-      width: width,
-      height: 4,
-      decoration: BoxDecoration(
-        color: color ?? bar,
-        borderRadius: BorderRadius.circular(2),
-      ),
-    );
+    final accent = KantoColors.of(context).textPrimary;
     return ClipRRect(
       borderRadius: BorderRadius.circular(7),
-      child: ColoredBox(
-        color: Color(dark ? 0xff17181b : 0xffffffff),
-        child: Row(
-          children: [
-            Expanded(
-              child: Container(
-                color: Color(dark ? 0xff101114 : 0xffe9ecf1),
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 7),
+      child: theme == api.PhoneTheme.system
+          ? Stack(
+              fit: StackFit.expand,
+              children: [
+                _MiniWindow.scheme(dark: false, accent: accent),
+                ClipRect(
+                  clipper: _DarkHalf(),
+                  child: _MiniWindow.scheme(dark: true, accent: accent),
+                ),
+              ],
+            )
+          : _MiniWindow.scheme(
+              dark: theme == api.PhoneTheme.dark,
+              accent: accent,
+            ),
+    );
+  }
+}
+
+/// The mock's `sk-mini`: a tiny window with a sidebar, a few lines, a
+/// reply bubble and a composer box.
+class _MiniWindow extends StatelessWidget {
+  const _MiniWindow({
+    required this.background,
+    required this.side,
+    required this.line,
+    required this.bar,
+    required this.accent,
+    this.tight = false,
+  });
+
+  /// A colour scheme's window, in the app's fixed light or dark greys.
+  factory _MiniWindow.scheme({required bool dark, required Color accent}) =>
+      _MiniWindow(
+        background: Color(dark ? 0xff17181b : 0xffffffff),
+        side: Color(dark ? 0xff101114 : 0xffe9ecf1),
+        line: Color(dark ? 0xff2c2e33 : 0xffd3d7de),
+        bar: Color(dark ? 0xff3a3d44 : 0xffc6cbd3),
+        accent: accent,
+      );
+
+  /// A theme's window in one mode: its tinted surfaces and its accent.
+  factory _MiniWindow.theme(int index, {required bool dark}) {
+    final line = dark ? .345 : .87;
+    return _MiniWindow(
+      background: paletteSurface(index, dark ? .25 : .995),
+      side: paletteSurface(index, dark ? .185 : .95),
+      line: paletteSurface(index, line),
+      bar: paletteSurface(index, dark ? line + .07 : line - .07),
+      accent: paletteAccent(index, dark),
+      tight: true,
+    );
+  }
+
+  final Color background, side, line, bar, accent;
+
+  /// A theme half is narrower: less padding, a lower box.
+  final bool tight;
+
+  @override
+  Widget build(BuildContext context) {
+    Widget stroke(double widthFactor, {Color? color, double opacity = 1}) =>
+        FractionallySizedBox(
+          widthFactor: widthFactor,
+          child: Container(
+            height: 4.5,
+            decoration: BoxDecoration(
+              color: (color ?? bar).withValues(alpha: opacity),
+              borderRadius: BorderRadius.circular(2.7),
+            ),
+          ),
+        );
+    final pad = tight ? 7.2 : 9.0;
+    final inset = tight ? 5.4 : 7.2;
+    return ColoredBox(
+      color: background,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(
+            flex: 26,
+            child: ColoredBox(
+              color: side,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 5.4, vertical: 7.2),
                 child: Column(
-                  children: [
-                    for (var i = 0; i < 3; i++) ...[
-                      if (i > 0) const SizedBox(height: 4),
-                      Container(
-                        height: 5,
-                        decoration: BoxDecoration(
-                          color: bar,
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ],
-                  ],
+                  spacing: 4.5,
+                  children: [for (var i = 0; i < 3; i++) stroke(1)],
                 ),
               ),
             ),
-            Expanded(
-              flex: 3,
-              child: LayoutBuilder(
-                builder: (context, constraints) => Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 8,
-                  ),
+          ),
+          Expanded(
+            flex: 74,
+            child: Stack(
+              children: [
+                Padding(
+                  padding: EdgeInsets.all(pad),
                   child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 4.5,
                     children: [
                       Align(
                         alignment: Alignment.centerRight,
-                        child: line(
-                          (constraints.maxWidth - 12) * .34,
-                          color: KantoColors.of(
-                            context,
-                          ).textPrimary.withValues(alpha: .7),
-                        ),
+                        child: stroke(.34, color: accent, opacity: .7),
                       ),
-                      const SizedBox(height: 4),
-                      line((constraints.maxWidth - 12) * .7),
-                      const SizedBox(height: 4),
-                      line((constraints.maxWidth - 12) * .45),
-                      const Spacer(),
-                      Container(
-                        height: 16,
-                        padding: const EdgeInsets.symmetric(horizontal: 5),
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: Color(dark ? 0xff2c2e33 : 0xffd3d7de),
-                          ),
-                          borderRadius: BorderRadius.circular(5),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            Flexible(
-                              child: line((constraints.maxWidth - 24) * .4),
-                            ),
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                color: KantoColors.of(context).textPrimary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                          ],
-                        ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: stroke(.7),
+                      ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: stroke(.45),
                       ),
                     ],
                   ),
                 ),
-              ),
+                Positioned(
+                  left: inset,
+                  right: inset,
+                  bottom: inset,
+                  child: Container(
+                    height: tight ? 12.6 : 16.2,
+                    padding: const EdgeInsets.symmetric(horizontal: 4.5),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: line),
+                      borderRadius: BorderRadius.circular(4.5),
+                    ),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Flexible(child: stroke(.4)),
+                        Container(
+                          width: 7.2,
+                          height: 7.2,
+                          decoration: BoxDecoration(
+                            color: accent,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -796,91 +719,4 @@ class _DarkHalf extends CustomClipper<Rect> {
       Rect.fromLTWH(size.width / 2, 0, size.width / 2, size.height);
   @override
   bool shouldReclip(_DarkHalf oldClipper) => false;
-}
-
-class _AccentSwatch extends StatefulWidget {
-  const _AccentSwatch({
-    required this.label,
-    required this.selected,
-    required this.color,
-    required this.onPressed,
-    this.custom = false,
-  });
-  final String label;
-  final bool selected;
-  final Color? color;
-  final VoidCallback onPressed;
-  final bool custom;
-  @override
-  State<_AccentSwatch> createState() => _AccentSwatchState();
-}
-
-class _AccentSwatchState extends State<_AccentSwatch> {
-  bool _hovered = false;
-  @override
-  Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    return Semantics(
-      selected: widget.selected,
-      child: Tooltip(
-        message: widget.label,
-        child: TextButton(
-          onPressed: widget.onPressed,
-          onHover: (hovered) => setState(() => _hovered = hovered),
-          style: TextButton.styleFrom(
-            fixedSize: const Size(44, 44),
-            minimumSize: const Size(44, 44),
-            padding: EdgeInsets.zero,
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-            overlayColor: Colors.transparent,
-            enabledMouseCursor: SystemMouseCursors.click,
-            shape: const CircleBorder(),
-          ),
-          child: AnimatedScale(
-            scale: _hovered ? 1.22 : 1,
-            duration: Duration(
-              milliseconds: phoneSettingsReducedMotion(context) ? 0 : 140,
-            ),
-            curve: const Cubic(.25, .1, .25, 1),
-            child: Container(
-              width: 34,
-              height: 34,
-              padding: const EdgeInsets.all(2),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: widget.selected
-                      ? colors.textPrimary
-                      : Colors.transparent,
-                ),
-              ),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: widget.custom && !widget.selected
-                      ? null
-                      : widget.color,
-                  shape: BoxShape.circle,
-                  gradient: widget.custom && !widget.selected
-                      ? const SweepGradient(
-                          transform: GradientRotation(-math.pi / 2),
-                          colors: [
-                            Color(0xffef4444),
-                            Color(0xfff59e0b),
-                            Color(0xffeab308),
-                            Color(0xff10b981),
-                            Color(0xff3b82f6),
-                            Color(0xff8b5cf6),
-                            Color(0xffec4899),
-                            Color(0xffef4444),
-                          ],
-                        )
-                      : null,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

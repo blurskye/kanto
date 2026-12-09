@@ -4,29 +4,23 @@
 //! It does not own pseudoterminals or supervise shell processes;
 //! `kanto_runtime::execution::terminal` implements those Linux operations.
 #[cfg(feature = "server")]
-use crate::auth::http::{ContinuationAuthority, HttpState, VerifiedDevice};
+use crate::auth::http::{ContinuationAuthority, HttpState};
 use dioxus::prelude::*;
 #[cfg(feature = "server")]
-use dioxus::server::axum::{http::HeaderMap, Extension};
+use dioxus::server::axum::Extension;
 use kanto_contracts::projects::terminal::*;
 #[cfg(feature = "server")]
 use kanto_runtime::identity::Principal;
 
 #[cfg(all(feature = "server", target_os = "linux"))]
-fn authority(
-    state: HttpState,
-    headers: HeaderMap,
-    expected: Principal,
-    device: Option<VerifiedDevice>,
-) -> kanto_runtime::execution::terminal::Authority {
-    let captured = ContinuationAuthority::capture(state, headers, expected, device);
+fn authority(captured: ContinuationAuthority) -> kanto_runtime::execution::terminal::Authority {
     std::sync::Arc::new(move || {
         let captured = captured.clone();
         Box::pin(async move { captured.revalidate().await })
     })
 }
 
-#[post("/api/projects/terminal/start", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/projects/terminal/start", principal: Extension<Principal>, state: Extension<HttpState>, continuation: Extension<ContinuationAuthority>)]
 pub async fn start_terminal(
     request: StartTerminal,
 ) -> Result<TerminalResult<TerminalSnapshot>, ServerFnError> {
@@ -39,8 +33,8 @@ pub async fn start_terminal(
             .terminals
             .start(
                 resources.store.database.clone(),
-                principal.0.clone(),
-                authority(state.0.clone(), headers, principal.0, device.map(|v| v.0)),
+                principal.0,
+                authority(continuation.0),
                 &state.runtime_id,
                 resources.handles.lifecycle.clone(),
                 request,
@@ -49,13 +43,13 @@ pub async fn start_terminal(
     }
     #[cfg(all(feature = "server", not(target_os = "linux")))]
     {
-        let _ = (principal, state, request);
+        let _ = (principal, state, continuation, request);
         Ok(Err(TerminalError::Unavailable))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified terminal ingress")
 }
-#[post("/api/projects/terminal/read", principal: Extension<Principal>, state: Extension<HttpState>)]
+#[post("/api/projects/terminal/read", principal: Extension<Principal>, state: Extension<HttpState>, continuation: Extension<ContinuationAuthority>)]
 pub async fn read_terminal(
     request: ReadTerminal,
 ) -> Result<TerminalResult<TerminalSnapshot>, ServerFnError> {
@@ -71,18 +65,19 @@ pub async fn read_terminal(
                 &principal,
                 &state.runtime_id,
                 request,
+                authority(continuation.0),
             )
             .await)
     }
     #[cfg(all(feature = "server", not(target_os = "linux")))]
     {
-        let _ = (principal, state, request);
+        let _ = (principal, state, continuation, request);
         Ok(Err(TerminalError::Unavailable))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified terminal ingress")
 }
-#[post("/api/projects/terminal/command", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/projects/terminal/command", principal: Extension<Principal>, state: Extension<HttpState>, continuation: Extension<ContinuationAuthority>)]
 pub async fn command_terminal(
     request: TerminalCommand,
 ) -> Result<TerminalResult<TerminalSnapshot>, ServerFnError> {
@@ -98,18 +93,13 @@ pub async fn command_terminal(
                 &principal,
                 &state.runtime_id,
                 request,
-                authority(
-                    state.0.clone(),
-                    headers,
-                    principal.0.clone(),
-                    device.map(|v| v.0),
-                ),
+                authority(continuation.0),
             )
             .await)
     }
     #[cfg(all(feature = "server", not(target_os = "linux")))]
     {
-        let _ = (principal, state, request);
+        let _ = (principal, state, continuation, request);
         Ok(Err(TerminalError::Unavailable))
     }
     #[cfg(not(feature = "server"))]

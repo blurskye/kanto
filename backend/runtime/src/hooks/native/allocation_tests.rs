@@ -1,10 +1,9 @@
 //! Native borrowed-leaf layout probes. No hook action is polled.
 //! The original file/hook/cancellation tests, not these sizes, must prove effects.
 use super::*;
+use crate::accepted_fixture;
 use crate::storage::db::test_support::{self, Fixture};
 use std::mem::size_of_val;
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 
 fn report<F: Future + ?Sized>(label: &str, future: &F) -> usize {
     let bytes = size_of_val(future);

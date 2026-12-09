@@ -19,7 +19,7 @@ pub async fn load_goal(chat_id: i64) -> Result<ChatGoal, ServerFnError> {
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/conversations/goal/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/conversations/goal/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_goal(
     chat_id: i64,
     expected_revision: u64,
@@ -27,17 +27,8 @@ pub async fn save_goal(
 ) -> Result<ChatGoal, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        kanto_runtime::conversations::normalize_goal(value.as_deref()).map_err(|_| {
-            ServerFnError::ServerError {
-                code: 400,
-                message: "A goal must contain 1–8192 bytes of text.".into(),
-                details: None,
-            }
-        })?;
-        let store = crate::resources::store().await.map_err(error)?;
-        crate::conversations::access::authorize_chat(&store.database, &principal, chat_id).await?;
         kanto_runtime::conversations::goals::save_chat_goal(
-            &store.database,
+            &caller,
             chat_id,
             expected_revision,
             value.as_deref(),
@@ -49,19 +40,11 @@ pub async fn save_goal(
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/conversations/goal/create")]
+#[post("/api/conversations/goal/create", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn create_goal(value: String) -> Result<ChatGoal, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        kanto_runtime::conversations::normalize_goal(Some(&value)).map_err(|_| {
-            ServerFnError::ServerError {
-                code: 400,
-                message: "A goal must contain 1–8192 bytes of text.".into(),
-                details: None,
-            }
-        })?;
-        let store = crate::resources::store().await.map_err(error)?;
-        kanto_runtime::conversations::goals::create_chat_goal(&store.database, &value)
+        kanto_runtime::conversations::goals::create_chat_goal(&caller, &value)
             .await
             .map_err(error)
     }
@@ -71,17 +54,28 @@ pub async fn create_goal(value: String) -> Result<ChatGoal, ServerFnError> {
 
 #[cfg(feature = "server")]
 fn error(error: anyhow::Error) -> ServerFnError {
-    if error.is::<kanto_runtime::conversations::GoalConflict>() {
-        ServerFnError::ServerError {
-            code: 409,
-            message: error.to_string(),
-            details: None,
-        }
+    use kanto_runtime::{
+        conversations::{goals::InvalidGoal, ChatUnavailable, GoalConflict},
+        identity::caller::CallerRefusal,
+    };
+
+    let (code, message) = if error.is::<InvalidGoal>() {
+        (400, error.to_string())
+    } else if error.is::<GoalConflict>() {
+        (409, error.to_string())
+    } else if error.is::<ChatUnavailable>() {
+        (404, error.to_string())
+    } else if CallerRefusal::is_invalid(&error) {
+        (403, error.to_string())
     } else {
-        ServerFnError::ServerError {
-            code: 503,
-            message: "Goal storage is unavailable; no change was acknowledged.".into(),
-            details: None,
-        }
+        (
+            503,
+            "Goal storage is unavailable; no change was acknowledged.".into(),
+        )
+    };
+    ServerFnError::ServerError {
+        code,
+        message,
+        details: None,
     }
 }

@@ -3,7 +3,7 @@
 use super::{Connection, Endpoint};
 use kanto_client::{
     connection::{ClientError, ClientSession},
-    identity::IdentityConnection,
+    identity::{valid_paired_principal, IdentityConnection},
 };
 use kanto_contracts::identity::{AuthStatus, SessionBinding};
 use std::rc::Rc;
@@ -41,12 +41,8 @@ pub(crate) async fn verify_paired_owner(
     )?;
     Ok(VerifiedPairedOwner { session })
 }
-fn valid_scope(runtime: &str, principal: &str) -> bool {
-    runtime.len() == 32
-        && runtime.bytes().all(|b| b.is_ascii_hexdigit())
-        && !principal.is_empty()
-        && principal.len() <= 256
-        && !principal.chars().any(char::is_control)
+fn valid_paired_scope(runtime: &str, principal: &str) -> bool {
+    kanto_contracts::identity::valid_runtime_id(runtime) && valid_paired_principal(principal)
 }
 fn verified_paired_status(
     status: &AuthStatus,
@@ -56,7 +52,7 @@ fn verified_paired_status(
     if !status.authenticated || status.setup_required {
         return Err(ClientError::Unauthorized);
     }
-    if !valid_scope(runtime, principal) || status.binding.is_some() {
+    if !valid_paired_scope(runtime, principal) || status.binding.is_some() {
         return Err(ClientError::InvalidResponse);
     }
     if status.runtime_id != runtime || status.principal_id.as_deref() != Some(principal) {
@@ -119,18 +115,19 @@ impl OwnerIdentity {
         }
     }
     pub(crate) fn is_valid(&self) -> bool {
-        valid_scope(&self.runtime_id, &self.principal_id)
-            && match &self.proof {
-                Proof::Cookie(binding) => {
-                    binding.is_valid()
-                        && binding.runtime_id == self.runtime_id
-                        && binding.principal_id == self.principal_id
-                }
-                Proof::Paired(owner) => {
-                    owner.session.context().runtime_id == self.runtime_id
-                        && owner.session.context().principal_id == self.principal_id
-                }
+        match &self.proof {
+            Proof::Cookie(binding) => {
+                binding.is_valid()
+                    && binding.runtime_id == self.runtime_id
+                    && binding.principal_id == self.principal_id
+                    && !self.principal_id.chars().any(char::is_control)
             }
+            Proof::Paired(owner) => {
+                valid_paired_scope(&self.runtime_id, &self.principal_id)
+                    && owner.session.context().runtime_id == self.runtime_id
+                    && owner.session.context().principal_id == self.principal_id
+            }
+        }
     }
     pub(crate) fn matches_status(&self, status: &AuthStatus) -> bool {
         self.is_valid()
@@ -150,7 +147,10 @@ impl OwnerIdentity {
     /// Physical device proof stays in the existing authenticated transport on
     /// EVERY backend request. This additional frontend check prevents exposing
     /// local private contents under a stale/cached paired mount.
-    pub(crate) async fn revalidate(&self, connection: &Connection) -> Result<(), ClientError> {
+    pub(crate) async fn verified_status(
+        &self,
+        connection: &Connection,
+    ) -> Result<AuthStatus, ClientError> {
         if !self.is_valid() {
             return Err(ClientError::StaleContext);
         }
@@ -162,7 +162,7 @@ impl OwnerIdentity {
             .unwrap_or_else(|| connection.endpoint.clone())?;
         let status = endpoint.auth_status().await?;
         if self.matches_status(&status) {
-            Ok(())
+            Ok(status)
         } else {
             Err(ClientError::StaleContext)
         }

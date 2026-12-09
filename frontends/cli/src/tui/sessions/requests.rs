@@ -86,8 +86,10 @@ impl<T, W> RetainedSessions<T, W> {
             return Err(SessionError::ChatAlreadyRetained);
         }
         let state = self.get_mut(owner.tab).unwrap();
-        state.chat_id = chat_id;
-        state.title = format!("Chat {chat_id}");
+        if state.chat_id == 0 {
+            state.chat_id = chat_id;
+            state.title = format!("Chat {chat_id}");
+        }
         Ok(())
     }
 

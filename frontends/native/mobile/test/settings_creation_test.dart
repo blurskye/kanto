@@ -3,6 +3,8 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/chat/pending_sends.dart';
+import 'package:kanto/src/grabber_sheet.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/hook_activity_page.dart';
 import 'package:kanto/src/settings/hook_editor_page.dart';
@@ -10,13 +12,14 @@ import 'package:kanto/src/settings/hooks_page.dart';
 import 'package:kanto/src/settings/skills_page.dart';
 import 'package:kanto/src/settings/extensions_mcp_page.dart';
 import 'package:kanto/src/settings/pools_models_page.dart';
-import 'package:kanto/src/settings/connectors_page.dart';
-import 'package:kanto/src/settings/schedules_page.dart';
-import 'package:kanto/src/settings/schedule_create_page.dart';
+import 'package:kanto/src/settings/scheduled_page.dart';
+import 'package:kanto/src/settings/schedule_editor.dart';
+import 'package:kanto/src/settings/schedule_parts.dart';
 import 'package:kanto/src/settings/phone_settings_detail.dart';
 import 'package:kanto/src/settings/phone_settings_dropdown.dart';
 import 'package:kanto/src/theme.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
 
@@ -102,7 +105,8 @@ class _HookBridge extends FakeBridge {
                 'is_test': true,
                 'event': 'before_success',
                 'state': recorded,
-                'summary': 'Private diagnostic',
+                'summary': 'The hook finished.',
+                'output': 'Private diagnostic',
                 'started_at': 12,
                 'definition_revision': 1,
                 'duration_ms': 20,
@@ -118,6 +122,14 @@ class _HookBridge extends FakeBridge {
     testId = jsonDecode(request)['operation_id'] as String;
     return tested.future;
   }
+}
+
+// Import sits in the Add hook menu, as in the mock.
+Future<void> _openImport(WidgetTester tester) async {
+  await tester.tap(find.text('Add hook'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Import JSON…'));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -145,8 +157,7 @@ void main() {
     expect(bridge.enableCalls, 1);
     expect(find.text('Saved hook'), findsOneWidget);
     expect(tester.widget<Switch>(find.byType(Switch)).value, isTrue);
-    expect(find.text("Couldn't turn the hook off. Try again."), findsOneWidget);
-    expect(find.byType(SnackBar), findsNothing);
+    expect(bannerWith("Couldn't turn the hook off."), findsOneWidget);
     if (autoUpdateGoldenFiles) {
       await expectLater(
         find.byType(MaterialApp),
@@ -160,10 +171,10 @@ void main() {
     tester,
   ) async {
     await pump(tester, HooksPage(bridge: _HookBridge(), machineId: 'desk'));
-    await tester.tap(find.text('Import'));
-    await tester.pumpAndSettle();
+    await _openImport(tester);
     await tester.enterText(find.byType(TextField).last, '{oops');
-    await tester.tap(find.text('Preview definitions'));
+    await tester.pump();
+    await tester.tap(find.text('Preview'));
     await tester.pumpAndSettle();
     expect(find.text('That JSON is not valid.'), findsOneWidget);
     expect(find.text('{oops'), findsOneWidget);
@@ -173,27 +184,24 @@ void main() {
   testWidgets('uncertain hook import cannot be sent twice', (tester) async {
     final bridge = _HookBridge();
     await pump(tester, HooksPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('Import'));
-    await tester.pumpAndSettle();
+    await _openImport(tester);
     await tester.enterText(
       find.byType(TextField).last,
       jsonEncode([newHookDraft(null)]),
     );
-    await tester.tap(find.text('Preview definitions'));
+    await tester.pump();
+    await tester.tap(find.text('Preview'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Import disabled hooks'));
+    await tester.tap(find.text('Import 1'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Back — keep import text'));
+    await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Import'));
-    await tester.pumpAndSettle();
+    await _openImport(tester);
     expect(find.text("Couldn't confirm the import."), findsOneWidget);
     expect(find.textContaining('Private diagnostic'), findsNothing);
     expect(
       tester
-          .widget<FilledButton>(
-            find.widgetWithText(FilledButton, 'Import disabled hooks'),
-          )
+          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Import 1'))
           .onPressed,
       isNull,
     );
@@ -208,40 +216,46 @@ void main() {
       tester,
       HookEditorPage(bridge: bridge, machineId: 'desk', id: 'new'),
     );
-    await tester.tap(find.text('More settings'));
+    await tester.enterText(
+      find.byKey(const ValueKey('Project-relative file path')),
+      'README.md',
+    );
+    await tester.tap(
+      find.widgetWithText(PhoneSettingsDropdown<String>, 'When'),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Before tool'));
+    await tester.pumpAndSettle();
+    final scroll = find.byType(Scrollable).first;
+    final more = find.text('More settings');
+    await tester.scrollUntilVisible(more, 120, scrollable: scroll);
+    await tester.tap(more);
     await tester.pumpAndSettle();
     final order = find.byKey(const ValueKey('Order'));
     final tools = find.byKey(const ValueKey('Tools'));
     final save = find.text('Save hook');
-    await tester.ensureVisible(tools);
+    await tester.scrollUntilVisible(tools, 120, scrollable: scroll);
     await tester.enterText(tools, '[');
-    await tester.scrollUntilVisible(
-      order,
-      120,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.enterText(order, 'many');
-    await tester.scrollUntilVisible(
-      save,
-      120,
-      scrollable: find.byType(Scrollable).first,
-    );
+    await tester.scrollUntilVisible(save, 120, scrollable: scroll);
     await tester.tap(save);
     await tester.pumpAndSettle();
     expect(find.text('Check the fields and try again.'), findsOneWidget);
     expect(bridge.hookSaves, isEmpty);
-    await tester.ensureVisible(tools);
+    await tester.scrollUntilVisible(tools, -120, scrollable: scroll);
     await tester.enterText(tools, '[]');
-    await tester.ensureVisible(save);
+    await tester.scrollUntilVisible(order, 120, scrollable: scroll);
+    await tester.enterText(order, 'many');
+    await tester.scrollUntilVisible(save, 120, scrollable: scroll);
     await tester.tap(save);
     await tester.pumpAndSettle();
     expect(find.text('Check the fields and try again.'), findsOneWidget);
-    await tester.ensureVisible(order);
+    await tester.scrollUntilVisible(order, -120, scrollable: scroll);
     await tester.enterText(order, '4');
-    await tester.ensureVisible(save);
+    await tester.scrollUntilVisible(save, 120, scrollable: scroll);
     await tester.tap(save);
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save the hook. Try again."), findsOneWidget);
+    expect(find.text("Couldn't save the hook."), findsOneWidget);
+    await tester.scrollUntilVisible(order, -120, scrollable: scroll);
     expect(tester.widget<TextField>(order).controller!.text, '4');
     expect(find.textContaining('Private diagnostic'), findsNothing);
   });
@@ -258,18 +272,38 @@ void main() {
         HookEditorPage(bridge: bridge, machineId: 'desk', id: 'new'),
       );
       await tester.tap(
-        find.widgetWithText(DropdownButtonFormField<String>, 'Project'),
+        find.widgetWithText(PhoneSettingsDropdown<String>, 'Project'),
       );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Project two'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('More settings'));
+      await tester.tap(
+        find.widgetWithText(PhoneSettingsDropdown<String>, 'When'),
+      );
       await tester.pumpAndSettle();
+      await tester.tap(find.text('Before tool'));
+      await tester.pumpAndSettle();
+
+      final save = find.text('Save hook');
+      final path = find.byKey(const ValueKey('Project-relative file path'));
+      final scroll = find.byType(Scrollable).first;
+      await tester.scrollUntilVisible(save, 120, scrollable: scroll);
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(find.text('Check the fields and try again.'), findsOneWidget);
+      expect(bridge.hookSaves, isEmpty);
+
+      await tester.scrollUntilVisible(path, -120, scrollable: scroll);
+      await tester.enterText(path, 'README.md');
+      final more = find.text('More settings');
+      await tester.scrollUntilVisible(more, 120, scrollable: scroll);
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+
       final order = find.byKey(const ValueKey('Order'));
       final tools = find.byKey(const ValueKey('Tools'));
-      final save = find.text('Save hook');
       await tester.ensureVisible(tools);
-      await tester.enterText(tools, '["terminal"]');
+      await tester.enterText(tools, '["file_patch"]');
       await tester.scrollUntilVisible(
         order,
         120,
@@ -283,11 +317,52 @@ void main() {
       );
       await tester.tap(save);
       await tester.pumpAndSettle();
-      final expected = newHookDraft(null);
-      expected['filter']['tool_kinds'] = ['terminal'];
-      expected['order'] = 4;
-      expected['action']['check']['directory_id'] = 'p-2';
-      expect(bridge.hookSaves.single['draft'], expected);
+      expect(bridge.hookSaves.single['draft'], {
+        'schema_version': 1,
+        'name': 'New hook',
+        'event': 'before_tool',
+        'scope': {'kind': 'machine'},
+        'filter': {
+          'tool_kinds': ['file_patch'],
+          'file_globs': [],
+          'outcomes': [],
+        },
+        'action': {
+          'kind': 'check',
+          'check': {
+            'kind': 'file_exists',
+            'directory_id': 'p-2',
+            'path': 'README.md',
+          },
+        },
+        'timeout_seconds': 30,
+        'failure_policy': 'required',
+        'order': 4,
+      });
+
+      await tester.scrollUntilVisible(path, -120, scrollable: scroll);
+      await tester.enterText(path, '');
+      final compare = find.text('Read and compare saved hook');
+      await tester.scrollUntilVisible(compare, 120, scrollable: scroll);
+      await tester.tap(compare);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Load theirs'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(path, -120, scrollable: scroll);
+      expect(tester.widget<TextField>(path).controller!.text, 'README.md');
+
+      await tester.enterText(path, '');
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      final saveButton = find.widgetWithText(FilledButton, 'Save hook');
+      await tester.scrollUntilVisible(saveButton, 120, scrollable: scroll);
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(saveButton).onPressed, isNotNull);
+      expect(saveButton.hitTestable(), findsOneWidget);
+      await tester.tap(saveButton);
+      await tester.pumpAndSettle();
+      expect(bridge.hookSaves, hasLength(1));
+      expect(find.text('Check the fields and try again.'), findsOneWidget);
     },
   );
 
@@ -362,10 +437,17 @@ void main() {
     )));
     await tester.tap(find.text('First'));
     await tester.pumpAndSettle();
-    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, 'First')).selected, isTrue);
-    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, 'Second')).selected, isFalse);
-    expect(tester.widget<ListTile>(find.widgetWithText(ListTile, 'Unavailable')).enabled, isFalse);
-    await tester.tap(find.text('Second'));
+    PhoneSheetRow row(String label) =>
+        tester.widget<PhoneSheetRow>(find.widgetWithText(PhoneSheetRow, label));
+    expect(row('First').selected, isTrue);
+    expect(row('Second').selected, isFalse);
+    expect(row('Unavailable').selected, isFalse);
+    expect(row('Unavailable').onTap, isNull);
+    expect(
+      find.byWidgetPredicate((w) => w is PhoneSheetRow && w.selected),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(PhoneSheetRow, 'Second'));
     await tester.pumpAndSettle();
     expect(selected, 'two');
   });
@@ -387,7 +469,7 @@ void main() {
         },
       ]);
     await pump(tester, SkillsPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('Install'));
+    await tester.tap(find.text('Add skill'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('From folder…'));
     await tester.pumpAndSettle();
@@ -402,7 +484,8 @@ void main() {
     expect(bridge.installedSkills, isEmpty);
     await tester.tap(find.text('Preview'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Install globally'));
+    expect(find.text('Has scripts'), findsOneWidget);
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Install'));
     await tester.pumpAndSettle();
     expect(jsonDecode(bridge.installedSkills.single), {
       'source': '/different',
@@ -417,10 +500,12 @@ void main() {
     (tester) async {
       final bridge = FakeBridge()..settingsSaveFails = true;
       await pump(tester, ExtensionsMcpPage(bridge: bridge, machineId: 'desk'));
-      await tester.tap(find.text('+ Add extension'));
+      await tester.tap(find.text('Add extension'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Add instruction bundle'));
+      await tester.tap(find.text('Instruction bundle'));
       await tester.pumpAndSettle();
+      expect(find.text('Add instruction bundle'), findsOneWidget);
+      expect(find.text('Starts off'), findsOneWidget);
       await tester.enterText(find.byType(TextFormField).at(0), 'Review');
       await tester.enterText(find.byType(TextFormField).at(1), '1.2.3');
       await tester.enterText(
@@ -430,7 +515,7 @@ void main() {
       await tester.tap(find.text('Install'));
       await tester.pumpAndSettle();
       expect(
-        find.text("Couldn't save the instructions. Try again."),
+        find.text("Couldn't save the instructions."),
         findsOneWidget,
       );
       expect(find.textContaining('Save failed'), findsNothing);
@@ -452,7 +537,9 @@ void main() {
     (tester) async {
       final bridge = FakeBridge();
       await pump(tester, ExtensionsMcpPage(bridge: bridge, machineId: 'desk'));
-      await tester.tap(find.text('+ Add server'));
+      await tester.tap(find.text('Add server'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('New server'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextFormField).at(0), 'Docs');
       await tester.enterText(
@@ -473,45 +560,111 @@ void main() {
     },
   );
 
-  testWidgets('pool creation saves the configured name and slug', (
+  testWidgets('a new pool routes its accounts under one name', (
     tester,
   ) async {
-    final bridge = FakeBridge();
+    final bridge = FakeBridge()
+      ..poolFormValue = jsonEncode({
+        'draft': {
+          'slug': '',
+          'label': '',
+          'description': '',
+          'paused': false,
+          'members': [],
+          'aliases': [],
+          'strategy': 'quota_aware',
+          'max_alternates': 1,
+          'limits': {
+            'concurrent_operations': 4,
+            'physical_attempts': null,
+            'reserved_tokens': null,
+          },
+          'reset_policy': 'manual_only',
+        },
+        'accounts': [
+          {
+            'provider_id': 'openai',
+            'id': 'acc-1',
+            'label': 'Main',
+            'models': [
+              {'id': 'gpt-5', 'label': 'GPT-5', 'protocol': 'OpenAiResponses'},
+            ],
+            'conversation_models': ['gpt-5'],
+          },
+        ],
+        'routing_strategies': {'quota_aware': 'Most quota left'},
+      });
     await pump(tester, PoolsModelsPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('+ New pool'));
+    expect(find.text('No pools yet'), findsOneWidget);
+    await tester.tap(find.text('Add pool'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextFormField).at(0), 'Main pool');
-    await tester.enterText(find.byType(TextFormField).at(1), 'main');
-    await tester.tap(find.text('Save pool'));
+    expect(find.text('New pool'), findsOneWidget);
+    expect(find.text('No accounts yet'), findsOneWidget);
+    expect(find.text('Pick accounts by'), findsNothing);
+    final add = find.widgetWithText(PhoneSheetAction, 'Add pool');
+    expect(tester.widget<PhoneSheetAction>(add).onPressed, isNull);
+
+    await tester.enterText(find.byType(TextField).first, 'Main pool');
+    await tester.pump();
+    expect(find.text('Chats pick it as main-pool'), findsOneWidget);
+    // Without an account, Add pool says what is missing and saves nothing.
+    await tester.tap(add);
+    await tester.pumpAndSettle();
+    expect(find.text('Add an account.'), findsOneWidget);
+    expect(bridge.savedPools, isEmpty);
+
+    await tester.tap(find.text('Add account'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Main'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('GPT-5'), findsOneWidget);
+    await tester.tap(add);
     await tester.pumpAndSettle();
     final request = jsonDecode(bridge.savedPools.single);
     expect(request['expected_revision'], 0);
-    expect(request['draft']['label'], 'Main pool');
-    expect(request['draft']['slug'], 'main');
+    final draft = request['draft'];
+    expect((draft['label'], draft['slug'], draft['paused']), (
+      'Main pool',
+      'main-pool',
+      false,
+    ));
+    // The machine's routing defaults are kept.
+    expect(draft['limits']['concurrent_operations'], 4);
+    expect(draft['members'], [
+      {
+        'provider_id': 'openai',
+        'account_id': 'acc-1',
+        'enabled': true,
+        'priority': 0,
+        'weight': 1,
+      },
+    ]);
+    final alias = draft['aliases'].single;
+    expect(alias['slug'], 'main-pool');
+    expect(alias['targets'].single['model_id'], 'gpt-5');
+    expect(alias['targets'].single['protocol'], 'OpenAiResponses');
+    expect(find.text('New pool'), findsNothing);
   });
 
-  testWidgets('connector service cards open real protected setup fields', (
-    tester,
-  ) async {
+  testWidgets('leaving a typed pool asks before discarding it', (tester) async {
     final bridge = FakeBridge();
-    await pump(tester, ConnectorsPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('Telegram'));
+    await pump(tester, PoolsModelsPage(bridge: bridge, machineId: 'desk'));
+    await tester.tap(find.text('Add pool'));
     await tester.pumpAndSettle();
-    expect(find.text('Protected bot token'), findsOneWidget);
-    expect(find.text('Kanto bot'), findsOneWidget);
-    expect(find.text('Save connection'), findsOneWidget);
-    final token = find.widgetWithText(TextFormField, 'Protected bot token');
-    expect(tester.widget<TextFormField>(token).builder, isNotNull);
-    expect(
-      find.descendant(
-        of: token,
-        matching: find.byWidgetPredicate(
-          (w) => w is TextField && w.obscureText,
-        ),
-      ),
-      findsOneWidget,
-    );
-    expect(bridge.savedConnectors, isEmpty);
+    await tester.enterText(find.byType(TextField).first, 'Draft pool');
+    await tester.pump();
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard this pool?'), findsOneWidget);
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(find.text('Draft pool'), findsOneWidget);
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(find.text('New pool'), findsNothing);
+    expect(bridge.savedPools, isEmpty);
   });
 
   testWidgets(
@@ -519,37 +672,43 @@ void main() {
     (tester) async {
       await pump(
         tester,
-        SchedulesPage(bridge: FakeBridge(), machineId: 'desk'),
+        ScheduledPage(
+          pendingSends: PendingSends(),
+          bridge: FakeBridge(),
+          machineId: 'desk',
+        ),
       );
       expect(
         find.text('Runs that need confirmation wait for approval.'),
         findsNothing,
       );
       expect(find.text('How schedules run'), findsNothing);
-      await tester.tap(find.text('New schedule'));
+      expect(find.text('Nothing scheduled yet'), findsOneWidget);
+      await tester.tap(find.text('Add schedule').last);
       await tester.pumpAndSettle();
-      expect(find.byType(ScheduleCreatePage), findsOneWidget);
+      expect(find.byType(ScheduleEditor), findsOneWidget);
+      expect(find.text('New schedule'), findsOneWidget);
       expect(find.text('Approval'), findsNothing);
       expect(find.text('Prompt'), findsOneWidget);
-      expect(find.text('Bot identity'), findsOneWidget);
+      expect(find.text('Bot'), findsOneWidget);
       await tester.scrollUntilVisible(
-        find.text('Save schedule'),
+        find.text('Create'),
         500,
         scrollable: find
             .descendant(
-              of: find.byType(ScheduleCreatePage),
+              of: find.byType(ScheduleEditor),
               matching: find.byType(Scrollable),
             )
             .first,
       );
       expect(find.text('Access'), findsOneWidget);
-      expect(find.text('Model attempts'), findsOneWidget);
-      expect(find.text('Save paused'), findsOneWidget);
+      expect(find.text('Model calls'), findsOneWidget);
+      expect(find.text('On'), findsOneWidget);
       final paused = find.descendant(
-        of: find.widgetWithText(ListTile, 'Save paused'),
+        of: find.widgetWithText(ScheduleLine, 'On'),
         matching: find.byType(Switch),
       );
-      expect(tester.widget<Switch>(paused).value, isTrue);
+      expect(tester.widget<Switch>(paused).value, isFalse);
       final pausedTarget = find.ancestor(
         of: paused,
         matching: find.byType(PhoneSettingsSwitch),
@@ -558,9 +717,9 @@ void main() {
       await tester.pump();
       await tester.tap(pausedTarget);
       await tester.pumpAndSettle();
-      expect(tester.widget<Switch>(paused).value, isFalse);
+      expect(tester.widget<Switch>(paused).value, isTrue);
       expect(find.byType(PhoneSettingsDetail), findsOneWidget);
-      await tester.ensureVisible(find.text('Save schedule'));
+      await tester.ensureVisible(find.text('Create'));
       await tester.pumpAndSettle();
       if (autoUpdateGoldenFiles) {
         await expectLater(
@@ -568,33 +727,36 @@ void main() {
           matchesGoldenFile('goldens/capture_schedule_no_approval.png'),
         );
       }
-      final access = find.byType(PhoneSettingsDropdown<api.AccessOption>);
-      await tester.ensureVisible(access);
-      await tester.pump();
-      final selected = find.descendant(
-        of: access,
-        matching: find.text('Workspace write'),
-      );
-      expect(selected, findsOneWidget);
-      await tester.tap(access);
-      await tester.pumpAndSettle();
-      final picker = tester.widget<PhoneSettingsDropdown<api.AccessOption>>(access);
-      expect(picker.items.map((item) => item.value!.choice), api.AccessChoice.values);
-      expect(find.widgetWithText(ListTile, 'Read only'), findsOneWidget);
+      // Access is one radio row per level, Workspace write first chosen.
+      bool on(String title) => tester
+          .widget<ScheduleChoiceRow>(
+            find.widgetWithText(ScheduleChoiceRow, title),
+          )
+          .on;
+      final bridge = FakeBridge();
       expect(
-        tester.widget<ListTile>(find.widgetWithText(ListTile, 'Workspace write')).selected,
-        isTrue,
+        [
+          for (final row in tester.widgetList<ScheduleChoiceRow>(
+            find.byType(ScheduleChoiceRow),
+          ))
+            row.title,
+        ],
+        [for (final option in bridge.accessOptions) option.title],
       );
+      expect(on('Workspace write'), isTrue);
+      final review = find.widgetWithText(ScheduleChoiceRow, 'Auto-review');
+      await tester.ensureVisible(review);
+      await tester.pump();
       if (autoUpdateGoldenFiles) {
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/capture_schedule_access.png'),
         );
       }
-      await tester.tap(find.text('Auto-review'));
+      await tester.tap(review);
       await tester.pumpAndSettle();
-      expect(find.descendant(of: access, matching: find.text('Auto-review')),
-          findsOneWidget);
+      expect(on('Auto-review'), isTrue);
+      expect(on('Workspace write'), isFalse);
     },
   );
 }

@@ -3,7 +3,7 @@
 //! and controls 28px high. Focus changes a field's border only; nothing draws a ring.
 
 use crate::composer::input::TextInput;
-use crate::theme::{px, Theme, RADIUS, RADIUS_PANEL, ROW, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL};
+use crate::theme::{px, Theme, RADIUS, RADIUS_PANEL, ROW, TEXT_BASE, TEXT_SMALL};
 use gpui::{
     div, prelude::*, AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight,
     SharedString, Stateful, Window,
@@ -15,8 +15,8 @@ use std::rc::Rc;
 pub(crate) const CONTROL: f32 = 260.;
 pub(crate) const CONTROL_NARROW: f32 = 120.;
 
-/// A bordered group of settings rows.
-pub(super) fn card(theme: Theme) -> Div {
+/// A bordered group of settings rows, lifted by a 1px shadow.
+pub(crate) fn card(theme: Theme) -> Div {
     div()
         .flex()
         .flex_col()
@@ -24,8 +24,19 @@ pub(super) fn card(theme: Theme) -> Div {
         .border_1()
         .border_color(theme.line)
         .rounded(px(RADIUS_PANEL))
+        .shadow(vec![gpui::BoxShadow {
+            color: gpui::hsla(0., 0., 0., 0.08),
+            offset: gpui::point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+        }])
         .overflow_hidden()
 }
+
+/// A row title: 14px medium on 20px lines.
+pub(crate) const TITLE: f32 = 14.;
+/// A row's second line: 12.5px on 16px lines.
+pub(crate) const META: f32 = 12.5;
 
 /// An empty list: one quiet line of text in a row.
 pub(super) fn empty(text: &str, theme: Theme) -> Div {
@@ -43,14 +54,18 @@ pub(super) fn empty(text: &str, theme: Theme) -> Div {
 pub(super) fn compact_row(title: &str, meta: &str, control: impl IntoElement, theme: Theme) -> Div {
     let mut label = div().flex().flex_col().child(
         div()
-            .text_size(px(TEXT_BASE))
+            .text_size(px(TITLE))
             .line_height(px(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(theme.text)
             .child(title.to_owned()),
     );
     if !meta.is_empty() {
-        label = label.child(note(meta.to_owned(), theme).line_height(px(16.)));
+        label = label.child(
+            note(meta.to_owned(), theme)
+                .text_size(px(META))
+                .line_height(px(16.)),
+        );
     }
     div()
         .min_h(px(if meta.is_empty() { 44. } else { 56. }))
@@ -87,7 +102,7 @@ pub(super) fn compact_section(
         .child(body)
 }
 
-/// A row's leading icon: a bare 16px glyph in the secondary colour.
+/// A row's leading icon: a bare 16px glyph in the secondary colour, in the mock's 16px slot.
 pub(super) fn row_icon(icon: &'static str, theme: Theme) -> Div {
     div()
         .size(px(16.))
@@ -98,14 +113,73 @@ pub(super) fn row_icon(icon: &'static str, theme: Theme) -> Div {
         .child(crate::icons::icon(icon, px(16.), theme.secondary))
 }
 
+/// The leading tile used by the settings kit's model and proxy rows.
+pub(super) fn row_icon_tile(icon: &'static str, theme: Theme) -> Div {
+    div()
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(theme.raised)
+        .child(crate::icons::icon(icon, px(16.), theme.text))
+}
+
 /// The chevron at the end of a row that opens something.
-pub(super) fn chevron(theme: Theme) -> impl IntoElement {
+pub(crate) fn chevron(theme: Theme) -> impl IntoElement {
     crate::icons::icon(crate::icons::KIT_RIGHT, px(15.), theme.muted)
+}
+
+/// A list row that opens its item's page: its icon, title, line, an optional control and the
+/// chevron. The caller adds the click.
+pub(super) fn link_row(
+    id: impl Into<ElementId>,
+    lead: AnyElement,
+    title: impl Into<String>,
+    meta: impl Into<String>,
+    end: Option<AnyElement>,
+    last: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    row(theme, last)
+        .id(id)
+        .cursor_pointer()
+        .hover(move |style| style.bg(theme.hover))
+        .active(move |style| style.bg(theme.hover))
+        .child(lead)
+        .child(row_text(title, meta, theme))
+        .children(end)
+        .child(chevron(theme))
+}
+
+/// The last row of a card, which adds to it.
+pub(super) fn add_row(id: &'static str, label: &'static str, theme: Theme) -> Stateful<Div> {
+    row(theme, true)
+        .id(id)
+        .cursor_pointer()
+        .hover(move |row| row.bg(theme.hover))
+        .text_size(px(TEXT_BASE))
+        .text_color(theme.secondary)
+        .child(
+            div()
+                .size(px(16.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::icons::icon(
+                    crate::icons::KIT_PLUS,
+                    px(15.),
+                    theme.muted,
+                )),
+        )
+        .child(label)
 }
 
 /// The one switch: monochrome, 28 by 16, its track filled with the text colour when on.
 /// The caller owns its click action.
-pub(super) fn switch(id: impl Into<ElementId>, on: bool, theme: Theme) -> Stateful<Div> {
+pub(crate) fn switch(id: impl Into<ElementId>, on: bool, theme: Theme) -> Stateful<Div> {
     #[derive(gpui::IntoElement)]
     struct Thumb {
         id: ElementId,
@@ -130,10 +204,18 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, theme: Theme) -> Statef
                 .left(px(offset))
                 .size(px(12.))
                 .rounded_full()
-                .bg(if self.on {
-                    self.theme.bg
+                .bg(if self.on || light(self.theme) {
+                    gpui::white()
                 } else {
                     self.theme.text
+                })
+                .when(!self.on && light(self.theme), |thumb| {
+                    thumb.shadow(vec![gpui::BoxShadow {
+                        color: gpui::hsla(0., 0., 0., 0.2),
+                        offset: gpui::point(px(0.), px(1.)),
+                        blur_radius: px(2.),
+                        spread_radius: px(0.),
+                    }])
                 })
         }
     }
@@ -147,9 +229,20 @@ pub(super) fn switch(id: impl Into<ElementId>, on: bool, theme: Theme) -> Statef
         .items_center()
         .px(px(2.))
         .rounded_full()
-        .bg(if on { theme.text } else { theme.line_strong })
+        .bg(if on {
+            theme.text
+        } else if light(theme) {
+            theme.text.opacity(0.22)
+        } else {
+            theme.line_strong
+        })
         .cursor_pointer()
         .child(Thumb { id, on, theme })
+}
+
+/// Whether the theme is a light one: light switches and segments draw white thumbs.
+pub(crate) fn light(theme: Theme) -> bool {
+    theme.bg.l >= 0.5
 }
 
 /// The track of a segmented control, 28px high with a hairline inside.
@@ -165,7 +258,11 @@ pub(super) fn segments(theme: Theme) -> Div {
         .border_1()
         .border_color(theme.line)
         .rounded(px(RADIUS))
-        .bg(theme.input)
+        .bg(if light(theme) {
+            theme.row_card
+        } else {
+            theme.input
+        })
 }
 
 /// A dialog's or a detail page's confirm button: filled with the text colour.
@@ -185,6 +282,73 @@ pub(crate) fn primary_button(
     .min_w(px(64.))
     .border_color(theme.text)
     .child(label.to_owned())
+}
+
+/// Keep the idle contents in flow so the spinner never changes the button width.
+pub(crate) fn pending_content(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    pending: bool,
+    ink: gpui::Hsla,
+    theme: Theme,
+) -> Div {
+    div()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .when(pending, |label| label.opacity(0.))
+                .child(content),
+        )
+        .when(pending, |body| {
+            body.child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::motion::spinner(id, ink, theme.motion)),
+            )
+        })
+}
+
+pub(crate) fn primary_action(
+    id: impl Into<ElementId>,
+    label: &str,
+    pending: bool,
+    theme: Theme,
+) -> crate::motion::Feedback {
+    let id = id.into();
+    primary_button(id.clone(), "", theme)
+        .child(pending_content(
+            id,
+            label.to_owned(),
+            pending,
+            theme.bg,
+            theme,
+        ))
+        .when(pending, |button| button.cursor_default())
+}
+
+pub(crate) fn outline_action(
+    id: impl Into<ElementId>,
+    label: &str,
+    pending: bool,
+    theme: Theme,
+) -> crate::motion::Feedback {
+    let id = id.into();
+    outline_button(id.clone(), "", theme)
+        .child(pending_content(
+            id,
+            label.to_owned(),
+            pending,
+            theme.text,
+            theme,
+        ))
+        .when(pending, |button| button.cursor_default())
 }
 
 /// The confirm button while there is nothing to confirm yet: outlined and muted.
@@ -233,8 +397,13 @@ pub(crate) fn footer() -> Div {
         .gap(px(8.))
 }
 
+/// A row without an icon in a card whose other rows have one: its title keeps their column.
+pub(crate) fn icon_column(row: Div) -> Div {
+    row.pl(px(12. + 16. + 12.))
+}
+
 /// The common row surface. The last row has no bottom divider.
-pub(super) fn row(theme: Theme, last: bool) -> Div {
+pub(crate) fn row(theme: Theme, last: bool) -> Div {
     div()
         .flex()
         .flex_row()
@@ -242,13 +411,15 @@ pub(super) fn row(theme: Theme, last: bool) -> Div {
         .gap(px(12.))
         .min_h(px(44.))
         .px(px(12.))
-        .py(px(8.))
+        // The mock's desktop rows: 7px above and below, so a 28px control and the divider
+        // fill the 44px row exactly.
+        .py(px(7.))
         .when(!last, |s| s.border_b_1().border_color(theme.line))
 }
 
 /// A row's title, and its quieter second line when it has one. A second line makes the row
-/// 56px high.
-pub(super) fn row_text(title: impl Into<String>, meta: impl Into<String>, theme: Theme) -> Div {
+/// 56px high with its padding and divider, as the mock's rows.
+pub(crate) fn row_text(title: impl Into<String>, meta: impl Into<String>, theme: Theme) -> Div {
     let meta = meta.into();
     div()
         .flex_1()
@@ -256,14 +427,16 @@ pub(super) fn row_text(title: impl Into<String>, meta: impl Into<String>, theme:
         .flex()
         .flex_col()
         .justify_center()
-        .text_size(px(TEXT_BASE))
+        .text_size(px(TITLE))
         .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme.text)
-        .child(title.into())
+        .child(div().truncate().child(title.into()))
         .when(!meta.is_empty(), |s| {
-            s.min_h(px(40.)).child(
+            s.min_h(px(41.)).child(
                 note(meta, theme)
+                    .truncate()
+                    .text_size(px(META))
                     .line_height(px(16.))
                     .font_weight(FontWeight::NORMAL),
             )
@@ -272,12 +445,17 @@ pub(super) fn row_text(title: impl Into<String>, meta: impl Into<String>, theme:
 
 /// A section's small label over its card.
 pub(super) fn section_title(title: impl Into<SharedString>, theme: Theme) -> Div {
+    let title = title.into();
     div()
-        .text_size(px(TEXT_CAPTION))
-        .line_height(px(16.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.muted)
-        .child(title.into())
+        .debug_selector({
+            let title = title.clone();
+            move || format!("settings-section-{title}")
+        })
+        .text_size(px(TEXT_BASE))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text)
+        .child(title)
 }
 
 /// A titled group that follows another one on the page, 32px below it. Pages built with
@@ -290,10 +468,6 @@ pub(super) fn section(title: &'static str, body: impl IntoElement) -> Div {
 /// A titled block of a page laid out with [`page`], which spaces its blocks itself.
 pub(super) fn group(title: &'static str, body: impl IntoElement) -> Div {
     titled(title, None::<Div>, body)
-}
-
-pub(super) fn preference_section(title: &'static str, body: impl IntoElement) -> Div {
-    section(title, body)
 }
 
 /// A titled group with something on the right of its label, such as a note or an action.
@@ -347,7 +521,7 @@ pub(super) fn fact_row(
         .gap(px(12.))
         .min_h(px(56.))
         .px(px(12.))
-        .py(px(8.))
+        .py(px(7.))
         .border_b_1()
         .border_color(theme.line)
         .child(row_text(title, note, theme))
@@ -361,6 +535,30 @@ pub(crate) fn outline_button(
     theme: Theme,
 ) -> crate::motion::Feedback {
     button(id, label, theme)
+}
+
+/// A quiet 28px X that removes the row it ends, such as a grant or a memory.
+pub(crate) fn remove_button(id: impl Into<ElementId>, theme: Theme) -> crate::motion::Feedback {
+    crate::motion::feedback(
+        div()
+            .id(id)
+            .size(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer(),
+        gpui::transparent_black(),
+        theme.hover,
+        theme.hover,
+        theme.motion,
+    )
+    .focus_outline(theme.secondary)
+    .focus_outline_style(1., 2., 6.)
+    .colored_child(theme.muted, theme.text, theme.text, move |ink| {
+        crate::icons::icon(crate::icons::KIT_X, px(14.), ink).into_any_element()
+    })
 }
 
 /// An outlined button with a leading 14px icon, such as "Add keybinding".
@@ -392,13 +590,18 @@ pub(super) fn add_button(
     let base = bare_button(id, theme)
         .gap(px(6.))
         .when(!enabled, |button| button.opacity(0.45).cursor_default());
+    let label = label.to_owned();
     button_feedback(base, enabled, theme)
         .child(crate::icons::icon(
             crate::icons::KIT_PLUS,
             px(14.),
             theme.text,
         ))
-        .child(label.to_owned())
+        .child(
+            div()
+                .child(label.clone())
+                .debug_selector(move || label.clone()),
+        )
 }
 
 fn button(id: impl Into<ElementId>, label: &str, theme: Theme) -> crate::motion::Feedback {
@@ -486,12 +689,29 @@ pub(super) fn segment_base(
         .justify_center()
         .rounded(px(4.))
         .border_1()
-        .border_color(if selected {
+        .border_color(if selected && !light(theme) {
             theme.line_strong
         } else {
             gpui::transparent_black()
         })
-        .when(selected, |s| s.bg(theme.raised))
+        .when(selected && !light(theme), |s| s.bg(theme.raised))
+        // In light, the chosen one is a white thumb with a soft shadow and a faint ring.
+        .when(selected && light(theme), |s| {
+            s.bg(gpui::white()).shadow(vec![
+                gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.14),
+                    offset: gpui::point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                },
+                gpui::BoxShadow {
+                    color: gpui::hsla(0., 0., 0., 0.06),
+                    offset: gpui::point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(1.),
+                },
+            ])
+        })
         .text_size(px(TEXT_SMALL))
         .text_color(if selected {
             theme.text
@@ -575,8 +795,32 @@ pub(super) fn select<T: 'static>(
     choose: impl Fn(&mut T, usize, &mut Context<T>) + 'static,
 ) -> AnyElement {
     select_with_hint(
-        id, width, options, selected, open, disabled, "", None, theme, cx, toggle, choose,
+        id,
+        width,
+        options,
+        selected,
+        open,
+        disabled,
+        "",
+        None,
+        SelectMenu::Floating,
+        theme,
+        cx,
+        toggle,
+        choose,
     )
+}
+
+pub(super) enum SelectMenu {
+    Floating,
+    /// A row's fixed-width control, as the mock's 260 px `.sk-control`: the pill is `width`
+    /// wide with its chevron at the end.
+    Control,
+    /// A settings dialog is already deferred; GPUI cannot defer its children again.
+    Inline,
+    /// A dialog row's picker: the row's grey pill, as wide as its value up to `width`, with
+    /// its list in place under it, as `Inline`.
+    InlinePill,
 }
 
 /// A picker can keep one saved, unselectable value and show a muted empty label.
@@ -590,6 +834,7 @@ pub(super) fn select_with_hint<T: 'static>(
     disabled: bool,
     placeholder: &str,
     unavailable: Option<usize>,
+    presentation: SelectMenu,
     theme: Theme,
     cx: &mut Context<T>,
     toggle: impl Fn(&mut T, bool, &mut Context<T>) + Copy + 'static,
@@ -605,22 +850,50 @@ pub(super) fn select_with_hint<T: 'static>(
     } else {
         gpui::transparent_black()
     };
-    let hover = if disabled { normal } else { theme.hover };
+    // In a row the picker is a compact grey pill as wide as its value; in a dialog's form it is
+    // a bordered field at `width`.
+    let field = matches!(presentation, SelectMenu::Inline);
+    let control = matches!(presentation, SelectMenu::Control);
+    let pill = theme.text.opacity(0.045);
+    let normal = if field {
+        normal
+    } else if open {
+        theme.text.opacity(0.08)
+    } else {
+        pill
+    };
+    let hover = if disabled {
+        normal
+    } else if field {
+        theme.hover
+    } else {
+        theme.text.opacity(0.08)
+    };
     let trigger = crate::motion::feedback(
         div()
             .id(id)
-            .w(px(width))
-            .h(px(ROW))
+            .when(field, |s| {
+                s.w(px(width))
+                    .h(px(36.))
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(theme.line_strong)
+            })
+            .when(!field, |s| {
+                s.flex_none()
+                    .when(control, |s| s.w(px(width)).justify_between())
+                    .when(!control, |s| s.max_w(px(width)))
+                    .h(px(ROW))
+                    .gap(px(6.))
+                    .rounded(px(7.))
+            })
             .pl(px(10.))
             .pr(px(8.))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(theme.line_strong)
             .text_size(px(TEXT_BASE))
             .text_color(theme.text)
             .when(disabled, |s| {
@@ -672,10 +945,8 @@ pub(super) fn select_with_hint<T: 'static>(
             let mut item = crate::dropdown::row((id, index), theme)
                 .child(crate::dropdown::label(label.clone(), None, theme))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if unavailable != Some(index) {
-                        toggle(this, false, cx);
-                        choose(this, index, cx);
-                    }
+                    toggle(this, false, cx);
+                    choose(this, index, cx);
                 }));
             if selected == Some(index) {
                 item = item.child(crate::dropdown::row_check(theme));
@@ -684,13 +955,28 @@ pub(super) fn select_with_hint<T: 'static>(
         }
         menu.into_any_element()
     });
-    crate::dropdown::floating(
-        trigger,
-        menu,
-        crate::dropdown::Placement::Below { end: true },
-        px(4.),
-        cx.listener(move |this, _, _, cx| toggle(this, false, cx)),
-    )
+    let pill = matches!(presentation, SelectMenu::InlinePill);
+    match presentation {
+        SelectMenu::Floating | SelectMenu::Control => crate::dropdown::floating(
+            trigger,
+            menu,
+            crate::dropdown::Placement::Below { end: true },
+            px(4.),
+            cx.listener(move |this, _, _, cx| toggle(this, false, cx)),
+        ),
+        SelectMenu::Inline | SelectMenu::InlinePill => div()
+            .id((id, 0_u32))
+            .flex()
+            .flex_col()
+            .when(pill, |root| root.items_end())
+            .gap(px(4.))
+            .child(trigger)
+            .when_some(menu, |root, menu| {
+                root.child(menu)
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| toggle(this, false, cx)))
+            })
+            .into_any_element(),
+    }
 }
 
 #[cfg(test)]
@@ -731,10 +1017,10 @@ mod select_tests {
     }
 }
 
-/// A single-line field: 28px high in a hairline border, the text at the base size.
+/// A single-line field: 36px high in a hairline border, the text at the base size.
 pub(crate) fn input_box(input: Entity<TextInput>, theme: Theme) -> Div {
     div()
-        .h(px(ROW))
+        .h(px(36.))
         .px(px(10.))
         .flex()
         .items_center()
@@ -744,6 +1030,27 @@ pub(crate) fn input_box(input: Entity<TextInput>, theme: Theme) -> Div {
         .rounded(px(RADIUS))
         .text_size(px(TEXT_BASE))
         .child(input)
+}
+
+/// A settings search: a 32px box with the search icon before the text, like the mock's SearchField.
+pub(crate) fn search_box(input: Entity<TextInput>, theme: Theme) -> Div {
+    div()
+        .h(px(32.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(theme.line_strong)
+        .rounded(px(RADIUS))
+        .text_size(px(TEXT_BASE))
+        .child(crate::icons::icon(
+            crate::icons::KIT_SEARCH,
+            px(14.),
+            theme.muted,
+        ))
+        .child(div().flex_1().min_w_0().child(input))
 }
 
 /// A taller field for longer text. The text component fills the box, so a click anywhere in it
@@ -773,6 +1080,16 @@ pub(super) fn change_failure(error: ClientError) -> String {
         ClientError::InvalidRequest => "the change was not accepted".to_owned(),
         other => other.to_string(),
     }
+}
+
+/// The label above a Field: 13px medium in the muted colour, 6px over its input.
+pub(crate) fn field_label(label: impl Into<SharedString>, theme: Theme) -> Div {
+    div()
+        .text_size(px(TEXT_BASE))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.muted)
+        .child(label.into())
 }
 
 /// A line of small text in the muted colour.
@@ -838,7 +1155,7 @@ impl ShortcutFeedback {
     }
     pub(super) fn disabled(mut self) -> Self {
         self.hover = self.normal;
-        self.element = self.element.cursor_default();
+        self.element = self.element.tab_stop(false).cursor_default();
         self
     }
 }

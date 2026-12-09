@@ -17,21 +17,32 @@ use kanto_contracts::{
     providers::accounts::ProviderAccountView,
     runs::{AgentEvent, SequencedAgentEvent},
 };
-use kanto_frontend_shared::conversations::run_projection::RunProjection;
+use kanto_frontend_shared::conversations::run_projection::{RunProjection, ToolCall, ToolStatus};
 use kanto_frontend_shared::presentation::runtime_selection::ready_account;
 
 pub(super) fn session() -> Session {
+    let session = unread_session("test-runtime");
+    // The remembered access counts as read (failed: the default stands in), so these chats
+    // send at once. A test of the first-send hold uses `unread_session`.
+    super::access_memory::loaded(&session.last_chat_key(), None);
+    session
+}
+
+/// A session on its own machine key, whose remembered access hasn't been read.
+pub(super) fn unread_session(runtime_id: &str) -> Session {
     let origin = "http://localhost:9";
     Session {
+        machine: None,
         connection: HttpConnection::new(origin, "test-session-token")
             .expect("the loopback test origin is accepted")
             .into(),
-        runtime_id: "test-runtime".to_owned(),
+        runtime_id: runtime_id.to_owned(),
     }
 }
 
 pub(super) fn opening_entry(id: i64) -> TranscriptEntry {
     TranscriptEntry {
+        signed_out: None,
         message: serde_json::from_value(serde_json::json!({
             "chat_id": 7, "id": id, "role": "assistant", "content": "Reply"
         }))
@@ -45,24 +56,22 @@ pub(super) fn opening_entry(id: i64) -> TranscriptEntry {
 }
 
 #[tokio::test]
-async fn failed_seen_read_still_loads_the_chat_without_a_divider() {
-    let (page, seen) = opening_page(
-        7,
-        i64::MAX,
-        false,
-        Err(ClientError::InvalidResponse),
-        |request| {
-            assert_eq!(request.before, None, "do not scan for an unknown mark");
-            std::future::ready(Ok(TranscriptPage {
-                project: None,
-                entries: vec![opening_entry(42)],
-                next_before: Some(42),
-            }))
-        },
-    )
+async fn absent_seen_mark_loads_the_chat_without_a_divider() {
+    let page = opening_page(7, i64::MAX, false, |request| {
+        assert_eq!(request.before, None, "do not scan for an unknown mark");
+        std::future::ready(Ok(TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
+            project: None,
+            seen_through: None,
+            entries: vec![opening_entry(42)],
+            next_before: Some(42),
+        }))
+    })
     .await
     .unwrap();
-    let (rows, divider) = opening_rows(&page.entries, seen);
+    let (rows, divider, _, _) = opening_rows(&page.entries, page.seen_through);
     assert!(matches!(&rows[..], [Row::Assistant { id: Some(42), .. }]));
     assert_eq!(divider, None);
 }
@@ -70,7 +79,7 @@ async fn failed_seen_read_still_loads_the_chat_without_a_divider() {
 #[tokio::test]
 async fn older_seen_mark_caps_the_open_and_shows_the_divider_at_the_top() {
     let tail = MAX_OPEN_ENTRIES as i64 + 100;
-    let (mut page, seen) = opening_page(7, tail, false, Ok(Some(1)), |request| {
+    let mut page = opening_page(7, tail, false, |request| {
         let end = request.before.unwrap_or(tail + 1);
         let start = end - i64::from(request.limit);
         assert!(
@@ -78,7 +87,11 @@ async fn older_seen_mark_caps_the_open_and_shows_the_divider_at_the_top() {
             "the eager read must stop before reaching the mark"
         );
         std::future::ready(Ok(TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: request.before.is_none().then_some(1),
             entries: (start..end).map(opening_entry).collect(),
             next_before: Some(start),
         }))
@@ -88,7 +101,33 @@ async fn older_seen_mark_caps_the_open_and_shows_the_divider_at_the_top() {
     assert_eq!(page.entries.len(), MAX_OPEN_ENTRIES);
     assert_eq!(page.next_before, Some(101), "older history stays available");
     page.entries.sort_by_key(|entry| entry.message.id);
-    assert_eq!(opening_rows(&page.entries, seen).1, Some(0));
+    assert_eq!(opening_rows(&page.entries, page.seen_through).1, Some(0));
+}
+
+#[gpui::test]
+fn composer_names_the_bot_and_distinguishes_its_project_copy(cx: &mut TestAppContext) {
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, _| {
+        assert_eq!(chat.composer_recipient(), None);
+        assert_eq!(chat.composer_bot_place(), None);
+
+        chat.chat_id = Some(7);
+        chat.started_by = Some("Scout".into());
+        chat.project_name = Some("Research lab".into());
+        assert_eq!(chat.composer_recipient(), Some("Scout"));
+        assert_eq!(
+            chat.composer_bot_place().as_deref(),
+            Some("Research lab, Scout\u{2019}s copy")
+        );
+        chat.project_made_by = chat.started_by.clone();
+        assert_eq!(chat.composer_bot_place().as_deref(), Some("Research lab"));
+
+        chat.bot_ids = vec!["lead".into()];
+        chat.lead_bot_name = Some("Sage".into());
+        assert_eq!(chat.composer_recipient(), Some("Sage"));
+        assert_eq!(chat.composer_bot_place(), None);
+    });
 }
 
 #[gpui::test]
@@ -106,7 +145,7 @@ fn failed_history_reads_keep_rows_cursor_and_position(cx: &mut TestAppContext) {
         chat.older = Some(8);
         let position = chat.list.logical_scroll_top();
         chat.load(7, cx);
-        chat.on_loaded(Err("raw history failure".into()), cx);
+        chat.on_loaded(Err(ClientError::Rejected(404)), None, cx);
         chat.on_older(Err("raw page failure".into()), cx);
         assert_eq!(
             chat.rows,
@@ -121,27 +160,123 @@ fn failed_history_reads_keep_rows_cursor_and_position(cx: &mut TestAppContext) {
             chat.list.logical_scroll_top().offset_in_item,
             position.offset_in_item
         );
-        assert!(chat.notice.is_none());
+        assert!(chat.load_failed && crate::toast::shown(cx).is_none());
     });
 }
 
 #[gpui::test]
-fn failed_catalog_reads_keep_choices_without_a_notice(cx: &mut TestAppContext) {
+fn failed_catalog_refresh_keeps_last_choices_without_a_chat_notice(cx: &mut TestAppContext) {
+    use std::collections::BTreeMap;
+
+    network(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
-        chat.runtime = Some(choice());
-        chat.model_list = Some(vec![super::ModelChoice {
+        let provider = Some("opencode-zen");
+        let account = Some("account".to_owned());
+        let model = super::ModelChoice {
+            speeds: Vec::new(),
             id: "model".into(),
             label: "Model".into(),
             selection: None,
             notice: None,
-            efforts: vec![],
-        }]);
+            account_label: None,
+            stale: false,
+            context_window: None,
+            efforts: vec![super::Choice {
+                id: "High".into(),
+                label: "High".into(),
+            }],
+        };
+        chat.on_models(
+            provider,
+            Ok(BTreeMap::from([(account.clone(), Ok(vec![model]))])),
+            cx,
+        );
+        chat.load_models(cx);
+        assert_eq!(chat.model_catalog, super::ModelCatalogStatus::Loading);
+        assert!(!chat.models().next().unwrap().stale);
+
+        for source in chat.tasks.models.keys().copied().collect::<Vec<_>>() {
+            let batch = if source == provider {
+                BTreeMap::from([(account.clone(), Err(ClientError::Offline))])
+            } else {
+                BTreeMap::new()
+            };
+            chat.on_models(source, Ok(batch), cx);
+        }
         chat.agents = Some(vec![]);
-        chat.on_models(Err("raw catalog failure".into()), cx);
         chat.on_agents(Err("raw agent failure".into()), cx);
-        assert_eq!(chat.model_list.as_ref().unwrap()[0].label, "Model");
-        assert!(chat.agents.is_some() && chat.notice.is_none());
+        let model = chat.models().next().unwrap();
+        assert_eq!(model.label, "Model");
+        assert_eq!(model.efforts[0].id, "High");
+        assert!(model.stale);
+        assert_eq!(chat.model_catalog, super::ModelCatalogStatus::Incomplete);
+        assert!(chat.agents.is_some() && crate::toast::shown(cx).is_none());
+
+        chat.on_models(provider, Ok(BTreeMap::from([(account, Ok(vec![]))])), cx);
+        assert!(chat.models().next().is_none());
+        assert_eq!(chat.model_catalog, super::ModelCatalogStatus::Ready);
+    });
+}
+
+#[gpui::test]
+fn a_stored_default_reads_the_catalog_so_the_pill_names_the_model(cx: &mut TestAppContext) {
+    use kanto_contracts::{
+        conversations::sessions::DefaultRuntimeSelection,
+        providers::{catalog::ModelProtocol, pools::ModelSelection},
+    };
+    use std::collections::BTreeMap;
+
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        let selection = ModelSelection::Direct {
+            provider_id: "claude".into(),
+            account_id: "account".into(),
+            model_id: "claude-haiku-5-5".into(),
+            protocol: ModelProtocol::ClaudeAgentSdk,
+        };
+        // What a new chat gets from a stored default: the model's id and no catalog.
+        chat.runtime = super::runtime_choice(
+            None,
+            Some(DefaultRuntimeSelection {
+                agent_id: "coding".into(),
+                provider_id: "claude".into(),
+                model_id: "claude-haiku-5-5".into(),
+                thinking_variant: Default::default(),
+                model_selection: Some(selection.clone()),
+            }),
+        )
+        .0;
+        assert_eq!(
+            chat.runtime.as_ref().unwrap().model_label,
+            "claude-haiku-5-5"
+        );
+        chat.load_default_models(Vec::new(), cx);
+        assert!(
+            chat.tasks.models.contains_key(&Some("claude")),
+            "the catalog is read"
+        );
+        let haiku = super::ModelChoice {
+            speeds: Vec::new(),
+            id: "claude-haiku-5-5".into(),
+            label: "Haiku".into(),
+            selection: Some(selection),
+            notice: None,
+            account_label: None,
+            stale: false,
+            context_window: None,
+            efforts: vec![],
+        };
+        chat.on_models(
+            Some("claude"),
+            Ok(BTreeMap::from([(
+                Some("account".to_owned()),
+                Ok(vec![haiku]),
+            )])),
+            cx,
+        );
+        assert_eq!(chat.runtime.as_ref().unwrap().model_label, "Haiku");
     });
 }
 
@@ -167,7 +302,7 @@ fn interactive_throttle_counts_down_on_the_live_line(cx: &mut TestAppContext) {
         let retry = chat.run.as_ref().unwrap().retry.as_ref().unwrap();
         assert!(retry
             .label(std::time::Instant::now())
-            .starts_with("Rate limited · retrying in "));
+            .starts_with("Retrying"));
         chat.apply_events(
             0,
             vec![event(
@@ -206,15 +341,38 @@ fn live_and_reloaded_failures_show_one_action_line(cx: &mut TestAppContext) {
                     stop: None,
                     user_started: true,
                 })], cx);
-            assert_eq!(chat.rows, vec![Row::Failed]);
+            assert_eq!(chat.rows, vec![Row::Failed(None)]);
             let entry = serde_json::from_value::<kanto_contracts::conversations::transcript::TranscriptEntry>(
                 serde_json::json!({
                     "message": { "id": 9, "chat_id": 7, "role": "error", "content": "raw stored failure" },
                     "content_chars": 18, "tool_call_id": null, "presentation_deferred": false
                 })).unwrap();
-            assert_eq!(super::rows_from_stored(&[entry.clone(), entry]), chat.rows);
+            assert_eq!(
+                super::rows::rows_from_stored(&[entry.clone(), entry.clone()]),
+                chat.rows
+            );
+            let mut continuation = entry.clone();
+            continuation.message.id += 1;
+            assert_eq!(
+                super::rows::rows_from_stored(&[entry, continuation]),
+                vec![Row::Failed(None), Row::Failed(None)]
+            );
         });
     }
+    let chat = following_a_run(cx);
+    chat.update(cx, |chat, cx| {
+        chat.apply_events(
+            0,
+            vec![event(
+                1,
+                AgentEvent::RunCancelled {
+                    message: "Run cancelled.".into(),
+                },
+            )],
+            cx,
+        );
+        assert_eq!(chat.rows, vec![Row::Notice("Stopped.".into())]);
+    });
 }
 
 #[gpui::test]
@@ -250,10 +408,18 @@ fn failed_tool_is_pinned_and_keeps_its_complete_output(cx: &mut TestAppContext) 
     });
 }
 
-fn network(cx: &mut TestAppContext) {
+pub(super) fn network(cx: &mut TestAppContext) {
     static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
         std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
     cx.update(|cx| cx.set_global(crate::net::Runtime(RUNTIME.handle().clone())));
+    toasts(cx);
+}
+
+/// The window's toast, which the chat's one-line problems go to.
+pub(super) fn toasts(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::toast::install(cx);
+    });
 }
 
 fn choice() -> super::RuntimeChoice {
@@ -311,11 +477,12 @@ fn saved_chat_and_default_keep_exact_account_and_pool_selections() {
 }
 
 #[test]
-fn model_choices_keep_exact_pins_without_catalog_captions() {
+fn model_choices_keep_exact_pins_and_only_the_plain_sdk_caption() {
     use kanto_contracts::providers::{
         catalog::*, operations::ProviderOperation, pools::ModelSelection,
     };
     let model = CatalogModelView {
+        family: None,
         id: "model".into(),
         label: "Model".into(),
         protocol: ModelProtocol::OpenAiResponses,
@@ -327,7 +494,10 @@ fn model_choices_keep_exact_pins_without_catalog_captions() {
         cached_at: 0,
     };
     let choices = super::model_choices("custom", "second-account", &[model.clone()]);
-    assert!(choices[0].notice.is_none());
+    assert_eq!(
+        choices[0].notice.as_deref(),
+        Some("Some limits are set by the provider.")
+    );
     let mut unknown = model;
     unknown.selection_notice = Some("Private transport details".into());
     assert!(
@@ -359,14 +529,38 @@ fn switching_provider_keeps_the_models_exact_account(cx: &mut TestAppContext) {
             model_id: "model".into(),
             protocol: ModelProtocol::OpenAiResponses,
         };
-        chat.model_list = Some(vec![super::ModelChoice {
+        let first = ModelSelection::Direct {
+            provider_id: "custom".into(),
+            account_id: "first-account".into(),
+            model_id: "model".into(),
+            protocol: ModelProtocol::OpenAiResponses,
+        };
+        let model = |selection, account: &str| super::ModelChoice {
+            speeds: Vec::new(),
             id: "model".into(),
             label: "Other model".into(),
-            selection: Some(selection.clone()),
+            selection: Some(selection),
             notice: None,
+            account_label: Some(account.to_owned()),
+            stale: false,
+            context_window: None,
             efforts: vec![],
-        }]);
-        chat.set_model("custom/model".into(), cx);
+        };
+        chat.on_models(
+            Some("custom"),
+            Ok(std::collections::BTreeMap::from([
+                (
+                    Some("first-account".into()),
+                    Ok(vec![model(first, "First")]),
+                ),
+                (
+                    Some("second-account".into()),
+                    Ok(vec![model(selection.clone(), "Second")]),
+                ),
+            ])),
+            cx,
+        );
+        chat.set_model(selection.clone(), cx);
         let runtime = chat.runtime.as_ref().unwrap();
         assert_eq!(runtime.provider_id, "custom");
         assert_eq!(runtime.model_id, "model");
@@ -375,30 +569,37 @@ fn switching_provider_keeps_the_models_exact_account(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn first_send_failure_restores_exact_multiline_text(cx: &mut TestAppContext) {
+fn first_send_failure_keeps_exact_multiline_text(cx: &mut TestAppContext) {
     network(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
         chat.runtime = Some(choice());
         chat.composer
             .update(cx, |composer, cx| composer.set_text("first\n日本語\n", cx));
+        chat.drafts.insert(
+            0,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
         chat.send(cx);
-        assert_eq!(chat.composer.read(cx).text(cx), "");
-        chat.on_created(
+        assert!(chat.drafts[&0].sending);
+        assert_eq!(chat.composer.read(cx).text(cx), "first\n日本語\n");
+        chat.on_sent(
             chat.epoch,
+            0,
             "first\n日本語\n".into(),
-            choice(),
-            Err("offline".into()),
+            vec![],
+            Err(ClientError::Offline),
             cx,
         );
         assert_eq!(chat.composer.read(cx).text(cx), "first\n日本語\n");
         assert_eq!(chat.drafts[&0].text, "first\n日本語\n");
         assert_eq!(
-            chat.notice.as_deref(),
-            Some("Couldn't send the message. Try again.")
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't send the message.")
         );
-        chat.on_edited(cx);
-        assert!(chat.notice.is_none());
     });
 }
 
@@ -410,11 +611,43 @@ fn first_send_transfers_newer_typing_without_consuming_it(cx: &mut TestAppContex
         chat.runtime = Some(choice());
         chat.composer
             .update(cx, |composer, cx| composer.set_text("first\nmessage", cx));
+        chat.drafts.insert(
+            0,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
         chat.send(cx);
         chat.composer
             .update(cx, |composer, cx| composer.set_text("next\nmessage\n", cx));
         chat.on_edited(cx);
-        chat.on_created(chat.epoch, "first\nmessage".into(), choice(), Ok(7), cx);
+        use kanto_contracts::runs::submissions::*;
+        chat.on_sent(
+            chat.epoch,
+            0,
+            "first\nmessage".into(),
+            vec![],
+            Ok(ComposerSubmissionReceipt {
+                reference: ComposerSubmissionReference {
+                    runtime_id: chat.session.runtime_id.clone(),
+                    nonce: "desktop-test-receipt".into(),
+                },
+                run: kanto_contracts::runs::StartedAgentRun {
+                    chat_id: 7,
+                    run_id: "run-1".into(),
+                    title: "First message".into(),
+                },
+                user_message_id: 1,
+                accepted_at: 1,
+                draft: ComposerDraftDisposition::Consumed {
+                    chat_id: 0,
+                    submitted_revision: 1,
+                    resulting_revision: 2,
+                },
+            }),
+            cx,
+        );
         chat.apply_draft(
             7,
             ComposerDraft {
@@ -430,6 +663,64 @@ fn first_send_transfers_newer_typing_without_consuming_it(cx: &mut TestAppContex
     });
 }
 
+#[gpui::test]
+fn first_send_preserves_the_server_draft_when_admission_retains_it(cx: &mut TestAppContext) {
+    use kanto_contracts::runs::submissions::*;
+
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.drafts.insert(
+            0,
+            Draft {
+                text: "follow-up".into(),
+                loaded: true,
+                dirty: true,
+                sending: true,
+                revision: 1,
+                ..Default::default()
+            },
+        );
+        chat.on_sent(
+            chat.epoch,
+            0,
+            "first prompt".into(),
+            vec![],
+            Ok(ComposerSubmissionReceipt {
+                reference: ComposerSubmissionReference {
+                    runtime_id: chat.session.runtime_id.clone(),
+                    nonce: "retained-draft-test".into(),
+                },
+                run: kanto_contracts::runs::StartedAgentRun {
+                    chat_id: 7,
+                    run_id: "run-1".into(),
+                    title: "First prompt".into(),
+                },
+                user_message_id: 1,
+                accepted_at: 1,
+                draft: ComposerDraftDisposition::Retained {
+                    chat_id: 0,
+                    submitted_revision: 1,
+                },
+            }),
+            cx,
+        );
+        chat.apply_draft(
+            0,
+            ComposerDraft {
+                chat_id: 0,
+                revision: 2,
+                text: "draft from another device".into(),
+            },
+            cx,
+        );
+        assert_eq!(chat.drafts[&0].text, "draft from another device");
+        assert!(!chat.drafts[&0].dirty && !chat.drafts[&0].saving);
+        assert_eq!(chat.composer.read(cx).text(cx), "follow-up");
+        assert!(chat.drafts[&7].saving);
+    });
+}
+
 fn event(sequence: i64, event: AgentEvent) -> SequencedAgentEvent {
     SequencedAgentEvent { sequence, event }
 }
@@ -442,13 +733,15 @@ fn following_a_run(cx: &mut TestAppContext) -> Entity<ChatView> {
         chat.chat_id = Some(7);
         chat.run = Some(ActiveRun {
             run_id: "run-1".to_owned(),
-            created_at: None,
+            clock: None,
+            cancel_pending: false,
             retry: None,
             after: 0,
             projection: RunProjection::new(7),
             live_rows: Vec::new(),
             cancel_requested: false,
             replay: Default::default(),
+            skipped_replay: false,
         });
     });
     chat
@@ -457,19 +750,23 @@ fn following_a_run(cx: &mut TestAppContext) -> Entity<ChatView> {
 #[gpui::test]
 fn menu_escape_and_held_escape_leave_the_run_going(cx: &mut TestAppContext) {
     network(cx);
-    let (workspace, cx) =
-        cx.add_window_view(|_, cx| crate::workspace::Workspace::new(session(), cx));
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let local = session();
+        crate::workspace::Workspace::new(local.clone(), local, || Some(Vec::new()), None, cx)
+    });
     let chat = workspace.read_with(cx, |workspace, _| workspace.active_chat().unwrap().clone());
     chat.update_in(cx, |chat, window, cx| {
         chat.run = Some(ActiveRun {
             run_id: "run-1".into(),
-            created_at: None,
+            clock: None,
+            cancel_pending: false,
             retry: None,
             after: 0,
             projection: RunProjection::new(7),
             live_rows: vec![],
             cancel_requested: false,
             replay: Default::default(),
+            skipped_replay: false,
         });
         chat.choose_category(crate::composer::Category::Model, window, cx);
     });
@@ -490,19 +787,23 @@ fn menu_escape_and_held_escape_leave_the_run_going(cx: &mut TestAppContext) {
 #[gpui::test]
 fn bare_escape_requests_stop_once_and_ignores_repeats(cx: &mut TestAppContext) {
     network(cx);
-    let (workspace, cx) =
-        cx.add_window_view(|_, cx| crate::workspace::Workspace::new(session(), cx));
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let local = session();
+        crate::workspace::Workspace::new(local.clone(), local, || Some(Vec::new()), None, cx)
+    });
     let chat = workspace.read_with(cx, |workspace, _| workspace.active_chat().unwrap().clone());
     chat.update_in(cx, |chat, window, cx| {
         chat.run = Some(ActiveRun {
             run_id: "run-1".into(),
-            created_at: None,
+            clock: None,
+            cancel_pending: false,
             retry: None,
             after: 0,
             projection: RunProjection::new(7),
             live_rows: vec![],
             cancel_requested: false,
             replay: Default::default(),
+            skipped_replay: false,
         });
         chat.focus_composer(window, cx);
     });
@@ -516,13 +817,14 @@ fn bare_escape_requests_stop_once_and_ignores_repeats(cx: &mut TestAppContext) {
                 window,
                 cx,
             );
-            assert!(chat.read(cx).run.as_ref().unwrap().cancel_requested);
+            assert!(chat.read(cx).run.as_ref().unwrap().cancel_pending);
         }
     });
 }
 
 #[gpui::test]
 fn reasoning_disclosure_keeps_full_text_and_toggles_each_block(cx: &mut TestAppContext) {
+    toasts(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
         let text = "Long reasoning 日本語\n".repeat(500);
@@ -542,11 +844,38 @@ fn reasoning_disclosure_keeps_full_text_and_toggles_each_block(cx: &mut TestAppC
         assert!(chat.closed_reasoning.is_empty());
         chat.toggle_reasoning(cx);
         assert_eq!(chat.thinking, ThinkingView::Compressed);
+        assert_eq!(crate::toast::shown(cx).as_deref(), Some("Reasoning hidden"));
         chat.toggle_reasoning_row(1, cx);
         assert!(chat.closed_reasoning.contains(&1));
         chat.toggle_reasoning(cx);
         assert_eq!(chat.thinking, ThinkingView::Full);
+        assert_eq!(crate::toast::shown(cx).as_deref(), Some("Reasoning shown"));
         assert!(chat.closed_reasoning.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_reminder_line_opens_to_its_words_and_closes_again(cx: &mut TestAppContext) {
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.rows = vec![Row::Reminder {
+            text: "Stay in budget.".into(),
+            names: vec!["Budget".into()],
+        }];
+        chat.activity.resize(1, ActivityRow::default());
+        chat.list.reset(1);
+        assert!(chat.reminders.get(&0).is_none());
+        chat.toggle_reminder(0, cx);
+        assert!(chat.reminders.get(&0).is_some_and(|(open, _)| *open));
+        chat.toggle_reminder(0, cx);
+        assert!(chat.reminders.get(&0).is_some_and(|(open, _)| !*open));
+        assert_eq!(
+            chat.rows[0],
+            Row::Reminder {
+                text: "Stay in budget.".into(),
+                names: vec!["Budget".into()],
+            }
+        );
     });
 }
 
@@ -554,6 +883,11 @@ fn reasoning_disclosure_keeps_full_text_and_toggles_each_block(cx: &mut TestAppC
 fn copy_last_response_does_not_copy_an_unfinished_turn(cx: &mut TestAppContext) {
     let chat = following_a_run(cx);
     chat.update(cx, |chat, cx| {
+        chat.copy_last_response(cx);
+        assert_eq!(
+            crate::toast::shown(cx).as_deref(),
+            Some("No completed response to copy")
+        );
         chat.rows = vec![
             Row::Assistant {
                 text: "Completed 日本語".into(),
@@ -562,6 +896,7 @@ fn copy_last_response_does_not_copy_an_unfinished_turn(cx: &mut TestAppContext) 
             Row::User {
                 text: "Next".into(),
                 files: vec![],
+                bot: None,
             },
             Row::Assistant {
                 text: "Still streaming".into(),
@@ -572,6 +907,10 @@ fn copy_last_response_does_not_copy_an_unfinished_turn(cx: &mut TestAppContext) 
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().as_deref(),
             Some("Completed 日本語")
+        );
+        assert_eq!(
+            crate::toast::shown(cx).as_deref(),
+            Some("Last response copied")
         );
         chat.run = None;
         chat.copy_last_response(cx);
@@ -807,15 +1146,18 @@ fn a_stale_draft_reply_cannot_replace_newer_text(cx: &mut TestAppContext) {
 fn a_failed_stop_request_leaves_the_run_stoppable(cx: &mut TestAppContext) {
     let chat = following_a_run(cx);
     chat.update(cx, |chat, cx| {
-        chat.run.as_mut().expect("a run is going").cancel_requested = true;
+        chat.run.as_mut().expect("a run is going").cancel_pending = true;
         chat.stop_failed(chat.epoch, "run-1", "offline".to_owned(), cx);
     });
-    chat.read_with(cx, |chat, _| {
+    chat.read_with(cx, |chat, cx| {
         let run = chat.run.as_ref().expect("the run is still going");
-        assert!(!run.cancel_requested, "Stop can be pressed again");
+        assert!(
+            !run.cancel_pending && !run.cancel_requested,
+            "Stop can be pressed again"
+        );
         assert_eq!(
-            chat.notice.as_deref(),
-            Some("Couldn't stop the reply. Try again.")
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't stop the reply.")
         );
     });
 }
@@ -867,9 +1209,261 @@ fn send_waits_for_autosave_and_keeps_follow_up_text_separate(cx: &mut TestAppCon
         );
         assert!(chat.drafts[&7].pending_send.is_none());
         assert_eq!(chat.drafts[&7].text, "follow up");
-        assert!(matches!(&chat.rows[0], Row::User { text, .. } if text == "AB"));
+        assert!(
+            chat.rows.is_empty(),
+            "the message shows once the daemon accepts it"
+        );
         chat.save_draft(7, cx);
         assert!(!chat.drafts[&7].saving);
+    });
+}
+
+/// The send the owner recorded: Enter on a model whose account is signed out. The composer never
+/// clears, greys or refills while it is in flight; the daemon keeps the message, the refusal puts
+/// it and one signed-out line in the chat and lets the composer go, with no toast, and nothing
+/// appears or disappears under the composer.
+#[gpui::test]
+fn a_signed_out_send_never_clears_greys_or_refills_the_composer(cx: &mut TestAppContext) {
+    use kanto_contracts::runs::submissions::{ProviderSignInRequired, UnsentMessage};
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.chat_id = Some(7);
+        chat.runtime = Some(choice());
+        chat.drafts.insert(
+            7,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello", cx));
+        chat.on_edited(cx);
+        chat.sync_composer(cx);
+        let could_send = chat.composer.read(cx).can_send(cx);
+        let blocked = chat.send_blocked();
+        chat.send(cx);
+        assert!(chat.drafts[&7].sending);
+        assert_eq!(chat.composer.read(cx).text(cx), "Hello");
+        assert_eq!(chat.composer.read(cx).can_send(cx), could_send);
+        assert!(chat.rows.is_empty(), "nothing shows before the daemon answers");
+        assert_eq!(chat.send_blocked(), blocked);
+        let kept = UnsentMessage {
+            chat_id: 7,
+            message_id: 41,
+        };
+        let refusal = ProviderSignInRequired {
+            provider_id: "openai".into(),
+            account_id: "account-1".into(),
+            provider_label: "OpenAI".into(),
+            saved: Some(kept),
+        };
+        chat.on_sent(
+            chat.epoch,
+            7,
+            "Hello".into(),
+            vec![],
+            Err(ClientError::ProviderSignInRequired(refusal.clone())),
+            cx,
+        );
+        assert!(matches!(
+            &chat.rows[..],
+            [Row::User { text, .. }, Row::SignedOut { label, account_id, message, .. }]
+                if text == "Hello" && label == "OpenAI" && account_id == "account-1" && *message == kept
+        ));
+        assert_eq!(chat.installed_rows, 2, "the daemon holds both rows");
+        assert_eq!(chat.installed_tail, Some(41));
+        assert_eq!(chat.composer.read(cx).text(cx), "");
+        assert_eq!(chat.drafts[&7].text, "");
+        assert!(crate::toast::shown(cx).is_none());
+        assert_eq!(chat.send_blocked(), blocked);
+        assert!(!chat.sign_in_ready, "the line asks to sign in again first");
+        // Retrying while still signed out adds nothing.
+        chat.on_signed_out_retry(
+            chat.epoch,
+            7,
+            Err(ClientError::ProviderSignInRequired(refusal)),
+            cx,
+        );
+        assert_eq!(chat.rows.len(), 2);
+        assert!(crate::toast::shown(cx).is_none());
+        assert_eq!(chat.composer.read(cx).text(cx), "");
+    });
+}
+
+/// A signed-out send the daemon couldn't keep (a message with files) stays in the composer:
+/// no row, and one toast naming the provider.
+#[gpui::test]
+fn a_signed_out_send_the_daemon_could_not_keep_stays_in_the_composer(cx: &mut TestAppContext) {
+    use kanto_contracts::runs::submissions::ProviderSignInRequired;
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.chat_id = Some(7);
+        chat.runtime = Some(choice());
+        chat.drafts.insert(
+            7,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello", cx));
+        chat.on_edited(cx);
+        chat.send(cx);
+        let refusal = ProviderSignInRequired {
+            provider_id: "openai".into(),
+            account_id: "account-1".into(),
+            provider_label: "OpenAI".into(),
+            saved: None,
+        };
+        chat.on_sent(
+            chat.epoch,
+            7,
+            "Hello".into(),
+            vec![],
+            Err(ClientError::ProviderSignInRequired(refusal)),
+            cx,
+        );
+        assert!(chat.rows.is_empty());
+        assert_eq!(chat.composer.read(cx).text(cx), "Hello");
+        assert_eq!(
+            crate::toast::shown(cx).as_deref(),
+            Some("OpenAI is signed out")
+        );
+    });
+}
+
+/// Any other refusal leaves the composer exactly as it was: same text, same Send, no row.
+#[gpui::test]
+fn a_refused_send_leaves_the_composer_as_it_was(cx: &mut TestAppContext) {
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.chat_id = Some(7);
+        chat.runtime = Some(choice());
+        chat.drafts.insert(
+            7,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello\nthere", cx));
+        chat.on_edited(cx);
+        chat.sync_composer(cx);
+        let could_send = chat.composer.read(cx).can_send(cx);
+        let blocked = chat.send_blocked();
+        chat.send(cx);
+        assert_eq!(chat.composer.read(cx).text(cx), "Hello\nthere");
+        chat.on_sent(
+            chat.epoch,
+            7,
+            "Hello\nthere".into(),
+            vec![],
+            Err(ClientError::Offline),
+            cx,
+        );
+        assert!(chat.rows.is_empty());
+        assert_eq!(chat.composer.read(cx).text(cx), "Hello\nthere");
+        assert_eq!(chat.drafts[&7].text, "Hello\nthere");
+        assert_eq!(chat.composer.read(cx).can_send(cx), could_send);
+        assert_eq!(chat.send_blocked(), blocked);
+        assert_eq!(
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't send the message.")
+        );
+    });
+}
+
+/// An accepted send clears the composer and shows the message in the same update, keeping
+/// anything typed after Enter.
+#[gpui::test]
+fn an_accepted_send_shows_the_message_as_the_composer_clears(cx: &mut TestAppContext) {
+    use kanto_contracts::runs::submissions::*;
+    network(cx);
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.chat_id = Some(7);
+        chat.runtime = Some(choice());
+        chat.drafts.insert(
+            7,
+            Draft {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello", cx));
+        chat.on_edited(cx);
+        chat.send(cx);
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello\nmore", cx));
+        chat.on_edited(cx);
+        chat.on_sent(
+            chat.epoch,
+            7,
+            "Hello".into(),
+            vec![],
+            Ok(ComposerSubmissionReceipt {
+                reference: ComposerSubmissionReference {
+                    runtime_id: chat.session.runtime_id.clone(),
+                    nonce: "accepted-send-test".into(),
+                },
+                run: kanto_contracts::runs::StartedAgentRun {
+                    chat_id: 7,
+                    run_id: "run-1".into(),
+                    title: "Hello".into(),
+                },
+                user_message_id: 1,
+                accepted_at: 1,
+                draft: ComposerDraftDisposition::Consumed {
+                    chat_id: 7,
+                    submitted_revision: 1,
+                    resulting_revision: 2,
+                },
+            }),
+            cx,
+        );
+        assert!(matches!(&chat.rows[..], [Row::User { text, .. }] if text == "Hello"));
+        assert_eq!(chat.composer.read(cx).text(cx), "more");
+        assert!(chat.run.is_some());
+    });
+}
+
+#[gpui::test]
+fn a_queued_send_keeps_its_chat_access_and_worktree(cx: &mut TestAppContext) {
+    let chat = cx.new(|cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        use kanto_contracts::runs::access::AccessScope;
+
+        chat.chat_id = Some(7);
+        chat.runtime = Some(choice());
+        chat.access = AccessScope::ReadOnly;
+        chat.project_folder = Some(("directory".into(), "/project".into()));
+        chat.worktree = Some("one".into());
+        chat.drafts.insert(
+            7,
+            Draft {
+                loaded: true,
+                saving: true,
+                ..Default::default()
+            },
+        );
+        chat.composer
+            .update(cx, |composer, cx| composer.set_text("Hello", cx));
+        chat.send(cx);
+
+        chat.chat_id = Some(8);
+        chat.access = AccessScope::FullAccess;
+        chat.worktree = Some("two".into());
+        let intent = &chat.drafts[&7].pending_send.as_ref().unwrap().intent;
+        assert_eq!(intent.chat_id, 7);
+        assert_eq!(intent.access_scope, AccessScope::ReadOnly);
+        assert_eq!(intent.worktree.as_deref(), Some("one"));
     });
 }
 
@@ -928,22 +1522,75 @@ fn advanced_settings_need_exactly_one_ready_account() {
     assert!(picked(&[]).is_none());
 }
 
+fn plan_row(plan: &str) -> Row {
+    Row::Tool(ToolCall {
+        id: "plan".into(),
+        name: "propose_plan".into(),
+        title: "Plan".into(),
+        target: None,
+        presentation_json: None,
+        arguments_json: serde_json::json!({ "plan": plan }).to_string(),
+        details: String::new(),
+        status: ToolStatus::Succeeded,
+        duration_ms: None,
+    })
+}
+
 #[gpui::test]
-fn an_empty_chat_centres_the_composer_under_its_hint(cx: &mut TestAppContext) {
+fn a_proposed_plan_waits_for_execute_until_a_message_follows(cx: &mut TestAppContext) {
     network(cx);
-    let (_chat, cx) = cx.add_window_view(|_, cx| ChatView::new(session(), cx));
+    let (chat, cx) = cx.add_window_view(|_, cx| ChatView::new(session(), cx));
+    chat.update(cx, |chat, cx| {
+        chat.chat_id = Some(7);
+        chat.rows = vec![
+            Row::User {
+                text: "/plan Tidy the module".into(),
+                files: vec![],
+                bot: None,
+            },
+            plan_row("1. Split the file"),
+        ];
+        chat.relayout_folds();
+        assert_eq!(chat.plan_awaiting(), Some(1));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("plan-document").is_some());
+    chat.update(cx, |chat, _| {
+        chat.rows.push(Row::User {
+            text: "Not yet".into(),
+            files: vec![],
+            bot: None,
+        });
+        // A later message closes the approval; the plan stays as a saved one.
+        assert_eq!(chat.plan_awaiting(), None);
+    });
+}
+
+#[gpui::test]
+fn an_empty_chat_centres_the_composer_under_its_question(cx: &mut TestAppContext) {
+    network(cx);
+    let (chat, cx) = cx.add_window_view(|_, cx| ChatView::new(session(), cx));
     cx.run_until_parked();
     let view = cx.debug_bounds("chat-view").expect("the chat is drawn");
     let composer = cx
         .debug_bounds("chat-empty-composer")
         .expect("an empty chat shows its composer in the middle");
-    // Without a model there is something to say, 32px above the composer.
-    let hint = cx
-        .debug_bounds("chat-empty-hint")
-        .expect("the connect hint is shown");
-    assert_eq!(hint.bottom() + gpui::px(32.), composer.top());
+    // The question sits 32px above the composer, as the mock's.
+    let heading = cx
+        .debug_bounds("chat-empty-heading")
+        .expect("the question is shown");
+    assert_eq!(heading.bottom() + gpui::px(32.), composer.top());
     let middle = |bounds: gpui::Bounds<gpui::Pixels>| bounds.top() + bounds.size.height / 2.;
     assert!((f32::from(middle(composer)) - f32::from(middle(view))).abs() < 1.);
+    // Without a model there is nothing to send with; the reason waits for a draft.
+    chat.update(cx, |chat, _| {
+        assert_eq!(
+            chat.send_blocked().as_deref(),
+            Some("Connect a provider to send")
+        );
+    });
+    assert!(cx.debug_bounds("composer-blocked").is_none());
 }
 
 #[gpui::test]
@@ -953,6 +1600,7 @@ fn latest_is_hidden_while_following(cx: &mut TestAppContext) {
         chat.rows.push(Row::User {
             text: "Hello".into(),
             files: vec![],
+            bot: None,
         });
         chat.list_bottom = true;
         chat.list = super::new_transcript_list(cx, true, 1);
@@ -968,6 +1616,7 @@ fn latest_shows_only_with_messages_scrolled_up(cx: &mut TestAppContext) {
         chat.rows.push(Row::User {
             text: "Hello".into(),
             files: vec![],
+            bot: None,
         });
         chat.list_bottom = true;
         chat.list = super::new_transcript_list(cx, true, 1);
@@ -986,6 +1635,7 @@ fn latest_click_resumes_following_and_hides_the_pill(cx: &mut TestAppContext) {
         chat.rows.push(Row::User {
             text: "Hello".into(),
             files: vec![],
+            bot: None,
         });
         chat.list_bottom = true;
         chat.list = super::new_transcript_list(cx, true, 1);
@@ -1010,7 +1660,7 @@ fn show_and_clear_before_first_message_need_no_model_or_run(cx: &mut TestAppCont
             chat.sync_composer(cx);
             assert!(chat.composer.read(cx).can_send(cx));
             chat.send(cx);
-            assert_eq!(chat.notice.as_deref(), Some("No goal is set."));
+            assert_eq!(crate::toast::shown(cx).as_deref(), Some("No goal is set."));
             assert!(chat.chat_id.is_none() && chat.run.is_none() && chat.rows.is_empty());
             assert_eq!(chat.composer.read(cx).text(cx), "");
         }
@@ -1039,15 +1689,18 @@ fn setting_a_goal_waits_for_save_then_dispatches_one_plan(cx: &mut TestAppContex
         assert!(chat.drafts[&7].sending);
         assert_eq!(chat.composer.read(cx).text(cx), "next draft");
         chat.drafts.get_mut(&7).unwrap().dirty = false; // Earlier autosave acknowledged this edit.
-        chat.on_sent(chat.epoch, 7, "/plan Inspect the project".into(), vec![], Err("rejected".into()), cx);
+        chat.on_sent(chat.epoch, 7, "/plan Inspect the project".into(), vec![], Err(ClientError::InvalidRequest), cx);
         assert_eq!(chat.composer.read(cx).text(cx), "next draft");
         assert!(chat.drafts[&7].dirty); // Restore it over the plan text saved for admission.
-        assert_eq!(chat.notice.as_deref(), Some("Couldn't send the message. Try again."));
+        assert_eq!(
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't send the message.")
+        );
     });
 }
 
 #[gpui::test]
-fn failed_or_stale_goal_save_keeps_the_draft_and_starts_no_run(cx: &mut TestAppContext) {
+fn a_committed_goal_starts_its_plan_even_after_switching(cx: &mut TestAppContext) {
     network(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
@@ -1061,6 +1714,7 @@ fn failed_or_stale_goal_save_keeps_the_draft_and_starts_no_run(cx: &mut TestAppC
         );
         chat.runtime = Some(choice());
         for stale in [false, true] {
+            crate::toast::dismiss(cx);
             chat.composer
                 .update(cx, |composer, cx| composer.set_text("/goal Keep this", cx));
             chat.on_edited(cx);
@@ -1079,14 +1733,15 @@ fn failed_or_stale_goal_save_keeps_the_draft_and_starts_no_run(cx: &mut TestAppC
             chat.on_goal_saved(epoch, result, cx);
             if !stale {
                 assert_eq!(
-                    chat.notice.as_deref(),
-                    Some("Couldn't save the goal. Try again.")
+                    crate::toast::shown(cx).as_deref(),
+                    Some("Couldn't save the goal.")
                 );
             } else {
-                assert!(chat.notice.is_none());
+                assert!(crate::toast::shown(cx).is_none());
             }
             assert_eq!(chat.composer.read(cx).text(cx), "/goal Keep this");
-            assert!(chat.rows.is_empty() && chat.run.is_none() && !chat.drafts[&7].sending);
+            assert!(chat.rows.is_empty() && chat.run.is_none());
+            assert_eq!(chat.drafts[&7].sending, stale);
         }
     });
 }
@@ -1112,7 +1767,7 @@ fn failed_autosave_keeps_dirty_multiline_draft_without_notice(cx: &mut TestAppCo
         assert_eq!(draft.text, "first\n日本語\n");
         assert_eq!(draft.revision, 5);
         assert!(draft.dirty && !draft.saving && draft.timer.is_some());
-        assert!(chat.notice.is_none());
+        assert!(crate::toast::shown(cx).is_none());
     });
 }
 
@@ -1125,12 +1780,12 @@ fn dropped_feed_keeps_run_and_replays_without_another_send(cx: &mut TestAppConte
             vec![event(1, AgentEvent::AssistantDelta { text: "Hel".into() })],
             cx,
         );
-        for result in [Err("raw feed failure".into()), Ok(())] {
+        for result in [Err(ClientError::Offline), Ok(())] {
             chat.on_stream_closed(0, result, cx);
             let run = chat.run.as_ref().unwrap();
             assert_eq!((&*run.run_id, run.after), ("run-1", 1));
             assert!(!run.cancel_requested && chat.tasks.stream.is_some());
-            assert!(chat.notice.is_none() && !chat.creating && !chat.sending());
+            assert!(crate::toast::shown(cx).is_none() && !chat.creating && !chat.sending());
         }
         chat.apply_events(
             0,
@@ -1143,35 +1798,35 @@ fn dropped_feed_keeps_run_and_replays_without_another_send(cx: &mut TestAppConte
         assert!(matches!(&chat.rows[..], [Row::Assistant { text, .. }] if text == "Hello"));
         assert_eq!(chat.run.as_ref().unwrap().after, 2);
         chat.apply_events(0, vec![event(3, AgentEvent::RunCompleted)], cx);
-        assert!(chat.run.is_none() && chat.notice.is_none());
+        assert!(chat.run.is_none() && crate::toast::shown(cx).is_none());
     });
 }
 
 #[gpui::test]
-fn fork_failure_has_one_plain_notice_and_success_clears_it(cx: &mut TestAppContext) {
+fn fork_failure_has_one_plain_notice(cx: &mut TestAppContext) {
+    toasts(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
         chat.forking = true;
         chat.on_forked(Err("raw fork failure".into()), cx);
         assert!(!chat.forking);
         assert_eq!(
-            chat.notice.as_deref(),
-            Some("Couldn't fork the chat. Try again.")
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't fork the chat.")
         );
-        chat.on_forked(Ok(8), cx);
-        assert!(chat.notice.is_none());
     });
 }
 
 #[gpui::test]
 fn rejected_tool_call_preference_names_the_setting(cx: &mut TestAppContext) {
-    let chat = cx.new(|cx| ChatView::new(session(), cx));
-    chat.update(cx, |chat, cx| {
-        assert_eq!(chat.tool_view_save_error(), None);
-        chat.show_tool_view_save_error(cx);
+    toasts(cx);
+    cx.update(|cx| {
+        super::tool_view_saved(Ok(()), cx);
+        assert!(crate::toast::shown(cx).is_none());
+        super::tool_view_saved(Err(crate::settings::prefs::SaveError::Storage), cx);
         assert_eq!(
-            chat.tool_view_save_error(),
-            Some("Couldn't save the Tool calls setting. Try again.")
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't save the Tool calls setting.")
         );
     });
 }
@@ -1179,6 +1834,7 @@ fn rejected_tool_call_preference_names_the_setting(cx: &mut TestAppContext) {
 #[gpui::test]
 fn rejected_preferences_keep_exact_selection_and_one_picker_line(cx: &mut TestAppContext) {
     use kanto_contracts::providers::{catalog::ModelProtocol, pools::ModelSelection};
+    toasts(cx);
     let chat = cx.new(|cx| ChatView::new(session(), cx));
     chat.update(cx, |chat, cx| {
         let mut selected = choice();
@@ -1200,11 +1856,15 @@ fn rejected_preferences_keep_exact_selection_and_one_picker_line(cx: &mut TestAp
             let kept = chat.runtime.as_ref().unwrap();
             assert!(kept == &selected);
             assert_eq!(chat.access, super::AccessScope::ReadOnly);
-            assert!(chat.notice.is_none());
             assert_eq!(
-                chat.composer.read(cx).preference_error(access_picker),
-                Some("Couldn't change the access level. Try again.")
+                crate::toast::shown(cx).as_deref(),
+                Some(if access_picker {
+                    "Couldn't change access."
+                } else {
+                    "Couldn't save the agent or model settings."
+                })
             );
+            crate::toast::dismiss(cx);
             let mut saved = selected.clone();
             saved.model_label = saved.model_id.clone();
             chat.on_preference_saved(
@@ -1213,22 +1873,7 @@ fn rejected_preferences_keep_exact_selection_and_one_picker_line(cx: &mut TestAp
                 access_picker,
                 cx,
             );
-            assert!(chat
-                .composer
-                .read(cx)
-                .preference_error(access_picker)
-                .is_none());
+            assert!(crate::toast::shown(cx).is_none());
         }
-    });
-}
-
-#[gpui::test]
-fn advanced_settings_read_failure_keeps_the_menu_quiet(cx: &mut TestAppContext) {
-    let chat = cx.new(|cx| ChatView::new(session(), cx));
-    chat.update(cx, |chat, cx| {
-        chat.runtime = Some(choice());
-        chat.on_advanced_settings(Err("raw account failure".into()), cx);
-        assert!(chat.notice.is_none() && chat.composer.read(cx).notice.is_none());
-        assert!(chat.runtime.as_ref().unwrap() == &choice());
     });
 }

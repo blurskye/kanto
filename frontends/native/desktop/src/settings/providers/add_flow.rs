@@ -1,16 +1,14 @@
-//! The steps of "Add connection": the company, then its connection method, then the region where
-//! one applies, then the key form or the sign-in. A company with one method skips the method step,
-//! and an Unofficial method asks once before anything else.
+//! The Add provider dialog picks a company, then shows its connection method and region.
 
-use super::{form_error, ProvidersPage};
+use super::ProvidersPage;
 use crate::icons;
 use crate::settings::layout::{
     ghost_button, input_box, outline_button, primary_button, primary_button_off,
 };
 use crate::theme::{px, Theme, ROW};
-use gpui::{div, prelude::*, svg, AnyElement, ClickEvent, Context, Div, FontWeight, Stateful};
+use gpui::{div, prelude::*, svg, ClickEvent, Context, Div, FontWeight, Stateful};
 use kanto_contracts::providers::inventory::find_provider;
-use kanto_contracts::providers::metadata::{ConnectionMethod, Provider};
+use kanto_contracts::providers::metadata::{AuthType, ConnectionMethod, Provider};
 use kanto_frontend_shared::presentation::connection_methods::{
     default_region, region_choices, supported_methods, ConfirmedMethods,
 };
@@ -22,8 +20,7 @@ use kanto_frontend_shared::presentation::{
 /// What the person has picked so far.
 #[derive(Default)]
 pub(super) struct AddFlow {
-    provider: Option<&'static Provider>,
-    method: Option<&'static ConnectionMethod>,
+    selection: Option<(&'static Provider, &'static ConnectionMethod)>,
     region: Option<&'static str>,
 }
 
@@ -39,7 +36,6 @@ pub(super) struct Choice {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
     Provider,
-    Method(&'static Provider),
     /// An Unofficial method, with the warning to show before it is used.
     Confirm(Choice, &'static str),
     Region(&'static ConnectionMethod),
@@ -47,30 +43,28 @@ pub(super) enum Step {
 }
 
 impl AddFlow {
-    /// Picks the company. A company with one method has nothing more to choose there.
+    /// Accepts the company with its first supported method selected.
     pub fn pick_provider(&mut self, id: &str) -> bool {
         let Some(provider) = find_provider(id) else {
             return false;
         };
-        let mut methods = supported_methods(provider);
-        let Some(first) = methods.next() else {
+        let Some(first) = supported_methods(provider).next() else {
             return false;
         };
-        self.provider = Some(provider);
-        self.method = methods.next().is_none().then_some(first);
+        self.selection = Some((provider, first));
         self.region = None;
         true
     }
 
     /// Picks one of the company's methods.
     pub fn pick_method(&mut self, id: &str) -> bool {
-        let Some(found) = self
-            .provider
-            .and_then(|provider| supported_methods(provider).find(|method| method.id == id))
-        else {
+        let Some((provider, _)) = self.selection else {
             return false;
         };
-        self.method = Some(found);
+        let Some(found) = supported_methods(provider).find(|method| method.id == id) else {
+            return false;
+        };
+        self.selection = Some((provider, found));
         self.region = None;
         true
     }
@@ -78,8 +72,8 @@ impl AddFlow {
     /// Picks one of the method's regions.
     pub fn pick_region(&mut self, id: &str) -> bool {
         let Some(found) = self
-            .method
-            .and_then(|method| region_choices(method).iter().find(|region| region.id == id))
+            .selection
+            .and_then(|(_, method)| region_choices(method).iter().find(|region| region.id == id))
         else {
             return false;
         };
@@ -87,30 +81,10 @@ impl AddFlow {
         true
     }
 
-    #[cfg(test)]
-    fn back(&mut self) {
-        if self.region.take().is_some() {
-            return;
-        }
-        if self.method.is_some()
-            && self
-                .provider
-                .is_some_and(|p| supported_methods(p).nth(1).is_some())
-        {
-            self.method = None;
-        } else {
-            self.provider = None;
-            self.method = None;
-        }
-    }
-
     /// The next thing to ask, given the Unofficial methods already confirmed.
     pub fn step(&self, confirmed: &ConfirmedMethods) -> Step {
-        let Some(provider) = self.provider else {
+        let Some((provider, method)) = self.selection else {
             return Step::Provider;
-        };
-        let Some(method) = self.method else {
-            return Step::Method(provider);
         };
         let choice = Choice {
             provider,
@@ -143,7 +117,6 @@ impl ProvidersPage {
             .update(cx, |input, cx| input.set_text("", cx));
         self.add_name.update(cx, |input, cx| input.set_text("", cx));
         self.key_entry = None;
-        self.key_message = None;
         cx.notify();
     }
 
@@ -151,15 +124,7 @@ impl ProvidersPage {
         let Some(id) = self.pending_provider else {
             return;
         };
-        self.add_pick(cx, |flow| {
-            if !flow.pick_provider(id) {
-                return false;
-            }
-            flow.method = flow
-                .provider
-                .and_then(|provider| supported_methods(provider).next());
-            true
-        });
+        self.add_pick(cx, |flow| flow.pick_provider(id));
     }
 
     pub(super) fn add_pick(
@@ -167,17 +132,26 @@ impl ProvidersPage {
         cx: &mut Context<Self>,
         pick: impl FnOnce(&mut AddFlow) -> bool,
     ) {
-        if self.key_busy || !self.adding.as_mut().is_some_and(pick) {
+        if self.key_busy
+            || self
+                .key_entry
+                .as_ref()
+                .is_some_and(|entry| entry.submission.is_some())
+            || !self.adding.as_mut().is_some_and(pick)
+        {
             return;
         }
-        self.key_entry = None;
-        self.key_message = None;
-        if let Some(Step::Ready(choice)) =
-            self.adding.as_ref().map(|flow| flow.step(&self.confirmed))
-        {
-            if method_kind(choice.method) == MethodKind::Key {
-                self.start_key_entry(choice, cx);
+        match self.adding.as_ref().map(|flow| flow.step(&self.confirmed)) {
+            Some(Step::Ready(choice)) if method_kind(choice.method) == MethodKind::Key => {
+                if let Some(entry) = self.key_entry.as_mut().filter(|entry| {
+                    entry.provider == choice.provider.id && entry.method.id == choice.method.id
+                }) {
+                    entry.region = choice.region;
+                } else {
+                    self.start_key_entry(choice, cx);
+                }
             }
+            _ => self.key_entry = None,
         }
         cx.notify();
     }
@@ -219,12 +193,13 @@ impl ProvidersPage {
             primary_button_off("add-cancel", "Cancel", theme).into_any_element()
         } else {
             outline_button("add-cancel", "Cancel", theme)
+                .focus_hover()
                 .min_w(px(64.))
                 .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.close_dialog(cx)))
                 .into_any_element()
         };
         footer = footer.child(cancel);
-        let Some(provider) = flow.provider else {
+        let Some((provider, selected_method)) = flow.selection else {
             let providers = matching_providers(self.provider_search.read(cx).text());
             let can_add = providers
                 .iter()
@@ -267,6 +242,7 @@ impl ProvidersPage {
                 .child(list);
             let add = if can_add {
                 primary_button("add-next", "Add", theme)
+                    .focus_hover()
                     .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.accept_provider(cx)))
                     .into_any_element()
             } else {
@@ -293,6 +269,7 @@ impl ProvidersPage {
                 .when(!self.key_busy, |row| {
                     row.child(
                         ghost_button("add-change", "Change", theme)
+                            .focus_hover()
                             .min_h(px(24.))
                             .h(px(24.))
                             .px(px(8.))
@@ -302,21 +279,21 @@ impl ProvidersPage {
                     )
                 }),
         );
+        let choosing = !self.key_busy
+            && self
+                .key_entry
+                .as_ref()
+                .is_none_or(|entry| entry.submission.is_none());
         let methods: Vec<_> = supported_methods(provider).collect();
         if methods.len() > 1 {
             let mut radios = radio_group(theme);
             for method in methods {
                 let id = method.id;
-                let picked = flow.method.is_some_and(|current| current.id == id);
+                let picked = selected_method.id == id;
                 let title = if id == "claude_code" {
                     "Claude Code"
                 } else {
                     method.label
-                };
-                let ink = if method.is_official() {
-                    theme.muted
-                } else {
-                    theme.warning
                 };
                 radios = radios.child(
                     picker_row(
@@ -344,10 +321,10 @@ impl ProvidersPage {
                         div()
                             .flex_none()
                             .text_size(px(11.))
-                            .text_color(ink)
+                            .text_color(theme.muted)
                             .child(support_tag(method)),
                     )
-                    .when(!self.key_busy, |row| {
+                    .when(choosing, |row| {
                         row.on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
                             if !picked {
                                 page.add_pick(cx, |flow| flow.pick_method(id));
@@ -360,39 +337,33 @@ impl ProvidersPage {
         }
         let step = flow.step(&self.confirmed);
         if let Step::Confirm(_, warning) = step {
-            panel = panel.child(field_label(warning, theme).text_color(theme.warning));
+            panel = panel.child(field_label(warning, theme).text_color(theme.secondary));
         }
-        if let Some(method) = flow.method {
-            if !matches!(step, Step::Confirm(..)) && !region_choices(method).is_empty() {
-                let mut regions = radio_group(theme);
-                for region in region_choices(method) {
-                    let id = region.id;
-                    let picked = flow.region == Some(id);
-                    regions = regions.child(
-                        picker_row(
-                            gpui::SharedString::from(format!("add-region-{id}")),
-                            picked,
-                            theme,
-                        )
-                        .child(radio_dot(picked, theme))
-                        .child(region.label)
-                        .when(!self.key_busy, |row| {
-                            row.on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
-                                if !picked {
-                                    page.add_pick(cx, |flow| flow.pick_region(id));
-                                }
-                            }))
-                        }),
-                    );
-                }
-                panel = panel.child(field("Region", regions, theme));
+        if !matches!(step, Step::Confirm(..)) && !region_choices(selected_method).is_empty() {
+            let mut regions = radio_group(theme);
+            for region in region_choices(selected_method) {
+                let id = region.id;
+                let picked = flow.region == Some(id);
+                regions = regions.child(
+                    picker_row(
+                        gpui::SharedString::from(format!("add-region-{id}")),
+                        picked,
+                        theme,
+                    )
+                    .child(radio_dot(picked, theme))
+                    .child(region.label)
+                    .when(choosing, |row| {
+                        row.on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            if !picked {
+                                page.add_pick(cx, |flow| flow.pick_region(id));
+                            }
+                        }))
+                    }),
+                );
             }
+            panel = panel.child(field("Region", regions, theme));
         }
-        if self.key_entry.is_some()
-            || flow
-                .method
-                .is_some_and(|method| method_kind(method) == MethodKind::SignIn)
-        {
+        if self.key_entry.is_some() || method_kind(selected_method) == MethodKind::SignIn {
             panel = panel.child(field(
                 "Name",
                 input_box(self.add_name.clone(), theme),
@@ -402,37 +373,66 @@ impl ProvidersPage {
         if matches!(step, Step::Confirm(..)) {
             footer = footer.child(
                 primary_button("add-confirm", "Continue", theme)
+                    .focus_hover()
                     .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.add_confirm(cx))),
             );
             return (panel, footer);
         }
         if let Some(entry) = self.key_entry.as_ref() {
+            let (placeholder, setup_url) = match entry.method.auth {
+                AuthType::ApiKey {
+                    placeholder,
+                    key_url,
+                } => (placeholder, key_url),
+                _ => ("", None),
+            };
+            let setup_url = entry
+                .method
+                .region(entry.region)
+                .and_then(|region| region.key_url)
+                .or(setup_url);
+            let json_hint = placeholder.contains("JSON:").then_some(placeholder);
+            let title = if json_hint.is_some() {
+                "Credential"
+            } else {
+                "API key"
+            };
             panel = panel
-                .child(field("API key", input_box(entry.key.clone(), theme), theme))
-                .children(
-                    self.key_message
-                        .as_ref()
-                        .map(|message| form_error(message, theme)),
+                .child(field(title, input_box(entry.key.clone(), theme), theme))
+                .children(json_hint.map(|hint| field_label(hint, theme)))
+                .children(setup_url.map(|url| {
+                    ghost_button("credential-setup", "Open setup page", theme)
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(url)))
+                }));
+            let checking = entry.submission.is_some();
+            let action = if checking {
+                "Check connection"
+            } else {
+                "Connect"
+            };
+            let ready = checking
+                || rules::new_connection_ready(
+                    entry.label.read(cx).text().trim(),
+                    entry.key.read(cx).text(),
+                    provider.requires_credential,
                 );
-            let ready = rules::new_connection_ready(
-                entry.label.read(cx).text().trim(),
-                entry.key.read(cx).text(),
-                provider.requires_credential,
-            );
             footer = footer.child(if ready && !self.key_busy {
-                primary_button("connect-key", "Connect", theme)
+                primary_button("connect-key", action, theme)
+                    .focus_hover()
                     .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.connect_key(cx)))
                     .into_any_element()
             } else {
-                primary_button_off("connect-key", "Connect", theme).into_any_element()
+                primary_button_off("connect-key", action, theme).into_any_element()
             });
         } else if let Step::Ready(choice) = step {
             if method_kind(choice.method) == MethodKind::SignIn {
-                footer = footer.child(primary_button("add-sign-in", "Sign in", theme).on_click(
-                    cx.listener(move |page, _: &ClickEvent, _, cx| {
-                        page.start_new_sign_in(choice, cx);
-                    }),
-                ));
+                footer = footer.child(
+                    primary_button("add-sign-in", "Sign in", theme)
+                        .focus_hover()
+                        .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| {
+                            page.start_new_sign_in(choice, cx);
+                        })),
+                );
             }
         }
         (panel, footer)
@@ -442,6 +442,8 @@ impl ProvidersPage {
 fn picker_row(id: gpui::SharedString, picked: bool, theme: Theme) -> Stateful<Div> {
     div()
         .id(id)
+        .tab_index(0)
+        .focus(move |style| style.border_color(theme.secondary))
         .flex()
         .items_center()
         .h(px(ROW))
@@ -522,12 +524,12 @@ mod tests {
     }
 
     #[test]
-    fn a_company_with_several_methods_asks_which_one() {
+    fn accepting_a_company_selects_its_first_method_and_allows_switching() {
         let confirmed = ConfirmedMethods::default();
         let mut flow = AddFlow::default();
         assert_eq!(flow.step(&confirmed), Step::Provider);
         assert!(flow.pick_provider("claude"));
-        assert!(matches!(flow.step(&confirmed), Step::Method(p) if p.id == "claude"));
+        assert_eq!(ready(&flow, &confirmed).method.id, "claude_code");
         assert!(!flow.pick_method("not_a_method"));
         assert!(flow.pick_method("api_key"));
         let choice = ready(&flow, &confirmed);
@@ -536,23 +538,18 @@ mod tests {
             ("claude", "api_key")
         );
         assert_eq!(choice.region, "");
-        flow.back();
-        assert!(matches!(flow.step(&confirmed), Step::Method(_)));
-        flow.back();
-        assert_eq!(flow.step(&confirmed), Step::Provider);
     }
 
     #[test]
-    fn a_company_with_one_method_skips_the_method_step() {
+    fn accepting_a_company_with_one_method_selects_it() {
         let confirmed = ConfirmedMethods::default();
         let mut flow = AddFlow::default();
         assert!(flow.pick_provider("deepseek"));
         let choice = ready(&flow, &confirmed);
         assert_eq!(choice.provider.id, "deepseek");
         assert_eq!(choice.method.id, choice.provider.default_method().id);
-        flow.back();
-        assert_eq!(flow.step(&confirmed), Step::Provider);
         assert!(!flow.pick_provider("unlisted"));
+        assert_eq!(ready(&flow, &confirmed).provider.id, "deepseek");
     }
 
     #[test]
@@ -567,16 +564,15 @@ mod tests {
         assert!(!warning.is_empty());
         confirmed.confirm(choice.provider.id, choice.method.id);
         assert_eq!(ready(&flow, &confirmed).method.id, "direct");
-        // Picking it again later does not ask again.
-        flow.back();
-        flow.pick_method("direct");
-        assert_eq!(ready(&flow, &confirmed).method.id, "direct");
         // An Official method of the same company never asks.
         flow.pick_method("api_key");
         assert_eq!(
             ready(&flow, &ConfirmedMethods::default()).method.id,
             "api_key"
         );
+        // Switching back later does not ask again.
+        flow.pick_method("direct");
+        assert_eq!(ready(&flow, &confirmed).method.id, "direct");
         // A company whose only method is Unofficial asks too.
         let mut flow = AddFlow::default();
         flow.pick_provider("github_copilot");
@@ -602,7 +598,7 @@ mod tests {
         let second = method.regions[1].id;
         assert!(flow.pick_region(second));
         assert_eq!(ready(&flow, &confirmed).region, second);
-        flow.back();
-        assert!(matches!(flow.step(&confirmed), Step::Region(_)));
+        assert!(flow.pick_region(method.regions[0].id));
+        assert_eq!(ready(&flow, &confirmed).region, method.regions[0].id);
     }
 }

@@ -3,19 +3,13 @@
 enum StaleAction implements Exception {
   machine('Machine changed.'),
   shortcuts('Shortcut page changed.'),
-  draft('The draft changed. Reopen the chat.');
+  draft('The draft changed. Reopen the chat.'),
+  rules('These rules changed elsewhere.'),
+  prompts('These prompts changed elsewhere.');
 
   const StaleAction(this.message);
   final String message;
 
-  static String? messageFor(Object error) {
-    if (error is StaleAction) return error.message;
-    final text = error is StateError ? error.message : error;
-    return switch (text) {
-      'Machine changed' || 'Machine changed.' => machine.message,
-      'Shortcut page changed' || 'Shortcut page changed.' => shortcuts.message,
-      'The draft changed. Reopen the chat.' => draft.message,
-      _ => null,
-    };
-  }
+  static String? messageFor(Object error) =>
+      error is StaleAction ? error.message : null;
 }

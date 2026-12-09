@@ -102,7 +102,7 @@ pub(super) fn dump_editor_scene(dir: &std::path::Path) {
     crate::tui::test_support::dump_scene(dir, "workbench-editor", &mut app);
     edited(&mut app);
     key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
-    await_text(&mut app, "Couldn't save the file. Try again.");
+    await_text(&mut app, "Couldn't save the file.");
     crate::tui::test_support::dump_scene(dir, "workbench-editor-save-rejected", &mut app);
 }
 

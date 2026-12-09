@@ -1,21 +1,28 @@
 //! Installing, updating, moving, copying and removing skill folders. Nothing
 //! here runs a skill: files are only copied, and a git source is only cloned.
-use super::files::Root;
-use super::{valid_name, Locations, SOURCE_FILE};
+use super::files::{Entry, Root};
+use super::{valid_name, Locations, INSTALLED_FILE, SOURCE_FILE};
 use anyhow::{bail, ensure, Context};
 use kanto_contracts::skills::{SkillFilePreview, SkillPreview, SkillScope};
-use std::io::Read;
+use rustix::fs::{renameat_with, FileType, RenameFlags};
 use std::path::PathBuf;
 use std::time::Duration;
+use std::{collections::HashSet, ffi::CStr, io::Read};
 
 const MAX_FILES: usize = 2000;
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 20 * 1024 * 1024;
 const PREVIEW_FILES: usize = 200;
 const PREVIEW_TEXT: usize = 8 * 1024;
+const PREVIEW_SKILLS: usize = 100;
+const PREVIEW_SOURCE_ENTRIES: usize = 2000;
+const PREVIEW_SOURCE_BYTES: u64 = 5 * MAX_TOTAL_BYTES;
+// Leave headroom below the client's 4 MiB response limit.
+const PREVIEW_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
+const SOURCE_FOLDERS: [&str; 4] = ["skills", ".agents/skills", ".claude/skills", "."];
 const CLONE_TIMEOUT: Duration = Duration::from_secs(120);
 // Serialize filesystem mutations, never network fetches.
-static MUTATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MUTATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A skill source made ready to read: a local folder, or a fresh shallow clone
 /// that is deleted when this value is dropped.
@@ -23,6 +30,7 @@ struct Fetched {
     dir: PathBuf,
     name: String,
     scratch: Option<PathBuf>,
+    git_commit: Option<String>,
 }
 
 impl Drop for Fetched {
@@ -33,23 +41,10 @@ impl Drop for Fetched {
     }
 }
 
-/// A password or token in the URL would be written into the skill's source file.
-fn embeds_credentials(source: &str) -> bool {
-    let Some((scheme, rest)) = source.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or_default();
-    match authority.rsplit_once('@') {
-        // An ssh user name is not a secret, but an https user name is often a token.
-        Some((user, _)) => scheme == "https" || user.contains(':'),
-        None => false,
-    }
-}
-
 /// The process group of a git clone. Dropping it stops git's ssh and credential
 /// helper children too, so a timeout or a cancelled request leaves nothing running.
 #[cfg(unix)]
-struct ProcessGroup(Option<rustix::process::Pid>);
+pub(crate) struct ProcessGroup(pub(crate) Option<rustix::process::Pid>);
 
 #[cfg(unix)]
 impl Drop for ProcessGroup {
@@ -75,6 +70,7 @@ async fn fetch(locations: &Locations, source: &str) -> anyhow::Result<Fetched> {
             dir,
             name,
             scratch: None,
+            git_commit: None,
         });
     }
     ensure!(
@@ -85,7 +81,7 @@ async fn fetch(locations: &Locations, source: &str) -> anyhow::Result<Fetched> {
         "Use an https or ssh git URL, or the absolute path of a folder on this machine."
     );
     ensure!(
-        !embeds_credentials(source),
+        !super::embeds_credentials(source),
         "The URL contains a password or token. Use an ssh URL or a git credential helper instead."
     );
     let name = source
@@ -100,10 +96,11 @@ async fn fetch(locations: &Locations, source: &str) -> anyhow::Result<Fetched> {
         .join("tmp")
         .join(format!("skill-{}", uuid::Uuid::new_v4()));
     let dir = scratch.join("clone");
-    let fetched = Fetched {
+    let mut fetched = Fetched {
         dir: dir.clone(),
         name,
         scratch: Some(scratch.clone()),
+        git_commit: None,
     };
     std::fs::create_dir_all(&scratch)?;
     let mut clone = tokio::process::Command::new("git");
@@ -152,44 +149,112 @@ async fn fetch(locations: &Locations, source: &str) -> anyhow::Result<Fetched> {
             reason.lines().last().unwrap_or("unknown error").trim()
         );
     }
+    let mut revision = tokio::process::Command::new("git");
+    revision
+        .arg("--git-dir")
+        .arg(dir.join(".git"))
+        .args(["rev-parse", "--verify", "HEAD^{commit}"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(5), revision.output())
+        .await
+        .context("Reading the Git revision took too long.")??;
+    let commit = std::str::from_utf8(&output.stdout)?.trim();
+    ensure!(
+        output.status.success()
+            && matches!(commit.len(), 40 | 64)
+            && commit.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Could not read the Git revision."
+    );
+    fetched.git_commit = Some(commit.to_owned());
     Ok(fetched)
 }
 
-/// Skill folders inside a source: the source itself, or the folders that hold a
-/// `SKILL.md` in `skills/`, `.agents/skills/`, `.claude/skills/` or at its top.
-/// Links are never followed; how many were left out is returned with them.
-fn candidates(fetched: &Fetched) -> (Vec<(String, Root)>, usize) {
-    let Some(root) = Root::new(&fetched.dir) else {
-        return (Vec::new(), 0);
+fn preview_source(fetched: &Fetched) -> anyhow::Result<Vec<SkillPreview>> {
+    let root = Root::new(&fetched.dir).ok_or_else(|| nothing_found(0))?;
+    let mut previews = Vec::new();
+    let mut response_bytes = 2;
+    let mut remaining_bytes = PREVIEW_SOURCE_BYTES;
+    let mut add = |name, dir: &Root| -> anyhow::Result<()> {
+        ensure!(previews.len() < PREVIEW_SKILLS, preview_too_large());
+        let (mut preview, file_bytes) = describe(name, dir)?;
+        preview.git_commit = fetched.git_commit.clone();
+        remaining_bytes = remaining_bytes
+            .checked_sub(file_bytes)
+            .ok_or_else(preview_too_large)?;
+        response_bytes += serde_json::to_vec(&preview)?.len() + 1;
+        ensure!(
+            response_bytes <= PREVIEW_RESPONSE_BYTES,
+            preview_too_large()
+        );
+        previews.push(preview);
+        Ok(())
     };
     if super::description(&root).is_some() {
-        let found = if valid_name(&fetched.name) {
-            vec![(fetched.name.clone(), root)]
-        } else {
-            Vec::new()
-        };
-        return (found, 0);
+        ensure!(valid_name(&fetched.name), nothing_found(0));
+        add(fetched.name.clone(), &root)?;
+        return Ok(previews);
     }
-    let mut found: Vec<(String, Root)> = Vec::new();
+    let mut names = HashSet::new();
+    let mut remaining = PREVIEW_SOURCE_ENTRIES;
     let mut skipped = 0;
-    for sub in ["skills", ".agents/skills", ".claude/skills", "."] {
+    for sub in SOURCE_FOLDERS {
         let Some(container) = root.child(sub) else {
             continue;
         };
-        let listing = container.list();
-        skipped += listing.skipped_links;
-        for name in listing.dirs {
-            if !valid_name(&name) || found.iter().any(|(other, _)| *other == name) {
-                continue;
-            }
-            if let Some(dir) = container.child(&name) {
-                if super::description(&dir).is_some() {
-                    found.push((name, dir));
+        let mut listing = container.dir_entries(remaining)?;
+        ensure!(!listing.truncated, preview_too_large());
+        remaining -= listing.scanned;
+        listing.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, kind) in listing.entries {
+            if kind == FileType::Symlink {
+                skipped += 1;
+            } else if kind == FileType::Directory && valid_name(&name) && !names.contains(&name) {
+                if let Some(dir) = container.child(&name) {
+                    if super::description(&dir).is_some() {
+                        names.insert(name.clone());
+                        add(name, &dir)?;
+                    }
                 }
             }
         }
     }
-    (found, skipped)
+    ensure!(!previews.is_empty(), nothing_found(skipped));
+    Ok(previews)
+}
+
+fn preview_too_large() -> anyhow::Error {
+    anyhow::anyhow!("This source is too large to preview. Choose a smaller folder.")
+}
+
+/// Look up only the selected name; the root skill and earlier folders still win.
+fn selected_skill(fetched: &Fetched, name: &str) -> anyhow::Result<Root> {
+    let root = Root::new(&fetched.dir).ok_or_else(|| nothing_found(0))?;
+    if super::description(&root).is_some() {
+        ensure!(
+            fetched.name == name,
+            "The source has no skill named {name}."
+        );
+        return Ok(root);
+    }
+    let mut skipped = 0;
+    for sub in SOURCE_FOLDERS {
+        let Some(container) = root.child(sub) else {
+            continue;
+        };
+        if container.state(name) == super::files::Entry::Link {
+            skipped += 1;
+        } else if let Some(dir) = container.child(name) {
+            if super::description(&dir).is_some() {
+                return Ok(dir);
+            }
+        }
+    }
+    if skipped > 0 {
+        Err(nothing_found(skipped))
+    } else {
+        bail!("The source has no skill named {name}.")
+    }
 }
 
 fn nothing_found(skipped: usize) -> anyhow::Error {
@@ -204,18 +269,10 @@ fn nothing_found(skipped: usize) -> anyhow::Error {
 /// What each skill in a source contains, shown before anything is installed.
 pub async fn preview(locations: &Locations, source: &str) -> anyhow::Result<Vec<SkillPreview>> {
     let fetched = fetch(locations, source).await?;
-    tokio::task::spawn_blocking(move || {
-        let (found, skipped) = candidates(&fetched);
-        ensure!(!found.is_empty(), nothing_found(skipped));
-        found
-            .into_iter()
-            .map(|(name, dir)| describe(name, &dir))
-            .collect()
-    })
-    .await?
+    tokio::task::spawn_blocking(move || preview_source(&fetched)).await?
 }
 
-fn describe(name: String, dir: &Root) -> anyhow::Result<SkillPreview> {
+fn describe(name: String, dir: &Root) -> anyhow::Result<(SkillPreview, u64)> {
     let mut files = Vec::new();
     let mut budget = (0, 0);
     let mut total_files = 0;
@@ -231,14 +288,18 @@ fn describe(name: String, dir: &Root) -> anyhow::Result<SkillPreview> {
     let (text, _) = dir
         .read_limited("SKILL.md", PREVIEW_TEXT)
         .context("SKILL.md could not be read.")?;
-    Ok(SkillPreview {
-        description: super::description(dir).unwrap_or_default(),
-        name,
-        instructions: String::from_utf8_lossy(&text).into_owned(),
-        files,
-        total_files,
-        has_scripts,
-    })
+    Ok((
+        SkillPreview {
+            git_commit: None,
+            description: super::description(dir).unwrap_or_default(),
+            name,
+            instructions: String::from_utf8_lossy(&text).into_owned(),
+            files,
+            total_files,
+            has_scripts,
+        },
+        budget.1,
+    ))
 }
 
 fn is_plain_text(path: &str) -> bool {
@@ -256,7 +317,11 @@ fn list_files(
     total_files: &mut usize,
     has_scripts: &mut bool,
 ) -> anyhow::Result<()> {
-    let listing = dir.list_limited(MAX_FILES + 1);
+    let listing = dir.list_limited(MAX_FILES + 1)?;
+    ensure!(
+        !listing.truncated,
+        "Too many entries to preview this skill."
+    );
     for name in &listing.files {
         count_entry(budget)?;
         let meta = dir.open(name)?.metadata()?;
@@ -302,44 +367,69 @@ pub async fn install(
     source: &str,
     name: &str,
     scope: SkillScope,
+    git_commit: Option<&str>,
+    authorize: impl Fn() -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let root = locations.install_root(scope)?;
-    install_into(locations, source, name, root, None).await
+    install_into(locations, source, name, scope, None, git_commit, authorize).await
+}
+
+fn check_preview_commit(previewed: Option<&str>, fetched: Option<&str>) -> anyhow::Result<()> {
+    ensure!(
+        previewed == fetched,
+        "The source has changed. Preview it again."
+    );
+    Ok(())
 }
 
 async fn install_into(
     locations: &Locations,
     source: &str,
     name: &str,
-    root: Root,
-    expected: Option<Root>,
+    scope: SkillScope,
+    expected: Option<(Root, Root)>,
+    git_commit: Option<&str>,
+    authorize: impl Fn() -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     ensure!(valid_name(name), "That is not a valid skill name.");
+    if expected.is_none() && scope == SkillScope::Project {
+        locations.check_project_install_root()?;
+    }
     let fetched = fetch(locations, source).await?;
+    if expected.is_none() {
+        check_preview_commit(git_commit, fetched.git_commit.as_deref())?;
+    }
     let source = source.trim().to_owned();
     let name = name.to_owned();
+    let locations = locations.clone();
+    let lock = MUTATIONS.lock().await;
     tokio::task::spawn_blocking(move || {
-        let _lock = MUTATIONS.lock().unwrap();
-        if let Some(expected) = &expected {
-            let current = root
-                .child(&name)
-                .context("The skill was removed while updating. Reload before retrying.")?;
-            let old = rustix::fs::fstat(expected.directory()?)?;
-            let current = rustix::fs::fstat(current.directory()?)?;
-            ensure!(
-                old.st_dev == current.st_dev && old.st_ino == current.st_ino,
-                "The skill changed while updating. Reload before retrying."
-            );
-        }
-        let (found, skipped) = candidates(&fetched);
-        let (_, from) = found
-            .into_iter()
-            .find(|(found, _)| *found == name)
-            .ok_or_else(|| match skipped {
-                0 => anyhow::anyhow!("The source has no skill named {name}."),
-                _ => nothing_found(skipped),
-            })?;
-        place(&from, &root, &name, Some(&source), expected.is_some())
+        let _lock = lock;
+        let (root, expected) = match expected {
+            Some((root, skill)) => (root, Some(skill)),
+            None => {
+                authorize()?;
+                // Creation checks the destination again after the fetch and caller check.
+                (locations.install_root(scope)?, None)
+            }
+        };
+        let replace = expected.is_some();
+        let authorize = || {
+            authorize()?;
+            if let Some(expected) = &expected {
+                let current = root
+                    .child(&name)
+                    .context("The skill was removed while updating. Reload before retrying.")?;
+                let old = rustix::fs::fstat(expected.directory()?)?;
+                let current = rustix::fs::fstat(current.directory()?)?;
+                ensure!(
+                    old.st_dev == current.st_dev && old.st_ino == current.st_ino,
+                    "The skill changed while updating. Reload before retrying."
+                );
+            }
+            Ok(())
+        };
+        let from = selected_skill(&fetched, &name)?;
+        place(&from, &root, &name, Some(&source), replace, None, authorize)
     })
     .await?
 }
@@ -352,10 +442,12 @@ fn place(
     name: &str,
     source: Option<&str>,
     replace: bool,
+    move_from: Option<&Root>,
+    authorize: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     ensure!(valid_name(name), "That is not a valid skill name.");
     ensure!(
-        replace || root.state(name) == super::files::Entry::Missing,
+        replace || root.state(name) == Entry::Missing,
         "{name} is already in that place. Update or remove it first."
     );
     // A copy made inside its own destination would never stop copying itself.
@@ -369,19 +461,42 @@ fn place(
         &stage,
         rustix::fs::Mode::from_raw_mode(0o700),
     )?;
-    let copied = (|| {
+    let copied = (|| -> anyhow::Result<()> {
         let staged = root
             .child(&stage)
             .context("The staging folder is not available.")?;
         let mut budget = (0usize, 0u64);
-        copy_tree(from, &staged, &mut budget)?;
+        copy_tree(from, &staged, &mut budget, move_from.is_some())?;
         if let Some(source) = source {
             use std::io::Write;
             create_file(&staged, SOURCE_FILE)?.write_all(source.as_bytes())?;
+        } else if staged.state(INSTALLED_FILE) == Entry::Missing {
+            create_file(&staged, INSTALLED_FILE)?;
         }
-        publish(root, &stage, name, replace)
+        authorize()?;
+        if let Some(original) = move_from {
+            let dir = original.directory()?;
+            let aside = detach(&dir, name)?;
+            if let Err(error) = publish(root, &stage, name, replace) {
+                rustix::fs::renameat_with(
+                    &dir,
+                    &aside,
+                    &dir,
+                    name,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                )
+                .with_context(|| {
+                    format!("{error:#}. The original could not be restored and is in {aside}.")
+                })?;
+                return Err(error);
+            }
+            clean_up(original, &aside);
+            Ok(())
+        } else {
+            publish(root, &stage, name, replace)
+        }
     })();
-    let _ = remove_entry(root, &stage);
+    clean_up(root, &stage);
     copied
 }
 
@@ -392,7 +507,7 @@ fn publish(root: &Root, stage: &str, name: &str, replace: bool) -> anyhow::Resul
         return swap_in(root, stage, name);
     }
     let dir = root.directory()?;
-    rustix::fs::renameat_with(&dir, stage, &dir, name, rustix::fs::RenameFlags::NOREPLACE)
+    renameat_with(&dir, stage, &dir, name, RenameFlags::NOREPLACE)
         .with_context(|| format!("{name} is already in that place."))
 }
 
@@ -400,14 +515,9 @@ fn publish(root: &Root, stage: &str, name: &str, replace: bool) -> anyhow::Resul
 /// staging path, and a failed exchange leaves the installed copy untouched.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn swap_in(root: &Root, stage: &str, name: &str) -> anyhow::Result<()> {
-    use rustix::fs::{renameat_with, RenameFlags};
     let dir = root.directory()?;
     renameat_with(&dir, stage, &dir, name, RenameFlags::EXCHANGE)
-        .with_context(|| format!("{name} could not be updated."))?;
-    if let Err(error) = remove_entry(root, stage) {
-        tracing::warn!(%error, "The previous copy of {name} could not be removed.");
-    }
-    Ok(())
+        .with_context(|| format!("{name} could not be updated."))
 }
 
 /// Elsewhere the installed copy moves aside first and moves back if the new one
@@ -419,7 +529,7 @@ fn swap_in(root: &Root, stage: &str, name: &str) -> anyhow::Result<()> {
     rustix::fs::renameat(&dir, name, &dir, &aside)?;
     match rustix::fs::renameat(&dir, stage, &dir, name) {
         Ok(()) => {
-            let _ = remove_entry(root, &aside);
+            clean_up(root, &aside);
             Ok(())
         }
         Err(error) => {
@@ -429,10 +539,24 @@ fn swap_in(root: &Root, stage: &str, name: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Copies regular files only: links are never followed, `.git` is skipped, and
-/// the entry count and the bytes actually read are bounded.
-fn copy_tree(from: &Root, to: &Root, budget: &mut (usize, u64)) -> anyhow::Result<()> {
-    let listing = from.list();
+/// Copies regular files only: links are never followed, and the entry and byte
+/// counts are bounded. A move cannot discard a directory excluded from the copy.
+fn copy_tree(
+    from: &Root,
+    to: &Root,
+    budget: &mut (usize, u64),
+    moving: bool,
+) -> anyhow::Result<()> {
+    let listing = if moving {
+        let listing = from.list_for_move(MAX_FILES)?.ok_or_else(too_large)?;
+        ensure!(
+            !listing.dirs.iter().any(|name| name == ".git"),
+            "This skill contains a .git folder. Copy it instead to keep the original."
+        );
+        listing
+    } else {
+        from.list()
+    };
     for name in &listing.files {
         count_entry(budget)?;
         let mut file = from.open(name)?;
@@ -452,7 +576,7 @@ fn copy_tree(from: &Root, to: &Root, budget: &mut (usize, u64)) -> anyhow::Resul
         let child = from
             .child(name)
             .with_context(|| format!("{name} could not be read."))?;
-        copy_tree(&child, &to.ensure_child(name)?, budget)?;
+        copy_tree(&child, &to.ensure_child(name)?, budget, moving)?;
     }
     Ok(())
 }
@@ -491,45 +615,87 @@ fn create_file(root: &Root, name: &str) -> anyhow::Result<std::fs::File> {
     )?))
 }
 
-fn remove_entry(root: &Root, name: &str) -> anyhow::Result<()> {
-    use super::files::Entry;
-    let flags = match root.state(name) {
-        Entry::Missing => return Ok(()),
-        Entry::Dir => {
-            let child = root
-                .child(name)
-                .context("The skill folder is not available.")?;
-            // Include links in deletion, but never follow them.
-            for (entry, _) in child.dir_entries()? {
-                remove_entry(&child, &entry)?;
-            }
-            rustix::fs::AtFlags::REMOVEDIR
-        }
-        _ => rustix::fs::AtFlags::empty(),
+fn detach(dir: &std::fs::File, name: &str) -> anyhow::Result<String> {
+    let aside = format!(".{name}-{}", uuid::Uuid::new_v4());
+    rustix::fs::renameat_with(dir, name, dir, &aside, rustix::fs::RenameFlags::NOREPLACE)?;
+    Ok(aside)
+}
+
+fn clean_up(root: &Root, name: &str) {
+    if let Err(error) = root.directory().and_then(|dir| {
+        let name = std::ffi::CString::new(name)?;
+        remove_entry(&dir, &name)
+    }) {
+        tracing::warn!(%error, path = %root.path().join(name).display(), "Skill cleanup left files behind");
+    }
+}
+
+fn remove_entry(dir: &std::fs::File, name: &CStr) -> anyhow::Result<()> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
+
+    let stat = match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
-    rustix::fs::unlinkat(&root.directory()?, name, flags)?;
+    let flags = if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+        let child = std::fs::File::from(fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        for entry in fs::Dir::read_from(&child)? {
+            let entry = entry?;
+            if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+                remove_entry(&child, entry.file_name())?;
+            }
+        }
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    fs::unlinkat(dir, name, flags)?;
     Ok(())
 }
 
-fn find(locations: &Locations, name: &str, scope: SkillScope) -> anyhow::Result<(Root, Root)> {
+fn find(
+    locations: &Locations,
+    name: &str,
+    scope: SkillScope,
+    include_broken: bool,
+) -> anyhow::Result<(Root, Root)> {
     ensure!(valid_name(name), "That is not a valid skill name.");
-    for root in locations.skill_roots(scope) {
+    let mut broken = None;
+    for (root, installed) in locations.skill_roots(scope) {
         if let Some(skill) = root.child(name) {
             if super::description(&skill).is_some() {
                 return Ok((root, skill));
             }
+            if include_broken && super::broken_install(&skill, installed) {
+                broken = Some((root, skill));
+            }
         }
     }
-    bail!("{name} is not installed in that place.")
+    broken.with_context(|| format!("{name} is not available in that place."))
 }
 
-pub async fn remove(locations: &Locations, name: &str, scope: SkillScope) -> anyhow::Result<()> {
+pub async fn remove(
+    locations: &Locations,
+    name: &str,
+    scope: SkillScope,
+    authorize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
     let locations = locations.clone();
     let name = name.to_owned();
+    let lock = MUTATIONS.lock().await;
     tokio::task::spawn_blocking(move || {
-        let _lock = MUTATIONS.lock().unwrap();
-        let (root, _skill) = find(&locations, &name, scope)?;
-        remove_entry(&root, &name)
+        let _lock = lock;
+        let (root, _skill) = find(&locations, &name, scope, true)?;
+        authorize()?;
+        let aside = detach(&root.directory()?, &name)?;
+        clean_up(&root, &aside);
+        Ok(())
     })
     .await?
 }
@@ -541,28 +707,39 @@ pub async fn transfer(
     from: SkillScope,
     to: SkillScope,
     remove_original: bool,
+    authorize: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
 ) -> anyhow::Result<()> {
     ensure!(from != to, "Choose the other place.");
     let locations = locations.clone();
     let name = name.to_owned();
+    let lock = MUTATIONS.lock().await;
     tokio::task::spawn_blocking(move || {
-        let _lock = MUTATIONS.lock().unwrap();
+        let _lock = lock;
         // Resolve the source under the same lock as publication and removal, so
         // a concurrent update cannot be deleted after an older copy was read.
-        let (source, from) = find(&locations, &name, from)?;
+        let (source, from) = find(&locations, &name, from, false)?;
         let root = locations.install_root(to)?;
-        place(&from, &root, &name, None, false)?;
-        match remove_original {
-            true => remove_entry(&source, &name),
-            false => Ok(()),
-        }
+        place(
+            &from,
+            &root,
+            &name,
+            None,
+            false,
+            remove_original.then_some(&source),
+            authorize,
+        )
     })
     .await?
 }
 
 /// Fetches the recorded source again and replaces the installed copy where it is.
-pub async fn update(locations: &Locations, name: &str, scope: SkillScope) -> anyhow::Result<()> {
-    let (root, skill) = find(locations, name, scope)?;
+pub async fn update(
+    locations: &Locations,
+    name: &str,
+    scope: SkillScope,
+    authorize: impl Fn() -> anyhow::Result<()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let (root, skill) = find(locations, name, scope, true)?;
     let source = skill
         .read_limited(SOURCE_FILE, 4096)
         .and_then(|(bytes, _)| String::from_utf8(bytes).ok())
@@ -571,7 +748,16 @@ pub async fn update(locations: &Locations, name: &str, scope: SkillScope) -> any
                 "{name} was not installed from a source, so there is nothing to update from."
             )
         })?;
-    install_into(locations, &source, name, root, Some(skill)).await
+    install_into(
+        locations,
+        &source,
+        name,
+        scope,
+        Some((root, skill)),
+        None,
+        authorize,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -592,14 +778,15 @@ mod tests {
         let source = Root::new(&temp.join("source")).unwrap();
         std::fs::rename(project.join(".agents"), project.join("moved")).unwrap();
         std::os::unix::fs::symlink(&outside, project.join(".agents")).unwrap();
-        place(&source, &root, "alpha", None, true).unwrap();
-        place(&source, &root, "beta", None, false).unwrap();
+        place(&source, &root, "alpha", None, true, None, || Ok(())).unwrap();
+        place(&source, &root, "beta", None, false, None, || Ok(())).unwrap();
         assert_eq!(
             std::fs::read_to_string(project.join("moved/skills/alpha/SKILL.md")).unwrap(),
             "new skill"
         );
         assert!(project.join("moved/skills/beta/SKILL.md").exists());
-        remove_entry(&root, "alpha").unwrap();
+        let aside = detach(&root.directory().unwrap(), "alpha").unwrap();
+        clean_up(&root, &aside);
         assert!(!project.join("moved/skills/alpha").exists());
         assert_eq!(
             std::fs::read_to_string(outside.join("skills/alpha/keep")).unwrap(),
@@ -635,13 +822,14 @@ mod update_tests {
             project: Some(project.clone()),
             opened_project: None,
         };
-        let lock = MUTATIONS.lock().unwrap();
+        let lock = MUTATIONS.lock().await;
         let moving = transfer(
             &locations,
             "demo",
             SkillScope::Personal,
             SkillScope::Project,
             true,
+            || Ok(()),
         );
         tokio::pin!(moving);
         assert!(futures_util::poll!(&mut moving).is_pending());
@@ -652,6 +840,8 @@ mod update_tests {
             "demo",
             None,
             true,
+            None,
+            || Ok(()),
         )
         .unwrap();
         drop(lock);
@@ -663,6 +853,16 @@ mod update_tests {
         );
         assert!(!personal.join("demo").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn git_install_requires_the_previewed_commit() {
+        let previewed = "a".repeat(40);
+        let changed = "b".repeat(40);
+        assert!(check_preview_commit(Some(&previewed), Some(&previewed)).is_ok());
+        assert!(check_preview_commit(Some(&previewed), Some(&changed)).is_err());
+        assert!(check_preview_commit(None, Some(&changed)).is_err());
+        assert!(check_preview_commit(None, None).is_ok());
     }
 
     #[tokio::test]
@@ -695,8 +895,10 @@ mod update_tests {
                 &locations,
                 source.to_str().unwrap(),
                 "demo",
-                Root::new(&installed).unwrap(),
-                Some(expected)
+                SkillScope::Personal,
+                Some((Root::new(&installed).unwrap(), expected)),
+                None,
+                || Ok(()),
             )
             .await
             .is_err());

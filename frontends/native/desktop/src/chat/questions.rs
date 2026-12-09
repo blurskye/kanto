@@ -1,7 +1,6 @@
-//! A pending question takes the editor's place without touching its draft.
+//! A pending question attaches to the composer without touching its chat draft.
 
 use crate::{
-    avatar,
     chat::ChatView,
     composer::input::{InputEvent, TextInput},
     icons, motion, net,
@@ -9,7 +8,7 @@ use crate::{
 };
 use gpui::{
     div, prelude::*, transparent_black, AnyElement, ClickEvent, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, KeyDownEvent, SharedString, Stateful, Subscription, Window,
+    Focusable, FontWeight, KeyDownEvent, SharedString, Stateful, Subscription, Window,
 };
 use kanto_client::connection::ClientError;
 use kanto_contracts::runs::questions::{
@@ -19,6 +18,8 @@ use kanto_frontend_shared::conversations::questions::AnswerDraft;
 use std::time::Duration;
 
 const ANSWER_HOLD: Duration = Duration::from_millis(1500);
+const CHOICE_PLACEHOLDER: &str =
+    "Type your own answer, or leave this blank to use the selected option";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChoiceKey {
@@ -54,40 +55,26 @@ pub(super) struct Form {
     inputs: Vec<Entity<TextInput>>,
     focus: FocusHandle,
     step: usize,
-    other: bool,
+    other: Vec<bool>,
+    folded: bool,
     sending: Option<Resolution>,
     held: bool,
+    /// The answer's own check, shown under the question.
     error: Option<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Form {
-    fn typing(&self, question: &Question) -> bool {
-        self.other || matches!(question.kind, QuestionKind::Text | QuestionKind::Number)
+    fn input(&self, question: &Question) -> Option<&Entity<TextInput>> {
+        match question.kind {
+            QuestionKind::Choice if question.allow_other => Some(&self.inputs[self.step]),
+            QuestionKind::Text | QuestionKind::Number => Some(&self.inputs[self.step]),
+            _ => None,
+        }
     }
 
     fn can_advance(&self, question: &Question) -> bool {
-        if self.sending.is_some() {
-            return false;
-        }
-        let typed = self.draft.other[self.step].trim();
-        let values = match question.kind {
-            QuestionKind::Choice if !self.other => self.draft.selected[self.step]
-                .iter()
-                .filter_map(|&index| {
-                    question
-                        .options
-                        .get(index)
-                        .map(|option| option.label.clone())
-                })
-                .collect(),
-            _ => vec![typed.to_owned()],
-        };
-        AskUser {
-            questions: vec![question.clone()],
-        }
-        .validate_answers(&[values])
-        .is_ok()
+        self.sending.is_none() && self.draft.answer(self.step, question).is_ok()
     }
 }
 
@@ -116,17 +103,17 @@ impl ChatView {
     }
 
     pub(super) fn refresh_question_slot(&self, cx: &mut Context<Self>) {
-        let focus = self.questions.first().and_then(|pending| {
+        let slot = self.questions.first().and_then(|pending| {
             let form = self.forms.get(&pending.id)?;
             let question = pending.questions.get(form.step)?;
-            Some(if form.typing(question) {
-                form.inputs[form.step].read(cx).focus_handle(cx)
-            } else {
-                form.focus.clone()
-            })
+            Some((
+                form.focus.clone(),
+                form.input(question).cloned(),
+                form.can_advance(question),
+            ))
         });
         self.composer
-            .update(cx, |composer, cx| composer.set_question_focus(focus, cx));
+            .update(cx, |composer, cx| composer.set_question_slot(slot, cx));
         cx.notify();
     }
 
@@ -134,6 +121,13 @@ impl ChatView {
     pub(super) fn on_question_update(&mut self, question: PendingQuestion, cx: &mut Context<Self>) {
         let id = question.id.clone();
         if question.status != QuestionStatus::Pending {
+            if !self.questions.iter().any(|pending| {
+                pending.id == id
+                    && pending.run_id == question.run_id
+                    && pending.tool_call_id == question.tool_call_id
+            }) {
+                return;
+            }
             if let Some(form) = self.forms.get_mut(&id) {
                 if form.held {
                     return;
@@ -160,11 +154,33 @@ impl ChatView {
             }
             return;
         }
+        if self.forms.get(&id).is_some_and(|form| form.held) {
+            return;
+        }
+        if let Some(index) = self.questions.iter().position(|pending| pending.id == id) {
+            let pending = &self.questions[index];
+            if pending.questions == question.questions
+                && pending.run_id == question.run_id
+                && pending.tool_call_id == question.tool_call_id
+            {
+                self.questions[index] = question;
+                return;
+            }
+        }
+        if (AskUser {
+            questions: question.questions.clone(),
+        })
+        .validate()
+        .is_err()
+        {
+            self.remove_question(&id, cx);
+            return;
+        }
+        let form = Self::new_question_form(&question, cx);
+        self.forms.insert(id.clone(), form);
         if let Some(pending) = self.questions.iter_mut().find(|pending| pending.id == id) {
             *pending = question;
-        } else if !question.questions.is_empty() {
-            self.forms
-                .insert(id, Self::new_question_form(&question, cx));
+        } else {
             self.questions.push(question);
         }
         self.refresh_question_slot(cx);
@@ -179,30 +195,49 @@ impl ChatView {
     fn new_question_form(pending: &PendingQuestion, cx: &mut Context<Self>) -> Form {
         let mut inputs = Vec::new();
         let mut subscriptions = Vec::new();
-        for index in 0..pending.questions.len() {
-            let input = cx.new(|cx| TextInput::new(cx, "Your answer", false, false));
+        for (index, question) in pending.questions.iter().enumerate() {
+            let placeholder = if question.kind == QuestionKind::Choice {
+                CHOICE_PLACEHOLDER
+            } else {
+                "Type your own answer"
+            };
+            let input = cx.new(|cx| TextInput::new(cx, placeholder, false, false).tab_stop());
             let id = pending.id.clone();
             subscriptions.push(cx.subscribe(
                 &input,
-                move |this: &mut Self, input, event: &InputEvent, cx| match event {
-                    InputEvent::Changed => {
-                        let text = input.read(cx).text().to_owned();
-                        let Some(form) = this.forms.get_mut(&id) else {
-                            return;
-                        };
-                        if form.sending.is_some() {
-                            let held = form.draft.other[index].clone();
-                            cx.defer(move |cx| {
-                                input.update(cx, |input, cx| input.set_text(&held, cx))
-                            });
-                        } else {
-                            form.draft.other[index] = text;
-                            form.error = None;
-                            this.refresh_question_slot(cx);
+                move |this: &mut Self, input, event: &InputEvent, cx| {
+                    match event {
+                        InputEvent::Changed => {
+                            let text = input.read(cx).text().to_owned();
+                            let Some(form) = this
+                                .forms
+                                .get_mut(&id)
+                                .filter(|form| form.inputs.get(index) == Some(&input))
+                            else {
+                                return;
+                            };
+                            if form.sending.is_some() {
+                                let held = form.draft.other[index].clone();
+                                cx.defer(move |cx| {
+                                    input.update(cx, |input, cx| input.set_text(&held, cx))
+                                });
+                            } else {
+                                form.draft.other[index] = text;
+                                form.error = None;
+                                this.refresh_question_slot(cx);
+                            }
                         }
+                        InputEvent::Submit
+                            if this
+                                .forms
+                                .get(&id)
+                                .and_then(|form| form.inputs.get(form.step))
+                                == Some(&input) =>
+                        {
+                            this.advance_question(&id, cx);
+                        }
+                        _ => {}
                     }
-                    InputEvent::Submit => this.advance_question(&id, cx),
-                    _ => {}
                 },
             ));
             inputs.push(input);
@@ -212,7 +247,8 @@ impl ChatView {
             inputs,
             focus: cx.focus_handle(),
             step: 0,
-            other: false,
+            other: vec![false; pending.questions.len()],
+            folded: false,
             sending: None,
             held: false,
             error: None,
@@ -220,7 +256,13 @@ impl ChatView {
         }
     }
 
-    fn choose_answer(&mut self, id: &str, choice: ChoiceKey, cx: &mut Context<Self>) {
+    fn choose_answer(
+        &mut self,
+        id: &str,
+        choice: ChoiceKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(pending), Some(form)) = (
             self.questions.first().filter(|pending| pending.id == id),
             self.forms.get_mut(id),
@@ -228,37 +270,66 @@ impl ChatView {
             return;
         };
         let question = &pending.questions[form.step];
-        if form.sending.is_some() || form.typing(question) {
+        if form.sending.is_some() || question.kind != QuestionKind::Choice {
             return;
         }
         form.error = None;
-        match choice {
-            ChoiceKey::Other => form.other = true,
-            ChoiceKey::Option(option) => {
-                form.draft.choose(&pending.questions, form.step, option);
-                form.inputs[form.step].update(cx, |input, cx| input.set_text("", cx));
-                if !question.multi_select {
-                    self.advance_question(id, cx);
-                    return;
-                }
+        form.folded = false;
+        let focus = match choice {
+            ChoiceKey::Other => {
+                form.other[form.step] = true;
+                form.draft.selected[form.step].clear();
+                form.inputs[form.step].read(cx).focus_handle(cx)
             }
-        }
+            ChoiceKey::Option(option) => {
+                // The choice is a fallback, not a replacement for what the user typed.
+                let typed = std::mem::take(&mut form.draft.other[form.step]);
+                form.draft.choose(&pending.questions, form.step, option);
+                form.draft.other[form.step] = typed;
+                form.other[form.step] = false;
+                form.focus.clone()
+            }
+        };
         self.refresh_question_slot(cx);
+        window.focus(&focus);
+    }
+
+    fn focus_question_card(&self, cx: &mut Context<Self>) {
+        self.composer
+            .update(cx, |composer, cx| composer.request_focus(cx));
     }
 
     fn back_question(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(form) = self.forms.get_mut(id).filter(|form| form.sending.is_none()) else {
             return;
         };
-        if form.other {
-            form.other = false;
-            form.draft.other[form.step].clear();
-            form.inputs[form.step].update(cx, |input, cx| input.set_text("", cx));
-        } else {
-            form.step = form.step.saturating_sub(1);
-        }
+        form.step = form.step.saturating_sub(1);
         form.error = None;
         self.refresh_question_slot(cx);
+        // Both choice steps share a focus handle; a pointer click can still move focus.
+        self.focus_question_card(cx);
+    }
+
+    fn fold_question(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(form) = self.forms.get_mut(id) else {
+            return;
+        };
+        form.folded = !form.folded;
+        self.focus_question_card(cx);
+        cx.notify();
+    }
+
+    pub(super) fn answer_current_question(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.questions.first() {
+            let id = pending.id.clone();
+            if self
+                .forms
+                .get(&id)
+                .is_some_and(|form| form.can_advance(&pending.questions[form.step]))
+            {
+                self.advance_question(&id, cx);
+            }
+        }
     }
 
     fn advance_question(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -268,14 +339,19 @@ impl ChatView {
         ) else {
             return;
         };
+        if form.sending.is_some() {
+            return;
+        }
         if !form.can_advance(&pending.questions[form.step]) {
+            form.error = Some("Check your answer and try again.");
+            self.refresh_question_slot(cx);
             return;
         }
         if form.step + 1 < pending.questions.len() {
             form.step += 1;
-            form.other = false;
             form.error = None;
             self.refresh_question_slot(cx);
+            self.focus_question_card(cx);
         } else {
             self.resolve_question(id, Resolution::Answer, cx);
         }
@@ -293,6 +369,8 @@ impl ChatView {
         }
         let answer = if resolution == Resolution::Answer {
             let Ok(answers) = form.draft.answers(&pending.questions) else {
+                form.error = Some("Check your answers and try again.");
+                self.refresh_question_slot(cx);
                 return;
             };
             Some(AnswerQuestion {
@@ -306,6 +384,7 @@ impl ChatView {
         form.error = None;
         let connection = self.session.connection.clone();
         let run = pending.run_id.clone();
+        let first_input = form.inputs[0].entity_id();
         let (id, epoch) = (id.to_owned(), self.epoch);
         let target = id.clone();
         let request = net::spawn(cx, async move {
@@ -318,7 +397,12 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let result = request.await;
             this.update(cx, |chat, cx| {
-                if chat.epoch != epoch {
+                if chat.epoch != epoch
+                    || !chat
+                        .forms
+                        .get(&id)
+                        .is_some_and(|form| form.inputs[0].entity_id() == first_input)
+                {
                     return;
                 }
                 chat.on_question_resolution(&id, resolution, result, cx);
@@ -341,42 +425,66 @@ impl ChatView {
             Err(_) => {
                 if let Some(form) = self.forms.get_mut(id).filter(|form| !form.held) {
                     form.sending = None;
-                    form.error = Some(match resolution {
-                        Resolution::Answer => "Couldn't send your answer. Try again.",
-                        Resolution::Dismiss => "Couldn't dismiss the question. Try again.",
-                    });
+                    crate::toast::show(
+                        match resolution {
+                            Resolution::Answer => "Couldn't send your answer.",
+                            Resolution::Dismiss => "Couldn't dismiss the question.",
+                        },
+                        cx,
+                    );
                     self.refresh_question_slot(cx);
                 }
             }
         }
     }
 
-    fn question_key(&mut self, id: &str, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let (Some(pending), Some(form)) = (
-            self.questions.first().filter(|pending| pending.id == id),
-            self.forms.get(id),
-        ) else {
-            return;
+    pub(super) fn question_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(pending) = self.questions.first() else {
+            return false;
+        };
+        let Some(form) = self.forms.get(&pending.id) else {
+            return false;
         };
         let key = &event.keystroke;
-        if key.modifiers.control
-            || key.modifiers.alt
-            || key.modifiers.platform
-            || key.modifiers.shift
-        {
-            return;
+        if key.modifiers != gpui::Modifiers::default() {
+            return false;
         }
-        if key.key == "escape" && form.other {
-            cx.stop_propagation();
-            self.back_question(id, cx);
-        } else if !form.typing(&pending.questions[form.step]) {
-            if let Some(choice) = choice_key(&pending.questions[form.step], &key.key) {
-                cx.stop_propagation();
+        let question = &pending.questions[form.step];
+        let on_card = form.focus.is_focused(window);
+        let in_input = form
+            .input(question)
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        if !on_card && !in_input && !form.focus.contains_focused(window, cx) {
+            return false;
+        }
+        let id = pending.id.clone();
+        match key.key.as_str() {
+            "escape" => {
                 if !event.is_held {
-                    self.choose_answer(id, choice, cx);
+                    self.resolve_question(&id, Resolution::Dismiss, cx);
                 }
             }
+            "enter" if on_card => {
+                if !event.is_held && form.can_advance(question) {
+                    self.advance_question(&id, cx);
+                }
+            }
+            digit if on_card => {
+                let Some(choice) = choice_key(question, digit) else {
+                    return false;
+                };
+                if !event.is_held {
+                    self.choose_answer(&id, choice, window, cx);
+                }
+            }
+            _ => return false,
         }
+        true
     }
 
     pub(super) fn render_question(
@@ -393,78 +501,92 @@ impl ChatView {
         let target = pending.id.clone();
         let enabled = form.sending.is_none();
         let step = form.step;
-        let last = step + 1 == pending.questions.len();
 
-        let mut header = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .min_h(px(20.))
-            .text_size(px(12.))
-            .text_color(theme.secondary);
-        if let Some(name) = self.question_names.get(&pending.id) {
-            header = header
-                .child(avatar::agent::face(
-                    name,
-                    avatar::agent::profile(self.agents.as_deref().unwrap_or_default(), None, name),
-                    18.,
-                    false,
-                    theme,
-                ))
-                .child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(name.clone()),
-                )
-                .child("asks");
-        }
-        let dismiss = button("question-dismiss", theme, false, enabled)
-            .h(px(22.))
-            .px(px(9.))
-            .text_size(px(12.))
-            .foreground(theme.secondary, theme.text, theme.text)
-            .child("Dismiss")
+        let asks = if pending.questions.len() > 1 {
+            format!("asks · {} of {}", step + 1, pending.questions.len())
+        } else {
+            "asks".into()
+        };
+        let dismiss = header_button("question-dismiss", theme, enabled)
+            .size(px(24.))
+            .child(icons::icon(icons::CLOSE, px(14.), theme.muted))
+            .tooltip(|_, cx| cx.new(|_| super::transcript::CopyTooltip("Dismiss")).into())
             .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
                 chat.resolve_question(&target, Resolution::Dismiss, cx)
             }));
-        header = header
-            .children((!last || step > 0).then(|| {
-                div().text_color(theme.muted).child(format!(
-                    "· {} of {}",
-                    step + 1,
-                    pending.questions.len()
-                ))
-            }))
-            .child(div().flex_1())
-            .children((self.questions.len() > 1).then(|| {
+        let back = (step > 0).then(|| {
+            let target = pending.id.clone();
+            header_button("question-back", theme, enabled)
+                .h(px(24.))
+                .px(px(4.))
+                .child("‹ Back")
+                .on_click(
+                    cx.listener(move |chat, _: &ClickEvent, _, cx| chat.back_question(&target, cx)),
+                )
+        });
+        let has_options = matches!(question.kind, QuestionKind::Choice | QuestionKind::Checkbox);
+        let fold = has_options.then(|| {
+            let target = pending.id.clone();
+            let (glyph, label) = if form.folded {
+                (icons::CHEVRON_UP, "Show options")
+            } else {
+                (icons::CHEVRON_DOWN, "Hide options")
+            };
+            header_button("question-fold", theme, true)
+                .size(px(24.))
+                .child(icons::icon(glyph, px(14.), theme.muted))
+                .tooltip(move |_, cx| cx.new(|_| super::transcript::CopyTooltip(label)).into())
+                .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
+                    chat.fold_question(&target, cx);
+                }))
+        });
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_h(px(24.))
+            .text_size(px(12.))
+            .text_color(theme.muted)
+            .children(self.question_names.get(&pending.id).map(|name| {
                 div()
-                    .text_color(theme.muted)
-                    .child(format!("+{} more", self.questions.len() - 1))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.secondary)
+                    .child(name.clone())
             }))
-            .child(div().mr(px(-6.)).child(dismiss));
+            .child(asks)
+            .child(div().flex_1())
+            .children(
+                (self.questions.len() > 1)
+                    .then(|| div().child(format!("+{} more", self.questions.len() - 1))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .children(back)
+                    .children(fold)
+                    .child(dismiss),
+            );
 
-        let target = pending.id.clone();
         let card = div()
             .id("question-bar")
             .track_focus(&form.focus)
             .debug_selector(|| "question-bar".into())
-            .on_key_down(
-                cx.listener(move |chat, event, _, cx| chat.question_key(&target, event, cx)),
-            )
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .pt(px(12.))
-            .px(px(14.))
-            .pb(px(4.))
-            .text_size(px(13.))
-            .line_height(px(20.))
+            .px(px(24.))
+            .pt(px(16.))
+            .pb(px(26.))
+            .rounded(px(16.))
+            .border_1()
+            .border_color(theme.line)
+            .bg(theme.content)
             .text_color(theme.text)
             .child(header)
             .child(
                 div()
                     .id("question-prompt")
+                    .mt(px(8.))
                     .max_h(window.viewport_size().height * 0.18)
                     .overflow_y_scroll()
                     .children(question.header.as_ref().map(|header| {
@@ -473,90 +595,22 @@ impl ChatView {
                             .text_size(px(12.))
                             .child(header.clone())
                     }))
-                    .child(question.question.clone()),
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(22.))
+                            .font_weight(FontWeight::NORMAL)
+                            .child(question.question.clone()),
+                    ),
             );
-        let advance = |cx: &mut Context<Self>| {
-            let target = pending.id.clone();
-            button("question-send", theme, true, form.can_advance(question))
-                .h(px(28.))
-                .px(px(10.))
-                .text_size(px(12.))
-                .child("Send")
-                .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
-                    chat.advance_question(&target, cx)
-                }))
-        };
-        let back = |in_field, cx: &mut Context<Self>| {
-            let target = pending.id.clone();
-            button("question-back", theme, false, enabled)
-                .h(px(if in_field { 28. } else { 22. }))
-                .px(px(if in_field { 10. } else { 8. }))
-                .text_size(px(12.))
-                .when(in_field, |button| {
-                    button.border_1().border_color(theme.line_strong)
-                })
-                .when(!in_field, |button| {
-                    button
-                        .foreground(theme.muted, theme.text, theme.text)
-                        .gap(px(4.))
-                        .colored_child(theme.muted, theme.text, theme.text, |ink| {
-                            gpui::svg()
-                                .path(icons::ARROW_DOWN)
-                                .size(px(12.))
-                                .text_color(ink)
-                                .with_transformation(gpui::Transformation::rotate(
-                                    gpui::percentage(0.25),
-                                ))
-                                .into_any_element()
-                        })
-                })
-                .child("Back")
-                .on_click(
-                    cx.listener(move |chat, _: &ClickEvent, _, cx| chat.back_question(&target, cx)),
-                )
-        };
-        let body = if form.typing(question) {
-            let input = form.inputs[step].clone();
-            let focused = input.read(cx).focus_handle(cx).is_focused(window);
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .h(px(28.))
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(theme.input)
-                        .border_1()
-                        .border_color(if focused {
-                            motion::mix(theme.line_strong, theme.accent, 0.7)
-                        } else {
-                            theme.line_strong
-                        })
-                        .when(focused, |field| {
-                            field.shadow(vec![gpui::BoxShadow {
-                                color: theme.accent.opacity(0.18),
-                                offset: gpui::point(px(0.), px(0.)),
-                                blur_radius: px(0.),
-                                spread_radius: px(3.),
-                            }])
-                        })
-                        .child(div().w_full().min_w_0().child(input)),
-                )
-                .children((form.other || step > 0).then(|| back(true, cx)))
-                .child(advance(cx))
-                .into_any_element()
-        } else {
+        let options = if has_options && !form.folded {
             let mut options = div()
                 .id("question-options")
+                .mt(px(12.))
+                .mx(px(-8.))
                 .flex()
                 .flex_col()
-                .mx(px(-6.))
+                .gap(px(2.))
                 .min_w_0()
                 .max_h(window.viewport_size().height * 0.35)
                 .overflow_y_scroll();
@@ -564,7 +618,7 @@ impl ChatView {
                 let checked = form.draft.is_checked(step);
                 let target = pending.id.clone();
                 options = options.child(
-                    option_row("question-check", theme, enabled, checked)
+                    option_row("question-check", theme, enabled)
                         .child(
                             div()
                                 .size(px(16.))
@@ -594,11 +648,10 @@ impl ChatView {
             } else {
                 for (index, option) in question.options.iter().enumerate() {
                     let target = pending.id.clone();
-                    let selected = form.draft.selected[step].contains(&index)
-                        && form.draft.other[step].is_empty();
+                    let selected = !form.other[step] && form.draft.selected[step].contains(&index);
                     options = options.child(
-                        option_row(("question-option", index), theme, enabled, selected)
-                            .child(number(index + 1, theme.text))
+                        option_row(("question-option", index), theme, enabled)
+                            .child(radio(selected, question.multi_select, theme))
                             .child(
                                 div()
                                     .min_w_0()
@@ -606,56 +659,43 @@ impl ChatView {
                                     .child(option.label.clone())
                                     .children(option.description.clone().map(|description| {
                                         div()
+                                            .mt(px(1.))
                                             .text_size(px(12.))
-                                            .text_color(theme.secondary)
+                                            .line_height(px(16.))
+                                            .text_color(theme.muted)
                                             .child(description)
                                     })),
                             )
-                            .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
-                                chat.choose_answer(&target, ChoiceKey::Option(index), cx);
+                            .children((index < 9).then(|| number(index + 1, theme)))
+                            .on_click(cx.listener(move |chat, _: &ClickEvent, window, cx| {
+                                chat.choose_answer(&target, ChoiceKey::Option(index), window, cx);
                             })),
                     );
                 }
                 if question.allow_other {
                     let target = pending.id.clone();
                     options = options.child(
-                        option_row("question-other", theme, enabled, false)
-                            .text_color(theme.secondary)
-                            .child(number(question.options.len() + 1, theme.secondary))
-                            .child("Other…")
-                            .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
-                                chat.choose_answer(&target, ChoiceKey::Other, cx);
+                        option_row("question-other", theme, enabled)
+                            .child(radio(form.other[step], question.multi_select, theme))
+                            .child(div().flex_1().child("Something else"))
+                            .children(
+                                (question.options.len() < 9)
+                                    .then(|| number(question.options.len() + 1, theme)),
+                            )
+                            .on_click(cx.listener(move |chat, _: &ClickEvent, window, cx| {
+                                chat.choose_answer(&target, ChoiceKey::Other, window, cx);
                             })),
                     );
                 }
             }
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(options)
-                .children(
-                    (step > 0 || question.multi_select || question.kind == QuestionKind::Checkbox)
-                        .then(|| {
-                            div()
-                                .flex()
-                                .items_center()
-                                .children(
-                                    (step > 0).then(|| div().ml(px(-8.)).child(back(false, cx))),
-                                )
-                                .child(div().flex_1())
-                                .children(
-                                    (question.multi_select
-                                        || question.kind == QuestionKind::Checkbox)
-                                        .then(|| advance(cx)),
-                                )
-                        }),
-                )
-                .into_any_element()
+            Some(options)
+        } else {
+            None
         };
-        card.child(body)
+        card.children(options)
             .children(form.error.map(|message| {
                 div()
+                    .mt(px(8.))
                     .text_size(px(12.))
                     .text_color(theme.danger)
                     .child(message)
@@ -664,87 +704,81 @@ impl ChatView {
     }
 }
 
-fn button(id: &'static str, theme: Theme, primary: bool, enabled: bool) -> motion::Feedback {
-    let (fill, hover, ink) = match (primary, enabled) {
-        (true, false) => (theme.selected, theme.selected, theme.muted),
-        (true, true) => (
-            theme.text,
-            motion::mix(theme.chrome, theme.text, 0.88),
-            theme.chrome,
-        ),
-        (false, _) => (transparent_black(), theme.hover, theme.text),
-    };
+fn header_button(id: &'static str, theme: Theme, enabled: bool) -> motion::Feedback {
     motion::feedback(
         div()
             .id(id)
+            .debug_selector(move || id.into())
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(px(6.))
-            .when(enabled, |row| {
-                row.cursor_pointer()
-                    .hover(|style| style.cursor_pointer())
-                    .active(|style| style.cursor_pointer())
-            }),
-        fill,
-        hover,
-        hover,
+            .when(enabled, |row| row.cursor_pointer()),
+        transparent_black(),
+        theme.hover,
+        theme.hover,
         enabled,
     )
-    .text_color(ink)
+    .text_color(theme.muted)
+    .text_size(px(12.))
+    .foreground(theme.muted, theme.text, theme.text)
     .when(enabled, |row| row.focus_outline(theme.accent))
-    .when(!enabled && !primary, |row| row.opacity(0.45))
+    .when(!enabled, |row| row.opacity(0.45))
 }
 
-fn option_row(
-    id: impl Into<gpui::ElementId>,
-    theme: Theme,
-    enabled: bool,
-    selected: bool,
-) -> motion::Feedback {
+fn option_row(id: impl Into<gpui::ElementId>, theme: Theme, enabled: bool) -> motion::Feedback {
     motion::feedback(
         div()
             .id(id)
             .flex()
-            .items_center()
-            .gap(px(4.))
-            .px(px(6.))
-            .min_h(px(28.))
-            .rounded(px(4.))
-            .when(enabled, |row| {
-                row.cursor_pointer()
-                    .hover(|style| style.cursor_pointer())
-                    .active(|style| style.cursor_pointer())
-            }),
-        if selected {
-            theme.hover
-        } else {
-            transparent_black()
-        },
+            .flex_none()
+            .items_start()
+            .gap(px(12.))
+            .px(px(8.))
+            .py(px(6.))
+            .text_size(px(15.))
+            .line_height(px(20.))
+            .rounded(px(10.))
+            .when(enabled, |row| row.cursor_pointer()),
+        transparent_black(),
         theme.hover,
         theme.hover,
         enabled,
     )
-    .when(enabled, |row| row.focus_hover())
+    .when(enabled, |row| row.focus_outline(theme.accent))
 }
 
-fn number(index: usize, color: Hsla) -> Stateful<Div> {
+fn radio(selected: bool, multiple: bool, theme: Theme) -> Div {
     div()
-        .id(("question-keycap", index))
+        .mt(px(1.5))
+        .size(px(17.))
         .flex_none()
-        .h(px(16.))
-        .min_w(px(16.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
-        .border_1()
-        .border_color(color.opacity(0.25))
-        .text_color(color)
+        .rounded(px(if multiple { 4. } else { 8. }))
+        .border(px(1.5))
+        .border_color(if selected { theme.accent } else { theme.muted })
+        .when(selected, |radio| {
+            radio
+                .bg(theme.accent)
+                .child(div().size(px(6.)).rounded_full().bg(gpui::white()))
+        })
+}
+
+fn number(index: usize, theme: Theme) -> Stateful<Div> {
+    div()
+        .id(("question-keycap", index))
+        .flex_none()
+        .size(px(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .bg(theme.raised)
+        .text_color(theme.muted)
         .text_size(px(11.))
-        .line_height(px(14.))
-        .opacity(0.7)
         .child(SharedString::from(index.to_string()))
 }
 
@@ -755,6 +789,7 @@ mod tests {
 
     #[gpui::test]
     fn rejected_answer_keeps_draft_then_confirmation_holds_the_composer(cx: &mut TestAppContext) {
+        super::super::tests::toasts(cx);
         let chat = cx.new(|cx| ChatView::new(super::super::tests::session(), cx));
         chat.update(cx, |chat, cx| {
             let mut question: PendingQuestion = serde_json::from_value(serde_json::json!({
@@ -775,7 +810,11 @@ mod tests {
             );
             let form = chat.forms.get_mut("question").unwrap();
             assert_eq!(form.draft.other[0], "My answer");
-            assert!(form.sending.is_none() && form.error.is_some());
+            assert!(form.sending.is_none() && form.error.is_none());
+            assert_eq!(
+                crate::toast::shown(cx).as_deref(),
+                Some("Couldn't send your answer.")
+            );
             form.sending = Some(Resolution::Answer);
             question.status = QuestionStatus::Answered;
             chat.on_question_resolution("question", Resolution::Answer, Ok(question), cx);
@@ -789,6 +828,78 @@ mod tests {
         cx.run_until_parked();
         chat.update(cx, |chat, _| {
             assert!(chat.forms.is_empty() && chat.questions.is_empty())
+        });
+    }
+
+    #[gpui::test]
+    fn enter_advances_again_after_clicking_back_on_a_choice(cx: &mut TestAppContext) {
+        super::super::tests::network(cx);
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let local = super::super::tests::session();
+            crate::workspace::Workspace::new(local.clone(), local, || Some(Vec::new()), None, cx)
+        });
+        let chat = workspace.read_with(cx, |workspace, _| workspace.active_chat().unwrap().clone());
+        chat.update(cx, |chat, cx| {
+            chat.on_question_update(
+                serde_json::from_value(serde_json::json!({
+                    "id": "question", "chat_id": 7, "run_id": "run", "tool_call_id": "tool",
+                    "questions": [
+                        {"question": "Which name?", "options": [{"label": "Ada"}, {"label": "Sam"}]},
+                        {"question": "Where?", "options": [{"label": "Here"}, {"label": "There"}]}
+                    ],
+                    "created_at": 0, "status": "pending"
+                }))
+                .unwrap(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("1");
+        let fold = cx
+            .debug_bounds("question-fold")
+            .expect("Hide options is visible");
+        cx.simulate_click(fold.center(), gpui::Modifiers::default());
+        chat.update_in(cx, |chat, window, _| {
+            let form = &chat.forms["question"];
+            assert!(form.folded);
+            assert!(form.focus.is_focused(window));
+        });
+
+        let answer = cx
+            .debug_bounds("composer-answer")
+            .expect("Answer is in the composer");
+        cx.simulate_click(answer.center(), gpui::Modifiers::default());
+        chat.read_with(cx, |chat, _| assert_eq!(chat.forms["question"].step, 1));
+
+        let back = cx.debug_bounds("question-back").expect("Back is visible");
+        cx.simulate_click(back.center(), gpui::Modifiers::default());
+        chat.read_with(cx, |chat, _| {
+            let form = &chat.forms["question"];
+            assert_eq!(form.step, 0);
+            assert!(form.can_advance(&chat.questions[0].questions[0]));
+        });
+
+        cx.simulate_keystrokes("enter");
+        chat.read_with(cx, |chat, _| assert_eq!(chat.forms["question"].step, 1));
+
+        cx.simulate_keystrokes("2");
+        chat.update_in(cx, |chat, window, cx| {
+            let form = chat.forms.get_mut("question").unwrap();
+            assert!(!form.folded, "numeric picks reopen the options");
+            let question = &chat.questions[0].questions[1];
+            assert_eq!(form.draft.answer(1, question).unwrap(), ["There"]);
+            form.draft.other[1] = "  Somewhere else  ".into();
+            assert_eq!(form.draft.answer(1, question).unwrap(), ["Somewhere else"]);
+            // Picking another option must not discard what was typed.
+            chat.choose_answer("question", ChoiceKey::Option(0), window, cx);
+            let form = &chat.forms["question"];
+            assert_eq!(form.draft.selected[1], [0]);
+            assert_eq!(
+                form.draft
+                    .answer(1, &chat.questions[0].questions[1])
+                    .unwrap(),
+                ["Somewhere else"]
+            );
         });
     }
 

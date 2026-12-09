@@ -1,7 +1,18 @@
 //! Named scoped collection/history queries. No external provider work in transactions.
 use crate::storage::db::{Database, Transaction};
+use futures_util::TryStreamExt;
 use kanto_contracts::providers::{quota::SubjectSnapshot, usage::reporting::*};
 use sqlx::{QueryBuilder, Sqlite};
+
+pub(super) fn publish_account_change_in(tx: &mut Transaction<'_>, principal: &str) {
+    publish_change_in(tx, principal);
+    tx.publish(
+        principal,
+        kanto_contracts::events::AppEvent::DataChanged {
+            domain: kanto_contracts::events::ChangeDomain::Accounts,
+        },
+    );
+}
 
 pub(super) fn publish_change_in(tx: &mut Transaction<'_>, principal: &str) {
     tx.publish(
@@ -18,14 +29,36 @@ fn label<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Invalid usage enum"))?
         .to_owned())
 }
-fn decode(payloads: Vec<(String,)>) -> anyhow::Result<Vec<AttemptView>> {
-    payloads
-        .into_iter()
-        .map(|(payload,)| {
-            anyhow::ensure!(payload.len() <= 32768, "Invalid usage record size");
-            Ok(serde_json::from_str(&payload)?)
-        })
-        .collect()
+// SQLite measures the stored bytes and does not return oversized payloads.
+const BOUNDED_PAYLOAD: &str =
+    "case when length(cast(payload as blob)) <= 32768 then cast(payload as blob) end";
+const BOUNDED_ATTEMPT_ID: &str = "case when typeof(attempt_id)='text'
+    and length(cast(attempt_id as blob)) between 1 and 256 then cast(attempt_id as blob) end";
+const VALID_LOGICAL_ID: &str = "typeof(logical_id)='text'
+    and length(cast(logical_id as blob)) between 1 and 256
+    and instr(logical_id,char(0))=0
+    and logical_id not glob ('*[' || char(1) || '-' || char(31) ||
+                             char(127) || '-' || char(159) || ']*')";
+const REPORT_ROWS: usize = 20_000;
+const REPORT_BYTES: usize = 16 * 1024 * 1024;
+const PAGE_BYTES: usize = 3 * 1024 * 1024 - 1024;
+
+fn decode_report_attempt(
+    payload: Option<&[u8]>,
+    attempt_id: Option<&[u8]>,
+    logical_id: &[u8],
+    time: i64,
+) -> Option<AttemptView> {
+    let attempt_id = attempt_id?;
+    let row: AttemptView = serde_json::from_slice(payload?).ok()?;
+    if row.attempt_id.as_bytes() != attempt_id
+        || row.logical_id.as_bytes() != logical_id
+        || row.logical_started_at != time
+    {
+        return None;
+    }
+    crate::providers::usage_reporting::validate_attempt(&row).ok()?;
+    Some(row)
 }
 
 pub(crate) async fn insert_attempt_in(
@@ -47,24 +80,53 @@ pub(crate) async fn insert_attempt_in(
     Ok(changed == 1)
 }
 
+async fn attempt_payload_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    id: &str,
+) -> anyhow::Result<Option<(Vec<u8>, Option<i64>)>> {
+    Ok(sqlx::query_as(
+        "select cast(payload as blob), case when typeof(revision)='integer' then revision end
+         from provider_usage_attempts where attempt_id=$1 and principal_id=$2",
+    )
+    .bind(id)
+    .bind(principal)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?)
+}
+
+fn decode_attempt(payload: &[u8]) -> anyhow::Result<AttemptView> {
+    anyhow::ensure!(payload.len() <= 32768, "Invalid usage record size");
+    Ok(serde_json::from_slice(payload)?)
+}
+
 pub(crate) async fn attempt_in(
     tx: &mut Transaction<'_>,
     principal: &str,
     id: &str,
 ) -> anyhow::Result<Option<AttemptView>> {
-    let payload: Option<String> = sqlx::query_scalar(
-        "select payload from provider_usage_attempts where attempt_id=$1 and principal_id=$2",
-    )
-    .bind(id)
-    .bind(principal)
-    .fetch_optional(&mut **tx.transaction_mut())
-    .await?;
-    payload
-        .map(|p| {
-            anyhow::ensure!(p.len() <= 32768, "Invalid usage record size");
-            Ok(serde_json::from_str(&p)?)
-        })
+    attempt_payload_in(tx, principal, id)
+        .await?
+        .map(|(payload, _)| decode_attempt(&payload))
         .transpose()
+}
+
+/// Recovery can close the transcription without a usable attempt, but not after a failed read.
+pub(crate) async fn recoverable_attempt_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    id: &str,
+) -> anyhow::Result<Option<AttemptView>> {
+    let Some((payload, Some(revision))) = attempt_payload_in(tx, principal, id).await? else {
+        return Ok(None);
+    };
+    Ok(decode_attempt(&payload).ok().filter(|attempt| {
+        attempt.attempt_id == id
+            && (0..i64::MAX).contains(&revision)
+            && attempt.revision == revision as u64
+            && matches!(attempt.outcome, Outcome::Pending | Outcome::Unknown)
+            && crate::providers::usage_reporting::validate_attempt(attempt).is_ok()
+    }))
 }
 pub(crate) async fn revise_attempt_in(
     tx: &mut Transaction<'_>,
@@ -167,9 +229,9 @@ fn filtered(
         sql.push(" and outcome=").push_bind(label(&value)?);
     }
     if !q.search.is_empty() {
-        sql.push(" and (instr(lower(account_label),lower(")
+        sql.push(" and (instr(unicode_lower(account_label),unicode_lower(")
             .push_bind(q.search.clone())
-            .push("))>0 or instr(lower(model_id),lower(")
+            .push("))>0 or instr(unicode_lower(model_id),unicode_lower(")
             .push_bind(q.search.clone())
             .push("))>0)");
     }
@@ -180,23 +242,138 @@ pub(crate) async fn report_rows(
     database: &Database,
     principal: &str,
     q: &UsageQuery,
-) -> anyhow::Result<Vec<AttemptView>> {
-    let mut sql = filtered(principal, q, "select payload")?;
-    sql.push(" order by logical_started_at,logical_id,started_at,attempt_id limit 20001");
-    decode(
-        sql.build_query_as::<(String,)>()
-            .fetch_all(database.pool())
-            .await?,
-    )
+) -> anyhow::Result<(Vec<AttemptView>, bool)> {
+    let mut sql = filtered(
+        principal,
+        q,
+        &format!(
+            "select case when {VALID_LOGICAL_ID} then cast(logical_id as blob) end, \
+             logical_started_at,{BOUNDED_ATTEMPT_ID},{BOUNDED_PAYLOAD}"
+        ),
+    )?;
+    sql.push(" order by logical_started_at,logical_id,started_at,attempt_id limit ")
+        .push_bind((REPORT_ROWS + 1) as i64);
+    let mut stream = sql
+        .build_query_as::<(Option<Vec<u8>>, i64, Option<Vec<u8>>, Option<Vec<u8>>)>()
+        .fetch(database.pool());
+    let mut rows = Vec::new();
+    let mut bytes = 0;
+    let mut truncated = false;
+    for scanned in 0..=REPORT_ROWS {
+        let Some((id, time, attempt_id, payload)) = stream.try_next().await? else {
+            break;
+        };
+        bytes += payload.as_ref().map_or(0, Vec::len);
+        if scanned == REPORT_ROWS || bytes > REPORT_BYTES {
+            truncated = true;
+            break;
+        }
+        if let Some(row) = id.as_deref().and_then(|id| {
+            decode_report_attempt(payload.as_deref(), attempt_id.as_deref(), id, time)
+        }) {
+            rows.push(row);
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((rows, truncated))
 }
 
 pub(crate) async fn requests(
     database: &Database,
     principal: &str,
     q: &UsageQuery,
-) -> anyhow::Result<(Vec<AttemptView>, Option<Cursor>)> {
-    let mut sql = filtered(principal, q, "select logical_id,logical_started_at")?;
-    if let Some(c) = &q.cursor {
+) -> anyhow::Result<RequestPage> {
+    let mut ids = filtered(principal, q, "select logical_id,logical_started_at")?;
+    ids.push(" and ").push(VALID_LOGICAL_ID);
+    before_cursor(&mut ids, q.cursor.as_ref());
+
+    let mut invalid = filtered(principal, q, "select exists(select 1")?;
+    invalid.push(" and not (").push(VALID_LOGICAL_ID).push(")");
+    before_cursor(&mut invalid, q.cursor.as_ref());
+    invalid.push(")");
+    ids.push(" group by logical_id,logical_started_at order by logical_started_at desc,logical_id desc limit ")
+        .push_bind(i64::from(q.page_size) + 1);
+
+    // Expand all attempts for a matched key, including failover predecessors.
+    // Both key selection and row expansion see the same database snapshot.
+    let mut tx = database.transaction().await?;
+    let partial = invalid
+        .build_query_scalar::<bool>()
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?;
+    let mut keys: Vec<(String, i64)> = ids
+        .build_query_as()
+        .fetch_all(&mut **tx.transaction_mut())
+        .await?;
+    let limit = usize::from(q.page_size);
+    let has_more = keys.len() > limit;
+    keys.truncate(limit);
+    let mut page = RequestPage {
+        requests: Vec::new(),
+        next: None,
+        partial,
+        observed_at: crate::providers::usage_reporting::now(),
+    };
+    let mut bytes = 0;
+    let mut last = None;
+    for (id, time) in keys {
+        let mut request = LogicalRequest {
+            id,
+            attempts: Vec::new(),
+        };
+        let mut sql = QueryBuilder::<Sqlite>::new(format!(
+            "select {BOUNDED_ATTEMPT_ID},{BOUNDED_PAYLOAD} \
+             from provider_usage_attempts where principal_id="
+        ));
+        sql.push_bind(principal)
+            .push(" and logical_id=")
+            .push_bind(request.id.clone())
+            .push(" and logical_started_at=")
+            .push_bind(time)
+            .push(" order by started_at,attempt_id limit 17");
+        let payloads: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = sql
+            .build_query_as()
+            .fetch_all(&mut **tx.transaction_mut())
+            .await?;
+        page.partial |= payloads.len() > 16;
+        for (attempt_id, payload) in payloads.into_iter().take(16) {
+            if let Some(row) = decode_report_attempt(
+                payload.as_deref(),
+                attempt_id.as_deref(),
+                request.id.as_bytes(),
+                time,
+            ) {
+                request.attempts.push(row);
+            } else {
+                page.partial = true;
+            }
+        }
+        // Account for the comma between items; the remaining KiB is for the envelope and cursor.
+        if !request.attempts.is_empty() {
+            let size = serde_json::to_vec(&request)?.len() + 1;
+            if bytes + size > PAGE_BYTES {
+                page.next = last;
+                return Ok(page);
+            }
+            bytes += size;
+        }
+        last = Some(Cursor {
+            logical_id: request.id.clone(),
+            started_at: time,
+        });
+        if !request.attempts.is_empty() {
+            page.requests.push(request);
+        }
+    }
+    if has_more {
+        page.next = last;
+    }
+    Ok(page)
+}
+
+fn before_cursor(sql: &mut QueryBuilder<Sqlite>, cursor: Option<&Cursor>) {
+    if let Some(c) = cursor {
         sql.push(" and (logical_started_at<")
             .push_bind(c.started_at)
             .push(" or (logical_started_at=")
@@ -205,40 +382,6 @@ pub(crate) async fn requests(
             .push_bind(c.logical_id.clone())
             .push("))");
     }
-    sql.push(" group by logical_id,logical_started_at order by logical_started_at desc,logical_id desc limit ")
-        .push_bind(i64::from(q.page_size) + 1);
-    let mut ids: Vec<(String, i64)> = sql.build_query_as().fetch_all(database.pool()).await?;
-    let next = if ids.len() > usize::from(q.page_size) {
-        ids.truncate(usize::from(q.page_size));
-        ids.last().map(|(id, time)| Cursor {
-            logical_id: id.clone(),
-            started_at: *time,
-        })
-    } else {
-        None
-    };
-    if ids.is_empty() {
-        return Ok((vec![], next));
-    }
-    // Expand all attempts in a matched logical request; filter does not hide failover predecessors.
-    let mut sql = QueryBuilder::<Sqlite>::new(
-        "select payload from provider_usage_attempts where principal_id=",
-    );
-    sql.push_bind(principal.to_owned())
-        .push(" and logical_id in (");
-    let mut separated = sql.separated(",");
-    for (id, _) in ids {
-        separated.push_bind(id);
-    }
-    separated.push_unseparated(")");
-    sql.push(" order by logical_started_at desc,logical_id desc,started_at,attempt_id limit 1601");
-    let rows = decode(
-        sql.build_query_as::<(String,)>()
-            .fetch_all(database.pool())
-            .await?,
-    )?;
-    anyhow::ensure!(rows.len() <= 1600, "Logical request attempt bound exceeded");
-    Ok((rows, next))
 }
 
 /// Safe metadata for the route actually selected in this acceptance writer.
@@ -272,15 +415,116 @@ pub(crate) async fn publish_quota(
     row: &SubjectSnapshot,
 ) -> anyhow::Result<bool> {
     let mut tx = database.write_transaction().await?;
-    let changed = sqlx::query("insert into provider_quota_samples(account_id,provider_id,principal_id,subject_key,revision,observed_at,fresh_until,payload) select $1,$2,$3,$4,$5,$6,$7,$8 where exists(select 1 from provider_account_scopes s join provider_accounts a on a.id=s.account_id where s.account_id=$1 and s.principal_id=$3 and a.provider_id=$2 and s.valid=true and s.revision=$5) on conflict(account_id) do update set subject_key=excluded.subject_key,revision=excluded.revision,observed_at=excluded.observed_at,fresh_until=excluded.fresh_until,payload=excluded.payload where provider_quota_samples.principal_id=excluded.principal_id and provider_quota_samples.provider_id=excluded.provider_id and ((provider_quota_samples.revision<excluded.revision and provider_quota_samples.observed_at<=excluded.observed_at) or (provider_quota_samples.revision=excluded.revision and (provider_quota_samples.observed_at<excluded.observed_at or (provider_quota_samples.observed_at=excluded.observed_at and provider_quota_samples.fresh_until=provider_quota_samples.observed_at and excluded.fresh_until>excluded.observed_at))))")
-        .bind(&row.account_id).bind(&row.provider_id).bind(principal).bind(subject_key).bind(row.revision as i64)
-        .bind(row.observed_at).bind(row.fresh_until).bind(serde_json::to_string(row)?)
-        .execute(&mut **tx.transaction_mut()).await?.rows_affected();
+    let changed = publish_quota_in(&mut tx, principal, subject_key, row).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// Throttle provider reads without treating the attempt as a quota observation.
+pub(crate) async fn record_refresh_attempt(
+    database: &Database,
+    principal: &str,
+    provider: &str,
+    account: &str,
+    revision: i64,
+    now: i64,
+    retry_before: i64,
+) -> anyhow::Result<bool> {
+    let mut tx = database.write_transaction().await?;
+    let changed = sqlx::query(
+        "insert into provider_quota_refresh_attempts(account_id,principal_id,revision,attempted_at)
+         select $1,$2,$3,$4 where exists(
+            select 1 from provider_account_scopes s join provider_accounts a on a.id=s.account_id
+            join users u on u.id=s.principal_id
+            where s.account_id=$1 and s.principal_id=$2 and s.valid=true and s.revision=$3
+              and a.provider_id=$5 and a.enabled=true and u.enabled=true and u.role='admin'
+         )
+         on conflict(account_id) do update set principal_id=excluded.principal_id,
+            revision=excluded.revision,attempted_at=excluded.attempted_at
+         where provider_quota_refresh_attempts.principal_id<>excluded.principal_id
+            or provider_quota_refresh_attempts.revision<>excluded.revision
+            or provider_quota_refresh_attempts.attempted_at<$6",
+    )
+    .bind(account)
+    .bind(principal)
+    .bind(revision)
+    .bind(now)
+    .bind(provider)
+    .bind(retry_before)
+    .execute(&mut **tx.transaction_mut())
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(changed == 1)
+}
+
+pub(crate) async fn publish_passive_quota(
+    database: &Database,
+    principal: &str,
+    row: &SubjectSnapshot,
+) -> anyhow::Result<bool> {
+    let mut tx = database.write_transaction().await?;
+    // Ordinary samples never update the reset snapshot or its subject key.
+    let changed = sqlx::query(
+        "insert into provider_passive_quota(account_id,principal_id,revision,observed_at,fresh_until,payload)
+         select $1,$2,$3,$4,$5,$6 where exists(
+            select 1 from provider_account_scopes s join provider_accounts a on a.id=s.account_id
+            where s.account_id=$1 and s.principal_id=$2 and s.valid=true and s.revision=$3 and a.provider_id=$7
+         )
+         on conflict(account_id) do update set principal_id=excluded.principal_id,revision=excluded.revision,
+            observed_at=excluded.observed_at,fresh_until=excluded.fresh_until,payload=excluded.payload
+         where provider_passive_quota.revision<excluded.revision or (
+            provider_passive_quota.revision=excluded.revision
+            and (excluded.fresh_until>excluded.observed_at or provider_passive_quota.fresh_until<=excluded.observed_at)
+            and (
+              provider_passive_quota.observed_at<excluded.observed_at or (
+                provider_passive_quota.observed_at=excluded.observed_at
+                and provider_passive_quota.fresh_until=provider_passive_quota.observed_at
+                and excluded.fresh_until>excluded.observed_at
+              )
+            )
+         )",
+    )
+    .bind(&row.account_id)
+    .bind(principal)
+    .bind(i64::try_from(row.revision)?)
+    .bind(row.observed_at)
+    .bind(row.fresh_until)
+    .bind(serde_json::to_string(row)?)
+    .bind(&row.provider_id)
+    .execute(&mut **tx.transaction_mut())
+    .await?
+    .rows_affected();
     if changed == 1 {
         tx.touch(principal);
         publish_change_in(&mut tx, principal);
     }
     tx.commit().await?;
+    Ok(changed == 1)
+}
+
+pub(crate) async fn publish_quota_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    subject_key: &str,
+    row: &SubjectSnapshot,
+) -> anyhow::Result<bool> {
+    let changed = sqlx::query("insert into provider_quota_samples(account_id,provider_id,principal_id,subject_key,revision,observed_at,fresh_until,payload) select $1,$2,$3,$4,$5,$6,$7,$8 where exists(select 1 from provider_account_scopes s join provider_accounts a on a.id=s.account_id where s.account_id=$1 and s.principal_id=$3 and a.provider_id=$2 and s.valid=true and s.revision=$5) on conflict(account_id) do update set subject_key=excluded.subject_key,revision=excluded.revision,observed_at=excluded.observed_at,fresh_until=excluded.fresh_until,payload=excluded.payload where provider_quota_samples.principal_id=excluded.principal_id and provider_quota_samples.provider_id=excluded.provider_id and ((provider_quota_samples.revision<excluded.revision and provider_quota_samples.observed_at<=excluded.observed_at) or (provider_quota_samples.revision=excluded.revision and (provider_quota_samples.observed_at<excluded.observed_at or (provider_quota_samples.observed_at=excluded.observed_at and provider_quota_samples.fresh_until=provider_quota_samples.observed_at and excluded.fresh_until>excluded.observed_at))))")
+        .bind(&row.account_id).bind(&row.provider_id).bind(principal).bind(subject_key).bind(row.revision as i64)
+        .bind(row.observed_at).bind(row.fresh_until).bind(serde_json::to_string(row)?)
+        .execute(&mut **tx.transaction_mut()).await?.rows_affected();
+    if changed == 1 {
+        super::reset_operations::verify_published_quota_in(
+            tx,
+            principal,
+            &row.provider_id,
+            &row.account_id,
+            subject_key,
+        )
+        .await?;
+        tx.touch(principal);
+        publish_account_change_in(tx, principal);
+    }
     Ok(changed == 1)
 }
 /// New authenticated reset/usage fact advances the account scope CAS without
@@ -306,14 +550,23 @@ pub(crate) async fn publish_reset_quota(
     if changed != 1 {
         return Ok(false);
     }
+    let subject_key = crate::providers::usage_reporting::subject_key(row);
     let changed = sqlx::query("insert into provider_quota_samples(account_id,provider_id,principal_id,subject_key,revision,observed_at,fresh_until,payload) values($1,'openai',$2,$3,$4,$5,$6,$7) on conflict(account_id) do update set subject_key=excluded.subject_key,revision=excluded.revision,observed_at=excluded.observed_at,fresh_until=excluded.fresh_until,payload=excluded.payload where provider_quota_samples.principal_id=excluded.principal_id and provider_quota_samples.provider_id=excluded.provider_id and provider_quota_samples.revision<excluded.revision and provider_quota_samples.observed_at<=excluded.observed_at")
-        .bind(account).bind(principal).bind(crate::providers::usage_reporting::subject_key(row)).bind(i64::try_from(row.revision)?)
+        .bind(account).bind(principal).bind(&subject_key).bind(i64::try_from(row.revision)?)
         .bind(row.observed_at).bind(row.fresh_until).bind(serde_json::to_string(row)?)
         .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     // The caller commits the scope advance and the sample together, or drops the transaction.
     if changed == 1 {
+        super::reset_operations::verify_published_quota_in(
+            tx,
+            principal,
+            &row.provider_id,
+            account,
+            &subject_key,
+        )
+        .await?;
         tx.touch(principal);
-        publish_change_in(tx, principal);
+        publish_account_change_in(tx, principal);
     }
     Ok(changed == 1)
 }
@@ -327,14 +580,74 @@ pub(crate) async fn quota(
         .bind(account).bind(principal).fetch_optional(database.pool()).await?;
     payload.map(|p| Ok(serde_json::from_str(&p)?)).transpose()
 }
+/// The same scoped sample the account list can show, rechecked by a writer.
+pub(crate) async fn enabled_quota_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    account: &str,
+) -> anyhow::Result<Option<SubjectSnapshot>> {
+    let payload: Option<String> = sqlx::query_scalar(
+        "select q.payload from provider_quota_samples q
+         join provider_account_scopes s on s.account_id=q.account_id and s.principal_id=q.principal_id
+             and s.revision=q.revision and s.valid=true
+         join provider_accounts a on a.id=q.account_id and a.provider_id=q.provider_id and a.enabled=true
+         join users u on u.id=q.principal_id and u.enabled=true and u.role='admin'
+         where q.principal_id=$1 and q.account_id=$2",
+    )
+    .bind(principal)
+    .bind(account)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?;
+    payload
+        .map(|payload| {
+            anyhow::ensure!(payload.len() <= 128 * 1024, "Invalid quota record size");
+            Ok(serde_json::from_str(&payload)?)
+        })
+        .transpose()
+}
+
+pub(crate) async fn quota_for_routing(
+    database: &Database,
+    principal: &str,
+    account: &str,
+) -> anyhow::Result<(Option<SubjectSnapshot>, Option<SubjectSnapshot>)> {
+    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "select q.payload,p.payload from provider_account_scopes s
+         left join provider_quota_samples q on q.account_id=s.account_id and q.principal_id=s.principal_id and q.revision=s.revision
+         left join provider_passive_quota p on p.account_id=s.account_id and p.principal_id=s.principal_id and p.revision=s.revision
+         where s.account_id=$1 and s.principal_id=$2 and s.valid=true",
+    )
+    .bind(account)
+    .bind(principal)
+    .fetch_optional(database.pool())
+    .await?;
+    let (quota, passive) = row.unwrap_or_default();
+    Ok((
+        quota.map(|p| serde_json::from_str(&p)).transpose()?,
+        passive.map(|p| serde_json::from_str(&p)).transpose()?,
+    ))
+}
+
 /// One bounded list query, including paused accounts; no global active-account selection.
 pub(crate) async fn accounts(
     database: &Database,
     principal: &str,
-) -> anyhow::Result<Vec<(String, String, String, bool, Option<String>, Option<String>)>> {
+) -> anyhow::Result<
+    Vec<(
+        String,
+        String,
+        String,
+        String,
+        bool,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    )>,
+> {
     // Do not fetch every account's full multi-MiB model catalog for monitoring. SQLite projects
     // ONLY the safe cached usage envelope; invalid JSON fails rather than fabricating unavailable.
-    let rows = sqlx::query_as("select a.id,a.provider_id,a.label,a.enabled,case when s.observation is not null then json_object('models',json('[]'),'usage',json_extract(s.observation,'$.usage'),'cached_at',json_extract(s.observation,'$.cached_at')) end,q.payload from provider_accounts a join provider_account_scopes s on s.account_id=a.id left join provider_quota_samples q on q.account_id=a.id and q.principal_id=s.principal_id and q.provider_id=a.provider_id and q.revision=s.revision and s.valid=true where s.principal_id=$1 order by a.label,a.id limit 501")
+    let rows = sqlx::query_as("select a.id,a.provider_id,a.method,a.label,a.enabled,case when s.observation is not null then json_object('models',json('[]'),'usage',json_extract(s.observation,'$.usage'),'cached_at',json_extract(s.observation,'$.cached_at')) end,q.payload,p.payload,case when s.valid=true then s.revision end from provider_accounts a join provider_account_scopes s on s.account_id=a.id left join provider_quota_samples q on q.account_id=a.id and q.principal_id=s.principal_id and q.provider_id=a.provider_id and q.revision=s.revision and s.valid=true left join provider_passive_quota p on p.account_id=a.id and p.principal_id=s.principal_id and p.revision=s.revision and s.valid=true where s.principal_id=$1 order by a.label,a.id limit 501")
         .bind(principal).fetch_all(database.pool()).await?;
     Ok(rows)
 }

@@ -5,8 +5,8 @@ use crate::providers::adapter::{MediaCall, MediaFuture};
 use crate::providers::api_key::ApiKeyProtocolAdapter;
 use crate::providers::multipart;
 use crate::providers::operations::media::{
-    authorized_request, check_generated_image, image_input_dimensions, json_response,
-    reported_usage, Failure, OutputFile,
+    authorized_request, check_generated_image, decode_generated_image, image_input_dimensions,
+    json_response, reported_usage, Failure, OutputFile,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::media_settings::{ImageOptions, MediaKind};
@@ -45,21 +45,12 @@ pub(crate) fn edit<'a>(
         let image_name = format!("input.{}", image_extension(input.0));
         let mut files = vec![("image", image_name.as_str(), input.0, input.1)];
         if let Some(mask) = mask {
-            if mask.0 != "image/png"
-                || mask.1.len() >= 4 * 1024 * 1024
-                || image_input_dimensions(mask.0, mask.1)? != dimensions
-            {
+            if mask.0 != "image/png" || mask.1.len() >= 4 * 1024 * 1024 {
                 return Err(Failure::Invalid);
             }
-            let mut reader =
-                image::ImageReader::with_format(std::io::Cursor::new(mask.1), image::ImageFormat::Png);
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(4096);
-            limits.max_image_height = Some(4096);
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            let decoded = reader.decode().map_err(|_| Failure::Invalid)?;
-            if !decoded.color().has_alpha() {
+            let decoded = decode_generated_image(mask.1, image::ImageFormat::Png)
+                .map_err(|_| Failure::Invalid)?;
+            if (decoded.width(), decoded.height()) != dimensions || !decoded.color().has_alpha() {
                 return Err(Failure::Invalid);
             }
             files.push(("mask", "input.png", mask.0, mask.1));
@@ -99,7 +90,7 @@ fn body(model: &str, prompt: &str, options: &ImageOptions) -> Result<Value, Fail
     Ok(json!({"model":model,"prompt":prompt,"n":1,"size":options.size,"quality":options.quality,"output_format":options.format,"background":options.background}))
 }
 
-fn parse(raw: &Value, options: &ImageOptions) -> Result<OutputFile, Failure> {
+pub(super) fn decode_image_envelope(raw: &Value) -> Result<(Vec<u8>, image::ImageFormat), Failure> {
     let data = raw
         .get("data")
         .and_then(Value::as_array)
@@ -112,6 +103,11 @@ fn parse(raw: &Value, options: &ImageOptions) -> Result<OutputFile, Failure> {
         .ok_or(Failure::Unknown)?;
     let bytes = STANDARD.decode(encoded).map_err(|_| Failure::Unknown)?;
     let format = image::guess_format(&bytes).map_err(|_| Failure::Unknown)?;
+    Ok((bytes, format))
+}
+
+fn parse(raw: &Value, options: &ImageOptions) -> Result<OutputFile, Failure> {
+    let (bytes, format) = decode_image_envelope(raw)?;
     let (expected, content_type) = match options.format.as_str() {
         "png" => (image::ImageFormat::Png, "image/png"),
         "jpeg" => (image::ImageFormat::Jpeg, "image/jpeg"),
@@ -126,7 +122,7 @@ fn parse(raw: &Value, options: &ImageOptions) -> Result<OutputFile, Failure> {
         name: format!("generated-image.{}", options.format),
         content_type: content_type.into(),
         bytes,
-        usage: reported_usage(raw.get("usage"), MediaKind::Image)?,
+        usage: reported_usage(raw.get("usage"), MediaKind::Image),
     })
 }
 

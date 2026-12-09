@@ -4,27 +4,29 @@ use crate::resources::RuntimeResources;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) async fn fixture() -> (RuntimeResources, AuthenticatedCaller, String) {
-    fixture_with_storage(true).await
+pub(in crate::providers::accounts) struct FixtureDir(std::path::PathBuf);
+
+impl Drop for FixtureDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-async fn fixture_with_storage(
-    file_backed: bool,
-) -> (RuntimeResources, AuthenticatedCaller, String) {
+// Bind the directory guard first so it drops after the runtime and caller.
+pub(in crate::providers::accounts) async fn fixture(
+) -> (FixtureDir, RuntimeResources, AuthenticatedCaller, String) {
     let root = std::env::temp_dir().join(format!(
         "kanto-account-effects-{:032x}",
         rand::random::<u128>()
     ));
     std::fs::create_dir(&root).unwrap();
-    let url = if file_backed {
-        format!(
-            "sqlite://{}?mode=rwc",
-            root.join("fixture.sqlite").display()
-        )
-    } else {
-        "sqlite::memory:".into()
-    };
-    let store = crate::storage::installed::DurableStore::connect_at(&url, &root)
+    let directory = FixtureDir(root);
+    let root = &directory.0;
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        root.join("fixture.sqlite").display()
+    );
+    let store = crate::storage::installed::DurableStore::connect_at(&url, root)
         .await
         .unwrap();
     store
@@ -32,7 +34,7 @@ async fn fixture_with_storage(
         .create_initial_admin("owner", "owner", "fixture", 1)
         .await
         .unwrap();
-    let resources = RuntimeResources::from_store(store, &root).unwrap();
+    let resources = RuntimeResources::from_store(store, root).unwrap();
     let session = resources
         .store
         .identity()
@@ -42,7 +44,66 @@ async fn fixture_with_storage(
     let caller = AuthenticatedCaller::from_session(resources.clone(), session.token.clone())
         .await
         .unwrap();
-    (resources, caller, session.token)
+    (directory, resources, caller, session.token)
+}
+
+#[tokio::test]
+async fn account_file_cleanup_preserves_paths_that_can_belong_to_a_live_claude_account() {
+    let (_root, resources, caller, _) = fixture().await;
+    let db = &resources.store.database;
+    for (id, provider) in [
+        ("Shared", "claude"),
+        ("shared", "claude"),
+        ("SHARED", "custom"),
+        ("orphan", "custom"),
+    ] {
+        let account = crate::providers::accounts::ProviderAccount {
+            id: id.into(),
+            provider_id: provider.into(),
+            label: id.into(),
+            enabled: true,
+            credential_present: false,
+            method: String::new(),
+            region: String::new(),
+        };
+        provider_queries::reserve_account(db, "owner", &account, 1)
+            .await
+            .unwrap();
+    }
+    let config = |id| {
+        crate::providers::adapters::claude::claude_code::config_dir(&resources.data_dir, id)
+            .unwrap()
+    };
+    // Use each deletion's spelling so the check also exercises the potentially
+    // aliased removal on a case-sensitive test filesystem.
+    for id in ["shared", "SHARED", "orphan"] {
+        std::fs::create_dir_all(config(id)).unwrap();
+    }
+    delete_account(
+        db,
+        &resources.credentials,
+        &caller,
+        "claude",
+        "shared",
+        &resources.data_dir,
+    )
+    .await
+    .unwrap();
+    assert!(config("shared").is_dir());
+    for id in ["SHARED", "orphan"] {
+        assert!(provider_queries::delete_account(db, "custom", id)
+            .await
+            .unwrap());
+    }
+    recover_deleted_account_files(db, &resources.data_dir)
+        .await
+        .unwrap();
+    assert!(config("SHARED").is_dir());
+    assert!(!config("orphan").exists());
+    let root = resources.data_dir.clone();
+    drop(resources);
+    drop(caller);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn metadata_server() -> (
@@ -82,7 +143,7 @@ fn request(url: &str, op: &str) -> ConnectProviderAccountRequest {
 #[tokio::test]
 async fn revoked_original_session_after_metadata_response_cannot_publish_credentials_or_replay_unknown(
 ) {
-    let (resources, caller, token) = fixture().await;
+    let (_root, resources, caller, token) = fixture().await;
     let (url, entered, release, server) = metadata_server().await;
     let req = request(&url, "retained-revoked");
     let (r, c, q) = (resources.clone(), caller.clone(), req.clone());
@@ -142,16 +203,14 @@ async fn revoked_original_session_after_metadata_response_cannot_publish_credent
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
     drop(fresh);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn dropped_ingress_waiter_does_not_drop_owned_accepted_connection_effect() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (url, entered, release, server) = metadata_server().await;
     let req = request(&url, "retained-disconnect");
     let (r, c, q) = (resources.clone(), caller.clone(), req.clone());
@@ -209,15 +268,13 @@ async fn dropped_ingress_waiter_does_not_drop_owned_accepted_connection_effect()
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn browser_redirect_is_one_lifecycle_owned_loopback_effect_after_lost_waiter() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (url, entered, release, server) = metadata_server().await;
     let callback = format!("{url}/callback");
     let mut authorization = url::Url::parse("https://provider.invalid/authorize").unwrap();
@@ -237,7 +294,7 @@ async fn browser_redirect_is_one_lifecycle_owned_loopback_effect_after_lost_wait
         expires_at: None,
         error: None,
     };
-    account_effects::accept(&resources.store.database, "owner", &attempt, now())
+    account_effects::accept_oauth(&resources.store.database, "owner", &attempt, now())
         .await
         .unwrap();
     attempt.status = "browser_authorization_required".into();
@@ -249,6 +306,9 @@ async fn browser_redirect_is_one_lifecycle_owned_loopback_effect_after_lost_wait
     for invalid in [
         "not a callback".to_owned(),
         format!("{callback}?code=protected-fixture-code&state=wrong-state"),
+        format!("{callback}?code=&state=fixture-original-state"),
+        format!("{callback}?code=one&code=two&state=fixture-original-state"),
+        format!("{callback}?code=one&error=access_denied&state=fixture-original-state"),
     ] {
         let error = submit_oauth_redirect(
             &resources.store.database,
@@ -314,15 +374,13 @@ async fn browser_redirect_is_one_lifecycle_owned_loopback_effect_after_lost_wait
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_update_waits_for_an_independent_database_writer() {
-    let (resources, caller, _) = fixture_with_storage(true).await;
+    let (_root, resources, caller, _) = fixture().await;
     let db = &resources.store.database;
     let account = crate::providers::accounts::ProviderAccount {
         region: String::new(),
@@ -370,15 +428,13 @@ async fn metadata_update_waits_for_an_independent_database_writer() {
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(caller);
     drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn metadata_owner_uses_same_custody_lock_and_original_session_in_its_writer() {
-    let (resources, caller, token) = fixture().await;
+    let (_root, resources, caller, token) = fixture().await;
     let db = &resources.store.database;
     let account = crate::providers::accounts::ProviderAccount {
         region: String::new(),
@@ -447,17 +503,15 @@ async fn metadata_owner_uses_same_custody_lock_and_original_session_in_its_write
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
     drop(fresh);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn caller_cannot_admit_another_database_custody_or_stopped_runtime() {
-    let (resources, caller, _) = fixture().await;
-    let (other, other_caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
+    let (_other_root, other, other_caller, _) = fixture().await;
     assert!(caller
         .admit_for(&other.store.database, "owner", &resources.credentials)
         .await
@@ -482,13 +536,10 @@ async fn caller_cannot_admit_another_database_custody_or_stopped_runtime() {
         .admit_for(&resources.store.database, "owner", &resources.credentials)
         .await
         .is_err());
-    let (root, other_root) = (resources.data_dir.clone(), other.data_dir.clone());
     drop(resources);
     drop(other);
     drop(caller);
     drop(other_caller);
-    std::fs::remove_dir_all(root).unwrap();
-    std::fs::remove_dir_all(other_root).unwrap();
 }
 
 // Loopback model catalog that answers `count` sequential requests.
@@ -556,14 +607,14 @@ async fn published_state(resources: &RuntimeResources) -> String {
 
 #[tokio::test]
 async fn edit_and_refresh_publish_one_state_and_retire_the_replaced_secret() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (database, custody) = (&resources.store.database, &resources.credentials);
     let (url, server) = catalog_server(3).await;
     let first = credential_edit(&url, "edit-first", "first-secret", "first label", None);
     let connected = connect_account(database, custody, "owner", &first, &caller)
         .await
         .unwrap();
-    assert_eq!(connected.revision, 2);
+    assert_eq!(connected.revision, Some(2));
     let first_reference = provider_queries::credential_blob(database, "owned")
         .await
         .unwrap()
@@ -578,7 +629,7 @@ async fn edit_and_refresh_publish_one_state_and_retire_the_replaced_secret() {
     let edited = connect_account(database, custody, "owner", &second, &caller)
         .await
         .unwrap();
-    assert_eq!(edited.revision, 4);
+    assert_eq!(edited.revision, Some(4));
     let second_reference = provider_queries::credential_blob(database, "owned")
         .await
         .unwrap()
@@ -630,21 +681,73 @@ async fn edit_and_refresh_publish_one_state_and_retire_the_replaced_secret() {
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
+}
+
+#[tokio::test]
+async fn revoked_caller_cannot_delete_an_owned_provider_account() {
+    let (_root, resources, caller, token) = fixture().await;
+    let db = &resources.store.database;
+    let account = crate::providers::accounts::ProviderAccount {
+        id: "stable".into(),
+        provider_id: "custom".into(),
+        label: "Original".into(),
+        enabled: true,
+        credential_present: true,
+        region: String::new(),
+        method: String::new(),
+    };
+    provider_queries::reserve_account(db, "owner", &account, 1)
+        .await
+        .unwrap();
+    provider_queries::upsert_account(db, &account, Some("fixture-secret"), 1)
+        .await
+        .unwrap();
+    resources
+        .store
+        .identity()
+        .revoke_session(&token)
+        .await
+        .unwrap();
+
+    assert!(delete_account(
+        db,
+        &resources.credentials,
+        &caller,
+        "custom",
+        &account.id,
+        &resources.data_dir,
+    )
+    .await
+    .is_err());
+    assert!(provider_queries::account(db, "custom", &account.id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        provider_queries::credential_blob(db, &account.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("fixture-secret")
+    );
+
+    let root = resources.data_dir.clone();
+    drop(caller);
+    drop(resources);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
-async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
-    let (resources, caller, _) = fixture().await;
+async fn edit_and_delete_respect_the_account_lock_and_maintenance_retries_cleanup() {
+    let (_root, resources, caller, token) = fixture().await;
     let db = &resources.store.database;
     let account = crate::providers::accounts::ProviderAccount {
         region: String::new(),
-        method: String::new(),
+        method: "claude_code".into(),
         id: "stable".into(),
-        provider_id: "custom".into(),
+        provider_id: "claude".into(),
         label: "Original".into(),
         enabled: true,
         credential_present: false,
@@ -661,7 +764,7 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
         operation_id: "metadata-held".into(),
         expected_revision: 0,
         id: "stable".into(),
-        provider_id: "custom".into(),
+        provider_id: "claude".into(),
         label: "Renamed".into(),
         enabled: true,
     };
@@ -674,13 +777,13 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
     let delete = delete_account(
         db,
         &resources.credentials,
-        "owner",
-        "custom",
+        &caller,
+        "claude",
         "stable",
         &resources.data_dir,
     )
     .await;
-    for refused in [edit, delete] {
+    for refused in [edit, delete.map(|_| ())] {
         let message = refused.unwrap_err().to_string();
         assert!(message.contains("in progress"), "{message}");
     }
@@ -692,7 +795,7 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
         "a refused edit accepts no receipt"
     );
     assert_eq!(
-        provider_queries::account(db, "custom", "stable")
+        provider_queries::account(db, "claude", "stable")
             .await
             .unwrap()
             .unwrap()
@@ -700,7 +803,7 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
         "Original"
     );
     assert_eq!(
-        account_effects::revision(db, "owner", "custom", "stable")
+        account_effects::revision(db, "owner", "claude", "stable")
             .await
             .unwrap(),
         Some(0),
@@ -717,11 +820,41 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
     update_account(db, "owner", &request, &caller)
         .await
         .unwrap();
+    resources
+        .store
+        .identity()
+        .revoke_session(&token)
+        .await
+        .unwrap();
+    assert!(delete_account(
+        db,
+        &resources.credentials,
+        &caller,
+        "claude",
+        "stable",
+        &resources.data_dir,
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        crate::credentials::service::credential(db, &resources.credential_store, "stable")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("held-secret")
+    );
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let account_dir = resources.data_dir.join("providers/claude/stable");
+    std::fs::create_dir_all(account_dir.parent().unwrap()).unwrap();
+    // A file in place of the folder forces remove_dir_all to fail.
+    std::fs::write(&account_dir, "blocked").unwrap();
     delete_account(
         db,
         &resources.credentials,
-        "owner",
-        "custom",
+        &caller,
+        "claude",
         "stable",
         &resources.data_dir,
     )
@@ -735,15 +868,78 @@ async fn edit_and_delete_are_refused_while_the_account_lock_is_held() {
         .await
         .unwrap()
         .is_none());
+    retry_deleted_account_cleanup(&resources).await.unwrap();
+    assert!(account_dir.is_file());
+    assert_eq!(
+        provider_queries::deleted_account_cleanup(db, "owner", "claude", "stable")
+            .await
+            .unwrap(),
+        Some(true)
+    );
+
+    std::fs::remove_file(&account_dir).unwrap();
+    std::fs::create_dir(&account_dir).unwrap();
+    std::fs::write(account_dir.join("session"), "private fixture").unwrap();
+    retry_deleted_account_cleanup(&resources).await.unwrap();
+    assert!(!account_dir.exists());
+    assert_eq!(
+        provider_queries::deleted_account_cleanup(db, "owner", "claude", "stable")
+            .await
+            .unwrap(),
+        Some(false)
+    );
     assert!(resources
         .handles
         .lifecycle
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
+}
+
+#[tokio::test]
+async fn account_deletion_waiting_for_the_writer_rechecks_the_original_session() {
+    let (_root, resources, caller, token) = fixture().await;
+    let db = &resources.store.database;
+    let account = crate::providers::accounts::ProviderAccount {
+        region: String::new(),
+        method: String::new(),
+        id: "stable".into(),
+        provider_id: "custom".into(),
+        label: "Original".into(),
+        enabled: true,
+        credential_present: false,
+    };
+    provider_queries::reserve_account(db, "owner", &account, 1)
+        .await
+        .unwrap();
+    let mut writer = db.write_transaction().await.unwrap();
+    {
+        let delete = delete_account(
+            db,
+            &resources.credentials,
+            &caller,
+            "custom",
+            &account.id,
+            &resources.data_dir,
+        );
+        tokio::pin!(delete);
+        assert!(futures_util::poll!(&mut delete).is_pending());
+        crate::storage::db::queries::runs::original_authority::fixture_revoke_session_in(
+            &mut writer,
+            &token,
+        )
+        .await;
+        writer.commit().await.unwrap();
+        assert!(delete.await.is_err());
+    }
+    assert!(provider_queries::account(db, "custom", &account.id)
+        .await
+        .unwrap()
+        .is_some());
+    let root = resources.data_dir.clone();
+    drop((caller, resources));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -763,7 +959,7 @@ async fn accepted_sign_in(
         expires_at: None,
         error: None,
     };
-    account_effects::accept(&resources.store.database, "owner", &attempt, now())
+    account_effects::accept_oauth(&resources.store.database, "owner", &attempt, now())
         .await
         .unwrap();
     attempt
@@ -779,19 +975,19 @@ fn completed_sign_in(label: &str) -> crate::providers::OAuthConnection {
             payg: crate::providers::payg::Status::Unavailable,
             account_label: None,
             updated_credential: None,
+            codex_usage: None,
         },
     }
 }
 
 #[tokio::test]
 async fn a_completed_sign_in_publishes_account_credential_observation_and_receipt_together() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (database, custody) = (&resources.store.database, &resources.credentials);
     let attempt = accepted_sign_in(&resources, "signed-in").await;
     let connection = completed_sign_in("Signed in 原");
-    // The one-time credential is in custody before publication.
-    let saved =
-        crate::credentials::service::save_credential(custody, &connection.credential).unwrap();
+    // The one-time credential is staged in memory before publication.
+    let saved = crate::credentials::service::save_credential(&connection.credential);
     assert!(
         provider_queries::credential_blob(database, "custom:signed-in")
             .await
@@ -849,15 +1045,13 @@ async fn a_completed_sign_in_publishes_account_credential_observation_and_receip
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(resources);
     drop(caller);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn refresh_replaces_pre_parser_observation_with_fresh_model_limits() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (database, custody) = (&resources.store.database, &resources.credentials);
     let (url, server) = catalog_server(2).await;
     connect_account(
@@ -913,18 +1107,16 @@ async fn refresh_replaces_pre_parser_observation_with_fresh_model_limits() {
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(caller);
     drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn refresh_publishes_a_catalog_received_after_fifteen_seconds() {
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let (database, custody) = (&resources.store.database, &resources.credentials);
     let (url, initial_server) = catalog_server(1).await;
-    let connected = connect_account(
+    connect_account(
         database,
         custody,
         "owner",
@@ -934,7 +1126,14 @@ async fn refresh_publishes_a_catalog_received_after_fifteen_seconds() {
     .await
     .unwrap();
     initial_server.await.unwrap();
-    let (_, old) = account_observation(database, "owner", "custom", "owned")
+    let (_, mut old) = account_observation(database, "owner", "custom", "owned")
+        .await
+        .unwrap();
+    old.cached_at = 1;
+    publish_observation(database, "owner", "custom", "owned", &old)
+        .await
+        .unwrap();
+    let (revision, _) = account_observation(database, "owner", "custom", "owned")
         .await
         .unwrap();
     let (url, entered, release, server) = metadata_server().await;
@@ -942,7 +1141,6 @@ async fn refresh_publishes_a_catalog_received_after_fifteen_seconds() {
     crate::credentials::service::rotate_credential(database, custody, "owned", &credential)
         .await
         .unwrap();
-    let revision = connected.revision;
     let (r, c) = (resources.clone(), caller.clone());
     let refreshing = tokio::spawn(async move {
         refresh_account(
@@ -960,7 +1158,9 @@ async fn refresh_publishes_a_catalog_received_after_fifteen_seconds() {
     tokio::time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_secs(16)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(16)).await;
+    tokio::time::resume();
     release.notify_one();
     let refreshed = refreshing.await.unwrap().unwrap();
     server.await.unwrap();
@@ -980,8 +1180,6 @@ async fn refresh_publishes_a_catalog_received_after_fifteen_seconds() {
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop(caller);
     drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -90,6 +90,7 @@ pub(crate) fn attempt(id: &str, logical: &str, account: &str) -> AttemptView {
         generation_ms: None,
         tokens: Tokens::default(),
         costs: vec![],
+        cost_parts: None,
         failover_reason: None,
     }
 }
@@ -133,14 +134,18 @@ async fn principal_history_is_scoped_and_survives_account_removal() {
             .await
             .unwrap()
     );
-    let rows = report_rows(&db, "owner", &query()).await.unwrap();
+    let (rows, truncated) = report_rows(&db, "owner", &query()).await.unwrap();
+    assert!(!truncated);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].attempt_id, "a");
     sqlx::query("delete from provider_accounts where id='account-a'")
         .execute(db.pool())
         .await
         .unwrap();
-    assert_eq!(report_rows(&db, "owner", &query()).await.unwrap().len(), 1);
+    assert_eq!(
+        report_rows(&db, "owner", &query()).await.unwrap().0.len(),
+        1
+    );
 }
 #[tokio::test]
 async fn stable_logical_paging_expands_attempts_once() {
@@ -153,14 +158,19 @@ async fn stable_logical_paging_expands_attempts_once() {
         assert!(insert_attempt(&db, "owner", &row).await.unwrap());
     }
     let mut q = query();
-    let (first, next) = requests(&db, "owner", &q).await.unwrap();
-    assert_eq!(first[0].logical_id, "b");
-    assert_eq!(first.len(), 1);
-    q.cursor = next;
-    let (second, next) = requests(&db, "owner", &q).await.unwrap();
-    assert_eq!(second.len(), 2);
-    assert!(second.iter().all(|a| a.logical_id == "a"));
-    assert!(next.is_none());
+    let first = requests(&db, "owner", &q).await.unwrap();
+    assert_eq!(first.requests.len(), 1);
+    assert_eq!(first.requests[0].id, "b");
+    assert_eq!(first.requests[0].attempts.len(), 1);
+    assert!(!first.partial);
+    q.cursor = first.next;
+    let second = requests(&db, "owner", &q).await.unwrap();
+    assert_eq!(second.requests.len(), 1);
+    let attempts = &second.requests[0].attempts;
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.logical_id == "a"));
+    assert!(second.next.is_none());
+    assert!(!second.partial);
 }
 #[tokio::test]
 async fn correction_has_one_revision_winner_and_no_duplicate_charge() {
@@ -171,14 +181,19 @@ async fn correction_has_one_revision_winner_and_no_duplicate_charge() {
     one.revision = 1;
     one.outcome = Outcome::Succeeded;
     one.tokens.input = Some(9);
+    one.tokens.source = "fixture".into();
     let mut two = one.clone();
     two.tokens.input = Some(10);
+    two.tokens.source = "fixture".into();
     let (a, b) = tokio::join!(
         revise_attempt(&db, "owner", &one, 0),
         revise_attempt(&db, "owner", &two, 0)
     );
     assert_ne!(a.unwrap(), b.unwrap());
-    assert_eq!(report_rows(&db, "owner", &query()).await.unwrap().len(), 1);
+    assert_eq!(
+        report_rows(&db, "owner", &query()).await.unwrap().0.len(),
+        1
+    );
 }
 #[tokio::test]
 async fn migration_is_additive_and_exact_unrelated_bytes_survive() {
@@ -193,9 +208,44 @@ async fn migration_is_additive_and_exact_unrelated_bytes_survive() {
         .execute(db.pool())
         .await
         .unwrap();
-    crate::storage::db::migrations::provider_usage::migrate(&db)
+    let mut observation = serde_json::json!({
+        "models": [], "cached_at": 100,
+        "usage": {"subscription_quota": {"status": "unavailable"},
+            "payg": {"status": "available", "data": {"balances": [
+                {"id":"codex-credits","label":"Credits","currency":"USD","available":2.0},
+                {"id":"codex-usd-credits","label":"USD","currency":"USD","available":3.0}
+            ]}}}
+    });
+    sqlx::query("update provider_accounts set provider_id='openai' where id='account-a'")
+        .execute(db.pool())
         .await
         .unwrap();
+    sqlx::query("update provider_account_scopes set observation=$1 where account_id='account-a'")
+        .bind(observation.to_string())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    observation["usage"]["payg"]["data"]["balances"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    observation["usage"]["payg"]["data"]["unpriced_credit_quantity"] = serde_json::json!(2.0);
+
+    for _ in 0..2 {
+        crate::storage::db::migrations::canonical::migrate(&db)
+            .await
+            .unwrap();
+        let stored: String = sqlx::query_scalar(
+            "select observation from provider_account_scopes where account_id='account-a'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).unwrap(),
+            observation
+        );
+    }
     let preserved: Vec<u8> =
         sqlx::query_scalar("select payload from preservation_fixture where id='unrelated'")
             .fetch_one(db.pool())
@@ -239,6 +289,7 @@ async fn schedule_origin_uses_exact_accepted_lineage_before_handle_follow_up() {
 }
 #[tokio::test]
 async fn reset_quota_cas_preserves_cached_models_credential_bytes_and_every_other_account() {
+    use kanto_contracts::events::{AppEvent, ChangeDomain};
     let db = database().await;
     sqlx::query("update provider_accounts set provider_id='openai' where id='account-a'")
         .execute(db.pool())
@@ -259,6 +310,7 @@ async fn reset_quota_cas_preserves_cached_models_credential_bytes_and_every_othe
         account_id: "account-a".into(),
         revision: 2,
         observed_at: 100,
+        observed_at_millis: None,
         fresh_until: 110,
         verified_subject: None,
         ordinary_usage_allowed: Some(false),
@@ -280,14 +332,11 @@ async fn reset_quota_cas_preserves_cached_models_credential_bytes_and_every_othe
         .await
         .unwrap());
     tx.commit().await.unwrap();
-    let got = events.try_recv().unwrap();
-    assert_eq!(got.principal, "owner");
-    assert_eq!(
-        got.event,
-        kanto_contracts::events::AppEvent::DataChanged {
-            domain: kanto_contracts::events::ChangeDomain::Usage,
-        }
-    );
+    for domain in [ChangeDomain::Usage, ChangeDomain::Accounts] {
+        let got = events.try_recv().unwrap();
+        assert_eq!(got.principal, "owner");
+        assert_eq!(got.event, AppEvent::DataChanged { domain });
+    }
     let mut tx = db.write_transaction().await.unwrap();
     assert!(!publish_reset_quota(&mut tx, "owner", "account-a", 1, &row)
         .await

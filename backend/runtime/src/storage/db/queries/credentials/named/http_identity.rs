@@ -29,6 +29,16 @@ pub async fn authority_epochs(
     .ok_or_else(|| Denied::Authority.into())
 }
 
+/// Current administrator and both captured epochs from one live session row.
+pub(crate) async fn caller_session(
+    tx: &mut Transaction<'_>,
+    hash: &str,
+    now: i64,
+) -> anyhow::Result<Option<(String, i64, i64)>> {
+    Ok(sqlx::query_as("select u.id, eu.epoch, es.epoch from auth_sessions s join users u on u.id=s.user_id join connector_authority_epochs eu on eu.kind='owner' and eu.id=u.id join connector_authority_epochs es on es.kind='session' and es.id=s.token_hash where s.token_hash=$1 and s.expires_at>$2 and u.enabled=1 and u.role='admin'")
+        .bind(hash).bind(now).fetch_optional(&mut **tx.transaction_mut()).await?)
+}
+
 pub async fn session_epoch(
     tx: &mut Transaction<'_>,
     principal: &str,

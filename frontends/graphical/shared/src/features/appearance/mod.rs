@@ -1,5 +1,5 @@
 //! One appearance model, save flow and rendering policy for every GUI.
-pub(crate) mod background;
+pub(crate) mod backdrop;
 mod fonts;
 pub(crate) mod model;
 mod style;
@@ -8,7 +8,6 @@ mod tests;
 pub(crate) use fonts::FontFaces;
 pub(crate) use model::{DeviceAppearance, Motion, SystemAppearance, Theme, SCALES};
 pub(crate) use style::AppearanceStyle;
-pub(crate) use style::{canvas_hex, shell_hex};
 
 /// How long Rust keeps a leaving element mounted: `--kanto-motion-base`, the
 /// longest exit any shared surface uses.
@@ -19,18 +18,7 @@ pub(crate) const MOTION_EXIT: std::time::Duration = std::time::Duration::from_mi
 pub(crate) fn motion_reduced() -> bool {
     try_consume_context::<Appearance>().is_none_or(|a| a.value().reduce_motion(*a.system.read()))
 }
-
-/// Keep the native window chrome in step with the shell: the status bar sits
-/// above the lifted card, so it reads the sidebar colour while the drawer is
-/// open instead of a stale canvas colour.
-pub(crate) fn paint_shell(lifted: bool) {
-    let Some(appearance) = try_consume_context::<Appearance>() else {
-        return;
-    };
-    let system = *appearance.system.read();
-    let dark = appearance.value.read().dark(system);
-    crate::platform::appearance::paint_native_chrome(shell_hex(dark, lifted));
-}
+use crate::features::notice::Notices;
 use dioxus::{
     core::{current_scope_id, Runtime},
     prelude::*,
@@ -40,21 +28,20 @@ use dioxus::{
 pub(crate) enum Setting {
     Scheme,
     Themes,
-    Accent,
-    Diff,
     Size,
     Density,
     Width,
     Motion,
     CodeSize,
-    ComposerMotion,
+    CodeFont,
+    Wrap,
     ComposerBottom,
     LegacyPanel,
     Import,
+    Reset,
 }
 
-pub(crate) type SaveFeedback = Signal<Option<Setting>>;
-pub(crate) const SAVE_ERROR: &str = "Couldn't save. Try again.";
+pub(crate) const SAVE_ERROR: &str = "Couldn't save.";
 
 #[derive(Clone, Copy)]
 pub(crate) struct Appearance {
@@ -62,6 +49,7 @@ pub(crate) struct Appearance {
     pub(crate) scale: Memo<f64>,
     pub(crate) system: Signal<SystemAppearance>,
     pub(crate) ready: Signal<bool>,
+    pub(crate) read_failed: Signal<bool>,
     pub(crate) saving: Signal<bool>,
     owner: ScopeId,
 }
@@ -70,6 +58,7 @@ fn use_appearance_state(initial: DeviceAppearance) -> Appearance {
     let value = use_signal(|| initial);
     let system = use_signal(SystemAppearance::default);
     let ready = use_signal(|| false);
+    let read_failed = use_signal(|| false);
     let saving = use_signal(|| false);
     let scale = use_memo(move || f64::from(value().scale) / 100.0);
     use_context_provider(|| Appearance {
@@ -77,14 +66,10 @@ fn use_appearance_state(initial: DeviceAppearance) -> Appearance {
         scale,
         system,
         ready,
+        read_failed,
         saving,
         owner: current_scope_id(),
     })
-}
-
-#[cfg(all(test, feature = "webview"))]
-pub(crate) fn provide_test() -> Appearance {
-    use_appearance_state(crate::platform::appearance::boot::initial())
 }
 
 /// A fixed appearance owner for component tests.
@@ -109,12 +94,32 @@ where
 }
 
 pub(crate) fn provide() -> Appearance {
-    use crate::platform::preferences::{self, Preference};
-    background::provide();
-    let mut appearance = use_appearance_state(crate::platform::appearance::boot::initial());
+    use_hook(crate::platform::preferences::remove_chat_background);
+    let appearance = use_appearance_state(crate::platform::appearance::boot::initial());
     crate::platform::appearance::observe_system(appearance.system);
-    use_effect(move || {
-        spawn(async move {
+    use_effect(move || appearance.load());
+    appearance
+}
+
+impl Appearance {
+    pub(crate) fn value(self) -> DeviceAppearance {
+        (self.value)()
+    }
+
+    pub(crate) fn retry_read(self) {
+        if *self.read_failed.peek() && !*self.saving.peek() {
+            self.load();
+        }
+    }
+
+    pub(crate) fn reset(self, notices: Notices) {
+        self.change(DeviceAppearance::default(), notices, Setting::Reset);
+    }
+
+    fn load(mut self) {
+        use crate::platform::preferences::{self, Preference};
+        self.read_failed.set(false);
+        Runtime::current().spawn(self.owner, async move {
             let result = retry_device_read(|| async {
                 preferences::load(Preference::Appearance)
                     .await?
@@ -123,15 +128,8 @@ pub(crate) fn provide() -> Appearance {
                     .transpose()
             })
             .await;
-            appearance.accept_read(result);
+            self.accept_read(result);
         });
-    });
-    appearance
-}
-
-impl Appearance {
-    pub(crate) fn value(self) -> DeviceAppearance {
-        (self.value)()
     }
 
     fn accept_read(&mut self, result: Result<Option<DeviceAppearance>, String>) {
@@ -141,11 +139,13 @@ impl Appearance {
                 self.value.set(value);
             }
             self.ready.set(true);
+        } else {
+            self.read_failed.set(true);
         }
     }
 
-    pub(crate) fn change(self, next: DeviceAppearance, feedback: SaveFeedback, setting: Setting) {
-        self.persist(next, feedback, setting, async move {
+    pub(crate) fn change(self, next: DeviceAppearance, notices: Notices, setting: Setting) {
+        self.persist(next, notices, setting, async move {
             let raw = serde_json::to_string(&next).map_err(|_| ())?;
             crate::platform::preferences::save(
                 crate::platform::preferences::Preference::Appearance,
@@ -159,33 +159,38 @@ impl Appearance {
     fn persist(
         mut self,
         next: DeviceAppearance,
-        mut feedback: SaveFeedback,
+        notices: Notices,
         setting: Setting,
         write: impl std::future::Future<Output = Result<(), ()>> + 'static,
     ) {
-        if !*self.ready.peek() || *self.saving.peek() {
+        let writable = if setting == Setting::Reset {
+            *self.read_failed.peek()
+        } else {
+            *self.ready.peek()
+        };
+        if !writable || *self.saving.peek() {
             return;
         }
         if next.validate().is_err() {
-            feedback.set(Some(setting));
+            notices.show(SAVE_ERROR);
             return;
         }
         self.saving.set(true);
-        feedback.set(None);
-        // The app owns the write even if the form closes. Only the submitting
-        // form owns its feedback.
+        notices.withdraw(SAVE_ERROR);
+        // The app owns the write even if the form closes; a failure still
+        // shows in the app's notice.
         Runtime::current().spawn(self.owner, async move {
             match write.await {
-                Ok(()) => self.value.set(next),
-                Err(()) => {
-                    if let Ok(mut feedback) = feedback.try_write() {
-                        *feedback = Some(setting);
+                Ok(()) => {
+                    self.value.set(next);
+                    if setting == Setting::Reset {
+                        self.read_failed.set(false);
+                        self.ready.set(true);
                     }
                 }
+                Err(()) => notices.show(SAVE_ERROR),
             }
             self.saving.set(false);
         });
     }
 }
-pub(crate) mod panel;
-pub(crate) use panel::AppearanceSettingsPanel;

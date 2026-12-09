@@ -3,17 +3,16 @@ use super::*;
 
 use kanto_contracts::runs::submissions::{RetryOutcome, RetryRequest};
 
-pub(super) const FAILURE: &str = "Couldn't retry. Try again.";
+const FAILURE: &str = "Couldn't retry";
 
 #[derive(Default)]
 pub(super) struct RetryTurn {
     request: Option<RetryRequest>,
     pending: bool,
-    failed: bool,
     observe_first: bool,
 }
 
-fn request(runtime_id: String, chat_id: i64, source_run_id: String) -> RetryRequest {
+pub(crate) fn request(runtime_id: String, chat_id: i64, source_run_id: String) -> RetryRequest {
     RetryRequest {
         runtime_id,
         chat_id,
@@ -48,7 +47,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let Some(chat) = self.chat_id else { return };
-        if !matches!(self.rows.last(), Some(Row::Failed)) || self.retry_turn.request.is_some() {
+        if !matches!(self.rows.last(), Some(Row::Failed(_))) || self.retry_turn.request.is_some() {
             return;
         }
         let Some(source) = retry_source(live_failed_run, saved) else {
@@ -57,22 +56,24 @@ impl ChatView {
         let epoch = self.epoch;
         let connection = self.session.connection.clone();
         let request = request(self.session.runtime_id.clone(), chat, source);
-        let job = net::spawn(cx, async move {
-            matches!(
-                connection.retry_status(&request).await,
-                Ok(RetryOutcome::NotObserved)
-            )
-            .then_some(request)
-        });
+        let query = request.clone();
+        let job = net::spawn(cx, async move { connection.retry_status(&query).await });
         self.tasks.retry_read = Some(cx.spawn(async move |this, cx| {
-            let found = job.await;
+            let outcome = job.await;
             this.update(cx, |view, cx| {
                 if view.epoch == epoch
                     && view.run.is_none()
                     && view.retry_turn.request.is_none()
-                    && matches!(view.rows.last(), Some(Row::Failed))
+                    && matches!(view.rows.last(), Some(Row::Failed(_)))
                 {
-                    view.retry_turn.request = found;
+                    match outcome {
+                        Ok(RetryOutcome::NotObserved) => view.retry_turn.request = Some(request),
+                        Err(error) if !error.definitely_rejected() => {
+                            view.retry_turn.request = Some(request);
+                            view.retry_turn.observe_first = true;
+                        }
+                        _ => return,
+                    }
                     let index = view.rows.len() - 1;
                     view.list.splice(index..index + 1, 1);
                     cx.notify();
@@ -87,12 +88,8 @@ impl ChatView {
             && self.run.is_none()
             && !self.loading
             && self.rows.len() == index + 1
-            && matches!(self.rows.get(index), Some(Row::Failed)))
-        .then(|| self.sending() || self.project_changing)
-    }
-
-    pub(super) fn retry_notice(&self) -> Option<&'static str> {
-        self.retry_turn.failed.then_some(FAILURE)
+            && matches!(self.rows.get(index), Some(Row::Failed(_))))
+        .then(|| self.sending() || self.project_changing())
     }
 
     pub(super) fn retry_failed_turn(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -104,7 +101,6 @@ impl ChatView {
         };
         let observe_first = self.retry_turn.observe_first;
         self.retry_turn.pending = true;
-        self.retry_turn.failed = false;
         self.sync_composer(cx);
         self.list.splice(index..index + 1, 1);
         cx.notify();
@@ -142,15 +138,37 @@ impl ChatView {
                 self.retry_turn = RetryTurn::default();
                 self.follow_fresh_run(receipt.run.run_id, cx);
             }
+            Ok(RetryOutcome::Ineligible | RetryOutcome::Conflict) => {
+                // A definitive refusal admitted nothing. Keep the failed row and its
+                // action in place, but give the next deliberate click a fresh operation.
+                if let Some(previous) = self.retry_turn.request.take() {
+                    self.retry_turn.request = Some(request(
+                        previous.runtime_id,
+                        previous.chat_id,
+                        previous.source_run_id,
+                    ));
+                }
+                self.retry_turn.observe_first = false;
+                crate::toast::show(FAILURE, cx);
+            }
             result => {
-                self.retry_turn.observe_first =
-                    result.is_err_and(|error| !error.definitely_rejected());
-                self.retry_turn.failed = true;
+                self.retry_turn.observe_first = self.retry_turn.observe_first
+                    || result.is_err_and(|error| !error.definitely_rejected());
+                crate::toast::show(FAILURE, cx);
             }
         }
         self.list.splice(index..index + 1, 1);
+        self.reconcile_if_pending(cx);
         self.sync_composer(cx);
         cx.notify();
+    }
+
+    /// The failed run the newest Retry would answer, once it is known to be retryable.
+    pub(super) fn retry_source_run(&self) -> Option<&str> {
+        self.retry_turn
+            .request
+            .as_ref()
+            .map(|request| request.source_run_id.as_str())
     }
 
     pub(super) fn retry_pending(&self) -> bool {
@@ -171,6 +189,7 @@ mod tests {
         entry.failed_run = Some(FailedRunNotice {
             run_id: "saved-run".into(),
             retry_allowed: true,
+            reason: "Couldn't finish.".into(),
         });
         assert_eq!(
             retry_source(None, Some(&entry)).as_deref(),
@@ -192,22 +211,36 @@ mod tests {
         static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
             std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
         cx.update(|cx| cx.set_global(crate::net::Runtime(RUNTIME.handle().clone())));
+        super::super::tests::toasts(cx);
         let view = cx.new(|cx| ChatView::new(super::super::tests::session(), cx));
         view.update(cx, |view, cx| {
-            let request = request("runtime".into(), 9, "failed-run".into());
+            let original = request("runtime".into(), 9, "failed-run".into());
             view.chat_id = Some(9);
-            view.push_row(Row::Failed);
+            view.push_row(Row::Failed(None));
             view.push_row(Row::Notice("Stopped.".into()));
-            view.retry_turn.request = Some(request.clone());
+            view.retry_turn.request = Some(original.clone());
             assert_eq!(view.retry_button(0), None);
-            view.push_row(Row::Failed);
+            view.push_row(Row::Failed(None));
             assert_eq!(view.retry_button(2), Some(false));
 
             view.retry_turn.pending = true;
             assert_eq!(view.retry_button(2), Some(true));
             view.finish_retry(view.epoch, 2, Ok(RetryOutcome::Ineligible), cx);
-            assert_eq!(view.retry_notice(), Some("Couldn't retry. Try again."));
+            assert_eq!(crate::toast::shown(cx).as_deref(), Some(FAILURE));
             assert_eq!(view.retry_button(2), Some(false));
+            assert!(!view.loading);
+            assert_eq!(view.rows.len(), 3);
+            let request = view.retry_turn.request.clone().unwrap();
+            assert_eq!(request.source_run_id, original.source_run_id);
+            assert_eq!(request.chat_id, original.chat_id);
+            assert_ne!(request.operation_id, original.operation_id);
+            assert!(!view.retry_turn.observe_first);
+            view.retry_turn.pending = true;
+            view.finish_retry(view.epoch, 2, Err(ClientError::Offline), cx);
+            assert_eq!(crate::toast::shown(cx).as_deref(), Some(FAILURE));
+            assert_eq!(view.retry_button(2), Some(false));
+            assert_eq!(view.retry_turn.request.as_ref(), Some(&request));
+            assert!(view.retry_turn.observe_first);
 
             view.retry_turn.pending = true;
             view.finish_retry(
@@ -224,7 +257,6 @@ mod tests {
                 cx,
             );
             assert_eq!(view.run.as_ref().unwrap().run_id, "fresh-run");
-            assert_eq!(view.retry_notice(), None);
             assert_eq!(view.retry_button(2), None);
             assert_eq!(view.rows.len(), 3);
         });

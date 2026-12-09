@@ -1,24 +1,21 @@
 //! Authenticated typed composer ingress. The runtime owns scope/CAS/durability.
 #[cfg(feature = "server")]
-use crate::auth::http::{ContinuationAuthority, HttpState, VerifiedDevice};
+use crate::auth::http::ContinuationAuthority;
 #[cfg(feature = "server")]
-use dioxus::server::axum::{http::HeaderMap, Extension};
+use dioxus::server::axum::Extension;
 use dioxus::{fullstack::JsonStream, prelude::*};
-use kanto_contracts::conversations::drafts::{ComposerDraft, SaveComposerDraft};
+use kanto_contracts::conversations::drafts::{
+    ComposerDraft, RecoveredDraftPage, SaveComposerDraft,
+};
 #[cfg(feature = "server")]
 use kanto_runtime::{conversations::drafts, identity::Principal};
 
-#[post("/api/conversations/draft/load", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/conversations/draft/load", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn load_composer_draft(chat_id: i64) -> Result<ComposerDraft, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let resources = crate::resources::current().map_err(error)?;
-        let guard = authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|value| value.0),
-        );
+        let guard = authority(continuation.0);
         drafts::load(&resources.store.database, &principal, chat_id, &guard)
             .await
             .map_err(error)
@@ -27,28 +24,40 @@ pub async fn load_composer_draft(chat_id: i64) -> Result<ComposerDraft, ServerFn
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/conversations/draft/save", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/conversations/draft/save", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_composer_draft(
     request: SaveComposerDraft,
 ) -> Result<ComposerDraft, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let resources = crate::resources::current().map_err(error)?;
-        let guard = authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|value| value.0),
-        );
-        drafts::save(&resources.store.database, &principal, request, &guard)
-            .await
-            .map_err(error)
+        drafts::save(&caller, request).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/conversations/draft/stream", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+/// Texts that lost to a newer draft, newest first.
+#[post("/api/conversations/draft/recovered", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn recovered_drafts(before: Option<i64>) -> Result<RecoveredDraftPage, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        drafts::recovered(&caller, before).await.map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the generated client invokes the backend")
+}
+
+#[post("/api/conversations/draft/recovered/discard", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn discard_recovered_draft(id: i64) -> Result<(), ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        drafts::discard_recovered(&caller, id).await.map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the generated client invokes the backend")
+}
+
+#[post("/api/conversations/draft/stream", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn stream_composer_draft(
     chat_id: i64,
     after_revision: u64,
@@ -57,12 +66,7 @@ pub async fn stream_composer_draft(
     {
         let resources = crate::resources::current().map_err(error)?;
         let lifecycle = resources.handles.lifecycle.clone();
-        let guard = authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|value| value.0),
-        );
+        let guard = authority(continuation.0);
         let subscription = drafts::DraftSubscription::open(
             resources.store.database,
             principal.0,
@@ -92,14 +96,10 @@ pub async fn stream_composer_draft(
 
 #[cfg(feature = "server")]
 fn authority(
-    state: HttpState,
-    headers: HeaderMap,
-    expected: Principal,
-    device: Option<VerifiedDevice>,
+    captured: ContinuationAuthority,
 ) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
        + Send
        + Sync {
-    let captured = ContinuationAuthority::capture(state, headers, expected, device);
     move || {
         let captured = captured.clone();
         Box::pin(async move { captured.revalidate().await })

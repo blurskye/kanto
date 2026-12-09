@@ -59,6 +59,14 @@ where
     AbortOnDrop(RUNTIME.spawn(future).abort_handle())
 }
 
+/// Starts a short task that nothing waits for and nothing cancels.
+pub(crate) fn spawn_quietly<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    drop(RUNTIME.spawn(future));
+}
+
 pub(crate) struct AbortOnDrop(AbortHandle);
 
 impl Drop for AbortOnDrop {

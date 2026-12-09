@@ -6,20 +6,7 @@ import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/machine_details.dart';
 import 'package:kanto/src/theme.dart';
 
-import 'support/fake_bridge.dart';
-
-class MachineDetailsFixture extends FakeBridge {
-  MachineDetailsFixture({super.machines});
-
-  final requests = <String>[];
-  Completer<api.MachineDetails> response = Completer();
-
-  @override
-  Future<api.MachineDetails> machineDetails(String machineId) {
-    requests.add(machineId);
-    return response.future;
-  }
-}
+import 'support/machine_details_fixture.dart';
 
 void main() {
   testWidgets('details only show measured values for the selected machine', (tester) async {

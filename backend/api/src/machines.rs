@@ -11,11 +11,16 @@ use dioxus::server::axum::Extension;
 #[cfg(feature = "server")]
 use kanto_runtime::identity::Principal;
 
+#[cfg(feature = "iroh")]
+type MachineEndpoint = kanto_iroh_transport::Endpoint;
+#[cfg(all(feature = "server", not(feature = "iroh")))]
+type MachineEndpoint = MachineConnectionInfo;
+
 #[cfg(feature = "server")]
 #[derive(Clone)]
-pub(crate) struct MachineIngress {
-    pub service: kanto_runtime::machines::MachineService,
-    pub endpoint: std::sync::Arc<std::sync::OnceLock<MachineConnectionInfo>>,
+pub struct MachineIngress {
+    pub(crate) service: kanto_runtime::machines::MachineService,
+    pub(crate) endpoint: std::sync::Arc<std::sync::OnceLock<MachineEndpoint>>,
 }
 
 #[post("/api/machines/connection", principal: Extension<Principal>, ingress: Option<Extension<MachineIngress>>)]
@@ -33,7 +38,11 @@ pub async fn connection_info() -> Result<MachineConnectionInfo, ServerFnError> {
             .endpoint
             .get()
             .ok_or_else(|| ServerFnError::new("Machine endpoint is starting."))?;
-        Ok(endpoint.clone())
+        Ok(MachineConnectionInfo {
+            endpoint_id: endpoint.id().to_string(),
+            address: kanto_iroh_transport::encode_endpoint(endpoint.addr()),
+            protocol_version: kanto_iroh_transport::PROTOCOL_VERSION,
+        })
     }
     #[cfg(not(feature = "iroh"))]
     Err(ServerFnError::new(
@@ -41,11 +50,13 @@ pub async fn connection_info() -> Result<MachineConnectionInfo, ServerFnError> {
     ))
 }
 
-#[post("/api/machines/pairing/create", principal: Extension<Principal>, ingress: Option<Extension<MachineIngress>>)]
+#[post("/api/machines/pairing/create", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, ingress: Option<Extension<MachineIngress>>)]
 pub async fn create_pairing_offer() -> Result<PairingOffer, ServerFnError> {
     #[cfg(feature = "iroh")]
     {
         use base64::Engine;
+        use kanto_contracts::machines::PAIRING_OFFER_LIFETIME_SECONDS;
+
         let Extension(ingress) =
             ingress.ok_or_else(|| ServerFnError::new("Machine endpoint is unavailable."))?;
         let endpoint = ingress
@@ -55,16 +66,13 @@ pub async fn create_pairing_offer() -> Result<PairingOffer, ServerFnError> {
         let now =
             crate::auth::http::now().map_err(|_| ServerFnError::new("Clock is unavailable."))?;
         let expires_at = now
-            .checked_add(900)
+            .checked_add(PAIRING_OFFER_LIFETIME_SECONDS)
             .ok_or_else(|| ServerFnError::new("Clock is invalid."))?;
-        let ticket = kanto_iroh_transport::KantoTicket::generate(
-            kanto_iroh_transport::parse_endpoint(&endpoint.address).map_err(rejected)?,
-            expires_at,
-        );
+        let ticket = kanto_iroh_transport::KantoTicket::generate(endpoint.addr(), expires_at);
         ingress
             .service
             .create_pairing_invitation(
-                &principal.0,
+                &caller,
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket.invitation_id()),
                 &kanto_runtime::machines::secret_hash(&ticket.invitation_secret()),
                 expires_at,
@@ -75,13 +83,80 @@ pub async fn create_pairing_offer() -> Result<PairingOffer, ServerFnError> {
         Ok(PairingOffer {
             ticket: ticket.to_string(),
             expires_at,
-            endpoint_id: endpoint.endpoint_id.clone(),
+            endpoint_id: endpoint.id().to_string(),
         })
     }
     #[cfg(not(feature = "iroh"))]
     Err(ServerFnError::new(
         "Iroh is unavailable in this runtime build.",
     ))
+}
+
+#[post("/api/setup/machines/pair-code/create", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, ingress: Option<Extension<MachineIngress>>)]
+pub async fn create_setup_pairing_code(
+) -> Result<kanto_contracts::machines::SetupPairingCode, ServerFnError> {
+    #[cfg(feature = "iroh")]
+    {
+        let Extension(ingress) =
+            ingress.ok_or_else(|| ServerFnError::new("Machine endpoint is unavailable."))?;
+        if ingress.endpoint.get().is_none() {
+            return Err(ServerFnError::new("Machine endpoint is starting."));
+        }
+        ingress
+            .service
+            .issue_setup_code(&caller)
+            .await
+            .map_err(rejected)
+    }
+    #[cfg(not(feature = "iroh"))]
+    Err(ServerFnError::new(
+        "Iroh is unavailable in this runtime build.",
+    ))
+}
+
+#[post("/api/setup/machines/pair-code/redeem", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, ingress: Option<Extension<MachineIngress>>)]
+pub async fn redeem_setup_pairing_code(code: String) -> Result<PairingOffer, ServerFnError> {
+    #[cfg(feature = "iroh")]
+    {
+        use base64::Engine;
+        let Extension(ingress) =
+            ingress.ok_or_else(|| ServerFnError::new("Machine endpoint is unavailable."))?;
+        let endpoint = ingress
+            .endpoint
+            .get()
+            .ok_or_else(|| ServerFnError::new("Machine endpoint is starting."))?;
+        let expires_at = ingress
+            .service
+            .consume_setup_code(&caller, &code)
+            .await
+            .map_err(|_| ServerFnError::new("Invalid or expired setup code."))?;
+        let now =
+            crate::auth::http::now().map_err(|_| ServerFnError::new("Clock is unavailable."))?;
+        let ticket = kanto_iroh_transport::KantoTicket::generate(endpoint.addr(), expires_at);
+        ingress
+            .service
+            .create_pairing_invitation(
+                &caller,
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ticket.invitation_id()),
+                &kanto_runtime::machines::secret_hash(&ticket.invitation_secret()),
+                expires_at,
+                now,
+            )
+            .await
+            .map_err(rejected)?;
+        Ok(PairingOffer {
+            ticket: ticket.to_string(),
+            expires_at,
+            endpoint_id: endpoint.id().to_string(),
+        })
+    }
+    #[cfg(not(feature = "iroh"))]
+    {
+        let _ = code;
+        Err(ServerFnError::new(
+            "Iroh is unavailable in this runtime build.",
+        ))
+    }
 }
 
 #[post("/api/machines/devices", principal: Extension<Principal>, ingress: Option<Extension<MachineIngress>>)]
@@ -102,6 +177,7 @@ pub async fn paired_devices() -> Result<Vec<PairedDevice>, ServerFnError> {
                 endpoint_id: d.endpoint_id,
                 enabled: d.enabled,
                 last_seen_at: d.last_seen_at,
+                paired_at: d.created_at,
             })
             .collect())
     }
@@ -111,17 +187,15 @@ pub async fn paired_devices() -> Result<Vec<PairedDevice>, ServerFnError> {
     ))
 }
 
-#[post("/api/machines/devices/revoke", principal: Extension<Principal>, ingress: Option<Extension<MachineIngress>>)]
+#[post("/api/machines/devices/revoke", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, ingress: Option<Extension<MachineIngress>>)]
 pub async fn revoke_device(device_id: String) -> Result<bool, ServerFnError> {
     #[cfg(feature = "iroh")]
     {
         let Extension(ingress) =
             ingress.ok_or_else(|| ServerFnError::new("Machine endpoint is unavailable."))?;
-        let now =
-            crate::auth::http::now().map_err(|_| ServerFnError::new("Clock is unavailable."))?;
         ingress
             .service
-            .revoke_device(&principal.0, &device_id, now)
+            .revoke_device(&caller, &device_id)
             .await
             .map_err(rejected)
     }
@@ -167,8 +241,17 @@ pub async fn save_device_name(expected: String, name: String) -> Result<String, 
             .service
             .rename_device(&principal.0, &device.0, &expected, &name)
             .await
-            .map_err(|_| {
-                ServerFnError::new("Device changed or is unavailable. Reload before saving.")
+            .map_err(|error| {
+                let message = "Device changed or is unavailable. Reload before saving.";
+                if error.is::<kanto_runtime::machines::DeviceNameConflict>() {
+                    ServerFnError::ServerError {
+                        code: 409,
+                        message: message.into(),
+                        details: None,
+                    }
+                } else {
+                    ServerFnError::new(message)
+                }
             })
     }
 }

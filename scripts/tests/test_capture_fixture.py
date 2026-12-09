@@ -50,6 +50,36 @@ class CaptureFixtureTest(unittest.TestCase):
         self.assertFalse(capture.marker_matches("Read research/pipeline.py\nCopy exact source", marker))
         self.assertFalse(capture.marker_matches("Edited research/NOTES.md\nCopy exact source", marker))
 
+    def test_gpui_question_counter_preserves_the_first_and_total_digits(self):
+        spec = importlib.util.spec_from_file_location("gpui_capture", SCRIPT.with_name("capture-gpui-screens.py"))
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        first = capture.QUESTION_FIRST_OF_TWO
+        for label in ("1 of 2", "1of 2", "10of 2"):
+            self.assertTrue(capture.marker_matches(f"Sisyphus asks · {label}", first))
+        for label in ("2 of 2", "1 of 12", "11 of 2", "10 of 2", "10of 12", "1 off 2", "1of 20", "11of 2"):
+            self.assertFalse(capture.marker_matches(f"Sisyphus asks · {label}", first))
+
+    def test_gpui_pixel_check_accepts_antialiased_token_pixels_only(self):
+        spec = importlib.util.spec_from_file_location("gpui_capture", SCRIPT.with_name("capture-gpui-screens.py"))
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        # Real ImageMagick txt: rows from the dark open chip's accent ring.
+        sample = ("0,0: (44,120,223)  #2C78DF  srgb(44,120,223)\n"
+                  "1,0: (41,112,207)  #2970CF  srgb(41,112,207)\n"
+                  "2,0: (32,32,33)  #202021  srgb(32,32,33)\n"
+                  "3,0: (47,128,237)  #2F80ED  srgb(47,128,237)\n")
+        self.assertEqual(capture.near_color_pixels(sample, "#2F80ED"), 2)
+        self.assertEqual(capture.near_color_pixels(sample, "#A1A1A1"), 0)
+
+    def test_gpui_click_span_does_not_include_adjacent_controls(self):
+        spec = importlib.util.spec_from_file_location("gpui_capture", SCRIPT.with_name("capture-gpui-screens.py"))
+        capture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(capture)
+        self.assertEqual(capture.marker_span(["Bots", "Projects", "Chats"], "Projects"), (1, 2))
+        self.assertEqual(capture.marker_span(["Cancel", "Make", "de", "fault"], "Make default"), (1, 4))
+        self.assertEqual(capture.marker_span(["Saved", "Save"], "Save"), (1, 2))
+
     def test_fixture_expectations_are_bounded(self):
         for state in ({}, {"unknown": 1}, {"draft_length": -1}, {"draft_length": 4097},
                       {"message_count": 1001}, {"viewport_width": 100},

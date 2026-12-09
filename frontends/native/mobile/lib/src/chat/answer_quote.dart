@@ -4,14 +4,6 @@ import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
 
-// Invisible edit positions immediately after the quote chips. Keeping these
-// inside the editable lets both the phone keyboard and a physical Backspace
-// delete a whole chip with an ordinary text edit.
-const quoteEditPosition = '\u200b';
-
-String withoutQuotePositions(String text) =>
-    text.replaceAll(quoteEditPosition, '');
-
 class AnswerQuote {
   const AnswerQuote(this.text, {this.note = ''});
 

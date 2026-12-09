@@ -2,7 +2,6 @@
 //! The pump observes all frames (including cleanup drains) and settles before
 //! releasing its run-owner lease, even when the consumer is abandoned.
 use crate::providers::{
-    inference::framing::completes_turn,
     pools::{
         self, AcceptedSelection, AttemptOutcome, ConcreteRoute, ConfirmedRejection, Continuity,
         ExactRoute, ReservedOperation,
@@ -18,7 +17,9 @@ use kanto_contracts::providers::{
     catalog::ModelProtocol,
     pools::{CapabilityRequirements, ModelSelection, RouteUnavailable},
     usage::reporting::{AttemptView, Origin, Outcome, Route, Subset, Tokens},
-    wire::{ChatContentPart, ChatMessage, ChatStreamEvent, FinishReason, ToolDefinition},
+    wire::{
+        completes_turn, ChatContentPart, ChatMessage, ChatStreamEvent, FinishReason, ToolDefinition,
+    },
 };
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -93,7 +94,6 @@ impl LogicalOperation {
                 )
                 .await
                 {
-                    Err(error) if purpose == super::super::TurnPurpose::Title => return Err(error),
                     Err(error) => {
                         report_model_gone(context, run_id, &error).await?;
                         wait_or_fail(context, run_id, give_up, error).await?
@@ -125,13 +125,11 @@ impl LogicalOperation {
         required.reasoning = thinking
             .filter(|v| *v != crate::providers::ThinkingVariant::Default)
             .or(required.reasoning);
-        // Direct harness compaction does not apply answer-setting overrides.
-        let saved_output = if purpose != super::super::TurnPurpose::Answer && !selected.is_pool() {
-            None
-        } else {
-            request.model_settings.max_output_tokens
-        };
-        required.output_tokens = required.output_tokens.max(saved_output.unwrap_or(0));
+        if selected.is_pool() && purpose == super::super::TurnPurpose::Answer {
+            required.input_tokens = required
+                .input_tokens
+                .max(crate::runs::compaction::minimum_instruction_input(&request));
+        }
         if messages.iter().flat_map(|m| &m.content_parts).any(|part| {
             matches!(
                 part,
@@ -154,7 +152,9 @@ impl LogicalOperation {
         // Direct accounting reserves finite physical maxima SEPARATELY from
         // capability demand: full context + max output is not a consumable prompt.
         // Zero input demand means unmeasured, never zero/unlimited reservation.
-        pools::direct_reservation_ceilings(model, saved_output)?;
+        if !selected.is_pool() {
+            pools::direct_reservation_ceilings(model, None)?;
+        }
         let origin = crate::storage::db::queries::providers::usage_reporting::run_origin(
             context.database,
             principal,
@@ -163,7 +163,7 @@ impl LogicalOperation {
         )
         .await?;
         let started_at = crate::providers::usage_reporting::now();
-        let wait_deadline = Instant::now() + selected.queue_wait(CAPACITY_WAIT);
+        let wait_deadline = Instant::now() + CAPACITY_WAIT;
         Ok(Self {
             wait_deadline,
             selected,
@@ -186,9 +186,6 @@ impl LogicalOperation {
     ) -> anyhow::Result<(RuntimeCandidate, Arc<Receipt>)> {
         loop {
             match self.reserve_once(context, run_id).await {
-                Err(error) if self.purpose == super::super::TurnPurpose::Title => {
-                    return Err(error)
-                }
                 Err(error) => wait_or_fail(context, run_id, self.wait_deadline, error).await?,
                 reserved => return reserved,
             }
@@ -207,9 +204,8 @@ impl LogicalOperation {
             &context.handles.lifecycle,
         )
         .await?;
-        for route in self.selected.exact_targets() {
-            // A disabled/retired member is filtered by the router; unavailable
-            // quota is not permission to erase a previous exhaustion fact.
+        for route in self.selected.enabled_targets() {
+            // Unavailable quota is not permission to erase a previous exhaustion fact.
             if crate::providers::accounts::observation::owned_account(
                 context.database,
                 self.selected.principal(),
@@ -258,8 +254,7 @@ impl LogicalOperation {
                     error.downcast_ref::<pools::Failure>(),
                     Some(pools::Failure::NoRoutes(_))
                 );
-                if self.purpose == super::super::TurnPurpose::Title
-                    || !exhausted
+                if !exhausted
                     || !pools::reset_demand::try_for_operation(
                         context,
                         &self.selected,
@@ -308,13 +303,11 @@ impl LogicalOperation {
                 operation: match self.purpose {
                     super::super::TurnPurpose::Answer => "conversation",
                     super::super::TurnPurpose::Compaction => "compaction",
-                    super::super::TurnPurpose::Title => "title",
                 }
                 .into(),
                 origin: match self.purpose {
                     super::super::TurnPurpose::Answer => self.origin,
                     super::super::TurnPurpose::Compaction => Origin::Compaction,
-                    super::super::TurnPurpose::Title => Origin::Other,
                 },
                 route: report_route(&reservation.route, &label),
                 outcome: Outcome::Pending,
@@ -323,6 +316,7 @@ impl LogicalOperation {
                 generation_ms: None,
                 tokens: Tokens::default(),
                 costs: vec![],
+                cost_parts: None,
                 failover_reason: (reservation.ordinal > 0).then(|| "confirmed_rejection".into()),
             },
         };
@@ -332,6 +326,7 @@ impl LogicalOperation {
             selected: self.selected.clone(),
             reservation,
             observation,
+            pricing: std::sync::OnceLock::new(),
             chat_id: self.request.chat_id,
             state: Mutex::new(Received::default()),
             started: std::time::Instant::now(),
@@ -367,6 +362,12 @@ impl LogicalOperation {
         {
             receipt.not_sent(context.database).await?;
             anyhow::bail!("Reserved exact account/model/protocol changed; no request was sent.");
+        }
+        if let Some(model) = runtime.models.iter().find(|model| {
+            model.id == exact.model_id
+                && !model.supports(crate::providers::ProviderOperation::Realtime)
+        }) {
+            let _ = receipt.pricing.set(model.pricing());
         }
         Ok((runtime, receipt))
     }
@@ -524,6 +525,7 @@ struct Received {
     tool_calls: usize,
     failed: bool,
     rejection: Option<ConfirmedRejection>,
+    confirmed_unsent: bool,
     retry: bool,
     dispatching: bool,
     settled: bool,
@@ -540,6 +542,7 @@ pub(crate) struct Receipt {
     pub selected: AcceptedSelection,
     pub reservation: ReservedOperation,
     observation: AttemptObservation,
+    pricing: std::sync::OnceLock<kanto_contracts::providers::catalog::ModelPricing>,
     chat_id: i64,
     state: Mutex<Received>,
     started: std::time::Instant,
@@ -581,21 +584,37 @@ impl Receipt {
                 cache_read_tokens,
                 cache_write_tokens,
             } => {
-                state.tokens.input = input_tokens.or(state.tokens.input);
-                state.tokens.output = output_tokens.or(state.tokens.output);
-                state.tokens.cached_input = cache_read_tokens.or(state.tokens.cached_input);
-                state.tokens.cache_write = cache_write_tokens.or(state.tokens.cache_write);
-                // OpenAI-shaped usage counts cached tokens inside input, so the
-                // total is input + output. Other shapes keep the total unknown
-                // rather than adding caches twice.
+                use crate::providers::usage_reporting::observe_token_count;
+                observe_token_count(&mut state.tokens.input, *input_tokens);
+                observe_token_count(&mut state.tokens.output, *output_tokens);
+                observe_token_count(&mut state.tokens.cached_input, *cache_read_tokens);
+                observe_token_count(&mut state.tokens.cache_write, *cache_write_tokens);
+                // The Anthropic and Radius parsers fold both cache counters into
+                // normalized input. OpenAI-shaped usage includes cache reads.
                 let protocol = self.reservation.route.protocol;
                 if matches!(
                     protocol,
                     ModelProtocol::OpenAiResponses
                         | ModelProtocol::OpenAiCompatible
                         | ModelProtocol::AlibabaChatCompletions
+                        | ModelProtocol::AnthropicMessages
+                        | ModelProtocol::RadiusMessages
                 ) {
                     state.tokens.cached_input_semantics = Subset::Included;
+                }
+                if matches!(
+                    protocol,
+                    ModelProtocol::AnthropicMessages | ModelProtocol::RadiusMessages
+                ) {
+                    state.tokens.cache_write_semantics = Subset::Included;
+                } else if matches!(
+                    protocol,
+                    ModelProtocol::OpenAiResponses | ModelProtocol::OpenAiCompatible
+                ) && state.tokens.cache_write.is_none()
+                {
+                    // These usage responses have no cache-write counter.
+                    state.tokens.cache_write = Some(0);
+                    state.tokens.cache_write_semantics = Subset::Additional;
                 }
                 state.tokens.source = format!(
                     "{} / {} stream usage",
@@ -612,6 +631,13 @@ impl Receipt {
     pub fn failure(&self, error: &anyhow::Error) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.failed = true;
+        state.confirmed_unsent = error
+            .downcast_ref::<crate::providers::inference::session::SessionFailure>()
+            .is_some_and(|failure| {
+                failure
+                    .0
+                    .is::<crate::providers::operations::realtime::session::AudioUploadRefused>()
+            });
         let authentication_rejection = error
             .downcast_ref::<crate::providers::inference::ProviderHttpError>()
             .filter(|error| error.authentication_rejected)
@@ -676,13 +702,17 @@ impl Receipt {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).retry
     }
     pub async fn not_sent(&self, database: &Database) -> anyhow::Result<()> {
+        self.settle_not_sent(database, false).await
+    }
+
+    async fn settle_not_sent(&self, database: &Database, confirmed: bool) -> anyhow::Result<()> {
         {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.settled {
                 return Ok(());
             }
             anyhow::ensure!(
-                !state.dispatching,
+                !state.dispatching || confirmed,
                 "A generation send was attempted; its uncertain capacity cannot be refunded."
             );
         }
@@ -695,7 +725,11 @@ impl Receipt {
             &mut tx,
             &self.selected,
             &self.reservation,
-            AttemptOutcome::NotSent,
+            if confirmed {
+                AttemptOutcome::ConfirmedNotSent
+            } else {
+                AttemptOutcome::NotSent
+            },
             observation.attempt.observed_at,
         )
         .await?;
@@ -717,15 +751,18 @@ impl Receipt {
     }
 
     pub async fn settle(&self, database: &Database) -> anyhow::Result<()> {
-        let unsent = {
+        let (unsent, confirmed) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.settled {
                 return Ok(());
             }
-            !state.dispatching
+            (
+                !state.dispatching || state.confirmed_unsent,
+                state.confirmed_unsent,
+            )
         };
         if unsent {
-            return self.not_sent(database).await;
+            return self.settle_not_sent(database, confirmed).await;
         }
         let (outcome, pool_outcome, tokens, first, last, rejection) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -772,6 +809,10 @@ impl Receipt {
         row.observed_at = now;
         row.outcome = outcome;
         row.tokens = tokens;
+        row.cost_parts = self
+            .pricing
+            .get()
+            .and_then(|pricing| crate::runs::usage::catalog_cost_parts(&row.tokens, pricing));
         row.duration_ms = Some(millis(self.started.elapsed()));
         row.first_token_ms = first;
         row.generation_ms = first.zip(last).map(|(a, b)| b.saturating_sub(a));
@@ -818,7 +859,7 @@ mod termination_tests {
             Some(FinishReason::Length),
             Some(FinishReason::ContentFilter),
             Some(FinishReason::Error),
-            Some(FinishReason::Other("unrecognized_future_state".into())),
+            Some(FinishReason::Unknown),
         ];
         for finish in reasons {
             for tool_calls in [0, 1] {

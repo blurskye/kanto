@@ -5,7 +5,10 @@ use crate::{
     platform::scroll::{self, ScrollSnapshot},
 };
 use dioxus::prelude::*;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 #[derive(Clone, Default)]
 struct ReadingMemory(Rc<RefCell<Vec<(String, Rc<RefCell<Position>>)>>>);
@@ -131,21 +134,15 @@ pub(crate) struct TranscriptScroll {
     pub show_latest: Signal<bool>,
     pub revision: Signal<u64>,
     position: Rc<RefCell<Position>>,
+    skip_new_reveal: Rc<Cell<bool>>,
 }
 
 impl TranscriptScroll {
     pub fn jump(&mut self) {
+        self.skip_new_reveal.set(true);
         self.position.borrow_mut().following = true;
         self.show_latest.set(false);
         self.revision += 1; // Real DOM mutation requests another resolved-layout notification.
-        #[cfg(all(
-            any(
-                feature = "webview",
-                all(target_os = "android", feature = "remote-client")
-            ),
-            not(feature = "server")
-        ))]
-        consume_context::<crate::platform::scroll::webview::Port>().jump();
     }
 }
 
@@ -160,10 +157,14 @@ pub(crate) fn use_transcript_scroll(
     let revision = use_signal(|| 0_u64);
     let id = format!("chat-scroll-{chat}");
     let state = position.clone();
-    let mut revealed_new = false;
+    let skip_new_reveal = use_hook(|| Rc::new(Cell::new(false)));
+    let skip = skip_new_reveal.clone();
     scroll::observe(id.clone(), move |view, user| {
         let mut state = state.borrow_mut();
-        let divider = (!revealed_new && view.width > 0.0 && view.height > 0.0)
+        if user {
+            skip.set(true);
+        }
+        let divider = (!skip.get() && view.width > 0.0 && view.height > 0.0)
             .then(|| {
                 view.anchors
                     .iter()
@@ -171,7 +172,7 @@ pub(crate) fn use_transcript_scroll(
             })
             .flatten();
         let target = if let Some((_, y, height)) = divider {
-            revealed_new = true;
+            skip.set(true);
             let target = if *y < view.top || y + height > view.top + view.height {
                 y.clamp(0.0, view.maximum)
             } else {
@@ -204,6 +205,7 @@ pub(crate) fn use_transcript_scroll(
         show_latest,
         revision,
         position,
+        skip_new_reveal,
     }
 }
 

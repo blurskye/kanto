@@ -135,20 +135,35 @@ fn not_observed_read_error_and_close_never_release_or_replay_original_custody() 
 }
 #[test]
 fn original_ack_cannot_consume_newer_equal_text_undo_or_new_attachment_custody() {
-    let (mut registry, _, tab) = fixture();
-    let owner = captured(&mut registry, tab, "original 👩‍💻\r\n");
-    let receipt = accepted(&registry, tab);
-    let state = registry.get_mut(tab).unwrap();
-    state.editor.insert("newer");
-    state.editor.undo();
-    state.context.attachments.push("new-upload".into());
-    let admission = registry.admit_original(&owner, &receipt).unwrap();
-    assert!(!admission.cleared_unchanged_draft);
-    let state = registry.get_mut(tab).unwrap();
-    state.editor.redo();
-    assert_eq!(state.editor.text(), "original 👩‍💻\r\nnewer");
-    assert_eq!(state.context.attachments, ["new-upload"]);
-    assert!(registry.admit_original(&owner, &receipt).is_err());
+    let original = "original 👩‍💻\r\n";
+    for edit in [true, false] {
+        let (mut registry, _, tab) = fixture();
+        let owner = captured(&mut registry, tab, original);
+        let receipt = accepted(&registry, tab);
+        let state = registry.get_mut(tab).unwrap();
+        let revision = state.editor.revision();
+        if edit {
+            state.editor.insert("newer");
+            state.editor.undo();
+            assert_ne!(state.editor.revision(), revision);
+        } else {
+            state.context.attachments.push("new-upload".into());
+            assert_eq!(state.editor.revision(), revision);
+        }
+        assert_eq!(state.editor.text(), original);
+        let admission = registry.admit_original(&owner, &receipt).unwrap();
+        assert!(!admission.cleared_unchanged_draft);
+        let state = registry.get_mut(tab).unwrap();
+        assert_eq!(state.editor.text(), original);
+        if edit {
+            state.editor.redo();
+            assert_eq!(state.editor.text(), "original 👩‍💻\r\nnewer");
+            assert!(state.context.attachments.is_empty());
+        } else {
+            assert_eq!(state.context.attachments, ["new-upload"]);
+        }
+        assert!(registry.admit_original(&owner, &receipt).is_err());
+    }
 }
 #[test]
 fn receipt_identity_chat_draft_current_epoch_and_ticket_are_exact() {
@@ -237,7 +252,11 @@ fn lost_send_is_inspected_without_resending_and_keeps_newer_undo() {
             assert!(request.through == 0 || request.through == 1);
             let content = "original e\u{301} 👩‍💻\r\n";
             let row = kanto_contracts::conversations::transcript::TranscriptEntry {
-                message: kanto_contracts::conversations::sessions::StoredMessage {
+                signed_out: None,
+                message: kanto_contracts::conversations::transcript::TranscriptMessage {
+                    created_at: None,
+                    reminder_prompt_names: Vec::new(),
+                    sender: None,
                     steered: false,
                     bot_id: None,
                     id: 1,
@@ -250,7 +269,6 @@ fn lost_send_is_inspected_without_resending_and_keeps_newer_undo() {
                     tool_target: None,
                     tool_success: None,
                     tool_presentation_json: None,
-                    provider_payload_json: None,
                 },
                 content_chars: content.chars().count() as u64,
                 tool_call_id: None,
@@ -262,7 +280,11 @@ fn lost_send_is_inspected_without_resending_and_keeps_newer_undo() {
                 200,
                 serde_json::to_vec(
                     &kanto_contracts::conversations::transcript::TranscriptPage {
+                        started_by: None,
+                        bot_ids: Vec::new(),
+                        running_since: None,
                         project: None,
+                        seen_through: None,
                         entries: if request.through == 1 {
                             vec![row]
                         } else {
@@ -385,7 +407,6 @@ fn accepted_boundary_failed_is_factual_run_and_not_a_rejected_send() {
     let (_, session, _) = fixture();
     let mut app = TuiApp::new(TuiState {
         connection: session,
-        extension_count: 0,
         runtime: None,
         no_color: true,
         access: None,
@@ -447,7 +468,32 @@ fn accepted_boundary_failed_is_factual_run_and_not_a_rejected_send() {
 }
 
 #[test]
-fn refused_retry_keeps_the_original_reference_and_draft() {
+fn initial_refusal_releases_the_submission_but_keeps_the_draft() {
+    use super::super::settings::root_tests::{pump, Loopback};
+    let daemon = Loopback::new(|path, _| match path {
+        "/api/app/runtime/default/load" => (200, b"null".to_vec()),
+        "/api/v3/agent/composer/submit" => (400, b"null".to_vec()),
+        "/api/v3/agent/composer/submission/status" => (
+            200,
+            serde_json::to_vec(&ComposerSubmissionStatus::NotObserved).unwrap(),
+        ),
+        _ => (404, b"null".to_vec()),
+    });
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut app = daemon.app(&rt);
+    app.handle_paste("original".into()).unwrap();
+    assert!(app.send_message().unwrap());
+    pump(&mut app, |app| app.selected().pending().is_none());
+    assert_eq!(app.selected().editor.text(), "original");
+    assert!(app.selected().run().is_none());
+}
+
+#[test]
+fn refused_status_read_keeps_the_original_reference_and_draft() {
     use super::super::settings::root_tests::{pump, Loopback};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -492,6 +538,15 @@ fn refused_retry_keeps_the_original_reference_and_draft() {
         app.selected()
             .pending()
             .is_some_and(|pending| pending.uncertain)
+    });
+    app.inspect_original(tab).unwrap();
+    pump(&mut app, |app| {
+        reads.load(Ordering::SeqCst) == 4
+            && app
+                .sessions
+                .get(tab)
+                .and_then(|chat| chat.pending())
+                .is_some_and(|pending| !pending.original_reading)
     });
     // A lost acknowledgement is never retransmitted; it stays uncertain.
     assert_eq!(posts.load(Ordering::SeqCst), 1);

@@ -6,20 +6,47 @@ use super::*;
 use crate::providers::session::{OpenedSession, SessionOpen, SessionProvider};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::time::Duration;
 
 pub struct Adapter;
 pub static ADAPTER: Adapter = Adapter;
 pub const SIGN_IN: &str = "Install Claude Code to use this connection.";
+const UNSUPPORTED_PLATFORM: &str = "Claude Code is not supported on this machine.";
 /// Claude Code's minimum: the release this adapter's flags and protocol were checked against.
+#[cfg(unix)]
 const MINIMUM_VERSION: &str = "2.1.319";
 /// The MCP server name Kanto registers; Claude Code prefixes its tools with it.
 pub(super) const SERVER: &str = "harness";
 /// Prefix Claude Code gives every tool of [`SERVER`] in tool uses and hooks.
 pub(super) const TOOL_PREFIX: &str = "mcp__harness__";
+/// Claude Code's built-in plugins (2.1.332). `cc-plugin-agents-md` adds
+/// AGENTS.md text to the prompt, and Kanto owns the whole prompt, so the launch
+/// settings switch every one off by name.
+#[cfg(any(unix, test))]
+pub(super) const BUILTIN_PLUGINS: [&str; 4] = [
+    "cc-plugin-agents-md",
+    "cc-plugin-telemetry",
+    "cc-plugin-privacy",
+    "cc-plugin-plugin-authoring",
+];
+/// Claude Code's built-in subagents (2.1.332). The launch switches them off
+/// (`CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS`); a release that still lists them
+/// can't run them, because no delegation tool is offered.
+pub(super) const BUILTIN_AGENTS: [&str; 5] =
+    ["claude", "Explore", "general-purpose", "Plan", "statusline-setup"];
+/// Claude Code's own tools that start a subagent.
+pub(super) const DELEGATION_TOOLS: [&str; 2] = ["Agent", "Task"];
+/// Launch settings: every built-in plugin off. Nothing else is set.
+#[cfg(any(unix, test))]
+fn settings() -> String {
+    let off: serde_json::Map<String, Value> = BUILTIN_PLUGINS
+        .iter()
+        .map(|name| (format!("{name}@builtin"), Value::Bool(false)))
+        .collect();
+    json!({ "enabledPlugins": off }).to_string()
+}
 impl ProviderAdapter for Adapter {
     fn connection_method(&self) -> &'static str {
         "claude_code"
@@ -47,7 +74,7 @@ impl ProviderAdapter for Adapter {
         _: &'a data::AdapterClient,
         _: Option<&'a str>,
     ) -> ProviderFuture<'a, OAuthDeviceAuthorization> {
-        Box::pin(async move { oauth::start_browser_login().await })
+        Box::pin(oauth::start_browser_login())
     }
     fn abandon_oauth_flow(&self, authorization: &OAuthDeviceAuthorization) {
         oauth::abandon(authorization);
@@ -82,10 +109,7 @@ impl SessionProvider for Adapter {
 
 /// The account's live catalog through its own sign-in, rotating it first when
 /// it is close to expiry. The rotated sign-in goes back to the account.
-pub(super) async fn refresh_sign_in(
-    client: &data::AdapterClient,
-    stored: &str,
-) -> Result<ProviderRemoteState> {
+async fn refresh_sign_in(client: &data::AdapterClient, stored: &str) -> Result<ProviderRemoteState> {
     let mut credential = oauth::Credential::parse(stored)?;
     let changed = oauth::refresh(client, &mut credential, oauth::REQUEST_MARGIN_SECONDS).await?;
     let mut remote = live_catalog(client, &credential).await?;
@@ -103,14 +127,14 @@ async fn live_catalog(
     client: &data::AdapterClient,
     credential: &oauth::Credential,
 ) -> Result<ProviderRemoteState> {
-    if cfg!(unix) && readiness().await.is_ok() {
-        return catalog(&credential.access_token).await;
+    if let Ok(binary) = readiness().await {
+        return catalog(&binary, &credential.access_token).await;
     }
     super::direct::discover_remote(client, credential).await
 }
 
 /// A finished browser sign-in and its live models, for the first account save.
-pub(super) async fn finish_sign_in(
+async fn finish_sign_in(
     client: &data::AdapterClient,
     authorization: OAuthDeviceAuthorization,
 ) -> Result<OAuthConnection> {
@@ -135,13 +159,18 @@ pub(crate) fn config_dir(data_dir: &Path, account: &str) -> Result<PathBuf> {
 
 /// Signing out removes the account's Claude Code folder with its session files.
 pub(crate) fn remove_account_config(data_dir: &Path, account: &str) -> Result<()> {
-    match std::fs::remove_dir_all(config_dir(data_dir, account)?) {
+    let Ok(path) = config_dir(data_dir, account) else {
+        // This ID could never have had a Claude Code directory.
+        return Ok(());
+    };
+    match std::fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
+#[cfg(any(unix, test))]
 fn binary_in(path: Option<&std::ffi::OsStr>, override_path: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = override_path {
         ensure!(path.is_file(), SIGN_IN);
@@ -152,7 +181,8 @@ fn binary_in(path: Option<&std::ffi::OsStr>, override_path: Option<PathBuf>) -> 
         .find(|path| path.is_file())
         .context(SIGN_IN)
 }
-pub fn binary() -> Result<PathBuf> {
+#[cfg(unix)]
+fn binary() -> Result<PathBuf> {
     binary_in(
         std::env::var_os("PATH").as_deref(),
         std::env::var_os("KANTO_CLAUDE_PATH").map(PathBuf::from),
@@ -160,31 +190,58 @@ pub fn binary() -> Result<PathBuf> {
 }
 /// The binary and its version. Sign-in comes from Kanto's own account, not from
 /// a login left on this computer.
+#[cfg(unix)]
 pub async fn readiness() -> Result<PathBuf> {
-    let binary = binary()?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::process::Command::new(&binary)
+    use crate::execution::json_process::ProcessGroup;
+    use std::process::Stdio;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+        process::Command,
+    };
+
+    const VERSION_OUTPUT_LIMIT: u64 = 4096;
+    let binary = std::path::absolute(binary()?).context(SIGN_IN)?;
+    let output = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut command = Command::new(&binary);
+        command
             .arg("--version")
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
-            .kill_on_drop(true)
-            .output(),
-    )
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, mut group) = ProcessGroup::spawn(&mut command)?;
+        let stdout = child.stdout.take().context(SIGN_IN)?;
+        let mut reader = BufReader::new(stdout.take(VERSION_OUTPUT_LIMIT + 1));
+        let mut output = Vec::new();
+        loop {
+            let start = output.len();
+            let read = reader.read_until(b'\n', &mut output).await?;
+            ensure!(output.len() as u64 <= VERSION_OUTPUT_LIMIT, SIGN_IN);
+            if read == 0 || !String::from_utf8_lossy(&output[start..]).trim().is_empty() {
+                break;
+            }
+        }
+        drop(reader);
+        ensure!(group.wait_for_exit(&mut child).await?.success(), SIGN_IN);
+        Ok::<_, anyhow::Error>(output)
+    })
     .await
     .map_err(|_| anyhow::anyhow!(SIGN_IN))?
     .map_err(|_| anyhow::anyhow!(SIGN_IN))?;
-    ensure!(output.status.success(), SIGN_IN);
-    let found = String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let version = String::from_utf8_lossy(&output);
+    let found = version.split_whitespace().next().unwrap_or_default();
     ensure!(
-        version_at_least(&found, MINIMUM_VERSION),
+        version_at_least(found, MINIMUM_VERSION),
         "Update Claude Code to {MINIMUM_VERSION} or newer."
     );
     Ok(binary)
+}
+
+#[cfg(not(unix))]
+pub async fn readiness() -> Result<PathBuf> {
+    anyhow::bail!("{UNSUPPORTED_PLATFORM}")
 }
 
 /// Dotted numeric versions compare part by part; a missing part counts as zero.
@@ -217,11 +274,13 @@ pub(crate) fn effort(variant: Option<ThinkingVariant>) -> Result<Option<String>>
     })
 }
 
-/// Flags checked against the installed 2.1.319 help. Credentials are expanded
+/// Flags checked against the installed 2.1.319 help; the built-in plugin and
+/// agent switches against 2.1.332. Credentials are expanded
 /// from the child environment, never placed in its command line.
+#[cfg(any(unix, test))]
 fn argv(
     model: &str,
-    system: &str,
+    system_file: &str,
     endpoint: &str,
     session: Option<(&str, bool)>,
     effort: Option<&str>,
@@ -250,13 +309,13 @@ fn argv(
         "--setting-sources".into(),
         "".into(),
         "--settings".into(),
-        "{}".into(),
+        settings(),
         "--disable-slash-commands".into(),
         "--no-chrome".into(),
         "--model".into(),
         model.into(),
-        "--system-prompt".into(),
-        system.into(),
+        "--system-prompt-file".into(),
+        system_file.into(),
     ];
     if let Some((id, resume)) = session {
         args.extend([
@@ -269,6 +328,7 @@ fn argv(
     }
     args
 }
+#[cfg(unix)]
 fn control(id: &str, request: Value) -> Value {
     json!({"type":"control_request","request_id":id,"request":request})
 }
@@ -291,6 +351,7 @@ async fn response(
 }
 /// The child's whole environment: Kanto's loopback token, the account's own
 /// sign-in and folder, and nothing inherited from the runtime's own sign-in.
+#[cfg(any(unix, test))]
 fn environment(mcp_token: &str, sign_in: &str, config_dir: &Path) -> Vec<(&'static str, String)> {
     let folder = config_dir.to_string_lossy().into_owned();
     let mut env = vec![
@@ -302,6 +363,7 @@ fn environment(mcp_token: &str, sign_in: &str, config_dir: &Path) -> Vec<(&'stat
         ("ENABLE_CLAUDEAI_MCP_SERVERS", "false".into()),
         ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
         ("DISABLE_AUTOUPDATER", "1".into()),
+        ("CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS", "1".into()),
     ];
     if let Ok(path) = std::env::var("PATH") {
         env.push(("PATH", path));
@@ -316,12 +378,13 @@ async fn initialized(process: &mut crate::execution::json_process::Process) -> R
             "init",
             json!({"subtype":"initialize", "skills":[], "agents":{},
         "hooks":{"PreToolUse":[{"matcher":null,"hookCallbackIds":["harness_only"]}]}}),
-        ))
-        .await?;
+        ))?;
     response(process, "init").await
 }
 #[cfg(unix)]
 async fn open(request: SessionOpen) -> Result<OpenedSession> {
+    use std::io::Write;
+
     let binary = readiness().await?;
     let endpoint = url::Url::parse(&request.endpoint)?;
     ensure!(
@@ -351,11 +414,23 @@ async fn open(request: SessionOpen) -> Result<OpenedSession> {
         &request.credential,
         &request.config_dir,
     ));
+    // Named temporary files are created with owner-only permissions on Unix.
+    let mut prompt_file = tempfile::Builder::new()
+        .prefix("kanto-system-prompt-")
+        .tempfile_in(&request.config_dir)
+        .context("Could not create a private Claude Code prompt file.")?;
+    prompt_file
+        .write_all(request.system_prompt.as_bytes())
+        .context("Could not write the Claude Code prompt file.")?;
+    let prompt_path = prompt_file
+        .path()
+        .to_str()
+        .context("The Claude Code prompt path is not valid UTF-8.")?;
     let mut process = crate::execution::json_process::Process::start(
         &binary,
         &argv(
             &request.model,
-            &request.system_prompt,
+            prompt_path,
             &request.endpoint,
             Some((&request.session_id, request.resume)),
             request.effort.as_deref(),
@@ -364,9 +439,7 @@ async fn open(request: SessionOpen) -> Result<OpenedSession> {
         &env,
     )?;
     initialized(&mut process).await?;
-    process
-        .send(&control("mcp", json!({"subtype":"mcp_status"})))
-        .await?;
+    process.send(&control("mcp", json!({"subtype":"mcp_status"})))?;
     let status = response(&mut process, "mcp").await?;
     let servers = status["mcpServers"]
         .as_array()
@@ -375,26 +448,25 @@ async fn open(request: SessionOpen) -> Result<OpenedSession> {
         servers.len() == 1 && servers[0]["name"] == SERVER && servers[0]["status"] == "connected",
         "Claude Code could not connect to Kanto tools."
     );
-    super::agent_sdk::transport::serve(request, process, true)
+    super::agent_sdk::transport::serve(request, process, Some(prompt_file))
 }
 #[cfg(not(unix))]
 async fn open(_: SessionOpen) -> Result<OpenedSession> {
-    anyhow::bail!("Claude Code needs a supported Linux runtime.")
+    anyhow::bail!("{UNSUPPORTED_PLATFORM}")
 }
 
-/// Both CLI methods use the official runtime's live initialize model catalog,
-/// not a bundled model list. The run uses the account's own sign-in, in a
-/// private scratch folder that is removed afterwards.
+/// Read the installed CLI's live model catalog using the account's own sign-in
+/// and a disposable private directory.
 #[cfg(unix)]
-pub(super) async fn catalog(token: &str) -> Result<ProviderRemoteState> {
-    let binary = readiness().await?;
-    let scratch = std::env::temp_dir().join(format!(
-        "kanto-claude-catalog-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    super::agent_sdk::input::private_directory(&scratch)?;
+pub(super) async fn catalog(binary: &Path, token: &str) -> Result<ProviderRemoteState> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = tempfile::Builder::new()
+        .prefix("kanto-claude-catalog-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let mut process = crate::execution::json_process::Process::start(
-        &binary,
+        binary,
         &[
             "--print".into(),
             "--verbose".into(),
@@ -409,23 +481,30 @@ pub(super) async fn catalog(token: &str) -> Result<ProviderRemoteState> {
             "{\"mcpServers\":{}}".into(),
             "--setting-sources".into(),
             "".into(),
+            "--settings".into(),
+            settings(),
             "--disable-slash-commands".into(),
         ],
-        &scratch,
-        &environment("", token, &scratch),
+        scratch.path(),
+        &environment("", token, scratch.path()),
     )?;
     let result = initialized(&mut process).await;
-    process.shutdown(Duration::from_secs(1)).await;
-    let _ = std::fs::remove_dir_all(&scratch);
-    parse_catalog(&result?)
+    let _ = process.shutdown(Duration::from_secs(1)).await;
+    parse_catalog(&result?, "claude-code://session")
 }
-pub(super) fn parse_catalog(init: &Value) -> Result<ProviderRemoteState> {
+pub(super) fn parse_catalog(init: &Value, endpoint: &str) -> Result<ProviderRemoteState> {
     let entries = init["models"]
         .as_array()
-        .context("Claude Code did not provide its model list.")?;
+        .context("Claude did not provide its model list.")?;
     let mut seen = std::collections::BTreeSet::new();
+    // "default" is an alias whose name ("Default (recommended)") would take over the
+    // model it points at, so a model's own entry names it and the alias only adds a
+    // model nothing else lists.
+    let is_alias = |entry: &&Value| entry["value"] == "default";
     let models = entries
         .iter()
+        .filter(|entry| !is_alias(entry))
+        .chain(entries.iter().filter(is_alias))
         .filter_map(|entry| {
             let id = entry["resolvedModel"].as_str().or_else(|| {
                 entry["value"]
@@ -441,50 +520,65 @@ pub(super) fn parse_catalog(init: &Value) -> Result<ProviderRemoteState> {
                 &metadata,
                 id,
                 entry["displayName"].as_str().unwrap_or(id),
-                "claude-code://session",
+                endpoint,
                 ModelProtocol::ClaudeAgentSdk,
             );
             // Each model lists the effort levels Claude Code accepts for it; the default needs no flag.
-            let mut variants = vec![ThinkingVariant::Default];
-            if entry["supportsEffort"] == true {
-                variants.extend(
-                    entry["supportedEffortLevels"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|level| match level.as_str()? {
-                            "low" => Some(ThinkingVariant::Low),
-                            "medium" => Some(ThinkingVariant::Medium),
-                            "high" => Some(ThinkingVariant::High),
-                            "xhigh" => Some(ThinkingVariant::XHigh),
-                            "max" => Some(ThinkingVariant::Max),
-                            _ => None,
-                        }),
-                );
-            }
-            model.thinking_variants = variants;
+            let levels: Vec<_> = if entry["supportsEffort"] == true {
+                entry["supportedEffortLevels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|level| match level.as_str()? {
+                        "low" => Some(ThinkingVariant::Low),
+                        "medium" => Some(ThinkingVariant::Medium),
+                        "high" => Some(ThinkingVariant::High),
+                        "xhigh" => Some(ThinkingVariant::XHigh),
+                        "max" => Some(ThinkingVariant::Max),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // The catalog's reasoning is what pickers list and runs accept; it travels as --effort.
+            model.capabilities.reasoning = if levels.is_empty() {
+                crate::providers::CapabilityStatus::Unavailable
+            } else {
+                crate::providers::CapabilityStatus::available(
+                    crate::providers::ReasoningCapabilities {
+                        supported: true,
+                        variants: levels.clone(),
+                        wire_format: crate::providers::CapabilityStatus::available(
+                            crate::providers::ReasoningWireFormat::ClaudeCodeEffort,
+                        ),
+                    },
+                )
+            };
+            model.thinking_variants = std::iter::once(ThinkingVariant::Default)
+                .chain(levels)
+                .collect();
             model.supports_forced_tool_choice = false;
             Some(model)
         })
         .collect::<Vec<_>>();
-    ensure!(
-        !models.is_empty(),
-        "Claude Code did not provide its model list."
-    );
+    ensure!(!models.is_empty(), "Claude did not provide its model list.");
     Ok(ProviderRemoteState {
         models,
         subscription_quota: quota::Status::Unavailable,
         payg: payg::Status::Unavailable,
         account_label: None,
         updated_credential: None,
+        codex_usage: None,
     })
 }
 #[cfg(not(unix))]
-pub(super) async fn catalog(_: &str) -> Result<ProviderRemoteState> {
+pub(super) async fn catalog(_: &Path, _: &str) -> Result<ProviderRemoteState> {
     anyhow::bail!(SIGN_IN)
 }
 
 /// Only the PreToolUse hook callback for a tool this run offered is allowed.
+#[cfg(any(unix, test))]
 fn may_use(codec: &super::codec::Codec, request: &Value) -> bool {
     request["subtype"] == "hook_callback"
         && request["callback_id"] == "harness_only"
@@ -492,7 +586,8 @@ fn may_use(codec: &super::codec::Codec, request: &Value) -> bool {
             .as_str()
             .is_some_and(|name| codec.permits_tool(name))
 }
-pub(super) async fn incoming(
+#[cfg(unix)]
+pub(super) fn incoming(
     process: &mut crate::execution::json_process::Process,
     codec: &mut super::codec::Codec,
     frame: Value,
@@ -510,7 +605,7 @@ pub(super) async fn incoming(
         } else {
             output
         };
-        process.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":output}})).await?;
+        process.send(&json!({"type":"control_response","response":{"subtype":"success","request_id":frame["request_id"],"response":output}}))?;
         return Ok(vec![]);
     }
     if frame["type"] == "control_response" {
@@ -535,7 +630,7 @@ mod tests {
     fn argv_removes_native_tools_and_limits_mcp() {
         let args = argv(
             "model",
-            "Kanto prompt",
+            "/private/prompt.txt",
             "http://127.0.0.1:1234/mcp",
             Some(("id", false)),
             None,
@@ -545,12 +640,20 @@ mod tests {
         assert!(args.contains(&"--strict-mcp-config".into()));
         assert_eq!(value("--allowedTools"), "mcp__harness__*");
         assert_eq!(value("--permission-prompts"), "none");
-        assert_eq!(value("--system-prompt"), "Kanto prompt");
+        assert_eq!(value("--system-prompt-file"), "/private/prompt.txt");
+        assert!(!args.iter().any(|arg| arg == "--system-prompt"));
         assert_eq!(value("--input-format"), "stream-json");
         let config: Value = serde_json::from_str(&value("--mcp-config")).unwrap();
         assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
         assert!(config["mcpServers"]["harness"].is_object());
         assert!(!args.iter().any(|arg| arg.contains("secret-token")));
+        let settings: Value = serde_json::from_str(&value("--settings")).unwrap();
+        let off = settings["enabledPlugins"].as_object().unwrap();
+        assert_eq!(off.len(), BUILTIN_PLUGINS.len());
+        for name in BUILTIN_PLUGINS {
+            assert_eq!(off[&format!("{name}@builtin")], false, "{name}");
+        }
+        assert_eq!(settings.as_object().unwrap().len(), 1, "only the plugin switches");
         assert!(
             !args.contains(&"--effort".into()),
             "the default effort passes no flag"
@@ -567,7 +670,7 @@ mod tests {
         assert!(effort(Some(ThinkingVariant::Minimal)).is_err());
         let args = argv(
             "model",
-            "prompt",
+            "/private/prompt.txt",
             "http://127.0.0.1:1234/mcp",
             None,
             Some("max"),
@@ -579,7 +682,7 @@ mod tests {
     fn a_restarted_process_resumes_the_same_session() {
         let args = argv(
             "model",
-            "prompt",
+            "/private/prompt.txt",
             "http://127.0.0.1:1234/mcp",
             Some(("session-1", true)),
             None,
@@ -620,9 +723,10 @@ mod tests {
              "supportedEffortLevels":["low","medium","high","xhigh","max"]},
             {"value":"plain","resolvedModel":"claude-plain-1","displayName":"Plain","supportsEffort":false}
         ]});
-        let models = parse_catalog(&init).unwrap().models;
+        let models = parse_catalog(&init, "claude-code://session").unwrap().models;
         assert_eq!(
-            models[0].thinking_variants,
+            // The "default" alias comes after the models listed by name.
+            models[1].thinking_variants,
             [
                 ThinkingVariant::Default,
                 ThinkingVariant::Low,
@@ -632,7 +736,47 @@ mod tests {
                 ThinkingVariant::Max
             ]
         );
-        assert_eq!(models[1].thinking_variants, [ThinkingVariant::Default]);
+        assert_eq!(models[0].thinking_variants, [ThinkingVariant::Default]);
+        // Pickers and run admission read the levels from the catalog's reasoning.
+        let reasoning = models[1].capabilities.reasoning.value().unwrap();
+        assert!(reasoning.supported);
+        assert_eq!(reasoning.variants, models[1].thinking_variants[1..]);
+        assert_eq!(
+            reasoning.wire_format.value(),
+            Some(&crate::providers::ReasoningWireFormat::ClaudeCodeEffort)
+        );
+        assert!(crate::providers::inference::client::allows_thinking(
+            &models[1],
+            ThinkingVariant::High
+        ));
+        assert!(models[0].capabilities.reasoning.value().is_none());
+    }
+    #[test]
+    fn each_model_keeps_its_own_name_over_the_default_alias() {
+        // Claude Code 2.1.332's initialize response, descriptions shortened.
+        let init = json!({"models":[
+            {"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.5)","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus","description":"Opus 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"fable","resolvedModel":"claude-fable-5-2","displayName":"Fable","description":"Fable 5.2","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet","description":"Sonnet 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]},
+            {"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku","description":"Haiku 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"]}
+        ]});
+        let models = parse_catalog(&init, "claude-code://session").unwrap().models;
+        let names: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                ("claude-opus-5-5", "Opus"),
+                ("claude-fable-5-2", "Fable"),
+                ("claude-sonnet-5-5", "Sonnet"),
+                ("claude-haiku-5-5", "Haiku")
+            ]
+        );
+        // A default that points at a model nothing else lists still offers it.
+        let alone = json!({"models":[init["models"][0].clone()]});
+        let models = parse_catalog(&alone, "claude-code://session").unwrap().models;
+        assert_eq!(models[0].id, "claude-opus-5-5");
+        assert_eq!(models[0].name, "Default (recommended)");
     }
     #[test]
     fn each_account_has_its_own_folder_and_sign_in() {
@@ -655,6 +799,7 @@ mod tests {
         assert_eq!(value(&env_b, "CLAUDE_CODE_OAUTH_TOKEN"), "token-b");
         assert_eq!(value(&env_a, "CLAUDE_CONFIG_DIR"), a.to_string_lossy());
         assert_eq!(value(&env_a, "HOME"), a.to_string_lossy());
+        assert_eq!(value(&env_a, "CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS"), "1");
         assert!(!env_a.iter().any(|(key, _)| *key == "ANTHROPIC_API_KEY"));
     }
     #[test]

@@ -136,29 +136,6 @@ pub(crate) async fn reserve_owned(
     Ok(reserved)
 }
 
-/// Existing execution shares this writer with Pending usage publication.
-pub(crate) async fn reserve_operation_in(
-    tx: &mut Transaction<'_>,
-    accepted: &AcceptedSelection,
-    run_id: &str,
-    logical_id: &str,
-    required: &CapabilityRequirements,
-    continuity: &Continuity,
-    now: i64,
-) -> anyhow::Result<ReservedOperation> {
-    reserve_in(
-        tx,
-        accepted,
-        &Owner::Run(run_id.to_owned()),
-        logical_id,
-        required,
-        continuity,
-        now,
-        false,
-    )
-    .await
-}
-
 /// Native input is not measured. Reserve exact catalog maxima separately
 /// from capability demand, including the declared alias contract.
 pub(crate) async fn reserve_native_operation_in(
@@ -248,18 +225,24 @@ async fn reserve_in(
         .checked_add(required.output_tokens)
         .ok_or(Failure::Invalid("Token reservation overflows."))?;
     let mut routing_sequence = 0;
+    let mut remaining = None;
     if let Some(pool) = &accepted.pool {
-        let p = queries::pressure(tx, None, None, Some(&pool.id)).await?;
-        routing_sequence = p.attempts;
         let limits = &pool.configuration.limits;
-        if routing::pool_limit(tx, accepted, &required).await? {
+        let pressure =
+            queries::pool_pressure(tx, &pool.id, limits.reserved_tokens.is_some()).await?;
+        routing_sequence = pressure.attempts;
+        if routing::pool_limit(pool, &pressure, if native { 0 } else { tokens }) {
             return Err(Failure::Unavailable(RouteUnavailable::PoolLimit).into());
         }
-        if p.active >= u64::from(limits.concurrent_operations) {
+        if pressure.active >= u64::from(limits.concurrent_operations) {
             return Err(Failure::PoolBusy.into());
         }
+        remaining = limits
+            .reserved_tokens
+            .map(|limit| limit.saturating_sub(pressure.tokens));
     }
-    let mut candidates = routing::candidates(tx, accepted, &required, continuity, now).await?;
+    let mut candidates =
+        routing::candidates_with_limit(tx, accepted, &required, continuity, now, false).await?;
     // At most one physical attempt per account/model target; gateway domains are
     // excluded by parent adapter failure classification before any fresh call.
     for candidate in &mut candidates {
@@ -275,29 +258,24 @@ async fn reserve_in(
                 .push(RouteUnavailable::ConfigurationChanged);
         }
     }
-    // Direct accounting uses the same currently verified concrete catalog, not
-    // the unmeasured prompt demand. Physical maxima need not be jointly usable;
-    // they conservatively commit usage without weakening alias context checks.
-    let ceilings = candidates
-        .iter()
-        .map(|candidate| {
-            let ceiling = if native && candidate.view.reasons.is_empty() {
+    // Native accounting uses the current concrete catalog, not the unmeasured
+    // prompt or the representative model chosen for preparation.
+    let commitments: Vec<_> = if native {
+        candidates
+            .iter_mut()
+            .filter(|candidate| candidate.only_capacity_blocks())
+            .filter_map(|candidate| {
+                let tokens = routing::native_tokens(candidate, &required, remaining)?;
                 candidate
-                    .model
-                    .as_ref()
-                    .map(|model| {
-                        direct_reservation_ceilings(
-                            model,
-                            (required.output_tokens > 0).then_some(required.output_tokens),
-                        )
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            Ok((candidate.route.exact(), ceiling))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+                    .view
+                    .reasons
+                    .is_empty()
+                    .then(|| (candidate.route.target_id.clone(), tokens))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let route = routing::choose(
         candidates,
         accepted,
@@ -306,24 +284,14 @@ async fn reserve_in(
         attempts.len() as u64,
         routing_sequence,
     )?;
-    let tokens = ceilings
-        .into_iter()
-        .find(|(exact, _)| *exact == route.exact())
-        .and_then(|(_, ceiling)| ceiling)
-        .map(ReservationCeilings::total)
-        .transpose()?
-        .unwrap_or(tokens);
-    if let Some(pool) = &accepted.pool {
-        let pressure = queries::pressure(tx, None, None, Some(&pool.id)).await?;
-        if pool
-            .configuration
-            .limits
-            .reserved_tokens
-            .is_some_and(|limit| tokens > limit.saturating_sub(pressure.tokens))
-        {
-            return Err(Failure::Unavailable(RouteUnavailable::PoolLimit).into());
-        }
-    }
+    let tokens = if native {
+        commitments
+            .into_iter()
+            .find_map(|(target, tokens)| (target == route.target_id).then_some(tokens))
+            .ok_or(Failure::Conflict)?
+    } else {
+        tokens
+    };
     let record = queries::ReservationRecord {
         id: id(),
         ordinal: u8::try_from(attempts.len())?,
@@ -438,8 +406,11 @@ pub(crate) async fn settle_operation_in(
     outcome: AttemptOutcome,
     now: i64,
 ) -> anyhow::Result<bool> {
+    let confirmed_unsent = matches!(outcome, AttemptOutcome::ConfirmedNotSent);
     let (state, safe, domain, tokens) = match outcome {
-        AttemptOutcome::NotSent => ("not_sent", true, None, Some(0)),
+        AttemptOutcome::NotSent | AttemptOutcome::ConfirmedNotSent => {
+            ("not_sent", true, None, Some(0))
+        }
         AttemptOutcome::ConfirmedRejected {
             safe_to_retry,
             failure_domain,
@@ -458,6 +429,7 @@ pub(crate) async fn settle_operation_in(
         &reservation.id,
         state,
         safe,
+        confirmed_unsent,
         domain.as_ref(),
         tokens,
         now,

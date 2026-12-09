@@ -15,7 +15,8 @@ pub(super) fn DesktopMedia(
     error: Signal<Option<String>>,
     pending: Signal<bool>,
     options: Signal<Option<MediaKind>>,
-    options_before: Signal<Option<MediaSettings>>,
+    options_before: Signal<Option<MediaSettingsView>>,
+    cancel_options: EventHandler<()>,
     device_preferences: Signal<media_audio::DevicePreferences>,
     inputs: Signal<Vec<media_audio::Device>>,
     outputs: Signal<Vec<media_audio::Device>>,
@@ -35,12 +36,6 @@ pub(super) fn DesktopMedia(
     let microphone = current
         .as_ref()
         .is_some_and(|d| d.view.settings.privacy.allow_microphone);
-    let cancel = EventHandler::new(move |()| {
-        if let Some(before) = options_before() {
-            mutate(draft, |d| d.view.settings = before);
-        }
-        options.set(None);
-    });
     rsx! {
         section { class: "sk-page sk-media", aria_label: "Media and voice", inert: if active { None } else { Some("") },
             if let Some(message) = error() {
@@ -60,7 +55,7 @@ pub(super) fn DesktopMedia(
                 SkCard {
                     SkRow { title: "Microphone",
                         end: rsx! {
-                            if media_audio::native_supported() || web_audio.0 { div { class: if microphone { "sk-control" } else { "sk-control sk-off" }, inert: (!microphone).then_some(""),
+                            if web_audio.0 { div { class: if microphone { "sk-control" } else { "sk-control sk-off" }, inert: (!microphone).then_some(""),
                                 DeviceDropdown { label: "Microphone", selected: device_preferences().capture.clone(), devices: inputs(),
                                     on_change: move |value| device_preferences.write().capture = value }
                             }
@@ -71,7 +66,7 @@ pub(super) fn DesktopMedia(
                             }
                         },
                     }
-                    if media_audio::native_supported() || web_audio.1 { SkRow { title: "Speaker",
+                    if web_audio.1 { SkRow { title: "Speaker",
                         end: rsx! {
                             div { class: "sk-control",
                                 DeviceDropdown { label: "Speaker", selected: device_preferences().playback.clone(), devices: outputs(),
@@ -98,8 +93,9 @@ pub(super) fn DesktopMedia(
                                 choices: choices().map(|value| value.choices).unwrap_or_default(),
                                 disabled: blocked,
                                 on_options: move |_| {
-                                    if let Some(d) = draft.peek().as_ref() {
-                                        options_before.set(Some(d.view.settings.clone()));
+                                    if pending() { return; }
+                                    if let Some(d) = draft.peek().as_ref().filter(|d| d.source.current()) {
+                                        options_before.set(Some(d.view.clone()));
                                         options.set(Some(kind));
                                     }
                                 },
@@ -116,10 +112,10 @@ pub(super) fn DesktopMedia(
                 crate::features::settings_controls::SettingsModal {
                     title: options().map(|kind| kind_title(kind)).unwrap_or("Media options"),
                     open: active && options().is_some(),
-                    on_close: cancel,
+                    on_close: cancel_options,
                     footer: rsx! {
-                        Button { r#type: "button", class: "sk-btn", onclick: move |_| cancel.call(()), "Cancel" }
-                        Button { r#type: "button", class: "sk-btn primary", onclick: move |_| options.set(None), "Save" }
+                        Button { r#type: "button", class: "sk-btn", onclick: move |_| cancel_options.call(()), "Cancel" }
+                        Button { r#type: "button", class: "sk-btn primary", onclick: move |_| { options_before.set(None); options.set(None); }, "Save" }
                     },
                     div { class: "sk-form", inert: blocked.then_some(""),
                         match options() {
@@ -257,7 +253,7 @@ fn ModelRow(
     let title = kind_title(kind);
     rsx! {
         SkRow { title, meta,
-            onclick: selection.is_some().then(|| EventHandler::new(move |_| on_options.call(()))),
+            onclick: (!disabled && selection.is_some()).then(|| EventHandler::new(move |_| on_options.call(()))),
             end: rsx! {
                 div { class: "sk-control", inert: disabled.then_some(""),
                     Dropdown { value, options, aria_label: format!("{} model", kind.label()),

@@ -1,14 +1,17 @@
 //! Read-only commit history for the Editor's side panel.
-use super::{explorer::retry_read, status::project_scope, EditorTab};
+use super::EditorTab;
 use crate::{
     net,
     single_line::SingleLine,
     theme::{px, Theme},
 };
 use gpui::{div, prelude::*, AnyElement, ClickEvent, Context, IntoElement, ScrollHandle};
-use kanto_client::projects::git::GitConnection;
+use kanto_client::{
+    connection::{ClientError, ClientSession, ResourceContext},
+    projects::git::GitSelection,
+};
 use kanto_contracts::projects::git::{
-    GitCommit, GitHistoryCursor, GitHistoryPage, GitQuery, GitQueryRequest, GitQueryResult,
+    GitCommit, GitHistoryCursor, GitHistoryPage, GitQuery, GitQueryResult,
 };
 
 #[derive(Default)]
@@ -17,6 +20,7 @@ pub(super) struct History {
     commits: Vec<GitCommit>,
     next: Option<GitHistoryCursor>,
     loading: bool,
+    error: Option<(&'static str, bool)>,
     loaded: bool,
     scroll: ScrollHandle,
 }
@@ -48,38 +52,75 @@ impl EditorTab {
             return;
         }
         self.history.loading = true;
-        let connection = self.session.connection.clone();
-        let request = GitQueryRequest {
-            scope: project_scope(&self.session, &self.project),
-            query: GitQuery::Graph {
-                cursor: if more {
-                    self.history.next.clone()
-                } else {
-                    None
-                },
-                limit: 50,
+        self.history.error = None;
+        let session = ClientSession::new(
+            self.session.connection.clone(),
+            ResourceContext {
+                runtime_id: self.session.runtime_id.clone(),
+                principal_id: String::new(),
+                project_directory_id: Some(self.project.clone()),
             },
-            expected_state: None,
+        );
+        let cursor = if more {
+            self.history.next.clone()
+        } else {
+            None
         };
         net::run(
             cx,
             async move {
-                let page = retry_read(|| async {
-                    match connection.git_query(request.clone()).await {
-                        Ok(GitQueryResult::Graph(page)) => Ok(page),
-                        _ => Err(()),
+                let selection = GitSelection::new(None);
+                let mut limit = 50;
+                let mut retry_delays = [250, 1000].into_iter();
+                loop {
+                    let query = GitQuery::Graph {
+                        cursor: cursor.clone(),
+                        limit,
+                    };
+                    let result = session
+                        .query_git(&selection, query, None)
+                        .await
+                        .into_current(&session, &selection);
+                    match result {
+                        Err(ClientError::Rejected(413)) if limit > 1 => {
+                            limit /= 2;
+                            retry_delays = [250, 1000].into_iter();
+                        }
+                        Err(error @ (ClientError::Offline | ClientError::Rejected(502..=504))) => {
+                            let Some(delay) = retry_delays.next() else {
+                                break Ok(Err(error));
+                            };
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
+                        Ok(GitQueryResult::Graph(page)) => break Ok(Ok(page)),
+                        Err(error) => break Ok(Err(error)),
+                        Ok(_) => break Ok(Err(ClientError::InvalidResponse)),
                     }
-                })
-                .await
-                .ok();
-                Ok(page)
+                }
             },
             move |this, result, cx| {
-                this.history.received(more, result.ok().flatten());
+                match result {
+                    Ok(Ok(page)) => this.history.received(more, Some(page)),
+                    result => {
+                        this.history.received(more, None);
+                        this.history.error = Some(match result {
+                            Ok(Err(ClientError::Conflict)) => {
+                                this.history.next = None;
+                                ("History changed.", false)
+                            }
+                            Ok(Err(ClientError::Rejected(413))) => {
+                                ("This page is too large to show.", more)
+                            }
+                            _ => ("Couldn't load history.", more),
+                        });
+                    }
+                }
                 cx.notify();
             },
         );
+        cx.notify();
     }
+
     pub(super) fn history_view(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut list = div()
             .id("editor-history")
@@ -108,7 +149,26 @@ impl EditorTab {
                     ),
             );
         }
-        if self.history.next.is_some() {
+        if let Some((message, more)) = self.history.error {
+            list = list.child(
+                div().p(px(8.)).child(message).child(
+                    div()
+                        .id("editor-history-retry")
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.hover))
+                        .child(if more || !self.history.loaded {
+                            "Retry"
+                        } else {
+                            "Refresh"
+                        })
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.load_history(more, cx)
+                        })),
+                ),
+            );
+        } else if self.history.loading {
+            list = list.child(crate::motion::loading("Loading history", theme));
+        } else if self.history.next.is_some() {
             list = list.child(
                 div()
                     .id("editor-history-more")

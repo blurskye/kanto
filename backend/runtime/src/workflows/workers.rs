@@ -1,10 +1,12 @@
 //! Workflow worker callbacks and interpreter result conversion.
-use crate::runs::{
-    children::{launch, recover_child, AdmittedLaunchFailure, Delegate},
-    coordinator::RunContext,
-    events, lifecycle, service,
+use crate::{
+    runs::{
+        children::{launch, AdmittedLaunchFailure, Delegate, JoinedChild},
+        coordinator::RunContext,
+        events, lifecycle, service,
+    },
+    storage::db::queries::runs as repository,
 };
-use crate::storage::db::queries::runs as repository;
 use kanto_contracts::runs::{AgentEvent, RunLifecycleState};
 
 /// Scripts use ordinary foreground workers.
@@ -18,6 +20,7 @@ pub(crate) fn workflow_worker<'a, 'db: 'a>(
     isolation: bool,
     label: Option<&'a str>,
     phase: Option<&'a str>,
+    preview_limit: usize,
 ) -> futures_util::future::BoxFuture<'a, anyhow::Result<serde_json::Value>> {
     Box::pin(async move {
         let (_, request, _, _, _) = service::load_execution(context.database, parent)
@@ -56,7 +59,16 @@ pub(crate) fn workflow_worker<'a, 'db: 'a>(
                         crate::tasks::limits::reserve_tool(context.database, parent).await?;
                         gate().await?;
                         Box::pin(workflow_worker_admitted(
-                            context, parent, chat, depth, agent, prompt, isolation, label, phase,
+                            context,
+                            parent,
+                            chat,
+                            depth,
+                            agent,
+                            prompt,
+                            isolation,
+                            label,
+                            phase,
+                            preview_limit,
                         ))
                         .await
                     }),
@@ -96,8 +108,9 @@ async fn workflow_worker_admitted(
     isolation: bool,
     label: Option<&str>,
     phase: Option<&str>,
+    preview_limit: usize,
 ) -> anyhow::Result<serde_json::Value> {
-    let launched = match Box::pin(launch(
+    let mut launched = match Box::pin(launch(
         context,
         parent,
         chat,
@@ -106,6 +119,7 @@ async fn workflow_worker_admitted(
         prompt,
         false,
         isolation,
+        None,
         None,
     ))
     .await
@@ -122,7 +136,8 @@ async fn workflow_worker_admitted(
                     .map_err(|_| crate::workflows::UnsettledWorker)?;
                 return Ok(
                     serde_json::json!({"run_id":failure.run_id,"agent_id":failure.agent_id,
-                    "status":state,"admitted":true,"ok":false,"output":null,"error":failure.detail}),
+                    "status":state,"admitted":true,"ok":false,"output":null,
+                    "error":super::execution::worker_error(&failure.detail)}),
                 );
             }
             if error.chain().any(crate::storage::db::is_driver_fault) {
@@ -143,57 +158,61 @@ async fn workflow_worker_admitted(
     )
     .await
     .map_err(|_| crate::workflows::UnsettledWorker)?;
-    let result = match launched.task.await {
-        Ok(result) => result,
-        Err(_) => {
-            recover_child(
-                context,
-                &launched.child_id,
-                "Workflow worker task terminated; uncertain work was not replayed.",
-            )
-            .await
-            .map_err(|_| crate::workflows::UnsettledWorker)?;
-            Err(anyhow::anyhow!(
-                "Worker task terminated; inspect retained results."
-            ))
-        }
-    };
-    let (ok, output, error) = match result {
-        Ok(output) => (true, Some(output), None),
-        Err(error) => {
-            recover_child(
-                context,
-                &launched.child_id,
-                "Worker failed; work was not replayed.",
-            )
-            .await
-            .map_err(|_| crate::workflows::UnsettledWorker)?;
-            (false, None, Some(error.to_string()))
-        }
-    };
-    let state = lifecycle::status(context.database, &launched.child_id)
+    let JoinedChild {
+        run_id,
+        agent_id,
+        state,
+        result,
+    } = launched
+        .join(context)
         .await
-        .map_err(|_| crate::workflows::UnsettledWorker)?;
-    anyhow::ensure!(
-        state.is_some_and(lifecycle::is_terminal),
-        crate::workflows::UnsettledWorker
-    );
+        .map_err(|error| anyhow::Error::new(error).context(crate::workflows::UnsettledWorker))?;
+    let (ok, output, error) = match result {
+        Ok(output) => (true, output_preview(output, preview_limit)?, None),
+        Err(error) => (
+            false,
+            None,
+            Some(super::execution::worker_error(&error.to_string())),
+        ),
+    };
     anyhow::ensure!(
         !matches!(
             state,
-            Some(RunLifecycleState::Interrupted | RunLifecycleState::Cancelled)
+            RunLifecycleState::Interrupted | RunLifecycleState::Cancelled
         ) && !crate::storage::db::queries::workflows::worker_has_unknown_effects(
             context.database,
-            &launched.child_id
+            &run_id
         )
         .await
         .map_err(|_| crate::workflows::UnsettledWorker)?,
         crate::workflows::UnsettledWorker
     );
-    let mut reports = repository::root_reports::owned_reports(context.database, &launched.child_id)
-        .await
-        .map_err(|_| crate::workflows::UnsettledWorker)?;
-    // Report text is cleaned with its producing run's saved values before a script sees it.
+    Ok(
+        serde_json::json!({"run_id":run_id,"agent_id":agent_id,"status":state,"admitted":true,"ok":ok,"output":output,"error":error,
+        "reports":[],"reports_omitted":false}),
+    )
+}
+
+pub(super) fn output_preview(output: String, limit: usize) -> anyhow::Result<Option<String>> {
+    let fits = output.len() <= limit && serde_json::to_vec(&output)?.len() <= limit;
+    Ok(fits.then_some(output))
+}
+
+pub(super) async fn add_reports(
+    context: &RunContext<'_>,
+    value: &mut serde_json::Value,
+    report_limit: usize,
+) -> anyhow::Result<()> {
+    let Some(run) = value["run_id"].as_str() else {
+        return Ok(());
+    };
+    let (mut reports, mut reports_omitted) =
+        repository::root_reports::owned_reports(context.database, run, report_limit)
+            .await
+            .map_err(|_| crate::workflows::UnsettledWorker)?;
+    // Redaction can expand text, so account for the public size before returning it.
+    let mut remaining = report_limit;
+    let mut keep = 0;
     for report in &mut reports {
         report.content = crate::runs::root_reports::redact_report(
             context.database,
@@ -203,11 +222,16 @@ async fn workflow_worker_admitted(
             &report.content,
         )
         .await;
+        let size = serde_json::to_vec(report)?.len() + 1;
+        if size > remaining {
+            reports_omitted = true;
+            break;
+        }
+        remaining -= size;
+        keep += 1;
     }
-    let reports_omitted = reports.len() > 64;
-    reports.truncate(64);
-    Ok(
-        serde_json::json!({"run_id":launched.child_id,"agent_id":launched.agent_id,"status":state,"admitted":true,"ok":ok,"output":output,"error":error,
-        "reports":reports,"reports_omitted":reports_omitted}),
-    )
+    reports.truncate(keep);
+    value["reports"] = serde_json::json!(reports);
+    value["reports_omitted"] = serde_json::json!(reports_omitted);
+    Ok(())
 }

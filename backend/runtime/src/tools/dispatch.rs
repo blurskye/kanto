@@ -2,14 +2,36 @@
 //! The API keeps the HTTP handlers and the run-loop orchestrator; the executors
 //! and their authorization live here.
 use crate::projects::effect::LiveAuthority;
+#[cfg(unix)]
 use crate::projects::lease::file_operation;
 use crate::storage::db::Database;
+use anyhow::Context as _;
 use kanto_contracts::providers::wire::ToolCall;
-use kanto_contracts::tools::project::{FindFiles, ReadFile, SearchFiles};
+use kanto_contracts::tools::project::{FindFiles, SearchFiles};
 use kanto_contracts::tools::ProjectToolResult;
 use std::sync::Arc;
 
-tokio::task_local! { static TOOL_EFFECT: LiveAuthority; }
+type StopCheck = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+tokio::task_local! {
+    static TOOL_EFFECT: LiveAuthority;
+    static STOP_CHECK: StopCheck;
+}
+
+/// Keep in-memory stop checks callable under the database writer, without
+/// running authority callbacks that open their own transactions.
+pub(crate) fn scope_stop_check<T>(
+    check: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+    future: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    let outer = STOP_CHECK.try_with(Arc::clone).ok();
+    let check: StopCheck = Arc::new(move || {
+        if let Some(outer) = &outer {
+            outer()?;
+        }
+        check()
+    });
+    STOP_CHECK.scope(check, Box::pin(future))
+}
 /// Allocate before constructing the task-local wrapper. An async wrapper would
 /// retain its unboxed input in the initial state even if it boxed it when polled.
 /// This keeps the SAME borrowed future and authority on the SAME polling task.
@@ -135,7 +157,7 @@ pub(crate) fn late_effect_authority(
             let policy = crate::policy::settings::ToolPolicies::new(database.clone());
             let key = policy_key(&request, &call);
             require_rule(&database, &stored, principal, &call).await?;
-            policy.require_bot(&run, &stored, &call).await?;
+            crate::runs::bot_asks::require_bot(&database, &run, &stored, &call).await?;
             // Skill files have no project-relative path; explicit target
             // restrictions still apply at this final read gate.
             if skill_file(&request, &call).is_some() {
@@ -186,6 +208,50 @@ pub(crate) fn late_effect_authority(
         })
     })
 }
+/// Recheck the initiating tool after acquiring the writer for a local change.
+pub(crate) async fn require_app_write(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    lifecycle: &crate::resources::RuntimeLifecycle,
+    request: &crate::runs::context::AdmittedRunRequest,
+    run: &str,
+) -> anyhow::Result<()> {
+    use crate::storage::db::queries::runs;
+
+    let stored = runs::admission::running_request_in(tx, run, request.chat_id()).await?;
+    anyhow::ensure!(
+        stored.execution_principal() == request.execution_principal()
+            && stored.project_directory_id() == request.project_directory_id()
+            && stored.tool_policy_revision == request.tool_policy_revision,
+        "The saved run changed before this tool could write."
+    );
+    require_app_write_current(tx, &stored, run).await?;
+    anyhow::ensure!(
+        !lifecycle.is_stopping(),
+        "Runtime stopped before tool effect."
+    );
+    Ok(())
+}
+
+pub(crate) async fn require_app_write_current(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    stored: &crate::runs::context::AdmittedRunRequest,
+    run: &str,
+) -> anyhow::Result<()> {
+    use crate::storage::db::queries::{runs, tool_policy_settings};
+
+    runs::original_authority::require_current_run_in(tx, run).await?;
+    let principal = stored
+        .execution_principal()
+        .ok_or_else(|| anyhow::anyhow!("Run has no verified principal."))?;
+    anyhow::ensure!(
+        tool_policy_settings::load(tx, principal).await?.revision
+            == stored.tool_policy_revision.unwrap_or(0),
+        "Tool policy changed before this tool could write."
+    );
+    crate::hooks::native::require_active_effect_in(tx).await?;
+    STOP_CHECK.try_with(|check| check()).unwrap_or(Ok(()))
+}
+
 /// The skill folder and the path inside it that a `file_read` call reads, when
 /// it lies inside a skill folder that was listed to this run. This is the one
 /// place reads outside the project are authorized.
@@ -197,7 +263,7 @@ pub(crate) fn skill_file(
         return None;
     }
     let path = call.arguments.get("path")?.as_str()?;
-    crate::skills::readable_skill_file(&request.project_context.skill_files, path)
+    crate::skills::readable_skill_file(request.project_context.skill_folders(), path)
 }
 
 /// Reads a page of a skill file. The live authority is checked inside the
@@ -206,7 +272,7 @@ pub(crate) fn skill_file(
 pub(crate) async fn read_skill_file(
     folder: crate::skills::files::Root,
     file: std::path::PathBuf,
-    request: ReadFile,
+    range: crate::projects::read::PageRange,
 ) -> anyhow::Result<ProjectToolResult> {
     let gate = current_effect_authority();
     let executor = tokio::runtime::Handle::current();
@@ -215,7 +281,7 @@ pub(crate) async fn read_skill_file(
             Some(gate) => executor.block_on(gate()),
             None => Ok(()),
         })?;
-        anyhow::Ok(crate::projects::read::page(file, &request)?.render())
+        anyhow::Ok(crate::projects::read::page(file, range)?.render())
     })
     .await??;
     Ok(ok_result(output))
@@ -244,6 +310,7 @@ fn measured_paths(call: &ToolCall) -> anyhow::Result<Vec<String>> {
             .to_owned()],
         _ => vec![],
     };
+    #[cfg(unix)]
     for path in &paths {
         crate::projects::Directory::parts(path)?;
     }
@@ -284,9 +351,7 @@ pub async fn authorize<'a>(
     let role = crate::identity::IdentityService::new(database.clone())
         .user_role(principal)
         .await
-        .map_err(|_| {
-            anyhow::anyhow!("Tool authority could not be verified. No action was taken.")
-        })?;
+        .context("Tool authority could not be verified. No action was taken.")?;
     anyhow::ensure!(
         role.as_deref() == Some("admin"),
         "Tool access is no longer authorized for this run."
@@ -298,41 +363,43 @@ pub async fn authorize<'a>(
     Ok(principal)
 }
 
-/// The directory a run's effects must touch: the project itself, or the checkout
-/// when the run is an isolated worker.
+/// Reopens the physical scope of project tools: live folder, checked worktree,
+/// recorded bot copy or private container home.
+#[cfg(unix)]
 pub(crate) async fn open_run_directory(
     database: &Database,
+    data_dir: Option<&std::path::Path>,
     principal: &str,
     id: &str,
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> anyhow::Result<crate::projects::Directory> {
-    let project = match request.bot_id.as_deref() {
-        // A bot's folder is the one its grant names now: the project, or its recorded copy.
-        Some(bot_id) => {
-            crate::bots::grants::current_directory(database, principal, bot_id, id).await?
-        }
-        None => {
-            crate::projects::Projects::new(database.clone())
-                .open_frozen(principal, id)
-                .await?
-        }
-    };
-    match &request.worktree {
-        Some(tree) => Ok(project.subdirectory(&tree.path, false)?),
-        None => Ok(project),
+    #[cfg(target_os = "linux")]
+    if id == crate::execution::engine::podman::HOME_PROJECT {
+        let data_dir =
+            data_dir.ok_or_else(|| anyhow::anyhow!("This run's bot home is unavailable."))?;
+        return crate::execution::engine::podman::home_directory(data_dir, request);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = data_dir;
+    Ok(Box::pin(crate::bots::grants::current_checkout(
+        database, principal, id, request,
+    ))
+    .await?
+    .directory)
 }
 
 /// The chosen project must still match the run's frozen directory grant.
+#[cfg(unix)]
 pub async fn authorize_project(
     database: &Database,
+    data_dir: Option<&std::path::Path>,
     principal: &str,
     request: &crate::runs::context::AdmittedRunRequest,
 ) -> anyhow::Result<()> {
     let id = crate::projects::lease::selected_id()?.ok_or_else(|| {
         anyhow::anyhow!("This run has no project folder, so project tools are unavailable.")
     })?;
-    let current = open_run_directory(database, principal, &id, request).await?;
+    let current = open_run_directory(database, data_dir, principal, &id, request).await?;
     anyhow::ensure!(
         crate::projects::lease::with_project(|frozen| frozen.same_directory(&current))?,
         "The project folder changed since this run started."
@@ -340,10 +407,33 @@ pub async fn authorize_project(
     Ok(())
 }
 
-#[cfg(unix)]
-pub async fn run_read_file(path: String) -> anyhow::Result<ProjectToolResult> {
-    let output = guarded_read(move |dir| dir.read(&path)).await?;
-    Ok(ok_result(output))
+/// No project folder opens here, so every project tool refuses.
+#[cfg(not(unix))]
+pub async fn authorize_project(
+    _database: &Database,
+    _data_dir: Option<&std::path::Path>,
+    _principal: &str,
+    _request: &crate::runs::context::AdmittedRunRequest,
+) -> anyhow::Result<()> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
+}
+
+#[cfg(not(unix))]
+pub async fn run_find_files(_request: FindFiles) -> anyhow::Result<ProjectToolResult> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
+}
+
+#[cfg(not(unix))]
+pub async fn run_search_files(_request: SearchFiles) -> anyhow::Result<ProjectToolResult> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
+}
+
+#[cfg(not(unix))]
+pub async fn run_read_page(
+    _path: String,
+    _range: crate::projects::read::PageRange,
+) -> anyhow::Result<ProjectToolResult> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
 }
 
 #[cfg(unix)]
@@ -359,8 +449,11 @@ pub async fn run_search_files(request: SearchFiles) -> anyhow::Result<ProjectToo
 }
 
 #[cfg(unix)]
-pub async fn run_read_page(request: ReadFile) -> anyhow::Result<ProjectToolResult> {
-    let output = guarded_read(move |dir| Ok(dir.read_page(&request)?.render())).await?;
+pub async fn run_read_page(
+    path: String,
+    range: crate::projects::read::PageRange,
+) -> anyhow::Result<ProjectToolResult> {
+    let output = guarded_read(move |dir| Ok(dir.read_page(&path, range)?.render())).await?;
     Ok(ok_result(output))
 }
 
@@ -371,16 +464,4 @@ fn ok_result(output: String) -> ProjectToolResult {
         sources: None,
         project_details: None,
     }
-}
-
-/// The provider-owned tools bound to this call, or None when unbound.
-pub async fn exported_tool(
-    database: &Database,
-    credentials: &crate::credentials::CredentialCustody,
-    operation: &tokio::sync::Mutex<()>,
-    run_id: &str,
-    chat_id: i64,
-    call: &ToolCall,
-) -> Option<anyhow::Result<ProjectToolResult>> {
-    crate::tools::exported::execute(database, credentials, operation, run_id, chat_id, call).await
 }

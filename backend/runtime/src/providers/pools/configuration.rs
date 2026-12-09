@@ -1,6 +1,7 @@
 //! Validate and save pool configuration, aliases and explicit default memberships.
 
 use super::*;
+use crate::identity::caller::AuthenticatedCaller;
 
 fn slug(value: &str) -> bool {
     !value.is_empty()
@@ -17,7 +18,6 @@ fn validate(draft: &PoolDraft) -> anyhow::Result<()> {
         || draft.members.len() > 128
         || draft.aliases.len() > 64
         || draft.max_alternates > 2
-        || draft.queue_deadline_seconds > 3600
         || !(1..=256).contains(&draft.limits.concurrent_operations)
         || draft
             .limits
@@ -155,28 +155,22 @@ pub async fn activity(
     }
     queries::activity(&mut tx, principal, &request).await
 }
-pub async fn save(
-    database: &Database,
-    principal: &str,
-    request: SavePool,
-) -> anyhow::Result<PoolView> {
-    save_at(
-        database,
-        principal,
-        request,
-        crate::storage::unix_timestamp()? as i64,
-    )
-    .await
+pub async fn save(caller: &AuthenticatedCaller, request: SavePool) -> anyhow::Result<PoolView> {
+    save_at(caller, request, crate::storage::unix_timestamp()? as i64).await
 }
 async fn save_at(
-    database: &Database,
-    principal: &str,
+    caller: &AuthenticatedCaller,
     request: SavePool,
     now: i64,
 ) -> anyhow::Result<PoolView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
     validate(&request.draft)?;
     let mut tx = database.write_transaction().await?;
-    authorize(&mut tx, principal).await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| Failure::Denied)?;
     let previous = match &request.pool_id {
         Some(id) => queries::load(&mut tx, principal, id).await?,
         None => None,
@@ -189,11 +183,9 @@ async fn save_at(
     {
         return Err(Failure::Conflict.into());
     }
-    let accounts = queries::account_snapshots(&mut tx, principal).await?;
     for member in &request.draft.members {
-        if !accounts
-            .iter()
-            .any(|a| a.account_id == member.account_id && a.provider_id == member.provider_id)
+        if !queries::account_exists(&mut tx, principal, &member.account_id, &member.provider_id)
+            .await?
         {
             return Err(Failure::Denied.into());
         }
@@ -233,12 +225,16 @@ async fn save_at(
     Ok(view)
 }
 pub async fn retire(
-    database: &Database,
-    principal: &str,
+    caller: &AuthenticatedCaller,
     request: PoolRevision,
 ) -> anyhow::Result<PoolView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
     let mut tx = database.write_transaction().await?;
-    authorize(&mut tx, principal).await?;
+    caller
+        .verify_in_transaction(&mut tx)
+        .await
+        .map_err(|_| Failure::Denied)?;
     let mut view = queries::load(&mut tx, principal, &request.pool_id)
         .await?
         .ok_or(Failure::Denied)?;
@@ -264,28 +260,19 @@ pub async fn retire(
     Ok(view)
 }
 pub async fn duplicate(
-    database: &Database,
-    principal: &str,
+    caller: &AuthenticatedCaller,
     request: DuplicatePool,
 ) -> anyhow::Result<PoolView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal().user_id();
     let source = load(database, principal, &request.source.pool_id).await?;
     if source.revision != request.source.expected_revision || source.retired {
         return Err(Failure::Conflict.into());
     }
-    let mut draft = source.configuration;
-    draft.slug = request.slug;
-    draft.label = request.label;
-    draft.paused = true;
-    for alias in &mut draft.aliases {
-        alias.id = None;
-        for target in &mut alias.targets {
-            target.id = None;
-        }
-    }
+    let draft = source.configuration.duplicate(request.slug, request.label);
     // Only nonsecret configuration and references are copied; no default designation.
     save(
-        database,
-        principal,
+        caller,
         SavePool {
             pool_id: None,
             expected_revision: 0,

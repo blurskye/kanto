@@ -54,14 +54,45 @@ pub async fn project_available(
         .await?))
 }
 
+/// Whether the chat still belongs to the project and directory used to prepare its worktree.
+pub(crate) async fn chat_project_matches(
+    tx: &mut Transaction<'_>,
+    chat_id: i64,
+    principal_id: &str,
+    directory_id: Option<&str>,
+    project_record: Option<i64>,
+) -> anyhow::Result<bool> {
+    let q = "select exists(select 1 from chats c join project_directories d on d.project_id=c.project_id
+        where c.id=$1 and d.principal_id=$2 and d.directory_id=$3 and c.project_id=$4)";
+    with_transaction!(tx, |conn| Ok(sqlx::query_scalar(q)
+        .bind(chat_id)
+        .bind(principal_id)
+        .bind(directory_id)
+        .bind(project_record)
+        .fetch_one(&mut **conn)
+        .await?))
+}
+
+macro_rules! active_root_in_chat {
+    () => {
+        "r.chat_id=$1 and (r.parent_run_id is null or not exists(select 1 from agent_runs p where p.id=r.parent_run_id and p.chat_id=r.chat_id)) and r.lifecycle_status in ('queued','running','cancelling')"
+    };
+}
+
+pub(crate) use active_root_in_chat;
+
 /// Whether this chat already owns a non-terminal root attempt. The predicate is
-/// the same one `latest_active_agent_run` uses: independent worker chats and
+/// the same one `latest_active_run_in` uses: independent worker chats and
 /// legacy same-chat child runs do not block a new root run.
 pub async fn active_root_run_exists(
     tx: &mut Transaction<'_>,
     chat_id: i64,
 ) -> anyhow::Result<bool> {
-    let q = "select exists(select 1 from agent_runs r where r.chat_id=$1 and (r.parent_run_id is null or not exists(select 1 from agent_runs p where p.id=r.parent_run_id and p.chat_id=r.chat_id)) and r.lifecycle_status in ('queued','running','cancelling'))";
+    let q = concat!(
+        "select exists(select 1 from agent_runs r where ",
+        active_root_in_chat!(),
+        ")"
+    );
     with_transaction!(tx, |conn| Ok(sqlx::query_scalar(q)
         .bind(chat_id)
         .fetch_one(&mut **conn)
@@ -115,7 +146,7 @@ pub async fn insert_user_message(
 ) -> anyhow::Result<i64> {
     super::super::conversations::save_message_in(
         tx,
-        &kanto_contracts::conversations::sessions::StoredMessage {
+        &crate::conversations::StoredMessage {
             steered: false,
             bot_id: None,
             id: 0,
@@ -197,7 +228,7 @@ pub(crate) async fn freeze_queued_request(
     captured: &str,
 ) -> anyhow::Result<bool> {
     with_transaction!(tx, |conn| {
-        Ok(sqlx::query("update agent_runs set request_json=$4 where id=$1 and lifecycle_status='queued' and status='queued' and request_json=$3 and json_extract(request_json,'$.execution_principal')=$2 and json_extract($4,'$.execution_principal')=$2 and json_extract($4,'$.chat_id')=chat_id and exists(select 1 from users where id=$2 and enabled=true and role='admin')")
+        Ok(sqlx::query("update agent_runs set request_json=$4 where id=$1 and lifecycle_status='queued' and request_json=$3 and json_extract(request_json,'$.execution_principal')=$2 and json_extract($4,'$.execution_principal')=$2 and json_extract($4,'$.chat_id')=chat_id and exists(select 1 from users where id=$2 and enabled=true and role='admin')")
             .bind(run_id).bind(principal).bind(provisional).bind(captured)
             .execute(&mut **conn).await?.rows_affected() == 1)
     })

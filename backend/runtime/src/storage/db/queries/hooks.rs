@@ -1,11 +1,19 @@
 //! Hook-scoped persistence. Domain owns validation/authority/effects; no process waits in transactions.
-use crate::storage::db::{Database, Transaction};
+use crate::{
+    hooks::HookWriteError,
+    storage::db::{Database, Transaction},
+};
 use anyhow::{ensure, Result};
 use kanto_contracts::{
     events::{AppEvent, ChangeDomain},
     hooks::*,
 };
 use serde::{Deserialize, Serialize};
+
+const MAX_DEFINITION_BYTES: usize = 64 * 1024;
+// Allow the encoded definition, activation wrapper, and one bounded binding
+// per hook, plus the capture envelope. IDs are at most 128 bytes each.
+const MAX_CAPTURE_BYTES: usize = MAX_HOOKS * (MAX_DEFINITION_BYTES + 2048) + 2048;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoredHook {
@@ -55,8 +63,73 @@ pub(crate) async fn authorized(database: &Database, principal: &str) -> Result<b
     .fetch_one(database.pool())
     .await?)
 }
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bot_hook_count_includes_disabled_but_not_retired_or_other_scopes() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        crate::storage::db::migrations::canonical::migrate(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "insert into bots(id,principal_id,name,icon,agent_id,created_at)
+                 values('bot','owner','Bot','','coding',1),('empty','owner','Empty','','coding',1);
+             insert into hook_definitions(id,principal_id,revision,activation,enabled,retired,scope_kind,scope_id,event_kind,sort_order,payload)
+                 values('on','owner',1,1,1,0,'bot','bot','fixture',0,'{}'),
+                       ('off','owner',1,1,0,0,'bot','bot','fixture',1,'{}'),
+                       ('old','owner',1,1,0,1,'bot','bot','fixture',2,'{}'),
+                       ('project','owner',1,1,1,0,'project','bot','fixture',3,'{}'),
+                       ('foreign','other',1,1,1,0,'bot','bot','fixture',4,'{}');"
+        ).execute(db.pool()).await.unwrap();
+        let mut tx = db.transaction().await.unwrap();
+        assert_eq!(
+            count_for_bot(&mut tx, "owner", "bot").await.unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            count_for_bot(&mut tx, "owner", "empty").await.unwrap(),
+            Some(0)
+        );
+        assert_eq!(count_for_bot(&mut tx, "other", "bot").await.unwrap(), None);
+    }
+}
+
+/// Return no count if this bot does not belong to the caller.
+pub(crate) async fn count_for_bot(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    bot: &str,
+) -> anyhow::Result<Option<u64>> {
+    let count: Option<i64> = sqlx::query_scalar(
+        "select (select count(*) from hook_definitions h where h.principal_id=b.principal_id
+             and h.scope_kind='bot' and h.scope_id=b.id and h.retired=0)
+         from bots b where b.principal_id=$1 and b.id=$2",
+    )
+    .bind(principal)
+    .bind(bot)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?;
+    Ok(count.map(u64::try_from).transpose()?)
+}
+
+pub(crate) async fn count_for_project(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    directory: &str,
+) -> Result<u64> {
+    let count: i64 = sqlx::query_scalar(
+        "select count(*) from hook_definitions where principal_id=$1 and retired=0 and scope_kind='project' and scope_id=$2",
+    ).bind(principal).bind(directory).fetch_one(&mut **tx.transaction_mut()).await?;
+    Ok(u64::try_from(count)?)
+}
+
 fn decode(row: (String, i64, bool, i64)) -> Result<StoredHook> {
-    ensure!(row.0.len() <= 64 * 1024, "Hook document exceeds bounds.");
+    ensure!(
+        row.0.len() <= MAX_DEFINITION_BYTES,
+        "Hook document exceeds bounds."
+    );
     let mut definition: HookDefinition = serde_json::from_str(&row.0)?;
     definition.revision = row.1;
     definition.enabled = row.2;
@@ -65,10 +138,22 @@ fn decode(row: (String, i64, bool, i64)) -> Result<StoredHook> {
         activation: row.3,
     })
 }
-pub(crate) async fn list(database: &Database, principal: &str) -> Result<Vec<HookDefinition>> {
-    let rows: Vec<(String, i64, bool, i64)> = sqlx::query_as("select payload,revision,enabled,activation from hook_definitions h where principal_id=$1 and retired=0 and exists(select 1 from users where id=$1 and enabled=true and role='admin') order by sort_order,id limit 201")
-        .bind(principal).fetch_all(database.pool()).await?;
-    ensure!(rows.len() <= MAX_HOOKS, "Hook list exceeds its bound.");
+pub(crate) async fn list(
+    database: &Database,
+    principal: &str,
+    after: &str,
+) -> Result<Vec<HookDefinition>> {
+    let rows: Vec<(String, i64, bool, i64)> = sqlx::query_as(
+        "select payload,revision,enabled,activation from hook_definitions
+         where principal_id=$1 and retired=0 and id>$2
+           and exists(select 1 from users where id=$1 and enabled=true and role='admin')
+         order by id limit $3",
+    )
+    .bind(principal)
+    .bind(after)
+    .bind(HOOK_LIST_PAGE_SIZE as i64)
+    .fetch_all(database.pool())
+    .await?;
     rows.into_iter()
         .map(|row| Ok(decode(row)?.definition))
         .collect()
@@ -96,10 +181,7 @@ pub(crate) async fn mutation(
     .fetch_optional(&mut **tx.transaction_mut())
     .await?;
     row.map(|(expected, result)| {
-        ensure!(
-            expected == hash,
-            "Mutation identity was reused for different intent."
-        );
+        ensure!(expected == hash, HookWriteError::Conflict);
         ensure!(
             result.len() <= 64 * 1024 * MAX_HOOKS,
             "Hook mutation result exceeds bounds."
@@ -139,8 +221,8 @@ pub(crate) async fn save(
     let event = serde_json::to_string(&definition.draft.event)?;
     let payload = serde_json::to_string(definition)?;
     ensure!(
-        payload.len() <= 64 * 1024,
-        "Hook definition exceeds bounds."
+        payload.len() <= MAX_DEFINITION_BYTES,
+        HookWriteError::Invalid("Hook definition exceeds bounds.")
     );
     let changed = sqlx::query("insert into hook_definitions(id,principal_id,revision,activation,enabled,scope_kind,scope_id,event_kind,sort_order,payload) select $1,$2,$3,1,0,$4,$5,$6,$7,$8 where $9=0 and exists(select 1 from users where id=$2 and enabled=true and role='admin') and (select count(*) from hook_definitions where principal_id=$2 and retired=0)<200 on conflict(id) do nothing")
         .bind(&definition.id).bind(principal).bind(definition.revision).bind(kind).bind(scope).bind(&event).bind(definition.draft.order).bind(&payload).bind(expected)
@@ -212,6 +294,7 @@ pub(crate) async fn applicable_needs_you(
     rows.into_iter().map(decode).collect()
 }
 
+#[cfg(test)]
 pub(crate) async fn capture(
     tx: &mut Transaction<'_>,
     principal: &str,
@@ -220,6 +303,7 @@ pub(crate) async fn capture(
     directory: Option<String>,
     bot: Option<String>,
     connectors: Vec<crate::hooks::HookConnectorBinding>,
+    include: fn(&StoredHook) -> Result<bool>,
 ) -> Result<CaptureRecord> {
     let existing = load_capture(tx, principal, id).await?;
     if let Some(existing) = existing {
@@ -233,14 +317,20 @@ pub(crate) async fn capture(
         );
         return Ok(existing);
     }
-    let hooks = applicable(
+    let mut hooks = Vec::new();
+    for hook in applicable(
         tx,
         principal,
         directory.as_deref(),
         bot.as_deref(),
         run.as_deref(),
     )
-    .await?;
+    .await?
+    {
+        if include(&hook)? {
+            hooks.push(hook);
+        }
+    }
     let record = CaptureRecord {
         id: id.into(),
         principal_id: principal.into(),
@@ -282,6 +372,8 @@ pub(crate) async fn needs_scope(database: &Database, principal: &str, run: &str)
         .bind(principal).bind(run).fetch_one(database.pool()).await?)
 }
 pub(crate) async fn insert_capture(tx: &mut Transaction<'_>, record: &CaptureRecord) -> Result<()> {
+    let payload = serde_json::to_string(record)?;
+    check_capture_size(&payload)?;
     sqlx::query(
         "insert into hook_captures(id,principal_id,run_id,is_test,payload) values($1,$2,$3,$4,$5)",
     )
@@ -289,11 +381,24 @@ pub(crate) async fn insert_capture(tx: &mut Transaction<'_>, record: &CaptureRec
     .bind(&record.principal_id)
     .bind(&record.run_id)
     .bind(record.is_test)
-    .bind(serde_json::to_string(record)?)
+    .bind(payload)
     .execute(&mut **tx.transaction_mut())
     .await?;
     Ok(())
 }
+fn check_capture_size(payload: &str) -> Result<()> {
+    ensure!(
+        payload.len() <= MAX_CAPTURE_BYTES,
+        "Hook capture exceeds bounds."
+    );
+    Ok(())
+}
+
+fn decode_capture(payload: &str) -> Result<CaptureRecord> {
+    check_capture_size(payload)?;
+    Ok(serde_json::from_str(payload)?)
+}
+
 pub(crate) async fn load_capture(
     tx: &mut Transaction<'_>,
     principal: &str,
@@ -305,15 +410,7 @@ pub(crate) async fn load_capture(
             .bind(id)
             .fetch_optional(&mut **tx.transaction_mut())
             .await?;
-    payload
-        .map(|payload| {
-            ensure!(
-                payload.len() <= 64 * 1024 * MAX_HOOKS,
-                "Hook capture exceeds bounds."
-            );
-            Ok(serde_json::from_str(&payload)?)
-        })
-        .transpose()
+    payload.map(|payload| decode_capture(&payload)).transpose()
 }
 pub(crate) async fn active(
     database: &Database,
@@ -339,12 +436,13 @@ pub(crate) async fn notification_run_in(
     principal: &str,
     run: &str,
 ) -> Result<Option<(String, String)>> {
-    Ok(sqlx::query_as("select r.lifecycle_status,r.request_json from agent_runs r join users u on u.id=$2 where r.id=$1 and u.enabled=true and u.role='admin' and r.cancel_requested_at is null and json_extract(r.request_json,'$.execution_principal')=$2 and json_extract(r.request_json,'$.connector_delegation') is null and (json_extract(r.request_json,'$.workspace_id') is null or exists(select 1 from workspaces w where w.id=json_extract(r.request_json,'$.workspace_id') and w.principal_id=$2)) and (json_extract(r.request_json,'$.bot_id') is null or exists(select 1 from bots b where b.id=json_extract(r.request_json,'$.bot_id') and b.principal_id=$2 and not exists(select 1 from json_each(b.ask_first) where value='commands'))) and not exists(select 1 from task_executions t where t.run_id=coalesce(r.root_run_id,r.id) and t.principal_id<>$2)")
+    Ok(sqlx::query_as("select r.lifecycle_status,r.request_json from agent_runs r join users u on u.id=$2 where r.id=$1 and u.enabled=true and u.role='admin' and r.cancel_requested_at is null and json_extract(r.request_json,'$.execution_principal')=$2 and json_extract(r.request_json,'$.connector_delegation') is null and (json_extract(r.request_json,'$.workspace_id') is null or exists(select 1 from workspaces w where w.id=json_extract(r.request_json,'$.workspace_id') and w.principal_id=$2)) and (json_extract(r.request_json,'$.bot_id') is null or exists(select 1 from bots b where b.id=json_extract(r.request_json,'$.bot_id') and b.principal_id=$2)) and not exists(select 1 from task_executions t where t.run_id=coalesce(r.root_run_id,r.id) and t.principal_id<>$2)")
         .bind(run).bind(principal).fetch_optional(&mut **tx.transaction_mut()).await?)
 }
 fn state_key(state: HookInvocationState) -> Result<String> {
     Ok(serde_json::to_string(&state)?.trim_matches('"').to_owned())
 }
+// Queries strip private fields before decoding the strict public activity view.
 fn invocation(row: (i64, String, String)) -> Result<HookInvocationView> {
     ensure!(row.2.len() <= 64 * 1024, "Hook activity exceeds bounds.");
     let mut value: HookInvocationView = serde_json::from_str(&row.2)?;
@@ -357,7 +455,7 @@ fn invocation(row: (i64, String, String)) -> Result<HookInvocationView> {
 }
 pub(crate) enum Claim {
     New(HookInvocationView),
-    Existing(HookInvocationView),
+    Existing(HookInvocationView, bool),
 }
 pub(crate) async fn claim(
     database: &Database,
@@ -368,7 +466,7 @@ pub(crate) async fn claim(
     let inserted = sqlx::query("insert into hook_invocations(id,principal_id,capture_id,event_id,hook_id,definition_revision,state,payload,event_fingerprint) values($1,$2,$3,$4,$5,$6,'pending',$7,$8) on conflict(capture_id,event_id,hook_id) do nothing")
         .bind(&value.id).bind(&capture.principal_id).bind(&capture.id).bind(&value.event_id).bind(&value.hook_id).bind(value.definition_revision).bind(serde_json::to_string(value)?).bind(fingerprint)
         .execute(database.pool()).await?.rows_affected();
-    let row: (i64, String, String, String) = sqlx::query_as("select sequence,state,payload,event_fingerprint from hook_invocations where principal_id=$1 and capture_id=$2 and event_id=$3 and hook_id=$4")
+    let row: (i64, String, String, String, bool) = sqlx::query_as("select sequence,state,json_remove(payload,'$.formatted','$.notification_deadline_ns'),event_fingerprint,coalesce(json_extract(payload,'$.formatted'),0) from hook_invocations where principal_id=$1 and capture_id=$2 and event_id=$3 and hook_id=$4")
         .bind(&capture.principal_id).bind(&capture.id).bind(&value.event_id).bind(&value.hook_id).fetch_one(database.pool()).await?;
     ensure!(
         row.3 == fingerprint,
@@ -382,20 +480,22 @@ pub(crate) async fn claim(
     Ok(if inserted == 1 {
         Claim::New(stored)
     } else {
-        Claim::Existing(stored)
+        Claim::Existing(stored, row.4)
     })
 }
-pub(crate) async fn start(database: &Database, id: &str) -> Result<bool> {
-    Ok(
-        sqlx::query("update hook_invocations set state='running' where id=$1 and state='pending'")
-            .bind(id)
-            .execute(database.pool())
-            .await?
-            .rows_affected()
-            == 1,
-    )
+pub(crate) async fn start(
+    database: &Database,
+    id: &str,
+    notification_deadline: Option<i64>,
+) -> Result<bool> {
+    Ok(sqlx::query("update hook_invocations set state='running',payload=case when $2 is null then payload else json_set(payload,'$.notification_deadline_ns',$2) end where id=$1 and state='pending'")
+        .bind(id).bind(notification_deadline).execute(database.pool()).await?.rows_affected() == 1)
 }
-pub(crate) async fn settle(database: &Database, value: &HookInvocationView) -> Result<bool> {
+pub(crate) async fn settle(
+    database: &Database,
+    value: &HookInvocationView,
+    formatted: bool,
+) -> Result<bool> {
     let key = state_key(value.state)?;
     ensure!(
         !matches!(
@@ -405,8 +505,8 @@ pub(crate) async fn settle(database: &Database, value: &HookInvocationView) -> R
         "Cannot settle to a nonterminal hook state."
     );
     let mut tx = database.write_transaction().await?;
-    let principal: Option<String> = sqlx::query_scalar("update hook_invocations set state=$2,payload=$3 where id=$1 and state in ('pending','running') returning principal_id")
-        .bind(&value.id).bind(key).bind(serde_json::to_string(value)?).fetch_optional(&mut **tx.transaction_mut()).await?;
+    let principal: Option<String> = sqlx::query_scalar("update hook_invocations set state=$2,payload=case when $4 then json_set($3,'$.formatted',1) else $3 end where id=$1 and state in ('pending','running') returning principal_id")
+        .bind(&value.id).bind(key).bind(serde_json::to_string(value)?).bind(formatted).fetch_optional(&mut **tx.transaction_mut()).await?;
     if let Some(principal) = &principal {
         changed_hooks(&mut tx, principal);
     }
@@ -418,7 +518,7 @@ pub(crate) async fn activity(
     principal: &str,
     request: &HookActivityRequest,
 ) -> Result<HookActivityPage> {
-    let rows: Vec<(i64, String, String)> = sqlx::query_as("select sequence,state,payload from hook_invocations where principal_id=$1 and ($2 is null or hook_id=$2) and ($3 is null or sequence<$3) and exists(select 1 from users where id=$1 and enabled=true and role='admin') order by sequence desc limit $4")
+    let rows: Vec<(i64, String, String)> = sqlx::query_as("select sequence,state,json_remove(payload,'$.formatted','$.notification_deadline_ns') from hook_invocations where principal_id=$1 and ($2 is null or hook_id=$2) and ($3 is null or sequence<$3) and exists(select 1 from users where id=$1 and enabled=true and role='admin') order by sequence desc limit $4")
         .bind(principal).bind(&request.hook_id).bind(request.before_sequence).bind(i64::from(request.limit) + 1).fetch_all(database.pool()).await?;
     let mut invocations = rows
         .into_iter()
@@ -440,17 +540,14 @@ pub(crate) async fn activity(
 pub(crate) async fn notification_continuation(
     database: &Database,
     id: &str,
-) -> Result<Option<(HookInvocationView, CaptureRecord)>> {
-    let row: Option<(i64, String, String, String)> = sqlx::query_as("select i.sequence,i.state,i.payload,c.payload from hook_invocations i join hook_captures c on c.id=i.capture_id and c.principal_id=i.principal_id where i.id=$1 and c.is_test=0")
+) -> Result<Option<(HookInvocationView, CaptureRecord, i64)>> {
+    let row: Option<(i64, String, String, String, i64)> = sqlx::query_as("select i.sequence,i.state,json_remove(i.payload,'$.formatted','$.notification_deadline_ns'),c.payload,json_extract(i.payload,'$.notification_deadline_ns') from hook_invocations i join hook_captures c on c.id=i.capture_id and c.principal_id=i.principal_id where i.id=$1 and c.is_test=0 and json_type(i.payload,'$.notification_deadline_ns')='integer'")
         .bind(id).fetch_optional(database.pool()).await?;
-    row.map(|(sequence, state, payload, capture)| {
-        ensure!(
-            capture.len() <= 64 * 1024 * MAX_HOOKS,
-            "Hook capture exceeds bounds."
-        );
+    row.map(|(sequence, state, payload, capture, deadline)| {
         Ok((
             invocation((sequence, state, payload))?,
-            serde_json::from_str(&capture)?,
+            decode_capture(&capture)?,
+            deadline,
         ))
     })
     .transpose()
@@ -459,17 +556,14 @@ pub(crate) async fn notification_continuation(
 pub(crate) async fn notification_continuation_in(
     tx: &mut Transaction<'_>,
     id: &str,
-) -> Result<Option<(HookInvocationView, CaptureRecord)>> {
-    let row:Option<(i64,String,String,String)>=sqlx::query_as("select i.sequence,i.state,i.payload,c.payload from hook_invocations i join hook_captures c on c.id=i.capture_id and c.principal_id=i.principal_id where i.id=$1 and c.is_test=0")
+) -> Result<Option<(HookInvocationView, CaptureRecord, i64)>> {
+    let row: Option<(i64, String, String, String, i64)> = sqlx::query_as("select i.sequence,i.state,json_remove(i.payload,'$.formatted','$.notification_deadline_ns'),c.payload,json_extract(i.payload,'$.notification_deadline_ns') from hook_invocations i join hook_captures c on c.id=i.capture_id and c.principal_id=i.principal_id where i.id=$1 and c.is_test=0 and json_type(i.payload,'$.notification_deadline_ns')='integer'")
         .bind(id).fetch_optional(&mut **tx.transaction_mut()).await?;
-    row.map(|(sequence, state, payload, capture)| {
-        ensure!(
-            capture.len() <= 64 * 1024 * MAX_HOOKS,
-            "Hook capture exceeds bounds."
-        );
+    row.map(|(sequence, state, payload, capture, deadline)| {
         Ok((
             invocation((sequence, state, payload))?,
-            serde_json::from_str(&capture)?,
+            decode_capture(&capture)?,
+            deadline,
         ))
     })
     .transpose()

@@ -1,4 +1,30 @@
 use super::*;
+
+#[test]
+fn cost_parts_keep_unpriced_attempts_out_of_each_components_coverage() {
+    let mut priced = attempt("one", "logical-one", "account");
+    priced.cost_parts = Some(CostParts {
+        input: Some(400),
+        cache_read: Some(100),
+        cache_write: Some(20),
+        output: Some(800),
+        saved: Some(300),
+    });
+    let unpriced = attempt("two", "logical-two", "account");
+    let stats = statistics(&[&priced, &unpriced]);
+    assert_eq!(stats.cost_parts.input.value, Some(400));
+    assert_eq!(stats.cost_parts.cache_read.value, Some(100));
+    assert_eq!(stats.cost_parts.cache_write.value, Some(20));
+    assert_eq!(stats.cost_parts.output.value, Some(800));
+    assert_eq!(
+        stats.cost_parts.saved,
+        Measurement {
+            value: Some(300),
+            reported: 1,
+            attempts: 2
+        }
+    );
+}
 use crate::storage::db::queries::providers::usage_reporting::tests::{attempt, query};
 #[test]
 fn logical_vs_attempts_subsets_unknown_coverage_currencies_and_cost_bases() {
@@ -63,6 +89,47 @@ fn absent_measurements_and_unobserved_buckets_are_gaps_not_zero() {
     assert_eq!(report.collection_started_at, None);
 }
 #[test]
+fn daily_costs_group_by_local_day_provider_currency_and_basis_without_fabricating_zeroes() {
+    let mut a = attempt("a", "logical-a", "account-a");
+    a.logical_started_at = 82_799;
+    a.route.provider_id = "provider-a".into();
+    a.costs = vec![Cost {
+        millionths: 100,
+        currency: "USD".into(),
+        basis: CostBasis::ProviderBilled,
+        source: "bill".into(),
+        price_version: None,
+        priced_at: None,
+    }];
+    let mut b = a.clone();
+    b.logical_started_at = 82_800;
+    b.costs[0].basis = CostBasis::EstimatedApi;
+    let mut c = b.clone();
+    c.route.provider_id = "provider-b".into();
+    c.costs.clear();
+
+    let report = daily_provider_costs(
+        DailyProviderCostQuery {
+            from: 0,
+            until: 90_000,
+            utc_offset_minutes: 60,
+        },
+        &[b, c, a],
+        90_000,
+        Some(1),
+        true,
+    );
+    assert!(report.truncated);
+    assert_eq!(report.rows.len(), 3);
+    assert_eq!(report.rows[0].starts_at, -3600);
+    assert_eq!(report.rows[0].costs[0].basis, CostBasis::ProviderBilled);
+    assert_eq!(report.rows[1].starts_at, 82_800);
+    assert_eq!(report.rows[1].costs[0].basis, CostBasis::EstimatedApi);
+    assert_eq!(report.rows[2].provider_id, "provider-b");
+    assert!(report.rows[2].costs.is_empty());
+}
+
+#[test]
 fn cost_bases_never_sum_subscription_equivalent_into_money_spent() {
     let mut a = attempt("a", "logical", "account-a");
     a.costs = vec![
@@ -83,5 +150,16 @@ fn cost_bases_never_sum_subscription_equivalent_into_money_spent() {
             priced_at: Some(100),
         },
     ];
-    assert_eq!(statistics(&[&a]).costs.len(), 2);
+    let costs = statistics(&[&a]).costs;
+    assert_eq!(
+        costs
+            .iter()
+            .map(|cost| (cost.currency.as_str(), cost.basis, cost.millionths))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            ("USD", CostBasis::ProviderBilled, 10),
+            ("USD", CostBasis::SubscriptionApiEquivalent, 30),
+        ])
+    );
+    assert_eq!(costs.len(), 2);
 }

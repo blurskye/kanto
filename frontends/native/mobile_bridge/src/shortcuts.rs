@@ -1,26 +1,34 @@
-//! Device-local shortcut persistence, with the same binding validation as web.
+//! Device-local shortcut persistence for actions the phone dispatches.
 use crate::machines::describe;
-use kanto_client::shortcut_bindings::{editable, Bindings};
+use kanto_frontend_shared::commands::shortcut_bindings::{editable, Bindings};
 use kanto_frontend_shared::commands::shortcuts::{
     ShortcutAction, ShortcutPlatform, NAVIGATION_SHORTCUTS, SHORTCUTS,
 };
 
 const PLATFORM: ShortcutPlatform = ShortcutPlatform::WindowsLinux;
 
+fn phone_dispatches(action: ShortcutAction) -> bool {
+    action == ShortcutAction::ToggleTools
+}
+
 pub(crate) fn load() -> Result<String, String> {
     let path = kanto_client::machines_client::data_dir()
         .map_err(describe)?
         .join("shortcuts.json");
     let bindings = match std::fs::read_to_string(path) {
-        Ok(raw) => Bindings::parse(&raw, PLATFORM)?,
+        Ok(raw) => Bindings::parse_for_actions(&raw, PLATFORM, phone_dispatches)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Bindings::default(),
         Err(e) => return Err(format!("Couldn't read shortcuts: {e}")),
     };
     page(bindings)
 }
 
+pub(crate) fn preview(raw: String) -> Result<String, String> {
+    page(Bindings::parse(&raw, PLATFORM)?)
+}
+
 pub(crate) fn save(raw: String) -> Result<String, String> {
-    let bindings = Bindings::parse(&raw, PLATFORM)?;
+    let bindings = Bindings::parse_for_actions(&raw, PLATFORM, phone_dispatches)?;
     let path = kanto_client::machines_client::data_dir()
         .map_err(describe)?
         .join("shortcuts.json");
@@ -38,14 +46,13 @@ fn page(bindings: Bindings) -> Result<String, String> {
     let rows = SHORTCUTS.iter().map(|spec| {
         serde_json::json!({
             "id": spec.action.id(), "title": spec.title,
-            "description": spec.description, "editable": editable(spec.action),
+            "description": spec.description, "editable": phone_dispatches(spec.action) && editable(spec.action),
             "custom": bindings.is_custom(spec.action),
             "chords": bindings.chords(spec.action, PLATFORM),
             "labels": bindings.chords(spec.action, PLATFORM).iter().map(|c| c.label(PLATFORM)).collect::<Vec<_>>(),
             "always": matches!(spec.action, ShortcutAction::CommandPalette | ShortcutAction::NewChat | ShortcutAction::ToggleSidebar | ShortcutAction::OpenSettings)
         })
     }).collect::<Vec<_>>();
-    // Keep actions without a mounted phone dispatcher out of the editable rows.
     let navigation = NAVIGATION_SHORTCUTS
         .iter()
         .map(|spec| {
@@ -78,6 +85,14 @@ mod tests {
             .find(|r| r["id"] == "app.commands.open")
             .unwrap();
         assert_eq!(palette["labels"][0], "Ctrl+Shift+P");
-        assert!(Bindings::parse(r#"{"app.run.stop":[]}"#, PLATFORM).is_err());
+        assert_eq!(palette["editable"], false);
+        assert!(
+            Bindings::parse_for_actions(r#"{"app.run.stop":[]}"#, PLATFORM, phone_dispatches)
+                .is_err()
+        );
+
+        let overrides = r#"{"app.tools.expand":[{"key":"o","control":true,"meta":false,"alt":false,"shift":true}]}"#;
+        assert!(Bindings::parse(overrides, PLATFORM).is_err());
+        assert!(Bindings::parse_for_actions(overrides, PLATFORM, phone_dispatches).is_ok());
     }
 }

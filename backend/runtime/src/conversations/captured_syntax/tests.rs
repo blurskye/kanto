@@ -1,6 +1,7 @@
 use super::*;
+use crate::conversations::StoredMessage;
 use crate::storage::db::queries::conversations as queries;
-use kanto_contracts::{conversations::sessions::StoredMessage, projects::language::ByteRange};
+use kanto_contracts::projects::language::ByteRange;
 
 pub(crate) async fn database() -> Database {
     let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -69,7 +70,7 @@ async fn authority_chat_side_revision_digest_and_utf8_mismatches_fail_closed() {
     )
     .await;
     let metadata: CapturedMetadata =
-        serde_json::from_str(&annotate(&raw, raw.clone(), chat, message).unwrap()).unwrap();
+        serde_json::from_str(&annotate(raw.clone(), chat, message).unwrap()).unwrap();
     assert_eq!(
         metadata.captured_evidence.len(),
         1,
@@ -113,33 +114,35 @@ async fn authority_chat_side_revision_digest_and_utf8_mismatches_fail_closed() {
     assert!(load(&db, &admin, &bad).await.is_err());
 }
 #[test]
-fn projection_never_promotes_legacy_recovered_or_spoofed_source_to_stored_truth() {
+fn projection_strips_stored_metadata_and_preserves_previews_at_the_wire_limit() {
     let original = ToolPresentation {
         kind: ToolPresentationKind::Write,
-        target: Some("legacy.ts".into()),
+        target: Some("source.ts".into()),
         ..Default::default()
     };
-    let raw = serde_json::to_string(&original).unwrap();
-    let restored = ToolPresentation {
-        after: Some("const recovered = true;\n".into()),
+    let mut spoofed = serde_json::to_value(&original).unwrap();
+    spoofed["captured_evidence"] = serde_json::json!([{ "principal": "admin" }]);
+    let projected = annotate(spoofed.to_string(), 1, 2).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&projected).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+
+    let mut preview = ToolPresentation {
+        after: Some("const copied = true;\n".into()),
+        preview_omitted: Some(String::new()),
         ..original
     };
-    let projected = annotate(&raw, serde_json::to_string(&restored).unwrap(), 1, 2).unwrap();
-    let metadata: CapturedMetadata = serde_json::from_str(&projected).unwrap();
-    assert!(metadata.captured_evidence.is_empty());
-    assert!(
-        projected.contains("recovered"),
-        "presentation fallback stays available and plain"
-    );
-    let mut spoofed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    spoofed["captured_evidence"] = serde_json::json!([{ "principal": "admin" }]);
-    let spoofed = spoofed.to_string();
-    assert!(serde_json::from_str::<CapturedMetadata>(
-        &annotate(&spoofed, spoofed.clone(), 1, 2).unwrap()
-    )
-    .unwrap()
-    .captured_evidence
-    .is_empty());
+    let small = serde_json::to_string(&preview).unwrap();
+    let enriched = annotate(small.clone(), 1, 2).unwrap();
+    assert!(!serde_json::from_str::<CapturedMetadata>(&enriched)
+        .unwrap()
+        .captured_evidence
+        .is_empty());
+    preview.preview_omitted = Some("日".repeat(MAX_PRESENTATION_CHARS - small.chars().count()));
+    let raw = serde_json::to_string(&preview).unwrap();
+    assert_eq!(raw.chars().count(), MAX_PRESENTATION_CHARS);
+    assert_eq!(annotate(raw.clone(), 1, 2).unwrap(), raw);
 }
 #[tokio::test]
 async fn confirmed_file_edits_have_exact_independent_sides_and_omitted_files_are_not_invented() {
@@ -165,7 +168,7 @@ async fn confirmed_file_edits_have_exact_independent_sides_and_omitted_files_are
     )
     .await;
     let metadata: CapturedMetadata =
-        serde_json::from_str(&annotate(&raw, raw.clone(), chat, id).unwrap()).unwrap();
+        serde_json::from_str(&annotate(raw.clone(), chat, id).unwrap()).unwrap();
     assert_eq!(metadata.captured_evidence.len(), 2);
     assert_eq!(
         metadata.captured_evidence[0].source_bytes, 0,
@@ -209,8 +212,8 @@ async fn all_32_file_edits_receive_both_captured_sides() {
                     .map(|index| FileChange {
                         kind: FileChangeKind::Modified,
                         path: format!("file{index}.rs"),
-                        before: "fn before() {}\n".into(),
-                        after: "fn after() {}\n".into(),
+                        before: format!("fn before_{index}() {{}}\n"),
+                        after: format!("fn after_{index}() {{}}\n"),
                     })
                     .collect(),
                 omitted_files: 0,
@@ -220,16 +223,19 @@ async fn all_32_file_edits_receive_both_captured_sides() {
     )
     .await;
     let metadata: CapturedMetadata =
-        serde_json::from_str(&annotate(&raw, raw.clone(), chat, id).unwrap()).unwrap();
+        serde_json::from_str(&annotate(raw.clone(), chat, id).unwrap()).unwrap();
     assert_eq!(metadata.captured_evidence.len(), 64);
     let admin = owner(&db).await;
-    for side in [EvidenceSide::Before, EvidenceSide::After] {
-        let evidence = metadata
-            .captured_evidence
-            .iter()
-            .find(|e| e.file == EvidenceFile::FileEdit { index: 31 } && e.side == side)
-            .unwrap()
-            .clone();
+    let mut seen = std::collections::BTreeSet::new();
+    for evidence in metadata.captured_evidence {
+        let EvidenceFile::FileEdit { index } = evidence.file else {
+            panic!("expected a file edit descriptor");
+        };
+        let side = match evidence.side {
+            EvidenceSide::Before => "before",
+            EvidenceSide::After => "after",
+        };
+        assert!(index < 32 && seen.insert((index, side)));
         let request = CapturedSyntaxRequest {
             runtime_id: "r".into(),
             client_epoch: "e".into(),
@@ -241,11 +247,7 @@ async fn all_32_file_edits_receive_both_captured_sides() {
         };
         assert_eq!(
             load(&db, &admin, &request).await.unwrap().text,
-            if side == EvidenceSide::Before {
-                "fn before() {}\n"
-            } else {
-                "fn after() {}\n"
-            }
+            format!("fn {side}_{index}() {{}}\n")
         );
     }
 }
@@ -264,7 +266,7 @@ fn binary_and_oversized_sources_receive_no_descriptor() {
         })
         .unwrap();
         let result: CapturedMetadata =
-            serde_json::from_str(&annotate(&raw, raw.clone(), 1, 2).unwrap()).unwrap();
+            serde_json::from_str(&annotate(raw.clone(), 1, 2).unwrap()).unwrap();
         assert!(result.captured_evidence.is_empty());
     }
 }

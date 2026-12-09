@@ -1,18 +1,10 @@
-//! `agents`, `tasks` and `workflows` storage. The agent rows feed the machine
-//! configuration document; the sidebar tables back the task/workflow lists.
+//! Agent profiles and task notes. Agent rows feed the machine configuration.
 use crate::storage::{db::Database, unix_timestamp};
 use kanto_contracts::configuration::StoredAgent;
 use kanto_contracts::conversations::sessions::StoredProject;
 
 #[cfg(test)]
 mod tests;
-
-/// Legacy agent column rewrites, applied in order by the API migration. Rows are
-/// only rewritten when they still hold the old seed text; agents are never deleted.
-pub const LEGACY_AGENT_COLUMN_STATEMENTS: &[&str] = &[
-    "update agents set name='Sisyphus' where id='coding' and name='Coding agent'",
-    "update agents set prompt='' where id='coding' and lower(trim(prompt))='you are a coding agent'",
-];
 
 pub(crate) fn reviewer_agent() -> StoredAgent {
     StoredAgent {
@@ -158,13 +150,10 @@ async fn save_agent_in(
     Ok(())
 }
 
-/// Newest-first sidebar listing for `tasks` or `workflows`.
+/// Newest-first task notes for the sidebar.
 pub async fn list_sidebar(database: &Database, table: &str) -> anyhow::Result<Vec<StoredProject>> {
     let query = match table {
         "tasks" => "select id,title,location from tasks where not exists(select 1 from task_executions e where e.task_id=tasks.id) order by updated_at desc,id desc limit 100",
-        "workflows" => {
-            "select id,title,location from workflows order by updated_at desc,id desc limit 100"
-        }
         _ => anyhow::bail!("invalid sidebar table"),
     };
     let rows: Vec<(i64, String, Option<String>)> = {
@@ -174,6 +163,7 @@ pub async fn list_sidebar(database: &Database, table: &str) -> anyhow::Result<Ve
     Ok(rows
         .into_iter()
         .map(|(id, title, location)| StoredProject {
+            made_by: None,
             id,
             title,
             location,
@@ -181,27 +171,35 @@ pub async fn list_sidebar(database: &Database, table: &str) -> anyhow::Result<Ve
         .collect())
 }
 
-/// Insert a task or workflow row; the caller owns title cleaning.
-pub async fn create_sidebar_item(
+/// Insert a task note; the registry service owns title cleaning.
+pub(crate) async fn create_sidebar_item(
     database: &Database,
+    table: &str,
+    title: &str,
+    location: Option<&str>,
+) -> anyhow::Result<i64> {
+    let mut tx = database.write_transaction().await?;
+    let id = create_sidebar_item_in(&mut tx, table, title, location).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub(crate) async fn create_sidebar_item_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
     table: &str,
     title: &str,
     location: Option<&str>,
 ) -> anyhow::Result<i64> {
     let query = match table {
         "tasks" => "insert into tasks(title,location) values($1,$2)",
-        "workflows" => "insert into workflows(title,location) values($1,$2)",
         _ => anyhow::bail!("invalid sidebar table"),
     };
-    Ok({
-        let pool = database.pool();
-        sqlx::query(query)
-            .bind(title)
-            .bind(location)
-            .execute(pool)
-            .await?
-            .last_insert_rowid()
-    })
+    Ok(sqlx::query(query)
+        .bind(title)
+        .bind(location)
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .last_insert_rowid())
 }
 
 pub async fn migrate_app_metadata(database: &Database) -> anyhow::Result<()> {
@@ -213,6 +211,36 @@ pub async fn migrate_app_metadata(database: &Database) -> anyhow::Result<()> {
         .fetch_one(pool)
         .await?
     };
+    let statements: &[&str] = {
+        let _ = database.pool();
+        &[
+            "create table if not exists tasks (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
+            "create table if not exists agents (id text primary key,name text not null,is_main_agent integer not null default 1,is_subagent integer not null default 0,description text not null,icon text not null,provider text not null,model text not null,default_thinking_variant text not null,prompt text not null default '',sort_order integer not null default 0,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
+        ]
+    };
+    for &statement in statements {
+        {
+            let pool = database.pool();
+            sqlx::query(statement).execute(pool).await?;
+        }
+    }
+    let mut tx = database.write_transaction().await?;
+    for (column, statement) in [
+        (
+            "is_main_agent",
+            "alter table agents add column is_main_agent integer not null default 1",
+        ),
+        (
+            "is_subagent",
+            "alter table agents add column is_subagent integer not null default 0",
+        ),
+    ] {
+        crate::storage::db::migrations::bookkeeping::add_column(
+            &mut tx, "agents", column, statement,
+        )
+        .await?;
+    }
+    tx.commit().await?;
     // A saved configuration may intentionally contain no agents. Only repair
     // interrupted seeding before that authoritative document was imported.
     if applied {
@@ -222,21 +250,6 @@ pub async fn migrate_app_metadata(database: &Database) -> anyhow::Result<()> {
             || (has_configuration_table && super::configuration::exists(database).await?)
         {
             return Ok(());
-        }
-    }
-    let statements: &[&str] = {
-        let _ = database.pool();
-        &[
-            "create table if not exists tasks (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
-            "create table if not exists workflows (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
-            "create table if not exists agents (id text primary key,name text not null,is_main_agent integer not null default 1,is_subagent integer not null default 0,description text not null,icon text not null,provider text not null,model text not null,default_thinking_variant text not null,prompt text not null default '',sort_order integer not null default 0,created_at text not null default current_timestamp,updated_at text not null default current_timestamp)",
-        ]
-    };
-    crate::storage::db::migrations::runs::create_context_usage_table(database).await?;
-    for &statement in statements {
-        {
-            let pool = database.pool();
-            sqlx::query(statement).execute(pool).await?;
         }
     }
     // save_agent below writes the tool list table, so it must exist first.
@@ -273,82 +286,6 @@ pub async fn migrate_app_metadata(database: &Database) -> anyhow::Result<()> {
         .execute(&mut **tx.transaction_mut())
         .await?;
     tx.commit().await
-}
-
-pub async fn migrate_legacy_app_columns(database: &Database) -> anyhow::Result<()> {
-    let applied = {
-        let p = database.pool();
-        sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from canonical_schema_migrations where version=8)",
-        )
-        .fetch_one(p)
-        .await?
-    };
-    if applied {
-        return Ok(());
-    }
-    {
-        let pool = database.pool();
-        for (table, column, declaration) in [
-            (
-                "chats",
-                "project_id",
-                "project_id integer references projects(id) on delete set null",
-            ),
-            (
-                "agents",
-                "is_subagent",
-                "is_subagent integer not null default 0",
-            ),
-            (
-                "agents",
-                "is_main_agent",
-                "is_main_agent integer not null default 1",
-            ),
-        ]
-        .into_iter()
-        // Attachment and context-usage columns stay owned by their runtime
-        // repositories.
-        .chain(
-            crate::storage::db::queries::attachments::LEGACY_COLUMN_BACKFILL
-                .iter()
-                .copied(),
-        )
-        .chain(
-            crate::storage::db::migrations::runs::LEGACY_COLUMN_BACKFILL
-                .iter()
-                .copied(),
-        ) {
-            let exists: bool = sqlx::query_scalar(
-                "select exists(select 1 from pragma_table_info($1) where name=$2)",
-            )
-            .bind(table)
-            .bind(column)
-            .fetch_one(pool)
-            .await?;
-            if !exists {
-                sqlx::QueryBuilder::new("alter table ")
-                    .push(table)
-                    .push(" add column ")
-                    .push(declaration)
-                    .build()
-                    .execute(pool)
-                    .await?;
-            }
-        }
-        for query in LEGACY_AGENT_COLUMN_STATEMENTS.iter().copied() {
-            sqlx::query(query).execute(pool).await?;
-        }
-    }
-    let now = crate::storage::unix_timestamp()? as i64;
-    {
-        let p = database.pool();
-        sqlx::query("insert into canonical_schema_migrations values(8,'legacy_columns',$1)")
-            .bind(now)
-            .execute(p)
-            .await?;
-    }
-    Ok(())
 }
 
 // Temporary conversation-storage facade for the chat-mutating methods.

@@ -121,7 +121,9 @@ try {
   await send('Another ordinary message');
   assert.equal(await page.locator('[aria-label="Chat goal"]').count(),0);
   await page.screenshot({path:join(root,'no-goal.png'),fullPage:true});
-  const chats=await ok('/api/app/chats');
+  const {chats}=await ok('/api/conversations/page',{
+    request:{group:'All',query:'',after:null,limit:100},
+  });
   const chat=chats[0].id;
   const empty=await ok('/api/conversations/goal',{chat_id:chat});
   assert.equal(empty.value,null);

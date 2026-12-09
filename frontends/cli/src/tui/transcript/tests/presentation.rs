@@ -519,7 +519,7 @@ fn reasoning_keeps_incremental_tails_and_collapsed_interleaved_sources() {
         assert_eq!(copy(&t, later), source);
         assert_eq!(
             t.run_projection().unwrap().terminal_message.as_deref(),
-            Some("Couldn't finish the reply. Try again.")
+            Some("Couldn't finish the reply.")
         );
         assert_eq!(
             t.run_projection().unwrap().ending,

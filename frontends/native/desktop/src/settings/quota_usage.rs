@@ -1,5 +1,5 @@
 //! Usage dashboard backed by the daemon's reports and provider-native quota readings.
-use super::layout::{card, empty, input_box, note, outline_button, run, segment, segments};
+use super::layout::{card, empty, note, outline_button, search_box, segment, segments};
 use crate::{
     composer::input::TextInput,
     session::Session,
@@ -7,12 +7,15 @@ use crate::{
 };
 use gpui::{
     canvas, div, point, prelude::*, relative, ClickEvent, Context, Div, Entity, PathBuilder,
-    Render, Window,
+    Render, Task, Window,
 };
 use kanto_client::providers::usage_reporting::UsageReportingConnection;
-use kanto_contracts::providers::usage::reporting::*;
-use kanto_frontend_shared::presentation::usage::money;
-use std::time::{SystemTime, UNIX_EPOCH};
+use kanto_contracts::providers::{quota::SubjectSnapshot, usage::reporting::*};
+use kanto_frontend_shared::presentation::usage::money_amount;
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
@@ -38,12 +41,13 @@ impl Split {
             Self::Day => None,
         }
     }
-    fn label(self) -> &'static str {
+    fn label(self, granularity: Granularity) -> &'static str {
         match self {
             Self::Model => "Model",
             Self::Account => "Account",
             Self::Agent => "Agent",
             Self::Project => "Project",
+            Self::Day if granularity == Granularity::Hour => "Hour",
             Self::Day => "Day",
         }
     }
@@ -56,14 +60,17 @@ pub struct QuotaUsagePage {
     provider_reports: Vec<UsageReport>,
     accounts: Vec<AccountUsage>,
     loading: bool,
+    report_task: Option<Task<()>>,
     error: Option<String>,
     view: View,
     split: Split,
-    numbers_open: bool,
+    /// The same filters over the span just before this one, for "12% less than last month".
+    previous: Option<UsageReport>,
     filters_open: bool,
     filter_menu: Option<Split>,
     search: Entity<TextInput>,
-    account: Option<usize>,
+    account: Option<String>,
+    cost: Option<(String, CostBasis)>,
 }
 impl QuotaUsagePage {
     pub fn new(session: Session, cx: &mut Context<Self>) -> Self {
@@ -75,14 +82,16 @@ impl QuotaUsagePage {
             provider_reports: Vec::new(),
             accounts: Vec::new(),
             loading: false,
+            report_task: None,
             error: None,
             view: View::Cost,
             split: Split::Model,
-            numbers_open: false,
+            previous: None,
             filters_open: false,
             filter_menu: None,
-            search: cx.new(|cx| TextInput::new(cx, "Search requests", false, false)),
+            search: cx.new(|cx| TextInput::new(cx, "Search requests", false, false).tab_stop()),
             account: None,
+            cost: None,
         }
     }
     pub fn on_open(&mut self, cx: &mut Context<Self>) {
@@ -91,66 +100,76 @@ impl QuotaUsagePage {
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
+        let range = query_for(self.days, now_seconds());
+        self.query.from = range.from;
+        self.query.until = range.until;
+        self.query.granularity = range.granularity;
         let query = self.query.clone();
         let expected = query.clone();
         let connection = self.session.connection.clone();
-        run(
-            cx,
-            async move {
-                let report = connection
-                    .usage_report(query.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let accounts = connection
-                    .usage_accounts()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut provider_reports = Vec::new();
-                if query.provider_id.is_none() {
-                    for provider in report
-                        .breakdowns
-                        .iter()
-                        .filter(|b| b.kind == BreakdownKind::Provider)
-                    {
-                        let mut query = query.clone();
-                        query.provider_id = Some(provider.id.clone());
-                        provider_reports.push(
-                            connection
-                                .usage_report(query)
-                                .await
-                                .map_err(|e| e.to_string())?,
-                        );
-                    }
+        let pending = crate::net::spawn(cx, async move {
+            let report = connection
+                .usage_report(query.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let span = query.until - query.from;
+            let mut earlier = query.clone();
+            earlier.until = query.from;
+            earlier.from = query.from.saturating_sub(span);
+            // The comparison is a nicety: a failed read leaves the line without it.
+            let previous = connection.usage_report(earlier).await.ok();
+            let accounts = connection
+                .usage_accounts()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut provider_reports = Vec::new();
+            if query.provider_id.is_none() {
+                for provider in report
+                    .breakdowns
+                    .iter()
+                    .filter(|b| b.kind == BreakdownKind::Provider)
+                {
+                    let mut query = query.clone();
+                    query.provider_id = Some(provider.id.clone());
+                    provider_reports.push(
+                        connection
+                            .usage_report(query)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    );
                 }
-                Ok((report, accounts, provider_reports))
-            },
-            move |this, result, cx| {
-                if this.query != expected {
+            }
+            Ok::<_, String>((report, previous, accounts, provider_reports))
+        });
+        self.report_task = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            this.update(cx, |page, cx| {
+                if page.query != expected {
                     return;
                 }
-                this.loading = false;
+                page.loading = false;
                 match result {
-                    Ok((report, accounts, providers)) => {
-                        this.report = Some(report);
-                        this.accounts = accounts;
-                        this.provider_reports = providers;
+                    Ok((report, previous, accounts, providers)) => {
+                        page.report = Some(report);
+                        page.previous = previous;
+                        if page.account.as_ref().is_some_and(|id| {
+                            !accounts.iter().any(|account| &account.account_id == id)
+                        }) {
+                            page.account = None;
+                        }
+                        page.accounts = accounts;
+                        page.provider_reports = providers;
                     }
-                    Err(error) => this.error = Some(format!("Couldn't load usage: {error}")),
+                    Err(error) => page.error = Some(format!("Couldn't load usage: {error}")),
                 }
                 cx.notify();
-            },
-        );
+            })
+            .ok();
+        }));
         cx.notify();
     }
     fn choose(&mut self, days: u32, cx: &mut Context<Self>) {
         self.days = days;
-        self.query.until = now_seconds();
-        self.query.from = self.query.until.saturating_sub(i64::from(days) * 86400);
-        self.query.granularity = if days == 1 {
-            Granularity::Hour
-        } else {
-            Granularity::Day
-        };
         self.reload(cx);
     }
     fn close_filters(&mut self, cx: &mut Context<Self>) {
@@ -182,7 +201,9 @@ impl QuotaUsagePage {
             Split::Day => None,
         }
     }
-    fn limits(&self, theme: Theme) -> Div {
+    /// Current capacity, then each account, which opens its usage. The desktop mock has no
+    /// Plan & billing section on the Cost and Tokens views.
+    fn limits(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         if self.accounts.is_empty() {
             return card(theme).child(empty("No accounts connected", theme));
         }
@@ -193,60 +214,147 @@ impl QuotaUsagePage {
             .child("Current capacity")
             .child(note("Each shared allowance appears once.", theme));
         let mut seen = std::collections::HashSet::new();
-        for account in &self.accounts {
-            if let Some(snapshot) = &account.quota {
-                if let Some(subject) = &snapshot.verified_subject {
-                    if !seen.insert((snapshot.provider_id.clone(), subject.clone())) {
-                        continue;
-                    }
+        let mut readings: Vec<_> = self
+            .accounts
+            .iter()
+            .filter_map(|account| {
+                let saved = account.quota.as_ref()?;
+                let reading = account.passive_quota.as_ref().unwrap_or(saved);
+                Some((reading, saved.verified_subject.as_deref()))
+            })
+            .collect();
+        let now = now_seconds();
+        readings.sort_by_key(|(reading, _)| {
+            std::cmp::Reverse((
+                quota_is_fresh(reading, now),
+                reading.observed_at,
+                reading.revision,
+            ))
+        });
+        for &(reading, subject) in &readings {
+            if let Some(subject) = subject {
+                if !seen.insert((reading.provider_id.as_str(), subject)) {
+                    continue;
                 }
-                body = body.child(quota(snapshot, theme));
             }
+            body = body.child(quota(reading, subject, theme));
         }
-        if !self.accounts.iter().any(|a| a.quota.is_some()) {
+        if readings.is_empty() {
             body = body.child(note(
                 "No current readings yet. Open an account to see its last reading.",
                 theme,
             ));
         }
-        body
+        let mut accounts = card(theme);
+        for (index, account) in self.accounts.iter().enumerate() {
+            let id = account.account_id.clone();
+            accounts = accounts.child(
+                super::layout::row(theme, index + 1 == self.accounts.len())
+                    .id(("usage-account", index))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.account = Some(id.clone());
+                        cx.notify();
+                    }))
+                    .child(super::layout::row_text(
+                        account.label.clone(),
+                        account.provider_id.clone(),
+                        theme,
+                    ))
+                    .child(super::layout::chevron(theme)),
+            );
+        }
+        body.child(accounts)
+    }
+    fn selected_cost<'a>(&self, report: &'a UsageReport) -> Option<&'a CostTotal> {
+        let costs = &report.summary.costs;
+        self.cost
+            .as_ref()
+            .and_then(|(currency, basis)| {
+                costs
+                    .iter()
+                    .find(|c| &c.currency == currency && c.basis == *basis)
+            })
+            .or_else(|| costs.first())
+    }
+    /// "691 requests · 23% less than last month": the change against the span just before.
+    fn requests_line(&self, report: &UsageReport) -> String {
+        let requests = request_count(report.summary.logical_requests);
+        let basis = self.selected_cost(report);
+        let now = amount(&report.summary, self.view, basis);
+        let before = self
+            .previous
+            .as_ref()
+            .and_then(|previous| amount(&previous.summary, self.view, basis));
+        match (now, before) {
+            (Some(now), Some(before)) if before > 0 => {
+                let change = (now as f64 - before as f64) * 100. / before as f64;
+                let rounded = change.abs().round() as u64;
+                let span = match self.days {
+                    1 => "the day before",
+                    7 => "last week",
+                    30 => "last month",
+                    _ => "the 90 days before",
+                };
+                if rounded == 0 {
+                    format!("{requests} · same as {span}")
+                } else {
+                    let way = if change < 0. { "less" } else { "more" };
+                    format!("{requests} · {rounded}% {way} than {span}")
+                }
+            }
+            _ => requests,
+        }
     }
     fn breakdown(&self, report: &UsageReport, theme: Theme) -> Div {
-        let basis = report.summary.costs.first();
+        let basis = self.selected_cost(report);
         let total = amount(&report.summary, self.view, basis).unwrap_or(0);
         let mut rows: Vec<_> = if let Some(kind) = self.split.kind() {
             report
                 .breakdowns
                 .iter()
                 .filter(|b| b.kind == kind)
-                .map(|b| (b.id.clone(), b.statistics.clone()))
+                .map(|b| {
+                    (
+                        b.id.clone(),
+                        b.statistics.clone(),
+                        (b.kind == BreakdownKind::Provider).then(|| b.id.clone()),
+                    )
+                })
                 .collect()
         } else {
             report
                 .buckets
                 .iter()
-                .map(|b| (date_label(b.starts_at), b.statistics.clone()))
+                .map(|b| {
+                    (
+                        bucket_label(b.starts_at, report.query.granularity),
+                        b.statistics.clone(),
+                        None,
+                    )
+                })
                 .collect()
         };
-        rows.sort_by_key(|(_, stats)| {
+        rows.sort_by_key(|(_, stats, _)| {
             std::cmp::Reverse(amount(stats, self.view, basis).unwrap_or(0))
         });
         let max = rows
             .iter()
-            .filter_map(|(_, s)| amount(s, self.view, basis))
+            .filter_map(|(_, s, _)| amount(s, self.view, basis))
             .max()
             .unwrap_or(1)
             .max(1);
         let mut table = div().flex().flex_col().child(
             table_row(
                 "#",
-                self.split.label(),
+                self.split.label(report.query.granularity),
                 if self.view == View::Cost {
                     "Cost"
                 } else {
                     "Tokens"
                 },
-                "Share",
+                div().child("Share"),
                 if self.view == View::Cost {
                     "Tokens"
                 } else {
@@ -266,33 +374,30 @@ impl QuotaUsagePage {
                     .child(note("Nothing in this range", theme)),
             );
         }
-        for (index, (label, stats)) in rows.iter().take(12).enumerate() {
+        let colors = provider_colors(report, basis, theme);
+        for (index, (label, stats, provider)) in rows.iter().take(12).enumerate() {
             let ratio = amount(stats, self.view, basis).unwrap_or(0) as f32 / max as f32;
-            table = table.child(
-                div()
-                    .relative()
-                    .child(table_row(
-                        &(index + 1).to_string(),
-                        label,
-                        &value_text(stats, self.view),
-                        &share(amount(stats, self.view, basis), total),
-                        &if self.view == View::Tokens {
-                            stats.logical_requests.to_string()
-                        } else {
-                            tokens(&stats.total_tokens)
-                        },
-                        theme,
-                    ))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(22.))
-                            .bottom(px(8.))
-                            .w(relative(ratio * 0.43))
-                            .h(px(2.))
-                            .bg(theme.accent),
-                    ),
-            );
+            let color = provider
+                .as_deref()
+                .and_then(|id| colors.get(id).copied())
+                .unwrap_or(theme.accent);
+            table = table.child(table_row(
+                &(index + 1).to_string(),
+                label,
+                &selected_value_text(stats, self.view, basis),
+                share_cell(
+                    &share(amount(stats, self.view, basis), total),
+                    ratio,
+                    color,
+                    theme,
+                ),
+                &if self.view == View::Tokens {
+                    stats.logical_requests.to_string()
+                } else {
+                    tokens(&stats.total_tokens)
+                },
+                theme,
+            ));
         }
         table
     }
@@ -341,24 +446,15 @@ impl Render for QuotaUsagePage {
                 .items_center()
                 .gap(px(8.))
                 .child(ranges)
-                .child(views)
                 .child(div().flex_1())
+                .child(views)
                 .child(
-                    outline_button("usage-filters", "Filters", theme).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
+                    super::layout::ghost_button("usage-filters", "Filters", theme).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.filters_open = true;
                             cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    outline_button("usage-refresh", "↶", theme)
-                        .border_0()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            if !this.loading {
-                                this.reload(cx);
-                            }
-                        })),
+                        }),
+                    ),
                 ),
         );
         if let Some(error) = &self.error {
@@ -372,31 +468,36 @@ impl Render for QuotaUsagePage {
                 ));
             }
             if self.view == View::Limits {
-                page = page.child(self.limits(theme));
+                page = page.child(self.limits(theme, cx));
             } else {
                 let stats = &report.summary;
                 let mut hero = div()
-                    .w(px(268.))
+                    .w(px(360.))
                     .flex_none()
                     .flex()
                     .flex_col()
                     .gap(px(12.))
                     .child(
                         div()
-                            .text_size(px(30.))
-                            .line_height(px(37.5))
+                            .text_size(px(32.))
+                            .line_height(px(35.2))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(value_text(stats, self.view)),
                     )
                     .child(
-                        note(format!("{} requests", stats.logical_requests), theme)
-                            .text_size(px(11.)),
+                        div()
+                            .mt(px(-10.))
+                            .text_size(px(13.))
+                            .text_color(theme.text)
+                            .child(self.requests_line(report)),
                     );
                 let mut providers: Vec<_> = report
                     .breakdowns
                     .iter()
                     .filter(|b| b.kind == BreakdownKind::Provider)
                     .collect();
-                let basis = stats.costs.first();
+                let basis = self.selected_cost(report);
+                let colors = provider_colors(report, basis, theme);
                 providers.sort_by_key(|b| {
                     std::cmp::Reverse(amount(&b.statistics, self.view, basis).unwrap_or(0))
                 });
@@ -426,7 +527,10 @@ impl Render for QuotaUsagePage {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
-                                        div().size(px(7.)).rounded_full().bg(series_color(index)),
+                                        div()
+                                            .size(px(7.))
+                                            .rounded_full()
+                                            .bg(colors[provider.id.as_str()]),
                                     )
                                     .child(
                                         div().flex_1().child(
@@ -438,89 +542,110 @@ impl Render for QuotaUsagePage {
                                             .to_owned(),
                                         ),
                                     )
-                                    .child(value_text(&provider.statistics, self.view)),
+                                    .child(selected_value_text(
+                                        &provider.statistics,
+                                        self.view,
+                                        basis,
+                                    )),
                             )
                             .child(
                                 note(
                                     format!(
-                                        "{} · {} requests · {} tokens",
+                                        "{} · {} · {} tokens",
                                         share(
                                             amount(&provider.statistics, self.view, basis),
                                             amount(stats, self.view, basis).unwrap_or(0)
                                         ),
-                                        provider.statistics.logical_requests,
+                                        request_count(provider.statistics.logical_requests),
                                         tokens(&provider.statistics.total_tokens)
                                     ),
                                     theme,
                                 )
-                                .text_size(px(11.)),
+                                .text_size(px(12.)),
                             ),
                     );
                 }
-                let mut chart = div()
+                let chart = div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(div().text_size(px(12.)).line_height(px(18.)).child(format!(
-                        "{} {}",
-                        if report.query.granularity == Granularity::Hour {
-                            "Hourly"
-                        } else {
-                            "Daily"
-                        },
-                        if self.view == View::Tokens {
-                            "tokens"
-                        } else {
-                            "cost"
-                        }
-                    )))
-                    .child(chart(report, &self.provider_reports, self.view, theme))
                     .child(
                         div()
-                            .id("usage-numbers")
-                            .mt(px(5.))
-                            .cursor_pointer()
-                            .text_color(theme.muted)
                             .text_size(px(12.))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.numbers_open = !this.numbers_open;
-                                cx.notify();
-                            }))
-                            .child(if self.numbers_open {
-                                "▾ See the numbers"
-                            } else {
-                                "▸ See the numbers"
-                            }),
-                    );
-                if self.numbers_open {
-                    for bucket in &report.buckets {
-                        chart = chart.child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .child(date_label(bucket.starts_at))
-                                .child(value_text(&bucket.statistics, self.view)),
-                        );
-                    }
-                }
-                page = page.child(div().flex().gap(px(28.)).child(hero).child(chart));
+                            .line_height(px(18.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(format!(
+                                "{} {}",
+                                if report.query.granularity == Granularity::Hour {
+                                    "Hourly"
+                                } else {
+                                    "Daily"
+                                },
+                                if self.view == View::Tokens {
+                                    "tokens"
+                                } else {
+                                    "cost"
+                                }
+                            )),
+                    )
+                    .when(
+                        // One cost basis needs no picker; the chart's axis shows the currency.
+                        self.view == View::Cost && stats.costs.len() > 1,
+                        |chart| {
+                            let mut choices = div().flex().flex_wrap().gap(px(6.));
+                            for (index, cost) in stats.costs.iter().enumerate() {
+                                let currency = cost.currency.clone();
+                                let kind = cost.basis;
+                                choices = choices.child(
+                                    segment(
+                                        ("usage-cost-basis", index),
+                                        &cost_label(cost),
+                                        basis == Some(cost),
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _, cx| {
+                                            this.cost = Some((currency.clone(), kind));
+                                            cx.notify();
+                                        },
+                                    )),
+                                );
+                            }
+                            chart.child(choices)
+                        },
+                    )
+                    .when(
+                        self.view == View::Tokens
+                            && stats.total_tokens.reported < stats.total_tokens.attempts,
+                        |chart| {
+                            let m = &stats.total_tokens;
+                            chart.child(note(
+                                format!(
+                                    "Tokens reported for {}/{} attempts",
+                                    m.reported, m.attempts
+                                ),
+                                theme,
+                            ))
+                        },
+                    )
+                    .child(chart(
+                        report,
+                        &self.provider_reports,
+                        &colors,
+                        self.view,
+                        basis,
+                        theme,
+                    ));
+                page = page.child(div().flex().gap(px(32.)).child(hero).child(chart));
                 let mut totals = div().flex().gap(px(14.));
                 for (label, value) in [
-                    ("Processed tokens", tokens(&stats.total_tokens)),
-                    ("Cached input", tokens(&stats.cached_input)),
-                    (
-                        "Uncached input",
-                        stats
-                            .input
-                            .value
-                            .zip(stats.cached_input.value)
-                            .map(|(a, b)| compact(a.saturating_sub(b)))
-                            .unwrap_or_else(|| "—".into()),
-                    ),
+                    ("Tokens", tokens(&stats.total_tokens)),
+                    ("Cached", tokens(&stats.cached_input)),
+                    ("Not cached", not_cached(stats)),
                     ("Output", tokens(&stats.output)),
-                    ("Cache savings", "—".into()),
+                    ("Saved by cache", estimate(&stats.cost_parts.saved)),
                     ("Failed", stats.failed.to_string()),
                 ] {
                     totals = totals.child(
@@ -531,7 +656,13 @@ impl Render for QuotaUsagePage {
                             .flex_col()
                             .gap(px(3.))
                             .child(note(label, theme).text_size(px(11.)))
-                            .child(div().text_size(px(18.)).line_height(px(25.)).child(value)),
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .line_height(px(25.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(value),
+                            ),
                     );
                 }
                 page = page.child(
@@ -540,9 +671,12 @@ impl Render for QuotaUsagePage {
                         .flex_col()
                         .mt(px(4.))
                         .gap(px(12.))
-                        .child(note("Totals", theme))
+                        .child(super::layout::section_title("Totals", theme))
                         .child(totals),
                 );
+                if self.view == View::Cost {
+                    page = page.children(cost_by_type(&stats.cost_parts, theme));
+                }
                 let mut splits = segments(theme);
                 for (index, split) in [
                     Split::Model,
@@ -557,7 +691,7 @@ impl Render for QuotaUsagePage {
                     splits = splits.child(
                         segment(
                             ("usage-split", index),
-                            split.label(),
+                            split.label(report.query.granularity),
                             self.split == split,
                             theme,
                         )
@@ -579,39 +713,10 @@ impl Render for QuotaUsagePage {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(note("Breakdown", theme))
+                                .child(super::layout::section_title("Breakdown", theme))
                                 .child(splits),
                         )
                         .child(self.breakdown(report, theme)),
-                );
-            }
-            if !self.accounts.is_empty() {
-                let mut accounts = card(theme);
-                for (index, account) in self.accounts.iter().enumerate() {
-                    accounts = accounts.child(
-                        super::layout::row(theme, index + 1 == self.accounts.len())
-                            .id(("usage-account", index))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.account = Some(index);
-                                cx.notify();
-                            }))
-                            .child(super::layout::row_text(
-                                account.label.clone(),
-                                account.provider_id.clone(),
-                                theme,
-                            ))
-                            .child("›"),
-                    );
-                }
-                page = page.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .child(note("Plan & billing", theme))
-                        .child(accounts),
                 );
             }
         }
@@ -625,13 +730,14 @@ impl Render for QuotaUsagePage {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(note(split.label(), theme))
+                    .child(note(split.label(self.query.granularity), theme))
                     .child(
                         outline_button(
                             ("usage-filter", index),
                             self.filter_value(split).unwrap_or("All"),
                             theme,
                         )
+                        .focus_hover()
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
                                 this.filter_menu = if this.filter_menu == Some(split) {
@@ -645,11 +751,11 @@ impl Render for QuotaUsagePage {
                     );
                 if self.filter_menu == Some(split) {
                     field = field.child(
-                        outline_button(("usage-filter-all", index), "All", theme).on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        outline_button(("usage-filter-all", index), "All", theme)
+                            .focus_hover()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.filter(split, None, cx)
-                            }),
-                        ),
+                            })),
                     );
                     if let Some(report) = &self.report {
                         for (position, item) in report
@@ -661,6 +767,7 @@ impl Render for QuotaUsagePage {
                             let value = item.id.clone();
                             field = field.child(
                                 outline_button(("usage-filter-option", position), &value, theme)
+                                    .focus_hover()
                                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         this.filter(split, Some(value.clone()), cx)
                                     })),
@@ -672,25 +779,26 @@ impl Render for QuotaUsagePage {
             }
             body = body
                 .child(note("Search requests", theme))
-                .child(input_box(self.search.clone(), theme))
+                .child(search_box(self.search.clone(), theme))
                 .child(
-                    outline_button("usage-apply-search", "Apply search", theme).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                    outline_button("usage-apply-search", "Apply search", theme)
+                        .focus_hover()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.query.search = this.search.read(cx).text().to_owned();
                             this.reload(cx);
-                        }),
-                    ),
+                        })),
                 )
                 .child(
-                    outline_button("usage-clear-filters", "Clear all", theme).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                    outline_button("usage-clear-filters", "Clear all", theme)
+                        .focus_hover()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.query = query_for(this.days, now_seconds());
                             this.search.update(cx, |input, cx| input.set_text("", cx));
                             this.reload(cx);
-                        }),
-                    ),
+                        })),
                 );
             let footer = outline_button("usage-filters-done", "Done", theme)
+                .focus_hover()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_filters(cx)));
             page = page.child(super::modal::render(
                 "Filters",
@@ -702,7 +810,11 @@ impl Render for QuotaUsagePage {
                 Self::close_filters,
             ));
         }
-        if let Some(account) = self.account.and_then(|i| self.accounts.get(i)) {
+        if let Some(account) = self.account.as_ref().and_then(|id| {
+            self.accounts
+                .iter()
+                .find(|account| &account.account_id == id)
+        }) {
             let mut body = div()
                 .flex()
                 .flex_col()
@@ -717,7 +829,10 @@ impl Render for QuotaUsagePage {
                     theme,
                 ));
             if let Some(snapshot) = &account.quota {
-                body = body.child(quota(snapshot, theme));
+                body = body.child(quota(snapshot, snapshot.verified_subject.as_deref(), theme));
+                if let Some(reading) = &account.passive_quota {
+                    body = body.child(quota(reading, snapshot.verified_subject.as_deref(), theme));
+                }
             } else {
                 body = body.child(note("No current readings yet.", theme));
             }
@@ -753,17 +868,145 @@ fn compact(value: u64) -> String {
 fn tokens(m: &Measurement) -> String {
     m.value.map(compact).unwrap_or_else(|| "—".into())
 }
+/// A catalog estimate in millionths of USD, as dollars; unknown reads "—".
+fn estimate(m: &Measurement) -> String {
+    m.value
+        .map(crate::dashboard::usage::money)
+        .unwrap_or_else(|| "—".into())
+}
+/// The estimate's four parts, in the mock's order and words.
+fn cost_parts(parts: &CostPartTotals) -> [(&'static str, u64); 4] {
+    [
+        ("Input", parts.input.value.unwrap_or(0)),
+        ("Cache read", parts.cache_read.value.unwrap_or(0)),
+        ("Cache write", parts.cache_write.value.unwrap_or(0)),
+        ("Output", parts.output.value.unwrap_or(0)),
+    ]
+}
+/// "691 requests", or "1 request".
+fn request_count(count: u64) -> String {
+    match count {
+        1 => "1 request".to_owned(),
+        count => format!("{count} requests"),
+    }
+}
+
+/// "Cost by type": one bar split by the four parts, then each part's amount. Nothing while no
+/// part is priced.
+fn cost_by_type(parts: &CostPartTotals, theme: Theme) -> Option<Div> {
+    let parts = cost_parts(parts);
+    let total: u64 = parts.iter().map(|(_, value)| value).sum();
+    if total == 0 {
+        return None;
+    }
+    let mut bar = div().flex().gap(px(2.)).h(px(10.)).w_full();
+    // 6px between lines and 16px between parts, as the mock's key.
+    let mut key = div().flex().flex_wrap().gap(px(6.)).mt(px(10.));
+    for (index, (label, value)) in parts.into_iter().enumerate() {
+        let color = series_color(index, theme);
+        bar = bar.child(
+            div()
+                .flex_shrink()
+                .min_w(px(2.))
+                .w(relative(value as f32 / total as f32))
+                .h_full()
+                .rounded(px(3.))
+                .bg(color),
+        );
+        key = key.child(
+            div()
+                .flex()
+                .items_center()
+                .mr(px(10.))
+                .text_size(px(12.))
+                .text_color(theme.muted)
+                .child(div().size(px(8.)).mr(px(6.)).rounded(px(2.)).bg(color))
+                .child(label)
+                .child(
+                    div()
+                        .ml(px(4.))
+                        .text_color(theme.text)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(crate::dashboard::usage::money(value)),
+                ),
+        );
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(super::layout::section_title("Cost by type", theme))
+            .child(div().child(bar).child(key)),
+    )
+}
+/// Input that missed the cache: all input less the cached part.
+fn not_cached(stats: &Statistics) -> String {
+    match (stats.input.value, stats.cached_input.value) {
+        (Some(input), Some(cached)) => compact(input.saturating_sub(cached)),
+        (Some(input), None) => compact(input),
+        _ => "—".into(),
+    }
+}
+/// Each provider's series colour: the biggest spender takes the first, as the mock's slots give
+/// its largest account blue, then purple and green. Cost and Tokens keep the same colours.
+fn provider_colors<'a>(
+    report: &'a UsageReport,
+    basis: Option<&CostTotal>,
+    theme: Theme,
+) -> BTreeMap<&'a str, gpui::Hsla> {
+    let mut providers: Vec<_> = report
+        .breakdowns
+        .iter()
+        .filter(|b| b.kind == BreakdownKind::Provider)
+        .collect();
+    providers.sort_by_key(|b| {
+        (
+            std::cmp::Reverse(amount(&b.statistics, View::Cost, basis).unwrap_or(0)),
+            std::cmp::Reverse(b.statistics.total_tokens.value.unwrap_or(0)),
+        )
+    });
+    providers
+        .into_iter()
+        .enumerate()
+        .map(|(index, provider)| (provider.id.as_str(), series_color(index, theme)))
+        .collect()
+}
+/// A share in the breakdown: a short bar in the row's series colour, then the percentage.
+fn share_cell(text: &str, ratio: f32, color: gpui::Hsla, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .w(px(60.))
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(theme.line)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(ratio.clamp(0., 1.)))
+                        .rounded(px(2.))
+                        .bg(color),
+                ),
+        )
+        .child(div().min_w(px(44.)).text_right().child(text.to_owned()))
+}
 fn amount(stats: &Statistics, view: View, selected: Option<&CostTotal>) -> Option<u64> {
     if view == View::Tokens {
         stats.total_tokens.value
     } else {
-        let selected = selected?;
-        stats
-            .costs
-            .iter()
-            .find(|c| c.currency == selected.currency && c.basis == selected.basis)
-            .map(|c| c.millionths)
+        cost_in_basis(stats, selected?).map(|c| c.millionths)
     }
+}
+fn cost_in_basis<'a>(stats: &'a Statistics, selected: &CostTotal) -> Option<&'a CostTotal> {
+    stats
+        .costs
+        .iter()
+        .find(|c| c.currency == selected.currency && c.basis == selected.basis)
 }
 fn value_text(stats: &Statistics, view: View) -> String {
     if view == View::Tokens {
@@ -774,10 +1017,37 @@ fn value_text(stats: &Statistics, view: View) -> String {
         stats
             .costs
             .iter()
-            .map(money)
+            .map(cost_text)
             .collect::<Vec<_>>()
             .join(" · ")
     }
+}
+fn selected_value_text(stats: &Statistics, view: View, selected: Option<&CostTotal>) -> String {
+    if view == View::Tokens {
+        tokens(&stats.total_tokens)
+    } else {
+        selected
+            .and_then(|selected| cost_in_basis(stats, selected))
+            .map(cost_text)
+            .unwrap_or_else(|| "—".into())
+    }
+}
+/// A cost as the mock writes it: dollars to the cent ($194.70); another currency keeps its
+/// code.
+fn cost_text(cost: &CostTotal) -> String {
+    if cost.currency.eq_ignore_ascii_case("USD") {
+        crate::dashboard::usage::money(cost.millionths)
+    } else {
+        format!("{} {}", money_amount(cost.millionths), cost.currency)
+    }
+}
+fn cost_label(cost: &CostTotal) -> String {
+    let basis = match cost.basis {
+        CostBasis::ProviderBilled => "Billed",
+        CostBasis::EstimatedApi => "API estimate",
+        CostBasis::SubscriptionApiEquivalent => "Subscription equivalent",
+    };
+    format!("{} · {basis}", cost.currency)
 }
 fn share(value: Option<u64>, total: u64) -> String {
     if total == 0 {
@@ -788,7 +1058,14 @@ fn share(value: Option<u64>, total: u64) -> String {
             .unwrap_or_else(|| "—".into())
     }
 }
-fn table_row(rank: &str, label: &str, value: &str, share: &str, tokens: &str, theme: Theme) -> Div {
+fn table_row(
+    rank: &str,
+    label: &str,
+    value: &str,
+    share: impl IntoElement,
+    tokens: &str,
+    theme: Theme,
+) -> Div {
     div()
         .flex()
         .items_center()
@@ -802,14 +1079,15 @@ fn table_row(rank: &str, label: &str, value: &str, share: &str, tokens: &str, th
                 .text_color(theme.muted)
                 .child(rank.to_owned()),
         )
-        .child(div().w(relative(0.45)).child(label.to_owned()))
+        .child(div().w(relative(0.40)).truncate().child(label.to_owned()))
         .child(div().flex_1().text_right().child(value.to_owned()))
         .child(
             div()
                 .flex_1()
-                .text_right()
+                .flex()
+                .justify_end()
                 .text_color(theme.muted)
-                .child(share.to_owned()),
+                .child(share),
         )
         .child(
             div()
@@ -819,8 +1097,12 @@ fn table_row(rank: &str, label: &str, value: &str, share: &str, tokens: &str, th
                 .child(tokens.to_owned()),
         )
 }
-fn quota(snapshot: &kanto_contracts::providers::quota::SubjectSnapshot, theme: Theme) -> Div {
-    let fresh = now_seconds() < snapshot.fresh_until && now_seconds() >= snapshot.observed_at;
+fn quota_is_fresh(snapshot: &SubjectSnapshot, now: i64) -> bool {
+    (snapshot.observed_at..snapshot.fresh_until).contains(&now)
+}
+
+fn quota(snapshot: &SubjectSnapshot, subject: Option<&str>, theme: Theme) -> Div {
+    let fresh = quota_is_fresh(snapshot, now_seconds());
     let mut body = card(theme)
         .p(px(14.))
         .gap(px(8.))
@@ -844,7 +1126,7 @@ fn quota(snapshot: &kanto_contracts::providers::quota::SubjectSnapshot, theme: T
             format!(
                 "Source {} · Shared allowance: {}",
                 snapshot.source,
-                snapshot.verified_subject.as_deref().unwrap_or("not known")
+                subject.unwrap_or("not known")
             ),
             theme,
         ));
@@ -898,52 +1180,66 @@ fn quota(snapshot: &kanto_contracts::providers::quota::SubjectSnapshot, theme: T
         theme,
     ))
 }
-fn series_color(index: usize) -> gpui::Hsla {
-    gpui::rgb([0x2f8cff, 0xef5e13, 0x12aa82, 0xa98bf0][index % 4]).into()
-}
-fn chart(report: &UsageReport, providers: &[UsageReport], view: View, theme: Theme) -> Div {
-    let basis = report.summary.costs.first();
-    let reports = if providers.is_empty() {
-        vec![report.clone()]
+/// The mock's chart series, one set for each appearance.
+fn series_color(index: usize, theme: Theme) -> gpui::Hsla {
+    let colors = if !super::layout::light(theme) {
+        [0x3987e5, 0x8e6bd8, 0x199e70, 0xd55181]
     } else {
-        providers.to_vec()
+        [0x2a78d6, 0x7a56c9, 0x1baf7a, 0xd8578c]
     };
-    let max = reports
-        .iter()
-        .flat_map(|r| &r.buckets)
-        .filter_map(|b| amount(&b.statistics, view, basis))
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
-    let lines: Vec<Vec<Option<(f32, f32)>>> = reports
+    gpui::rgb(colors[index % 4]).into()
+}
+fn chart(
+    report: &UsageReport,
+    providers: &[UsageReport],
+    colors: &BTreeMap<&str, gpui::Hsla>,
+    view: View,
+    basis: Option<&CostTotal>,
+    theme: Theme,
+) -> Div {
+    let reports = if providers.is_empty() {
+        std::slice::from_ref(report)
+    } else {
+        providers
+    };
+    // The axis tops out at a round number, as the mock's $10, $5, $0.
+    let max = nice_ceiling(
+        reports
+            .iter()
+            .flat_map(|r| &r.buckets)
+            .filter_map(|b| amount(&b.statistics, view, basis))
+            .max()
+            .unwrap_or_default(),
+    );
+    let span = (report.query.until - report.query.from).max(1) as f32;
+    let seconds = report.query.granularity.seconds();
+    let lines: Vec<_> = reports
         .iter()
         .map(|r| {
-            r.buckets
+            let color = r
+                .query
+                .provider_id
+                .as_deref()
+                .and_then(|id| colors.get(id).copied())
+                .unwrap_or_else(|| series_color(0, theme));
+            let points = r
+                .buckets
                 .iter()
-                .map(|b| {
-                    amount(&b.statistics, view, basis).map(|v| {
-                        (
-                            (b.starts_at - report.query.from) as f32
-                                / (report.query.until - report.query.from).max(1) as f32,
-                            v as f32 / max,
-                        )
-                    })
+                .filter_map(|b| {
+                    let value = amount(&b.statistics, view, basis)?;
+                    let x = (b.starts_at.max(report.query.from) - report.query.from) as f32;
+                    Some((b.starts_at, x / span, value as f32 / max.max(1) as f32))
                 })
-                .collect()
+                .collect::<Vec<_>>();
+            (color, points)
         })
         .collect();
     let mut plot = div().relative().h(px(216.)).w_full();
-    for (index, value) in [max, max / 2., 0.].into_iter().enumerate() {
-        let label = if index == 2 {
-            "0".into()
-        } else if view == View::Tokens {
-            compact(value as u64)
-        } else if let Some(cost) = basis {
-            if cost.currency == "USD" {
-                format!("${:.0}", value / 1_000_000.)
-            } else {
-                format!("{:.2} {}", value / 1_000_000., cost.currency)
-            }
+    for (index, value) in [max, max / 2, 0].into_iter().enumerate() {
+        let label = if view == View::Tokens {
+            compact(value)
+        } else if let Some(basis) = basis {
+            axis_money(value, &basis.currency)
         } else {
             "—".into()
         };
@@ -959,9 +1255,9 @@ fn chart(report: &UsageReport, providers: &[UsageReport], view: View, theme: The
                 .gap(px(6.))
                 .child(
                     div()
-                        .w(px(36.))
+                        .w(px(50.))
                         .text_right()
-                        .text_size(px(10.))
+                        .text_size(px(11.5))
                         .text_color(theme.muted)
                         .child(label),
                 )
@@ -971,7 +1267,7 @@ fn chart(report: &UsageReport, providers: &[UsageReport], view: View, theme: The
     plot = plot.child(
         div()
             .absolute()
-            .left(px(42.))
+            .left(px(56.))
             .right(px(10.))
             .top(px(20.))
             .bottom(px(27.))
@@ -979,27 +1275,60 @@ fn chart(report: &UsageReport, providers: &[UsageReport], view: View, theme: The
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        for (index, line) in lines.iter().enumerate() {
-                            let mut path = PathBuilder::stroke(px(1.7));
-                            let mut started = false;
-                            for value in line {
-                                if let Some((x, y)) = value {
-                                    let p = point(
-                                        bounds.left() + bounds.size.width * *x,
-                                        bounds.bottom() - bounds.size.height * *y,
-                                    );
-                                    if started {
-                                        path.line_to(p);
-                                    } else {
-                                        path.move_to(p);
-                                        started = true;
-                                    }
-                                } else {
-                                    started = false;
+                        let at = |x: f32, y: f32| {
+                            point(
+                                bounds.left() + bounds.size.width * x,
+                                bounds.bottom() - bounds.size.height * y,
+                            )
+                        };
+                        for (color, line) in &lines {
+                            // Runs of back-to-back buckets: a gap in the data breaks the line.
+                            let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+                            let mut previous = None;
+                            for &(starts_at, x, y) in line {
+                                if previous != Some(starts_at - seconds) || runs.is_empty() {
+                                    runs.push(Vec::new());
                                 }
+                                if let Some(run) = runs.last_mut() {
+                                    run.push((x, y));
+                                }
+                                previous = Some(starts_at);
                             }
-                            if let Ok(path) = path.build() {
-                                window.paint_path(path, series_color(index));
+                            for run in &runs {
+                                let (Some(&(first, _)), Some(&(last, _))) =
+                                    (run.first(), run.last())
+                                else {
+                                    continue;
+                                };
+                                if run.len() == 1 {
+                                    let p = at(run[0].0, run[0].1);
+                                    let mark = gpui::Bounds::new(
+                                        point(p.x - px(2.), p.y - px(2.)),
+                                        gpui::size(px(4.), px(4.)),
+                                    );
+                                    window
+                                        .paint_quad(gpui::fill(mark, *color).corner_radii(px(2.)));
+                                    continue;
+                                }
+                                // The area under the line, faint, as the mock.
+                                let mut area = PathBuilder::fill();
+                                area.move_to(at(first, 0.));
+                                for &(x, y) in run {
+                                    area.line_to(at(x, y));
+                                }
+                                area.line_to(at(last, 0.));
+                                area.close();
+                                if let Ok(area) = area.build() {
+                                    window.paint_path(area, color.opacity(0.05));
+                                }
+                                let mut stroke = PathBuilder::stroke(px(1.5));
+                                stroke.move_to(at(run[0].0, run[0].1));
+                                for &(x, y) in &run[1..] {
+                                    stroke.line_to(at(x, y));
+                                }
+                                if let Ok(stroke) = stroke.build() {
+                                    window.paint_path(stroke, *color);
+                                }
                             }
                         }
                     },
@@ -1021,32 +1350,63 @@ fn chart(report: &UsageReport, providers: &[UsageReport], view: View, theme: The
     plot.child(
         div()
             .absolute()
-            .left(px(42.))
+            .left(px(56.))
             .right(px(10.))
             .bottom(px(0.))
             .flex()
             .justify_between()
-            .text_size(px(10.))
+            .text_size(px(11.5))
             .text_color(theme.muted)
-            .child(date_label(report.query.from))
-            .child(date_label(report.query.until)),
+            // The mock's three dates: the start, the middle and the end.
+            .child(bucket_label(report.query.from, report.query.granularity))
+            .child(bucket_label(
+                report.query.from + (report.query.until - report.query.from) / 2,
+                report.query.granularity,
+            ))
+            .child(bucket_label(report.query.until, report.query.granularity)),
     )
 }
+/// The smallest 1, 2 or 5 times a power of ten at or above `value`.
+fn nice_ceiling(value: u64) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    let mut step = 1_u64;
+    loop {
+        for factor in [1, 2, 5] {
+            let top = step.saturating_mul(factor);
+            if top >= value || top == u64::MAX {
+                return top;
+            }
+        }
+        step = step.saturating_mul(10);
+    }
+}
+/// An axis amount: whole dollars as $10, smaller ones to the cent; another currency keeps its
+/// code.
+fn axis_money(millionths: u64, currency: &str) -> String {
+    if !currency.eq_ignore_ascii_case("USD") {
+        return format!("{} {currency}", money_amount(millionths));
+    }
+    if millionths % 1_000_000 == 0 {
+        format!("${}", millionths / 1_000_000)
+    } else {
+        crate::dashboard::usage::money(millionths)
+    }
+}
+fn bucket_label(seconds: i64, granularity: Granularity) -> String {
+    let date = date_label(seconds);
+    match granularity {
+        Granularity::Hour => {
+            let hour = seconds.div_euclid(3600).rem_euclid(24);
+            format!("{date} {hour:02}:00 UTC")
+        }
+        Granularity::Day => date,
+    }
+}
 fn date_label(seconds: i64) -> String {
-    // Gregorian civil date from Unix days, independent of the host's locale/time zone.
-    let z = seconds.div_euclid(86400) + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    format!(
-        "{} {day}",
-        ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
-            [(month - 1) as usize]
-    )
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .map_or_else(|| "—".into(), |time| time.format("%b %-d").to_string())
 }
 fn query_for(days: u32, now: i64) -> UsageQuery {
     UsageQuery {
@@ -1082,6 +1442,23 @@ fn now_seconds() -> i64 {
 mod tests {
     use super::*;
     #[test]
+    fn cost_parts_read_in_the_mock_order_and_saved_is_its_own_total() {
+        let mut parts = CostPartTotals::default();
+        assert_eq!(estimate(&parts.saved), "—");
+        let priced = |value| Measurement {
+            value: Some(value),
+            reported: 1,
+            attempts: 1,
+        };
+        parts.input = priced(71_510_000);
+        parts.output = priced(49_530_000);
+        parts.saved = priced(425_950_000);
+        assert_eq!(estimate(&parts.saved), "$425.95");
+        let labels: Vec<_> = cost_parts(&parts).iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels, ["Input", "Cache read", "Cache write", "Output"]);
+        assert_eq!(cost_parts(&parts)[2].1, 0);
+    }
+    #[test]
     fn unknown_is_not_zero_and_cost_bases_are_not_combined() {
         let mut stats = Statistics::default();
         assert_eq!(tokens(&stats.total_tokens), "—");
@@ -1102,8 +1479,37 @@ mod tests {
             },
         ];
         assert_eq!(amount(&stats, View::Cost, Some(&billed)), Some(12));
-        assert_eq!(date_label(0), "JAN 1");
+        assert_eq!(date_label(0), "Jan 1");
         assert_eq!(query_for(90, 10000000).from, 2224000);
+        assert_eq!(nice_ceiling(0), 0);
+        assert_eq!(nice_ceiling(7), 10);
+        assert_eq!(nice_ceiling(9_800_000), 10_000_000);
+        assert_eq!(nice_ceiling(31_200), 50_000);
+        assert_eq!(axis_money(10_000_000, "USD"), "$10");
+        assert_eq!(axis_money(25_000, "USD"), "$0.03");
+    }
+    #[test]
+    fn costs_read_as_money_not_as_fields() {
+        let usd = CostTotal {
+            currency: "USD".into(),
+            basis: CostBasis::ProviderBilled,
+            millionths: 194_700_000,
+            reported: 24,
+            attempts: 24,
+        };
+        assert_eq!(cost_text(&usd), "$194.70");
+        let partial = CostTotal {
+            reported: 3,
+            attempts: 4,
+            ..usd.clone()
+        };
+        assert_eq!(cost_text(&partial), "$194.70");
+        let euro = CostTotal {
+            currency: "EUR".into(),
+            millionths: 2_500_000,
+            ..usd
+        };
+        assert_eq!(cost_text(&euro), "2.5 EUR");
     }
     #[gpui::test]
     fn empty_dashboard_keeps_chart_totals_and_breakdown(cx: &mut gpui::TestAppContext) {

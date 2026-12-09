@@ -2,18 +2,15 @@
 //! syntax colours, and runs the language servers the user chose. This module tracks the runtime's
 //! copy of each document and the one call in flight for it, and it sends the calls the view needs.
 //! Calls go one at a time per file, so the document version the runtime checks is always the one
-//! it last answered with.
+//! it last answered with, except during cleanup after an unconfirmed change.
 
 use super::{text_area::byte_at, EditorTab, FileState};
 use crate::net;
 use gpui::{Context, MouseMoveEvent};
 use kanto_client::{
-    configuration::ConfigurationConnection, connection::ClientError, native::NativeConnection,
-    projects::language::LanguageConnection,
+    connection::ClientError, native::NativeConnection, projects::language::LanguageConnection,
 };
-use kanto_contracts::configuration::LanguageServerChoice;
 use kanto_contracts::projects::editor::FileTarget;
-use kanto_contracts::projects::language::TrustedServerView;
 use kanto_contracts::projects::language::{
     ByteRange, CancelLanguageRequest, ChangeDocument, CompletionItem, DocumentOpened,
     DocumentVersion, LanguageDiagnostic, LanguageOperation, LanguageReply, LanguageRequest,
@@ -26,12 +23,9 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-/// The language server the user chose for a language, and whether it reports diagnostics.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Gate {
-    pub server_id: String,
-    pub diagnostics: bool,
-}
+/// Notifies open editors after a saved language choice or registration changes.
+pub(crate) struct LanguageSettingsChanged(pub String);
+impl gpui::Global for LanguageSettingsChanged {}
 
 /// What a call is for. Its answer applies only while that kind of answer is still wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,17 +75,19 @@ pub struct Completion {
 /// What the runtime holds for one open file, and what the view shows from it.
 #[derive(Default)]
 pub struct Language {
-    /// The language server the user chose. None when language services are off for the file.
-    pub gate: Option<Gate>,
     /// The runtime's document, once it is open.
     pub document: Option<DocumentVersion>,
+    /// A submitted revision that may have reached the runtime without a reply.
+    uncertain_change: Option<u64>,
     /// The text the runtime holds. A change is the difference from it.
     pub sent: String,
     /// The buffer revision the runtime holds. A later revision needs a change call.
     pub synced: u64,
-    /// The range the highlights were queried for, once a query has been answered.
-    pub highlighted: Option<ByteRange>,
+    /// The range covered by the last successful syntax query.
+    highlighted: Option<ByteRange>,
+    /// A failed query is not repeated for the same range.
     pub highlights: Vec<SyntaxSpan>,
+    syntax_failure: Option<(u64, ByteRange, u8)>,
     pub diagnostics: Vec<LanguageDiagnostic>,
     pub hover: Option<Hover>,
     pub completion: Option<Completion>,
@@ -106,6 +102,9 @@ pub struct Language {
     pub retried: bool,
     /// Set after a change, so the diagnostics are asked for again.
     pub diagnostics_due: bool,
+    diagnostics_attempts: u8,
+    diagnostics_wait: Option<gpui::Task<()>>,
+    diagnostics_retry_ready: bool,
     /// Set when the document could not be opened or kept in step. The file stays plain.
     pub broken: bool,
     /// Set when the tab closed while a change or an open was in flight. The document closes once
@@ -219,51 +218,12 @@ pub(super) fn new_epoch() -> String {
     )
 }
 
-/// The language server the user chose for `language`, when the registry lists it for that language.
-async fn resolve_gate(connection: &NativeConnection, language: &str) -> Option<Gate> {
-    use super::explorer::retry_read;
-
-    let configuration = retry_read(|| connection.load_configuration()).await.ok()?;
-    let choice = configuration
-        .preferences
-        .editor
-        .language_servers
-        .iter()
-        .find(|choice| choice.language == language && choice.server_id.is_some())?;
-    retry_read(|| async {
-        let servers = connection
-            .trusted_language_servers()
-            .await
-            .map_err(|_| ())?;
-        gate_for(Some(choice), language, &servers).map_err(|_| ())
-    })
-    .await
-    .ok()
-}
-
-/// The gate for `language`, given the user's choice for it and the registered servers.
-fn gate_for(
-    choice: Option<&LanguageServerChoice>,
-    language: &str,
-    servers: &[TrustedServerView],
-) -> Result<Gate, String> {
-    let off = format!(
-        "Language services are off for {language}. Choose a language server for it in Editor & terminal settings."
-    );
-    let choice = choice.ok_or_else(|| off.clone())?;
-    let server_id = choice.server_id.clone().ok_or(off)?;
-    if !servers
-        .iter()
-        .any(|server| server.id == server_id && server.language_id == language)
-    {
-        return Err(format!(
-            "{server_id} is not registered on this computer. Open Editor & terminal settings to register it."
-        ));
+fn unavailable_notice(call: Call) -> Option<&'static str> {
+    match call {
+        Call::Definition => Some("Couldn't find the definition."),
+        Call::Completion => Some("Completions are unavailable."),
+        _ => None,
     }
-    Ok(Gate {
-        server_id,
-        diagnostics: choice.diagnostics,
-    })
 }
 
 /// The byte an operation asks about, when it asks about one.
@@ -335,15 +295,9 @@ impl EditorTab {
         self.languages.get(&number)
     }
 
-    fn active_number(&self) -> Option<u64> {
+    pub(super) fn active_number(&self) -> Option<u64> {
         let index = self.files.active()?;
         self.files.number(index)
-    }
-
-    /// The path of the open file that is showing.
-    fn active_path(&self) -> Option<String> {
-        let index = self.files.active()?;
-        self.files.get(index).map(|(key, _)| key.path.clone())
     }
 
     /// The caret: the byte the primary selection ends at.
@@ -379,7 +333,7 @@ impl EditorTab {
         )
     }
 
-    /// Open the file's document in the runtime, with the language server the user chose for it.
+    /// Open the file's document in the runtime.
     pub(super) fn start_language(&mut self, number: u64, cx: &mut Context<Self>) {
         let Some(index) = self.files.index_of(number) else {
             return;
@@ -393,8 +347,8 @@ impl EditorTab {
         let id = self.request_id();
         let request = OpenDocument {
             scope: self.language_scope(),
-            path: path.clone(),
             language: language_id(&path).to_owned(),
+            path,
             revision,
             content: content.clone(),
         };
@@ -406,18 +360,31 @@ impl EditorTab {
             at: 0,
         });
         let connection = self.session.connection.clone();
-        net::run(
-            cx,
-            async move {
-                let gate = resolve_gate(&connection, language_id(&path)).await;
-                let opened = connection
-                    .open_language_document(request)
-                    .await
-                    .map_err(|_| "Couldn't open the file for language services.".to_owned())?;
-                Ok((gate, opened))
-            },
-            move |tab, result, cx| tab.open_done(number, id, content, revision, result, cx),
-        );
+        let pending = net::spawn(cx, async move {
+            connection
+                .open_language_document(request)
+                .await
+                .map_err(|_| "Couldn't open the file for language services.".to_owned())
+        });
+        let connection = self.session.connection.clone();
+        let runtime = cx.global::<net::Runtime>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let document = result.as_ref().ok().map(|opened| opened.document.clone());
+            if this
+                .update(cx, |tab, cx| {
+                    tab.open_done(number, id, content, revision, result, cx)
+                })
+                .is_err()
+            {
+                if let Some(document) = document {
+                    runtime.spawn(async move {
+                        let _ = connection.close_language_document(document).await;
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn open_done(
@@ -426,7 +393,7 @@ impl EditorTab {
         id: String,
         content: String,
         revision: u64,
-        result: Result<(Option<Gate>, DocumentOpened), String>,
+        result: Result<DocumentOpened, String>,
         cx: &mut Context<Self>,
     ) {
         let Some(language) = self.languages.get_mut(&number) else {
@@ -437,8 +404,7 @@ impl EditorTab {
         }
         language.in_flight = None;
         match result {
-            Ok((gate, opened)) => {
-                language.gate = gate;
+            Ok(opened) => {
                 language.document = Some(opened.document);
                 language.sent = content;
                 language.synced = revision;
@@ -457,6 +423,19 @@ impl EditorTab {
     /// runtime's copy level with the buffer, then the one-shot request waiting, then the syntax for
     /// the view, then the diagnostics.
     pub(super) fn drive(&mut self, cx: &mut Context<Self>) {
+        self.drive_language(false, cx);
+    }
+
+    pub(super) fn drive_rendered_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self
+            .active_language()
+            .is_some_and(|language| language.diagnostics_due || language.diagnostics_retry_ready)
+        {
+            self.drive_language(true, cx);
+        }
+    }
+
+    fn drive_language(&mut self, rendered: bool, cx: &mut Context<Self>) {
         // A change that alters no text only moves the revision on. The loop asks again after it.
         for _ in 0..3 {
             let Some(index) = self.files.active() else {
@@ -492,21 +471,24 @@ impl EditorTab {
                 self.send_lsp(number, call, operation, revision, cx);
                 return;
             }
-            if language.highlighted != Some(visible) {
+            if language.syntax_failure != Some((revision, visible, 2))
+                && !language
+                    .highlighted
+                    .is_some_and(|range| range.start <= visible.start && visible.end <= range.end)
+            {
                 self.send_syntax(number, revision, visible, cx);
                 return;
             }
-            if language.diagnostics_due {
+            if language.diagnostics_due || (rendered && language.diagnostics_retry_ready) {
                 language.diagnostics_due = false;
-                if language.gate.as_ref().is_some_and(|gate| gate.diagnostics) {
-                    self.send_lsp(
-                        number,
-                        Call::Diagnostics,
-                        LanguageOperation::Diagnostics,
-                        revision,
-                        cx,
-                    );
-                }
+                language.diagnostics_retry_ready = false;
+                self.send_lsp(
+                    number,
+                    Call::Diagnostics,
+                    LanguageOperation::Diagnostics,
+                    revision,
+                    cx,
+                );
             }
             return;
         }
@@ -534,21 +516,32 @@ impl EditorTab {
             at: 0,
         });
         let request = ChangeDocument {
-            document,
+            document: document.clone(),
             next_revision: revision,
             edits: vec![edit],
         };
         let connection = self.session.connection.clone();
-        net::run(
-            cx,
-            async move {
-                connection
-                    .change_language_document(request)
-                    .await
-                    .map_err(|_| "Language services lost track of the file.".to_owned())
-            },
-            move |tab, result, cx| tab.change_done(number, id, text, revision, result, cx),
-        );
+        let pending = net::spawn(cx, async move {
+            connection.change_language_document(request).await
+        });
+        let connection = self.session.connection.clone();
+        let runtime = cx.global::<net::Runtime>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let (document, uncertain_change) = match &result {
+                Ok(version) => (version.clone(), None),
+                Err(error) => (document, (!error.definitely_rejected()).then_some(revision)),
+            };
+            if this
+                .update(cx, |tab, cx| {
+                    tab.change_done(number, id, text, revision, result, cx)
+                })
+                .is_err()
+            {
+                runtime.spawn(close_document(connection, document, uncertain_change));
+            }
+        })
+        .detach();
     }
 
     fn change_done(
@@ -557,7 +550,7 @@ impl EditorTab {
         id: String,
         text: String,
         revision: u64,
-        result: Result<DocumentVersion, String>,
+        result: Result<DocumentVersion, ClientError>,
         cx: &mut Context<Self>,
     ) {
         let Some(language) = self.languages.get_mut(&number) else {
@@ -573,10 +566,17 @@ impl EditorTab {
                 language.sent = text;
                 language.synced = revision;
                 language.diagnostics_due = true;
+                language.diagnostics_attempts = 0;
+                language.diagnostics_wait = None;
+                language.diagnostics_retry_ready = false;
+                language.diagnostics.clear();
                 // The highlights were for the text before this change.
                 language.highlighted = None;
             }
-            Err(_) => language.broken = true,
+            Err(error) => {
+                language.uncertain_change = (!error.definitely_rejected()).then_some(revision);
+                language.broken = true;
+            }
         }
         if self.finish_closing(number, cx) {
             return;
@@ -615,7 +615,7 @@ impl EditorTab {
                     .await
                     .map_err(|_| "Syntax colours are unavailable for this file.".to_owned())
             },
-            move |tab, result, cx| tab.syntax_done(number, id, range, result, cx),
+            move |tab, result, cx| tab.syntax_done(number, id, revision, range, result, cx),
         );
     }
 
@@ -623,10 +623,15 @@ impl EditorTab {
         &mut self,
         number: u64,
         id: String,
+        revision: u64,
         range: ByteRange,
         result: Result<SyntaxView, String>,
         cx: &mut Context<Self>,
     ) {
+        let current = self.active_number() == Some(number)
+            && self.active_buffer().is_some_and(|buffer| {
+                buffer.revision() == revision && visible_range(buffer, self.rows()) == range
+            });
         let Some(language) = self.languages.get_mut(&number) else {
             return;
         };
@@ -634,10 +639,27 @@ impl EditorTab {
             return;
         }
         language.in_flight = None;
-        // The range is kept even when the query failed, so it is not asked again until the view moves.
-        language.highlighted = Some(range);
-        if let Ok(view) = result {
-            language.highlights = view.highlights;
+        if current {
+            match result {
+                Ok(view)
+                    if language.document.as_ref() == Some(&view.document)
+                        && view.queried_range == range =>
+                {
+                    language.highlighted = Some(range);
+                    language.highlights = view.highlights;
+                    language.syntax_failure = None;
+                }
+                _ => {
+                    language.highlighted = None;
+                    language.highlights.clear();
+                    let attempts = if language.syntax_failure == Some((revision, range, 1)) {
+                        2
+                    } else {
+                        1
+                    };
+                    language.syntax_failure = Some((revision, range, attempts));
+                }
+            }
         }
         cx.notify();
         self.drive(cx);
@@ -657,8 +679,7 @@ impl EditorTab {
         let Some(language) = self.languages.get_mut(&number) else {
             return;
         };
-        let (Some(document), Some(gate)) = (language.document.clone(), language.gate.clone())
-        else {
+        let Some(document) = language.document.clone() else {
             return;
         };
         let flight = InFlight {
@@ -670,7 +691,8 @@ impl EditorTab {
         language.in_flight = Some(flight.clone());
         let request = LanguageRequest {
             document,
-            server_id: gate.server_id,
+            // The runtime resolves the current saved choice, including disabled settings.
+            server_id: String::new(),
             request_id: id,
             operation,
         };
@@ -700,6 +722,7 @@ impl EditorTab {
             at,
         } = flight;
         let current = self.buffer_revision(number);
+        let hover_current = self.active_number() == Some(number) && self.hover_target == Some(at);
         let Some(language) = self.languages.get_mut(&number) else {
             return;
         };
@@ -707,17 +730,25 @@ impl EditorTab {
             return;
         }
         language.in_flight = None;
-        let mut definition_refused = false;
+        let mut notice = None;
         let mut definitions = None;
         let mut retry_diagnostics = false;
         let mut retry_one_shot = false;
         match result {
-            Ok(reply) if reply.request_id == id && current == Some(revision) => {
+            Ok(reply)
+                if reply.request_id == id
+                    && language.document.as_ref() == Some(&reply.document)
+                    && current == Some(revision) =>
+            {
                 match (call, reply.result) {
-                    (Call::Hover, LanguageResult::Hover { contents, .. }) => {
+                    (Call::Hover, LanguageResult::Hover { contents, .. }) if hover_current => {
                         language.hover = (!contents.is_empty()).then_some(Hover { at, contents });
                     }
                     (Call::Completion, LanguageResult::Completion { items, .. }) => {
+                        if items.is_empty() {
+                            notice = Some("No completions found.");
+                        }
+                        self.completion_scroll.scroll_to_top_of_item(0);
                         language.completion = (!items.is_empty()).then_some(Completion {
                             at,
                             items,
@@ -730,36 +761,43 @@ impl EditorTab {
                     (Call::Diagnostics, LanguageResult::Diagnostics { items, .. }) => {
                         language.diagnostics = items;
                     }
-                    (_, LanguageResult::Unavailable { .. }) if call.is_one_shot() => {
+                    (_, LanguageResult::Pending { .. }) if call.is_one_shot() => {
                         retry_one_shot = language.schedule_retry(call, at, revision);
+                        if !retry_one_shot {
+                            notice = unavailable_notice(call);
+                        }
                     }
-                    // The server is still starting or analyzing; its answer improves, so ask again.
-                    (Call::Diagnostics, LanguageResult::Unavailable { .. }) => {
+                    (Call::Diagnostics, LanguageResult::Pending { .. }) => {
                         retry_diagnostics = true;
+                    }
+                    (Call::Diagnostics, LanguageResult::Unavailable { .. }) => {
+                        language.diagnostics.clear();
+                    }
+                    (_, LanguageResult::Unavailable { .. }) => {
+                        notice = unavailable_notice(call);
                     }
                     _ => {}
                 }
             }
             // The text changed while the call was out, so its positions no longer hold.
-            Ok(_) => language.diagnostics_due = call == Call::Diagnostics,
+            Ok(_) => {}
             Err(error) if current == Some(revision) => {
                 if error.definitely_rejected() {
-                    definition_refused = call == Call::Definition;
+                    notice = unavailable_notice(call);
                 } else if call.is_one_shot() {
                     retry_one_shot = language.schedule_retry(call, at, revision);
+                    if !retry_one_shot {
+                        notice = unavailable_notice(call);
+                    }
                 } else if call == Call::Diagnostics {
                     retry_diagnostics = true;
                 }
             }
             Err(_) => language.diagnostics_due |= call == Call::Diagnostics,
         }
-        let active = self
-            .files
-            .active()
-            .and_then(|index| self.files.number(index));
-        if active == Some(number) {
-            if definition_refused {
-                self.notice = Some("Couldn't find the definition. Try again.".to_owned());
+        if self.active_number() == Some(number) {
+            if let Some(notice) = notice {
+                crate::toast::show(notice, cx);
             }
             if let Some(locations) = definitions {
                 self.go_to(locations, cx);
@@ -775,23 +813,54 @@ impl EditorTab {
         cx.notify();
     }
 
-    /// Asks for the diagnostics again shortly. A server that is still starting answers unavailable, and
-    /// its answers improve as it analyzes the project.
+    /// Retry a temporary diagnostics failure only a few times, and only from a rendered editor.
     fn retry_diagnostics_later(&mut self, number: u64, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_secs(1))
-                .await;
+        let Some(language) = self.languages.get_mut(&number) else {
+            return;
+        };
+        if language.diagnostics_due
+            || language.diagnostics_retry_ready
+            || language.diagnostics_attempts >= 3
+        {
+            return;
+        }
+        let delay = std::time::Duration::from_secs(1 << language.diagnostics_attempts);
+        language.diagnostics_attempts += 1;
+        language.diagnostics_wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
             this.update(cx, |tab, cx| {
                 if let Some(language) = tab.languages.get_mut(&number) {
-                    language.diagnostics_due = true;
+                    language.diagnostics_retry_ready = true;
+                    cx.notify();
                 }
-                tab.drive(cx);
-                cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
+    }
+
+    pub(super) fn language_settings_changed(&mut self, cx: &mut Context<Self>) {
+        if cx.global::<LanguageSettingsChanged>().0 != self.session.runtime_id {
+            return;
+        }
+        let mut stale = Vec::new();
+        for (&number, language) in &mut self.languages {
+            language.diagnostics_due = true;
+            language.diagnostics_attempts = 0;
+            language.diagnostics_wait = None;
+            language.diagnostics_retry_ready = false;
+            language.diagnostics.clear();
+            if let Some(flight) = language
+                .in_flight
+                .take_if(|flight| flight.call == Call::Diagnostics)
+            {
+                stale.push((number, flight.id));
+            }
+        }
+        for (number, id) in stale {
+            self.cancel_call(number, id, cx);
+        }
+        self.dismiss_popups(cx);
+        cx.notify();
     }
 
     /// Asks a hover or go-to once more, a second after the server answered that it was still
@@ -840,14 +909,14 @@ impl EditorTab {
         let Some(language) = self.languages.get_mut(&number) else {
             return;
         };
-        if language.gate.is_none() || language.broken {
+        if language.broken {
+            if let Some(notice) = unavailable_notice(call) {
+                crate::toast::show(notice, cx);
+            }
             return;
         }
         if call == Call::Hover && language.user_asked_for_one_shot() {
             return;
-        }
-        if call == Call::Definition {
-            self.notice = None;
         }
         match call {
             Call::Hover => language.hover = None,
@@ -905,11 +974,7 @@ impl EditorTab {
             language.closing = true;
             return;
         }
-        if let Some(language) = self.languages.remove(&number) {
-            if let Some(document) = language.document {
-                self.send_close(document, cx);
-            }
-        }
+        self.close_file_document(number, cx);
     }
 
     /// The file closed while a change or an open was out. Once that call answers, its state goes and
@@ -922,37 +987,65 @@ impl EditorTab {
         {
             return false;
         }
-        if let Some(language) = self.languages.remove(&number) {
-            if let Some(document) = language.document {
-                self.send_close(document, cx);
-            }
-        }
+        self.close_file_document(number, cx);
         true
     }
 
-    /// Close a document in the runtime. Nothing waits for the answer.
-    fn send_close(&mut self, document: DocumentVersion, cx: &mut Context<Self>) {
-        let connection = self.session.connection.clone();
-        net::run(
-            cx,
-            async move {
-                connection
-                    .close_language_document(document)
-                    .await
-                    .map_err(|_| "The document could not be closed.".to_owned())
-            },
-            |_, _, _| {},
-        );
+    pub(super) fn close_documents_on_release(&mut self, cx: &mut gpui::App) {
+        let runtime = cx.global::<net::Runtime>().0.clone();
+        for (_, language) in self.languages.drain() {
+            // The open/change task closes the document if this editor is gone.
+            if matches!(
+                language.in_flight.as_ref().map(|flight| flight.call),
+                Some(Call::Open | Call::Change)
+            ) {
+                continue;
+            }
+            if let Some(document) = language.document {
+                runtime.spawn(close_document(
+                    self.session.connection.clone(),
+                    document,
+                    language.uncertain_change,
+                ));
+            }
+        }
+    }
+
+    /// Close the removed file's document in the runtime. Nothing waits for the answer.
+    fn close_file_document(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(language) = self.languages.remove(&number) else {
+            return;
+        };
+        if let Some(document) = language.document {
+            cx.global::<net::Runtime>().0.spawn(close_document(
+                self.session.connection.clone(),
+                document,
+                language.uncertain_change,
+            ));
+        }
     }
 
     /// Drop the popups after a change to the text, and cancel a request they were waiting for.
     pub(super) fn language_edited(&mut self, cx: &mut Context<Self>) {
+        if let Some(number) = self.active_number() {
+            let revision = self.buffer_revision(number);
+            if let Some(language) = self.languages.get_mut(&number) {
+                if revision != Some(language.synced) {
+                    language.highlighted = None;
+                    language.highlights.clear();
+                    language.syntax_failure = None;
+                }
+            }
+        }
         self.dismiss_popups(cx);
         self.drive(cx);
     }
 
     /// Close the hover and completion popups, and cancel a request that was still out for them.
     pub(super) fn dismiss_popups(&mut self, cx: &mut Context<Self>) {
+        self.hover_target = None;
+        self.hover_anchor = None;
+        self.hover_wait = None;
         let Some(number) = self.active_number() else {
             return;
         };
@@ -966,39 +1059,61 @@ impl EditorTab {
         cx.notify();
     }
 
-    /// The pointer rests over text: ask for the hover there, and show it by the pointer.
+    pub(super) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        self.hover_wait = None;
+        self.hover_target = None;
+        self.hover_anchor = None;
+        let Some(number) = self.active_number() else {
+            return;
+        };
+        let Some(language) = self.languages.get_mut(&number) else {
+            return;
+        };
+        let shown = language.hover.take().is_some();
+        language.queued.take_if(|(call, _, _)| *call == Call::Hover);
+        language.retry.take_if(|(call, _, _)| *call == Call::Hover);
+        if let Some(flight) = language
+            .in_flight
+            .take_if(|flight| flight.call == Call::Hover)
+        {
+            self.cancel_call(number, flight.id, cx);
+            self.drive(cx);
+        }
+        if shown {
+            cx.notify();
+        }
+    }
+
+    /// Wait for the pointer to settle before asking for its hover.
     pub(super) fn hover_text(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if event.pressed_button.is_some() {
             return;
         }
-        let Some(geometry) = self.geometry.get() else {
-            return;
-        };
-        let Some(buffer) = self.active_buffer() else {
+        let (Some(geometry), Some(buffer)) = (self.geometry.get(), self.active_buffer()) else {
             return;
         };
         let at = byte_at(buffer, geometry, event.position);
-        let Some(language) = self.active_language() else {
-            return;
-        };
-        let shown = language.hover.as_ref().is_some_and(|hover| hover.at == at);
-        let asked = language
-            .in_flight
-            .as_ref()
-            .is_some_and(|flight| flight.call == Call::Hover && flight.at == at);
-        let retrying = language
-            .retry
-            .as_ref()
-            .is_some_and(|(call, operation, _)| *call == Call::Hover && offset_of(operation) == at);
-        if shown || asked || retrying {
+        if self.hover_target == Some(at) {
             return;
         }
+        self.clear_hover(cx);
+        self.hover_target = Some(at);
         self.hover_anchor = Some(event.position);
-        self.request_one_shot(
-            Call::Hover,
-            LanguageOperation::Hover { offset: at as u32 },
-            cx,
-        );
+        self.hover_wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            this.update(cx, |tab, cx| {
+                if tab.hover_target == Some(at) {
+                    tab.request_one_shot(
+                        Call::Hover,
+                        LanguageOperation::Hover { offset: at as u32 },
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        }));
     }
 
     /// Ctrl+Space: the completions at the caret.
@@ -1044,39 +1159,52 @@ impl EditorTab {
             .valid()
         });
         let Some(place) = inside else {
-            self.notice = Some(if found {
-                "The definition is outside this project.".to_owned()
-            } else {
-                "No definition found.".to_owned()
-            });
+            crate::toast::show(
+                if found {
+                    "The definition is outside this project."
+                } else {
+                    "No definition found."
+                },
+                cx,
+            );
             return;
         };
-        if self.active_path().as_deref() == Some(place.path.as_str()) {
+        if self.active_file_path().as_deref() == Some(place.path.as_str()) {
             let Some(buffer) = self.active_buffer() else {
                 return;
             };
             let at = place_offset(buffer, place.line, place.column.unwrap_or(1));
             self.apply(move |buffer| buffer.select(vec![Selection::caret(at)]), cx);
         } else {
-            self.pending_reveal = Some((place.path.clone(), place.line, place.column.unwrap_or(1)));
             self.open_path(place.path, cx);
+            if let Some(number) = self.active_number() {
+                self.pending_reveals
+                    .insert(number, (place.line, place.column.unwrap_or(1)));
+                if self.active_buffer().is_some() {
+                    self.apply_pending_reveal(number, cx);
+                }
+            }
         }
     }
 
-    /// Place the caret where a definition sent the user, once that file is open and loaded.
-    pub(super) fn apply_pending_reveal(&mut self, cx: &mut Context<Self>) {
-        let Some((path, line, column)) = self.pending_reveal.clone() else {
+    /// Apply the jump to the open that requested it, even if another tab is now active.
+    pub(super) fn apply_pending_reveal(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some((line, column)) = self.pending_reveals.remove(&number) else {
             return;
         };
-        if self.active_path().as_deref() != Some(path.as_str()) {
-            return;
+        if self.active_number() == Some(number) {
+            if let Some(buffer) = self.active_buffer() {
+                let at = place_offset(buffer, line, column);
+                self.apply(|buffer| buffer.select(vec![Selection::caret(at)]), cx);
+            }
+        } else if let Some(index) = self.files.index_of(number) {
+            if let Some(FileState::Ready(buffer)) = self.files.get_mut(index) {
+                let at = place_offset(buffer, line, column);
+                if buffer.select(vec![Selection::caret(at)]).is_ok() {
+                    buffer.reveal_primary();
+                }
+            }
         }
-        let Some(buffer) = self.active_buffer() else {
-            return;
-        };
-        let at = place_offset(buffer, line, column);
-        self.pending_reveal = None;
-        self.apply(move |buffer| buffer.select(vec![Selection::caret(at)]), cx);
     }
 
     /// Whether the completion list is open for the active file.
@@ -1089,6 +1217,9 @@ impl EditorTab {
         if let Some(number) = self.active_number() {
             if let Some(language) = self.languages.get_mut(&number) {
                 language.move_completion(delta);
+                if let Some(completion) = &language.completion {
+                    self.completion_scroll.scroll_to_item(completion.selected);
+                }
             }
         }
         cx.notify();
@@ -1130,19 +1261,9 @@ impl EditorTab {
         };
         match replacement {
             Some((range, text)) => {
-                self.apply(
-                    move |buffer| {
-                        buffer.select(vec![Selection {
-                            anchor: range.start,
-                            head: range.end,
-                        }])?;
-                        let revision = buffer.revision();
-                        buffer.insert(revision, &text)
-                    },
-                    cx,
-                );
+                self.apply(move |buffer| buffer.replace_range(range, &text), cx);
             }
-            None => self.notice = Some("This completion cannot be inserted.".to_owned()),
+            None => crate::toast::show("This completion cannot be inserted.", cx),
         }
         cx.notify();
     }
@@ -1159,6 +1280,24 @@ impl EditorTab {
             }
         }
         self.accept_completion(cx);
+    }
+}
+
+async fn close_document(
+    connection: NativeConnection,
+    document: DocumentVersion,
+    uncertain_change: Option<u64>,
+) {
+    // Closing the acknowledged revision prevents a late change from applying.
+    // If the change already applied, only the submitted revision can close it.
+    let submitted = uncertain_change.map(|revision| DocumentVersion {
+        revision,
+        ..document.clone()
+    });
+    if connection.close_language_document(document).await.is_err() {
+        if let Some(submitted) = submitted {
+            let _ = connection.close_language_document(submitted).await;
+        }
     }
 }
 
@@ -1193,6 +1332,8 @@ mod tests {
             let mut language = Language::default();
             assert!(language.schedule_retry(Call::Hover, 0, revision));
             language.retry = None;
+            language.synced = revision;
+            language.document = Some(document.clone());
             language.in_flight = Some(flight.clone());
             tab.languages.insert(number, language);
 
@@ -1202,19 +1343,19 @@ mod tests {
                 Ok(LanguageReply {
                     document,
                     request_id: flight.id,
-                    result: LanguageResult::Unavailable {
+                    result: LanguageResult::Pending {
                         reason: "private detail".into(),
                     },
                 }),
                 cx,
             );
             assert!(tab.languages[&number].retry.is_none());
-            assert!(tab.notice.is_none());
+            assert!(crate::toast::shown(cx).is_none());
         });
     }
 
     #[gpui::test]
-    fn refused_definition_shows_one_plain_line_without_changing_text(
+    fn refused_definition_says_so_in_the_toast_without_changing_text(
         cx: &mut gpui::TestAppContext,
     ) {
         super::super::tests::with_editor_file(cx, |tab, cx| {
@@ -1230,8 +1371,8 @@ mod tests {
 
             tab.lsp_done(number, flight, Err(ClientError::Forbidden), cx);
             assert_eq!(
-                tab.notice.as_deref(),
-                Some("Couldn't find the definition. Try again.")
+                crate::toast::shown(cx).as_deref(),
+                Some("Couldn't find the definition.")
             );
             assert_eq!(tab.active_buffer().unwrap().source(), "draft");
         });
@@ -1342,64 +1483,6 @@ mod tests {
             offset: 12,
         };
         assert_eq!(offset_of(&locate), 12);
-    }
-
-    fn choice(language: &str, server: Option<&str>, diagnostics: bool) -> LanguageServerChoice {
-        LanguageServerChoice {
-            language: language.to_owned(),
-            server_id: server.map(str::to_owned),
-            formatting: false,
-            diagnostics,
-        }
-    }
-
-    fn registered(id: &str, language: &str) -> TrustedServerView {
-        TrustedServerView {
-            id: id.to_owned(),
-            language_id: language.to_owned(),
-            command: "/usr/bin/server".to_owned(),
-            file_extensions: Vec::new(),
-            configured_arguments: false,
-            configured_environment: false,
-            configured_working_directory: false,
-        }
-    }
-
-    #[test]
-    fn a_language_with_no_chosen_server_says_its_services_are_off() {
-        assert!(gate_for(None, "rust", &[])
-            .unwrap_err()
-            .contains("off for rust"));
-        let no_server = choice("rust", None, true);
-        assert!(gate_for(Some(&no_server), "rust", &[])
-            .unwrap_err()
-            .contains("off for rust"));
-    }
-
-    #[test]
-    fn a_chosen_server_must_be_registered_for_its_language() {
-        let chosen = choice("rust", Some("rust-analyzer"), true);
-        let problem =
-            gate_for(Some(&chosen), "rust", &[registered("rust-analyzer", "go")]).unwrap_err();
-        assert!(problem.starts_with("rust-analyzer is not registered"));
-    }
-
-    #[test]
-    fn a_registered_server_runs_with_the_diagnostics_the_user_chose() {
-        let chosen = choice("rust", Some("rust-analyzer"), true);
-        let gate = gate_for(
-            Some(&chosen),
-            "rust",
-            &[registered("rust-analyzer", "rust")],
-        )
-        .unwrap();
-        assert_eq!(
-            gate,
-            Gate {
-                server_id: "rust-analyzer".to_owned(),
-                diagnostics: true,
-            }
-        );
     }
 
     #[test]

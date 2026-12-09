@@ -10,22 +10,31 @@ import 'package:kanto/src/chat/chat_screen.dart';
 import 'package:kanto/src/chat/composer.dart';
 import 'package:kanto/src/chat/pending_sends.dart';
 import 'package:kanto/src/chat/tool_views.dart';
+import 'package:kanto/src/device_shortcuts.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/theme.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
 
+import 'support/banner.dart';
 import 'support/chat_activity_fixture.dart';
 import 'support/fake_bridge.dart';
+import 'support/golden_fonts.dart';
 import 'support/retry_fixture.dart';
 
-Future<void> pumpChat(WidgetTester tester, FakeBridge bridge, {PhonePreferences? preferences}) async {
+Future<void> pumpChat(
+  WidgetTester tester,
+  FakeBridge bridge, {
+  PhonePreferences? preferences,
+  Brightness brightness = Brightness.light,
+}) async {
   // The default test view is 266x200 logical pixels, too short for the phone
-  // composer and a few tool rows, so give the chat a phone-sized view.
-  tester.view.physicalSize = const Size(400, 860);
+  // composer and a few tool rows, so give the chat the goldens' phone view.
+  tester.view.physicalSize = const Size(390, 844);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.resetPhysicalSize);
   final app = MaterialApp(
-      theme: kantoTheme(Brightness.light),
+      debugShowCheckedModeBanner: false,
+      theme: kantoTheme(brightness),
       home: ChatScreen(
         bridge: bridge,
         machineId: 'machine-1',
@@ -73,6 +82,32 @@ Future<void> pumpChatOnPhone(
   await tester.pump();
 }
 
+class _GoalBridge extends FakeBridge {
+  bool refuseGoal = true;
+  final changes = <(api.GoalIntent, int?)>[];
+
+  @override
+  api.GoalIntent? parseGoalCommand(String text) => switch (text) {
+    '/goal Ship it' => const api.GoalIntent.set_(value: 'Ship it'),
+    _ => null,
+  };
+
+  @override
+  Future<api.ChatGoal> applyChatGoal(
+    String machineId,
+    int chatId,
+    api.GoalIntent intent, {
+    int? expectedRevision,
+  }) async {
+    if (intent is api.GoalIntent_Show) {
+      return api.ChatGoal(chatId: chatId, revision: 4);
+    }
+    changes.add((intent, expectedRevision));
+    if (refuseGoal) throw StateError('Goal was refused');
+    return api.ChatGoal(chatId: chatId, revision: 5, value: 'Ship it');
+  }
+}
+
 class _RuntimeBridge extends FakeBridge {
   final runtimeResult = Completer<api.ChatRuntime?>();
 
@@ -92,7 +127,22 @@ class _PasteBridge extends FakeBridge {
   }
 }
 
+class _GatedWorkerDraft extends FakeBridge {
+  final workerDraft = Completer<void>();
+  int workerDraftReads = 0;
+
+  @override
+  Future<api.DraftState> loadDraft(String machineId, int chatId) async {
+    if (chatId == 8) {
+      workerDraftReads++;
+      await workerDraft.future;
+    }
+    return super.loadDraft(machineId, chatId);
+  }
+}
+
 void main() {
+  if (autoUpdateGoldenFiles) setUpAll(loadPhoneFonts);
   testWidgets('explicit clipboard files reach the captured chat once', (tester) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     try {
@@ -141,7 +191,7 @@ void main() {
       final bridge = _PasteBridge();
       final saved = PhonePreferences(bridge);
       await saved.load();
-      await saved.update(saved.value!.copyWith(pasteFiles: false));
+      await saved.update((current) => current.copyWith(pasteFiles: false));
       saved.dispose();
       final reloaded = PhonePreferences(bridge);
       addTearDown(reloaded.dispose);
@@ -168,7 +218,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.thinking(
             id: 'thought',
@@ -183,7 +233,7 @@ void main() {
     final saved = PhonePreferences(bridge);
     await saved.load();
     await saved.update(
-      saved.value!.copyWith(chatWidth: api.PhoneChatWidth.wide),
+      (current) => current.copyWith(chatWidth: api.PhoneChatWidth.wide),
     );
     saved.dispose();
     final reloaded = PhonePreferences(bridge);
@@ -212,7 +262,7 @@ void main() {
     final wideComposer = tester.getRect(composer);
     expect(wideTranscript.center.dx, wideComposer.center.dx);
     await reloaded.update(
-      reloaded.value!.copyWith(chatWidth: api.PhoneChatWidth.reading),
+      (current) => current.copyWith(chatWidth: api.PhoneChatWidth.reading),
     );
     await tester.pumpAndSettle();
     expect(tester.getSize(transcript).width, lessThan(wideTranscript.width));
@@ -248,7 +298,7 @@ void main() {
       } else {
         bridge.reply.completeError(StateError('private detail'));
         await tester.pumpAndSettle();
-        expect(find.text("Couldn't retry. Try again."), findsOneWidget);
+        expect(find.text("Couldn't retry."), findsOneWidget);
         expect(find.textContaining('private detail'), findsNothing);
         expect(tester.widget<OutlinedButton>(retry).onPressed, isNotNull);
         bridge.reply = Completer<String>();
@@ -267,6 +317,10 @@ void main() {
   testWidgets('the subagent bar opens a worker and follows owner updates', (
     tester,
   ) async {
+    // A live agent leads with the running spinner; stilled, the bar can settle.
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
     final bridge = FakeBridge()
       ..subagentBar = const api.PhoneSubagentBar(
         label: 'Sisyphus · Compare the source evidence',
@@ -275,8 +329,15 @@ void main() {
               task: 'Compare the source evidence', live: true),
         ],
       );
+    if (autoUpdateGoldenFiles) {
+      await pumpChat(tester, bridge, brightness: Brightness.dark);
+      await expectLater(find.byType(MaterialApp),
+          matchesGoldenFile('goldens/capture_subagent_bar_dark.png'));
+    }
     await pumpChat(tester, bridge);
     if (autoUpdateGoldenFiles) {
+      // MaterialApp eases from the dark theme over 200ms; let it land.
+      await tester.pump(const Duration(milliseconds: 300));
       await expectLater(find.byType(MaterialApp),
           matchesGoldenFile('goldens/capture_subagent_bar.png'));
     }
@@ -291,6 +352,67 @@ void main() {
     bridge.machineUpdates.add(const api.MachineUpdate.workersChanged(chatId: 7));
     await tester.pumpAndSettle();
     expect(find.text('Sisyphus · Compare the source evidence'), findsNothing);
+  });
+
+  testWidgets('worker drafts survive leaving Workspace before the read', (
+    tester,
+  ) async {
+    final bridge = _GatedWorkerDraft()
+      ..draftRevision = 4
+      ..workers = const [
+        api.PhoneWorker(
+          runId: 'worker-run',
+          chatId: 8,
+          name: 'Sisyphus',
+          assignment: 'Verify tests',
+          status: api.PhoneWorkerStatus.done,
+          active: false,
+        ),
+      ]
+      ..subagentBar = const api.PhoneSubagentBar(
+        label: 'Worker conversations',
+        agents: [
+          api.PhoneBarAgent(
+            chatId: 8,
+            name: 'Sisyphus',
+            task: 'Verify tests',
+            live: false,
+          ),
+        ],
+      );
+    await pumpChat(tester, bridge);
+    await tester.tap(find.bySemanticsLabel('Open workspace'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Subagents'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verify tests'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Open conversation'));
+    await tester.pumpAndSettle();
+    expect(bridge.workerDraftReads, 1);
+
+    await tester.enterText(
+      find.byKey(const ValueKey('composer-field')),
+      'Keep this worker draft',
+    );
+    tester.state<NavigatorState>(find.byType(Navigator)).popUntil(
+      (route) => route.isFirst,
+    );
+    await tester.pumpAndSettle();
+    expect(bridge.saves, isEmpty);
+
+    await tester.tap(find.text('Worker conversations'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Verify tests'));
+    await tester.pumpAndSettle();
+    expect(bridge.workerDraftReads, 2);
+    expect(_composerText(tester), 'Keep this worker draft');
+
+    bridge.workerDraft.complete();
+    await tester.pumpAndSettle();
+    expect(bridge.saves, [
+      (text: 'Keep this worker draft', expectedRevision: 4),
+    ]);
   });
 
   testWidgets('a finished turn has one fold, open in Full', (tester) async {
@@ -319,7 +441,7 @@ void main() {
     final toggle = find.widgetWithText(FilterChip, 'Resume at reset');
     await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
     expect(tester.widget<FilterChip>(toggle).selected, isFalse);
 
     bridge.usageWrite = limitState(queued: true);
@@ -347,7 +469,7 @@ void main() {
     await tester.tap(open);
     await tester.pumpAndSettle();
     expect(find.text('No other account'), findsOneWidget);
-    expect(find.text('Pools & models'), findsOneWidget);
+    expect(find.text('Models'), findsOneWidget);
     Navigator.of(tester.element(find.text('No other account'))).pop();
     await tester.pumpAndSettle();
 
@@ -371,10 +493,11 @@ void main() {
 
   testWidgets('an eligible saved failure retries its recorded run', (tester) async {
     final bridge = RetryFixture()
-      ..history = const api.ChatHistory(rows: [
+      ..history = const api.ChatHistory(writers: [], times: [], rows: [
         api.ChatRow.notice(
           id: 'm:2', kind: api.NoticeKind.error, text: "Couldn't finish.",
           failedRun: api.FailedRunNotice(runId: 'saved-run', retryAllowed: true),
+          names: [],
         ),
       ]);
     await pumpChat(tester, bridge);
@@ -390,7 +513,7 @@ void main() {
 
   testWidgets('a scheduled rate-limit retry shows its attempt', (tester) async {
     final bridge = FakeBridge()
-      ..history = const api.ChatHistory(
+      ..history = const api.ChatHistory(writers: [], times: [],
         nextBefore: null,
         activeRun: null,
         rows: [
@@ -431,7 +554,7 @@ void main() {
     // A 320x640 phone, a 280px keyboard and a 24px top inset: the header, the
     // greeting and the composer must fit above the keyboard without overflow.
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: null,
@@ -457,13 +580,29 @@ void main() {
       tester.getRect(find.byKey(const ValueKey('send-button'))).bottom,
       lessThanOrEqualTo(360),
     );
+
+    // A shorter window leaves 75 px below the header when the keyboard opens.
+    await pumpChatOnPhone(
+      tester,
+      bridge,
+      const MediaQueryData(
+        size: Size(320, 640),
+        viewInsets: EdgeInsets.only(bottom: 489),
+        padding: EdgeInsets.only(top: 24),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('send-button')));
+    await tester.pump();
+    expect(bridge.sends, hasLength(1));
   });
 
   testWidgets('a second tap on Stop does not stop the run again', (
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: api.ActiveRun(runId: 'run-1', replayAfter: 0),
@@ -482,7 +621,7 @@ void main() {
 
   testWidgets('a sent message clears the composer', (tester) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: null,
@@ -500,11 +639,28 @@ void main() {
 
     expect(bridge.sends.map((send) => send.text), ['Ship it']);
     expect(_composerText(tester), '');
+
+    bridge.sendGate = Completer<void>();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpChat(tester, bridge);
+    final field = find.byKey(const ValueKey('composer-field'));
+    await tester.enterText(field, 'Next step');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('send-button')));
+    await tester.pump();
+    expect(bridge.sends.last.text, 'Next step');
+    await tester.enterText(field, 'Next step ');
+    await tester.pump();
+    bridge.sendGate!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(_composerText(tester), 'Next step ');
+    expect(bridge.draftText, 'Next step ');
   });
 
   testWidgets('a failed send keeps the draft for another try', (tester) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: null,
@@ -522,13 +678,43 @@ void main() {
 
     expect(bridge.sends, hasLength(1));
     expect(_composerText(tester), 'Try again');
+    expect(find.text("Couldn't send."), findsOneWidget);
+  });
+
+  testWidgets('a refused goal command keeps the draft for retry', (tester) async {
+    final goal = _GoalBridge()..draftText = '/goal Ship it';
+    await pumpChat(tester, goal);
+    final field = find.byKey(const ValueKey('composer-field'));
+    final send = find.byKey(const ValueKey('send-button'));
+    await tester.enterText(field, '/goal Ship it');
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    expect(_composerText(tester), '/goal Ship it');
+    const failure = "Couldn't open or change the goal.";
+    expect(find.text(failure), findsOneWidget);
+
+    goal.refuseGoal = false;
+    await dismissBanner(tester);
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    expect(goal.changes, [
+      (const api.GoalIntent.set_(value: 'Ship it'), 4),
+      (const api.GoalIntent.set_(value: 'Ship it'), 4),
+    ]);
+    expect(goal.sends, isEmpty);
+    expect(_composerText(tester), isEmpty);
+    expect(find.text(failure), findsNothing);
+    await tester.pump(const Duration(milliseconds: 800));
+    expect(goal.saves.last.text, isEmpty);
+    expect(goal.draftText, isEmpty);
   });
 
   testWidgets('a streamed token is appended to the last message', (
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: api.ActiveRun(runId: 'run-1', replayAfter: 0),
@@ -582,7 +768,7 @@ void main() {
   ) async {
     final bridge =
         FakeBridge(
-            history: const api.ChatHistory(
+            history: const api.ChatHistory(writers: [], times: [],
               rows: [
                 api.ChatRow.tool(
                   id: 'spawn',
@@ -591,6 +777,15 @@ void main() {
                   state: api.ToolState.succeeded,
                   details:
                       '{"run_id":"sources-run"}\n\nRaw presentation:\n{"version":1,"kind":"delegate","title":"Delegate","target":"Sisyphus","arguments":{"agent_id":"Sisyphus","task":"Compare the source evidence","background":true}}',
+                  presentation: api.PhoneToolPresentation(
+                    kind: 'delegate',
+                    agent: 'Sisyphus',
+                    task: 'Compare the source evidence',
+                    background: true,
+                    workerRunId: 'sources-run',
+                    askHasCall: false,
+                    sources: [],
+                  ),
                   files: [],
                   inGroup: false,
                   scriptCall: false,
@@ -606,7 +801,7 @@ void main() {
               chatId: 8,
               name: 'Sisyphus',
               assignment: 'Compare the source evidence',
-              status: 'Done',
+              status: api.PhoneWorkerStatus.done,
               active: false,
             ),
           ]
@@ -615,10 +810,9 @@ void main() {
           );
     await pumpChat(tester, bridge);
     await tester.pumpAndSettle();
-    expect(find.text('background'), findsOneWidget);
-    await tester.tap(
-      find.text('Spawned agent · Sisyphus · Compare the source evidence'),
-    );
+    expect(find.text('background'), findsNothing);
+    expect(find.text('Sisyphus'), findsOneWidget);
+    await tester.tap(find.text('Compare the source evidence'));
     await tester.pumpAndSettle();
     expect(find.text('Subagents'), findsOneWidget);
     expect(find.text('Sisyphus · '), findsOneWidget);
@@ -644,19 +838,13 @@ void main() {
       await tester.pump();
       expect(bridge.devicePreferencesSaves.last.toolCalls, view);
     }
-    bridge.shortcutRows.firstWhere(
-      (row) => row['id'] == 'app.tools.expand',
-    )['chords'] = [
-      {
-        'key': 'j',
-        'control': true,
-        'shift': false,
-        'alt': false,
-        'meta': false,
-      },
-    ];
-    await tester.pumpWidget(const SizedBox());
-    await pumpChat(tester, bridge);
+    expect(
+      await DeviceShortcuts.of(bridge).save(
+        '{"app.tools.expand":[{"key":"j","control":true,"shift":false,"alt":false,"meta":false}]}',
+      ),
+      isTrue,
+    );
+    await tester.pump();
     final count = bridge.devicePreferencesSaves.length;
     await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.keyO);
@@ -674,7 +862,7 @@ void main() {
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.toolGroup(
             id: 'group:tool:a',
@@ -723,11 +911,11 @@ void main() {
     expect(find.byType(ToolLine), findsNWidgets(2));
   });
 
-  testWidgets('a question takes the draft slot and sends the chosen option', (
+  testWidgets('a question sits on the composer and Answer sends the chosen option', (
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.question(
             id: 'q:question-1',
@@ -740,8 +928,11 @@ void main() {
                 header: null,
                 kind: api.PromptKind.choice,
                 options: ['Alpha', 'Beta'],
+                optionDescriptions: ['', ''],
+                answerLimit: 16384,
                 multiSelect: false,
-                allowOther: false,
+                // The mock's asks always take an own answer.
+                allowOther: true,
               ),
             ],
             status: api.PhoneQuestionStatus.pending,
@@ -752,12 +943,30 @@ void main() {
       ),
     );
     await pumpChat(tester, bridge);
+    // The composer grows to fit the card before it takes taps.
+    await tester.pump(const Duration(milliseconds: 300));
 
-    expect(find.byKey(const ValueKey('composer-field')), findsNothing);
+    // The field stays for a typed answer; Answer waits for a pick.
+    expect(find.byKey(const ValueKey('composer-field')), findsOneWidget);
+    final answer = find.bySemanticsLabel('Answer the question');
+    expect(
+      tester.getSemantics(answer),
+      isSemantics(isButton: true, isEnabled: false),
+    );
+    expect(find.byKey(const ValueKey('stop-button')), findsOneWidget);
     await tester.tap(find.text('Beta'));
     await tester.pump();
+    expect(bridge.answers, isEmpty);
+    expect(
+      find.text(
+        'Type your own answer, or leave this blank to use the selected option',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(answer);
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 250));
-    expect(find.byKey(const ValueKey('composer-field')), findsOneWidget);
+    expect(find.text('Beta'), findsNothing);
 
     expect(bridge.answers, hasLength(1));
     expect(bridge.answers.single.questionId, 'question-1');
@@ -771,7 +980,7 @@ void main() {
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: api.ActiveRun(runId: 'run-1', replayAfter: 0),
@@ -789,7 +998,7 @@ void main() {
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.toolGroup(
             id: 'group:tool:a',
@@ -918,4 +1127,141 @@ void main() {
     expect(find.byType(ToolLine), findsNWidgets(4));
     expect(find.byType(SelectableText), findsNWidgets(4));
   });
+
+  testWidgets('a proposed plan shows as a card and Execute plan starts it', (
+    tester,
+  ) async {
+    final bridge = FakeBridge(
+      history: const api.ChatHistory(writers: [], times: [],
+        rows: [
+          api.ChatRow.user(
+            id: 'm:1',
+            text: 'Plan the move',
+            attachments: [],
+            steered: false,
+          ),
+          api.ChatRow.tool(
+            files: [],
+            id: 'tool:old',
+            title: 'Plan',
+            target: null,
+            state: api.ToolState.succeeded,
+            details: '',
+            inGroup: false,
+            scriptCall: false,
+            script: null,
+            plan: 'Old plan',
+          ),
+          api.ChatRow.user(
+            id: 'm:3',
+            text: 'Try again',
+            attachments: [],
+            steered: false,
+          ),
+          api.ChatRow.tool(
+            files: [],
+            id: 'tool:new',
+            title: 'Plan',
+            target: null,
+            state: api.ToolState.succeeded,
+            details: '',
+            inGroup: false,
+            scriptCall: false,
+            script: null,
+            plan: '# Move\n\nCopy the files first.',
+          ),
+        ],
+        nextBefore: null,
+        activeRun: null,
+      ),
+    )..draftText = 'Keep this draft';
+    await pumpChat(tester, bridge);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Implementation plan'), findsNWidgets(2));
+    // An earlier plan you answered is only saved; the latest waits for you.
+    expect(find.text('Saved plan'), findsOneWidget);
+    expect(find.text('Ready for your review'), findsOneWidget);
+    expect(find.text('Copy the files first.'), findsOneWidget);
+    expect(find.byType(ToolLine), findsNothing);
+    expect(
+      find.text('Approve this plan to start implementation and verification.'),
+      findsOneWidget,
+    );
+
+    await tester.tap(find.text('Execute plan'));
+    await tester.pump();
+    await tester.pump();
+    expect(bridge.queuedSends, ['execute it']);
+    expect(bridge.sends, isEmpty);
+    expect(_composerText(tester), 'Keep this draft');
+    expect(find.text('execute it'), findsOneWidget);
+    expect(find.text('Execute plan'), findsNothing);
+    expect(find.text('Saved plan'), findsNWidgets(2));
+  });
+
+  testWidgets('a plan waits while the machine is offline', (tester) async {
+    final bridge = FakeBridge(
+      history: const api.ChatHistory(
+        writers: [],
+        times: [],
+        rows: [
+          api.ChatRow.user(
+            id: 'm:1',
+            text: 'Plan the move',
+            attachments: [],
+            steered: false,
+          ),
+          api.ChatRow.tool(
+            files: [],
+            id: 'tool:plan',
+            title: 'Plan',
+            target: null,
+            state: api.ToolState.succeeded,
+            details: '',
+            inGroup: false,
+            scriptCall: false,
+            script: null,
+            plan: 'Copy the files first.',
+          ),
+        ],
+        nextBefore: null,
+        activeRun: null,
+      ),
+    );
+    await pumpChat(tester, bridge);
+    await tester.pumpAndSettle();
+    // The card names the machine the chat runs on.
+    const offline = ' is offline. Execute it once it is back.';
+    const ready = 'Approve this plan to start implementation and verification.';
+    expect(find.text(ready), findsOneWidget);
+
+    bridge.machineUpdates.add(
+      const api.MachineUpdate.reconnecting(reason: 'Link dropped'),
+    );
+    // With no frame scheduled, pump() delivers the stream event only after
+    // its frame step; the second pump draws the card it changed.
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining(offline), findsOneWidget);
+    expect(find.text(ready), findsNothing);
+    await tester.tap(find.text('Execute plan'));
+    await tester.pump();
+    expect(bridge.queuedSends, isEmpty);
+
+    // The machine's next push means it is back.
+    bridge.machineUpdates.add(
+      const api.MachineUpdate.dataChanged(
+        machineId: 'machine-1',
+        domain: api.PhoneChangeDomain.all,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(ready), findsOneWidget);
+    await tester.tap(find.text('Execute plan'));
+    await tester.pump();
+    await tester.pump();
+    expect(bridge.queuedSends, ['execute it']);
+  });
 }
+

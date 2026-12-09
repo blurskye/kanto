@@ -29,7 +29,10 @@ fn the_dialog_walks_company_then_method_then_the_key_form(cx: &mut gpui::TestApp
     page.update(cx, |page, window, cx| {
         let _ = page.render(window, cx);
         page.pending_provider = Some("claude");
-        assert!(matches!(page.adding.as_ref().unwrap().step(&page.confirmed), Step::Provider));
+        assert!(matches!(
+            page.adding.as_ref().unwrap().step(&page.confirmed),
+            Step::Provider
+        ));
         page.accept_provider(cx);
         // The first method is selected, but sign-in starts only from the footer.
         assert!(matches!(
@@ -43,6 +46,12 @@ fn the_dialog_walks_company_then_method_then_the_key_form(cx: &mut gpui::TestApp
         let entry = page.key_entry.as_ref().expect("the key form opens");
         assert_eq!((entry.provider, entry.method.id), ("claude", "api_key"));
         let _ = page.render(window, cx);
+        page.open_provider_picker(cx);
+        assert!(page.key_entry.is_none());
+        assert!(matches!(
+            page.adding.as_ref().unwrap().step(&page.confirmed),
+            Step::Provider
+        ));
     })
     .unwrap();
 }
@@ -104,7 +113,7 @@ fn account(provider: &str, method: &str) -> ProviderAccountView {
 }
 
 #[gpui::test]
-fn a_rejected_pause_only_marks_that_account(cx: &mut gpui::TestAppContext) {
+fn a_rejected_pause_says_so_in_the_toast_and_keeps_the_accounts(cx: &mut gpui::TestAppContext) {
     crate::settings::tests::runtime(cx);
     let first = account("claude", "api_key");
     let mut second = account("deepseek", "api_key");
@@ -114,35 +123,19 @@ fn a_rejected_pause_only_marks_that_account(cx: &mut gpui::TestAppContext) {
         let accounts = vec![first.clone(), second.clone()];
         page.accounts = Some(accounts.clone());
         assert!(page.begin_account_action(&first));
-        let place = AccountActionPlace::List;
-        page.finish_account_action(first.id, place, false, SAVE_ERROR, cx);
-        assert_eq!(page.account_error("account", place), Some(SAVE_ERROR));
-        assert_eq!(page.account_error(&second.id, place), None);
-        assert_eq!(
-            page.account_error("account", AccountActionPlace::Detail),
-            None
-        );
+        page.finish_account_action(false, SAVE_ERROR, cx);
+        assert_eq!(crate::toast::shown(cx).as_deref(), Some(SAVE_ERROR));
+        assert!(page.busy.is_none());
         assert_eq!(page.accounts, Some(accounts));
         page
     });
 }
 
-#[tokio::test]
-async fn optional_model_read_failure_keeps_the_connected_account() {
-    let connected = account("claude", "api_key");
-    let mut reads = 0;
-    let result = read_connected_models(connected.clone(), |provider, id| {
-        assert_eq!((provider.as_str(), id.as_str()), ("claude", "account"));
-        reads += 1;
-        std::future::ready(Err::<(), _>(ClientError::Offline))
-    })
-    .await;
-    assert_eq!(reads, 2);
-    assert_eq!(result, connected);
-}
-
 #[gpui::test]
 fn rejected_key_keeps_the_account_and_form_inputs(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        crate::toast::install(cx);
+    });
     let page = cx.add_window(|_, cx| {
         let mut page = ProvidersPage::new(crate::settings::tests::session(), cx);
         page.accounts = Some(vec![account("claude", "api_key")]);
@@ -156,12 +149,9 @@ fn rejected_key_keeps_the_account_and_form_inputs(cx: &mut gpui::TestAppContext)
         key.update(cx, |input, cx| input.set_text("secret-test", cx));
         label.update(cx, |input, cx| input.set_text("New work connection", cx));
 
-        page.apply_key_connection(&key, Err("private provider details".into()), cx);
+        page.apply_key_connection(&key, KeyConnection::Failed, cx);
 
-        assert_eq!(
-            page.key_message.as_deref(),
-            Some("Couldn't connect. Try again.")
-        );
+        assert_eq!(crate::toast::shown(cx).as_deref(), Some(KEY_FAILED));
         assert_eq!(
             page.accounts.as_deref(),
             Some([account("claude", "api_key")].as_slice())
@@ -184,11 +174,10 @@ fn waiting_sign_in() -> SignIn {
         attempt: "attempt".into(),
         account: None,
         name: None,
-        phase: SignInPhase::Waiting {
-            uri: None,
-            instructions: "Keep these sign-in instructions".into(),
-        },
-        redirect_error: false,
+        phase: SignInPhase::Browser(
+            OAuthVerificationUrl::decode(&oauth_view("browser_authorization_required", None))
+                .unwrap(),
+        ),
         submitting_redirect: false,
     }
 }
@@ -198,7 +187,8 @@ fn oauth_view(status: &str, error: Option<String>) -> OAuthAttemptView {
         id: "attempt".into(),
         provider_id: "claude".into(),
         status: status.into(),
-        verification_uri: None,
+        verification_uri: (status == "browser_authorization_required")
+            .then(|| "https://claude.ai/oauth/authorize".into()),
         user_code: None,
         account_id: None,
         error,
@@ -213,11 +203,8 @@ fn sign_in_read_failure_keeps_instructions_and_can_recover(cx: &mut gpui::TestAp
 
         assert!(!page.apply_sign_in(Err(ClientError::Offline), cx));
         let sign_in = page.sign_in.as_ref().unwrap();
-        assert!(
-            matches!(&sign_in.phase, SignInPhase::Waiting { instructions, .. }
-            if instructions == "Keep these sign-in instructions")
-        );
-        assert_eq!(sign_in.error(), None);
+        assert!(matches!(&sign_in.phase, SignInPhase::Browser(uri)
+                if uri.as_str() == "https://claude.ai/oauth/authorize"));
 
         assert!(page.apply_sign_in(Ok(oauth_view("connected", None)), cx));
         assert!(page.sign_in.is_none());
@@ -264,7 +251,10 @@ fn a_sign_in_keeps_its_own_name_when_the_picker_opens_again(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
-fn expired_sign_in_shows_only_the_form_error_and_keeps_the_address(cx: &mut gpui::TestAppContext) {
+fn expired_sign_in_says_so_in_the_toast_and_keeps_the_address(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        crate::toast::install(cx);
+    });
     let page = cx.add_window(|_, cx| ProvidersPage::new(crate::settings::tests::session(), cx));
     page.update(cx, |page, _, cx| {
         page.sign_in = Some(waiting_sign_in());
@@ -284,7 +274,7 @@ fn expired_sign_in_shows_only_the_form_error_and_keeps_the_address(cx: &mut gpui
 
         let sign_in = page.sign_in.as_ref().unwrap();
         assert!(matches!(sign_in.phase, SignInPhase::Ended));
-        assert_eq!(sign_in.error(), Some(SIGN_IN_ERROR));
+        assert_eq!(crate::toast::shown(cx).as_deref(), Some(SIGN_IN_ERROR));
         assert_eq!(
             page.redirect.as_ref().unwrap().read(cx).text(),
             "test address"

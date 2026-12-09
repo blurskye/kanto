@@ -5,27 +5,45 @@
 //! handles connections and frontend clients handle selection.
 
 mod authority;
+pub mod browser_profile;
 mod pairing;
 mod profile;
+mod setup_code;
 pub use authority::DeviceAuthority;
-pub use pairing::secret_hash;
+pub use pairing::{secret_hash, MachineAccessError};
+pub use profile::DeviceNameConflict;
 #[cfg(test)]
 mod tests;
 
 use crate::{
     identity::IdentityService,
+    resources::RuntimeLifecycle,
     storage::db::{queries::machines as machine_queries, Database},
 };
+use std::sync::{Arc, Weak};
 
 #[derive(Clone)]
 pub struct MachineService {
     database: Database,
     identity: IdentityService,
+    lifecycle: Weak<RuntimeLifecycle>,
+    last_seen_write: Arc<tokio::sync::Mutex<()>>,
+    setup_codes: Arc<tokio::sync::Mutex<setup_code::Codes>>,
 }
 
 impl MachineService {
     pub fn new(database: Database, identity: IdentityService) -> Self {
-        Self { database, identity }
+        Self {
+            database,
+            identity,
+            lifecycle: Weak::new(),
+            last_seen_write: Default::default(),
+            setup_codes: Default::default(),
+        }
+    }
+
+    pub(crate) fn bind_lifecycle(&mut self, lifecycle: &Arc<RuntimeLifecycle>) {
+        self.lifecycle = Arc::downgrade(lifecycle);
     }
 
     /// Create the machine schema. Safe to run repeatedly against real records.
@@ -33,8 +51,13 @@ impl MachineService {
         machine_queries::migrate(&self.database).await
     }
 
-    pub async fn create_iroh_invitation(&self, invitation: &IrohInvitation) -> anyhow::Result<()> {
-        machine_queries::create_invitation(&self.database, invitation).await
+    pub(crate) async fn create_iroh_invitation(
+        &self,
+        invitation: &IrohInvitation,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.database.write_transaction().await?;
+        machine_queries::create_invitation(&mut tx, invitation).await?;
+        tx.commit().await
     }
 
     pub async fn iroh_invitation(&self, id: &str) -> anyhow::Result<Option<IrohInvitation>> {
@@ -53,23 +76,12 @@ impl MachineService {
         password: &str,
         now: i64,
     ) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            (2..=64).contains(&username.trim().len()),
-            "Username must contain 2–64 bytes."
-        );
-        anyhow::ensure!(
-            device_id.strip_prefix("dev_").is_some_and(|suffix| {
-                (20..=32).contains(&suffix.len())
-                    && suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            }),
-            "Device identity is invalid."
-        );
-        anyhow::ensure!(
-            kanto_contracts::machines::valid_device_name(device_name.trim()),
-            "Device name must contain 1–64 printable characters."
-        );
+        let username = crate::identity::setup_username(username)?;
+        pairing::validate_new_device_id(device_id)?;
+        let device_name =
+            kanto_contracts::machines::parse_device_name(device_name).ok_or_else(|| {
+                anyhow::anyhow!("Device name must contain 1–64 printable characters.")
+            })?;
         anyhow::ensure!(*device_secret != [0; 32], "Device proof is invalid.");
         self.valid_invitation(invitation_id, invitation_secret, now)
             .await?;
@@ -79,7 +91,7 @@ impl MachineService {
             id: device_id.into(),
             endpoint_id: endpoint_id.into(),
             user_id: user_id.clone(),
-            device_name: device_name.trim().into(),
+            device_name: device_name.into(),
             auth_secret_hash: secret_hash(device_secret),
             enabled: true,
             created_at: now,
@@ -92,9 +104,8 @@ impl MachineService {
             &secret_hash(invitation_secret),
             endpoint_id,
             &device,
-            username.trim(),
+            username,
             &password_hash,
-            now,
         )
         .await?;
         Ok(user_id)
@@ -129,12 +140,8 @@ impl MachineService {
         machine_queries::device(&self.database, id).await
     }
 
-    pub async fn touch_iroh_device(&self, id: &str, now: i64) -> anyhow::Result<()> {
-        machine_queries::touch_device(&self.database, id, now).await
-    }
-
-    pub async fn revoke_iroh_device(&self, id: &str, now: i64) -> anyhow::Result<bool> {
-        machine_queries::revoke_device(&self.database, id, now).await
+    pub async fn has_active_iroh_endpoint(&self, endpoint_id: &str) -> anyhow::Result<bool> {
+        machine_queries::has_active_endpoint(&self.database, endpoint_id).await
     }
 
     pub(super) async fn rename_device_record(

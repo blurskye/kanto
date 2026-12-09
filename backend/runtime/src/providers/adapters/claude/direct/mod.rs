@@ -10,18 +10,20 @@ use super::{
     ProviderCapability, ProviderStreamParser, ToolDefinition,
 };
 use serde_json::Value;
+use std::time::Duration;
+use tokio::time::{self, Instant};
 
 use super::{
     api_key::{enrich_model_metadata, ModelMetadataSource},
-    discovery::{parse_openai_catalog, read_bounded_json, set_reasoning_wire_format},
+    discovery::{parse_openai_catalog, read_bounded_json},
     quota as quota_contract, AuthenticatedRequest, ExportedToolContext, ExportedToolResult,
     ModelProtocol, OAuthConnection, OAuthDeviceAuthorization, ProviderFuture, ProviderRemoteState,
-    ReasoningWireFormat,
 };
 
 const MODELS_URL: &str = "https://api.anthropic.com/v1/models";
 const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages?beta=true";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const USAGE_RETURN_MARGIN: Duration = Duration::from_secs(1);
 
 pub use kanto_contracts::providers::inventory::CLAUDE as CONFIG;
 
@@ -136,7 +138,7 @@ impl ProviderAdapter for AnthropicSubscriptionAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -203,33 +205,48 @@ pub(super) async fn discover_remote(
         ModelMetadataSource::new("https://models.dev/api.json", "anthropic"),
     )
     .await;
-    for model in &mut models {
-        set_reasoning_wire_format(
-            &mut model.capabilities,
-            ReasoningWireFormat::AnthropicAdaptiveEffort,
-        );
-    }
-    let usage = client
-        .get(USAGE_URL)
-        .header("accept", "application/json")
-        .header(
-            "authorization",
-            format!("Bearer {}", credential.access_token),
-        )
-        .header("anthropic-beta", "oauth-2025-04-20")
-        .header("user-agent", "claude-code/2.1.220")
-        .send()
-        .await
-        .ok()
-        .filter(|response| response.status().is_success());
-    let parsed = match usage {
-        Some(response) => read_bounded_json(response)
+    super::api_key::configure_reasoning(&mut models);
+    Ok(observe_account(client, credential, models).await)
+}
+
+/// Fetch the OAuth account's usage independently of how its models were discovered.
+pub(super) async fn observe_account(
+    client: &crate::providers::data::AdapterClient,
+    credential: &oauth::Credential,
+    models: Vec<Model>,
+) -> ProviderRemoteState {
+    let lookup = async {
+        let response = client
+            .get(USAGE_URL)
+            .header("accept", "application/json")
+            .header(
+                "authorization",
+                format!("Bearer {}", credential.access_token),
+            )
+            .header("anthropic-beta", "oauth-2025-04-20")
+            .header("user-agent", "claude-code/2.1.220")
+            .send()
             .await
-            .ok()
-            .and_then(|raw| quota::parse(&raw).ok()),
-        None => None,
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let raw = read_bounded_json(response).await.ok()?;
+        quota::parse(&raw).ok()
     };
-    Ok(ProviderRemoteState {
+    // Usage is optional. Leave time to return the catalog and account label.
+    let parsed = match client.operation_deadline() {
+        Some(deadline) => {
+            let deadline = deadline - USAGE_RETURN_MARGIN;
+            if deadline <= Instant::now() {
+                None
+            } else {
+                time::timeout_at(deadline, lookup).await.ok().flatten()
+            }
+        }
+        None => lookup.await,
+    };
+    ProviderRemoteState {
         models,
         subscription_quota: parsed
             .as_ref()
@@ -242,7 +259,8 @@ pub(super) async fn discover_remote(
             .unwrap_or(super::payg::Status::Unavailable),
         account_label: credential.email.clone().filter(|value| !value.is_empty()),
         updated_credential: None,
-    })
+        codex_usage: None,
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +300,7 @@ mod tests {
             metadata: Value::Null,
         };
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,

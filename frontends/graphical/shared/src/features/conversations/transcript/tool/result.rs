@@ -21,7 +21,9 @@ pub(super) fn readable(
 ) -> Option<Readable> {
     let presentation = presentation?;
     match presentation.kind {
-        ToolPresentationKind::Read if tool.status == ToolStatus::Succeeded => {
+        ToolPresentationKind::Read
+            if tool.name == "file_read" && tool.status == ToolStatus::Succeeded =>
+        {
             let path = presentation
                 .target
                 .clone()
@@ -68,16 +70,7 @@ pub(super) fn ReadableResult(result: Readable) -> Element {
                 .filter(|name| !name.is_empty())
                 .unwrap_or(&path)
                 .to_owned();
-            let body = page
-                .source
-                .strip_suffix('\n')
-                .map(|text| text.strip_suffix('\r').unwrap_or(text))
-                .unwrap_or(&page.source);
-            let lines = if body.is_empty() {
-                Vec::new()
-            } else {
-                body.split('\n').map(str::to_owned).collect::<Vec<_>>()
-            };
+            let lines: Vec<_> = page.source.lines().collect();
             let last = page.first_line + lines.len().saturating_sub(1) as u64;
             let gutter = last.to_string().len().max(2) + 2;
             rsx! {

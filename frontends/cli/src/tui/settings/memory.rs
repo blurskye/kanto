@@ -17,15 +17,12 @@ use kanto_client::{
     context_memory::original::{reference, MemoryOperationsConnection},
 };
 use kanto_contracts::{
-    memory::{operations::*, MemoryKind, MemoryLifecycle, MemoryMode, StoredMemory},
+    memory::{operations::*, MemoryKind, MemoryLayers, MemoryLifecycle, StoredMemory},
     memory::{MemoryPage, MemorySettingsSnapshot},
     providers::pools::ModelSelection,
 };
-use kanto_frontend_shared::memory::{
-    agent_model_name, budget_tokens,
-    file::{FileDraft, FileState},
-    pin_toggle, RecordFields, BUDGET_TOKENS, KINDS, MODES,
-};
+use kanto_frontend_shared::memory::{agent_model_name, pin_toggle, RecordFields, KINDS, MODES};
+use std::cell::Cell;
 
 mod input;
 mod mount;
@@ -36,9 +33,6 @@ pub(super) use render::draw;
 #[cfg(test)]
 pub(super) use tests::dump_scene;
 
-/// Wrap width of the text editors, also used to move the caret between rows.
-const TEXT_COLUMNS: u16 = 60;
-const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_FIELD_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
@@ -49,14 +43,13 @@ pub(in crate::tui) struct Owner {
     /// A write whose reply was lost. Its status is read; it is never sent again.
     lost: Option<SubmitMemoryOperation>,
     saved: Option<MemorySettingsSnapshot>,
-    mode: MemoryMode,
+    mode: MemoryLayers,
     agent_model: Option<ModelSelection>,
-    budget: Editor,
-    file: Option<FileDraft>,
-    file_editor: Editor,
+    /// The wrap width of the editor as painted in the current pane.
+    editor_columns: Cell<u16>,
     records: Vec<StoredMemory>,
     records_loaded: bool,
-    more: bool,
+    next_after: Option<String>,
     /// What the shown memories were searched for; more memories continue that search.
     shown_query: String,
     query: Editor,
@@ -65,21 +58,19 @@ pub(in crate::tui) struct Owner {
     screen: Screen,
     selected: usize,
     status: String,
+    read_error: &'static str,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Screen {
     #[default]
     Rows,
-    File,
     Record,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Row {
     Mode,
     AgentModel,
-    Budget,
-    File,
     Search,
     Memory(usize),
     Draft,
@@ -89,14 +80,12 @@ enum Row {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shows {
     Nothing,
-    File,
     Memories,
 }
 impl Shows {
-    fn of(mode: MemoryMode) -> Self {
+    fn of(mode: MemoryLayers) -> Self {
         match mode {
-            MemoryMode::File => Self::File,
-            mode if mode.uses_records() => Self::Memories,
+            mode if mode.agent => Self::Memories,
             _ => Self::Nothing,
         }
     }
@@ -163,10 +152,7 @@ type Pending = Request<Operation>;
 type Action = PanelAction<Operation>;
 impl Request<Operation> {
     fn read(&self) -> bool {
-        !matches!(
-            self.operation,
-            Operation::Submit(_) | Operation::SaveFile { .. }
-        )
+        !matches!(self.operation, Operation::Submit(_))
     }
 }
 #[derive(Clone)]
@@ -180,14 +166,10 @@ pub(in crate::tui) enum Operation {
     Submit(SubmitMemoryOperation),
     /// Reads how a write that was not confirmed ended.
     Check(SubmitMemoryOperation),
-    SaveFile {
-        expected: String,
-        text: String,
-    },
 }
 #[derive(Clone)]
 pub(in crate::tui) struct Read {
-    mode: MemoryMode,
+    mode: MemoryLayers,
     query: String,
     after: Option<String>,
 }
@@ -200,12 +182,10 @@ pub(in crate::tui) enum Data {
     },
     Refreshed(Content),
     Status(MemoryOperationStatus),
-    FileSaved,
 }
 /// What the saved mode shows. A failed read of it never hides the settings.
 pub(in crate::tui) enum Content {
     Nothing,
-    File(Result<String, ClientError>),
     Memories {
         query: String,
         append: bool,
@@ -216,7 +196,6 @@ pub(in crate::tui) enum Content {
 async fn read_content(session: &Session, chat: i64, read: &Read) -> Content {
     let connection = session.connection();
     match Shows::of(read.mode) {
-        Shows::File => Content::File(connection.load_context_memory_file().await),
         Shows::Memories if chat > 0 => Content::Memories {
             query: read.query.clone(),
             append: read.after.is_some(),
@@ -227,6 +206,14 @@ async fn read_content(session: &Session, chat: i64, read: &Read) -> Content {
         _ => Content::Nothing,
     }
 }
+fn read_failure(mode: MemoryLayers, append: bool) -> &'static str {
+    match Shows::of(mode) {
+        Shows::Nothing => "Couldn't read memory settings. F5 retries.",
+        Shows::Memories if append => "Couldn't read more memories. F6 retries.",
+        Shows::Memories => "Couldn't read memories. F5 refreshes; Enter retries the search.",
+    }
+}
+
 impl Job {
     async fn run(&self) -> Result<Data, ClientError> {
         let session = &self.owner.session;
@@ -236,7 +223,7 @@ impl Job {
             Operation::Load { query } => match connection.context_memory_settings().await {
                 Ok(snapshot) => {
                     let read = Read {
-                        mode: snapshot.settings.mode,
+                        mode: snapshot.settings.layers,
                         query: query.clone(),
                         after: None,
                     };
@@ -256,10 +243,6 @@ impl Job {
                 .memory_operation_status(sent.reference.clone())
                 .await
                 .map(Data::Status),
-            Operation::SaveFile { expected, text } => connection
-                .save_context_memory_file(expected.clone(), text.clone())
-                .await
-                .map(|()| Data::FileSaved),
         }
     }
     async fn execute(self) -> Outcome {
@@ -267,8 +250,7 @@ impl Job {
         let retry = match &result {
             Err(error) => !refused(error) || matches!(error, ClientError::Rejected(404)),
             Ok(Data::Refreshed(content) | Data::Loaded { content, .. }) => match content {
-                Content::File(Err(error))
-                | Content::Memories {
+                Content::Memories {
                     page: Err(error), ..
                 } => !refused(error),
                 _ => false,
@@ -283,7 +265,7 @@ impl Job {
                     &self.owner.session,
                     self.owner.source_chat,
                     &Read {
-                        mode: snapshot.settings.mode,
+                        mode: snapshot.settings.layers,
                         query: match &self.operation {
                             Operation::Load { query } => query.clone(),
                             _ => unreachable!(),
@@ -315,14 +297,14 @@ fn saves_draft(sent: &SubmitMemoryOperation, edit: Option<&RecordEdit>) -> bool 
         _ => false,
     }
 }
-const REVIEW_CHANGE: &str = "Couldn't confirm the save. Try again.";
+const REVIEW_CHANGE: &str = "Couldn't confirm the save.";
 const MEMORY_CHANGED: &str = "This memory changed. Your edit was kept.";
 
 fn failed_write(intent: &MemoryOperationIntent) -> &'static str {
     match intent {
-        MemoryOperationIntent::Delete(_) => "Couldn't delete the memory. Try again.",
-        MemoryOperationIntent::Correct(_) => "Couldn't save the memory. Try again.",
-        _ => "Couldn't save. Try again.",
+        MemoryOperationIntent::Delete(_) => "Couldn't delete the memory.",
+        MemoryOperationIntent::Correct(_) => "Couldn't save the memory.",
+        _ => "Couldn't save.",
     }
 }
 
@@ -330,7 +312,6 @@ impl Operation {
     fn failure(&self) -> &'static str {
         match self {
             Self::Submit(sent) => failed_write(&sent.intent),
-            Self::SaveFile { .. } => "Couldn't save. Try again.",
             _ => "",
         }
     }
@@ -372,9 +353,6 @@ impl Owner {
         {
             return Err(ClientError::StaleContext);
         }
-        if let (Operation::SaveFile { .. }, Some(file)) = (&operation, &mut self.file) {
-            file.begin_save();
-        }
         self.origin.get_or_insert_with(|| owner.clone());
         self.pending = Some(Pending {
             owner: owner.clone(),
@@ -400,7 +378,7 @@ impl Owner {
     pub(super) fn search_on_slash(&self) -> bool {
         matches!(self.screen, Screen::Rows)
             && self.confirm_delete.is_none()
-            && !matches!(self.row(), Some(Row::Budget | Row::Search))
+            && !matches!(self.row(), Some(Row::Search))
     }
 
     pub(super) fn find(&mut self, query: &str) {
@@ -412,8 +390,6 @@ impl Owner {
             let label = match row {
                 Row::Mode => "Memory",
                 Row::AgentModel => "Agent model",
-                Row::Budget => "Memory size",
-                Row::File => "Memory file",
                 Row::Search => "Search memories",
                 Row::Memory(index) => &self.records[*index].title,
                 Row::More => "More memories",
@@ -431,31 +407,25 @@ impl Owner {
             && self.confirm_delete.is_none()
             && self.lost.is_none()
             && self.status.is_empty()
+            && self.read_error.is_empty()
             && !self.blockers().pending_effect
     }
 
     pub(super) fn chrome(&self) -> (usize, usize) {
         let count = match self.screen {
             Screen::Record => 5,
-            Screen::File => 1,
             _ => self.rows().len(),
         };
         let changed = self.saved.as_ref().map_or(0, |saved| {
-            usize::from(self.mode != saved.settings.mode)
+            usize::from(self.mode != saved.settings.layers)
                 + usize::from(self.agent_model != saved.settings.agent_model)
-                + usize::from(
-                    budget_tokens(self.budget.text()) != Some(saved.settings.context_budget_tokens),
-                )
         });
-        (
-            count,
-            changed + usize::from(self.file_unsaved()) + usize::from(self.record_unsaved()),
-        )
+        (count, changed + usize::from(self.record_unsaved()))
     }
-    fn saved_mode(&self) -> MemoryMode {
+    fn saved_mode(&self) -> MemoryLayers {
         self.saved
             .as_ref()
-            .map_or(MemoryMode::Off, |saved| saved.settings.mode)
+            .map_or(MemoryLayers::OFF, |saved| saved.settings.layers)
     }
     fn chat_id(&self) -> i64 {
         self.origin.as_ref().map_or(0, |origin| origin.source_chat)
@@ -463,27 +433,19 @@ impl Owner {
     fn settings_dirty(&self) -> bool {
         self.saved.as_ref().is_some_and(|saved| {
             let settings = &saved.settings;
-            self.mode != settings.mode
-                || self.agent_model != settings.agent_model
-                || (self.mode.enabled()
-                    && budget_tokens(self.budget.text()) != Some(settings.context_budget_tokens))
+            self.mode != settings.layers || self.agent_model != settings.agent_model
         })
-    }
-    fn file_unsaved(&self) -> bool {
-        self.file.as_ref().is_some_and(FileDraft::unsaved)
     }
     fn record_unsaved(&self) -> bool {
         self.edit.as_ref().is_some_and(RecordEdit::dirty)
     }
     fn content_unsaved(&self) -> bool {
-        self.file_unsaved() || self.record_unsaved()
+        self.record_unsaved()
     }
     fn reset_settings(&mut self) {
         if let Some(saved) = &self.saved {
-            self.mode = saved.settings.mode;
+            self.mode = saved.settings.layers;
             self.agent_model = saved.settings.agent_model.clone();
-            self.budget
-                .set(&saved.settings.context_budget_tokens.to_string());
         }
     }
     /// The rows in the order of the app's page. Unsaved text always stays reachable.
@@ -492,20 +454,14 @@ impl Owner {
             return Vec::new();
         }
         let mut rows = vec![Row::Mode];
-        if self.mode == MemoryMode::Agent {
+        if self.mode.agent {
             rows.push(Row::AgentModel);
         }
-        if self.mode.enabled() {
-            rows.push(Row::Budget);
-        }
         let shows = Shows::of(self.saved_mode());
-        if shows == Shows::File || self.file_unsaved() {
-            rows.push(Row::File);
-        }
         if (shows == Shows::Memories || self.record_unsaved()) && self.chat_id() > 0 {
             rows.push(Row::Search);
             rows.extend((0..self.records.len()).map(Row::Memory));
-            if self.more {
+            if self.next_after.is_some() {
                 rows.push(Row::More);
             }
         }
@@ -522,13 +478,6 @@ impl Owner {
     fn clamp(&mut self) {
         self.selected = self.selected.min(self.rows().len().saturating_sub(1));
     }
-    fn sync_file_editor(&mut self) {
-        if let Some(file) = &self.file {
-            if self.file_editor.text() != file.text {
-                self.file_editor.set(&file.text);
-            }
-        }
-    }
     /// The settings as they would be saved, or why they cannot be.
     fn settings_request(&self) -> Result<MemorySettingsSnapshot, String> {
         let saved = self
@@ -536,22 +485,9 @@ impl Owner {
             .as_ref()
             .ok_or("Memory settings are not loaded.")?;
         let mut settings = saved.settings.clone();
-        settings.mode = self.mode;
+        settings.layers = self.mode;
         settings.agent_model = self.agent_model.clone();
-        if self.mode.enabled() {
-            settings.context_budget_tokens =
-                budget_tokens(self.budget.text()).ok_or_else(|| {
-                    format!(
-                        "Enter a budget between {} and {} tokens to save.",
-                        BUDGET_TOKENS.start(),
-                        BUDGET_TOKENS.end()
-                    )
-                })?;
-        }
-        if Shows::of(saved.settings.mode) != Shows::of(self.mode) {
-            if self.file_unsaved() {
-                return Err("Save or reload the memory file before changing the mode.".into());
-            }
+        if Shows::of(saved.settings.layers) != Shows::of(self.mode) {
             if self.record_unsaved() {
                 return Err(
                     "Save or discard the memory you are editing before changing the mode.".into(),
@@ -606,46 +542,37 @@ impl Owner {
         let mut follow_up = None;
         match (pending.operation, result) {
             (Operation::Load { .. }, Ok(Data::Loaded { snapshot, content })) => {
-                let (keep_mode, keep_model, keep_budget) =
-                    self.saved.as_ref().map_or((false, false, false), |saved| {
-                        let settings = &saved.settings;
-                        (
-                            self.mode != settings.mode,
-                            self.agent_model != settings.agent_model,
-                            self.mode.enabled()
-                                && budget_tokens(self.budget.text())
-                                    != Some(settings.context_budget_tokens),
-                        )
-                    });
+                let (keep_mode, keep_model) = self.saved.as_ref().map_or((false, false), |saved| {
+                    let settings = &saved.settings;
+                    (
+                        self.mode != settings.layers,
+                        self.agent_model != settings.agent_model,
+                    )
+                });
                 if !keep_mode {
-                    self.mode = snapshot.settings.mode;
+                    self.mode = snapshot.settings.layers;
                 }
                 if !keep_model {
                     self.agent_model.clone_from(&snapshot.settings.agent_model);
                 }
-                if !keep_budget {
-                    let value = snapshot.settings.context_budget_tokens.to_string();
-                    if self.budget.text() != value {
-                        self.budget.set(&value);
+                if self.set_saved(snapshot) {
+                    if let Content::Memories { query, .. } = &content {
+                        if self.query.text() != query {
+                            self.query.set(query);
+                        }
                     }
                 }
-                self.set_saved(snapshot);
                 self.show(content, true);
             }
+            (Operation::Load { .. }, Err(_)) => {
+                self.read_error = "Couldn't read memory settings. F5 retries.";
+            }
             (Operation::Refresh(_), Ok(Data::Refreshed(content))) => self.show(content, false),
+            (Operation::Refresh(read), Err(_)) => {
+                self.read_error = read_failure(read.mode, read.after.is_some());
+            }
             (Operation::Submit(sent), result) => follow_up = self.settle(sent, result, false),
             (Operation::Check(sent), result) => follow_up = self.settle(sent, result, true),
-            (Operation::SaveFile { text, .. }, result) => {
-                let uncertain = result.as_ref().is_err_and(|error| !refused(error));
-                self.file_saved(text, result);
-                if uncertain {
-                    follow_up = Some(Operation::Refresh(Read {
-                        mode: MemoryMode::File,
-                        query: String::new(),
-                        after: None,
-                    }));
-                }
-            }
             _ => {}
         }
         self.clamp();
@@ -658,15 +585,11 @@ impl Owner {
         self.saved = Some(snapshot);
         let changed = Shows::of(self.saved_mode()) != before;
         if changed {
-            if !self.file_unsaved() {
-                self.file = None;
-                self.file_editor.clear();
-            }
             if !self.record_unsaved() {
                 self.edit = None;
                 self.records.clear();
                 self.records_loaded = false;
-                self.more = false;
+                self.next_after = None;
                 self.shown_query.clear();
                 self.query.clear();
             }
@@ -676,26 +599,20 @@ impl Owner {
         }
         changed
     }
-    fn show(&mut self, content: Content, opening: bool) {
+    fn show(&mut self, content: Content, _opening: bool) {
+        self.read_error = "";
         match content {
             Content::Nothing => {}
-            Content::File(Ok(text)) => {
-                match self.file.as_mut() {
-                    Some(file) if opening => file.refresh(text, file.saves),
-                    Some(file) => file.review(text, file.saves),
-                    None => self.file = Some(FileDraft::new(text)),
-                }
-                self.sync_file_editor();
-                if self.status == REVIEW_CHANGE || self.status == MEMORY_CHANGED {
-                    self.status.clear();
-                }
-            }
-            Content::File(Err(_)) => {}
             Content::Memories {
                 query,
                 append,
                 page: Ok(page),
             } => {
+                self.next_after = if page.more {
+                    page.records.last().map(|memory| memory.id.clone())
+                } else {
+                    None
+                };
                 if append {
                     for memory in page.records {
                         if !self.records.iter().any(|shown| shown.id == memory.id) {
@@ -707,10 +624,13 @@ impl Owner {
                     self.reload_open_record();
                 }
                 self.records_loaded = true;
-                self.more = page.more;
                 self.shown_query = query;
             }
-            Content::Memories { page: Err(_), .. } => {}
+            Content::Memories {
+                append,
+                page: Err(_),
+                ..
+            } => self.read_error = read_failure(MemoryLayers::LEARNER, append),
         }
     }
     /// An open record with no unsaved edits shows the freshly loaded copy. A record
@@ -726,30 +646,6 @@ impl Owner {
                 if self.screen == Screen::Record {
                     self.screen = Screen::Rows;
                 }
-            }
-        }
-    }
-    fn file_saved(&mut self, sent: String, result: Result<Data, ClientError>) {
-        let Some(file) = self.file.as_mut().filter(|file| file.saving()) else {
-            return;
-        };
-        match result {
-            Ok(Data::FileSaved) => {
-                file.saved(sent);
-                self.status = "Memory file saved.".into();
-            }
-            Err(ClientError::Conflict) => {
-                file.state = FileState::Changed;
-                self.status = MEMORY_CHANGED.into();
-            }
-            Err(error) if refused(&error) => {
-                file.state = FileState::NotSaved;
-                self.status = "Couldn't save. Try again.".into();
-            }
-            _ => {
-                // Re-read the file before allowing a second write against old text.
-                file.state = FileState::Changed;
-                self.status.clear();
             }
         }
     }
@@ -777,7 +673,7 @@ impl Owner {
             MemoryOperationOutcome::ConfirmedSettings(saved) => {
                 self.lost = None;
                 self.status.clear();
-                let mode = saved.settings.mode;
+                let mode = saved.settings.layers;
                 // The draft is whatever was typed since; a change of mode shows other content.
                 return (self.set_saved(saved) && Shows::of(mode) != Shows::Nothing).then(|| {
                     Operation::Refresh(Read {
@@ -825,7 +721,7 @@ impl Owner {
             if self
                 .edit
                 .as_ref()
-                .is_some_and(|edit| edit.base.id == memory.id)
+                .is_some_and(|edit| edit.base.id == memory.id && !edit.dirty())
             {
                 self.edit = None;
                 self.screen = Screen::Rows;
@@ -854,7 +750,7 @@ impl Owner {
         match kanto_platform::request_identity::opaque_request_id() {
             Ok(id) => Some(format!("memory:{id}")),
             Err(_) => {
-                self.status = "Couldn't save. Try again.".into();
+                self.status = "Couldn't save.".into();
                 None
             }
         }
@@ -905,23 +801,33 @@ impl Owner {
     }
     fn save_record(&mut self) -> Option<Action> {
         let edit = self.edit.as_ref()?;
-        if let Some(problem) = edit.fields().problem() {
-            self.status = problem.into();
-            return None;
-        }
         if !edit.dirty() {
             self.status = "No changes to save.".into();
             return None;
         }
         let id = self.operation_id()?;
         let edit = self.edit.as_ref()?;
-        let request = edit.fields().correction(&edit.base, self.chat_id(), id);
+        let request = match edit.fields().correction(&edit.base, self.chat_id(), id) {
+            Ok(request) => request,
+            Err(problem) => {
+                self.status = problem.into();
+                return None;
+            }
+        };
         self.send(MemoryOperationIntent::Correct(request))
     }
     fn ask_to_delete(&mut self, index: usize) {
         let Some(base) = self.records.get(index).cloned() else {
             return;
         };
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.base.id == base.id && edit.dirty())
+        {
+            self.status = "Save or discard this memory's edit before deleting it.".into();
+            return;
+        }
         let Some(mutation_id) = self.operation_id() else {
             return;
         };

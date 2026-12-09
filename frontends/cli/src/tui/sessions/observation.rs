@@ -1,12 +1,38 @@
 //! Apply captured run events and install coherent history and run snapshots.
 
+use super::snapshot::ChatSnapshot;
 use super::{
-    same_epoch, ChatSnapshot, ClientError, ReconcileResult, RequestKind, RequestOwner,
-    RetainedSessions, RunObservation, RunTicket, RuntimeEnvelope, RuntimeEvent, Session,
-    SessionError, SessionState,
+    same_epoch, ClientError, ReconcileResult, RequestKind, RequestOwner, RetainedSessions,
+    RunObservation, RunTicket, RuntimeEnvelope, RuntimeEvent, Session, SessionError, SessionState,
+    ValidatedChatSnapshot,
 };
 use crate::tui::observation::RunResume;
 use kanto_frontend_shared::conversations::ending::ending_from_event;
+
+impl<T, W> SessionState<T, W> {
+    pub(in crate::tui) fn follow_continuation(&mut self, run_id: String) -> bool {
+        if self.closed
+            || self.pending.is_some()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.unresolved() || run.ticket.run_id == run_id)
+        {
+            return false;
+        }
+        self.run = Some(RunObservation {
+            ticket: RunTicket {
+                run_id,
+                chat_id: self.chat_id,
+                accepted_sequence: 0,
+            },
+            cursor: 0,
+            ending: None,
+            transport_error: None,
+        });
+        true
+    }
+}
 
 impl<T, W> RetainedSessions<T, W> {
     /// One existing reducer is called with the captured origin, never with the
@@ -52,6 +78,7 @@ impl<T, W> RetainedSessions<T, W> {
                     && (*chat_id > 0 && (state.chat_id == 0 || state.chat_id == *chat_id))
             }
             RuntimeEvent::SubmissionFailed { .. }
+            | RuntimeEvent::SubmissionAccessChanged { .. }
             | RuntimeEvent::OriginalAccepted { .. }
             | RuntimeEvent::OriginalObserved { .. } => kind == RequestKind::Submission,
             RuntimeEvent::Agent(_, _) | RuntimeEvent::SequencedAgent(_, _, _) => {
@@ -202,19 +229,16 @@ impl<T, W> RetainedSessions<T, W> {
     /// chat requires no active run; project/preferences never come from globals.
     pub(crate) fn install_snapshot(
         &mut self,
-        snapshot: ChatSnapshot,
+        snapshot: ValidatedChatSnapshot,
         project: impl FnOnce(&mut T, &ChatSnapshot),
     ) -> Result<(), SessionError> {
-        if !snapshot.valid() {
-            return Err(SessionError::InvalidSnapshot);
-        }
-        let state = self
-            .get_mut(snapshot.owner.tab)
-            .ok_or(SessionError::MissingTab)?;
+        let snapshot = snapshot.snapshot();
+        let owner = snapshot.owner();
+        let state = self.get_mut(owner.tab).ok_or(SessionError::MissingTab)?;
         let request = state
-            .request_matches(&snapshot.owner)
+            .request_matches(owner)
             .ok_or(SessionError::StaleOwner)?;
-        if request.kind != RequestKind::View || state.chat_id != snapshot.owner.source_chat {
+        if request.kind != RequestKind::View || state.chat_id != owner.source_chat {
             return Err(SessionError::StaleOwner);
         }
         if state.pending.is_some() {
@@ -223,11 +247,11 @@ impl<T, W> RetainedSessions<T, W> {
         if state.run.as_ref().is_some_and(RunObservation::unresolved) {
             return Err(SessionError::RunUnresolved);
         }
-        project(&mut state.transcript, &snapshot);
-        state.saved_next_access = snapshot.runtime.as_ref().and_then(|row| row.access_scope);
-        state.saved_runtime = snapshot.runtime.clone();
-        state.chat_project = snapshot.history.project.clone();
-        state.run = snapshot.active.as_ref().map(|active| RunObservation {
+        project(&mut state.transcript, snapshot);
+        state.saved_next_access = snapshot.runtime().and_then(|row| row.access_scope);
+        state.saved_runtime = snapshot.runtime().cloned();
+        state.chat_project = snapshot.history().project.clone();
+        state.run = snapshot.active().map(|active| RunObservation {
             ticket: RunTicket {
                 run_id: active.run_id.clone(),
                 chat_id: active.chat_id,
@@ -238,7 +262,7 @@ impl<T, W> RetainedSessions<T, W> {
             transport_error: None,
         });
         state.snapshot_loaded = true;
-        state.requests.remove(&snapshot.owner.request_generation);
+        state.requests.remove(&owner.request_generation);
         Ok(())
     }
 }

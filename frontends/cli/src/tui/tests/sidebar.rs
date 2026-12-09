@@ -5,12 +5,12 @@ use super::*;
 pub(super) fn daemon() -> Loopback {
     Loopback::new(|route, body| match route {
         "/api/conversations/todos" => json(serde_json::json!([])),
-        "/api/bots/list" => json(serde_json::json!([
+        "/api/bots/list" => json(serde_json::json!({"bots":[
             {"id":"review-bot","name":"Code reviewer","icon":"R","instructions":"Review selected changes.",
              "agent_id":"review","provider":"fixture","model":"Example model","thinking_variant":"low","created_at":0},
             {"id":"research-bot","name":"Research assistant","icon":"S","instructions":"Inspect selected references.",
              "agent_id":"research","provider":"fixture","model":"Example model","thinking_variant":"low","created_at":0}
-        ])),
+        ],"next":null})),
         "/api/bots/thread" => match body["id"].as_str() {
             Some("review-bot") => json(serde_json::json!(8)),
             Some("research-bot") => json(serde_json::json!(9)),
@@ -27,6 +27,20 @@ pub(super) fn daemon() -> Loopback {
             assert!(request["after"].is_null());
             let group = &request["group"];
             let query = request["query"].as_str().unwrap().to_lowercase();
+            if group == "BotThreads" {
+                assert!(query.is_empty());
+                return json(serde_json::json!({
+                    "chats":[{"id":10,"title":"Documentation outline","updated_at":"1794646800",
+                        "project_id":43,"bot_ids":["review-bot","research-bot"],"order":{"bucket":1,"position":0}}],
+                    "solo_threads":[
+                        {"id":8,"title":"Unicode test review","updated_at":"1794657560",
+                            "project_id":42,"bot_ids":["review-bot"]},
+                        {"id":9,"title":"Research notes","updated_at":"1794656880",
+                            "bot_ids":["research-bot"]}
+                    ],
+                    "next":null,"revision":1
+                }));
+            }
             let rows = [
                 (7, "Review greeting function", Some(42)),
                 (8, "Unicode test review", Some(42)),
@@ -41,7 +55,8 @@ pub(super) fn daemon() -> Loopback {
                 in_group && title.to_lowercase().contains(&query)
             })
             .take(limit as usize)
-            .map(|(id, title, project)| {
+            .enumerate()
+            .map(|(position, (id, title, project))| {
                 let bot_ids = if limit == 100 {
                     match id {
                         7 | 8 => vec!["review-bot"],
@@ -51,7 +66,8 @@ pub(super) fn daemon() -> Loopback {
                 } else { Vec::new() };
                 let updated = 1_794_657_600 - match id { 8 => 40, 9 => 720, 10 => 10_800, _ => 86_400 };
                 serde_json::json!({
-                    "id":id,"title":title,"updated_at":updated.to_string(),"project_id":project,"bot_ids":bot_ids
+                    "id":id,"title":title,"updated_at":updated.to_string(),"project_id":project,"bot_ids":bot_ids,
+                    "order":{"bucket":1,"position":position}
                 })
             })
             .collect::<Vec<_>>();
@@ -425,9 +441,7 @@ fn bot_sidebar_projects_latest_activity_and_opens_the_exact_group() {
                     "Documentation outline"
                 ]
             );
-            assert!(app.sidebar.palette.rows()[0]
-                .detail
-                .starts_with("The test keeps café"));
+            assert_eq!(app.sidebar.palette.rows()[0].detail, "Unicode test review");
             let reads = daemon.count("/api/conversations/transcript");
             screen(&mut app, width, height);
             let rail = app.sidebar.painted.as_ref().unwrap().geometry.rail.unwrap();
@@ -442,6 +456,7 @@ fn bot_sidebar_projects_latest_activity_and_opens_the_exact_group() {
                         no_color,
                         true,
                         1_794_657_600,
+                        &jiff::tz::TimeZone::UTC,
                     )
                 })
                 .unwrap();
@@ -484,16 +499,12 @@ fn opening_an_unread_chat_marks_the_loaded_message_seen() {
     use kanto_frontend_shared::presentation::row_status::RowStatus;
     let mut seen = 1;
     let daemon = Loopback::new(move |route, body| match route {
-        "/api/app/chats" | "/api/conversations/page" => {
+        "/api/conversations/page" => {
             let chats = serde_json::json!([{"id":7,"title":"Reading list","updated_at":"100",
-                "seen_through":seen,"last_message_id":2}]);
-            if route == "/api/app/chats" {
-                json(chats)
-            } else {
-                json(serde_json::json!({"chats":chats,"next":null,"revision":1}))
-            }
+                "seen_through":seen,"last_message_id":2,"order":{"bucket":0,"position":0}}]);
+            json(serde_json::json!({"chats":chats,"next":null,"revision":1}))
         }
-        "/api/chats/7/seen" => {
+        "/api/chats/7/read" => {
             seen = body["through"].as_i64().unwrap();
             json(serde_json::Value::Null)
         }
@@ -516,7 +527,7 @@ fn opening_an_unread_chat_marks_the_loaded_message_seen() {
     app.open_chat(7).unwrap();
     pump(&mut app, |app| app.selected().snapshot_loaded());
     screen(&mut app, 120, 40);
-    pump(&mut app, |_| daemon.count("/api/chats/7/seen") == 1);
+    pump(&mut app, |_| daemon.count("/api/chats/7/read") == 1);
     app.refresh_sidebar().unwrap();
     pump(&mut app, |app| !app.sidebar.palette.rows().is_empty());
     screen(&mut app, 120, 40);
@@ -524,7 +535,7 @@ fn opening_an_unread_chat_marks_the_loaded_message_seen() {
 }
 
 #[test]
-fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
+fn bot_sidebar_uses_titles_and_run_status_without_reading_history() {
     use kanto_frontend_shared::presentation::row_status::RowStatus;
     use std::sync::{
         atomic::{AtomicU8, Ordering},
@@ -534,10 +545,10 @@ fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
     let stage = Arc::new(AtomicU8::new(0));
     let daemon_stage = Arc::clone(&stage);
     let daemon = Loopback::new(move |route, body| match route {
-        "/api/bots/list" => json(serde_json::json!([
+        "/api/bots/list" => json(serde_json::json!({"bots":[
             {"id":"empty","name":"Research assistant","icon":"S","instructions":"Read","agent_id":"research","provider":"fixture","model":"Example","thinking_variant":"low","created_at":0},
             {"id":"busy","name":"Code reviewer","icon":"R","instructions":"Review","agent_id":"review","provider":"fixture","model":"Example","thinking_variant":"low","created_at":0}
-        ])),
+        ],"next":null})),
         "/api/attention/list" if daemon_stage.load(Ordering::Relaxed) == 1 => {
             json(serde_json::json!({"count":1,"rows":[{
                 "event_id":"bot-ask:review","kind":{"kind":"bot_ask","ask_id":"review","run_id":"active",
@@ -546,10 +557,14 @@ fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
             }]}))
         }
         "/api/attention/list" => json(serde_json::json!({"count":0,"rows":[]})),
-        "/api/conversations/page" => json(serde_json::json!({"chats":[
-            {"id":8,"title":"Review thread","updated_at":"100","bot_ids":["busy"]},
-            {"id":9,"title":"Research","updated_at":"90","bot_ids":["empty"]}
-        ],"next":null,"revision":1})),
+        "/api/conversations/page" => {
+            assert_eq!(body["request"]["group"], "BotThreads");
+            json(serde_json::json!({
+                "chats":[],
+                "solo_threads":[{"id":8,"title":"Review thread","updated_at":"100","bot_ids":["busy"]}],
+                "next":null,"revision":1
+            }))
+        }
         "/api/agent/run/active"
             if body["chat_id"] == 8 && daemon_stage.load(Ordering::Relaxed) < 2 =>
         {
@@ -557,22 +572,16 @@ fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
                 serde_json::json!({"run_id":"active","chat_id":8,"status":"running","mode":"build","snapshot_sequence":0,"transcript_message_id":0}),
             )
         }
-        "/api/conversations/transcript" if body["request"]["chat_id"] == 8 => {
-            let tail = body["request"]["before"].is_null();
-            let content = if tail {
-                "Ignore this tool output"
-            } else {
-                "**Last**\n question 世界"
-            };
-            json(
-                serde_json::json!({"entries":[{"message":{"id":if tail {20} else {19},"chat_id":8,
-                "role":if tail {"tool"} else {"user"},"content":content},"content_chars":content.chars().count(),"presentation_deferred":false,"tool_call_id":null}],
-                "next_before":if tail {Some(20)} else {None}}),
-            )
-        }
-        "/api/conversations/transcript" => {
-            json(serde_json::json!({"entries":[],"next_before":null}))
-        }
+        "/api/bots/thread" => json(match body["id"].as_str() {
+            Some("busy") => serde_json::json!(8),
+            _ => serde_json::Value::Null,
+        }),
+        "/api/runs/list" if daemon_stage.load(Ordering::Relaxed) < 2 => json(serde_json::json!({
+            "runs":[{
+                "run_id":"active","chat_id":8,"kind":"bot","title":"Review thread",
+                "origin":{"type":"session"},"created_at":1,"status":"running","worker_count":0
+            }],"next_before":null
+        })),
         "/api/agent/run/active" | "/api/app/runtime/default/load" => json(serde_json::Value::Null),
         _ => (404, b"null".to_vec(), false),
     });
@@ -610,7 +619,7 @@ fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
             .iter()
             .map(|row| row.detail)
             .collect::<Vec<_>>(),
-        ["Working…", "No chats yet"]
+        ["Review thread · Needs your OK", ""]
     );
 
     stage.store(2, Ordering::Relaxed);
@@ -626,13 +635,7 @@ fn bot_sidebar_empty_and_active_previews_follow_real_transcript_pages() {
         .iter()
         .find(|row| row.label == "Research assistant")
         .unwrap();
-    assert_eq!(reviewer.detail, "Last question 世界");
-    assert_eq!(empty.detail, "No chats yet");
-    assert!(daemon
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(route, body)| route == "/api/conversations/transcript"
-            && body["request"]["before"] == 20));
+    assert_eq!(reviewer.detail, "Review thread");
+    assert_eq!(empty.detail, "");
+    assert_eq!(daemon.count("/api/conversations/transcript"), 0);
 }

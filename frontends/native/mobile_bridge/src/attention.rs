@@ -6,20 +6,15 @@
 use crate::api::{AttentionAccount, AttentionFeed, AttentionKind, AttentionRow, SecretCondition};
 use crate::machines::{self, describe};
 use crate::transcript::prompts;
-use futures_util::future::join_all;
 use kanto_client::{
     attention::AttentionConnection, connectors::ConnectorConnection,
-    providers::ProviderAccountsConnection,
+    providers::usage_reporting::UsageReportingConnection,
 };
 use kanto_contracts::{
-    attention as wire,
-    providers::inventory::{all_providers, find_provider},
-    secrets::SecretState,
+    attention as wire, providers::inventory::find_provider, secrets::SecretState,
 };
 use kanto_frontend_shared::presentation::connectors::status_label;
 use std::collections::BTreeMap;
-
-pub(crate) mod reset;
 
 pub(crate) async fn list(machine_id: String) -> Result<AttentionFeed, String> {
     let connection = machines::connection(&machine_id)?;
@@ -75,25 +70,16 @@ impl Names {
                     .collect();
             }
         }
-        if rows.iter().any(|row| {
-            matches!(
-                row.kind,
-                Wire::AccountSignIn { .. } | Wire::QuotaLow { .. } | Wire::ResetExpiring { .. }
-            )
-        }) {
-            let providers = all_providers();
-            let lists = join_all(
-                providers
-                    .iter()
-                    .map(|provider| connection.list_provider_accounts(provider.id.to_owned())),
-            )
-            .await;
-            names.accounts = lists
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|account| (account.id, (account.provider_id, account.label)))
-                .collect();
+        if rows
+            .iter()
+            .any(|row| matches!(row.kind, Wire::QuotaLow { .. } | Wire::ResetExpiring { .. }))
+        {
+            if let Ok(accounts) = connection.usage_accounts().await {
+                names.accounts = accounts
+                    .into_iter()
+                    .map(|account| (account.account_id, (account.provider_id, account.label)))
+                    .collect();
+            }
         }
         names
     }
@@ -102,15 +88,7 @@ impl Names {
     /// account shows its id and no label.
     fn account(&self, id: &str) -> AttentionAccount {
         match self.accounts.get(id) {
-            Some((provider, label)) => {
-                let found = find_provider(provider);
-                AttentionAccount {
-                    account_id: id.to_owned(),
-                    provider: found.map_or_else(|| provider.clone(), |p| p.label.to_owned()),
-                    label: label.clone(),
-                    logo_svg: found.map(|p| p.logo_svg.to_owned()),
-                }
-            }
+            Some((provider, label)) => named_account(id, provider, label),
             None => AttentionAccount {
                 account_id: id.to_owned(),
                 provider: id.to_owned(),
@@ -118,6 +96,16 @@ impl Names {
                 logo_svg: None,
             },
         }
+    }
+}
+
+fn named_account(id: &str, provider_id: &str, label: &str) -> AttentionAccount {
+    let provider = find_provider(provider_id);
+    AttentionAccount {
+        account_id: id.to_owned(),
+        provider: provider.map_or(provider_id, |entry| entry.label).to_owned(),
+        label: label.to_owned(),
+        logo_svg: provider.map(|entry| entry.logo_svg.to_owned()),
     }
 }
 
@@ -142,18 +130,26 @@ fn kind(kind: wire::AttentionKind, names: &Names) -> AttentionKind {
             bot_name,
             action,
             command,
+            command_truncated,
             scope,
         } => AttentionKind::BotAsk {
             ask_id,
             run_id,
             bot_name,
             action,
+            command_truncated: command_truncated.unwrap_or_else(|| {
+                // Older daemons didn't say whether a full preview was cut.
+                command
+                    .as_ref()
+                    .is_some_and(|text| text.chars().nth(4095).is_some())
+            }),
             command,
             scope: scope.key(),
         },
         Wire::Question { question } => AttentionKind::Question {
             question_id: question.id.clone(),
             prompts: prompts(&question),
+            handoff: question.handoff.map(|target| target.label().into()),
         },
         Wire::FailedRun {
             run_id,
@@ -172,6 +168,8 @@ fn kind(kind: wire::AttentionKind, names: &Names) -> AttentionKind {
             files,
             added,
             removed,
+            branch,
+            scan_fault,
         } => AttentionKind::Changes {
             bot_id: target.bot_id,
             project_id: target.project_id,
@@ -179,6 +177,8 @@ fn kind(kind: wire::AttentionKind, names: &Names) -> AttentionKind {
             files,
             added,
             removed,
+            branch,
+            scan_fault,
         },
         Wire::ConnectorDown {
             connection_id,
@@ -194,23 +194,39 @@ fn kind(kind: wire::AttentionKind, names: &Names) -> AttentionKind {
             status: status_label(status).to_owned(),
             explanation,
         },
+        Wire::ScheduleConfirm {
+            schedule_id,
+            revision,
+            occurrence_id,
+            title,
+        } => AttentionKind::ScheduleConfirm {
+            schedule_id,
+            revision,
+            occurrence_id,
+            title,
+        },
         Wire::ScheduleBlocked {
             schedule_id,
+            revision,
             title,
             reason,
         } => AttentionKind::ScheduleBlocked {
             schedule_id,
+            revision,
             title,
             reason,
         },
-        Wire::ScheduleResult {
-            occurrence_id,
-            title,
-            message_id,
-        } => AttentionKind::ScheduleResult {
-            occurrence_id,
-            title,
-            message_id,
+        Wire::BrowserTakeover {
+            profile,
+            page,
+            url,
+            reason,
+        } => AttentionKind::BrowserTakeover {
+            profile,
+            session: page.session,
+            tab: page.tab,
+            url,
+            reason,
         },
         Wire::SecretExpiring {
             name,
@@ -226,13 +242,13 @@ fn kind(kind: wire::AttentionKind, names: &Names) -> AttentionKind {
                 SecretState::Unavailable => SecretCondition::Unavailable,
             },
         },
-        Wire::AccountSignIn { account_id, label } => {
-            let mut account = names.account(&account_id);
-            if account.label.is_empty() {
-                account.label = label;
-            }
-            AttentionKind::AccountSignIn { account }
-        }
+        Wire::AccountSignIn {
+            account_id,
+            provider_id,
+            label,
+        } => AttentionKind::AccountSignIn {
+            account: named_account(&account_id, &provider_id, &label),
+        },
         Wire::QuotaLow {
             account_id,
             window,
@@ -268,6 +284,7 @@ mod tests {
                 bot_name: "Bot".into(),
                 action: "run a command".into(),
                 command: Some("git status".into()),
+                command_truncated: Some(false),
                 scope: kanto_contracts::bots::BotScope::Commands,
             },
             &Names::default(),
@@ -275,6 +292,52 @@ mod tests {
         assert!(
             matches!(kind, AttentionKind::BotAsk { ask_id, command: Some(command), .. }
             if ask_id == "ask" && command == "git status")
+        );
+    }
+
+    #[test]
+    fn schedule_confirmation_keeps_the_decision_identity() {
+        assert_eq!(
+            kind(
+                wire::AttentionKind::ScheduleConfirm {
+                    schedule_id: "schedule".into(),
+                    revision: 12,
+                    occurrence_id: "occurrence".into(),
+                    title: "Morning review".into(),
+                },
+                &Names::default(),
+            ),
+            AttentionKind::ScheduleConfirm {
+                schedule_id: "schedule".into(),
+                revision: 12,
+                occurrence_id: "occurrence".into(),
+                title: "Morning review".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn browser_takeover_keeps_the_session_and_tab() {
+        assert_eq!(
+            kind(
+                wire::AttentionKind::BrowserTakeover {
+                    profile: "work".into(),
+                    page: kanto_contracts::browser::BrowserPage {
+                        session: 42,
+                        tab: 7,
+                    },
+                    url: None,
+                    reason: "Sign in".into(),
+                },
+                &Names::default(),
+            ),
+            AttentionKind::BrowserTakeover {
+                profile: "work".into(),
+                session: 42,
+                tab: 7,
+                url: None,
+                reason: "Sign in".into(),
+            }
         );
     }
 
@@ -305,9 +368,11 @@ mod tests {
                         project_id: "project".into(),
                     },
                     revision: "rev".into(),
+                    scan_fault: None,
                     files: 2,
                     added: 4,
                     removed: 1,
+                    branch: Some("bot/teammate".into()),
                 },
                 bot_id: Some("bot".into()),
                 project_id: Some("project".into()),
@@ -328,6 +393,8 @@ mod tests {
                 files: 2,
                 added: 4,
                 removed: 1,
+                branch: Some("bot/teammate".into()),
+                scan_fault: None,
             }
         );
     }
@@ -363,10 +430,11 @@ mod tests {
         assert_eq!(account.label, "Work");
         assert_eq!(account.provider, "OpenAI");
         assert!(account.logo_svg.is_some());
-        // An unknown account shows its id; a sign-in row falls back to its own label.
+        // A sign-in row names the provider without looking up the account.
         let AttentionKind::AccountSignIn { account } = kind(
             wire::AttentionKind::AccountSignIn {
                 account_id: "gone".into(),
+                provider_id: "openai".into(),
                 label: "Personal".into(),
             },
             &names,
@@ -375,8 +443,8 @@ mod tests {
         };
         assert_eq!(
             (account.provider.as_str(), account.label.as_str()),
-            ("gone", "Personal")
+            ("OpenAI", "Personal")
         );
-        assert_eq!(account.logo_svg, None);
+        assert!(account.logo_svg.is_some());
     }
 }

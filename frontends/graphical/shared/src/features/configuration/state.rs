@@ -5,7 +5,6 @@
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct SettingsState {
     pub(crate) runtime_save_pending: bool,
-    pub(crate) runtime_error: Option<String>,
     /// Immutable original write custody shares the SAME mounted AppState lifetime.
     pub(crate) original: super::operations::State,
     /// Last settings/save error shown to the user. Cleared by an accepted save.

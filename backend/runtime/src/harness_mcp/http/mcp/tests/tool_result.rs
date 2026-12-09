@@ -1,6 +1,6 @@
 use super::*;
+use crate::conversations::StoredMessage;
 use kanto_contracts::{
-    conversations::sessions::StoredMessage,
     providers::wire::{ChatMessage, ChatRole, ToolCall},
     tools::ToolPresentation,
 };

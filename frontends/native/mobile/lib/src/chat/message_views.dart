@@ -7,6 +7,7 @@ import '../settings/phone_preferences.dart';
 import '../color_tokens.dart';
 import '../workspace/tool_style.dart' show codeFontFamily;
 import '../icons.dart';
+import '../mock_icons.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart';
 import 'answer_quote.dart';
@@ -80,6 +81,53 @@ class UserMessage extends StatelessWidget {
   }
 }
 
+/// The markdown look of an answer, shared with plan documents.
+MarkdownStyleSheet answerStyleSheet(BuildContext context) {
+  final theme = Theme.of(context);
+  final colors = KantoColors.of(context);
+  final body = TextStyle(
+    color: colors.textPrimary,
+    fontSize: bodySize,
+    height: bodyHeight,
+  );
+  // The code size is relative to the 12px the app has always used.
+  final codeSize = PhonePreferencesScope.maybeOf(context)?.value?.codeSize;
+  final codeScale = (codeSize ?? 12) / 12;
+  return MarkdownStyleSheet.fromTheme(theme).copyWith(
+    p: body,
+    h1: body.copyWith(fontSize: 24, fontWeight: FontWeight.w600, height: 1.25),
+    h2: body.copyWith(fontSize: 20, fontWeight: FontWeight.w600, height: 1.3),
+    h3: body.copyWith(fontSize: 17, fontWeight: FontWeight.w600, height: 1.4),
+    h4: body.copyWith(fontSize: 16, fontWeight: FontWeight.w600),
+    a: TextStyle(
+      color: colors.link,
+      decoration: TextDecoration.underline,
+      decorationColor: colors.link,
+    ),
+    // Inline code is 0.88em on a raised chip.
+    code: TextStyle(
+      fontFamily: codeFontFamily(context),
+      fontSize: bodySize * 0.88 * codeScale,
+      color: colors.textPrimary,
+      backgroundColor: colors.raised,
+    ),
+    codeblockDecoration: BoxDecoration(
+      color: colors.panel,
+      border: Border.all(color: colors.border),
+      borderRadius: BorderRadius.circular(10),
+    ),
+    codeblockPadding: const EdgeInsets.symmetric(horizontal: 15, vertical: 13),
+    blockquote: TextStyle(color: colors.textSecondary),
+    blockquoteDecoration: BoxDecoration(
+      border: Border(left: BorderSide(color: colors.border)),
+    ),
+    blockquotePadding: const EdgeInsets.only(left: 16),
+    listBullet: TextStyle(color: colors.textMuted),
+    listIndent: 24,
+    blockSpacing: 12,
+  );
+}
+
 /// The assistant's answer as Markdown, then its copy and fork actions. Raw HTML
 /// is never rendered and links are shown as text, not opened.
 class AssistantMessage extends StatelessWidget {
@@ -102,58 +150,9 @@ class AssistantMessage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = KantoColors.of(context);
-    final body = TextStyle(
-      color: colors.textPrimary,
-      fontSize: bodySize,
-      height: bodyHeight,
-    );
     final copyAllowed =
         PhonePreferencesScope.maybeOf(context)?.value?.clipboardCopy ?? true;
-    // The code size is relative to the 12px the app has always used.
-    final codeSize = PhonePreferencesScope.maybeOf(context)?.value?.codeSize;
-    final codeScale = (codeSize ?? 12) / 12;
-    final sheet = MarkdownStyleSheet.fromTheme(theme).copyWith(
-      p: body,
-      h1: body.copyWith(
-        fontSize: 24,
-        fontWeight: FontWeight.w600,
-        height: 1.25,
-      ),
-      h2: body.copyWith(fontSize: 20, fontWeight: FontWeight.w600, height: 1.3),
-      h3: body.copyWith(fontSize: 17, fontWeight: FontWeight.w600, height: 1.4),
-      h4: body.copyWith(fontSize: 16, fontWeight: FontWeight.w600),
-      a: TextStyle(
-        color: colors.link,
-        decoration: TextDecoration.underline,
-        decorationColor: colors.link,
-      ),
-      // Inline code is 0.88em on a raised chip.
-      code: TextStyle(
-        fontFamily: codeFontFamily(context),
-        fontSize: bodySize * 0.88 * codeScale,
-        color: colors.textPrimary,
-        backgroundColor: colors.raised,
-      ),
-      codeblockDecoration: BoxDecoration(
-        color: colors.panel,
-        border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      codeblockPadding: const EdgeInsets.symmetric(
-        horizontal: 15,
-        vertical: 13,
-      ),
-      blockquote: TextStyle(color: colors.textSecondary),
-      blockquoteDecoration: BoxDecoration(
-        border: Border(left: BorderSide(color: colors.border)),
-      ),
-      blockquotePadding: const EdgeInsets.only(left: 16),
-      listBullet: TextStyle(color: colors.textMuted),
-      listIndent: 24,
-      blockSpacing: 12,
-    );
+    final sheet = answerStyleSheet(context);
     final quote = onQuote;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -308,7 +307,6 @@ class _ThinkingBlockState extends State<ThinkingBlock>
       color: colors.textSecondary,
       fontWeight: FontWeight.w500,
     );
-    final copyAllowed = preferences?.clipboardCopy ?? true;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -401,42 +399,33 @@ class _ThinkingBlockState extends State<ThinkingBlock>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: double.infinity,
-                margin: const EdgeInsets.only(left: 15, top: 8),
-                padding: const EdgeInsets.only(left: 12),
-                decoration: BoxDecoration(
-                  border: Border(left: BorderSide(color: colors.border)),
-                ),
-                child: MarkdownBody(
-                  data: widget.text,
-                  selectable: true,
-                  styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
-                    code: MarkdownStyleSheet.fromTheme(
-                      theme,
-                    ).code?.copyWith(fontFamily: codeFontFamily(context)),
-                    p: TextStyle(
-                      color: colors.textSecondary,
-                      fontSize: 13,
-                      height: 1.55,
-                    ),
-                    strong: TextStyle(
-                      color: colors.textSecondary,
-                      fontWeight: FontWeight.w600,
+              // The mock's thought: muted italic text under its label, with
+              // no rule, indent or copy action of its own.
+              Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 6),
+                child: Opacity(
+                  opacity: .72,
+                  child: MarkdownBody(
+                    data: widget.text,
+                    selectable: true,
+                    styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
+                      code: MarkdownStyleSheet.fromTheme(
+                        theme,
+                      ).code?.copyWith(fontFamily: codeFontFamily(context)),
+                      p: TextStyle(
+                        color: colors.textSecondary,
+                        fontSize: 13,
+                        height: 1.55,
+                        fontStyle: FontStyle.italic,
+                      ),
+                      strong: TextStyle(
+                        color: colors.textSecondary,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ),
               ),
-              if (copyAllowed && widget.text.trim().isNotEmpty)
-                Padding(
-                  padding: const EdgeInsets.only(left: 15, top: 4),
-                  child: _MessageAction(
-                    label: 'Copy reasoning',
-                    icon: const WebIcon.copy(),
-                    onPressed: () =>
-                        Clipboard.setData(ClipboardData(text: widget.text)),
-                  ),
-                ),
             ],
           ),
         ),
@@ -445,17 +434,30 @@ class _ThinkingBlockState extends State<ThinkingBlock>
   }
 }
 
-/// A quiet line between messages: a stop or a compaction marker.
+/// A quiet line between messages: a stop, a compaction marker or a sent
+/// reminder.
 class NoticeLine extends StatelessWidget {
-  const NoticeLine({super.key, required this.text, required this.kind});
+  const NoticeLine({
+    super.key,
+    required this.text,
+    required this.kind,
+    this.names = const [],
+  });
 
   final String text;
   final NoticeKind kind;
 
+  /// A sent reminder's prompt names.
+  final List<String> names;
+
   @override
   Widget build(BuildContext context) {
     if (kind == NoticeKind.error) return const SizedBox.shrink();
-    final color = KantoColors.of(context).textSecondary;
+    final colors = KantoColors.of(context);
+    final color = colors.textSecondary;
+    if (kind == NoticeKind.reminder) {
+      return _ReminderLine(text: text, names: names);
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Text(
@@ -469,42 +471,99 @@ class NoticeLine extends StatelessWidget {
   }
 }
 
-/// A problem shown plainly under the app bar. Dismissed by the owner, not by time.
-class ProblemBanner extends StatelessWidget {
-  const ProblemBanner({
-    super.key,
-    required this.message,
-    required this.onRetry,
-  });
+/// After the mock's ReminderLine: "Reminded: Stay in budget" right under your
+/// message, the mark and chevron muted and the words secondary. It opens to the exact text
+/// the turn sent, as one full-width block.
+class _ReminderLine extends StatefulWidget {
+  const _ReminderLine({required this.text, required this.names});
 
-  final String message;
-  final VoidCallback? onRetry;
+  final String text;
+  final List<String> names;
+
+  @override
+  State<_ReminderLine> createState() => _ReminderLineState();
+}
+
+class _ReminderLineState extends State<_ReminderLine> {
+  var _open = false;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final colors = KantoColors.of(context);
-    return Material(
-      color: colors.panel,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 8, 8, 8),
-        child: Row(
-          children: [
-            Icon(Icons.error_outline_rounded, size: 18, color: colors.danger),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                message,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: colors.textPrimary,
+    final duration = phoneReducedMotion(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 160);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: Semantics(
+            button: true,
+            expanded: _open,
+            child: InkWell(
+              onTap: () => setState(() => _open = !_open),
+              borderRadius: BorderRadius.circular(8),
+              hoverColor: colors.hover,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 44),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      MockIcon('repeat', size: 13, color: colors.textMuted),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          widget.names.isEmpty
+                              ? 'Reminded'
+                              : 'Reminded: ${widget.names.join(', ')}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: colors.textSecondary,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      AnimatedRotation(
+                        turns: _open ? .5 : 0,
+                        duration: duration,
+                        curve: Curves.ease,
+                        child: MockIcon(
+                          'chevron',
+                          size: 13,
+                          color: colors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
-            if (onRetry != null)
-              TextButton(onPressed: onRetry, child: const Text('Retry')),
-          ],
+          ),
         ),
-      ),
+        AnimatedSize(
+          duration: duration,
+          curve: Curves.easeOut,
+          alignment: Alignment.topCenter,
+          child: _open
+              ? Padding(
+                  padding: const EdgeInsets.only(top: 2, bottom: 6),
+                  child: SelectableText(
+                    widget.text,
+                    style: TextStyle(
+                      color: colors.textSecondary,
+                      fontSize: 13,
+                      height: 1.5,
+                    ),
+                  ),
+                )
+              : const SizedBox(width: double.infinity),
+        ),
+      ],
     );
   }
 }

@@ -1,6 +1,5 @@
 //! User-selected input custody and typed daemon attachment operations.
 use crate::connection::Session;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_client::attachments::AttachmentConnection;
 use kanto_contracts::attachments::*;
 use kanto_platform::native_files::SelectedFile;
@@ -27,24 +26,46 @@ pub(crate) async fn upload(
             size: file.size,
         };
         let file = std::sync::Arc::new(file);
-        rows.push(
-            session
-                .connection()
-                .upload_attachment_stream(
-                    request,
-                    move |offset| {
-                        let file = file.clone();
-                        async move {
-                            tokio::task::spawn_blocking(move || file.read_chunk(offset))
-                                .await
-                                .map_err(|_| kanto_client::connection::ClientError::InvalidRequest)?
-                                .map_err(|_| kanto_client::connection::ClientError::InvalidRequest)
-                        }
-                    },
-                    |_, _| true,
-                )
-                .await?,
-        );
+        let result = session
+            .connection()
+            .upload_attachment_stream(
+                request,
+                move |offset| {
+                    let file = file.clone();
+                    async move {
+                        tokio::task::spawn_blocking(move || file.read_chunk(offset))
+                            .await
+                            .map_err(|_| kanto_client::connection::ClientError::InvalidRequest)?
+                            .map_err(|_| kanto_client::connection::ClientError::InvalidRequest)
+                    }
+                },
+                |_| true,
+            )
+            .await;
+        match result {
+            Ok(attachment) => rows.push(attachment),
+            Err(error) => {
+                let mut unconfirmed = Vec::new();
+                for attachment in rows {
+                    let id = attachment.file.id;
+                    if session
+                        .connection()
+                        .retire_attachment(project_directory.clone(), id.clone())
+                        .await
+                        .is_err()
+                    {
+                        unconfirmed.push(crate::app::one_line(&id, usize::MAX));
+                    }
+                }
+                if unconfirmed.is_empty() {
+                    return Err(error.into());
+                }
+                anyhow::bail!(
+                    "{error} Couldn't confirm removal of attachments: {}.",
+                    unconfirmed.join(", ")
+                );
+            }
+        }
     }
     Ok(rows)
 }
@@ -66,20 +87,8 @@ pub(crate) async fn download(
             "Attachment response changed."
         );
         total = Some(chunk.total);
-        let data = STANDARD.decode(chunk.data_base64)?;
-        anyhow::ensure!(
-            data.len() <= ATTACHMENT_CHUNK_BYTES
-                && offset
-                    .checked_add(data.len() as u64)
-                    .is_some_and(|end| end <= chunk.total),
-            "Invalid attachment response."
-        );
-        anyhow::ensure!(
-            !data.is_empty() || offset == chunk.total,
-            "Incomplete attachment response."
-        );
-        output.write_all(&data)?;
-        offset += data.len() as u64;
+        output.write_all(&chunk.bytes)?;
+        offset += chunk.bytes.len() as u64;
         if offset == chunk.total {
             return Ok(());
         }

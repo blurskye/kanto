@@ -2,20 +2,52 @@ use super::super::{ProviderExportedTool, ToolDefinition};
 use kanto_contracts::tools::ToolPresentationKind;
 use serde_json::{json, Value};
 
-use super::super::{ExportedToolContext, ExportedToolResult};
+use super::super::{ExportedToolContext, ExportedToolDiscovery, ExportedToolResult};
 
 const SERVICES: &[Service] = &[
     Service {
         id: "web_search",
         endpoint: "https://api.z.ai/api/mcp/web_search_prime/mcp",
+        tools: &[Tool {
+            remote_name: "webSearchPrime",
+            public_name: "zai__web_search",
+            label: "Z.AI web search",
+            presentation: ToolPresentationKind::Search,
+        }],
     },
     Service {
         id: "web_reader",
         endpoint: "https://api.z.ai/api/mcp/web_reader/mcp",
+        tools: &[Tool {
+            remote_name: "webReader",
+            public_name: "zai__web_reader",
+            label: "Z.AI web reader",
+            presentation: ToolPresentationKind::Fetch,
+        }],
     },
     Service {
         id: "zread",
         endpoint: "https://api.z.ai/api/mcp/zread/mcp",
+        tools: &[
+            Tool {
+                remote_name: "search_doc",
+                public_name: "zai__zread_search_doc",
+                label: "Z.AI repository documentation search",
+                presentation: ToolPresentationKind::Search,
+            },
+            Tool {
+                remote_name: "get_repo_structure",
+                public_name: "zai__zread_repo_structure",
+                label: "Z.AI repository structure",
+                presentation: ToolPresentationKind::List,
+            },
+            Tool {
+                remote_name: "read_file",
+                public_name: "zai__zread_file",
+                label: "Z.AI repository file reader",
+                presentation: ToolPresentationKind::Fetch,
+            },
+        ],
     },
 ];
 
@@ -23,24 +55,45 @@ const SERVICES: &[Service] = &[
 struct Service {
     id: &'static str,
     endpoint: &'static str,
+    tools: &'static [Tool],
+}
+
+struct Tool {
+    remote_name: &'static str,
+    public_name: &'static str,
+    label: &'static str,
+    presentation: ToolPresentationKind,
 }
 
 pub(super) async fn discover(
     client: &crate::providers::data::AdapterClient,
     credential: &str,
-) -> anyhow::Result<Vec<ProviderExportedTool>> {
-    let mut tools = Vec::new();
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<ExportedToolDiscovery> {
+    let mut discovery = ExportedToolDiscovery::default();
     let mut failures = Vec::new();
     for service in SERVICES {
-        match discover_service(client, credential, *service).await {
-            Ok(mut discovered) => tools.append(&mut discovered),
-            Err(error) => failures.push(format!("{}: {error}", service.id)),
+        if tokio::time::Instant::now() >= deadline {
+            discovery.timed_out = true;
+            failures.push("Discovery timed out.".to_owned());
+            break;
+        }
+        match tokio::time::timeout_at(deadline, discover_service(client, credential, *service))
+            .await
+        {
+            Ok(Ok(mut discovered)) => discovery.tools.append(&mut discovered),
+            Ok(Err(error)) => failures.push(format!("{}: {error}", service.id)),
+            Err(_) => {
+                discovery.timed_out = true;
+                failures.push(format!("{}: discovery timed out", service.id));
+                break;
+            }
         }
     }
-    if tools.is_empty() && !failures.is_empty() {
+    if discovery.tools.is_empty() && !failures.is_empty() {
         anyhow::bail!("Z.AI tool discovery failed ({})", failures.join("; "))
     }
-    Ok(tools)
+    Ok(discovery)
 }
 
 pub(super) async fn execute(
@@ -59,10 +112,8 @@ pub(super) async fn execute(
             capture.refuses_redirects(),
             "Provider MCP requires the known no-redirect transport constructor."
         );
-        let mut session = crate::integrations::mcp::streamable_http::Session::connect_guarded(
-            capture
-                .for_dispatch(i64::try_from(crate::storage::unix_timestamp()?)?)
-                .await?,
+        let mut session = crate::integrations::mcp::streamable_http::Session::connect_captured(
+            capture,
             service.endpoint,
             credential,
             client,
@@ -77,14 +128,63 @@ pub(super) async fn execute(
             // Provider failures may echo the protected request credential.
             anyhow::bail!("Z.AI tool `{tool_name}` failed.")
         }
+        let sources = (service.id == "web_search").then(|| search_sources(&result));
         return Ok(ExportedToolResult {
             ok: true,
-            output: crate::integrations::mcp::stringify_mcp_response(&result),
-            sources: None,
+            sources,
+            output: crate::integrations::mcp::stringify_mcp_response(result),
             updated_credential: None,
-        });
+        }
+        .redact_credential(credential));
     }
     anyhow::bail!("Z.AI tool `{tool_name}` is not available")
+}
+
+fn search_sources(response: &Value) -> kanto_contracts::tools::ToolSources {
+    use crate::providers::tool_sources::{bounded_sources, source};
+    use kanto_contracts::tools::ToolSource;
+
+    fn records(value: &Value) -> impl Iterator<Item = ToolSource> + '_ {
+        value
+            .as_array()
+            .or_else(|| value.get("search_result").and_then(Value::as_array))
+            .into_iter()
+            .flatten()
+            .filter_map(|record| {
+                source(
+                    record
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .or_else(|| record.get("link").and_then(Value::as_str))?,
+                    record.get("title").and_then(Value::as_str),
+                    record
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .or_else(|| record.get("snippet").and_then(Value::as_str)),
+                )
+            })
+    }
+
+    if let Some(value) = response.get("structuredContent") {
+        let sources = bounded_sources(records(value));
+        if !sources.links.is_empty() {
+            return sources;
+        }
+    }
+    let mut sources = Vec::new();
+    for item in response["content"].as_array().into_iter().flatten() {
+        let Some(value) = item["text"]
+            .as_str()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        else {
+            continue;
+        };
+        sources.extend(records(&value).take(33 - sources.len()));
+        if sources.len() == 33 {
+            break;
+        }
+    }
+    bounded_sources(sources)
 }
 
 async fn discover_service(
@@ -99,10 +199,8 @@ async fn discover_service(
         capture.refuses_redirects(),
         "Provider MCP requires the known no-redirect transport constructor."
     );
-    let mut session = crate::integrations::mcp::streamable_http::Session::connect_guarded(
-        capture
-            .for_dispatch(i64::try_from(crate::storage::unix_timestamp()?)?)
-            .await?,
+    let mut session = crate::integrations::mcp::streamable_http::Session::connect_captured(
+        capture,
         service.endpoint,
         credential,
         client,
@@ -116,89 +214,71 @@ async fn discover_service(
         .collect())
 }
 
-fn normalize_tool(service: Service, tool: Value) -> Option<ProviderExportedTool> {
-    let remote_name = tool.get("name")?.as_str()?;
-    let public_name = public_name(service.id, remote_name)?;
-    let description = tool
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("Z.AI Coding Plan MCP tool")
-        .to_owned();
-    let parameters = tool
-        .get("inputSchema")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}}));
+fn normalize_tool(
+    service: Service,
+    tool: crate::integrations::mcp::ListedTool,
+) -> Option<ProviderExportedTool> {
+    let spec = service
+        .tools
+        .iter()
+        .find(|spec| spec.remote_name == tool.name)?;
+    let description = if tool.description.is_empty() {
+        "Z.AI Coding Plan MCP tool".to_owned()
+    } else {
+        tool.description
+    };
     Some(ProviderExportedTool {
         definition: ToolDefinition {
-            name: public_name,
+            name: spec.public_name.to_owned(),
             description,
-            parameters,
+            parameters: tool.input_schema,
         },
-        label: label(service.id, remote_name),
-        presentation: match (service.id, remote_name) {
-            ("web_search", _) | ("zread", "search_doc") => ToolPresentationKind::Search,
-            ("web_reader", _) | ("zread", "read_file") => ToolPresentationKind::Fetch,
-            ("zread", "get_repo_structure") => ToolPresentationKind::List,
-            _ => ToolPresentationKind::Other,
-        },
+        label: spec.label.to_owned(),
+        presentation: spec.presentation,
         cancellation: kanto_contracts::tools::ToolCancellation::Settle,
         experimental: false,
     })
 }
 
-fn public_name(service: &str, remote_name: &str) -> Option<String> {
-    match (service, remote_name) {
-        ("web_search", "webSearchPrime") => Some("zai__web_search".to_owned()),
-        ("web_reader", "webReader") => Some("zai__web_reader".to_owned()),
-        ("zread", "search_doc") => Some("zai__zread_search_doc".to_owned()),
-        ("zread", "get_repo_structure") => Some("zai__zread_repo_structure".to_owned()),
-        ("zread", "read_file") => Some("zai__zread_file".to_owned()),
-        _ => None,
-    }
-}
-
 fn remote_tool(public_name: &str) -> Option<(Service, &'static str)> {
-    let (service_id, remote_name) = match public_name {
-        "zai__web_search" => ("web_search", "webSearchPrime"),
-        "zai__web_reader" => ("web_reader", "webReader"),
-        "zai__zread_search_doc" => ("zread", "search_doc"),
-        "zai__zread_repo_structure" => ("zread", "get_repo_structure"),
-        "zai__zread_file" => ("zread", "read_file"),
-        _ => return None,
-    };
-    SERVICES
-        .iter()
-        .copied()
-        .find(|service| service.id == service_id)
-        .map(|service| (service, remote_name))
-}
-
-fn label(service: &str, remote_name: &str) -> String {
-    match (service, remote_name) {
-        ("web_search", _) => "Z.AI web search".to_owned(),
-        ("web_reader", _) => "Z.AI web reader".to_owned(),
-        ("zread", "search_doc") => "Z.AI repository documentation search".to_owned(),
-        ("zread", "get_repo_structure") => "Z.AI repository structure".to_owned(),
-        ("zread", "read_file") => "Z.AI repository file reader".to_owned(),
-        _ => remote_name.to_owned(),
-    }
+    SERVICES.iter().copied().find_map(|service| {
+        let tool = service
+            .tools
+            .iter()
+            .find(|tool| tool.public_name == public_name)?;
+        Some((service, tool.remote_name))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    fn listed_tool(name: &str, description: &str) -> crate::integrations::mcp::ListedTool {
+        crate::integrations::mcp::ListedTool {
+            name: name.into(),
+            description: description.into(),
+            input_schema: serde_json::json!({"type":"object"}),
+        }
+    }
 
     #[test]
     fn maps_only_verified_zai_mcp_tools() {
         let service = SERVICES[0];
-        let tool = normalize_tool(
-            service,
-            json!({"name":"webSearchPrime","description":"Search","inputSchema":{"type":"object"}}),
-        )
-        .unwrap();
+        let tool = normalize_tool(service, listed_tool("webSearchPrime", "Search")).unwrap();
         assert_eq!(tool.definition.name, "zai__web_search");
-        assert!(normalize_tool(service, json!({"name":"unknown"})).is_none());
+        assert!(normalize_tool(service, listed_tool("unknown", "")).is_none());
+
+        let malformed = vec![json!({"link": 7}); 8];
+        let sources = search_sources(&json!({"content": [
+            {"text": json!({"search_result": malformed}).to_string()},
+            {"text": json!({"search_result": [
+                {"title": "One", "link": "https://example.com/one"}
+            ]}).to_string()},
+            {"text": json!([{"title": "Two", "link": "https://example.com/two"}]).to_string()}
+        ]}));
+        assert_eq!(sources.links.len(), 2);
+        assert_eq!(sources.links[0].url, "https://example.com/one");
+        assert_eq!(sources.links[1].url, "https://example.com/two");
     }
 
     /// A discovered web_reader is the provider's own fetch tool, so it must
@@ -206,27 +286,26 @@ mod tests {
     #[test]
     fn discovered_web_reader_suppresses_native_fetch() {
         use crate::providers::adapter::ProviderAdapter;
-        use crate::tools::registry::provider_fetch_offered;
+        use crate::tools::registry::default_web_tools;
         let adapter: &dyn ProviderAdapter = &super::super::ADAPTER;
         let (service, remote) = remote_tool("zai__web_reader").unwrap();
-        let discovered = normalize_tool(
-            service,
-            json!({"name": remote, "description": "Read a web page", "inputSchema": {"type": "object"}}),
-        )
-        .unwrap();
+        let discovered = normalize_tool(service, listed_tool(remote, "Read a web page")).unwrap();
         assert_eq!(
             discovered.presentation,
             kanto_contracts::tools::ToolPresentationKind::Fetch
         );
         let offered = [(adapter, discovered)];
-        assert!(provider_fetch_offered(Some(adapter.spec().id), &offered));
-        assert!(!provider_fetch_offered(Some("no-such-provider"), &offered));
+        assert_eq!(
+            default_web_tools(Some(adapter.spec().id), &offered),
+            ["zai__web_reader"]
+        );
+        assert!(default_web_tools(Some("no-such-provider"), &offered).is_empty());
         let (service, remote) = remote_tool("zai__zread_file").unwrap();
-        let repository_reader = normalize_tool(service, json!({"name":remote})).unwrap();
-        assert!(!provider_fetch_offered(
-            Some(adapter.spec().id),
-            &[(adapter, repository_reader)]
-        ));
+        let repository_reader = normalize_tool(service, listed_tool(remote, "")).unwrap();
+        assert!(
+            default_web_tools(Some(adapter.spec().id), &[(adapter, repository_reader)])
+                .is_empty()
+        );
     }
 
     #[test]

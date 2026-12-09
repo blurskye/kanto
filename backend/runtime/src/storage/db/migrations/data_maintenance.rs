@@ -13,6 +13,7 @@ pub async fn migrate(database: &Database) -> anyhow::Result<()> {
         "drop trigger if exists maintenance_bot_update_revision",
         "drop trigger if exists maintenance_bot_delete_revision",
         "drop table if exists maintenance_bot_revisions",
+        "create index if not exists chats_normalized_title on chats(lower(trim(title)))",
     ] {
         sqlx::query(statement).execute(&mut *tx).await?;
     }
@@ -97,7 +98,7 @@ mod tests {
     async fn append_is_idempotent_and_keeps_existing_drafts_and_disabled_memory() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         super::super::canonical::migrate(&db).await.unwrap();
-        sqlx::query("insert into memory_settings(id,mode,context_budget_tokens) values(1,'off',4096) on conflict(id) do update set mode='off'").execute(db.pool()).await.unwrap();
+        sqlx::query("insert into memory_settings(id,file_enabled,agent_enabled) values(1,0,0) on conflict(id) do update set file_enabled=0,agent_enabled=0").execute(db.pool()).await.unwrap();
         let before: String =
             sqlx::query_scalar("select payload from machine_configuration where id=1")
                 .fetch_one(db.pool())
@@ -112,11 +113,13 @@ mod tests {
                 .unwrap();
         assert_eq!(before.as_bytes(), after.as_bytes());
         assert_eq!(
-            sqlx::query_scalar::<_, String>("select mode from memory_settings where id=1")
-                .fetch_one(db.pool())
-                .await
-                .unwrap(),
-            "off"
+            sqlx::query_as::<_, (bool, bool)>(
+                "select file_enabled,agent_enabled from memory_settings where id=1"
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            (false, false)
         );
     }
 }

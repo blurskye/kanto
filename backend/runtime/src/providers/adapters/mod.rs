@@ -234,7 +234,7 @@ mod tests {
 
     fn compaction_request() -> ChatRequest {
         ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,
@@ -252,52 +252,45 @@ mod tests {
 
     #[test]
     fn unsupported_adapters_and_models_expose_absent_capability() {
-        let mut model = Model {
-            id: "fixture".into(),
-            name: "Fixture".into(),
-            endpoint: "https://fixture.test/responses".into(),
-            protocol: ModelProtocol::OpenAiResponses,
-            thinking_variants: vec![],
-            supports_forced_tool_choice: false,
-            operations: vec![
-                kanto_contracts::providers::operations::ProviderOperation::Conversation,
-            ],
-            capabilities: Default::default(),
-            metadata: Value::Null,
-        };
-        let request = ChatRequest {
-            model_settings: Default::default(),
-            cache_key: Some("scope".into()),
-            realtime_call: None,
-            realtime_text_only: false,
-            provider_id: "fixture".into(),
-            model_id: "fixture".into(),
-            account_id: None,
-            api_key: String::new(),
-            messages: vec![],
-            thinking_variant: None,
-            speed_variant: None,
-            tools: vec![],
-            tool_choice: Default::default(),
-        };
-        for adapter in crate::providers::adapters::all_provider_adapters() {
-            if !matches!(adapter.spec().id, "openai" | "openai") {
+        let model = compaction_model();
+        let request = compaction_request();
+        for adapter in all_provider_adapters() {
+            let provider = adapter.spec().id;
+            let method = adapter
+                .method_spec()
+                .map_or(adapter.connection_method(), |method| method.id);
+            if matches!((provider, method), ("openai", "api_key" | "codex_signin")) {
+                // Realtime models can use the native harness, not Responses compaction.
+                for id in ["gpt-realtime", "gpt-realtime-2025-08-28"] {
+                    let mut unsupported = model.clone();
+                    unsupported.id = id.into();
+                    assert!(
+                        adapter
+                            .prepare_compaction(&unsupported, &request)
+                            .unwrap()
+                            .is_none(),
+                        "{provider}/{method} accepted the realtime model {id}"
+                    );
+                }
+                let mut unsupported = model.clone();
+                unsupported.protocol = ModelProtocol::OpenAiCompatible;
+                assert!(
+                    adapter
+                        .prepare_compaction(&unsupported, &request)
+                        .unwrap()
+                        .is_none(),
+                    "{provider}/{method} accepted the Chat Completions protocol"
+                );
+            } else {
                 assert!(
                     adapter
                         .prepare_compaction(&model, &request)
                         .unwrap()
                         .is_none(),
-                    "{}",
-                    adapter.spec().id
+                    "{provider}/{method} unexpectedly offers native compaction"
                 );
             }
         }
-        model.protocol = ModelProtocol::OpenAiCompatible;
-        assert!(crate::providers::adapters::find_adapter("openai", "")
-            .unwrap()
-            .prepare_compaction(&model, &request)
-            .unwrap()
-            .is_none());
     }
 
     #[test]

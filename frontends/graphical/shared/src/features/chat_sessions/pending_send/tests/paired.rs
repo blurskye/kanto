@@ -73,15 +73,19 @@ async fn paired_receipt_settles_same_retained_native_owner_only_and_preserves_im
 }
 
 #[tokio::test]
-async fn unobserved_send_stays_pending_after_switching_chat() {
-    retry_send(false).await;
+async fn unobserved_send_stays_pending_until_the_user_retries_it() {
+    retry_send(false, false).await;
 }
 #[tokio::test]
 async fn lost_reply_observes_the_original_without_resubmitting() {
-    retry_send(true).await;
+    retry_send(true, false).await;
+}
+#[tokio::test]
+async fn model_refusal_on_retry_keeps_observing_the_original_send() {
+    retry_send(false, true).await;
 }
 
-async fn retry_send(server_saw_first: bool) {
+async fn retry_send(server_saw_first: bool, model_removed: bool) {
     use kanto_client::in_process::{InProcessBody, InProcessConnection};
     let submits = Rc::new(RefCell::new(Vec::new()));
     let seen = submits.clone();
@@ -102,19 +106,27 @@ async fn retry_send(server_saw_first: bool) {
                 let request: SubmitComposerRun =
                     serde_json::from_value(body["submitted"].clone()).unwrap();
                 seen.borrow_mut().push(body);
-                assert_eq!(seen.borrow().len(), 1, "uncertain sends must not replay");
-                if server_saw_first {
-                    if mut_record.borrow().is_none() {
-                        started.set(started.get() + 1);
-                        let mut receipt = receipt(&request);
-                        receipt.draft = ComposerDraftDisposition::NotSubmitted;
-                        *mut_record.borrow_mut() = Some(ComposerAdmission {
-                            receipt,
-                            startup: ComposerStartup::BoundaryReturned,
-                        });
+                let first = seen.borrow().len() == 1;
+                if !first && model_removed {
+                    Err(MODEL_UNAVAILABLE)
+                } else if !first || server_saw_first {
+                    assert!(mut_record.borrow().is_none(), "only one run is admitted");
+                    started.set(started.get() + 1);
+                    let mut receipt = receipt(&request);
+                    receipt.draft = ComposerDraftDisposition::NotSubmitted;
+                    let admission = ComposerAdmission {
+                        receipt,
+                        startup: ComposerStartup::BoundaryReturned,
+                    };
+                    *mut_record.borrow_mut() = Some(admission.clone());
+                    if first {
+                        Err(ClientError::Offline)
+                    } else {
+                        Ok(serde_json::to_vec(&admission).unwrap())
                     }
+                } else {
+                    Err(ClientError::Offline)
                 }
-                Err(ClientError::Offline)
             }
             kanto_contracts::daemon::admission::COMPOSER_STATUS => {
                 observed.set(observed.get() + 1);
@@ -184,10 +196,9 @@ async fn retry_send(server_saw_first: bool) {
         state::activate(s, if server_saw_first { 7 } else { 0 }).unwrap();
     });
     assert_eq!(app.peek().chat_sessions.active, Some(send.owner));
-    let sent = submits.borrow();
-    assert_eq!(sent.len(), 1);
+    assert_eq!(submits.borrow().len(), 1);
     assert_eq!(
-        sent[0]["submitted"]["intent"]["attachment_ids"],
+        submits.borrow()[0]["submitted"]["intent"]["attachment_ids"],
         serde_json::json!(["original-attachment"])
     );
     assert_eq!(
@@ -209,4 +220,42 @@ async fn retry_send(server_saw_first: bool) {
         "only accepted files leave the composer"
     );
     assert_eq!(pending_message(&app.peek()).is_none(), server_saw_first);
+
+    if !server_saw_first {
+        let item = app.peek().chat_sessions.pending_sends.items[0].clone();
+        assert!(
+            item.retry == Retry::Available,
+            "verified absence allows a manual retry"
+        );
+        assert!(set_retry(app, &item, Retry::Requested));
+        if model_removed {
+            app.with_mut(|s| state::activate(s, 8).unwrap());
+        }
+        dom.in_scope(ScopeId::APP, || {
+            let item = app.peek().chat_sessions.pending_sends.items[0].clone();
+            let source = crate::features::run_view::capture(app);
+            source.clone().spawn(async move {
+                super::super::retry(app, &source, item).await;
+            });
+        });
+        dom.render_immediate_to_vec();
+        let sent = submits.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "retry must send the identical original");
+        assert_eq!(runs.get(), usize::from(!model_removed));
+        if model_removed {
+            assert!(app.peek().chat.model_unavailable.is_none());
+            app.with_mut(|s| state::activate(s, 0).unwrap());
+        }
+        let state = app.peek();
+        assert_eq!(has_pending(&state), model_removed);
+        if model_removed {
+            assert!(blocked(&state));
+            assert!(state.chat.pending_submission.is_some());
+            assert!(state.chat.model_unavailable.is_none());
+            assert!(state.chat_sessions.pending_sends.items[0].retry == Retry::Observe);
+            assert_eq!(state.chat.input, prompt_text());
+            assert_eq!(state.chat.attachments.len(), 1);
+        }
+    }
 }

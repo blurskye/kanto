@@ -69,7 +69,11 @@ async fn accepted_execution_context_retains_installed_hooks_same_resources_and_e
     let (root, resources) = resources().await;
     // Constructor-only backend custody fixture; not a counterfeit persisted run
     // and never passed to provider/native dispatch or advertised as admission.
-    let installation = resources.run_context().hook_dependencies();
+    let events = vec![kanto_contracts::hooks::HookEventKind::Failed];
+    let installation = crate::hooks::HookInstallation {
+        events: events.clone(),
+        ..Default::default()
+    };
     std::fs::create_dir(root.0.join("private")).unwrap();
     let project = root
         .0
@@ -98,7 +102,7 @@ async fn accepted_execution_context_retains_installed_hooks_same_resources_and_e
     let accepted = AcceptedConnectorRun {
         run: "constructor-only".into(),
         resources: resources.clone(),
-        hooks: installation,
+        hooks: Some((resources.clone(), installation)),
         project: Some(("exact-directory".into(), directory.clone(), protection)),
     };
     let context = accepted.context();
@@ -112,10 +116,8 @@ async fn accepted_execution_context_retains_installed_hooks_same_resources_and_e
         resources.credentials.operations()
     ));
     context.admission_hook_installation().unwrap();
-    assert_eq!(
-        context.hook_dependencies().is_some(),
-        resources.run_context().hook_dependencies().is_some()
-    );
+    let (_, retained_installation) = context.hook_dependencies().unwrap();
+    assert_eq!(retained_installation.events, events);
     let (id, retained) = accepted.guarded_project().unwrap();
     assert_eq!(id, "exact-directory");
     assert!(Arc::ptr_eq(&retained, &directory));
@@ -167,7 +169,9 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
     );
     let registered = selected.directory.unwrap();
     let bot = kanto_contracts::bots::Bot {
+        memory: kanto_contracts::memory::MemoryLayers::BOTH,
         secrets: Vec::new(),
+
         id: "bot".into(),
         name: "custody fixture".into(),
         icon: String::new(),
@@ -180,7 +184,12 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
         thinking_variant: String::new(),
         engine: Default::default(),
         ask_first: vec![kanto_contracts::bots::BotScope::Commands],
-        projects: kanto_contracts::bots::BotProjects::All { copy: false },
+        tag: None,
+        browser: false,
+        projects: kanto_contracts::bots::BotProjects {
+            any_project: true,
+            ..Default::default()
+        },
         revision: 1,
         created_at: now,
     };
@@ -307,16 +316,19 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
     request.project_directory_id = Some(registered.id.clone());
     let outcome = persist(&database, authority, request).await.unwrap();
     let original = resources.run_context();
-    let protected = crate::projects::files::protection::ProtectedFiles::capture(&[
-        resources.data_dir.clone(),
-        resources
-            .credential_store
-            .path()
-            .parent()
-            .unwrap()
-            .to_owned(),
-        resources.credentials.path().parent().unwrap().to_owned(),
-    ])
+    let protected = crate::projects::files::protection::ProtectedFiles::capture_with_bot_projects(
+        &[
+            resources.data_dir.clone(),
+            resources
+                .credential_store
+                .path()
+                .parent()
+                .unwrap()
+                .to_owned(),
+            resources.credentials.path().parent().unwrap().to_owned(),
+        ],
+        &resources.data_dir,
+    )
     .unwrap();
     let admission =
         DelegatedConnectorAdmission::from_context(resources.clone(), &original, not_dispatching())
@@ -337,6 +349,7 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
         "durable Bot.id remains distinct from worker profile"
     );
     let (_, directory) = accepted.guarded_project().unwrap();
+    let copy_path = crate::bots::grants::copy_path(&resources.data_dir, &bot.id, &registered.id);
     let owner = coordinator::try_acquire_run_owner(&root.0, accepted.run_id())
         .unwrap()
         .unwrap();
@@ -378,10 +391,17 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
         drop(lease);
         assert!(crate::runs::lifecycle::mark_running(&database, accepted.run_id()).await?);
         let (hook_resources, installation) = context.hook_dependencies().unwrap();
+        let source = crate::projects::Projects::new(database.clone())
+            .open_frozen("owner", &registered.id)
+            .await?;
+        assert!(
+            !physical.same_directory(&source)?,
+            "the source is never delegated"
+        );
         let unguarded = Arc::new(
-            crate::projects::Projects::new(database.clone())
-                .open_frozen("owner", &registered.id)
-                .await?,
+            crate::bots::grants::current_project(&database, "owner", &bot.id, &registered.id)
+                .await?
+                .directory,
         );
         assert!(physical.same_directory(&unguarded)?);
         assert!(
@@ -407,7 +427,7 @@ async fn accepted_protected_arc_survives_real_scope_blocking_lease_and_hook_capt
         .retain_owner(Some(owner.clone()));
         // Late alias creation must fail in the actual held descriptor, not in
         // a saved prompt/name filter. No private bytes may reach its reader.
-        std::fs::hard_link(root.0.join("private.txt"), project.0.join("late-alias"))?;
+        std::fs::hard_link(root.0.join("private.txt"), copy_path.join("late-alias"))?;
         assert!(crate::projects::lease::with_project(|scope| scope.read("late-alias")).is_err());
         let mut tx = database.write_transaction().await?;
         connectors::delegation::revoke(&mut tx, "owner", &grant, revision).await?;

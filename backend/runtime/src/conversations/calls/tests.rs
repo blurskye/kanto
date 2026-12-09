@@ -1,6 +1,7 @@
 //! Disposable canonical storage + real loopback WebSocket + native run owner.
 //! No paid inference, success guard callback or alternate tool loop.
 use super::*;
+use crate::accepted_fixture;
 use crate::{
     providers::{
         accounts::{observation::Observation, ProviderAccount},
@@ -15,8 +16,6 @@ use kanto_contracts::providers::{
 };
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 
 // Existing media-loop fixtures require an accepted start; refusal behavior is
 // exercised directly through the typed domain entry points below.
@@ -77,7 +76,7 @@ impl Harness {
             resources.credentials.clone(),
         )
         .save(
-            caller.principal(),
+            &caller,
             kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -85,7 +84,6 @@ impl Harness {
                     ..Default::default()
                 },
             },
-            now,
         )
         .await
         .unwrap();
@@ -161,7 +159,8 @@ impl Harness {
                 .await
                 .unwrap();
         // These fixtures drive direct tool calls; the default codemode is Only.
-        configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        configuration.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         if worker {
             configuration.preferences.subagents_enabled = true;
             configuration
@@ -218,8 +217,7 @@ impl Harness {
             protocol: ModelProtocol::OpenAiResponses,
         });
         crate::configuration::media_settings::save(
-            &fixture.database,
-            caller.principal(),
+            &caller,
             kanto_contracts::media_settings::SaveMediaSettings {
                 expected_revision: before.revision,
                 settings,
@@ -320,8 +318,7 @@ impl Harness {
         let mut settings = current.settings;
         settings.privacy.allow_microphone = enabled;
         crate::configuration::media_settings::save(
-            &self.fixture.database,
-            self.caller.principal(),
+            &self.caller,
             kanto_contracts::media_settings::SaveMediaSettings {
                 expected_revision: current.revision,
                 settings,
@@ -462,11 +459,12 @@ impl Harness {
     }
 }
 #[tokio::test]
-async fn withdrawn_upload_consent_refuses_new_voice_turns() {
+async fn withdrawn_upload_consent_refuses_new_turns_and_unsent_audio_after_hangup() {
     let h = Harness::open(false, false).await;
     let call = start(&h.resources, h.caller.clone(), h.intent.clone())
         .await
         .unwrap();
+    let queued = h.queued_voice(&call, "voice-consent-withdrawn").await;
     let mut settings = crate::configuration::media_settings::load(
         &h.resources.store.database,
         h.caller.principal(),
@@ -475,8 +473,7 @@ async fn withdrawn_upload_consent_refuses_new_voice_turns() {
     .unwrap();
     settings.settings.privacy.allow_provider_upload = false;
     crate::configuration::media_settings::save(
-        &h.resources.store.database,
-        h.caller.principal(),
+        &h.caller,
         kanto_contracts::media_settings::SaveMediaSettings {
             expected_revision: settings.revision,
             settings: settings.settings,
@@ -484,7 +481,9 @@ async fn withdrawn_upload_consent_refuses_new_voice_turns() {
     )
     .await
     .unwrap();
-    let error = turn(&h.resources, h.caller.clone(), h.upload(&call.id))
+    let mut upload = h.upload(&call.id);
+    upload.turn += 1;
+    let error = turn(&h.resources, h.caller.clone(), upload)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("provider audio upload"));
@@ -492,7 +491,31 @@ async fn withdrawn_upload_consent_refuses_new_voice_turns() {
         .fetch_one(h.resources.store.database.sqlite_pool().unwrap())
         .await
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
+
+    end(&h.resources, &h.caller, &call.id).await.unwrap();
+    let context = h
+        .resources
+        .run_context()
+        .with_authenticated_admission(h.caller.clone());
+    crate::tasks::dispatch::tick(&context, 0, 0, &mut 0, &mut 0)
+        .await
+        .unwrap();
+    h.terminal(&queued.run_id).await;
+    let states: Vec<String> =
+        sqlx::query_scalar("select state from provider_route_reservations where run_id=$1")
+            .bind(&queued.run_id)
+            .fetch_all(h.resources.store.database.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(states, ["not_sent"]);
+    assert!(!h
+        .frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|frame| frame["type"] == "response.create"));
+    drop(context);
     h.shutdown().await;
 }
 
@@ -645,6 +668,9 @@ async fn interruption_discards_completed_tools_in_cancelled_output() {
 }
 #[tokio::test]
 async fn typed_run_refusal_origin_fence_and_restart_end_without_audio_replay() {
+    use crate::storage::db::queries::providers::usage_reporting::tests as usage;
+    use kanto_contracts::providers::usage::reporting::Outcome;
+
     let h = Harness::open(false, false).await;
     let call = start(&h.resources, h.caller.clone(), h.intent.clone())
         .await
@@ -696,7 +722,61 @@ async fn typed_run_refusal_origin_fence_and_restart_end_without_audio_replay() {
             .count(),
         2
     );
-    recover(&h.fixture.database).await.unwrap();
+    let database = &h.fixture.database;
+    let pool = database.sqlite_pool().unwrap();
+    sqlx::query("update conversation_voice_turns set transcription_state='dispatching' where call_id=$1 and turn=21")
+        .bind(&call.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into conversation_voice_turns(call_id,turn,sha256,duration_ms,run_id,steering,transcription_state)
+        select call_id,22,sha256,duration_ms,run_id,steering,'dispatching'
+        from conversation_voice_turns where call_id=$1 and turn=21")
+        .bind(&call.id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let corrupt = format!("voice-asr-{}-21", call.id);
+    let valid = format!("voice-asr-{}-22", call.id);
+    for id in [&corrupt, &valid] {
+        let mut attempt = usage::attempt(id, id, &call.account_id);
+        attempt.route.provider_id = call.provider_id.clone();
+        attempt.operation = "transcription".into();
+        assert!(usage::insert_attempt(database, "owner", &attempt)
+            .await
+            .unwrap());
+    }
+    sqlx::query("update provider_usage_attempts set revision=1 where attempt_id=$1")
+        .bind(&corrupt)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    recover(database).await.unwrap();
+    let states: Vec<String> = sqlx::query_scalar(
+        "select transcription_state from conversation_voice_turns
+         where call_id=$1 and turn in (21,22) order by turn",
+    )
+    .bind(&call.id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(states, ["unknown", "unknown"]);
+    let settled = usage::attempt_stored(database, "owner", &valid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((settled.revision, settled.outcome), (1, Outcome::Unknown));
+    let untouched = usage::attempt_stored(database, "owner", &corrupt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (untouched.revision, untouched.outcome),
+        (0, Outcome::Pending)
+    );
+
     let ended = view(&h.resources, &h.caller, &call.id).await.unwrap();
     assert_eq!(ended.end_reason, Some(CallEndReason::RuntimeRestarted));
     let fresh = Pool::default();
@@ -706,6 +786,12 @@ async fn typed_run_refusal_origin_fence_and_restart_end_without_audio_replay() {
 
 #[tokio::test]
 async fn hangup_preserves_ask_user_and_continues_on_exact_text_only_realtime_socket() {
+    for allow_upload in [true, false] {
+        assert_hangup_continuation(allow_upload).await;
+    }
+}
+
+async fn assert_hangup_continuation(allow_upload: bool) {
     let h = Harness::open(false, true).await;
     let call = start(&h.resources, h.caller.clone(), h.intent.clone())
         .await
@@ -732,6 +818,24 @@ async fn hangup_preserves_ask_user_and_continues_on_exact_text_only_realtime_soc
     .unwrap();
     let ended = end(&h.resources, &h.caller, &call.id).await.unwrap();
     assert_eq!(ended.end_reason, Some(CallEndReason::HangUp));
+    if !allow_upload {
+        let mut settings = crate::configuration::media_settings::load(
+            &h.resources.store.database,
+            h.caller.principal(),
+        )
+        .await
+        .unwrap();
+        settings.settings.privacy.allow_provider_upload = false;
+        crate::configuration::media_settings::save(
+            &h.caller,
+            kanto_contracts::media_settings::SaveMediaSettings {
+                expected_revision: settings.revision,
+                settings: settings.settings,
+            },
+        )
+        .await
+        .unwrap();
+    }
     crate::runs::questions::answer(
         &h.resources,
         &h.caller,
@@ -762,9 +866,11 @@ async fn hangup_preserves_ask_user_and_continues_on_exact_text_only_realtime_soc
         .unwrap()
         .iter()
         .any(|item| item["type"] == "function_call_output" && item["call_id"] == "ask_after_end"));
-    assert!(response["response"]["input"]
-        .to_string()
-        .contains("input_audio"));
+    let input = response["response"]["input"].to_string();
+    assert_eq!(input.contains("input_audio"), allow_upload);
+    if !allow_upload {
+        assert!(input.contains("audio expired after the call"));
+    }
     assert!(response["response"]["tools"]
         .as_array()
         .unwrap()
@@ -995,7 +1101,21 @@ async fn lost_start_ack_reconciles_exact_intent_origin_and_never_reopens_after_r
         .await
         .is_err());
     assert!(view(&h.resources, &other, &call.id).await.is_err());
-    recover(&h.fixture.database).await.unwrap();
+    let db = &h.fixture.database;
+    crate::storage::db::test_support::seed_user(db, "other").await;
+    let malformed_chat = crate::storage::db::queries::conversations::create_chat(db, "Malformed")
+        .await
+        .unwrap();
+    let pool = db.sqlite_pool().unwrap();
+    sqlx::query("insert into conversation_calls(id,chat_id,principal_id,view_json,intent_json,intent_hash,origin_hash,state,ends_at) values('malformed',$1,'other','{','{}','intent','origin','active',100)")
+        .bind(malformed_chat).execute(pool).await.unwrap();
+    recover(db).await.unwrap();
+    let malformed: (String, String) =
+        sqlx::query_as("select state,view_json from conversation_calls where id='malformed'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(malformed, ("unknown".into(), "{".into()));
     let restored = start(&h.resources, h.caller.clone(), h.intent.clone())
         .await
         .unwrap();
@@ -1037,7 +1157,9 @@ async fn dispatcher_adopts_queued_voice_root_without_admitting_another_run() {
         .resources
         .run_context()
         .with_authenticated_admission(h.caller.clone());
-    crate::tasks::dispatch::tick(&context, 0).await.unwrap();
+    crate::tasks::dispatch::tick(&context, 0, 0, &mut 0, &mut 0)
+        .await
+        .unwrap();
     h.terminal(&queued.run_id).await;
     let frames = h.frames.lock().unwrap().clone();
     let first = frames
@@ -1117,7 +1239,9 @@ async fn restarted_queued_voice_fails_before_dial_and_releases_chat_for_new_call
         .resources
         .run_context()
         .with_authenticated_admission(h.caller.clone());
-    crate::tasks::dispatch::tick(&context, 0).await.unwrap();
+    crate::tasks::dispatch::tick(&context, 0, 0, &mut 0, &mut 0)
+        .await
+        .unwrap();
     h.terminal(&queued.run_id).await;
     let (state, error): (String, Option<String>) =
         sqlx::query_as("select lifecycle_status,error from agent_runs where id=$1")
@@ -1126,10 +1250,13 @@ async fn restarted_queued_voice_fails_before_dial_and_releases_chat_for_new_call
             .await
             .unwrap();
     assert_eq!(state, "failed");
-    assert!(error
-        .unwrap()
-        .to_lowercase()
-        .contains("the recording was lost before the reply"));
+    let error = error.unwrap_or_default();
+    assert!(
+        error
+            .to_lowercase()
+            .contains("the recording was lost before the reply"),
+        "{error}"
+    );
     assert_eq!(h.connects(), connects);
     assert!(!h
         .frames
@@ -1173,8 +1300,7 @@ async fn expired_media_ask_user_uses_frozen_route_and_honest_audio_note() {
     changed.selections.realtime = None;
     changed.realtime.voice = "cedar".into();
     crate::configuration::media_settings::save(
-        &h.fixture.database,
-        h.caller.principal(),
+        &h.caller,
         kanto_contracts::media_settings::SaveMediaSettings {
             expected_revision: current.revision,
             settings: changed,
@@ -1295,7 +1421,8 @@ async fn inherited_realtime_worker_and_report_survive_media_expiry() {
         .provider_sessions
         .1
         .expire_media(&call.id);
-    tokio::time::timeout(Duration::from_secs(10), h.worker_ready.notified())
+    // A loaded builder can take well over 10s to start the worker; the wait only guards a hang.
+    tokio::time::timeout(Duration::from_secs(60), h.worker_ready.notified())
         .await
         .unwrap();
     h.worker_gate.notify_one();
@@ -1329,14 +1456,12 @@ async fn inherited_realtime_worker_and_report_survive_media_expiry() {
 async fn new_voice_chat_start_reconciles_original_zero_intent_without_messages_or_generation() {
     let h = Harness::open(false, false).await;
     let draft = crate::conversations::drafts::save(
-        &h.fixture.database,
-        h.caller.principal(),
+        &h.caller,
         kanto_contracts::conversations::drafts::SaveComposerDraft {
             chat_id: 0,
             expected_revision: 0,
             text: "Keep my unsent text".into(),
         },
-        &|| h.caller.verify(),
     )
     .await
     .unwrap();
@@ -1371,6 +1496,30 @@ async fn new_voice_chat_start_reconciles_original_zero_intent_without_messages_o
         stored.intent.project_directory_id.as_deref(),
         Some(scratch.as_str())
     );
+    let prepared = admission::prepare_agent_chat(
+        &h.fixture.database,
+        &h.resources.data_dir,
+        &h.resources.credential_store,
+        &h.resources.credentials,
+        &h.resources.handles,
+        h.caller.principal(),
+        make_intent(
+            &stored.intent,
+            ModelSelection::Direct {
+                provider_id: call.provider_id.clone(),
+                account_id: call.account_id.clone(),
+                model_id: call.model.clone(),
+                protocol: ModelProtocol::OpenAiResponses,
+            },
+            "Voice message".into(),
+        ),
+        AdmissionScope::Conversation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(prepared.request.project_directory_id, Some(scratch));
+    assert_eq!(prepared.project_record, None);
+
     let retry = start(&h.resources, h.caller.clone(), intent.clone())
         .await
         .unwrap();
@@ -1681,8 +1830,7 @@ async fn missing_model_and_busy_call_refusals_explain_how_to_retry() {
     let mut settings = current.settings.clone();
     settings.selections.realtime = None;
     crate::configuration::media_settings::save(
-        &h.fixture.database,
-        h.caller.principal(),
+        &h.caller,
         kanto_contracts::media_settings::SaveMediaSettings {
             expected_revision: current.revision,
             settings,
@@ -1705,8 +1853,7 @@ async fn missing_model_and_busy_call_refusals_explain_how_to_retry() {
         refused
     );
     crate::configuration::media_settings::save(
-        &h.fixture.database,
-        h.caller.principal(),
+        &h.caller,
         kanto_contracts::media_settings::SaveMediaSettings {
             expected_revision: current.revision + 1,
             settings: current.settings,
@@ -1760,8 +1907,7 @@ async fn unsupported_transcription_selections_give_safe_actionable_refusals() {
         let mut settings = current.settings;
         settings.selections.transcription = selection;
         crate::configuration::media_settings::save(
-            &h.fixture.database,
-            h.caller.principal(),
+            &h.caller,
             kanto_contracts::media_settings::SaveMediaSettings {
                 expected_revision: current.revision,
                 settings,

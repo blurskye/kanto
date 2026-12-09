@@ -13,38 +13,36 @@ case "${1:-browser}" in
     package=kanto-cli; target=x86_64-unknown-linux-gnu; feature=
     forbidden+='|kanto-iroh-transport|iroh(-[a-z0-9-]+)?|dioxus-native(-[a-z0-9-]+)?|blitz(-[a-z0-9-]+)?|wgpu(-[a-z0-9-]+)?|winit|dioxus-desktop|wry'
     ;;
-  linux)
-    package=kanto-desktop; target=x86_64-unknown-linux-gnu; feature=webview
-    forbidden+='|dioxus-native(-[a-z0-9-]+)?|blitz(-[a-z0-9-]+)?|wgpu(-[a-z0-9-]+)?|vello(-[a-z0-9-]+|_[a-z0-9_]+)?|winit'
+  native-desktop)
+    # The shipped local and Iroh client features are selected in the manifest.
+    package=kanto-desktop-native; target=x86_64-unknown-linux-gnu; feature=
     ;;
-  android)
-    package=kanto-mobile; target=aarch64-linux-android; feature=webview
-    forbidden+='|dioxus-native(-[a-z0-9-]+)?|blitz(-[a-z0-9-]+)?|wgpu(-[a-z0-9-]+)?|winit'
+  flutter-bridge)
+    package=kanto-mobile-bridge; target=aarch64-linux-android; feature=
     ;;
-  *) printf 'Usage: %s [browser|terminal|linux|android]\n' "$0" >&2; exit 2 ;;
+  *) printf 'Usage: %s [browser|terminal|native-desktop|flutter-bridge]\n' "$0" >&2; exit 2 ;;
 esac
 
 features=()
 if [[ -n "$feature" ]]; then features=(--features "$feature"); fi
-graph="$(cargo tree --locked --offline -p "$package" --target "$target" \
-  --no-default-features "${features[@]}" --edges normal,build --prefix none --format '{p}')"
+check_graph() {
+  local edges="$1" graph rejected
+  graph="$(cargo tree --locked --offline -p "$package" --target "$target" \
+    --no-default-features "${features[@]}" --edges "$edges" --prefix none --format '{p}')"
 
-if rejected="$(printf '%s\n' "$graph" | grep -E "^($forbidden) v")"; then
-  printf '%s client dependency graph contains forbidden crates:\n%s\n' "$feature" "$rejected" >&2
-  exit 1
-fi
-# The system WebView is the only native renderer; never accept a Blitz return.
-if [[ "$feature" == webview ]]; then
-  for renderer in dioxus-desktop wry; do
-    if ! grep -qE "^$renderer v" <<<"$graph"; then
-      printf '%s client dependency graph is missing required renderer %s.\n' "$package" "$renderer" >&2
-      exit 1
-    fi
-  done
-fi
-# An empty or unrelated successful Cargo output is not isolation evidence.
-if ! grep -qE "^$package v" <<<"$graph"; then
-  printf '%s client dependency graph is missing the selected package.\n' "$package" >&2
-  exit 1
+  if rejected="$(printf '%s\n' "$graph" | grep -E "^($forbidden) v")"; then
+    printf '%s client dependency graph (%s) contains forbidden crates:\n%s\n' "$package" "$edges" "$rejected" >&2
+    exit 1
+  fi
+  # An empty or unrelated successful Cargo output is not isolation evidence.
+  if ! grep -qE "^$package v" <<<"$graph"; then
+    printf '%s client dependency graph is missing the selected package.\n' "$package" >&2
+    exit 1
+  fi
+}
+
+check_graph normal,build
+if [[ "$feature" == web ]]; then
+  check_graph normal,build,dev
 fi
 printf '%s client dependency graph is free of forbidden backend/renderer crates.\n' "$package"

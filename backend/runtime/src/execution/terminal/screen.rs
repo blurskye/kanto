@@ -38,6 +38,10 @@ impl vt100::Callbacks for Queries {
     }
 }
 pub(super) type Parser = vt100::Parser<Queries>;
+// History retains its original row sizes. Allow for vector capacity above
+// length when a row or the history grows.
+pub(super) const HISTORY_BYTES: usize =
+    SCROLLBACK_ROWS * MAX_COLS as usize * std::mem::size_of::<vt100::Cell>() * 2;
 pub(super) fn parser(size: TerminalSize) -> Parser {
     Parser::new_with_callbacks(size.rows, size.cols, SCROLLBACK_ROWS, Queries::default())
 }

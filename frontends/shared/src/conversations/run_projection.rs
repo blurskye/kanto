@@ -2,14 +2,17 @@
 //! incremental changes to their own rows; received text stays in this model.
 
 use super::ending::{ending_from_event, RunEnding};
-use crate::presentation::tools::{command_details, project_tool_outcome, ToolResultOutcome};
+use crate::presentation::tools::{
+    command_details, decode_presentation, project_tool_outcome, ToolResultOutcome, COMMAND_RUN,
+};
 use kanto_contracts::conversations::sessions::ChatContextUsage;
 use kanto_contracts::providers::ProviderFailureReason;
+use kanto_contracts::runs::questions::{PendingQuestion, QuestionStatus};
 use kanto_contracts::runs::{AgentEvent, RunStop, ToolOutcome};
-use kanto_contracts::tools::project::ProjectToolDetails;
+use kanto_contracts::tools::{project::ProjectToolDetails, ToolPresentation};
 use std::collections::HashMap;
 
-pub const RUN_FAILED_TEXT: &str = "Couldn't finish the reply. Try again.";
+pub const RUN_FAILED_TEXT: &str = "Couldn't finish the reply.";
 
 pub fn retry_activity(event: &AgentEvent) -> Option<String> {
     let AgentEvent::RetryScheduled {
@@ -54,7 +57,6 @@ pub struct ToolCall {
     pub presentation_json: Option<String>,
     pub arguments_json: String,
     pub details: String,
-    pub success: bool,
     pub status: ToolStatus,
     pub duration_ms: Option<u64>,
 }
@@ -76,7 +78,7 @@ impl ToolStatus {
 
     pub fn command_result(ok: bool, presentation: Option<&str>) -> Self {
         Self::from_result(
-            "command_run",
+            COMMAND_RUN,
             Some(ok),
             "",
             command_details(presentation).as_ref(),
@@ -95,13 +97,16 @@ impl ToolStatus {
     ) -> Self {
         match outcome {
             Some(ToolOutcome::Unknown) => return Self::Unknown,
-            Some(ToolOutcome::Failure) if !matches!(name, "command_run" | "run_command") => {
-                return Self::Failed
+            Some(ToolOutcome::Failure)
+                if name != COMMAND_RUN
+                    && !matches!(details, Some(ProjectToolDetails::Command(_))) =>
+            {
+                return Self::Failed;
             }
             _ => {}
         }
         ok.map_or(Self::Unknown, |ok| {
-            Self::from(project_tool_outcome(name, ok, output, details))
+            Self::from(project_tool_outcome(ok, output, details))
         })
     }
 }
@@ -132,8 +137,16 @@ pub struct ChildRun {
 
 pub const UNKNOWN_CHILD_NAME: &str = "Agent";
 
+pub fn child_display_name(name: &str) -> &str {
+    if name.is_empty() {
+        UNKNOWN_CHILD_NAME
+    } else {
+        name
+    }
+}
+
 pub fn child_run_label(agent_name: Option<&str>, task: Option<&str>) -> String {
-    let name = agent_name.unwrap_or(UNKNOWN_CHILD_NAME);
+    let name = child_display_name(agent_name.unwrap_or_default());
     match task.filter(|task| !task.is_empty()) {
         Some(task) => format!("{name} · {task}"),
         None => name.to_owned(),
@@ -147,6 +160,7 @@ pub enum MessageChange {
     Added { index: usize, content: String },
     Appended { index: usize, offset: usize },
     Completed(usize),
+    Paused(usize),
     Promoted(usize),
     ToolChanged(usize),
     Flush,
@@ -162,6 +176,8 @@ pub enum RunProgress {
 #[derive(Default, Debug)]
 pub struct RunUpdate {
     pub messages: Vec<MessageChange>,
+    /// Row added by an application event, not by assistant text.
+    pub notice: Option<usize>,
     pub activity_changed: bool,
     pub chat_created: Option<(i64, String)>,
     /// The model (provider, model) this run could not use anymore.
@@ -264,6 +280,12 @@ impl RunProjection {
         parts.join("\n\n")
     }
 
+    /// The reasoning row that is still visually streaming, if any.
+    pub fn streaming_thought(&self) -> Option<usize> {
+        self.thinking
+            .filter(|&index| self.messages[index].streaming)
+    }
+
     pub fn apply(&mut self, event: &AgentEvent) -> RunUpdate {
         let mut update = RunUpdate::default();
         // Readers stop at the first durable ending; replay cannot re-settle it.
@@ -297,11 +319,11 @@ impl RunProjection {
                 self.mark_running_tools(status, message.as_deref(), &mut update);
             }
             if ending == RunEnding::Cancelled || (self.stop.is_some() && message.is_some()) {
-                self.add_message(
+                update.notice = Some(self.add_message(
                     MessageRole::Assistant,
                     message.clone().unwrap_or_default(),
                     &mut update,
-                );
+                ));
             }
             self.ending = Some(ending);
             self.terminal_message = message;
@@ -324,6 +346,9 @@ impl RunProjection {
             } => update.model_unavailable = Some((provider_id.clone(), model_id.clone())),
             AgentEvent::ThinkingDelta { text } => {
                 self.set_activity("Thinking".into(), &mut update);
+                if text.is_empty() {
+                    return update;
+                }
                 let index = self.thinking.unwrap_or_else(|| {
                     let index = self.add_message(MessageRole::Thinking, String::new(), &mut update);
                     self.thinking = Some(index);
@@ -346,7 +371,10 @@ impl RunProjection {
             AgentEvent::AssistantDelta { text } => {
                 self.set_activity("Generating".into(), &mut update);
                 if let Some(index) = self.thinking {
-                    self.complete(index, &mut update);
+                    if self.messages[index].streaming {
+                        self.messages[index].streaming = false;
+                        update.messages.push(MessageChange::Paused(index));
+                    }
                 }
                 let index = self.answer.unwrap_or_else(|| {
                     let index =
@@ -400,29 +428,31 @@ impl RunProjection {
                 update.context_usage_changed = true;
             }
             AgentEvent::QuestionUpdated { question } => {
+                if question.chat_id != self.chat_id || question.validate_definition().is_err() {
+                    return update;
+                }
                 let (index, _) = self.ensure_tool(&question.tool_call_id, "ask_user", &mut update);
                 let tool = self.messages[index].tool.as_mut().unwrap();
                 let mut presentation = tool
                     .presentation_json
                     .as_deref()
-                    .and_then(|raw| {
-                        serde_json::from_str::<kanto_contracts::tools::ToolPresentation>(raw).ok()
-                    })
+                    .and_then(|raw| crate::presentation::tools::decode_presentation(raw).ok())
                     .unwrap_or_default();
+                if !accepts_question(presentation.question.as_ref(), question) {
+                    return update;
+                }
                 if presentation.title.trim().is_empty() {
                     presentation.title = "Ask user".into();
                 }
                 presentation.question = Some(question.clone());
                 tool.presentation_json = serde_json::to_string(&presentation).ok();
-                if question.status == kanto_contracts::runs::questions::QuestionStatus::Pending {
+                if question.status == QuestionStatus::Pending {
                     self.set_activity("Waiting for your answer".into(), &mut update);
                 }
                 update.messages.push(MessageChange::ToolChanged(index));
             }
             AgentEvent::BotAskUpdated { ask, waiting, .. } => {
-                if waiting.is_some() {
-                    self.set_activity(ask.lead().into(), &mut update);
-                } else if self.activity.as_deref() == Some("Waiting for your OK") {
+                if waiting.is_some() || self.activity.as_deref() == Some("Waiting for your OK") {
                     self.set_activity(ask.lead().into(), &mut update);
                 }
                 let call_id = ask.call_id.as_deref().unwrap_or(&ask.id);
@@ -431,9 +461,7 @@ impl RunProjection {
                 let mut presentation = tool
                     .presentation_json
                     .as_deref()
-                    .and_then(|raw| {
-                        serde_json::from_str::<kanto_contracts::tools::ToolPresentation>(raw).ok()
-                    })
+                    .and_then(|raw| decode_presentation(raw).ok())
                     .unwrap_or_default();
                 if let Some(old) = presentation
                     .bot_asks
@@ -469,14 +497,20 @@ impl RunProjection {
                 self.set_activity("Running tool".into(), &mut update);
                 let (index, added) = self.ensure_tool(call_id, name, &mut update);
                 let tool = self.messages[index].tool.as_mut().unwrap();
-                merge_tool_metadata(tool, name, target, presentation_json);
+                merge_tool_metadata(tool, self.chat_id, name, target, presentation_json);
                 tool.status = if added {
                     ToolStatus::Pending
                 } else {
                     ToolStatus::Running
                 };
                 update.messages.push(MessageChange::ToolChanged(index));
-                update.progress = Some(RunProgress::ToolStarted(index));
+                // Admission adds the worker link to an existing row; this
+                // isn't a second tool launch to report in the CLI.
+                let worker_link =
+                    !added && worker_start_refresh(name, presentation_json.as_deref());
+                if !worker_link {
+                    update.progress = Some(RunProgress::ToolStarted(index));
+                }
             }
             AgentEvent::ToolArgumentsDelta { call_id, delta } => {
                 if let Some(&index) = self.calls.get(call_id) {
@@ -499,21 +533,22 @@ impl RunProjection {
                 let (index, _) = self.ensure_tool(call_id, name, &mut update);
                 let message = &mut self.messages[index];
                 let tool = message.tool.as_mut().unwrap();
-                merge_tool_metadata(tool, name, target, presentation_json);
+                let presentation =
+                    merge_tool_metadata(tool, self.chat_id, name, target, presentation_json);
                 tool.details = output.clone();
-                tool.success = *ok;
                 tool.status = ToolStatus::from_result(
                     name,
                     Some(*ok),
                     output,
-                    command_details(presentation_json.as_deref()).as_ref(),
+                    presentation
+                        .as_ref()
+                        .and_then(|p| p.project_details.as_ref()),
                     *outcome,
                 );
-                tool.duration_ms = presentation_value(presentation_json.as_deref())
-                    .as_ref()
-                    .and_then(|value| value.get("duration_ms"))
-                    .and_then(serde_json::Value::as_u64)
-                    .or(*duration_ms);
+                tool.duration_ms = presentation
+                    .and_then(|p| p.duration_ms)
+                    .or(*duration_ms)
+                    .or(tool.duration_ms);
                 message.content = output.clone();
                 message.persisted = true;
                 update.messages.push(MessageChange::ToolChanged(index));
@@ -547,12 +582,9 @@ impl RunProjection {
                 task,
                 ..
             } => {
-                self.set_activity(
-                    child_run_label(agent_name.as_deref(), task.as_deref()),
-                    &mut update,
-                );
-                let name = agent_name.as_deref().unwrap_or(UNKNOWN_CHILD_NAME);
-                self.delegation_progress(&format!("{name} is working…"), None, &mut update);
+                let name = child_display_name(agent_name);
+                self.set_activity(child_run_label(Some(name), Some(task)), &mut update);
+                self.delegation_progress(&format!("{name} is working…"), &mut update);
                 self.child(
                     run_id,
                     name.to_owned(),
@@ -569,7 +601,7 @@ impl RunProjection {
             } => {
                 let name = self.child_name(run_id).to_owned();
                 self.set_activity(format!("{name} · {status}"), &mut update);
-                self.delegation_progress(&format!("{name} · {detail}"), None, &mut update);
+                self.delegation_progress(&format!("{name} · {detail}"), &mut update);
                 self.child(
                     run_id,
                     name,
@@ -586,7 +618,7 @@ impl RunProjection {
             } => {
                 let name = self.child_name(run_id).to_owned();
                 self.set_activity("Resuming".into(), &mut update);
-                self.delegation_progress(&format!("{name} · {summary}"), Some(*ok), &mut update);
+                self.delegation_progress(&format!("{name} · {summary}"), &mut update);
                 self.child(
                     run_id,
                     name,
@@ -596,17 +628,7 @@ impl RunProjection {
                 );
             }
             AgentEvent::Error { message } => {
-                self.flush(&mut update);
-                let status = if message.to_ascii_lowercase().contains("cancel") {
-                    ToolStatus::Cancelled
-                } else {
-                    ToolStatus::Interrupted
-                };
-                self.mark_running_tools(status, Some(message), &mut update);
                 self.error = Some(message.clone());
-                self.activity = None;
-                update.clear_pending = true;
-                self.add_message(MessageRole::Assistant, RUN_FAILED_TEXT.into(), &mut update);
             }
             // Framing cannot establish terminal success.
             AgentEvent::Done => {}
@@ -674,7 +696,6 @@ impl RunProjection {
                 presentation_json: None,
                 arguments_json: String::new(),
                 details: String::new(),
-                success: true,
                 status: ToolStatus::Pending,
                 duration_ms: None,
             },
@@ -702,7 +723,6 @@ impl RunProjection {
                 continue;
             };
             tool.status = status;
-            tool.success = false;
             if tool.details.is_empty() {
                 tool.details = detail
                     .unwrap_or("The connection ended before this tool reported a result.")
@@ -711,25 +731,17 @@ impl RunProjection {
             update.messages.push(MessageChange::ToolChanged(index));
         }
     }
-    fn delegation_progress(&mut self, detail: &str, success: Option<bool>, update: &mut RunUpdate) {
+    fn delegation_progress(&mut self, detail: &str, update: &mut RunUpdate) {
         if let Some((index, tool)) = self
             .messages
             .iter_mut()
             .enumerate()
             .rev()
             .filter_map(|(index, message)| message.tool.as_mut().map(|tool| (index, tool)))
-            .find(|(_, tool)| {
-                matches!(
-                    tool.name.as_str(),
-                    "subagent_start" | "delegate_to_subagent"
-                ) && tool.status.is_running()
-            })
+            .find(|(_, tool)| tool.name == "subagent_start" && tool.status.is_running())
         {
             tool.details = detail.into();
             tool.status = ToolStatus::Running;
-            if let Some(success) = success {
-                tool.success = success;
-            }
             update.messages.push(MessageChange::ToolChanged(index));
         }
     }
@@ -768,38 +780,87 @@ impl RunProjection {
     }
 }
 
-fn presentation_value(json: Option<&str>) -> Option<serde_json::Value> {
-    json.and_then(|value| serde_json::from_str(value).ok())
+pub(super) fn presentation_title(presentation: &ToolPresentation) -> &str {
+    presentation
+        .bot_asks
+        .last()
+        .map_or(presentation.title.as_str(), |ask| ask.lead())
 }
-pub fn bot_ask_lead(raw: &str) -> Option<&'static str> {
-    let p: kanto_contracts::tools::ToolPresentation = serde_json::from_str(raw).ok()?;
-    p.bot_asks.last().map(|ask| ask.lead())
+
+fn accepts_question(previous: Option<&PendingQuestion>, incoming: &PendingQuestion) -> bool {
+    previous.is_none_or(|previous| {
+        previous.same_definition(incoming)
+            && (previous.status == QuestionStatus::Pending || previous.status == incoming.status)
+    })
 }
 
 fn merge_tool_metadata(
     tool: &mut ToolCall,
+    chat_id: i64,
     name: &str,
     target: &Option<String>,
     presentation_json: &Option<String>,
-) {
-    let presentation = presentation_value(presentation_json.as_deref());
+) -> Option<ToolPresentation> {
     tool.name = name.into();
-    tool.title = presentation
-        .as_ref()
-        .and_then(|value| value.get("title"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| name.replace('_', " "));
-    if let Some(lead) = presentation_json.as_deref().and_then(bot_ask_lead) {
-        tool.title = lead.to_owned();
-    }
     if target.is_some() {
         tool.target = target.clone();
     }
-    if presentation_json.is_some() {
-        tool.presentation_json = presentation_json.clone();
+    let scoped = |question: &PendingQuestion| {
+        question.chat_id == chat_id && question.tool_call_id == tool.id
+    };
+    let previous = tool
+        .presentation_json
+        .as_deref()
+        .and_then(|raw| crate::presentation::tools::decode_presentation(raw).ok())
+        .and_then(|presentation| presentation.question)
+        .filter(scoped);
+    if let Some(raw) = presentation_json {
+        match decode_presentation(raw) {
+            Ok(mut incoming) => {
+                let keep_question = match &incoming.question {
+                    Some(question) => {
+                        !scoped(question) || !accepts_question(previous.as_ref(), question)
+                    }
+                    None => previous.is_some(),
+                };
+                if keep_question {
+                    incoming.question = previous;
+                    if let Ok(merged) = serde_json::to_string(&incoming) {
+                        tool.presentation_json = Some(merged);
+                    }
+                } else {
+                    tool.presentation_json = Some(raw.clone());
+                }
+            }
+            // An unreadable envelope must not hide the question we already know.
+            Err(_) if previous.is_none() => tool.presentation_json = Some(raw.clone()),
+            Err(_) => {}
+        }
     }
+    let presentation = tool
+        .presentation_json
+        .as_deref()
+        .and_then(|raw| decode_presentation(raw).ok());
+    tool.title = presentation
+        .as_ref()
+        .map(presentation_title)
+        .filter(|title| !title.trim().is_empty())
+        .map_or_else(|| name.replace('_', " "), str::to_owned);
+    presentation
 }
 
 #[cfg(test)]
 mod tests;
+
+/// True for an admission update that supplies an existing spawn card's worker link.
+pub fn worker_start_refresh(name: &str, presentation: Option<&str>) -> bool {
+    name == "subagent_start"
+        && presentation
+            .and_then(|raw| crate::presentation::tools::decode_presentation(raw).ok())
+            .is_some_and(|view| {
+                matches!(
+                    view.project_details,
+                    Some(kanto_contracts::tools::project::ProjectToolDetails::StartedWorker { .. })
+                )
+            })
+}

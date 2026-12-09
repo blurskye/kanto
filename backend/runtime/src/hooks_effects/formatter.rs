@@ -35,7 +35,8 @@ async fn format(
 ) -> Result<HookEffectResult> {
     ensure!(dispatch.command.secrets.is_empty(), "Credential-bound formatter output is withheld by the supervisor; no proposed edit can be published.");
     ensure!(
-        dispatch.input.target.valid()
+        Directory::writable_path(&dispatch.input.target.path)
+            .is_ok_and(|path| path == dispatch.input.target.path)
             && dispatch.input.revision.valid()
             && dispatch.input.content.len() <= MAX_FILE_BYTES,
         "Formatter immutable input unavailable."
@@ -52,19 +53,20 @@ async fn format(
         event,
         input: &dispatch.input,
     })?;
-    ensure!(
-        input.len() <= command::STDIN_LIMIT,
-        "Captured formatter input exceeds the existing supervisor stdin bound. No process started."
-    );
-    let directory = Arc::new(
-        crate::hooks::effect_directory(
-            &Projects::new(resources.store.database.clone()),
-            dispatch.principal.user_id(),
-            &dispatch.input.target.project_directory_id,
-            dispatch.checkout.as_deref(),
-        )
-        .await?,
-    );
+    // A bot copy formats and publishes in the copy, never in the live project.
+    let copy = dispatch.sandbox.is_some();
+    let directory = match &dispatch.sandbox {
+        Some(sandbox) => sandbox.directory.clone(),
+        None => Arc::new(
+            crate::hooks::effect_directory(
+                &Projects::new(resources.store.database.clone()),
+                dispatch.principal.user_id(),
+                &dispatch.input.target.project_directory_id,
+                dispatch.checkout.as_deref(),
+            )
+            .await?,
+        ),
+    };
     let authority = dispatch.authority;
     let result = super::run_process(
         resources,
@@ -74,15 +76,30 @@ async fn format(
             hook_id: dispatch.hook_id,
             principal: dispatch.principal.clone(),
             command: dispatch.command,
+            project: dispatch.input.target.project_directory_id.clone(),
             stdin_metadata: input,
             timeout_seconds: dispatch.timeout_seconds,
             authority: authority.clone(),
             checkout: dispatch.checkout.clone(),
+            sandbox: dispatch.sandbox.clone(),
         },
+        Some((
+            directory.clone(),
+            dispatch.input.target.path.clone(),
+            dispatch.input.revision.0.clone(),
+        )),
     )
     .await;
     let result = match result {
         Ok(result) => result,
+        Err(error)
+            if matches!(
+                error.downcast_ref::<super::HookSetupError>(),
+                Some(super::HookSetupError::FormatterStale)
+            ) =>
+        {
+            return Ok(HookEffectResult::VersionConflict);
+        }
         Err(error) if error.downcast_ref::<tokio::task::JoinError>().is_some() => {
             return Ok(HookEffectResult::Unknown)
         }
@@ -92,18 +109,11 @@ async fn format(
     if classification != HookEffectResult::Passed {
         return Ok(classification);
     }
-    ensure!(
-        !result.outcome.output_lossy
-            && !result.outcome.output_truncated
-            && result.stdout.len() <= command::OUTPUT_LIMIT,
-        "Formatter output is incomplete; no proposed edit published."
-    );
-    let output: FormatterOutput = serde_json::from_str(&result.stdout)
-        .map_err(|_| super::HookSetupError::FormatterProtocol)?;
-    ensure!(
-        output.schema_version == 1 && output.formatted_content.len() <= MAX_FILE_BYTES,
-        super::HookSetupError::FormatterProtocol
-    );
+    let output = parse_output(
+        &result.stdout,
+        result.outcome.output_lossy,
+        result.outcome.output_truncated,
+    )?;
     // The process lease was settled/released. Publication obtains the normal
     // file-effect owner, rechecks live authority, then compares and writes under
     // that owner's lease. Captured input is never reopened as today's input.
@@ -122,6 +132,10 @@ async fn format(
         let checkout = checkout.clone();
         Box::pin(async move {
             authority().await?;
+            // A copy's live authority already checks the run still uses this copy.
+            if copy {
+                return Ok(());
+            }
             projects.authorize(&principal, &project).await?;
             let current = crate::hooks::effect_directory(
                 &projects,
@@ -147,6 +161,27 @@ async fn format(
     )
     .await
 }
+fn parse_output(stdout: &str, lossy: bool, truncated: bool) -> Result<FormatterOutput> {
+    ensure!(
+        !lossy && !truncated && stdout.len() <= command::FORMATTER_STDOUT_LIMIT,
+        super::HookSetupError::FormatterProtocol
+    );
+    let output: FormatterOutput =
+        serde_json::from_str(stdout).map_err(|_| super::HookSetupError::FormatterProtocol)?;
+    ensure!(
+        output.schema_version == 1 && output.formatted_content.len() <= MAX_FILE_BYTES,
+        super::HookSetupError::FormatterProtocol
+    );
+    Ok(output)
+}
+
+// Keep the pre-spawn disk check for edits made outside the hook dispatcher.
+pub(super) fn matches_revision(directory: &Directory, path: &str, expected: &str) -> Result<bool> {
+    Ok(directory
+        .read_optional(path)?
+        .is_some_and(|content| revision(&content) == expected))
+}
+
 fn revision(content: &str) -> String {
     data_encoding::HEXLOWER.encode(&Sha256::digest(content.as_bytes()))
 }
@@ -176,7 +211,11 @@ fn guarded_publish(
         observed == proposed,
         "Formatter publication outcome not confirmed; reconcile same operation, no replay."
     );
-    Ok(HookEffectResult::Passed)
+    Ok(if proposed != before {
+        HookEffectResult::Formatted
+    } else {
+        HookEffectResult::Passed
+    })
 }
 
 #[cfg(test)]

@@ -7,9 +7,6 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "check-client-boundary.sh"
-WEBVIEW = "kanto-desktop v0.1.0\ndioxus-desktop v0.7.10\nwry v0.53.5"
-ANDROID_WEBVIEW = "kanto-mobile v0.1.0\ndioxus-desktop v0.7.10\nwry v0.53.5"
-BLITZ = "dioxus-native v0.7.7\nblitz-dom v0.2.4"
 
 
 class ClientBoundaryTest(unittest.TestCase):
@@ -42,20 +39,17 @@ class ClientBoundaryTest(unittest.TestCase):
         result = self.check_graph("kanto-web v0.1.0\nkanto-client v0.1.0\nserde v1.0.228")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("is free of", result.stdout)
+        edges = result.cargo_args.index("--edges")
+        self.assertEqual(result.cargo_args[edges + 1], "normal,build,dev")
 
     def test_empty_or_unrelated_output_is_not_graph_evidence(self):
-        for client in ("browser", "terminal"):
+        for client in ("browser", "terminal", "native-desktop", "flutter-bridge"):
             for graph in ("", "serde v1.0.228", "kanto-client v0.1.0"):
                 with self.subTest(client=client, graph=graph):
                     result = self.check_graph(graph, client=client)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("missing the selected package", result.stderr)
                     self.assertNotIn("is free of", result.stdout)
-        for client, graph in (("linux", ANDROID_WEBVIEW), ("android", WEBVIEW)):
-            with self.subTest(client=client):
-                result = self.check_graph(graph, client=client)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("missing the selected package", result.stderr)
 
     def test_rejects_backend_dependencies(self):
         for crate in (
@@ -80,71 +74,39 @@ class ClientBoundaryTest(unittest.TestCase):
                 self.assertIn(crate, result.stderr)
 
     def test_cargo_failure_is_not_reported_as_success(self):
-        for client in ("browser", "terminal", "linux", "android"):
+        for client in ("browser", "terminal", "native-desktop", "flutter-bridge"):
             for partial_graph in ("", "serde v1.0.228"):
                 with self.subTest(client=client, partial_graph=partial_graph):
                     result = self.check_graph(partial_graph, exit_code=42, client=client)
                     self.assertEqual(result.returncode, 42)
                     self.assertNotIn("is free of", result.stdout)
 
-    def test_android_allows_webview_renderer_and_transport_without_host(self):
-        result = self.check_graph(
-            ANDROID_WEBVIEW + "\nkanto-client v0.1.0\nkanto-iroh-transport v0.1.0\niroh v1.1.0",
-            client="android",
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_android_rejects_execution_and_storage(self):
-        for crate in ("kanto-runtime", "kanto-daemon", "sqlx", "sqlx-core", "rusqlite", "libsqlite3-sys",
-                      "fastembed", "ort", "qdrant-edge", "wasmi", "wasmi_core"):
-            with self.subTest(crate=crate):
-                result = self.check_graph(f"{crate} v1.0.0", client="android")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(crate, result.stderr)
-
-    def test_webview_requires_one_renderer_and_no_backend(self):
-        self.assertEqual(self.check_graph(WEBVIEW, client="linux").returncode, 0)
-        self.assertEqual(self.check_graph(ANDROID_WEBVIEW, client="android").returncode, 0)
-        for client, graph in (
-            ("linux", "serde v1.0.229"),
-            ("linux", BLITZ),
-            ("linux", WEBVIEW + "\nblitz-dom v0.2.4"),
-            ("linux", WEBVIEW + "\nkanto-runtime v0.1.0"),
-            ("android", BLITZ),
-            ("android", ANDROID_WEBVIEW + "\ndioxus-native v0.7.7"),
+    def test_native_clients_reject_execution_and_storage(self):
+        for client, package in (
+            ("native-desktop", "kanto-desktop-native"),
+            ("flutter-bridge", "kanto-mobile-bridge"),
         ):
-            with self.subTest(client=client, graph=graph):
-                self.assertNotEqual(self.check_graph(graph, client=client).returncode, 0, graph)
-
-    def test_webview_graph_requires_desktop_renderer(self):
-        for client in ("linux", "android"):
-            for graph in ("", "serde v1.0.228", "dioxus-desktop v0.7.10", "wry v0.53.5"):
-                with self.subTest(client=client, graph=graph):
-                    result = self.check_graph(graph, client=client)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("missing required renderer", result.stderr)
-
-    def test_webview_graph_rejects_blitz(self):
-        for client in ("linux", "android"):
-            for crate in ("dioxus-native", "dioxus-native-dom", "blitz-dom", "blitz-paint",
-                          "blitz-shell", "wgpu", "winit"):
+            graph = f"{package} v0.1.0"
+            self.assertEqual(self.check_graph(graph, client=client).returncode, 0)
+            for crate in ("kanto-api", "kanto-runtime", "kanto-daemon", "sqlx", "sqlx-core",
+                          "rusqlite", "libsqlite3-sys", "fastembed", "ort", "qdrant-edge",
+                          "wasmi", "wasmi_core"):
                 with self.subTest(client=client, crate=crate):
-                    result = self.check_graph(WEBVIEW + f"\n{crate} v1.0.0", client=client)
+                    result = self.check_graph(graph + f"\n{crate} v1.0.0", client=client)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(crate, result.stderr)
 
-    def test_webview_graph_selects_real_renderer_feature_and_target(self):
+    def test_native_clients_select_their_package_and_target(self):
         for client, package, target in (
-            ("linux", "kanto-desktop", "x86_64-unknown-linux-gnu"),
-            ("android", "kanto-mobile", "aarch64-linux-android"),
+            ("native-desktop", "kanto-desktop-native", "x86_64-unknown-linux-gnu"),
+            ("flutter-bridge", "kanto-mobile-bridge", "aarch64-linux-android"),
         ):
             with self.subTest(client=client):
-                graph = WEBVIEW if client == "linux" else ANDROID_WEBVIEW
-                result = self.check_graph(graph, client=client)
+                result = self.check_graph(f"{package} v0.1.0", client=client)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.cargo_args, [
                     "tree", "--locked", "--offline", "-p", package, "--target", target,
-                    "--no-default-features", "--features", "webview",
+                    "--no-default-features",
                     "--edges", "normal,build", "--prefix", "none", "--format", "{p}",
                 ])
 

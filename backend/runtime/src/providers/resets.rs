@@ -19,17 +19,16 @@ use std::{future::Future, pin::Pin};
 pub mod codex;
 pub mod manual;
 
-/// Only a provider with an installed account-bound redemption bridge is supported. Support does
-/// not promise that a particular account can redeem; that also needs verified identity and fresh
-/// exhaustion evidence.
-pub fn support(provider: &str) -> ResetSupport {
-    if provider == "openai" {
+/// Only connections with an installed account-bound reset bridge are supported.
+/// Redemption still needs verified identity and fresh exhaustion evidence.
+pub fn support(provider: &str, method: &str) -> ResetSupport {
+    if provider == "openai" && method == "codex_signin" {
         return ResetSupport::Supported {
             protocol: "Codex reset credits".into(),
         };
     }
     ResetSupport::Unavailable {
-        reason: "This provider adapter has no verified banked-reset redemption protocol. Natural allowance refresh is not a redeem action.".into(),
+        reason: "Banked resets are not available for this connection.".into(),
         evidence: None,
     }
 }
@@ -63,6 +62,15 @@ pub trait ResetBridge: Send + Sync {
 /// Existing runtime work/grant owner rechecks cancellation/budgets/ordinary pool capacity just
 /// before the effect. Captured demand is provenance, not current permission.
 pub trait ResetEffectAuthority: Send + Sync + WriteProof {
+    fn verify_effect_in<'a, 'd: 'a>(
+        &'a self,
+        tx: &'a mut Transaction<'d>,
+        _provider: &'a str,
+        _account: &'a str,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        self.verify_in_transaction(tx)
+    }
+
     fn recheck(
         &self,
         principal: &str,
@@ -410,7 +418,9 @@ impl ResetOwner {
                 // The original authority and the effect are checked in one writer transaction: a
                 // revocation that commits first refuses the effect, and a recorded effect keeps it.
                 let mut tx = self.database.write_transaction().await?;
-                authority.verify_in_transaction(&mut tx).await?;
+                authority
+                    .verify_effect_in(&mut tx, &request.provider_id, &request.account_id)
+                    .await?;
                 anyhow::ensure!(
                     queries::effect_current(
                         &mut tx,

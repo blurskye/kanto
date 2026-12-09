@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod closing;
 mod goal;
+mod learning;
 pub(crate) mod native;
 mod output;
 mod ownership;
@@ -30,6 +31,7 @@ mod startup;
 pub(crate) mod tuning;
 
 use native::run_native;
+pub(crate) use output::MAX_TOOL_CONTEXT_CHARS;
 pub use output::{
     batch_fingerprint, bounded, bounded_error, bounded_summary, loop_recovery_prompt,
     promote_orphaned_thinking, repeated_tool_cycle, utf8_prefix,
@@ -37,9 +39,10 @@ pub use output::{
 #[cfg(test)]
 use ownership::run_has_external_owner;
 pub(crate) use ownership::{try_acquire_run_owner, RunOwnedElsewhere, RunOwner, RunRegistration};
+pub(crate) use prompt::SECRET_RULE;
 pub use prompt::{
     cache_identity, hydrate_attachment_parts, mode_instructions, restrict_to_selected_model,
-    secret_prompt_line, system_prompt,
+    secret_prompt_line,
 };
 pub(super) use startup::run_in_project_scope;
 pub(crate) use startup::terminal_for_run_error;
@@ -56,7 +59,7 @@ pub async fn persist_message(
 ) -> anyhow::Result<()> {
     crate::storage::db::queries::conversations::save_message(
         database,
-        &kanto_contracts::conversations::sessions::StoredMessage {
+        &crate::conversations::StoredMessage {
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -76,6 +79,17 @@ pub async fn persist_message(
     Ok(())
 }
 
+/// Restore received output and release abandoned capacity under the run's physical owner.
+pub(super) async fn recover_received(database: &Database, run: &str) -> anyhow::Result<()> {
+    crate::runs::events::materialize_received_text(database, run, true).await?;
+    crate::storage::db::queries::providers::pools::end_run_abandoned(
+        database,
+        run,
+        crate::storage::unix_timestamp()? as i64,
+    )
+    .await
+}
+
 /// Settle a run that is ending without finishing its work. Descendants and
 /// open tool calls are closed out first; any failure propagates and leaves the
 /// run nonterminal so the next recovery retries the whole sequence.
@@ -89,7 +103,8 @@ pub(crate) async fn close_out(
 ) -> anyhow::Result<bool> {
     crate::runs::cancellation::interrupt_descendants(database, data_dir, run_id, chat_id, message)
         .await?;
-    crate::runs::events::persist_unfinished_tools(database, chat_id, run_id, message).await?;
+    crate::runs::events::persist_unfinished_tools(database, chat_id, run_id, status, message)
+        .await?;
     crate::runs::lifecycle::settle(database, run_id, status, Some(message)).await
 }
 
@@ -124,6 +139,8 @@ pub struct RunContext<'a> {
     /// True when `ensure_run_started` starts this run without a live caller, such as
     /// the dispatcher or the scheduler. Connector work never counts as dispatched.
     pub(crate) dispatched: bool,
+    /// The delegating run's live skill descriptors, tied to its saved capture.
+    pub(crate) delegating_skills: Option<(String, crate::instructions::ProjectContext)>,
     /// Accepted connector custody survives the existing claim/spawn boundary.
     /// Its protected Directory must never be replaced by an ordinary reopen.
     accepted_connector:
@@ -157,6 +174,8 @@ pub struct RuntimeCandidate {
 
 pub struct AgentTurn {
     pub response: kanto_contracts::providers::wire::ChatResponse,
+    /// When redaction is needed, this copy is for display and replay only.
+    pub(crate) public_tool_calls: Option<Vec<kanto_contracts::providers::wire::ToolCall>>,
     pub replay: Option<crate::providers::NativeReplay>,
     pub context_tokens: Option<u64>,
     pub thinking: String,
@@ -198,55 +217,68 @@ pub fn run<'run, 'db: 'run>(
         if let Some(hooks) = &hooks {
             context.remember_hook_attempt(&request, run_id, hooks.clone())?;
         }
-        crate::hooks::native::scope(hooks.clone(), async move {
-            if let Some(hooks) = &hooks {
-                if hooks.observes_event(kanto_contracts::hooks::HookEventKind::BeforeRun) {
-                    Box::pin(hooks.gate(
-                        hooks.lifecycle_event(
+        #[cfg(unix)]
+        let request_for_agent = request.clone();
+        let work =
+            crate::hooks::native::scope(hooks.clone(), async move {
+                if let Some(hooks) = &hooks {
+                    if hooks.observes_event(kanto_contracts::hooks::HookEventKind::BeforeRun) {
+                        Box::pin(hooks.gate(hooks.lifecycle_event(
                             kanto_contracts::hooks::HookEventKind::BeforeRun,
                             None,
-                        ),
-                    ))
-                    .await?;
+                        )))
+                        .await?;
+                    }
                 }
-            }
-            // Heap-store the SAME native future at its existing boundary. Hook/tool
-            // integration must not inline its large debug frame into caller stacks.
-            let result = if request.workflow.is_some() {
-                RunOutput::from(
-                    Box::pin(crate::workflows::run(context, &request, run_id, depth)).await?,
-                )
-            } else {
-                if let Err(error) = Box::pin(crate::providers::pools::refresh_resumed_usage(
-                    context, &request, run_id,
-                ))
-                .await
-                {
-                    tracing::debug!(%error, "Reset allowance refresh could not be confirmed");
-                }
-                Box::pin(run_native(context, request, run_id, depth)).await?
-            };
-            // Real pending/running check receipts are durable before an action. No
-            // Completed status or owed success report exists until every gate passed.
-            if let Some(hooks) = &hooks {
-                if hooks.observes_event(kanto_contracts::hooks::HookEventKind::BeforeSuccess) {
-                    crate::runs::lifecycle::update_phase(
-                        context.database,
-                        run_id,
-                        crate::runs::lifecycle::RunPhase::Checks,
-                        0,
+                // Heap-store the SAME native future at its existing boundary. Hook/tool
+                // integration must not inline its large debug frame into caller stacks.
+                let result = if request.workflow.is_some() {
+                    let context = context
+                        .with_owner_ref(context.run_owner())
+                        .with_delegating_skills(run_id, &request);
+                    RunOutput::from(
+                        Box::pin(crate::workflows::run(&context, &request, run_id, depth)).await?,
                     )
-                    .await?;
-                    Box::pin(hooks.gate(hooks.lifecycle_event(
-                        kanto_contracts::hooks::HookEventKind::BeforeSuccess,
-                        None,
-                    )))
-                    .await?;
+                } else {
+                    if let Err(error) = Box::pin(crate::providers::pools::refresh_resumed_usage(
+                        context, &request, run_id,
+                    ))
+                    .await
+                    {
+                        tracing::debug!(%error, "Reset allowance refresh could not be confirmed");
+                    }
+                    Box::pin(run_native(context, request, run_id, depth)).await?
+                };
+                // Real pending/running check receipts are durable before an action. No
+                // Completed status or owed success report exists until every gate passed.
+                if let Some(hooks) = &hooks {
+                    if hooks.observes_event(kanto_contracts::hooks::HookEventKind::BeforeSuccess) {
+                        crate::runs::lifecycle::update_phase(
+                            context.database,
+                            run_id,
+                            crate::runs::lifecycle::RunPhase::Checks,
+                            0,
+                        )
+                        .await?;
+                        Box::pin(hooks.gate(hooks.lifecycle_event(
+                            kanto_contracts::hooks::HookEventKind::BeforeSuccess,
+                            None,
+                        )))
+                        .await?;
+                    }
                 }
-            }
-            Ok(result)
-        })
-        .await
+                Ok(result)
+            });
+        #[cfg(unix)]
+        return crate::execution::engine::ssh_agent::scope(
+            context,
+            &request_for_agent,
+            run_id,
+            work,
+        )
+        .await;
+        #[cfg(not(unix))]
+        work.await
     })
 }
 
@@ -338,6 +370,20 @@ pub(crate) async fn notify_committed(
     Ok(())
 }
 
+pub(super) fn sign_in_required(
+    account: &crate::providers::accounts::ProviderAccount,
+) -> Option<kanto_contracts::runs::submissions::ProviderSignInRequired> {
+    let adapter = crate::providers::adapters::find_adapter(&account.provider_id, &account.method)?;
+    (account.enabled && !account.credential_present && adapter.requires_credential()).then(|| {
+        kanto_contracts::runs::submissions::ProviderSignInRequired {
+            provider_id: account.provider_id.clone(),
+            account_id: account.id.clone(),
+            provider_label: adapter.spec().label.to_owned(),
+            saved: None,
+        }
+    })
+}
+
 pub async fn resolve_runtimes(
     context: &RunContext<'_>,
     principal: &str,
@@ -366,16 +412,32 @@ pub async fn resolve_runtimes(
             principal,
             &provider_id,
         )
-        .await?
-        .into_iter()
-        .filter(|account| {
-            account.enabled
-                && (account.credential_present
-                    || crate::providers::adapters::find_adapter(&provider_id, &account.method)
-                        .is_some_and(|a| !a.requires_credential()))
-                && preferred_account.is_none_or(|id| account.id == id)
-        })
-        .collect::<Vec<_>>();
+        .await?;
+        let mut selected = accounts.iter().filter(|account| {
+            account.enabled && preferred_account.is_none_or(|id| account.id == id)
+        });
+        // Never send a reconnect action for another owner's account or guess
+        // which account to reconnect when the selection is ambiguous.
+        let refusal = preferred_provider.and_then(|_| {
+            selected
+                .next()
+                .filter(|_| selected.next().is_none())
+                .and_then(sign_in_required)
+        });
+        if let Some(refusal) = refusal {
+            return Err(refusal.into());
+        }
+        let accounts: Vec<_> = accounts
+            .into_iter()
+            .filter(|account| {
+                account.enabled
+                    && preferred_account.is_none_or(|id| account.id == id)
+                    && crate::providers::adapters::find_adapter(&provider_id, &account.method)
+                        .is_some_and(|adapter| {
+                            account.credential_present || !adapter.requires_credential()
+                        })
+            })
+            .collect();
         eligible_accounts += accounts.len();
         if accounts.is_empty() {
             continue;

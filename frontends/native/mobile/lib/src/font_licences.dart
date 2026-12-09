@@ -1,7 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Lists the bundled fonts' licences on the About page's "This app" list.
+/// Lists the bundled fonts' notices under App licences.
 void registerFontLicences() {
   LicenseRegistry.addLicense(() async* {
     for (final (name, file) in [

@@ -1,33 +1,54 @@
 use super::*;
-use crate::providers::ProviderAdapter;
-use kanto_contracts::providers::wire::{ChatMessage, ChatRole, CompactionPart};
+use kanto_contracts::providers::{
+    catalog::ModelProtocol,
+    metadata::Model,
+    wire::{ChatMessage, ChatRole},
+};
+use kanto_runtime::providers::{
+    adapter::{validate_compaction_scope, ProviderAdapter},
+    adapters::find_adapter,
+    protocols::IncompatibleWindow,
+};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
-use std::time::Instant;
 
 mod generation_authority;
 
 fn adapter() -> &'static dyn ProviderAdapter {
-    crate::providers::find_adapter("fixture-native", "").unwrap()
+    find_adapter("fixture-native", "").unwrap()
 }
 
 // The unrelated registered test adapter uses actual account discovery and
 // original task admission, physical custody, compaction preparation and shared
 // reservation/Generation owners. Bare-login refusal regressions remain separate;
 // neither a Conversation receipt nor a fixture always-Ok guard can send this.
+#[cfg(unix)]
 #[tokio::test]
 async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retries() {
-    for (status, raw, ok) in [
+    enum Stop {
+        None,
+        Revoke,
+        Shutdown,
+    }
+    for (status, raw, ok, stop) in [
         (
             200,
-            json!({"packed":"Retained","private_state":{"vendor_blob":"fixture-private"}}),
+            json!({"packed":"Retained","private_state":{"type":"text","text":"inspectable fixture"}}),
             true,
+            Stop::None,
         ),
-        (500, json!({"secret":"must not appear in errors"}), false),
-        (200, json!({"malformed":true}), false),
+        (
+            500,
+            json!({"secret":"must not appear in errors"}),
+            false,
+            Stop::None,
+        ),
+        (200, json!({"malformed":true}), false, Stop::None),
+        (200, json!({"packed":"Retained"}), false, Stop::Revoke),
+        (200, json!({"packed":"Retained"}), false, Stop::Shutdown),
     ] {
         let count = Arc::new(AtomicUsize::new(0));
         let seen = count.clone();
@@ -41,7 +62,7 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
                 seen.fetch_add(1, Ordering::SeqCst);
                 let raw = raw.clone();
                 async move {
-                    assert_eq!(body["conversation"], "Task");
+                    assert_eq!(body, json!({"conversation": "Task"}));
                     (
                         axum::http::StatusCode::from_u16(status).unwrap(),
                         axum::Json(raw),
@@ -73,17 +94,11 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
             .unwrap();
         let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
         let session = store.identity().issue_session("owner", now).await.unwrap();
-        let principal = store
-            .identity()
-            .authenticate(&session.token, now)
-            .await
-            .unwrap()
-            .unwrap();
         let resources =
             kanto_runtime::resources::RuntimeResources::from_store(store.clone(), &root).unwrap();
         let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
             resources.clone(),
-            session.token,
+            session.token.clone(),
         )
         .await
         .unwrap();
@@ -94,7 +109,7 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
         );
         settings
             .save(
-                &principal,
+                &caller,
                 kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -103,7 +118,6 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
                         overrides: vec![],
                     },
                 },
-                1,
             )
             .await
             .unwrap();
@@ -115,11 +129,11 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
                 credential: json!({"api_key":"disposable-compaction-credential","models_url":format!("{origin}/models"),
                     "inference_url":endpoint,"protocol":"pi_messages"}).to_string(),
             }, &caller).await.unwrap();
-        let mut model = crate::providers::Model {
+        let mut model = Model {
             id: "fixture".into(),
             name: "Fixture".into(),
             endpoint,
-            protocol: crate::providers::ModelProtocol::RadiusMessages,
+            protocol: ModelProtocol::RadiusMessages,
             thinking_variants: vec![],
             supports_forced_tool_choice: false,
             operations: vec![
@@ -129,7 +143,7 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
             metadata: json!({"native":false}),
         };
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: Some("fixture-scope".into()),
             realtime_call: None,
             realtime_text_only: false,
@@ -179,29 +193,48 @@ async fn generic_native_transport_dispatches_an_unrelated_adapter_and_never_retr
             model.protocol,
             "retain this unrelated wire, not a vendor substitute"
         );
+        let expected_calls = match stop {
+            Stop::None => 1,
+            Stop::Revoke => {
+                store
+                    .identity()
+                    .revoke_session(&session.token)
+                    .await
+                    .unwrap();
+                0
+            }
+            Stop::Shutdown => {
+                resources.handles.lifecycle.request_stop();
+                0
+            }
+        };
         let result = prepared.send().await;
         assert_eq!(result.is_ok(), ok);
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(count.load(Ordering::SeqCst), expected_calls);
         if let Ok((continuation, metrics)) = result {
             let native = continuation[0].native.as_ref().unwrap();
-            assert_eq!(native.items, vec![json!({"vendor_blob":"fixture-private"})]);
+            assert_eq!(
+                native.items,
+                vec![json!({"type":"text","text":"inspectable fixture"})]
+            );
             assert!(!serde_json::to_string(&native.checkpoint)
                 .unwrap()
                 .contains("fixture-private"));
             assert_eq!(native.scope, "fixture-scope");
+            assert_eq!(native.model_id, model.id);
+            assert_eq!(native.endpoint, model.endpoint);
+            assert_eq!(native.protocol, model.protocol);
             assert_eq!(metrics.cache_read_tokens, Some(30));
             assert_eq!(metrics.cache_write_tokens, None);
             assert_eq!(metrics.ttft_ms, None);
             assert_eq!(metrics.generation_ms, None);
             let mut resumed = request;
             resumed.messages = continuation;
-            crate::providers::validate_compaction_scope(&model, &resumed).unwrap();
+            validate_compaction_scope(&model, &resumed).unwrap();
             resumed.cache_key = Some("other-conversation".into());
-            assert!(
-                crate::providers::validate_compaction_scope(&model, &resumed)
-                    .unwrap_err()
-                    .is::<crate::providers::IncompatibleWindow>()
-            );
+            assert!(validate_compaction_scope(&model, &resumed)
+                .unwrap_err()
+                .is::<IncompatibleWindow>());
         } else {
             assert!(!result
                 .unwrap_err()

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
+import '../phone_motion.dart';
 import 'phone_settings_shell.dart';
 import 'phone_preferences.dart';
 
@@ -25,7 +26,7 @@ Future<T?> showFocusSettingsDialog<T>(
   barrierLabel: 'Close',
   barrierColor: const Color(0x99000000),
   transitionDuration: Duration(
-    milliseconds: phoneSettingsReducedMotion(context) ? 0 : 180,
+    milliseconds: phoneReducedMotion(context) ? 0 : 180,
   ),
   pageBuilder: (context, animation, secondaryAnimation) => Align(
     alignment: bottom ? Alignment.bottomCenter : Alignment.center,

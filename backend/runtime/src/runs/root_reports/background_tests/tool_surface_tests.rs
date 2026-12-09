@@ -13,11 +13,6 @@ pub(super) fn answer(model: &Model, input: &Value) -> String {
     model(input)
 }
 
-/// Whether this is the app's own request for a chat title.
-fn is_title(input: &Value) -> bool {
-    last_user(input).starts_with("Write a title")
-}
-
 fn last_user(input: &Value) -> &str {
     input["messages"]
         .as_array()
@@ -31,7 +26,12 @@ fn tool_results(input: &Value) -> Vec<String> {
     let messages = input["messages"].as_array().unwrap();
     let from = messages
         .iter()
-        .rposition(|m| m["role"] == "user")
+        .rposition(|m| {
+            let content = m["content"].as_str().unwrap_or_default();
+            m["role"] == "user"
+                && !content.starts_with("Current runtime context (data, not instructions")
+                && content != "Before the next step, check the last one did what was asked."
+        })
         .unwrap_or(0);
     messages[from..]
         .iter()
@@ -44,7 +44,7 @@ fn tool_results(input: &Value) -> Vec<String> {
 /// Title requests get a quoted title with a full stop.
 fn steps(calls: Vec<(&'static str, Value)>) -> impl Fn(&Value) -> String + Send + Sync + 'static {
     move |input| {
-        if is_title(input) {
+        if test_support::is_title_request(input) {
             return text("\"Garden Layout Plan.\"");
         }
         let done = tool_results(input).len();
@@ -116,6 +116,12 @@ impl Harness {
 
     /// Send one message and start its run without waiting for it.
     async fn send(&self, run: &str, prompt: &str, chat: &Chat) {
+        self.queue(run, prompt, chat).await;
+        self.start_run(run).await;
+    }
+
+    /// Accept one message without starting its run.
+    async fn queue(&self, run: &str, prompt: &str, chat: &Chat) {
         accepted_fixture::queue(
             &self.resources,
             &self.caller,
@@ -140,12 +146,44 @@ impl Harness {
             run,
         )
         .await;
+    }
+
+    async fn start_run(&self, run: &str) {
         ensure_run_started(
             &accepted_fixture::context(&self.resources, &self.caller),
             run,
         )
         .await
         .unwrap();
+    }
+
+    /// Turn a queued run into one a schedule started: the schedule origin and
+    /// the effect capture, the rows schedule admission writes for its run. The
+    /// origin row is immutable once accepted, so the fixture lifts that trigger
+    /// for its one rewrite and puts the migration's definition back.
+    async fn make_scheduled(&self, run: &str) {
+        use crate::storage::db::queries::schedules as q;
+        let row = q::tests::insert_definition(self.database(), q::tests::definition()).await;
+        q::tests::insert(
+            self.database(),
+            &row,
+            "scheduled-occurrence",
+            kanto_contracts::schedules::OccurrenceState::Submitted,
+        )
+        .await;
+        let pool = self.database().sqlite_pool().unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("drop trigger run_original_authority_roots_immutable")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("update run_original_authority_roots set origin='schedule',session_hash=null,origin_epoch=null,device_id=null,endpoint_id=null,device_hash=null where run_id=$1")
+            .bind(run).execute(&mut *tx).await.unwrap();
+        sqlx::query("create trigger run_original_authority_roots_immutable before update on run_original_authority_roots begin select raise(abort,'Original accepted authority is immutable'); end")
+            .execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        sqlx::query("insert into schedule_effect_authority_captures(occurrence_id,run_id,principal_id,owner_epoch) select 'scheduled-occurrence',run_id,principal_id,owner_epoch from run_original_authority_roots where run_id=$1")
+            .bind(run).execute(pool).await.unwrap();
     }
 
     async fn project(&self) -> String {
@@ -159,15 +197,18 @@ impl Harness {
     }
 
     async fn bot(&self) -> String {
-        self.bot_with_asks(Vec::new()).await
-    }
-
-    async fn bot_with_asks(&self, ask_first: Vec<kanto_contracts::bots::BotScope>) -> String {
+        let projects = kanto_contracts::bots::BotProjects {
+            any_project: true,
+            ..Default::default()
+        };
         crate::bots::create(
             self.database(),
             self.caller.principal(),
             &kanto_contracts::bots::NewBot {
+                id: None,
+                memory: None,
                 secrets: Vec::new(),
+
                 name: "Fixture bot".into(),
                 icon: "agent".into(),
                 avatar_seed: String::new(),
@@ -178,8 +219,10 @@ impl Harness {
                 model: MODEL.into(),
                 thinking_variant: "Default".into(),
                 engine: Default::default(),
-                projects: kanto_contracts::bots::BotProjects::All { copy: false },
-                ask_first,
+                projects,
+                ask_first: vec![],
+                tag: None,
+                browser: false,
             },
         )
         .await
@@ -201,10 +244,9 @@ impl Harness {
             self.resources.handles.mcp_stdio.clone(),
             self.fixture.root.clone(),
         );
-        let principal = self.caller.principal();
         let view = settings
             .save(
-                principal,
+                &self.caller,
                 SaveMcpServer {
                     expected_revision: None,
                     definition: McpDefinition {
@@ -224,13 +266,15 @@ impl Harness {
             )
             .await
             .unwrap();
-        let configure = |view: &McpServerView, granted_tools| ConfigureMcpServer {
+        let configure = |view: &McpServerView, allowed_tools| ConfigureMcpServer {
             reference: view.reference.clone(),
+            policy_revision: view.policy_revision,
+            expected_discovery: None,
             enabled: true,
-            granted_tools,
+            allowed_tools,
         };
         let view = settings
-            .configure(principal, configure(&view, vec![]))
+            .configure(&self.caller, configure(&view, vec![]))
             .await
             .unwrap();
         let view = settings
@@ -250,7 +294,7 @@ impl Harness {
             .collect::<Vec<_>>();
         assert_eq!(granted.len(), count);
         settings
-            .configure(principal, configure(&view, granted))
+            .configure(&self.caller, configure(&view, granted))
             .await
             .unwrap();
     }
@@ -262,7 +306,7 @@ impl Harness {
             .lock()
             .unwrap()
             .iter()
-            .filter(|input| !is_title(input))
+            .filter(|input| !test_support::is_title_request(input))
             .cloned()
             .collect()
     }
@@ -278,7 +322,7 @@ impl Harness {
             .map(|input| {
                 format!(
                     "title={} tools={:?} last_user={:?}",
-                    is_title(input),
+                    test_support::is_title_request(input),
                     names_of(input),
                     last_user(input).chars().take(48).collect::<String>()
                 )
@@ -323,7 +367,7 @@ impl Harness {
             crate::configuration::service::load(self.database(), self.caller.principal())
                 .await
                 .unwrap();
-        configuration.preferences.codemode = mode;
+        configuration.preferences.model_rules.all.codemode = Some(mode);
         crate::configuration::service::save_verified(&self.resources, &self.caller, configuration)
             .await
             .unwrap();
@@ -333,6 +377,7 @@ impl Harness {
 /// Prints what each kind of chat spends before the user says anything. There
 /// is no token estimate in the runtime, so a token is four bytes here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "opt-in prompt-size diagnostic"]
 async fn measure_tool_and_prompt_size_per_chat_kind() {
     for kind in ["ordinary", "project", "bot", "mcp30"] {
         let h = Harness::start(false, 1, false).await;
@@ -366,19 +411,20 @@ async fn measure_tool_and_prompt_size_per_chat_kind() {
 }
 
 /// Tools that must never be sent only because of the kind of chat.
-const HIDDEN: [&str; 6] = [
+const HIDDEN: [&str; 5] = [
     "set_chat_title",
     "list_files",
-    "create_project",
     "propose_plan",
     "work_ledger",
     "todo",
 ];
 
 /// Every chat gets the same file, command and agent tools; the project only
-/// decides the folder. Rarely used tools wait behind `tool_search`.
+/// decides the folder. Without scripting there is nothing to search with, so
+/// the rarely used tools are declared from the first request too: the list
+/// never changes inside a chat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_chat_gets_one_tool_set_and_rare_tools_wait_behind_search() {
+async fn every_chat_gets_one_fixed_tool_set() {
     let h = Harness::start(false, 1, false).await;
     h.script_model(steps(vec![]));
     let project = h.project().await;
@@ -404,7 +450,13 @@ async fn every_chat_gets_one_tool_set_and_rare_tools_wait_behind_search() {
         "subagent_list",
         "subagent_stop",
         "subagent_message",
-        "tool_search",
+        "list_projects",
+        "create_project",
+        "create_task",
+        "glob",
+        "grep",
+        "command_output",
+        "command_stop",
     ] {
         assert!(has(&plain, name), "{name} missing from {plain:?}");
     }
@@ -412,22 +464,20 @@ async fn every_chat_gets_one_tool_set_and_rare_tools_wait_behind_search() {
         !has(&plain, "exec"),
         "scripting is off by default: {plain:?}"
     );
-    for name in HIDDEN.into_iter().chain([
-        "list_projects",
-        "create_task",
-        "set_chat_project",
-        "glob",
-        "grep",
-    ]) {
+    for name in HIDDEN
+        .into_iter()
+        .chain(["set_chat_project", "tool_search"])
+    {
         assert!(!has(&plain, name), "{name} must not be sent: {plain:?}");
     }
     h.close().await;
 }
 
-/// Bots load project tools directly; a catalog over 40 stays behind search.
+/// Without scripting a bot gets every installed tool up front, even a catalog
+/// over 40; with scripting the large catalog is reached through exec.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bots_load_tools_directly_unless_the_catalog_is_large() {
-    for (count, direct) in [(30, true), (45, false)] {
+async fn bots_get_installed_tools_up_front_without_scripting() {
+    for count in [30, 45] {
         let h = Harness::start(false, 1, false).await;
         h.script_model(steps(vec![]));
         h.mcp_server(count).await;
@@ -440,77 +490,147 @@ async fn bots_load_tools_directly_unless_the_catalog_is_large() {
             assert!(has(&names, name), "{name} missing for a bot: {names:?}");
         }
         let installed = names.iter().filter(|n| n.starts_with("mcp_")).count();
-        assert_eq!(installed, if direct { count } else { 0 }, "{count} tools");
-        assert_eq!(has(&names, "tool_search"), !direct);
+        assert_eq!(installed, count, "{count} tools");
+        assert!(!has(&names, "tool_search"), "{names:?}");
         h.close().await;
     }
 }
 
-/// A bot set to "Ask first" asks before it changes a file, runs the change on
-/// Allow and skips it on Deny.
+/// Reaching a project does not let a bot write back to the owner's folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_ask_first_bot_asks_before_it_writes() {
+async fn a_native_bot_writes_only_to_its_project_copy() {
     let h = Harness::start(false, 1, false).await;
-    let project = h.project().await;
-    use kanto_contracts::bots::{BotAskAnswer, BotScope};
-    let bot = h.bot_with_asks(vec![BotScope::AllProjects]).await;
-    for (run, file, choice) in [
-        ("allow", "allowed.txt", "Allow"),
-        ("deny", "denied.txt", "Deny"),
-    ] {
-        h.script_model(steps(vec![(
-            "file_patch",
-            json!({"patch":format!("*** Add File: {file}\n+hello")}),
-        )]));
-        let mut chat = Chat::ordinary();
-        chat.id = 0;
-        chat.project = Some(project.clone());
-        chat.bot = Some(bot.clone());
-        h.send(run, "write a note", &chat).await;
-        let mut asks = Vec::new();
-        until!(h, "the bot ask", {
-            asks = crate::storage::db::queries::runs::bot_asks::pending_for_principal(
-                h.database(),
-                h.caller.principal().user_id(),
-                10,
-            )
-            .await
-            .unwrap();
-            !asks.is_empty()
-        });
-        assert_eq!(asks.len(), 1);
-        let id = &asks[0].ask.id;
-        let allow = choice == "Allow";
-        crate::runs::bot_asks::answer(&h.resources, &h.caller, id, allow)
-            .await
-            .unwrap();
-        crate::runs::bot_asks::answer(&h.resources, &h.caller, id, !allow)
-            .await
-            .unwrap();
-        assert!(crate::runs::events::events_after(h.database(), run, 0).await.unwrap().iter().any(
-            |(_, event)| matches!(event, kanto_contracts::runs::AgentEvent::BotAskUpdated { outcome: Some(answer), .. }
-                if *answer == if allow { BotAskAnswer::Allowed } else { BotAskAnswer::DeniedByYou })
-        ));
-        assert_eq!(h.finish(run).await, RunLifecycleState::Completed);
-        let written = h.fixture.root.join("project").join(file).exists();
-        let results = tool_results(h.turns().last().unwrap());
-        assert_eq!(written, choice == "Allow", "{results:?}");
-        assert_eq!(
-            results[0].contains("didn't allow"),
-            choice == "Deny",
-            "{results:?}"
-        );
+    // The runtime fixture's root is protected data, not a valid copy source.
+    let source = test_support::TestDirectory::new();
+    let project = crate::projects::Projects::new(h.database().clone())
+        .register(h.caller.principal(), source.to_str().unwrap())
+        .await
+        .unwrap()
+        .id;
+    let bot = h.bot().await;
+    h.script_model(steps(vec![(
+        "file_patch",
+        json!({"patch":"*** Add File: note.txt\n+hello\n*** End Patch"}),
+    )]));
+    let mut chat = Chat::ordinary();
+    chat.id = 0;
+    chat.project = Some(project.clone());
+    chat.bot = Some(bot.clone());
+    #[cfg(target_os = "linux")]
+    let (h, hook_id) = {
+        use crate::hooks;
+        use kanto_contracts::hooks::{
+            HookAction, HookCheck, HookEnableRequest, HookEventKind, HookSaveRequest,
+        };
+
+        let mut h = h;
+        // This required hook can only pass if it checks the same physical copy
+        // the tool wrote to. The owner project has no note.txt.
+        let mut draft = hooks::tests::draft(HookEventKind::BeforeSuccess);
+        draft.action = HookAction::Check {
+            check: HookCheck::FileExists {
+                directory_id: project.clone(),
+                path: "note.txt".into(),
+            },
+        };
+        let installation = crate::hooks_effects::command_installation(h.resources.clone());
+        let saved = hooks::save(
+            &h.caller,
+            HookSaveRequest {
+                id: "copy-check".into(),
+                expected_revision: 0,
+                mutation_id: "save-copy-check".into(),
+                draft,
+            },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        hooks::enable(
+            &h.caller,
+            HookEnableRequest {
+                id: saved.id.clone(),
+                expected_revision: saved.revision,
+                mutation_id: "enable-copy-check".into(),
+                enabled: true,
+            },
+            &installation,
+        )
+        .await
+        .unwrap();
+        h.resources.hook_installation = Some(installation);
+        (h, saved.id)
+    };
+    h.send("copy", "write a note", &chat).await;
+    let state = h.finish("copy").await;
+    let events = crate::runs::events::events_after(h.database(), "copy", 0)
+        .await
+        .unwrap();
+    assert_eq!(state, RunLifecycleState::Completed, "events: {events:?}");
+    let presentation = events
+        .iter()
+        .find_map(|(_, event)| match event {
+            kanto_contracts::runs::AgentEvent::ToolStarted {
+                name,
+                presentation_json,
+                ..
+            } if name == "file_patch" => presentation_json.as_deref(),
+            _ => None,
+        })
+        .expect("file_patch must have editor presentation");
+    let presentation: kanto_contracts::tools::ToolPresentation =
+        serde_json::from_str(presentation).unwrap();
+    assert!(
+        presentation.edit_checkout.is_none(),
+        "a bot edit must not link to the owner's editor file"
+    );
+    let (copy, _) = crate::bots::grants::open_recorded_copy(h.database(), &bot, &project)
+        .await
+        .unwrap()
+        .expect("bot gets a private copy");
+    assert_eq!(
+        std::fs::read_to_string(copy.join("note.txt")).unwrap(),
+        "hello\n"
+    );
+    assert!(!source.join("note.txt").exists());
+    #[cfg(target_os = "linux")]
+    {
+        use kanto_contracts::hooks::{HookActivityRequest, HookInvocationState};
+
+        let activity = crate::hooks::activity(
+            h.database(),
+            h.caller.principal(),
+            HookActivityRequest {
+                hook_id: Some(hook_id),
+                before_sequence: None,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(activity.invocations.len(), 1);
+        let invocation = &activity.invocations[0];
+        assert_eq!(invocation.run_id.as_deref(), Some("copy"));
+        assert_eq!(invocation.state, HookInvocationState::Passed);
     }
     h.close().await;
 }
 
-/// `tool_search` lists matches, loads them for the rest of the chat, and the
-/// chat keeps them in its next run.
+/// An exec script finds an installed tool with tools.search and calls it.
+/// The listing reaches the model as a result in the history; the tools sent
+/// stay the same for every request, and in the chat's next run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tool_search_loads_tools_and_the_chat_keeps_them() {
+async fn exec_search_finds_installed_tools_without_changing_the_list() {
     let h = Harness::start(false, 1, false).await;
-    h.mcp_server(30).await;
-    h.script_model(steps(vec![("tool_search", json!({"query":"fixture"}))]));
+    h.mcp_server(45).await;
+    h.set_scripting(Codemode::On).await;
+    h.script_model(steps(vec![
+        ("exec", json!({"code":"await tools.search('tool_7')"})),
+        (
+            "exec",
+            json!({"code":"await tools.search('word '.repeat(52))"}),
+        ),
+    ]));
     let mut chat = Chat::ordinary();
     chat.id = 0;
     assert_eq!(
@@ -518,97 +638,22 @@ async fn tool_search_loads_tools_and_the_chat_keeps_them() {
         RunLifecycleState::Completed
     );
     let mcp = |names: &[String]| names.iter().filter(|n| n.starts_with("mcp_")).count();
-    assert_eq!(mcp(&h.offered(0)), 0, "installed tools start deferred");
-    let after = h.offered(1);
+    let turns = h.turns();
+    assert_eq!(turns.len(), 3, "{:?}", h.request_log());
+    assert_eq!(mcp(&h.offered(0)), 0, "45 installed tools stay behind exec");
+    for turn in &turns[1..] {
+        assert_eq!(turn["tools"], turns[0]["tools"], "{:?}", h.request_log());
+    }
+    let results = tool_results(&turns[2]);
+    assert!(results[0].contains("Fixture tool number 7"), "{results:?}");
     assert!(
-        mcp(&after) > 0,
-        "matches are offered from the next turn: {after:?}"
+        results[1].contains("Tool-search query exceeds its bound."),
+        "{results:?}"
     );
-    let listing = tool_results(&h.turns()[1]).remove(0);
-    assert!(listing.contains("Fixture server"), "{listing}");
-    assert!(listing.contains("loaded"), "{listing}");
-    let loaded = crate::storage::db::queries::conversations::chat_tools::loaded_tools(
-        h.database(),
-        h.chat_id().await,
-    )
-    .await
-    .unwrap();
-    assert_eq!(loaded.len(), mcp(&after));
-    // A later message in the same chat starts with the tools already loaded.
     chat.id = h.chat_id().await;
     h.script_model(steps(vec![]));
     h.say("later", "and again", &chat).await;
-    let later = h.offered(2);
-    assert_eq!(mcp(&later), mcp(&after));
-    h.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn oversized_tool_search_does_not_load_tools() {
-    let h = Harness::start(false, 1, false).await;
-    h.mcp_server(30).await;
-    h.script_model(steps(vec![(
-        "tool_search",
-        json!({"query":"fixture ".repeat(33)}),
-    )]));
-    let mut chat = Chat::ordinary();
-    chat.id = 0;
-    assert_eq!(
-        h.say("oversized-search", "hello", &chat).await,
-        RunLifecycleState::Completed
-    );
-    let listing = tool_results(&h.turns()[1]).remove(0);
-    assert!(
-        listing.contains("Tool-search query exceeds its bound."),
-        "{listing}"
-    );
-    let loaded = crate::storage::db::queries::conversations::chat_tools::loaded_tools(
-        h.database(),
-        h.chat_id().await,
-    )
-    .await
-    .unwrap();
-    assert!(loaded.is_empty(), "{loaded:?}");
-    h.close().await;
-}
-
-/// An installed tool is found by the name its server gave it, not only by the
-/// digest the model sees.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tool_search_finds_a_tool_by_its_own_name() {
-    let h = Harness::start(false, 1, false).await;
-    h.mcp_server(30).await;
-    h.script_model(steps(vec![("tool_search", json!({"query":"tool_7"}))]));
-    let mut chat = Chat::ordinary();
-    chat.id = 0;
-    assert_eq!(
-        h.say("by-name", "hello", &chat).await,
-        RunLifecycleState::Completed
-    );
-    let listing = tool_results(&h.turns()[1]).remove(0);
-    assert!(listing.contains("tool_7"), "{listing}");
-    assert!(!listing.contains("No tool matches"), "{listing}");
-    h.close().await;
-}
-
-/// A broad search that matches more than one page moves on when repeated.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn repeating_a_broad_search_lists_the_rest() {
-    let h = Harness::start(false, 1, false).await;
-    h.mcp_server(30).await;
-    h.script_model(steps(vec![
-        ("tool_search", json!({"query":"fixture"})),
-        ("tool_search", json!({"query":"fixture"})),
-    ]));
-    let mut chat = Chat::ordinary();
-    chat.id = 0;
-    assert_eq!(
-        h.say("pages", "hello", &chat).await,
-        RunLifecycleState::Completed
-    );
-    let mcp = |names: &[String]| names.iter().filter(|n| n.starts_with("mcp_")).count();
-    assert!(mcp(&h.offered(1)) < 30, "the first page is not everything");
-    assert_eq!(mcp(&h.offered(2)), 30, "the second search loads the rest");
+    assert_eq!(h.turns()[3]["tools"], turns[0]["tools"]);
     h.close().await;
 }
 
@@ -638,9 +683,8 @@ async fn a_chat_without_a_project_works_in_its_own_scratch_folder() {
     h.script_model(steps(vec![
         (
             "file_patch",
-            json!({"patch":"*** Add File: note.txt\n+hello"}),
+            json!({"patch":"*** Add File: note.txt\n+hello\n*** End Patch"}),
         ),
-        ("tool_search", json!({"query":"glob"})),
         ("glob", json!({"pattern":"*"})),
         ("file_read", json!({"path":"note.txt"})),
     ]));
@@ -651,8 +695,8 @@ async fn a_chat_without_a_project_works_in_its_own_scratch_folder() {
         RunLifecycleState::Completed
     );
     let results = tool_results(h.turns().last().unwrap());
-    assert!(results[2].contains("note.txt"), "{results:?}");
-    assert!(results[3].contains("hello"), "{results:?}");
+    assert!(results[1].contains("note.txt"), "{results:?}");
+    assert!(results[2].contains("hello"), "{results:?}");
     let folder: String = sqlx::query_scalar(
         "select path from workspaces where id in (select workspace_id from scratch_folders)",
     )
@@ -671,11 +715,10 @@ async fn a_chat_without_a_project_works_in_its_own_scratch_folder() {
 
     // Read-only access still reads and lists but cannot write.
     let h2 = Harness::start(false, 1, false).await;
-    // glob is called by name without a search first; that loads it.
     h2.script_model(steps(vec![
         (
             "file_patch",
-            json!({"patch":"*** Add File: note.txt\n+hello"}),
+            json!({"patch":"*** Add File: note.txt\n+hello\n*** End Patch"}),
         ),
         ("glob", json!({"pattern":"*"})),
     ]));
@@ -698,43 +741,26 @@ async fn a_chat_without_a_project_works_in_its_own_scratch_folder() {
     h.close().await;
 }
 
-/// The app names a new chat once, with a side request that carries no tools and
-/// runs beside the first answer.
+/// Naming comes from the first prompt and does not require a provider request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_new_chat_is_named_once_after_its_first_exchange() {
+async fn a_new_chat_keeps_its_prompt_title() {
     let h = Harness::start(false, 1, false).await;
     h.script_model(steps(vec![]));
     let mut chat = Chat::ordinary();
     chat.id = 0;
-    h.say("first", "Plan my garden layout", &chat).await;
-    let id = h.chat_id().await;
-    for _ in 0..100 {
-        if h.title(id).await == "Garden Layout Plan" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert_eq!(h.title(id).await, "Garden Layout Plan");
-    let titles = |h: &Harness| {
-        h.script
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|input| is_title(input))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    let requests = titles(&h);
-    assert_eq!(requests.len(), 1);
-    assert!(
-        names_of(&requests[0]).is_empty(),
-        "a title request sends no tools"
+    assert_eq!(
+        h.say("first", "Plan my garden layout", &chat).await,
+        RunLifecycleState::Completed
     );
+    let id = h.chat_id().await;
+    assert_eq!(h.title(id).await, "Plan my garden layout");
     chat.id = id;
-    h.say("second", "Something else", &chat).await;
-    assert_eq!(titles(&h).len(), 1, "later messages do not rename the chat");
-    assert_eq!(h.title(id).await, "Garden Layout Plan");
+    assert_eq!(
+        h.say("second", "Something else", &chat).await,
+        RunLifecycleState::Completed
+    );
+    assert_eq!(h.title(id).await, "Plan my garden layout");
+    assert_eq!(h.script.requests.lock().unwrap().len(), 2);
     h.close().await;
 }
 
@@ -796,5 +822,231 @@ async fn scripting_modes_shape_the_tool_list() {
         "{:?}",
         h.request_log()
     );
+    h.close().await;
+}
+
+/// Each request must start with the whole previous request, byte for byte, so
+/// the provider's cached prefix always holds: the tools, the system prompt and
+/// every earlier message stay as they were, and new things only go at the end.
+fn starts_with_request(previous: &Value, next: &Value, what: &str) {
+    assert_eq!(next["model"], previous["model"], "{what}: model");
+    assert_eq!(
+        next["tools"].to_string(),
+        previous["tools"].to_string(),
+        "{what}: the tools changed"
+    );
+    let before = previous["messages"].as_array().unwrap();
+    let after = next["messages"].as_array().unwrap();
+    assert!(after.len() > before.len(), "{what}: nothing was added");
+    for (index, (old, new)) in before.iter().zip(after).enumerate() {
+        assert_eq!(
+            new.to_string(),
+            old.to_string(),
+            "{what}: message {index} changed"
+        );
+    }
+}
+
+/// A native run of several turns with a reminder every 2 turns, an exec
+/// tools.search, a background job that starts and ends (with its report),
+/// a loop warning and steering. Every request starts with the previous one,
+/// and the chat's next run starts with this run's last request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_request_starts_with_the_previous_request() {
+    const RUN: &str = "append-1";
+    const REMINDER: &str = "Before the next step, check the last one did what was asked.";
+    const STEER: &str = "Also keep the answer short.";
+    let h = Harness::start(false, 1, false).await;
+    h.set_scripting(Codemode::On).await;
+    let mut configuration = crate::configuration::service::load(h.database(), h.caller.principal())
+        .await
+        .unwrap();
+    {
+        use kanto_contracts::prompts::{BlockContent, PromptBlock, PromptKind, PromptStack};
+        configuration.preferences.prompts.agents.insert(
+            "lead".into(),
+            PromptStack {
+                blocks: vec![PromptBlock {
+                    id: "check".into(),
+                    part: PromptKind::Reminder,
+                    on: true,
+                    content: BlockContent::Text {
+                        name: "Check".into(),
+                        body: REMINDER.into(),
+                        from: None,
+                    },
+                }],
+                remind_every: 2,
+            },
+        );
+    }
+    crate::configuration::service::save_verified(&h.resources, &h.caller, configuration)
+        .await
+        .unwrap();
+    let database = h.database().clone();
+    // Effects the scripted model makes between turns, as other parts of the
+    // app would: a job starts, steering arrives, the job ends and reports.
+    let effect = move |step: usize| {
+        let database = database.clone();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let pool = database.sqlite_pool().unwrap();
+                match step {
+                    1 => {
+                        sqlx::query("insert into background_jobs(id,chat_id,started_by_run_id,principal,command,cwd,notify,status,started_at) select 'append-job',chat_id,id,'owner','sleep 60','.','exit','running',1 from agent_runs where id=$1")
+                            .bind(RUN).execute(pool).await.unwrap();
+                    }
+                    2 => {
+                        crate::tasks::steering::submit_to_run(
+                            &database,
+                            "owner",
+                            RUN,
+                            "append-steer",
+                            STEER,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    4 => {
+                        sqlx::query("update background_jobs set status='exited',exit_code=0,ended_at=2 where id='append-job'")
+                            .execute(pool).await.unwrap();
+                        sqlx::query("insert into root_reports(job_id,chat_id,ready_at,outcome,content) select 'append-job',chat_id,2,'completed','Background command append-job exited with status 0.' from agent_runs where id=$1")
+                            .bind(RUN).execute(pool).await.unwrap();
+                    }
+                    _ => {}
+                }
+            })
+        })
+    };
+    h.script_model(move |input| {
+        if test_support::is_title_request(input) {
+            return text("\"Append only.\"");
+        }
+        let messages = input["messages"].as_array().unwrap();
+        if messages.iter().any(|m| m["content"] == "SECOND") {
+            return text("DONE-2");
+        }
+        let done = messages
+            .iter()
+            .filter(|m| {
+                m["role"] == "tool"
+                    && m["tool_call_id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("append-"))
+            })
+            .count();
+        effect(done);
+        let id = format!("append-{done}");
+        match done {
+            0 => call(&id, "exec", json!({"code":"await tools.search('glob')"})),
+            // Three identical batches set off the loop warning.
+            1..=3 => call(&id, "todo_list", json!({})),
+            4 => call(&id, "command_output", json!({"job_id":"append-job"})),
+            _ => text("DONE"),
+        }
+    });
+    let mut chat = Chat::ordinary();
+    chat.id = 0;
+    assert_eq!(
+        h.say(RUN, "FIRST", &chat).await,
+        RunLifecycleState::Completed,
+        "{}",
+        h.explain().await
+    );
+    let first = h.turns();
+    assert_eq!(first.len(), 6, "{:?}", h.request_log());
+    for (index, pair) in first.windows(2).enumerate() {
+        starts_with_request(&pair[0], &pair[1], &format!("request {}", index + 1));
+    }
+    let last = first.last().unwrap()["messages"].to_string();
+    assert!(last.matches(REMINDER).count() >= 2, "{last}");
+    assert!(last.contains("Looping behavior detected"), "{last}");
+    assert!(last.contains(STEER), "{last}");
+    assert!(last.contains("Background command report"), "{last}");
+    assert!(last.contains("glob"), "{last}");
+
+    chat.id = h.chat_id().await;
+    assert_eq!(
+        h.say("append-2", "SECOND", &chat).await,
+        RunLifecycleState::Completed,
+        "{}",
+        h.explain().await
+    );
+    let turns = h.turns();
+    assert_eq!(turns.len(), first.len() + 1, "{:?}", h.request_log());
+    starts_with_request(first.last().unwrap(), &turns[first.len()], "the next run");
+    h.close().await;
+}
+
+/// A bot chat mixes owner messages and scheduled runs. The question and
+/// schedule tools are in every run's list and answer plainly when they don't
+/// apply, so a switch between kinds of run never changes the request prefix.
+#[tokio::test]
+async fn owner_and_scheduled_runs_in_one_chat_keep_one_prefix() {
+    const OUTCOME: &str = crate::tools::schedule_outcome::NAME;
+    let h = Harness::start(false, 1, false).await;
+    h.script_model(|input| {
+        if test_support::is_title_request(input) {
+            return text("\"Mixed runs.\"");
+        }
+        let messages = input["messages"].as_array().unwrap();
+        let answered = |id: &str| {
+            messages
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+        };
+        match last_user(input) {
+            "SCHEDULED" if !answered("scheduled-ask") => call(
+                "scheduled-ask",
+                "ask_user",
+                json!({"questions":[{"question":"Go on?","options":[{"label":"Yes"},{"label":"No"}]}]}),
+            ),
+            "SCHEDULED" => text("TWO"),
+            "OWNER-2" if !answered("owner-outcome") => call("owner-outcome", OUTCOME, json!({})),
+            "OWNER-2" => text("THREE"),
+            _ => text("ONE"),
+        }
+    });
+    let mut chat = Chat::ordinary();
+    chat.id = 0;
+    assert_eq!(
+        h.say("owner-1", "OWNER-1", &chat).await,
+        RunLifecycleState::Completed,
+        "{}",
+        h.explain().await
+    );
+    chat.id = h.chat_id().await;
+    h.queue("scheduled-1", "SCHEDULED", &chat).await;
+    h.make_scheduled("scheduled-1").await;
+    h.start_run("scheduled-1").await;
+    assert_eq!(
+        h.finish("scheduled-1").await,
+        RunLifecycleState::Completed,
+        "{}",
+        h.explain().await
+    );
+    assert_eq!(
+        h.say("owner-2", "OWNER-2", &chat).await,
+        RunLifecycleState::Completed,
+        "{}",
+        h.explain().await
+    );
+    let turns = h.turns();
+    // One request for the first run, two for each run that called a tool.
+    assert_eq!(turns.len(), 5, "{:?}", h.request_log());
+    for (index, pair) in turns.windows(2).enumerate() {
+        starts_with_request(&pair[0], &pair[1], &format!("request {}", index + 1));
+    }
+    let offered = h.offered(0);
+    for name in ["ask_user", "show", OUTCOME] {
+        assert!(offered.iter().any(|n| n == name), "{name}: {offered:?}");
+    }
+    let last = turns.last().unwrap()["messages"].to_string();
+    assert!(
+        last.contains(crate::runs::questions::NOBODY_TO_ASK),
+        "{last}"
+    );
+    assert!(last.contains("not started by a schedule"), "{last}");
+    assert_eq!(h.count("select count(*) from pending_questions").await, 0);
     h.close().await;
 }

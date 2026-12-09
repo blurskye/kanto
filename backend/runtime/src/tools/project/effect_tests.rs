@@ -13,10 +13,9 @@ use crate::{
 };
 use kanto_contracts::runs::{access::AccessScope, AgentChatIntent};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 struct TestProject {
-    fixture: Fixture,
     handles: RuntimeHandles,
     credential_store: crate::credentials::store::CredentialStore,
     credentials: crate::credentials::CredentialCustody,
@@ -27,11 +26,8 @@ struct TestProject {
     run: String,
     id: String,
     directory: Arc<crate::projects::Directory>,
-}
-impl Drop for TestProject {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.fixture.root);
-    }
+    path: PathBuf,
+    fixture: Fixture,
 }
 impl TestProject {
     async fn new() -> Self {
@@ -46,8 +42,12 @@ impl TestProject {
     // current definitions into an already accepted run is permitted.
     async fn unaccepted() -> Self {
         let fixture = Fixture::sqlite().await;
-        test_support::seed_user(&fixture.database, "owner").await;
         let path = fixture.root.join("project");
+        Self::unaccepted_at(fixture, path).await
+    }
+
+    async fn unaccepted_at(fixture: Fixture, path: PathBuf) -> Self {
+        test_support::seed_user(&fixture.database, "owner").await;
         std::fs::create_dir(&path).unwrap();
         std::fs::write(path.join("file"), "original 日本\r\n").unwrap();
         let (resources, caller) = accepted_fixture::resources(&fixture).await;
@@ -81,7 +81,6 @@ impl TestProject {
         let credentials = resources.credentials.clone();
         let handles = resources.handles.clone();
         Self {
-            fixture,
             handles,
             credential_store,
             credentials,
@@ -92,6 +91,8 @@ impl TestProject {
             run: "effect-run".into(),
             id: grant.id,
             directory,
+            path,
+            fixture,
         }
     }
 
@@ -190,6 +191,7 @@ impl TestProject {
                                     &run,
                                     0,
                                     &call,
+                                    &[],
                                     crate::tools::web_fetch::public_only,
                                 )
                                 .await
@@ -205,13 +207,14 @@ impl TestProject {
         }
     }
     fn bytes(&self) -> String {
-        std::fs::read_to_string(self.fixture.root.join("project/file")).unwrap()
+        std::fs::read_to_string(self.path.join("file")).unwrap()
     }
 }
 
-mod accepted_fixture;
+use crate::accepted_fixture;
 mod allocation_tests;
 mod code_tools_tests;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod format_tests;
 mod hook_tests;
 mod media_tests;

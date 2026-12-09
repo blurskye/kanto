@@ -4,6 +4,7 @@ use crate::{
     credentials::CredentialCustody,
     providers::{
         adapter::{EmbeddingOutput, MediaCall},
+        adapters::openai::embeddings,
         data::AdapterClient,
         pools,
         usage_reporting::{AttemptObservation, UsageReporting},
@@ -59,13 +60,21 @@ pub async fn descriptors(
     database: &Database,
     data_dir: &std::path::Path,
     principal: &crate::identity::Principal,
+    lifecycle: &Arc<RuntimeLifecycle>,
 ) -> anyhow::Result<Vec<EmbeddingDescriptor>> {
     let saved = crate::storage::db::queries::settings_context_memory::settings(
         database,
         principal.user_id(),
     )
     .await?;
-    let mut choices = vec![super::descriptor(data_dir)];
+    let root = data_dir.to_path_buf();
+    let owner = lifecycle.clone();
+    let ready =
+        match lifecycle.spawn_blocking_effect(None, move || owner.local_embedding.ready(&root)) {
+            Some(task) => task.await.unwrap_or(false),
+            None => false,
+        };
+    let mut choices = vec![super::descriptor(ready)];
     let reusable = if let Some(id) = saved
         .settings
         .embedding_descriptor
@@ -215,28 +224,6 @@ impl HttpDispatchGuard for Dispatch {
     }
 }
 
-impl crate::credentials::service::WriteProof for Dispatch {
-    fn verify_in_transaction<'a, 'd: 'a>(
-        &'a self,
-        tx: &'a mut crate::storage::db::Transaction<'d>,
-    ) -> futures_util::future::BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            anyhow::ensure!(
-                !self.lifecycle.is_stopping(),
-                "Embedding credential publication stopped."
-            );
-            pools::check_owned_dispatch_in(
-                tx,
-                &self.accepted,
-                &self.reserved,
-                &pools::Owner::MemoryEmbedding(self.request.id.clone()),
-            )
-            .await?;
-            Ok(())
-        })
-    }
-}
-
 fn observation(
     request: &queries::Request,
     reserved: &pools::ReservedOperation,
@@ -279,6 +266,7 @@ fn observation(
             generation_ms: None,
             tokens: Tokens::default(),
             costs: vec![],
+            cost_parts: None,
             failover_reason: None,
         },
     }
@@ -301,8 +289,8 @@ async fn execute(
     };
     let binding = &space.consent;
     let texts = vec![text];
-    crate::providers::adapters::openai::embeddings::preflight(&binding.model_id,&texts,binding.dimensions)
-        .map_err(|_|anyhow::anyhow!("Provider embedding input exceeds the conservative 8,192 UTF-8 byte preflight bound; text was not truncated or sent."))?;
+    let input = embeddings::preflight(&binding.model_id, &texts, binding.dimensions)
+        .map_err(|_| anyhow::anyhow!("Invalid provider embedding input; nothing was sent."))?;
     let transport = crate::providers::inference::network::capture(
         database,
         custody,
@@ -371,11 +359,17 @@ async fn execute(
         let refresh=custody.try_lock_account(&binding.account_id).map_err(|_|anyhow::anyhow!("Embedding account is busy; nothing was sent."))?;
         let locks=crate::providers::operations::media::RefreshLocks::held(operation,refresh);
         dispatch.check().await?;
-        let credential=crate::credentials::service::credential_proven(database,custody.store(),&binding.account_id,dispatch.as_ref()).await?.ok_or_else(||anyhow::anyhow!("Embedding credential is unavailable."))?;
+        let credential = crate::credentials::service::credential(
+            database,
+            custody.store(),
+            &binding.account_id,
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("Embedding credential is unavailable."))?;
         let adapter=crate::providers::adapters::account_adapter(database,&binding.provider_id,Some(&binding.account_id)).await.map_err(|_|anyhow::anyhow!("Embedding adapter is unavailable."))?;
         let client=AdapterClient::from_captured(transport,database.clone(),adapter).with_dispatch_guard(dispatch.clone());
         let call=MediaCall {client:&client,model:&model,credential:&credential,locks:&locks};
-        let outcome=adapter.embed(call,&texts,binding.dimensions).await;
+        let outcome = adapter.embed(call, input).await;
         locks.release();
         outcome.map_err(anyhow::Error::from)
     }.await;
@@ -470,6 +464,9 @@ async fn fail_open(
     tx.commit().await
 }
 
+// Maximum dimensions of any provider space created by this runtime.
+const MAX_ERASURE_DIMENSIONS: usize = 3072;
+
 pub(crate) async fn process_pending(
     database: &Database,
     data_dir: &std::path::Path,
@@ -486,40 +483,45 @@ pub(crate) async fn process_pending(
         // Erasure of this memory's old vectors has no provider effect. It is
         // allowed to finish even after consent/account access was withdrawn.
         if let Some(task) = lifecycle.spawn_blocking_effect(None, move || {
+            #[derive(serde::Deserialize)]
+            struct ErasureBinding {
+                dimensions: usize,
+            }
+
+            let ErasureBinding { dimensions } = serde_json::from_slice(&job.binding_json)?;
+            anyhow::ensure!(
+                (1..=MAX_ERASURE_DIMENSIONS).contains(&dimensions),
+                "Invalid embedding dimensions."
+            );
             crate::memory::vector_store::delete_versions(
                 &credential_store,
                 &root,
                 &job.embedding_space,
-                job.dimensions as usize,
+                dimensions,
                 &job.memory_id,
                 1..=job.memory_version.max(0) as u64,
             )?;
             Ok::<_, anyhow::Error>(())
         }) {
-            if matches!(task.await, Ok(Ok(()))) {
-                queries::finish_deletion(database, &id).await?;
-            }
+            let erased = matches!(task.await, Ok(Ok(())));
+            queries::finish_deletion(database, &id, erased).await?;
         }
     }
     for job in queries::pending(database, limit).await? {
         if lifecycle.is_stopping() {
             break;
         }
-        // Refused ownership/source/consent claims roll back. They never dispatch.
-        let (request, space, memory) = match queries::claim_job(database, &job).await {
-            Ok(Some(value)) => value,
-            Ok(None) => continue,
-            Err(_) => {
-                queries::refuse_unclaimed(database, &job).await?;
-                continue;
-            }
+        let Some((request, space, memory)) = queries::claim_job(database, &job).await? else {
+            continue;
         };
-        let text = crate::memory::service::embedding_text(
+        let mut text = crate::memory::service::embedding_text(
             &memory.folder,
             memory.when.as_deref(),
             &memory.title,
             &memory.content,
         );
+        // Only the derived index uses a prefix; the saved record stays intact.
+        text.truncate(text.floor_char_boundary(embeddings::MAX_INPUT_BYTES));
         let result = execute(database, custody, lifecycle, &request, text, None).await;
         let known_response = result.is_ok();
         if let Ok(mut output) = result {
@@ -534,7 +536,7 @@ pub(crate) async fn process_pending(
                 anyhow::ensure!(!owner.is_stopping(), "Embedding publication stopped.");
                 // Derived-index I/O must not hold SQLite's sole writer. Retrieval
                 // excludes this point until the rechecked publication commits.
-                crate::memory::vector_store::upsert(
+                let written = crate::memory::vector_store::upsert(
                     &credential_store,
                     &root,
                     &space.id,
@@ -542,23 +544,56 @@ pub(crate) async fn process_pending(
                     &memory.id,
                     memory.version,
                     vector,
-                )?;
-                crate::memory::vector_store::delete_versions(
+                );
+                let publication = written.and_then(|()| {
+                    runtime.block_on(async {
+                        let mut tx = db.write_transaction().await?;
+                        queries::require_request_in(&mut tx, &captured.id, &captured.principal_id)
+                            .await?;
+                        anyhow::ensure!(!owner.is_stopping(), "Embedding publication stopped.");
+                        queries::settle_in(&mut tx, &captured.id, "completed").await?;
+                        tx.commit().await
+                    })
+                });
+                if let Err(error) = publication {
+                    // A failed commit may already have published the point. If
+                    // the DB cannot confirm either way, leave the point alone.
+                    let published = runtime.block_on(async {
+                        let mut tx = db.transaction().await?;
+                        let published = queries::has_publication_in(
+                            &mut tx,
+                            &captured.principal_id,
+                            &space.id,
+                            &memory.id,
+                            memory.version,
+                        )
+                        .await?;
+                        tx.rollback().await?;
+                        Ok::<_, anyhow::Error>(published)
+                    })?;
+                    if !published {
+                        crate::memory::vector_store::delete_versions(
+                            &credential_store,
+                            &root,
+                            &space.id,
+                            space.consent.dimensions,
+                            &memory.id,
+                            memory.version..=memory.version,
+                        )?;
+                        return Err(error);
+                    }
+                }
+                if let Err(error) = crate::memory::vector_store::delete_versions(
                     &credential_store,
                     &root,
                     &space.id,
                     space.consent.dimensions,
                     &memory.id,
                     1..=memory.version.saturating_sub(1),
-                )?;
-                runtime.block_on(async move {
-                    let mut tx = db.write_transaction().await?;
-                    queries::require_request_in(&mut tx, &captured.id, &captured.principal_id)
-                        .await?;
-                    anyhow::ensure!(!owner.is_stopping(), "Embedding publication stopped.");
-                    queries::settle_in(&mut tx, &captured.id, "completed").await?;
-                    tx.commit().await
-                })
+                ) {
+                    tracing::warn!(%error, "Older memory vectors could not be removed");
+                }
+                Ok(())
             });
             if let Some(task) = publish {
                 if matches!(task.await, Ok(Ok(()))) {

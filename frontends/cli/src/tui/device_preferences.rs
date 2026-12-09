@@ -1,19 +1,97 @@
-//! This terminal's own display choices, read once from `terminal-preferences.json`
-//! in the Kanto data folder. A missing or unreadable file means the defaults.
+//! This terminal's display choices and model favorites.
 use kanto_contracts::device_preferences::{
-    CodemodeCallView, DevicePreferences, ThinkingView, ToolCallView,
+    ChatPreferences, DevicePreferences, GeneralPreferences, NotificationPreferences,
 };
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+const PREFERENCES_LIMIT: usize = 1024 * 1024;
+
+/// Terminal protocols don't expose OS motion preferences. System disables animation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) enum MotionChoice {
+    #[default]
+    System,
+    On,
+    Off,
+}
+impl MotionChoice {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct TerminalPreferences {
+    revision: u64,
+    general: GeneralPreferences,
+    chat: TerminalChatPreferences,
+    notifications: NotificationPreferences,
+    model_favorites: Vec<ModelFavorite>,
+}
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
-struct TerminalPreferences {
-    model_favorites: Vec<ModelFavorite>,
+struct TerminalChatPreferences {
     #[serde(flatten)]
-    display: serde_json::Map<String, serde_json::Value>,
+    display: ChatPreferences,
+    reduce_motion: MotionChoice,
 }
 
-fn read_terminal(data_dir: &std::path::Path) -> anyhow::Result<TerminalPreferences> {
-    match std::fs::read(data_dir.join("terminal-preferences.json")) {
+impl TerminalPreferences {
+    pub(super) fn display(&self) -> DevicePreferences {
+        DevicePreferences {
+            revision: self.revision,
+            general: self.general.clone(),
+            chat: self.chat.display,
+            notifications: self.notifications.clone(),
+        }
+    }
+
+    pub(super) fn set_display(&mut self, display: DevicePreferences) {
+        self.revision = display.revision;
+        self.general = display.general;
+        self.chat.display = display.chat;
+        self.notifications = display.notifications;
+    }
+
+    pub(super) fn motion(&self) -> MotionChoice {
+        self.chat.reduce_motion
+    }
+
+    pub(super) fn set_motion(&mut self, motion: MotionChoice) {
+        self.chat.reduce_motion = motion;
+    }
+
+    pub(super) fn write(&self, path: &Path) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(self)?;
+        anyhow::ensure!(
+            bytes.len() <= PREFERENCES_LIMIT,
+            "terminal preferences are too large"
+        );
+        kanto_platform::private_file::write_private(path, &bytes)
+    }
+}
+
+pub(super) fn terminal_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    kanto_platform::paths::default_data_dir()
+        .ok()
+        .map(|dir| dir.join("terminal-preferences.json"))
+}
+
+pub(super) fn read_terminal(path: &Path) -> anyhow::Result<TerminalPreferences> {
+    match kanto_platform::private_file::read_regular(path, PREFERENCES_LIMIT) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(TerminalPreferences::default())
@@ -22,11 +100,82 @@ fn read_terminal(data_dir: &std::path::Path) -> anyhow::Result<TerminalPreferenc
     }
 }
 
-fn read(data_dir: &std::path::Path) -> DevicePreferences {
-    read_terminal(data_dir)
-        .ok()
-        .and_then(|record| serde_json::from_value(serde_json::Value::Object(record.display)).ok())
-        .unwrap_or_default()
+pub(super) struct TerminalMotion {
+    pub(super) path: Option<std::path::PathBuf>,
+    pub(super) choice: MotionChoice,
+    pub(super) loading: bool,
+}
+
+impl Default for TerminalMotion {
+    fn default() -> Self {
+        let path = (!cfg!(test))
+            .then(|| kanto_platform::paths::default_data_dir().ok())
+            .flatten()
+            .map(|dir| dir.join("terminal-preferences.json"));
+        let choice = path
+            .as_deref()
+            .and_then(|path| read_terminal(path).ok())
+            .map(|record| record.motion())
+            .unwrap_or_default();
+        Self {
+            path,
+            choice,
+            loading: false,
+        }
+    }
+}
+
+impl TerminalMotion {
+    pub(super) fn save(&mut self, choice: MotionChoice) -> anyhow::Result<()> {
+        if let Some(path) = &self.path {
+            std::fs::create_dir_all(
+                path.parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing preferences folder"))?,
+            )?;
+            let _lock = kanto_platform::private_file::lock_private(&path.with_extension("lock"))?;
+            let mut saved = read_terminal(path)?;
+            saved.set_motion(choice);
+            saved.write(path)?;
+        } else {
+            anyhow::ensure!(cfg!(test), "missing preferences folder");
+        }
+        self.choice = choice;
+        Ok(())
+    }
+
+    pub(super) fn reduced(&self) -> bool {
+        self.choice != MotionChoice::Off
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeviceSettings {
+    pub display: DevicePreferences,
+    pub motion: MotionChoice,
+    pub path: Option<PathBuf>,
+    pub favorites: Rc<RefCell<ModelFavorites>>,
+}
+
+impl DeviceSettings {
+    pub(super) fn load() -> Self {
+        Self::load_path(terminal_path())
+    }
+
+    pub(super) fn load_path(path: Option<PathBuf>) -> Self {
+        let record = path
+            .as_deref()
+            .and_then(|path| read_terminal(path).ok())
+            .unwrap_or_default();
+        Self {
+            display: record.display(),
+            motion: record.motion(),
+            favorites: Rc::new(RefCell::new(ModelFavorites {
+                path: path.clone(),
+                entries: record.model_favorites,
+            })),
+            path,
+        }
+    }
 }
 
 /// A display preference, never a saved execution pin or catalog revision.
@@ -38,40 +187,25 @@ pub(super) struct ModelFavorite {
     pub model: String,
 }
 
+#[derive(Default)]
 pub(super) struct ModelFavorites {
-    data_dir: Option<std::path::PathBuf>,
+    path: Option<PathBuf>,
     entries: Vec<ModelFavorite>,
 }
-impl Default for ModelFavorites {
-    fn default() -> Self {
-        Self::load(if cfg!(test) {
-            None
-        } else {
-            kanto_platform::paths::default_data_dir().ok()
-        })
-    }
-}
 impl ModelFavorites {
-    pub(super) fn load(data_dir: Option<std::path::PathBuf>) -> Self {
-        let entries = data_dir
-            .as_deref()
-            .and_then(|dir| read_terminal(dir).ok())
-            .map(|record| record.model_favorites)
-            .unwrap_or_default();
-        Self { data_dir, entries }
-    }
-
     pub(super) fn contains(&self, favorite: &ModelFavorite) -> bool {
         self.entries.contains(favorite)
     }
 
     pub(super) fn toggle(&mut self, favorite: ModelFavorite) -> anyhow::Result<()> {
         let _lock;
-        let mut record = if let Some(dir) = &self.data_dir {
-            std::fs::create_dir_all(dir)?;
-            _lock =
-                kanto_platform::private_file::lock_private(&dir.join("terminal-preferences.lock"))?;
-            read_terminal(dir)?
+        let mut record = if let Some(path) = &self.path {
+            let parent = path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing folder"))?;
+            std::fs::create_dir_all(parent)?;
+            _lock = kanto_platform::private_file::lock_private(&path.with_extension("lock"))?;
+            read_terminal(path)?
         } else {
             // Tests use isolated in-memory preferences unless given a temporary folder.
             anyhow::ensure!(cfg!(test), "terminal preferences folder is missing");
@@ -85,59 +219,33 @@ impl ModelFavorites {
         } else {
             record.model_favorites.push(favorite);
         }
-        if let Some(dir) = &self.data_dir {
-            kanto_platform::private_file::write_private(
-                &dir.join("terminal-preferences.json"),
-                &serde_json::to_vec(&record)?,
-            )?;
+        if let Some(path) = &self.path {
+            record.write(path)?;
         }
         self.entries = record.model_favorites;
         Ok(())
     }
 }
 
-/// How tool calls are shown on this terminal.
-pub(super) fn tool_calls() -> ToolCallView {
-    if cfg!(test) {
-        return ToolCallView::default();
-    }
-    kanto_platform::paths::default_data_dir()
-        .map(|dir| read(&dir).chat.tool_calls)
-        .unwrap_or_default()
-}
-
-/// How thinking is shown. Tests always get the default so a local file cannot change them.
-pub(super) fn thinking() -> ThinkingView {
-    if cfg!(test) {
-        return ThinkingView::default();
-    }
-    kanto_platform::paths::default_data_dir()
-        .map(|dir| read(&dir).chat.thinking)
-        .unwrap_or_default()
-}
-
-/// Script display never changes the execution Codemode setting.
-pub(super) fn codemode_calls() -> CodemodeCallView {
-    if cfg!(test) {
-        return CodemodeCallView::default();
-    }
-    kanto_platform::paths::default_data_dir()
-        .map(|dir| read(&dir).chat.codemode_calls)
-        .unwrap_or_default()
-}
-
-pub(super) fn clipboard_copy() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    kanto_platform::paths::default_data_dir()
-        .map(|dir| read(&dir).chat.clipboard_copy)
-        .unwrap_or(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanto_contracts::device_preferences::{ThinkingView, ToolCallView};
+
+    fn read(dir: &Path) -> DevicePreferences {
+        read_terminal(&dir.join("terminal-preferences.json"))
+            .unwrap_or_default()
+            .display()
+    }
+
+    fn favorites(dir: &Path) -> ModelFavorites {
+        let path = dir.join("terminal-preferences.json");
+        let entries = read_terminal(&path).unwrap().model_favorites;
+        ModelFavorites {
+            path: Some(path),
+            entries,
+        }
+    }
 
     #[test]
     fn model_favorites_survive_restart_without_changing_display_choices() {
@@ -155,9 +263,9 @@ mod tests {
             account: "account-a".into(),
             model: "model".into(),
         };
-        let mut saved = ModelFavorites::load(Some(dir.clone()));
+        let mut saved = favorites(&dir);
         saved.toggle(favorite.clone()).unwrap();
-        let mut restored = ModelFavorites::load(Some(dir.clone()));
+        let mut restored = favorites(&dir);
         assert!(restored.contains(&favorite));
         assert!(!restored.contains(&ModelFavorite {
             machine: "machine-b".into(),
@@ -177,7 +285,7 @@ mod tests {
         }));
         assert_eq!(read(&dir).chat.thinking, ThinkingView::Compact);
         restored.toggle(favorite.clone()).unwrap();
-        assert!(!ModelFavorites::load(Some(dir.clone())).contains(&favorite));
+        assert!(!favorites(&dir).contains(&favorite));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

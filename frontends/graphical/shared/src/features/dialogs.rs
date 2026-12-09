@@ -41,7 +41,7 @@ pub(crate) fn SettingsDialog(
                 Div { class: "flex items-center justify-between gap-3",
                     h2 { class: "kanto-dialog-title", "{title}" }
                     Button { class: "kanto-button", aria_label: "Close", disabled: blocked,
-                        onclick: move |_| on_close.call(()), "×" }
+                        onclick: move |_| on_close.call(()), crate::components::shared::icons::LineIcon { size: 14, stroke: 1.8, path { d: "M18 6 6 18" } path { d: "m6 6 12 12" } } }
                 }
                 {children}
             }
@@ -53,6 +53,7 @@ pub(crate) fn SettingsDialog(
 pub(crate) fn ConfirmSettingsActionDialog(
     title: String,
     description: String,
+    #[props(default)] multiline: bool,
     action: String,
     on_cancel: EventHandler<()>,
     on_confirm: EventHandler<()>,
@@ -72,7 +73,11 @@ pub(crate) fn ConfirmSettingsActionDialog(
                 aria_describedby: "settings-confirm-description",
                 onclick: move |event: MouseEvent| event.stop_propagation(),
                 h2 { id: "settings-confirm-title", class: "m-0 text-base font-semibold text-kanto-primary", "{title}" }
-                p { id: "settings-confirm-description", class: "mb-0 mt-2 text-xs leading-5 text-kanto-muted", "{description}" }
+                p { id: "settings-confirm-description",
+                    class: "mb-0 mt-2 text-xs leading-5 text-kanto-muted",
+                    class: if multiline { "whitespace-pre-wrap break-words" } else { "" },
+                    "{description}"
+                }
                 Div { class: "mt-5 flex justify-end gap-2",
                     Button {
                         class: "min-h-9 cursor-pointer rounded-lg border border-kanto-border bg-transparent px-3.5 text-xs text-kanto-secondary hover:bg-kanto-hover focus-visible:outline-2 focus-visible:outline-kanto-accent max-[760px]:min-h-11 max-[760px]:text-sm",
@@ -103,27 +108,6 @@ pub(crate) fn NoSubagentsDialog(
                 Div { class: "mt-5 flex justify-end gap-2",
                     Button { class: "min-h-10 cursor-pointer rounded-lg border border-kanto-border bg-transparent px-3 text-xs font-medium text-kanto-primary hover:bg-kanto-raised focus-visible:outline-2 focus-visible:outline-kanto-accent max-[760px]:min-h-11 max-[760px]:text-sm", autofocus: true, onclick: move |_| on_cancel.call(()), "Keep enabled" }
                     Button { class: "min-h-10 cursor-pointer rounded-lg border border-kanto-danger bg-transparent px-3 text-xs font-semibold text-kanto-danger hover:bg-kanto-raised focus-visible:outline-2 focus-visible:outline-kanto-accent max-[760px]:min-h-11 max-[760px]:text-sm", onclick: move |_| on_confirm.call(()), "Disable anyway" }
-                }
-            }
-        }
-    }
-}
-
-/// A send failed because the chat's model is gone; the only way on is another model.
-#[component]
-pub(crate) fn ModelUnavailableDialog(
-    model: String,
-    on_close: EventHandler<()>,
-    on_choose: EventHandler<()>,
-) -> Element {
-    rsx! {
-        Div { class: "fixed inset-0 z-[5000] grid place-items-center bg-[var(--kanto-scrim)] p-4", role: "presentation", tabindex: "-1", onkeydown: move |event: KeyboardEvent| if event.key() == Key::Escape { event.prevent_default(); event.stop_propagation(); on_close.call(()); }, onclick: move |_| on_close.call(()),
-            Section { class: "kanto-dialog", role: "alertdialog", aria_modal: "true", aria_labelledby: "model-unavailable-title", aria_describedby: "model-unavailable-description", onclick: move |event: MouseEvent| event.stop_propagation(),
-                h2 { id: "model-unavailable-title", class: "m-0 text-base font-semibold text-kanto-primary", "Model not available" }
-                p { id: "model-unavailable-description", class: "mb-0 mt-2 text-[13px] leading-[1.5] text-kanto-secondary", "{model} isn't available anymore. Pick another model to keep going." }
-                Div { class: "mt-5 flex justify-end gap-2",
-                    Button { class: "min-h-10 cursor-pointer rounded-lg border border-kanto-border bg-transparent px-3 text-xs font-medium text-kanto-primary hover:bg-kanto-raised focus-visible:outline-2 focus-visible:outline-kanto-accent max-[760px]:min-h-11 max-[760px]:text-sm", onclick: move |_| on_close.call(()), "Not now" }
-                    Button { class: "min-h-10 cursor-pointer rounded-lg border-0 bg-kanto-primary px-3 text-xs font-semibold text-kanto-canvas hover:opacity-90 focus-visible:outline-2 focus-visible:outline-kanto-accent max-[760px]:min-h-11 max-[760px]:text-sm", autofocus: true, onclick: move |_| on_choose.call(()), "Choose model" }
                 }
             }
         }

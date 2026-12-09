@@ -14,7 +14,7 @@ use std::sync::{
 const OWNER: &str = "owner";
 
 fn nothing_outside() -> OutsideSource {
-    Arc::new(|_| Box::pin(async { Default::default() }))
+    Arc::new(|_, _| Box::pin(async { Default::default() }))
 }
 
 fn prompt() -> String {
@@ -42,7 +42,8 @@ struct Rig {
     told: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
-/// One machine with a Needs you hook that counts its runs and keeps what it was told.
+/// One machine with a Needs you hook for the fixture's project that counts its runs and keeps
+/// what it was told. The seeded runs work in that project, since a Needs you hook is for one.
 async fn rig() -> Rig {
     let calls = Arc::new(AtomicUsize::new(0));
     let told = Arc::new(Mutex::new(Vec::new()));
@@ -74,14 +75,38 @@ async fn rig() -> Rig {
 }
 
 impl Rig {
-    fn watch(&self) -> Watch {
-        Watch {
+    fn watch(
+        &self,
+    ) -> (
+        Watch,
+        tokio::sync::mpsc::Receiver<(Principal, NeedsYouPayload)>,
+    ) {
+        let (sender, receiver) = tokio::sync::mpsc::channel(HOOK_QUEUE_LIMIT);
+        let watch = Watch {
             resources: self.fixture.resources.clone(),
             outside: nothing_outside(),
             machine: "fixture-machine".into(),
-            known: HashMap::new(),
+            people: HashMap::new(),
+            needs_you: Some(sender),
+            pending_needs_you: VecDeque::new(),
+        };
+        (watch, receiver)
+    }
+
+    async fn run_queued(
+        &self,
+        watch: &mut Watch,
+        receiver: &mut tokio::sync::mpsc::Receiver<(Principal, NeedsYouPayload)>,
+    ) {
+        while !watch.pending_needs_you.is_empty() {
+            watch.send_next_hook().await;
+            let (principal, payload) = receiver.try_recv().unwrap();
+            hooks::needs_you(&self.fixture.resources, &principal, payload)
+                .await
+                .unwrap();
         }
     }
+
     fn database(&self) -> &Database {
         &self.fixture.resources.store.database
     }
@@ -91,6 +116,7 @@ impl Rig {
     async fn ask(&self, id: &str) {
         let run = format!("run-{id}");
         seed::run(self.database(), &run, 1, OWNER, "running", None, now()).await;
+        seed::in_project(self.database(), &run, &self.fixture.directory).await;
         seed::question(self.database(), id, &run, 1, now(), &prompt()).await;
     }
 }
@@ -113,9 +139,10 @@ async fn rows_that_were_there_at_start_are_not_news() {
     let rig = rig().await;
     rig.ask("before").await;
     let mut events = rig.database().signals().subscribe();
-    let mut watch = rig.watch();
+    let (mut watch, mut queue) = rig.watch();
     watch.observe(rig.database(), OWNER).await;
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert!(changed(&mut events).is_empty());
     assert_eq!(rig.calls(), 0);
 }
@@ -123,22 +150,35 @@ async fn rows_that_were_there_at_start_are_not_news() {
 #[tokio::test]
 async fn a_new_question_is_announced_and_pushed_once_and_its_answer_is_announced() {
     let rig = rig().await;
-    let mut watch = rig.watch();
+    let (mut watch, mut queue) = rig.watch();
     watch.observe(rig.database(), OWNER).await;
     let mut events = rig.database().signals().subscribe();
 
     rig.ask("q1").await;
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert_eq!(changed(&mut events), vec![1]);
     assert_eq!(rig.calls(), 1);
 
     // Reading the same list again says nothing and pushes nothing.
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert!(changed(&mut events).is_empty());
+    assert_eq!(rig.calls(), 1);
+
+    seed::edit_question(
+        rig.database(),
+        "q1",
+        &prompt().replace("Delete the build folder?", "Keep the build folder?"),
+    )
+    .await;
+    watch.observe(rig.database(), OWNER).await;
+    assert_eq!(changed(&mut events), vec![1]);
     assert_eq!(rig.calls(), 1);
 
     seed::answer(rig.database(), "q1").await;
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert_eq!(changed(&mut events), vec![0]);
     assert_eq!(rig.calls(), 1);
 
@@ -147,6 +187,7 @@ async fn a_new_question_is_announced_and_pushed_once_and_its_answer_is_announced
     assert_eq!(told[0]["kind"], "question");
     assert_eq!(told[0]["machine"], "fixture-machine");
     assert_eq!(told[0]["chat_id"], 1);
+    assert_eq!(told[0]["project"], rig.fixture.directory.as_str());
     assert_eq!(told[0]["event_id"], "question:q1");
     // What the model asked is not handed to a command; only that something asks.
     assert!(!told[0].to_string().contains("build folder"));
@@ -155,7 +196,7 @@ async fn a_new_question_is_announced_and_pushed_once_and_its_answer_is_announced
 #[tokio::test]
 async fn a_dismissed_row_pushes_nothing_and_a_second_new_row_pushes_once_more() {
     let rig = rig().await;
-    let mut watch = rig.watch();
+    let (mut watch, mut queue) = rig.watch();
     watch.observe(rig.database(), OWNER).await;
     seed::run(
         rig.database(),
@@ -167,27 +208,34 @@ async fn a_dismissed_row_pushes_nothing_and_a_second_new_row_pushes_once_more() 
         now(),
     )
     .await;
+    seed::in_project(rig.database(), "failed-1", &rig.fixture.directory).await;
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert_eq!(rig.calls(), 1);
 
-    let owner = Principal::verified(OWNER.into(), "admin".into());
-    crate::attention::dismiss(rig.database(), &owner, "run-failed:failed-1", now())
+    let caller = crate::identity::caller::test_support::caller(&rig.fixture.resources, OWNER)
+        .await
+        .unwrap();
+    crate::attention::dismiss(&caller, "run-failed:failed-1", now())
         .await
         .unwrap();
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert_eq!(rig.calls(), 1);
 
     rig.ask("q2").await;
     watch.observe(rig.database(), OWNER).await;
+    rig.run_queued(&mut watch, &mut queue).await;
     assert_eq!(rig.calls(), 2);
 }
 
 #[tokio::test]
 async fn a_person_who_cannot_be_read_is_forgotten_and_never_pushed() {
     let rig = rig().await;
-    let mut watch = rig.watch();
+    let (mut watch, mut queue) = rig.watch();
     watch.observe(rig.database(), "stranger").await;
-    assert!(watch.known.is_empty());
+    rig.run_queued(&mut watch, &mut queue).await;
+    assert!(watch.people.is_empty());
     assert_eq!(rig.calls(), 0);
 }
 
@@ -196,7 +244,7 @@ async fn a_touch_wakes_the_running_watcher_without_any_polling() {
     let rig = rig().await;
     let read = Arc::new(AtomicUsize::new(0));
     let counted = read.clone();
-    let outside: OutsideSource = Arc::new(move |_| {
+    let outside: OutsideSource = Arc::new(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Default::default() })
     });

@@ -1,19 +1,28 @@
 //! Consume run events and render human progress or JSON output.
 
-use crate::{connection::Session, render::ToolDisplay};
-use kanto_contracts::runs::questions::{
-    AnswerQuestion, AskUser, PendingQuestion, Question, QuestionKind, QuestionStatus,
+use crate::{
+    connection::{Session, Target},
+    render::ToolDisplay,
+};
+use kanto_client::connection::ClientError;
+use kanto_contracts::runs::{
+    questions::{AnswerQuestion, AskUser, PendingQuestion, Question, QuestionKind, QuestionStatus},
+    ActiveAgentRun, AgentEvent,
 };
 use kanto_frontend_shared::conversations::{
     ending::RunEnding,
     run_projection::{ChildStatus, RunProgress, RunProjection},
 };
-use std::io::{IsTerminal, Read, Write};
+use std::{
+    io::{IsTerminal, Read, Write},
+    time::Duration,
+};
 
 /// `answers` is where a pending question is answered; None means there is no terminal,
 /// so a pending question stops the command with instructions instead.
 pub(super) async fn consume_run(
     session: &Session,
+    target: &Target,
     run_id: &str,
     chat_id: i64,
     json: bool,
@@ -36,20 +45,49 @@ pub(super) async fn consume_run(
         .into_current(session)?;
     let mut projection = RunProjection::new(chat_id);
     let mut cancellation_requested = false;
+    let mut unconfirmed: Vec<(i64, PendingQuestion)> = Vec::new();
+    let mut retry = None::<std::pin::Pin<Box<_>>>;
     loop {
-        // A framed transport read must stay alive across Ctrl-C: it may already
-        // have consumed part of the next frame when the signal arrives.
+        // Keep the next frame read alive while handling signals or a snapshot;
+        // the transport may already have read part of it.
         let next = stream.next();
         tokio::pin!(next);
         let item = loop {
             tokio::select! {
                 item = &mut next => break item,
+                snapshot = async {
+                    match &mut retry {
+                        Some(read) => read.await,
+                        None => std::future::pending().await,
+                    }
+                }, if retry.is_some() => {
+                    retry = None;
+                    let Ok(snapshot): Result<ActiveAgentRun, ClientError> = snapshot else {
+                        return Err(unconfirmed_question(target, chat_id));
+                    };
+                    for (sequence, question) in unconfirmed.drain(..) {
+                        if snapshot.status.is_active() && snapshot.snapshot_sequence < sequence {
+                            // This question arrived while the snapshot was in flight.
+                            return Err(unconfirmed_question(target, chat_id));
+                        }
+                        if has_pending_question(&snapshot, &question.id) {
+                            answer_or_stop(
+                                session,
+                                target,
+                                run_id,
+                                chat_id,
+                                &question,
+                                answers.as_mut(),
+                                error,
+                                &mut cancellation_requested,
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 signal = tokio::signal::ctrl_c(), if !cancellation_requested => {
                     signal?;
-                    match session.cancel_run(run_id).await.into_current(session) {
-                        Ok(()) => { cancellation_requested = true; writeln!(error, "kanto: stopping…")?; }
-                        Err(e) => writeln!(error, "kanto: could not stop yet: {e}")?,
-                    }
+                    cancellation_requested = stop_run(session, run_id, error).await?;
                 }
             }
         };
@@ -67,36 +105,46 @@ pub(super) async fn consume_run(
         } else {
             print_progress(error, &projection, update.progress.as_ref())?;
         }
-        if let kanto_contracts::runs::AgentEvent::QuestionUpdated { question } = &envelope.event {
-            if question.status == QuestionStatus::Pending
-                && still_waiting(session, run_id, &question.id).await
-            {
-                let asked = match answers.as_mut() {
-                    Some(source) => {
-                        answer_or_stop(session, run_id, chat_id, question, source, error).await?
-                    }
-                    None => {
-                        print_question(error, question)?;
-                        anyhow::bail!("{}", waiting_message(run_id, chat_id));
-                    }
-                };
-                if matches!(asked, Asked::Interrupted) && !cancellation_requested {
-                    // Ctrl-C while the question waited stops the run, as it does while the
-                    // run streams.
-                    match session.cancel_run(run_id).await.into_current(session) {
-                        Ok(()) => {
-                            cancellation_requested = true;
-                            writeln!(error, "kanto: stopping…")?;
-                        }
-                        Err(failure) => writeln!(error, "kanto: could not stop yet: {failure}")?,
-                    }
-                }
-            }
-        }
         // The durable terminal fact is authoritative. A later transport EOF or
         // missing cosmetic Done cannot turn a completed run into a failure.
         if update.ending.is_some() {
             break;
+        }
+        if let AgentEvent::QuestionUpdated { question } = &envelope.event {
+            unconfirmed.retain(|(_, pending)| pending.id != question.id);
+            if question.status != QuestionStatus::Pending {
+                if unconfirmed.is_empty() {
+                    retry = None;
+                }
+            } else if retry.is_some() {
+                unconfirmed.push((envelope.sequence, question.clone()));
+            } else {
+                match read_question_snapshot(session, run_id).await {
+                    Ok(snapshot) if has_pending_question(&snapshot, &question.id) => {
+                        answer_or_stop(
+                            session,
+                            target,
+                            run_id,
+                            chat_id,
+                            question,
+                            answers.as_mut(),
+                            error,
+                            &mut cancellation_requested,
+                        )
+                        .await?;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        // A pending event may be replay. Keep reading for its resolution
+                        // while retrying the snapshot once, without waiting indefinitely.
+                        unconfirmed.push((envelope.sequence, question.clone()));
+                        retry = Some(Box::pin(async {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            read_question_snapshot(session, run_id).await
+                        }));
+                    }
+                }
+            }
         }
     }
     finish_run(&projection)?;
@@ -110,6 +158,20 @@ pub(super) async fn consume_run(
     }
     Ok(())
 }
+
+async fn stop_run(session: &Session, run_id: &str, error: &mut impl Write) -> anyhow::Result<bool> {
+    match session.cancel_run(run_id).await.into_current(session) {
+        Ok(()) => {
+            writeln!(error, "kanto: stopping…")?;
+            Ok(true)
+        }
+        Err(failure) => {
+            writeln!(error, "kanto: could not stop yet: {failure}")?;
+            Ok(false)
+        }
+    }
+}
+
 fn print_question(error: &mut impl Write, pending: &PendingQuestion) -> anyhow::Result<()> {
     writeln!(error, "kanto: waiting for your answer")?;
     for question in &pending.questions {
@@ -135,18 +197,23 @@ fn print_question(error: &mut impl Write, pending: &PendingQuestion) -> anyhow::
     Ok(())
 }
 
-/// Whether this run still waits on this question, read from the run itself rather than
-/// from the chat's latest active run. A question replayed from before it was answered,
-/// or a run that has finished, must not stop the command. A failed read keeps the
-/// question open, so the person is never silently skipped.
-async fn still_waiting(session: &Session, run_id: &str, question_id: &str) -> bool {
-    match session.run_snapshot(run_id).await.into_current(session) {
-        Ok(run) => run
+/// Check the originating run, not the chat's latest active run.
+async fn read_question_snapshot(
+    session: &Session,
+    run_id: &str,
+) -> Result<ActiveAgentRun, ClientError> {
+    tokio::time::timeout(Duration::from_secs(5), session.run_snapshot(run_id))
+        .await
+        .map_err(|_| ClientError::Offline)?
+        .into_current(session)
+}
+
+fn has_pending_question(run: &ActiveAgentRun, question_id: &str) -> bool {
+    run.status.is_active()
+        && run
             .pending_questions
             .iter()
-            .any(|pending| pending.id == question_id),
-        Err(_) => true,
-    }
+            .any(|pending| pending.id == question_id)
 }
 
 /// Where a question's answers come from. The person's terminal is read on a thread of its
@@ -191,12 +258,6 @@ impl Answers<'_> {
     }
 }
 
-/// What came of asking one question at the terminal.
-enum Asked {
-    Answered,
-    Interrupted,
-}
-
 /// The typed answers to one question, or how the wait for them ended.
 enum Typed {
     Answer(AnswerQuestion),
@@ -204,9 +265,18 @@ enum Typed {
     Interrupted,
 }
 
-fn waiting_message(run_id: &str, chat_id: i64) -> String {
+fn unconfirmed_question(target: &Target, chat_id: i64) -> anyhow::Error {
+    let resume = target.command(&format!("resume --chat {chat_id}"));
+    anyhow::anyhow!(
+        "Couldn't check whether the run needs your answer. Run `{resume}` to check the run."
+    )
+}
+
+fn waiting_message(target: &Target, run_id: &str, chat_id: i64) -> String {
+    let tui = target.command("tui");
+    let resume = target.command(&format!("resume --chat {chat_id}"));
     format!(
-        "Run {run_id} is waiting for your answer, not stopped. Open `kanto tui`, select chat {chat_id}, and answer there, or run `kanto resume --chat {chat_id}` in a terminal to answer here."
+        "Run {run_id} is waiting for your answer, not stopped. Open `{tui}`, select chat {chat_id}, and answer there, or run `{resume}` in a terminal to answer here."
     )
 }
 
@@ -214,29 +284,46 @@ fn waiting_message(run_id: &str, chat_id: i64) -> String {
 /// command stops and says how to answer; the run keeps waiting.
 async fn answer_or_stop(
     session: &Session,
+    target: &Target,
     run_id: &str,
     chat_id: i64,
     question: &PendingQuestion,
-    source: &mut Answers<'_>,
+    source: Option<&mut Answers<'_>>,
     error: &mut impl Write,
-) -> anyhow::Result<Asked> {
+    cancellation_requested: &mut bool,
+) -> anyhow::Result<()> {
     print_question(error, question)?;
+    let Some(source) = source else {
+        anyhow::bail!("{}", waiting_message(target, run_id, chat_id));
+    };
     let answer = match read_answer(source, error, question).await? {
         Typed::Answer(answer) => answer,
-        Typed::Ended => anyhow::bail!("{}", waiting_message(run_id, chat_id)),
-        Typed::Interrupted => return Ok(Asked::Interrupted),
+        Typed::Ended => anyhow::bail!("{}", waiting_message(target, run_id, chat_id)),
+        Typed::Interrupted => {
+            if !*cancellation_requested {
+                *cancellation_requested = stop_run(session, run_id, error).await?;
+            }
+            return Ok(());
+        }
     };
-    session
-        .connection()
-        .answer_question(answer)
-        .await
-        .map_err(|failure| {
-            anyhow::anyhow!(
-                "Couldn't send your answer ({failure}). The run is still waiting; run `kanto resume --chat {chat_id}` to answer again."
-            )
-        })?;
-    writeln!(error, "kanto: answer sent")?;
-    Ok(Asked::Answered)
+    match session.connection().answer_question(answer).await {
+        Ok(_) => writeln!(error, "kanto: answer sent")?,
+        Err(failure) => {
+            if !session
+                .run_snapshot(run_id)
+                .await
+                .into_current(session)
+                .is_ok_and(|snapshot| !has_pending_question(&snapshot, &question.id))
+            {
+                let resume = target.command(&format!("resume --chat {chat_id}"));
+                let reason = one_line(&failure.to_string(), usize::MAX);
+                anyhow::bail!(
+                    "Couldn't confirm your answer ({reason}). Run `{resume}` to check the run."
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One typed answer per question, asked again until each one is valid.
@@ -250,30 +337,71 @@ async fn read_answer(
         let single = AskUser {
             questions: vec![question.clone()],
         };
+        let separate_custom =
+            question.kind == QuestionKind::Choice && question.multi_select && question.allow_other;
+        let mut choices: Option<Vec<String>> = None;
         loop {
-            writeln!(error, "{}", answer_hint(question))?;
+            let hint = if choices.is_some() {
+                "Type your own answer, or press Enter to skip."
+            } else {
+                answer_hint(question)
+            };
+            writeln!(error, "{hint}")?;
             write!(error, "> ")?;
             error.flush()?;
             let line = match source.next_line().await? {
                 Next::Line(TypedLine::Text(line)) => line,
                 Next::Line(TypedLine::Overlong) => {
-                    writeln!(error, "That answer is too long. Try again.")?;
+                    writeln!(error, "That answer is too long.")?;
+                    continue;
+                }
+                Next::Line(TypedLine::InvalidUtf8) => {
+                    writeln!(error, "That answer isn't valid UTF-8.")?;
                     continue;
                 }
                 Next::End => return Ok(Typed::Ended),
                 Next::Interrupted => return Ok(Typed::Interrupted),
             };
-            match parse_answer(question, line.trim()) {
-                Some(answer)
-                    if single
-                        .validate_answers(std::slice::from_ref(&answer))
-                        .is_ok() =>
-                {
-                    answers.push(answer);
-                    break;
+            let line = line.trim();
+            let answer = if let Some(selected) = &choices {
+                if selected.is_empty() && line.is_empty() {
+                    choices = None;
+                    continue;
                 }
-                _ => writeln!(error, "That isn't one of the choices. Try again.")?,
+                let mut answer = selected.clone();
+                if !line.is_empty() {
+                    answer.push(line.to_owned());
+                }
+                Some(answer)
+            } else if separate_custom {
+                let selected = parse_answer(question, line)
+                    .filter(|selected| selected.len() <= question.options.len())
+                    .or_else(|| line.is_empty().then(Vec::new));
+                if let Some(selected) = selected {
+                    choices = Some(selected);
+                    continue;
+                }
+                None
+            } else {
+                parse_answer(question, line)
+            };
+            if let Some(answer) = answer.filter(|answer| {
+                single
+                    .validate_answers(std::slice::from_ref(answer))
+                    .is_ok()
+            }) {
+                answers.push(answer);
+                break;
             }
+            let correction = match question.kind {
+                QuestionKind::Choice if choices.is_some() => "That answer is too long.",
+                QuestionKind::Choice => "That answer doesn't match the choices.",
+                QuestionKind::Checkbox => "Enter yes or no.",
+                QuestionKind::Text if line.is_empty() => "Enter an answer.",
+                QuestionKind::Text => "That answer is too long.",
+                QuestionKind::Number => "Enter a short, finite number.",
+            };
+            writeln!(error, "{correction}")?;
         }
     }
     Ok(Typed::Answer(AnswerQuestion {
@@ -284,6 +412,9 @@ async fn read_answer(
 
 fn answer_hint(question: &Question) -> &'static str {
     match question.kind {
+        QuestionKind::Choice if question.multi_select && question.allow_other => {
+            "Enter choice numbers separated by commas, or press Enter for no choices."
+        }
         QuestionKind::Choice if question.multi_select => {
             "Enter the numbers of your choices, separated by commas."
         }
@@ -312,7 +443,9 @@ fn parse_answer(question: &Question, line: &str) -> Option<Vec<String>> {
                 .collect();
             match labels {
                 Some(labels) if question.multi_select || labels.len() == 1 => Some(labels),
-                None if question.allow_other => Some(vec![line.to_owned()]),
+                None if !question.multi_select && question.allow_other => {
+                    Some(vec![line.to_owned()])
+                }
                 _ => None,
             }
         }
@@ -325,10 +458,11 @@ fn parse_answer(question: &Question, line: &str) -> Option<Vec<String>> {
     }
 }
 
-/// What one terminal line holds: its text, or more text than an answer can be.
+/// A decoded answer line or a reason it cannot be used.
 enum TypedLine {
     Text(String),
     Overlong,
+    InvalidUtf8,
 }
 
 /// One line without its line ending; None once the input has ended. A line past the
@@ -358,11 +492,13 @@ fn read_line<R: Read + ?Sized>(input: &mut R) -> anyhow::Result<Option<TypedLine
     if overlong {
         return Ok(Some(TypedLine::Overlong));
     }
-    Ok(Some(TypedLine::Text(
-        String::from_utf8_lossy(&line)
-            .trim_end_matches('\r')
-            .to_owned(),
-    )))
+    while line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(match String::from_utf8(line) {
+        Ok(line) => TypedLine::Text(line),
+        Err(_) => TypedLine::InvalidUtf8,
+    }))
 }
 fn finish_run(projection: &RunProjection) -> anyhow::Result<()> {
     if let Some(message) = &projection.error {
@@ -427,13 +563,13 @@ pub(super) fn for_terminal_output(text: String) -> String {
 }
 /// Model and tool text can carry escape sequences that rewrite the terminal or
 /// set the clipboard. Only line breaks and tabs survive.
-fn terminal_safe(value: &str) -> String {
+pub(super) fn terminal_safe(value: &str) -> String {
     value
         .chars()
         .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
         .collect()
 }
-pub(super) fn one_line(value: &str, max_chars: usize) -> String {
+pub(crate) fn one_line(value: &str, max_chars: usize) -> String {
     let value = terminal_safe(value)
         .split_whitespace()
         .collect::<Vec<_>>()

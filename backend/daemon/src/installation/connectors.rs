@@ -46,11 +46,25 @@ pub async fn assemble(
                 .to_owned(),
         );
     }
+    roots.extend(resources.vault_file_root()?);
     roots.extend_from_slice(additional_private_roots);
-    let protection = tokio::task::spawn_blocking(move || {
-        kanto_runtime::projects::files::protection::ProtectedFiles::capture(&roots)
-    })
-    .await?;
+    let protection = async {
+        let data_dir = resources.data_dir.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        // A metadata call might never return. The thread owns only paths, so
+        // neither runtime shutdown nor installation custody needs to join it.
+        std::thread::Builder::new()
+            .name("protected-file-scan".into())
+            .spawn(move || {
+                let _ = send.send(
+                    kanto_runtime::projects::files::protection::ProtectedFiles::capture_with_bot_projects(
+                        &roots, &data_dir,
+                    ),
+                );
+            })?;
+        tokio::time::timeout(std::time::Duration::from_secs(2), receive).await??
+    }
+    .await;
     let mut admission =
         DelegatedConnectorAdmission::from_context(resources.clone(), context, start)?;
     match protection {

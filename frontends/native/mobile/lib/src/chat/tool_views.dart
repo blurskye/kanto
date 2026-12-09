@@ -1,7 +1,5 @@
-import 'dart:async';
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -11,12 +9,16 @@ import '../dashboard/dashboard_style.dart' show monoFamily;
 import '../icons.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart';
-import '../settings/agent_avatar.dart';
 import '../settings/phone_preferences.dart';
+import '../sidebar/sidebar_parts.dart'
+    show RunningSpinner, WorkEnd, WorkMark, workerEnd;
+import '../workspace/command_output.dart' show CommandJob;
 import 'diff_view.dart';
 
 // mock-crisp workspace.svelte.ts::zoom: phone Appearance 100% draws at 90%.
 const _phoneToolZoom = .9;
+
+enum _CodeAction { toggleFull, details }
 
 /// A foldable group of consecutive tool calls.
 class ToolGroupHeader extends StatelessWidget {
@@ -56,20 +58,17 @@ class ToolGroupHeader extends StatelessWidget {
                   text,
                   style: TextStyle(
                     color: colors.textSecondary,
-                    fontSize: 12 * _phoneToolZoom,
-                    letterSpacing: -.005 * 12 * _phoneToolZoom,
+                    fontSize: 12,
                     height: 1.6,
                   ),
                 ),
               ),
+              // One quiet word for trouble; success needs none.
               if (failed > 0) ...[
                 const SizedBox(width: 8),
                 Text(
                   '$failed failed',
-                  style: TextStyle(
-                    color: colors.danger,
-                    fontSize: 11 * _phoneToolZoom,
-                  ),
+                  style: TextStyle(color: colors.textMuted, fontSize: 11),
                 ),
               ],
               const SizedBox(width: 8),
@@ -100,26 +99,36 @@ class ToolLine extends StatefulWidget {
     required this.shown,
     required this.onTap,
     this.files = const [],
+    this.output,
+    this.presentation,
     this.minimal = false,
-    this.loadWorkers,
+    this.worker,
     this.onOpenWorker,
+    this.onOpenOutput,
     this.onBotAsk,
-    this.loadAgents,
+    this.jobState,
   });
 
   final List<DiffFile> files;
+  final PhoneToolPresentation? presentation;
   final String title;
   final String? target;
   final ToolState state;
   final String details;
+  final String? output;
   final BigInt? durationMs;
   final bool shown;
   final bool minimal;
   final VoidCallback onTap;
-  final Future<List<PhoneWorker>> Function()? loadWorkers;
+  final PhoneWorker? worker;
   final ValueChanged<PhoneWorker>? onOpenWorker;
+
+  /// Opens a background command's output in the panel.
+  final ValueChanged<CommandJob>? onOpenOutput;
   final ValueChanged<String>? onBotAsk;
-  final Future<List<AgentRow>> Function()? loadAgents;
+
+  /// Where the background command this call started is, once read.
+  final PhoneJobState? jobState;
 
   @override
   State<ToolLine> createState() => _ToolLineState();
@@ -128,58 +137,21 @@ class ToolLine extends StatefulWidget {
 class _ToolLineState extends State<ToolLine> {
   bool _full = false;
   bool _rawOpen = false;
-  PhoneWorker? _worker;
-  String _workerPicture = '';
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_loadWorker());
-  }
-
-  @override
-  void didUpdateWidget(ToolLine oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.details != widget.details) unawaited(_loadWorker());
-  }
-
-  Future<void> _loadWorker() async {
-    if (!_isStartCall(_presentation(widget.details))) return;
-    final details = widget.details;
-    _worker = null;
-    _workerPicture = '';
-    try {
-      final result =
-          jsonDecode(details.split('\n\nRaw presentation:\n').first) as Map;
-      final run = result['run_id'];
-      if (run is! String || widget.loadWorkers == null) return;
-      final workers = await widget.loadWorkers!();
-      if (!mounted || details != widget.details) return;
-      final worker = workers.where((worker) => worker.runId == run).firstOrNull;
-      setState(() => _worker = worker);
-      if (worker == null || widget.loadAgents == null) return;
-      final agents = await widget.loadAgents!();
-      if (!mounted || details != widget.details) return;
-      setState(() => _workerPicture =
-          agents.where((agent) => agent.name == worker.name).firstOrNull?.icon ?? '');
-    } on FormatException {
-      // Historical calls without a recorded run remain plain rows.
-    } catch (_) {
-      // A worker lookup must not put a reconnect or raw error in the transcript.
-    }
-  }
 
   Future<void> _actions() async {
     final copyAllowed =
         PhonePreferencesScope.maybeOf(context)?.value?.clipboardCopy ?? true;
-    await showPhoneSheet<void>(
+    final files = widget.files;
+    final details = widget.details;
+    final full = _full;
+    final action = await showPhoneSheet<_CodeAction>(
       context: context,
       milliseconds: 0,
       reverseMilliseconds: 0,
       backgroundColor: KantoColors.of(context).content,
       builder: (sheetContext) => SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -205,62 +177,56 @@ class _ToolLineState extends State<ToolLine> {
                   ],
                 ),
               ),
-              if (widget.files.any(
+              if (files.any(
                 (file) => file.lines.any((line) => line.kind == 'context'),
               ))
                 ListTile(
-                  title: Text(_full ? 'Changes only' : 'Full file'),
-                  onTap: () {
-                    setState(() => _full = !_full);
-                    Navigator.pop(sheetContext);
-                  },
+                  title: Text(full ? 'Changes only' : 'Full file'),
+                  onTap: () =>
+                      Navigator.pop(sheetContext, _CodeAction.toggleFull),
                 ),
-              if (copyAllowed && widget.files.isNotEmpty)
-                ListTile(
-                  title: const Text('Copy code'),
-                  onTap: () {
-                    Clipboard.setData(
-                      ClipboardData(
-                        text: widget.files
-                            .map(
-                              (file) => file.lines
-                                  .where((line) => line.kind != 'remove')
-                                  .map((line) => line.text)
-                                  .join('\n'),
-                            )
-                            .join('\n'),
-                      ),
-                    );
-                    Navigator.pop(sheetContext);
-                  },
-                ),
+              if (copyAllowed)
+                for (final file in files)
+                  if (file.after case final String text)
+                    ListTile(
+                      title: const Text('Copy code'),
+                      subtitle: widget.files.length > 1
+                          ? Text(file.path)
+                          : null,
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: text));
+                        Navigator.pop(sheetContext);
+                      },
+                    ),
               if (widget.details.isNotEmpty)
                 ListTile(
                   title: const Text('Details'),
-                  onTap: () {
-                    Navigator.pop(sheetContext);
-                    showPhoneDialog<void>(
-                      context: context,
-                      builder: (context) => AlertDialog(
-                        title: const Text('Details'),
-                        content: SingleChildScrollView(
-                          child: SelectableText(widget.details),
-                        ),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(context),
-                            child: const Text('Close'),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                  onTap: () => Navigator.pop(sheetContext, _CodeAction.details),
                 ),
             ],
           ),
         ),
       ),
     );
+    if (!mounted || action == null) return;
+    switch (action) {
+      case _CodeAction.toggleFull:
+        setState(() => _full = !full);
+      case _CodeAction.details:
+        await showPhoneDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: const Text('Details'),
+            content: SingleChildScrollView(child: SelectableText(details)),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('Close'),
+              ),
+            ],
+          ),
+        );
+    }
   }
 
   @override
@@ -275,15 +241,14 @@ class _ToolLineState extends State<ToolLine> {
     final colors = KantoColors.of(context);
     final failed = _failed(state);
     final codeCard = shown && files.isNotEmpty;
-    final presentation = _presentation(details);
+    final presentation = widget.presentation;
+    final document = presentation?.document;
     Widget? answeredAsk;
-    final asks = presentation?['bot_asks'];
-    if (asks is List && asks.isNotEmpty && asks.last is Map) {
-      final ask = asks.last as Map;
-      final answer = ask['answer'];
+    if (presentation?.askId case final String id) {
+      final ask = presentation!;
+      final answer = ask.askAnswer;
       final pending = answer == null;
-      final id = ask['id'];
-      final open = pending && id is String && widget.onBotAsk != null
+      final open = pending && widget.onBotAsk != null
           ? () => widget.onBotAsk!(id)
           : null;
       final lead = switch (answer) {
@@ -303,14 +268,17 @@ class _ToolLineState extends State<ToolLine> {
               child: Row(
                 children: [
                   Icon(
-                    pending ? Icons.timelapse : answer == 'allowed'
-                        ? Icons.check : Icons.close,
+                    pending
+                        ? Icons.timelapse
+                        : answer == 'allowed'
+                        ? Icons.check
+                        : Icons.close,
                     size: 13,
-                    color: pending ? colors.warning : colors.textMuted,
+                    color: pending ? colors.accent : colors.textMuted,
                   ),
                   const SizedBox(width: 7),
                   Flexible(child: Text(lead, style: style)),
-                  if ((ask['command'] ?? ask['action']) case final String command)
+                  if (ask.askCommand case final String command)
                     Expanded(
                       child: Padding(
                         padding: const EdgeInsets.only(left: 6),
@@ -327,15 +295,14 @@ class _ToolLineState extends State<ToolLine> {
               ),
             ),
           ),
-          if (ask['call_id'] != null && answer == 'denied_by_you')
+          if (ask.askHasCall && answer == 'denied_by_you')
             Text('Denied by you', style: style),
         ],
       );
-      if (answer != 'allowed' || ask['call_id'] == null) return askRow;
+      if (answer != 'allowed' || !ask.askHasCall) return askRow;
       answeredAsk = askRow;
     }
-    final refusal = presentation?['project_details']?['refusal'];
-    if (refusal is Map && refusal['type'] == 'reviewer') {
+    if (presentation?.reviewerReason case final String reason) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 6),
         child: Text.rich(
@@ -347,46 +314,55 @@ class _ToolLineState extends State<ToolLine> {
                 text: target ?? '',
                 style: const TextStyle(fontFamily: 'monospace'),
               ),
-              TextSpan(text: " — ${refusal['reason']}"),
+              TextSpan(text: ' — $reason'),
             ],
           ),
         ),
       );
     }
-    final sources = (presentation?['sources']?['links'] as List? ?? [])
-        .cast<Map>();
-    final search = presentation?['kind'] == 'search';
-    final spawned = _isStartCall(presentation);
-    final worker = _worker;
-    final background = presentation?['arguments']?['background'];
-    final tag = background == true
-        ? 'background'
-        : background == false
-        ? 'waits'
+    final sources = presentation?.sources ?? const <PhoneToolSource>[];
+    final search = presentation?.kind == 'search';
+    if (presentation?.agent case final String agent) {
+      final worker = widget.worker;
+      final open = widget.onOpenWorker;
+      final card = SpawnCard(
+        agent: worker?.name ?? agent,
+        task: worker?.assignment ?? presentation?.task ?? '',
+        end: worker == null ? _toolEnd(state) : workerEnd(worker.status),
+        onOpen: worker == null || open == null ? null : () => open(worker),
+      );
+      return _withAsk(answeredAsk, _readingWidth(card));
+    }
+    final job = presentation?.jobId;
+    final jobState = job == null ? null : widget.jobState;
+    final named = target?.isNotEmpty ?? false ? target! : title;
+    final label = job != null
+        ? '${switch (jobState) {
+            null => 'Started',
+            PhoneJobState.running => 'Running',
+            PhoneJobState.done => 'Ran',
+            PhoneJobState.failed || PhoneJobState.stopped => 'Run',
+          }} $named in background'
+        : target?.isNotEmpty ?? false
+        ? '${_heading(presentation?.kind, state, title, files)} $target'
+        // Without a separate target the title already names the call,
+        // such as "Edited src/lib.rs"; the bare verb would lose the file.
+        : title;
+    // A command that failed or was stopped says so even in the short view.
+    final jobEnded =
+        jobState == PhoneJobState.failed || jobState == PhoneJobState.stopped;
+    final opens = job != null && widget.onOpenOutput != null
+        ? () => widget.onOpenOutput!((id: job, command: named))
         : null;
-    final arguments = presentation?['arguments'];
-    final agent =
-        worker?.name ?? (spawned ? arguments['agent_id'] as String : '');
-    final task =
-        worker?.assignment ?? (spawned ? arguments['task'] as String : '');
-    final firstTask =
-        task
-            .split('\n')
-            .map((line) => line.trim())
-            .where((line) => line.isNotEmpty)
-            .firstOrNull ??
-        '';
-    final recordedTask = RegExp(r'^<\d+ bytes>$').hasMatch(firstTask)
-        ? ''
-        : firstTask;
-    final label = spawned
-        ? 'Spawned agent · $agent${recordedTask.isEmpty ? '' : ' · $recordedTask'}'
-        : [title, if (target?.isNotEmpty ?? false) target!].join(' ');
-    final openWorker =
-        spawned && !failed && worker != null && widget.onOpenWorker != null
-        ? () => widget.onOpenWorker!(worker)
+    final output = document != null ? widget.output ?? '' : details;
+    final tint = colors.textMuted;
+    // Working shows as the spinner and success needs no word; only a call
+    // that failed or stopped says so.
+    final problem = jobState != null
+        ? (jobEnded ? _jobLabel(jobState) : null)
+        : failed
+        ? _problemLabel(state)
         : null;
-    final tint = failed ? colors.danger : colors.textMuted;
     final row = Container(
       margin: const EdgeInsets.symmetric(vertical: 5 * _phoneToolZoom),
       clipBehavior: codeCard ? Clip.antiAlias : Clip.none,
@@ -399,9 +375,9 @@ class _ToolLineState extends State<ToolLine> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Semantics(
-            expanded: spawned ? null : shown,
+            expanded: opens == null ? shown : null,
             child: _ToolButton(
-              onTap: spawned ? openWorker : onTap,
+              onTap: opens ?? onTap,
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 44),
                 child: Padding(
@@ -412,15 +388,16 @@ class _ToolLineState extends State<ToolLine> {
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      DefaultTextStyle.merge(
-                        style: TextStyle(color: tint),
-                        child: spawned
-                            ? AgentFace(
-                                name: agent, picture: _workerPicture,
-                                size: 15 * _phoneToolZoom,
-                                done: worker != null && !worker.active,
-                              )
-                            : _kindIcon(presentation?['kind'] as String?),
+                      SizedBox(
+                        height: 12 * 1.6,
+                        child: Center(
+                          child: state == ToolState.running && job == null
+                              ? const RunningSpinner()
+                              : DefaultTextStyle.merge(
+                                  style: TextStyle(color: tint),
+                                  child: _kindIcon(presentation?.kind),
+                                ),
+                        ),
                       ),
                       const SizedBox(width: 8 * _phoneToolZoom),
                       Expanded(
@@ -433,61 +410,28 @@ class _ToolLineState extends State<ToolLine> {
                               overflow: widget.minimal
                                   ? TextOverflow.ellipsis
                                   : TextOverflow.clip,
-                              style: const TextStyle(
-                                fontSize: 12 * _phoneToolZoom,
+                              style: TextStyle(
+                                color: colors.textSecondary,
+                                fontSize: 12,
                                 height: 1.6,
                                 fontWeight: FontWeight.w400,
-                                letterSpacing: -.005 * 12 * _phoneToolZoom,
                               ),
                             ),
-                            if (spawned && !widget.minimal && tag != null)
-                              Container(
-                                margin: const EdgeInsets.only(
-                                  left: 8 * _phoneToolZoom,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7 * _phoneToolZoom,
-                                ),
-                                decoration: BoxDecoration(
-                                  border: Border.all(color: colors.border),
-                                  borderRadius: BorderRadius.circular(999),
-                                ),
-                                child: Text(
-                                  tag,
-                                  style: TextStyle(
-                                    color: colors.textMuted,
-                                    fontSize: 11 * _phoneToolZoom,
-                                    height: 17 / 11,
-                                  ),
-                                ),
-                              ),
                           ],
                         ),
                       ),
-                      if (!widget.minimal || failed) ...[
-                        SizedBox(width: 8 * (spawned ? _phoneToolZoom : 1)),
+                      if (problem != null) ...[
+                        const SizedBox(width: 8),
                         Text(
-                          _statusLabel(state),
+                          problem,
                           style: TextStyle(
                             color: tint,
-                            fontSize: 11 * _phoneToolZoom,
-                            fontWeight: spawned ? FontWeight.w400 : null,
-                            letterSpacing: spawned
-                                ? -.005 * 11 * _phoneToolZoom
-                                : null,
+                            fontSize: 11,
+                            height: 12 * 1.6 / 11,
                           ),
                         ),
                       ],
-                      if (!widget.minimal && !spawned) ...[
-                        const SizedBox(width: 8),
-                        DefaultTextStyle.merge(
-                          style: TextStyle(color: tint),
-                          child: shown
-                              ? const WebIcon.chevronDown(size: 12)
-                              : const WebIcon.chevronRight(size: 12),
-                        ),
-                      ],
-                      if (openWorker != null) ...[
+                      if (opens != null) ...[
                         const SizedBox(width: 8 * _phoneToolZoom),
                         const WebIcon.sidebarRight(size: 13 * _phoneToolZoom),
                       ],
@@ -507,7 +451,7 @@ class _ToolLineState extends State<ToolLine> {
               ),
             ),
           ),
-          if (shown && !spawned)
+          if (shown && opens == null)
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -557,19 +501,25 @@ class _ToolLineState extends State<ToolLine> {
                       full: _full,
                       showPath: files.length > 1,
                     ),
-                ] else if (details.isNotEmpty && (!search || _rawOpen)) ...[
+                ] else if (document is String) ...[
+                  Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: MarkdownBody(data: document, selectable: true),
+                  ),
+                ],
+                if (files.isEmpty && output.isNotEmpty && (!search || _rawOpen)) ...[
                   if (codeCard) Divider(height: 1, color: colors.border),
                   Padding(
                     padding: const EdgeInsets.all(12),
                     child: SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: SelectableText(
-                        details,
+                        output,
                         style: TextStyle(
                           fontFamily: monoFamily,
                           fontSize: 12,
                           height: 1.75,
-                          color: failed ? colors.danger : colors.textSecondary,
+                          color: colors.textSecondary,
                         ),
                       ),
                     ),
@@ -580,33 +530,180 @@ class _ToolLineState extends State<ToolLine> {
         ],
       ),
     );
-    if (answeredAsk != null) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [answeredAsk, row],
-      );
-    }
-    if (!spawned) return row;
-    // phone.css's 28px reading-column gutter is inside the mock's 0.9 zoom.
-    // The transcript list already reserves 28 physical pixels; give just the
-    // work row the missing width, without changing neighbouring widgets.
-    return LayoutBuilder(
-      builder: (context, constraints) => OverflowBox(
-        fit: OverflowBoxFit.deferToChild,
-        minWidth: constraints.maxWidth + 28 * (1 - _phoneToolZoom),
-        maxWidth: constraints.maxWidth + 28 * (1 - _phoneToolZoom),
-        child: row,
-      ),
-    );
+    return _withAsk(answeredAsk, row);
   }
 }
 
-bool _isStartCall(Map<String, dynamic>? presentation) {
-  final arguments = presentation?['arguments'];
-  return presentation?['kind'] == 'delegate' &&
-      arguments is Map &&
-      arguments['agent_id'] is String &&
-      arguments['task'] is String;
+Widget _withAsk(Widget? answeredAsk, Widget row) => answeredAsk == null
+    ? row
+    : Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [answeredAsk, row],
+      );
+
+/// phone.css's 28px reading-column gutter is inside the mock's 0.9 zoom. The
+/// transcript list already reserves 28 physical pixels; give just the work
+/// card the missing width, without changing neighbouring widgets.
+Widget _readingWidth(Widget card) => LayoutBuilder(
+  builder: (context, constraints) => OverflowBox(
+    fit: OverflowBoxFit.deferToChild,
+    minWidth: constraints.maxWidth + 28 * (1 - _phoneToolZoom),
+    maxWidth: constraints.maxWidth + 28 * (1 - _phoneToolZoom),
+    child: card,
+  ),
+);
+
+WorkEnd? _toolEnd(ToolState state) => switch (state) {
+  ToolState.running => null,
+  ToolState.succeeded => WorkEnd.done,
+  ToolState.interrupted || ToolState.cancelled => WorkEnd.stopped,
+  ToolState.failed || ToolState.unknown => WorkEnd.failed,
+};
+
+/// The tool call that started an agent, as the mock's work card: its mark,
+/// then the agent's name and its task muted. It opens the agent's
+/// conversation once there is one. An agent that never started says so in
+/// one quiet line.
+class SpawnCard extends StatelessWidget {
+  const SpawnCard({
+    super.key,
+    required this.agent,
+    required this.task,
+    required this.end,
+    this.onOpen,
+  });
+
+  final String agent;
+  final String task;
+
+  /// Null while the agent runs.
+  final WorkEnd? end;
+  final VoidCallback? onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final firstLine =
+        task
+            .split('\n')
+            .map((line) => line.trim())
+            .where((line) => line.isNotEmpty)
+            .firstOrNull ??
+        '';
+    // A task the machine only kept the size of reads as no task.
+    final shownTask = RegExp(r'^<\d+ bytes>$').hasMatch(firstLine)
+        ? ''
+        : firstLine;
+    final failed = end == WorkEnd.failed;
+    final open = onOpen;
+    final style = TextStyle(
+      fontSize: 12,
+      height: 1.6,
+      fontWeight: FontWeight.w400,
+      color: colors.textMuted,
+    );
+    final head = ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 44),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: 4 * _phoneToolZoom,
+          vertical: 6 * _phoneToolZoom,
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox.square(
+              dimension: 12 * 1.6,
+              child: Center(child: WorkMark(end: end)),
+            ),
+            const SizedBox(width: 8 * _phoneToolZoom),
+            // The mock's agent row: the name, then the task muted.
+            Text(
+              agent,
+              maxLines: 1,
+              style: style.copyWith(
+                color: end == null ? colors.textPrimary : colors.textSecondary,
+              ),
+            ),
+            if (shownTask.isNotEmpty) ...[
+              const SizedBox(width: 9 * _phoneToolZoom),
+              Expanded(
+                child: Text(
+                  shownTask,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style,
+                ),
+              ),
+            ] else
+              const Spacer(),
+            if (failed)
+              Padding(
+                padding: const EdgeInsets.only(left: 8, right: 4),
+                child: Text(
+                  'Failed',
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 11,
+                    height: 12 * 1.6 / 11,
+                  ),
+                ),
+              ),
+            if (open != null) ...[
+              const SizedBox(width: 8 * _phoneToolZoom),
+              DefaultTextStyle.merge(
+                style: TextStyle(color: colors.textMuted),
+                child: const WebIcon.sidebarRight(size: 13 * _phoneToolZoom),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+    final note = failed && open == null ? "This agent didn't start." : null;
+    // One summary for the reader: "Atlas, Check the sources, Failed".
+    return Semantics(
+      container: true,
+      button: open != null,
+      onTap: open,
+      excludeSemantics: true,
+      label: [
+        agent,
+        if (shownTask.isNotEmpty) shownTask,
+        switch (end) {
+          null => 'Running',
+          WorkEnd.done => 'Done',
+          WorkEnd.failed => 'Failed',
+          WorkEnd.stopped => 'Stopped',
+        },
+        ?note,
+      ].join(', '),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5 * _phoneToolZoom),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (open == null) head else _ToolButton(onTap: open, child: head),
+            if (note != null)
+              Padding(
+                padding: const EdgeInsets.only(
+                  left: 28 * _phoneToolZoom,
+                  bottom: 6 * _phoneToolZoom,
+                ),
+                child: Text(
+                  note,
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: 12 * _phoneToolZoom,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 bool _failed(ToolState state) =>
@@ -615,14 +712,45 @@ bool _failed(ToolState state) =>
     state == ToolState.cancelled ||
     state == ToolState.unknown;
 
-String _statusLabel(ToolState state) => switch (state) {
-  ToolState.running => 'Running',
-  ToolState.succeeded => 'Done',
-  ToolState.failed => 'Failed',
-  ToolState.interrupted => 'Interrupted',
-  ToolState.cancelled => 'Cancelled',
-  ToolState.unknown => 'Unknown',
+String _jobLabel(PhoneJobState state) => switch (state) {
+  PhoneJobState.running => 'Running',
+  PhoneJobState.done => 'Done',
+  PhoneJobState.failed => 'Failed',
+  PhoneJobState.stopped => 'Stopped',
 };
+
+/// The one word a call that didn't finish gets.
+String _problemLabel(ToolState state) => switch (state) {
+  ToolState.interrupted || ToolState.cancelled => 'Stopped',
+  _ => 'Failed',
+};
+
+/// The mock's tool heading: what happened, in the past tense once done.
+String _heading(
+  String? kind,
+  ToolState state,
+  String title,
+  List<DiffFile> files,
+) {
+  final done = state == ToolState.succeeded;
+  final running = state == ToolState.running;
+  return switch (kind) {
+    'command' => done ? 'Ran' : running ? 'Running' : 'Run',
+    'read' => running ? 'Reading' : 'Read',
+    'edit' => done ? 'Edited' : running ? 'Editing' : 'Edit',
+    'write' =>
+      running
+          ? 'Writing'
+          : !done
+          ? 'Write'
+          : files.isNotEmpty && files.every((file) => file.lines.every((line) => line.kind == 'add'))
+          ? 'Created'
+          : 'Edited',
+    'fetch' => running ? 'Fetching' : 'Fetched',
+    'search' => 'Search',
+    _ => title,
+  };
+}
 
 Widget _kindIcon(String? kind) {
   if (kind == 'edit' || kind == 'write') {
@@ -635,22 +763,6 @@ Widget _kindIcon(String? kind) {
     return const WebIcon.toolSearch(size: 14 * _phoneToolZoom);
   }
   return const WebIcon.toolRead(size: 14 * _phoneToolZoom);
-}
-
-// The bridge includes the complete captured presentation in the details field.
-Map<String, dynamic>? _presentation(String details) {
-  const marker = 'Raw presentation:\n';
-  final start = details.lastIndexOf(marker);
-  if (start < 0) return null;
-  final raw = details
-      .substring(start + marker.length)
-      .split('\n\nArguments:\n')
-      .first;
-  try {
-    return jsonDecode(raw) as Map<String, dynamic>;
-  } on FormatException {
-    return null;
-  }
 }
 
 /// The mock's tool-head hover, pointer and 120ms ease colour transition.
@@ -724,11 +836,35 @@ Uri? safeSourceUrl(String value) {
 
 class _ReturnedSource extends StatelessWidget {
   const _ReturnedSource({required this.source});
-  final Map source;
+  final PhoneToolSource source;
+
+  Future<void> _open(BuildContext context, Uri uri) async {
+    final route = ModalRoute.of(context);
+    try {
+      if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return;
+    } on PlatformException {
+      // The launcher can decline by returning false or throwing.
+    }
+    if (!context.mounted || route?.isCurrent == false) return;
+    await showPhoneDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text("Couldn't open the link"),
+        content: SelectableText(source.url),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    final url = source['url'] as String;
+    final url = source.url;
     final uri = safeSourceUrl(url);
     final style = TextStyle(
       color: colors.textSecondary,
@@ -742,7 +878,7 @@ class _ReturnedSource extends StatelessWidget {
     final face = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(source['title'] as String, style: style),
+        Text(source.title, style: style),
         Text(
           url,
           style: style.copyWith(
@@ -767,13 +903,7 @@ class _ReturnedSource extends StatelessWidget {
                 hoverColor: Colors.transparent,
                 highlightColor: Colors.transparent,
                 splashFactory: NoSplash.splashFactory,
-                onTap: () async {
-                  try {
-                    await launchUrl(uri, mode: LaunchMode.externalApplication);
-                  } on PlatformException {
-                    /* No extra transcript status in the mock. */
-                  }
-                },
+                onTap: () => _open(context, uri),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(
                     minHeight: 44 * _phoneToolZoom,
@@ -782,7 +912,7 @@ class _ReturnedSource extends StatelessWidget {
                 ),
               ),
             ),
-          if (source['excerpt'] case final String excerpt)
+          if (source.excerpt case final String excerpt)
             Padding(
               padding: const EdgeInsets.only(
                 top: 3 * _phoneToolZoom,

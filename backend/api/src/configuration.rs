@@ -5,7 +5,8 @@
 //! `kanto_runtime::configuration`, `runs` and `credentials` own the underlying rules.
 use dioxus::prelude::*;
 pub use kanto_contracts::configuration::*;
-#[cfg(all(test, feature = "server", feature = "native-client", unix))]
+use kanto_contracts::providers::model_rules::ModelRulesSnapshot;
+#[cfg(all(test, feature = "server", unix))]
 mod tests;
 
 #[post("/api/app/configuration/load", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
@@ -46,6 +47,100 @@ pub async fn save_configuration(
         unreachable!("generated transport")
     }
 }
+#[post("/api/app/configuration/agents/delete-preview", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn preview_agent_deletion(id: String) -> Result<AgentDeletion, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = authorized(principal.user_id()).await?;
+        kanto_runtime::configuration::service::preview_agent_deletion(
+            &store.database,
+            &principal,
+            &id,
+        )
+        .await
+        .map_err(public_error)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = id;
+        unreachable!("generated transport")
+    }
+}
+
+#[post("/api/app/configuration/agents/delete", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn delete_agent(request: DeleteAgent) -> Result<DeletedAgent, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let resources = crate::resources::current().map_err(public_error)?;
+        authorized(caller.principal().user_id()).await?;
+        kanto_runtime::configuration::service::delete_agent(&resources, &caller, request)
+            .await
+            .map_err(public_error)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = request;
+        unreachable!("generated transport")
+    }
+}
+
+/// Read only the model rules and their edit revision.
+#[post("/api/app/model-rules/load", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn load_model_rules() -> Result<ModelRulesSnapshot, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = authorized(principal.user_id()).await?;
+        let configuration =
+            kanto_runtime::configuration::service::load(&store.database, &principal)
+                .await
+                .map_err(public_error)?;
+        Ok(ModelRulesSnapshot {
+            revision: configuration.revision,
+            rules: configuration.preferences.model_rules,
+        })
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("generated transport")
+}
+
+/// Replace the sparse rules at the observed revision. Omitted fields inherit.
+#[post("/api/app/model-rules/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn save_model_rules(
+    snapshot: ModelRulesSnapshot,
+) -> Result<ModelRulesSnapshot, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        use kanto_runtime::configuration::service;
+        let resources = crate::resources::current().map_err(public_error)?;
+        if caller.principal() != &*principal || !caller.runtime_matches(&resources) {
+            return Err(original_error(
+                403,
+                "This request is for a different machine.",
+            ));
+        }
+        caller.verify().await.map_err(public_error)?;
+        let mut configuration = service::load(&resources.store.database, &principal)
+            .await
+            .map_err(public_error)?;
+        if configuration.revision != snapshot.revision {
+            return Err(public_error(service::Failure::Conflict.into()));
+        }
+        configuration.preferences.model_rules = snapshot.rules;
+        let saved = service::save_verified(&resources, &caller, configuration)
+            .await
+            .map_err(public_error)?;
+        Ok(ModelRulesSnapshot {
+            revision: saved.revision,
+            rules: saved.preferences.model_rules,
+        })
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = snapshot;
+        unreachable!("generated transport")
+    }
+}
+
 /// Frontends submit once, then read only this original reference after ACK loss.
 #[post("/api/app/configuration/operations/submit", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>, state: dioxus::server::axum::Extension<crate::auth::http::HttpState>)]
 pub async fn submit_configuration_operation(
@@ -160,10 +255,18 @@ fn public_error(error: anyhow::Error) -> ServerFnError {
                 409,
                 "Settings changed on the machine. Reload and check your edits.",
             ),
-            Some(kanto_runtime::configuration::service::Failure::Invalid) => (
-                400,
-                "Configuration is invalid or exceeds its supported bounds.",
-            ),
+            Some(kanto_runtime::configuration::service::Failure::Invalid) => {
+                return original_error(
+                    400,
+                    "Configuration is invalid or exceeds its supported bounds.",
+                );
+            }
+            Some(kanto_runtime::configuration::service::Failure::AgentMissing) => {
+                (404, "Agent not found.")
+            }
+            Some(kanto_runtime::configuration::service::Failure::NoAgentSuccessor) => {
+                (409, "No other main agent can take over.")
+            }
             None => (503, "Couldn't confirm the settings change."),
         };
     ServerFnError::ServerError {

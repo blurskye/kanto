@@ -52,7 +52,20 @@ impl Root {
         record: &Path,
         bytes: &[u8],
         limit: usize,
+        previous_limit: Option<usize>,
         ops: &impl Operations,
+    ) -> Result<DurableWrite, WriteFailure> {
+        self.write_checked(record, bytes, limit, previous_limit, ops, |_| Ok(()))
+    }
+
+    pub(super) fn write_checked(
+        &self,
+        record: &Path,
+        bytes: &[u8],
+        limit: usize,
+        previous_limit: Option<usize>,
+        ops: &impl Operations,
+        check_bytes: impl Fn(&[u8]) -> Result<(), RecordError>,
     ) -> Result<DurableWrite, WriteFailure> {
         let names = record_names(record, limit).map_err(WriteFailure::before)?;
         if bytes.len() > limit {
@@ -68,9 +81,10 @@ impl Root {
             .ok_or_else(|| WriteFailure::before(RecordError::Changed))?;
         let directory = chain.last().expect("private root");
         let name = names.last().expect("record name");
-        // Destination is opened NOFOLLOW first, then descriptor-validated and
-        // bounded. Never overwrite an invalid existing OS record or oversized bytes.
-        let previous = destination(directory, name, limit).map_err(WriteFailure::before)?;
+        // Even an explicit reset must first open the destination NOFOLLOW
+        // and validate its descriptor. Ordinary saves also bound the old bytes.
+        let previous = destination(directory, name, previous_limit, &check_bytes)
+            .map_err(WriteFailure::before)?;
         let (temporary, mut file) = temporary(directory).map_err(WriteFailure::before)?;
         let identity = match Identity::of(&file) {
             Ok(identity) => identity,
@@ -88,7 +102,7 @@ impl Root {
             ops.sync_file(&file)?;
             // Validate the same held-name identity again before publication. This
             // is not metadata-then-open: both captures start with NOFOLLOW opens.
-            if destination(directory, name, limit)? != previous {
+            if destination(directory, name, previous_limit, &check_bytes)? != previous {
                 return Err(RecordError::Changed);
             }
             if !owns_temporary(directory, &temporary, &file)? {
@@ -97,40 +111,21 @@ impl Root {
             Ok(())
         })();
         if let Err(cause) = preparation {
-            let cleanup = if owns_temporary(directory, &temporary, &file).unwrap_or(false)
-                && ops.unlink(directory, &temporary).is_ok()
-            {
-                if ops.sync_directory(directory).is_ok() {
-                    Cleanup::Removed
-                } else {
-                    Cleanup::RemovalDurabilityUnknown
-                }
-            } else {
-                Cleanup::TemporaryRetained
-            };
             return Err(WriteFailure {
-                cleanup,
+                cleanup: cleanup_temporary(directory, &temporary, &file, ops)
+                    .unwrap_or(Cleanup::TemporaryRetained),
                 ..WriteFailure::before(cause)
             });
         }
         if let Err(cause) = ops.rename(directory, &temporary, name) {
             // A local rename that left both names unchanged did not publish.
-            if destination(directory, name, limit).ok() == Some(previous)
-                && owns_temporary(directory, &temporary, &file).unwrap_or(false)
-            {
-                let cleanup = if ops.unlink(directory, &temporary).is_ok() {
-                    if ops.sync_directory(directory).is_ok() {
-                        Cleanup::Removed
-                    } else {
-                        Cleanup::RemovalDurabilityUnknown
-                    }
-                } else {
-                    Cleanup::TemporaryRetained
-                };
-                return Err(WriteFailure {
-                    cleanup,
-                    ..WriteFailure::before(cause)
-                });
+            if destination(directory, name, previous_limit, &check_bytes).ok() == Some(previous) {
+                if let Some(cleanup) = cleanup_temporary(directory, &temporary, &file, ops) {
+                    return Err(WriteFailure {
+                        cleanup,
+                        ..WriteFailure::before(cause)
+                    });
+                }
             }
             state.uncertain.insert(record.to_owned(), identity);
             return Err(WriteFailure::after(cause));
@@ -138,9 +133,7 @@ impl Root {
         state.uncertain.insert(record.to_owned(), identity);
         // Keep the latch even if an ancestor (not the immediate dir) is the sync
         // that fails. Reconcile never performs another rename.
-        ops.sync_directory(directory)
-            .and_then(|()| state.sync_chain(&chain))
-            .map_err(WriteFailure::after)?;
+        state.sync_chain(&chain, ops).map_err(WriteFailure::after)?;
         state.uncertain.remove(record);
         state.created_parents.clear();
         Ok(DurableWrite { _private: () })
@@ -149,14 +142,17 @@ impl Root {
 fn destination(
     directory: &Directory,
     name: &OsStr,
-    limit: usize,
+    limit: Option<usize>,
+    check_bytes: &impl Fn(&[u8]) -> Result<(), RecordError>,
 ) -> Result<Option<Identity>, RecordError> {
     match directory.open_record(name)? {
         None => Ok(None),
         Some(file) => {
             let identity = Identity::of(&file)?;
-            // Bounded read also rejects growth beyond the bound; bytes aren't logged.
-            read_file(file, limit)?;
+            if let Some(limit) = limit {
+                // Bounded read also rejects growth beyond the bound.
+                check_bytes(&read_file(file, limit)?)?;
+            }
             Ok(Some(identity))
         }
     }
@@ -184,6 +180,25 @@ fn temporary(directory: &Directory) -> Result<(std::ffi::OsString, File), Record
     }
     Err(RecordError::CustodyUnavailable)
 }
+// None means the name no longer proves that a failed rename left the temp in place.
+fn cleanup_temporary(
+    directory: &Directory,
+    name: &OsStr,
+    file: &File,
+    ops: &impl Operations,
+) -> Option<Cleanup> {
+    if !owns_temporary(directory, name, file).unwrap_or(false) {
+        return None;
+    }
+    Some(if ops.unlink(directory, name).is_err() {
+        Cleanup::TemporaryRetained
+    } else if ops.sync_directory(directory).is_err() {
+        Cleanup::RemovalDurabilityUnknown
+    } else {
+        Cleanup::Removed
+    })
+}
+
 fn owns_temporary(directory: &Directory, name: &OsStr, file: &File) -> Result<bool, RecordError> {
     let held = file.metadata().map_err(RecordError::io)?;
     let named =

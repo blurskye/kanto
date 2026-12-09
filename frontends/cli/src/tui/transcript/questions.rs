@@ -1,6 +1,6 @@
 //! Pending question forms and their compact transcript rows.
 use super::*;
-use crate::tui::{editor::Editor, questions::QuestionAction};
+use crate::tui::{editor::Editor, projection::QuestionViewport, questions::QuestionAction};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use kanto_contracts::runs::questions::{
     AnswerQuestion, DismissQuestion, PendingQuestion, Question, QuestionKind, QuestionStatus,
@@ -16,6 +16,9 @@ pub(super) struct QuestionInput {
     other: Vec<Editor>,
     current: usize,
     option: usize,
+    scroll: usize,
+    page_rows: usize,
+    max_scroll: usize,
     editing_other: bool,
     submitting: bool,
     hold_until: Option<Instant>,
@@ -38,6 +41,9 @@ impl QuestionInput {
             other: vec![Editor::default(); question.questions.len()],
             current: 0,
             option: 0,
+            scroll: 0,
+            page_rows: 1,
+            max_scroll: 0,
             editing_other: question.questions.first().is_some_and(types_text),
             submitting: false,
             hold_until: None,
@@ -47,14 +53,36 @@ impl QuestionInput {
     fn go_to(&mut self, question: &PendingQuestion, index: usize) {
         self.current = index;
         self.option = 0;
+        self.scroll = 0;
+        self.max_scroll = 0;
         self.editing_other = types_text(&question.questions[index])
             || (has_other(&question.questions[index]) && !self.other[index].is_empty());
     }
     fn choose(&mut self, question: &PendingQuestion) {
+        let item = &question.questions[self.current];
+        if self.option >= item.options.len() {
+            return;
+        }
+        if item.multi_select
+            || self.draft.selected[self.current].as_slice() != [self.option]
+            || !self.draft.other[self.current].is_empty()
+        {
+            self.error = None;
+        }
         self.other[self.current].clear();
         self.draft
             .choose(&question.questions, self.current, self.option);
     }
+
+    fn update_text_answer(&mut self) {
+        let text = self.other[self.current].text();
+        let answer = &mut self.draft.other[self.current];
+        if answer.as_str() != text {
+            self.error = None;
+            *answer = text.into();
+        }
+    }
+
     fn event(
         &mut self,
         question: &PendingQuestion,
@@ -62,21 +90,18 @@ impl QuestionInput {
     ) -> (bool, Option<AnswerQuestion>) {
         if let Event::Paste(text) = event {
             if self.editing_other && !self.submitting {
-                self.error = None;
                 self.other[self.current].insert(text);
-                self.draft.other[self.current] = self.other[self.current].text().into();
+                self.update_text_answer();
             }
             return (true, None);
         }
         let Event::Key(key) = event else {
             return (false, None);
         };
-        if matches!(
-            key.code,
-            KeyCode::PageUp | KeyCode::PageDown | KeyCode::F(_)
-        ) || key
-            .modifiers
-            .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
+        if matches!(key.code, KeyCode::F(_))
+            || key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SUPER)
             || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code != KeyCode::Char('z'))
         {
             return (false, None);
@@ -88,7 +113,6 @@ impl QuestionInput {
         {
             return (true, None);
         }
-        self.error = None;
         let item = &question.questions[self.current];
         let count = question.questions.len();
         let advance = match key.code {
@@ -135,7 +159,7 @@ impl QuestionInput {
                     KeyCode::Delete => editor.delete(),
                     _ => {}
                 }
-                self.draft.other[self.current] = editor.text().into();
+                self.update_text_answer();
                 false
             }
             KeyCode::Up | KeyCode::Down if !item.options.is_empty() => {
@@ -150,6 +174,7 @@ impl QuestionInput {
             KeyCode::Char(' ') if item.kind == QuestionKind::Checkbox => {
                 let checked = self.draft.is_checked(self.current);
                 self.draft.set_checked(self.current, !checked);
+                self.error = None;
                 false
             }
             KeyCode::Char(' ') => {
@@ -172,6 +197,7 @@ impl QuestionInput {
             _ => false,
         };
         if advance {
+            self.error = None;
             if item.kind == QuestionKind::Choice
                 && self.option == item.options.len()
                 && !self.editing_other
@@ -206,9 +232,21 @@ impl Transcript {
     }
     fn questions(&self) -> impl Iterator<Item = (BlockId, &PendingQuestion)> {
         self.blocks.iter().filter_map(|block| {
-            let question = block.tool.as_ref()?.presentation().question.as_ref()?;
-            Some((block.id, question))
+            let run = self.run.as_ref()?;
+            let tool = block.tool.as_ref()?;
+            let question = tool.presentation().question.as_ref()?;
+            (question.chat_id == run.chat_id
+                && question.chat_id == block.chat_id
+                && question.run_id == run.run_id
+                && block.run_id.as_ref().is_none_or(|id| id == &run.run_id)
+                && !tool.call_id.is_empty()
+                && question.tool_call_id == tool.call_id)
+                .then_some((block.id, question))
         })
+    }
+
+    pub(in crate::tui) fn question_hold_until(&self) -> Option<Instant> {
+        self.question_input.as_ref()?.hold_until
     }
 
     pub(super) fn observe_question(&mut self, question: &PendingQuestion) {
@@ -239,11 +277,8 @@ impl Transcript {
                 .as_ref()?
                 .heading()
         };
-        if let Some(input) = self
-            .question_input
-            .as_ref()
-            .filter(|input| input.hold_until.is_some_and(|until| until > now))
-        {
+        if self.question_hold_until().is_some_and(|until| until > now) {
+            let input = self.question_input.as_ref().unwrap();
             if let Some((block, question)) = self.questions().find(|(_, q)| q.id == input.id) {
                 return Band::new(question, title(block), Some(input), true);
             }
@@ -266,7 +301,7 @@ impl Transcript {
         // These events belong to global navigation, not the field.
         if !matches!(event, Event::Key(_) | Event::Paste(_))
             || matches!(event, Event::Key(key) if
-                 matches!(key.code, KeyCode::F(_) | KeyCode::PageUp | KeyCode::PageDown)
+                 matches!(key.code, KeyCode::F(_))
                  || key.modifiers.contains(KeyModifiers::SUPER)
                  || (key.modifiers.contains(KeyModifiers::ALT) && key.code != KeyCode::Enter)
                  || (key.modifiers.contains(KeyModifiers::CONTROL)
@@ -274,7 +309,26 @@ impl Transcript {
         {
             return (false, None);
         }
-        if band.held {
+        let held = band.held;
+        if let Event::Key(key) = event {
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+                let scrollable = self
+                    .question_input
+                    .as_ref()
+                    .is_some_and(|input| input.id == band.id && input.max_scroll > 0);
+                if held || !scrollable {
+                    return (false, None);
+                }
+                let input = self.question_input.as_mut().unwrap();
+                input.scroll = if key.code == KeyCode::PageUp {
+                    input.scroll.saturating_sub(input.page_rows)
+                } else {
+                    (input.scroll + input.page_rows).min(input.max_scroll)
+                };
+                return (true, None);
+            }
+        }
+        if held {
             return (true, None);
         }
         let question = self.pending_question().unwrap().1.clone();
@@ -303,6 +357,27 @@ impl Transcript {
         (true, answer.map(QuestionAction::Answer))
     }
 
+    pub(in crate::tui) fn question_painted(&mut self, view: Option<QuestionViewport>) {
+        if view.is_some_and(|view| view.max_scroll > 0) {
+            if let Some((_, question)) = self.pending_question() {
+                if self
+                    .question_input
+                    .as_ref()
+                    .is_none_or(|input| input.id != question.id)
+                {
+                    self.question_input = Some(QuestionInput::new(question));
+                }
+            }
+        }
+        if let Some(input) = &mut self.question_input {
+            input.max_scroll = view.map_or(0, |view| view.max_scroll);
+            if let Some(view) = view {
+                input.scroll = view.scroll;
+                input.page_rows = view.page_rows.max(1);
+            }
+        }
+    }
+
     pub(crate) fn question_submitting(
         &mut self,
         id: &str,
@@ -321,7 +396,11 @@ impl Transcript {
 
     pub(crate) fn question_answered(&mut self, question: &PendingQuestion) -> anyhow::Result<()> {
         let Some((block, _)) = self.questions().find(|(_, current)| {
-            current.id == question.id && current.status == QuestionStatus::Pending
+            current.id == question.id
+                && current.run_id == question.run_id
+                && current.chat_id == question.chat_id
+                && current.tool_call_id == question.tool_call_id
+                && current.status == QuestionStatus::Pending
         }) else {
             return Ok(());
         };
@@ -337,11 +416,13 @@ impl Transcript {
 }
 
 pub(crate) struct Band<'a> {
+    id: &'a str,
     pub item: &'a Question,
     pub title: Option<&'a str>,
     pub step: usize,
     pub count: usize,
     pub option: usize,
+    pub scroll: usize,
     pub selected: &'a [usize],
     pub checked: bool,
     pub answer: Option<Option<&'a Editor>>,
@@ -360,11 +441,13 @@ impl<'a> Band<'a> {
         let item = question.questions.get(step)?;
         let typing = input.map_or_else(|| types_text(item), |input| input.editing_other);
         Some(Self {
+            id: &question.id,
             item,
             title,
             step,
             count: question.questions.len(),
             option: input.map_or(0, |input| input.option),
+            scroll: input.map_or(0, |input| input.scroll),
             selected: input.map_or(&[], |input| input.draft.selected[step].as_slice()),
             checked: input.is_some_and(|input| input.draft.is_checked(step)),
             answer: typing.then(|| input.map(|input| &input.other[step])),

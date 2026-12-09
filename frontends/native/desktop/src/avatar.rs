@@ -17,16 +17,19 @@ use crate::theme::{px, Theme};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use gpui::{
     canvas, div, fill, hsla, img, point, prelude::*, size, App, Bounds, BoxShadow, Context,
-    Corners, DispatchPhase, ElementId, Entity, HitboxBehavior, Image, ImageFormat, MouseExitEvent,
-    MouseMoveEvent, ObjectFit, Pixels, Point, RenderImage, Task, Window,
+    Corners, DispatchPhase, ElementId, Entity, HitboxBehavior, MouseExitEvent, MouseMoveEvent,
+    ObjectFit, Pixels, Point, RenderImage, Task, Window,
 };
 use kanto_contracts::bots::Bot;
 use kanto_frontend_shared::presentation::bot_face::{aim, bot_face, idle_glance};
 use pose::{Tween, Wander, DRIFT, TURN, WIDEN};
-use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    io::Cursor,
+    rc::Rc,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
 
 /// The seed a bot's face is drawn from: its saved look, else its id, else its name, as the
 /// web's `BotAvatar` picks it.
@@ -50,7 +53,7 @@ impl Look {
     pub fn of(bot: &Bot) -> Self {
         Self {
             seed: seed(bot).to_owned(),
-            picture: Some(bot.icon.clone()).filter(|icon| kanto_contracts::avatars::raster(icon)),
+            picture: (!bot.icon.is_empty()).then(|| bot.icon.clone()),
         }
     }
 
@@ -153,6 +156,7 @@ pub struct Avatar {
     look: Look,
     size: f32,
     working: bool,
+    badge: bool,
     attention: bool,
     host: Option<Host>,
     theme: Theme,
@@ -166,6 +170,7 @@ pub fn avatar(key: impl Into<ElementId>, look: Look, size: f32, theme: Theme) ->
         look,
         size,
         working: false,
+        badge: true,
         attention: false,
         host: None,
         theme,
@@ -176,6 +181,13 @@ impl Avatar {
     /// The bot is running: one busy glance and a typing badge.
     pub fn working(mut self, working: bool) -> Self {
         self.working = working;
+        self
+    }
+
+    /// Whether a working face wears the typing badge. A row that already says "Running" leaves
+    /// it off (the mock's `badge={false}`).
+    pub fn badge(mut self, badge: bool) -> Self {
+        self.badge = badge;
         self
     }
 
@@ -196,7 +208,7 @@ impl Avatar {
 struct Leaving {
     look: String,
     since: Instant,
-    shown: Option<Arc<RenderImage>>,
+    shown: Option<Weak<RenderImage>>,
 }
 
 /// One avatar's motion between frames.
@@ -215,10 +227,10 @@ struct State {
     widen: Tween<1>,
     /// The wake-up for the next glance or blink, and when it fires.
     wake: Option<(Instant, Task<()>)>,
-    /// The body raster this face last drew.
-    shown: Option<Arc<RenderImage>>,
+    /// The body raster this face last drew, if it is still cached.
+    shown: Option<Weak<RenderImage>>,
     /// The decoded picture, and the data URL it came from.
-    picture: Option<(String, Option<Arc<Image>>)>,
+    picture: Picture,
 }
 
 /// What the avatar's parts read from its driver each frame.
@@ -236,6 +248,7 @@ struct Input<'a> {
     attention: bool,
     /// Reduced motion, or a picture: no glances, gaze or blinks.
     still: bool,
+    animate_dots: bool,
 }
 
 impl State {
@@ -252,7 +265,7 @@ impl State {
             widen: Tween::new([1.], now),
             wake: None,
             shown: None,
-            picture: None,
+            picture: Picture::default(),
         }
     }
 
@@ -263,10 +276,7 @@ impl State {
             let old = std::mem::replace(&mut self.look, look.to_owned());
             let shown = self.shown.take();
             self.wander.restart();
-            if still {
-                self.leaving = None;
-                self.entered = None;
-            } else {
+            if !still {
                 self.leaving = Some(Leaving {
                     look: old,
                     since: now,
@@ -275,16 +285,18 @@ impl State {
                 self.entered = Some(now);
             }
         }
-        if self
-            .leaving
-            .as_ref()
-            .is_some_and(|leaving| now.duration_since(leaving.since) >= pose::LEAVE)
+        if still
+            || self
+                .leaving
+                .as_ref()
+                .is_some_and(|leaving| now.duration_since(leaving.since) >= pose::LEAVE)
         {
             self.leaving = None;
         }
-        if self
-            .entered
-            .is_some_and(|since| now.duration_since(since) >= pose::ENTER)
+        if still
+            || self
+                .entered
+                .is_some_and(|since| now.duration_since(since) >= pose::ENTER)
         {
             self.entered = None;
         }
@@ -366,7 +378,7 @@ impl State {
             || self.lean.moving(now)
             || self.widen.moving(now)
             || until_blink == Some(0.)
-            || (input.working && !input.still)
+            || input.animate_dots
             || self.leaving.is_some()
             || self.entered.is_some();
 
@@ -404,28 +416,70 @@ impl State {
         };
         (Frame { pose, dots }, moving)
     }
+}
 
-    /// The picture for a data URL, decoded once.
-    fn picture(&mut self, source: &str) -> Option<Arc<Image>> {
-        if self.picture.as_ref().is_none_or(|(seen, _)| seen != source) {
-            self.picture = Some((source.to_owned(), decode(source)));
+/// The image for a validated data URL, decoded once per source.
+#[derive(Default)]
+struct Picture(Option<(String, Option<Arc<RenderImage>>)>);
+
+impl Picture {
+    fn image(&mut self, source: &str) -> Option<Arc<RenderImage>> {
+        if self.0.as_ref().is_none_or(|(seen, _)| seen != source) {
+            self.0 = Some((source.to_owned(), decode(source)));
         }
-        self.picture.as_ref().and_then(|(_, image)| image.clone())
+        self.0.as_ref().and_then(|(_, image)| image.clone())
     }
 }
 
-/// A bounded raster data URL as an image.
-fn decode(source: &str) -> Option<Arc<Image>> {
+/// Decode pixels before choosing a picture over the generated face.
+fn decode(source: &str) -> Option<Arc<RenderImage>> {
+    use image::{ImageFormat, ImageReader, Limits};
+    use kanto_contracts::avatars::{self, EDGE};
+
+    if !avatars::raster(source) {
+        return None;
+    }
     let (header, data) = source.split_once(',')?;
     let format = match header {
         "data:image/png;base64" => ImageFormat::Png,
         "data:image/jpeg;base64" => ImageFormat::Jpeg,
         _ => return None,
     };
-    Some(Arc::new(Image::from_bytes(
-        format,
-        STANDARD.decode(data).ok()?,
-    )))
+    let bytes = STANDARD.decode(data).ok()?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(EDGE);
+    limits.max_image_height = Some(EDGE);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    let mut pixels = reader.decode().ok()?.into_rgba8();
+    if pixels.width() == 0 || pixels.height() == 0 {
+        return None;
+    }
+    // GPUI's atlas expects BGRA.
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+/// GPUI can replay a scene without painting again. Its element state follows the scene,
+/// including reused views, so keep the raster there until no scene needs its tile.
+fn keep_image_for_scene(
+    image: &Arc<RenderImage>,
+    window: &mut Window,
+    cx: &mut App,
+    sweep: fn(&mut App),
+) {
+    let key = ElementId::named_usize("avatar-image", image.id.0);
+    window.use_keyed_state(key, cx, |_, cx| {
+        cx.on_release(move |pin: &mut Option<Arc<RenderImage>>, cx| {
+            drop(pin.take());
+            sweep(cx);
+        })
+        .detach();
+        Some(image.clone())
+    });
 }
 
 impl RenderOnce for Avatar {
@@ -436,6 +490,7 @@ impl RenderOnce for Avatar {
             look,
             size,
             working,
+            badge: with_badge,
             attention,
             host,
             theme,
@@ -445,7 +500,7 @@ impl RenderOnce for Avatar {
         let picture = look
             .picture
             .as_deref()
-            .and_then(|source| state.update(cx, |state, _| state.picture(source)));
+            .and_then(|source| state.update(cx, |state, _| state.picture.image(source)));
         state.update(cx, |state, _| {
             state.show(&look.seed, still || picture.is_some(), working, now)
         });
@@ -457,6 +512,7 @@ impl RenderOnce for Avatar {
         // The driver: measured each frame, it moves the face and shares the pose.
         let driver = {
             let (state, shared, seed) = (state.clone(), shared.clone(), look.seed.clone());
+            let animate_dots = working && with_badge && !still;
             let still = still || picture.is_some();
             canvas(
                 move |bounds, window, cx| {
@@ -475,6 +531,7 @@ impl RenderOnce for Avatar {
                         working,
                         attention,
                         still,
+                        animate_dots,
                     };
                     let (frame, moving) = state.update(cx, |state, cx| {
                         state.frame(&input, rect, hover, Instant::now(), cx)
@@ -533,7 +590,7 @@ impl RenderOnce for Avatar {
                 );
             }
         }
-        if working {
+        if working && with_badge {
             slot = slot.child(badge(shared, still, theme));
         }
         slot

@@ -1,19 +1,19 @@
 //! Endpoint identity custody shared by the host runtime and native peers.
 //!
 //! The on-disk form of an Iroh endpoint key is base64 URL-safe text without
-//! padding in a 0600 file. Callers own the custody root and pass the explicit
-//! path; loading never repairs, rotates or relocates a damaged identity.
+//! padding in an owner-only file on Unix. Callers own the custody root and pass
+//! the explicit path; loading never repairs, rotates or relocates a damaged identity.
 
-use std::path::Path;
+use std::{io::Read, path::Path};
 
 use base64::Engine;
 use iroh::SecretKey;
-use kanto_platform::private_file::create_private;
+use kanto_platform::private_file::{create_private, open_private};
 
 /// Read the existing endpoint key at `path`, or create one exactly there.
 ///
 /// Existing bytes and permissions are preserved without rewriting. Invalid
-/// content, wrong length and dangling links are errors, not a reason to
+/// content, wrong length, unsafe permissions and links are errors, not a reason to
 /// generate a different device identity. Creation never replaces a file: when
 /// callers race, the first key published wins and every caller returns it,
 /// unless the loser's own temporary key file could not be removed: that is
@@ -41,21 +41,33 @@ pub fn load_or_create_secret(path: &Path) -> anyhow::Result<SecretKey> {
 
 /// The key stored at `path`, or `None` when nothing is stored there yet.
 fn load_secret(path: &Path) -> anyhow::Result<Option<SecretKey>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() && !path.exists() {
-                anyhow::bail!("The stored Iroh identity links to a missing file.");
-            }
-            let encoded = std::fs::read_to_string(path)?;
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded.trim())?;
-            let bytes: [u8; 32] = bytes
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("the stored Iroh identity is invalid"))?;
-            Ok(Some(SecretKey::from_bytes(&bytes)))
+    use anyhow::Context;
+
+    let file = match open_private(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Cannot open Iroh identity {}. Restore the original key as a private file owned by you, not a link.",
+                    path.display()
+                )
+            });
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    };
+    const ENCODED_KEY_LEN: usize = 43;
+    let mut encoded = Vec::new();
+    file.take((ENCODED_KEY_LEN + 1) as u64)
+        .read_to_end(&mut encoded)?;
+    anyhow::ensure!(
+        encoded.len() == ENCODED_KEY_LEN,
+        "The stored Iroh identity has the wrong length."
+    );
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded)?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("The stored Iroh identity is invalid."))?;
+    Ok(Some(SecretKey::from_bytes(&bytes)))
 }
 
 /// URL-safe base64 without padding: the encoding used for endpoint material.
@@ -183,32 +195,51 @@ mod tests {
         let dir = scratch("broken");
         let path = dir.join("iroh-server-secret");
         for contents in ["not a key!", "AAAA"] {
-            std::fs::write(&path, contents).unwrap();
+            create_private(&path, contents.as_bytes()).unwrap();
             assert!(load_or_create_secret(&path).is_err());
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 contents,
                 "the loader must leave the damaged identity untouched"
             );
+            std::fs::remove_file(&path).unwrap();
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn existing_secret_keeps_its_bytes_and_permissions() {
-        use std::os::unix::fs::PermissionsExt;
+    fn existing_secret_must_be_private_and_is_never_rewritten() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = scratch("existing");
         let path = dir.join("iroh-server-secret");
         let key = SecretKey::generate();
         std::fs::write(&path, encode(&key.to_bytes())).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let loaded = load_or_create_secret(&path).unwrap();
-        assert_eq!(loaded.to_bytes(), key.to_bytes());
+        assert!(load_or_create_secret(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            encode(&key.to_bytes())
+        );
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640,
-            "reading an existing identity does not rewrite or chmod it"
+            "refusing an unsafe identity does not chmod it"
+        );
+        for mode in [0o400, 0o600] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                load_or_create_secret(&path).unwrap().to_bytes(),
+                key.to_bytes()
+            );
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, mode);
+        }
+        let second_name = dir.join("second-name");
+        std::fs::hard_link(&path, &second_name).unwrap();
+        assert!(load_or_create_secret(&path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(second_name).unwrap(),
+            encode(&key.to_bytes())
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -230,14 +261,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn linked_existing_secret_still_loads_its_key() {
+    fn linked_existing_secret_is_refused_without_touching_the_target() {
         let dir = scratch("linked");
         let target = dir.join("iroh-server-secret-real");
         let path = dir.join("iroh-server-secret");
         let created = load_or_create_secret(&target).unwrap();
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let loaded = load_or_create_secret(&path).unwrap();
-        assert_eq!(created.to_bytes(), loaded.to_bytes());
+        assert!(load_or_create_secret(&path).is_err());
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            encode(&created.to_bytes())
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

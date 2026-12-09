@@ -257,14 +257,40 @@ pub(crate) async fn settle_with_stop(
     goal: Option<&kanto_contracts::conversations::ChatGoal>,
     stop: Option<&RunStop>,
 ) -> anyhow::Result<bool> {
-    let message = terminal_message(status, error);
     let stop = stop.filter(|_| status == TerminalStatus::Failed);
     let user_started = stop.is_some()
         && repo::history::user_started(database, run_id)
             .await
             .unwrap_or(false);
+    let mut tx = database.write_transaction().await?;
+    if !settle_in(
+        &mut tx,
+        run_id,
+        status,
+        error,
+        goal,
+        stop.map(|stop| (stop, user_started)),
+    )
+    .await?
+    {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub(super) async fn settle_in(
+    tx: &mut Transaction<'_>,
+    run_id: &str,
+    status: TerminalStatus,
+    error: Option<&str>,
+    goal: Option<&kanto_contracts::conversations::ChatGoal>,
+    stop: Option<(&RunStop, bool)>,
+) -> anyhow::Result<bool> {
+    let message = terminal_message(status, error);
     let events = match stop {
-        Some(stop) => encode_events(&[
+        Some((stop, user_started)) => encode_events(&[
             AgentEvent::RunFailed {
                 message: if user_started {
                     stop.message().into()
@@ -278,31 +304,25 @@ pub(crate) async fn settle_with_stop(
         ])?,
         None => encode_events(&status.events(&message))?,
     };
-    let mut tx = database.write_transaction().await?;
-    let persisted = if repo::lifecycle::finish_agent_run_in_transaction(
-        &mut tx, run_id, status, error, &events, goal,
+    let transcript_error = match stop {
+        Some((stop, true)) => Some(stop.message()),
+        None if status == TerminalStatus::Failed => Some(message.as_str()),
+        _ => None,
+    };
+    if repo::lifecycle::finish_agent_run_in_transaction(
+        tx,
+        run_id,
+        status,
+        error,
+        &events,
+        goal,
+        transcript_error,
     )
     .await?
     {
-        let transcript_error = match stop {
-            Some(stop) if user_started => Some(stop.message()),
-            None if status == TerminalStatus::Failed => Some(message.as_str()),
-            _ => None,
-        };
-        if let Some(message) = transcript_error {
-            repo::lifecycle::persist_terminal_error_in(&mut tx, run_id, message).await?;
-        }
-        Some(status)
-    } else {
-        settle_cancelled_in(&mut tx, run_id, status).await?
-    };
-    let Some(persisted) = persisted else {
-        tx.rollback().await?;
-        return Ok(false);
-    };
-    crate::schedules::record_run_finished_in(&mut tx, run_id, persisted).await?;
-    tx.commit().await?;
-    Ok(true)
+        return Ok(true);
+    }
+    Ok(settle_cancelled_in(tx, run_id, status).await?.is_some())
 }
 
 /// A settlement that lost to a durable cancellation request settles as cancelled.
@@ -331,9 +351,32 @@ async fn settle_cancelled_in(
         Some(message),
         &events,
         None,
+        None,
     )
     .await?;
     Ok(won.then_some(cancelled))
+}
+
+pub(crate) async fn settle_schedule_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    status: TerminalStatus,
+) -> anyhow::Result<()> {
+    use crate::storage::db::queries::schedules;
+    use kanto_contracts::schedules::ScheduleOutcome;
+    let Some(facts) = schedules::settlement_facts_in(tx, run).await? else {
+        return Ok(());
+    };
+    let outcome = if status == TerminalStatus::Completed && !facts.error {
+        if facts.reported_no_change {
+            ScheduleOutcome::NothingChanged
+        } else {
+            ScheduleOutcome::Done
+        }
+    } else {
+        ScheduleOutcome::Failed
+    };
+    schedules::save_outcome_in(tx, &facts.id, outcome).await
 }
 
 fn terminal_message(status: TerminalStatus, error: Option<&str>) -> String {

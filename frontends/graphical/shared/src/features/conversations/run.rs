@@ -17,7 +17,7 @@ use std::time::Duration;
 use futures_timer::Delay;
 
 use kanto_contracts::{
-    conversations::sessions::ChatRuntimeSelection,
+    conversations::sessions::{ChatRuntimeSelection, DefaultRuntimeSelection},
     runs::{AgentChatIntent, AgentEvent, StartedAgentRun},
 };
 
@@ -35,11 +35,9 @@ use crate::features::conversations::state::ToolCallDisplay;
 use crate::features::live_run::LiveRun;
 use crate::models::AppState;
 
-/// Access restoration is feature-owned and captures both the source and edit
-/// token before await. It deliberately does not overwrite runtime/model pins.
-/// Conversation navigation can later reuse this exact token at its joined
-/// runtime read instead of maintaining an alternate scope preference store.
-pub(crate) fn provide_access(app: Signal<AppState>) {
+/// Load the next-send choices separately from the readable transcript.
+pub(crate) fn provide_access(mut app: Signal<AppState>) {
+    let root = try_consume_context::<crate::features::authority_retirement::RootAuthority>();
     let view = use_memo(move || {
         let state = app.read();
         (
@@ -50,49 +48,63 @@ pub(crate) fn provide_access(app: Signal<AppState>) {
             state.auth.selection_epoch.clone(),
             state.runtime.selection_epoch.clone(),
             state.chat.loading_chat,
+            state.chat.transcript_load.clone(),
+            state.chat.runtime_read_failed,
+            root.map(|root| root.epoch()),
         )
     });
     use_effect(move || {
-        let (_, chat, _, project, _, _, loading) = view();
+        let (_, chat, _, project, _, _, loading, load, failed, _) = view();
         if loading {
             return;
         }
-        let fresh = crate::features::projects::worktrees::follow_chat(app, chat, project);
-        if chat == 0 {
+        let checkout = crate::features::projects::worktrees::follow_chat(app, chat, project);
+        if chat == 0 || failed {
             return;
         }
         let source = run_view::capture(app);
         let token = access::capture_restore(app);
         source.clone().spawn(async move {
-            for attempt in 0..3 {
-                if !source.current() {
+            let current = || source.current() && app.peek().chat.transcript_load == load;
+            let result = super::history::quiet_read(current, || async {
+                source.revalidate().await?;
+                if !current() {
+                    return Err(ClientError::StaleContext);
+                }
+                source.endpoint()?.load_chat_runtime(source.chat_id).await
+            })
+            .await;
+            if !current() {
+                return;
+            }
+            let saved = match result {
+                Ok(saved) => saved,
+                Err(_) => {
+                    if app.peek().chat.runtime_unread {
+                        app.write().chat.runtime_read_failed = true;
+                    }
                     return;
                 }
-                let result = async {
-                    source.revalidate().await?;
-                    source.endpoint()?.load_chat_runtime(source.chat_id).await
-                }
-                .await;
-                match result {
-                    Ok(saved) => {
-                        access::restore(&source, token, saved.as_ref());
-                        if fresh && source.current() {
-                            crate::features::projects::worktrees::restore(
-                                app,
-                                chat,
-                                saved.as_ref(),
-                            );
-                        }
-                        return;
+            };
+            access::restore(&source, token, saved.as_ref());
+            if let Some(checkout) = &checkout {
+                crate::features::projects::worktrees::restore(&source, checkout, saved.as_ref());
+            }
+            if app.peek().chat.runtime_unread {
+                app.with_mut(|state| {
+                    if let Some(runtime) = saved {
+                        state.apply_runtime_selection(&DefaultRuntimeSelection {
+                            agent_id: runtime.agent_id,
+                            model_selection: runtime.model_selection,
+                            provider_id: runtime.provider_id,
+                            model_id: runtime.model_id,
+                            thinking_variant: runtime.thinking_variant,
+                        });
+                    } else {
+                        state.restore_empty_runtime();
                     }
-                    Err(ClientError::Offline | ClientError::Rejected(408 | 429 | 500..=599))
-                        if attempt < 2 =>
-                    {
-                        Delay::new(Duration::from_millis(250 * (attempt + 1))).await;
-                    }
-                    // Failed or stale reads leave access unready, never authorize a fallback.
-                    Err(_) => return,
-                }
+                    state.chat.runtime_unread = false;
+                });
             }
         });
     });
@@ -110,12 +122,124 @@ pub(super) fn submit_queued(app: Signal<AppState>, item: super::queue::Item) {
     submit(app, None, Some(item));
 }
 
+/// Retry on a signed-out line: the runtime sends the message it kept in this
+/// chat under a fresh identity, and the chat follows the run it starts. Still
+/// signed out: the line turns to Sign in again, no toast.
+pub(crate) fn retry_unsent(
+    mut app: Signal<AppState>,
+    message: kanto_contracts::runs::submissions::UnsentMessage,
+) {
+    let source = run_view::capture(app);
+    if source.chat_id != message.chat_id || app.peek().chat.unsent_retry.is_some() {
+        return;
+    }
+    if !source.root_current() {
+        crate::features::notice::show(app, "Reconnect before sending.");
+        return;
+    }
+    let reference = app
+        .peek()
+        .auth
+        .owner_identity()
+        .ok_or_else(String::new)
+        .and_then(|binding| {
+            crate::platform::submission_identity::new_reference(&binding.runtime_id)
+        });
+    let Ok(reference) = reference else {
+        crate::features::notice::show(app, "Couldn't send the message.");
+        return;
+    };
+    app.write().chat.unsent_retry = Some(message.message_id);
+    source.clone().spawn(async move {
+        let result = send_unsent(&source, reference, message).await;
+        let Ok(mut state) = app.try_write() else {
+            return;
+        };
+        crate::features::chat_sessions::state::end_unsent_retry(&mut state, message.message_id);
+        if let Err(ClientError::ProviderSignInRequired(refusal)) = &result {
+            crate::features::chat_sessions::state::mark_signed_out(&mut state, &refusal.account_id);
+        }
+        drop(state);
+        if !source.current() {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                set_pending_run(app, source.chat_id);
+                observe(source);
+            }
+            Err(ClientError::ProviderSignInRequired(_) | ClientError::StaleContext) => {}
+            Err(_) => crate::features::notice::show(app, "Couldn't send the message."),
+        }
+    });
+}
+
+async fn send_unsent(
+    source: &Source,
+    reference: kanto_contracts::runs::submissions::ComposerSubmissionReference,
+    message: kanto_contracts::runs::submissions::UnsentMessage,
+) -> Result<(), ClientError> {
+    use kanto_contracts::runs::submissions::ComposerSubmissionStatus;
+    source.revalidate().await?;
+    let endpoint = source.endpoint()?.clone();
+    match bounded_stop(endpoint.send_unsent_message(reference.clone(), message)).await {
+        Ok(_) => Ok(()),
+        // A lost reply: the run may have started all the same.
+        Err(ClientError::Offline) => {
+            match bounded_stop(endpoint.original_composer_status(reference)).await? {
+                ComposerSubmissionStatus::Accepted(_) => Ok(()),
+                ComposerSubmissionStatus::NotObserved => Err(ClientError::Offline),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A signed-out send the runtime kept: load its chat so the message shows
+/// with its sign-in line.
+pub(crate) fn show_unsent(
+    source: &Source,
+    message: kanto_contracts::runs::submissions::UnsentMessage,
+) {
+    let source = source.materialized_chat(message.chat_id);
+    source.clone().spawn(async move {
+        if source.current() {
+            let _ = refresh_transcript_through(&source, i64::MAX).await;
+        }
+    });
+}
+
+/// False when the send can't go out: a model missing from its account's
+/// loaded catalog opens the model picker with "Choose another model.". A
+/// signed-out account goes to the runtime, which keeps the message in its
+/// chat with "<Provider> is signed out" under it.
+fn preflight(mut app: Signal<AppState>, provider: &str, model: &str) -> bool {
+    let model_gone = {
+        let state = app.peek();
+        if matches!(
+            state.runtime.model_selection,
+            Some(kanto_contracts::providers::pools::ModelSelection::PoolAlias { .. })
+        ) {
+            return true;
+        }
+        state
+            .catalog_for(provider)
+            .is_some_and(|models| !models.iter().any(|m| m.id == model))
+    };
+    if model_gone {
+        // The composer turns this into the picker and its toast.
+        app.write().chat.model_unavailable = Some((provider.to_owned(), model.to_owned()));
+        return false;
+    }
+    true
+}
+
 fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<super::queue::Item>) {
     crate::features::chat_sessions::prepare(app);
     if app.peek().auth.owner_identity().is_some()
         && crate::features::chat_sessions::active_owner(&app.peek()).is_none()
     {
-        app.write().chat.submission_notice = Some("Open a chat to send a message.".into());
+        crate::features::notice::show(app, "Open a chat to send a message.");
         return;
     }
     let (
@@ -174,16 +298,19 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
     if queued.is_none() && command.is_none() {
         if let Some(command) = kanto_frontend_shared::commands::goal::parse(&input) {
             if !run_view::capture(app).root_current() {
-                app.write().chat.submission_notice =
-                    Some("Reconnect before changing the goal.".into());
+                crate::features::notice::show(app, "Reconnect before changing the goal.");
                 return;
             }
             crate::features::goal::apply_typed(app, command);
             return;
         }
     }
+    if app.peek().chat_agent_unavailable() {
+        crate::features::notice::show(app, "Choose another agent before sending.");
+        return;
+    }
     if !selection_ready {
-        app.write().ui.project_load_error = Some("Open the project’s folder first.".into());
+        crate::features::notice::show(app, "Open the project’s folder first.");
         return;
     }
     if queued.is_none()
@@ -192,6 +319,8 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
         return;
     }
     let clears_composer = command.is_none() && queued.is_none();
+    // A queued item carries its own files.
+    let own_files = queued.is_some();
     let attachments = queued
         .as_ref()
         .map(|item| item.files.clone())
@@ -203,13 +332,11 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
         .or(command)
         .unwrap_or(input);
     let display_prompt = submitted.clone();
-    let (prompt, mode) = match kanto_frontend_shared::commands::plan::parse(&submitted) {
-        Some(prompt) => (prompt, kanto_contracts::runs::AgentRunMode::Plan),
+    let (prompt, mode) = match kanto_contracts::plan_command::parse(&submitted) {
+        Some(prompt) => (prompt.to_owned(), kanto_contracts::runs::AgentRunMode::Plan),
         None => (submitted, kanto_contracts::runs::AgentRunMode::Build),
     };
-    if prompt.trim().is_empty()
-        && ((!clears_composer && queued.is_none()) || attachments.is_empty())
-    {
+    if prompt.trim().is_empty() && ((!clears_composer && !own_files) || attachments.is_empty()) {
         return;
     }
     let old_workspace = crate::features::workspace::Scope::capture(&app.peek());
@@ -228,7 +355,7 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
         preferred_model_id: Some(model),
         thinking_variant: Some(thinking),
         speed_variant: Some(speed),
-        attachment_ids: if clears_composer || queued.is_some() {
+        attachment_ids: if clears_composer || own_files {
             attachments
                 .iter()
                 .map(|attachment| attachment.id.clone())
@@ -248,19 +375,35 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
     // pending state. Pending/failed scope persistence denies admission here too,
     // even when a caller bypasses the composer's disabled Send button.
     if let Err(error) = access::bind_intent(app, &mut request) {
-        app.write().chat.submission_notice = Some(error);
+        crate::features::notice::show(app, error);
         return;
     }
     if crate::features::chat_sessions::pending_send::blocked(&app.peek()) {
-        app.write().chat.submission_notice = Some("Your last message is still sending.".into());
+        crate::features::notice::show(app, "Your last message is still sending.");
+        return;
+    }
+    let (preferred_provider, preferred_model) = (
+        request.preferred_provider_id.clone(),
+        request.preferred_model_id.clone(),
+    );
+    // What this client already knows stops a send before anything moves, so
+    // a send that can't go out never clears the composer, shows it sending or
+    // shifts the layout: a model that is gone. A pool picks its own route on
+    // the runtime.
+    if queued.is_none()
+        && !preflight(
+            app,
+            preferred_provider.as_deref().unwrap_or_default(),
+            preferred_model.as_deref().unwrap_or_default(),
+        )
+    {
         return;
     }
     let composer_ticket = if clears_composer {
         match crate::features::chat_sessions::shared_draft::capture_send(app) {
             Ok(ticket) => Some(ticket),
             Err(_) => {
-                app.write().chat.submission_notice =
-                    Some("Couldn't send the message. Try again.".into());
+                crate::features::notice::show(app, "Couldn't send the message.");
                 return;
             }
         }
@@ -274,7 +417,7 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
         chat_id: request.chat_id,
         project_directory_id: request.project_directory_id.clone(),
         prompt: display_prompt.clone(),
-        attachments: if clears_composer || queued.is_some() {
+        attachments: if clears_composer || own_files {
             attachments
         } else {
             Vec::new()
@@ -285,7 +428,7 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
         if let Some(ticket) = &composer_ticket {
             crate::features::chat_sessions::shared_draft::rejected_send(app, ticket);
         }
-        app.write().chat.submission_notice = Some("Reconnect before sending.".into());
+        crate::features::notice::show(app, "Reconnect before sending.");
         return;
     }
     let Some(origin_owner) = crate::features::chat_sessions::active_owner(&app.peek()) else {
@@ -306,8 +449,7 @@ fn submit(mut app: Signal<AppState>, command: Option<String>, queued: Option<sup
             if let Some(ticket) = &composer_ticket {
                 crate::features::chat_sessions::shared_draft::rejected_send(app, ticket);
             }
-            app.write().chat.submission_notice =
-                Some("Couldn't send the message. Try again.".into());
+            crate::features::notice::show(app, "Couldn't send the message.");
             return;
         }
     };
@@ -360,18 +502,15 @@ pub(crate) async fn message_sent(
         return;
     }
     let started = &admission.receipt.run;
-    if app.peek().auth.owner_identity() == send.retained.binding {
+    if send.source.root_current() && send.source.authority_current() {
         app.with_mut(|state| list_new_chat(state, started, send.pinned_project));
     }
     if !current || crate::features::chat_sessions::active_owner(&app.peek()) != Some(send.owner) {
         return;
     }
-    let mut source = send.source.clone();
     let accepted_epoch = app.peek().chat.attachment_epoch;
-    source.submitted(started.chat_id, accepted_epoch);
-    let endpoint = source.connection.endpoint.clone();
-    if reconcile_admission(
-        &source,
+    reconcile_admission(
+        &send.source,
         send.old_workspace.as_ref(),
         &send.retained,
         send.owner,
@@ -379,15 +518,8 @@ pub(crate) async fn message_sent(
         &send.project_view,
         accepted_epoch,
         started,
-        &endpoint,
     )
-    .await
-    {
-        source.admitted_project();
-    }
-    if source.current() {
-        observe(source);
-    }
+    .await;
 }
 
 async fn bounded_stop<T>(
@@ -412,7 +544,7 @@ pub(crate) fn cancel_current_run(app: Signal<AppState>) {
     }
     if crate::features::chat_sessions::pending_send::unresolved_for_chat(&app.peek(), chat_id) {
         let mut app = app;
-        app.write().chat.submission_notice = Some("Your last message is still sending.".into());
+        crate::features::notice::show(app, "Your last message is still sending.");
         return;
     }
     let source = run_view::capture(app);
@@ -433,12 +565,11 @@ pub(crate) fn cancel_current_run(app: Signal<AppState>) {
 }
 
 fn stop_feedback(mut app: Signal<AppState>, result: Result<(), ClientError>) {
-    const NOTICE: &str = "Couldn't stop the run. Try again.";
+    const NOTICE: &str = "Couldn't stop the run.";
     if result.is_err() {
-        app.write().ui.shortcut_status = Some(NOTICE.into());
-        crate::features::shortcuts::clear_shortcut_status(app);
-    } else if app.peek().ui.shortcut_status.as_deref() == Some(NOTICE) {
-        app.write().ui.shortcut_status = None;
+        crate::features::notice::show(app, NOTICE);
+    } else {
+        crate::features::notice::withdraw(app, NOTICE);
     }
 }
 
@@ -453,24 +584,21 @@ pub(crate) fn persist_empty_runtime(
         }
     });
     app.write().settings.runtime_save_pending = true;
-    app.write().settings.runtime_error = None;
     let source = run_view::capture(app);
     let receipt = crate::features::configuration::save_default(app, selection);
     spawn(async move {
         let result = receipt.await;
-        app.with_mut(|state| {
-            state.settings.runtime_save_pending = false;
-            if source.current() {
-                state.settings.runtime_error = result
-                    .is_err()
-                    .then(|| "Couldn't save the model. Try again.".into());
-            }
-        });
+        app.write().settings.runtime_save_pending = false;
+        if source.current() && result.is_err() {
+            crate::features::notice::show(app, MODEL_SAVE_FAILURE);
+        }
     });
 }
 
+const MODEL_SAVE_FAILURE: &str = "Couldn't save the model.";
+
 pub(crate) fn runtime_save_pending(app: &AppState) -> bool {
-    app.settings.runtime_save_pending || app.configuration_pending
+    app.chat.runtime_unread || app.settings.runtime_save_pending || app.configuration_pending
 }
 
 pub(crate) fn persist_runtime(mut app: Signal<AppState>) {
@@ -501,7 +629,6 @@ pub(crate) fn persist_runtime(mut app: Signal<AppState>) {
         };
         let source = run_view::capture(app);
         app.write().settings.runtime_save_pending = true;
-        app.write().settings.runtime_error = None;
         spawn(async move {
             let result = async {
                 source.revalidate().await?;
@@ -509,10 +636,8 @@ pub(crate) fn persist_runtime(mut app: Signal<AppState>) {
             }
             .await;
             app.write().settings.runtime_save_pending = false;
-            if source.current() {
-                app.write().settings.runtime_error = result
-                    .is_err()
-                    .then(|| "Couldn't save the model. Try again.".into());
+            if source.current() && result.is_err() {
+                crate::features::notice::show(app, MODEL_SAVE_FAILURE);
             }
         });
     }
@@ -529,6 +654,7 @@ pub(crate) fn resume_chat_run(app: Signal<AppState>, chat_id: i64) {
 }
 
 fn observe(mut source: Source) {
+    let attention = try_consume_context::<crate::features::attention::Live>();
     let resource =
         crate::features::chat_sessions::Key::capture(&source.app.peek(), source.chat_id as usize);
     source.clone().observe(async move {
@@ -541,14 +667,10 @@ fn observe(mut source: Source) {
                     return Err(ClientError::StaleContext);
                 }
                 let Some(run) = run else {
-                    let waiting = source
-                        .app
-                        .peek()
-                        .chat
-                        .queue
-                        .waiting_run()
-                        .map(str::to_owned);
-                    if let Some(message_id) = transcript_message_id.filter(|_| waiting.is_none()) {
+                    if reconcile_inactive_run(&source, &mut transcript_message_id).await? {
+                        return Ok(true);
+                    }
+                    if let Some(message_id) = transcript_message_id {
                         // Detect work that finished between polls without replacing
                         // unchanged history or resetting its reading position.
                         let latest = source
@@ -562,27 +684,19 @@ fn observe(mut source: Source) {
                                 },
                             )
                             .await?;
-                        if latest.entries.len() > 1
-                            || latest.entries.iter().any(|entry| {
-                                entry.message.chat_id != source.chat_id || entry.message.id <= 0
-                            })
-                        {
-                            return Err(ClientError::InvalidResponse);
-                        }
                         if !source.current() {
                             return Err(ClientError::StaleContext);
                         }
                         if latest.entries.first().map_or(0, |entry| entry.message.id) == message_id
                         {
+                            clear_pending_run(source.app, source.chat_id);
                             return Ok(true);
                         }
                     }
                     flush_live(source.app, source.live);
                     transcript_message_id =
                         Some(refresh_transcript_through(&source, i64::MAX).await?);
-                    if let Some(waiting) = waiting {
-                        reconcile_queue_ending(&source, &waiting).await?;
-                    }
+                    clear_pending_run(source.app, source.chat_id);
                     return Ok(true);
                 };
                 flush_live(source.app, source.live);
@@ -593,12 +707,16 @@ fn observe(mut source: Source) {
                 source.app.write().chat.active_run_plan =
                     run.mode == kanto_contracts::runs::AgentRunMode::Plan;
                 set_pending_run(source.app, source.chat_id);
+                if let Some(attention) = attention {
+                    attention.run_started(source.chat_id, &run.run_id);
+                }
                 read_activity_start(&source, &run.run_id);
                 let completed = consume_run(
                     &source,
                     &run.run_id,
                     run.replay_after,
                     Some(run.snapshot_sequence),
+                    attention,
                 )
                 .await?;
                 if completed {
@@ -639,35 +757,82 @@ fn observe(mut source: Source) {
     });
 }
 
-// A queued turn may finish before the new observer's first active-run read.
-// Read the exact accepted run instead of treating "no active run" as completion.
-async fn reconcile_queue_ending(source: &Source, waiting: &str) -> Result<(), ClientError> {
+// No active run does not tell us how a previously observed or queued run ended.
+async fn reconcile_inactive_run(
+    source: &Source,
+    transcript_message_id: &mut Option<i64>,
+) -> Result<bool, ClientError> {
     use kanto_contracts::runs::RunLifecycleState;
-    let result = source.endpoint()?.inspect_run(waiting).await?;
+
+    let mut app = source.app;
+    let (activity, waiting) = {
+        let state = app.peek();
+        let activity = state
+            .chat
+            .activity_run
+            .as_ref()
+            .filter(|(chat, _, _)| *chat == source.chat_id)
+            .map(|(_, id, _)| id.clone());
+        (activity, state.chat.queue.waiting_run().map(str::to_owned))
+    };
+    let Some(id) = activity.as_ref().or(waiting.as_ref()) else {
+        return Ok(false);
+    };
+    let inspection = source.endpoint()?.inspect_run(id).await?;
     if !source.current() {
         return Err(ClientError::StaleContext);
     }
-    let mut app = source.app;
-    if app.peek().chat.queue.waiting_run() != Some(waiting) {
-        return Ok(());
+    if app
+        .peek()
+        .chat
+        .activity_run
+        .as_ref()
+        .is_some_and(|(chat, run, _)| *chat != source.chat_id || run != id)
+    {
+        return Ok(true);
     }
-    match result {
-        Some(run) if run.run_id == waiting && run.chat_id == source.chat_id => {
-            if run.status.is_active() {
-                return Ok(());
-            }
-            let completed = run.status == RunLifecycleState::Completed
-                && run.latest_continuation_run_id.is_none();
-            clear_pending_run(app, source.chat_id);
-            if completed {
-                super::queue::settled(source, waiting, RunEnding::Completed);
-            } else {
-                app.write().chat.queue.pause_waiting();
-            }
+    let (ending, continued) = match inspection {
+        Some(run) if run.run_id == *id && run.chat_id == source.chat_id => {
+            let ending = match run.status {
+                RunLifecycleState::Completed => RunEnding::Completed,
+                RunLifecycleState::Cancelled => RunEnding::Cancelled,
+                RunLifecycleState::Failed => RunEnding::Failed,
+                RunLifecycleState::Interrupted => RunEnding::Interrupted,
+                _ => return Ok(true),
+            };
+            (Some(ending), run.latest_continuation_run_id.is_some())
         }
-        _ => app.write().chat.queue.pause_waiting(),
+        Some(_) => return Err(ClientError::InvalidResponse),
+        None => (None, false),
+    };
+    flush_live(app, source.live);
+    clear_pending_run(app, source.chat_id);
+    *transcript_message_id = None;
+    let Some(ending) = ending else {
+        app.with_mut(|state| {
+            crate::features::chat_sessions::state::mark_run_unavailable(state, source.chat_id, id);
+            if state.chat.queue.waiting_run() == Some(id.as_str()) {
+                state.chat.queue.pause_waiting();
+            }
+        });
+        return Ok(false);
+    };
+    record_run_ending(app, source.chat_id, ending);
+
+    // The durable ending is known even when canonical history cannot be read.
+    let refresh = refresh_transcript_through(source, i64::MAX).await;
+    if !source.current() {
+        return Err(ClientError::StaleContext);
     }
-    Ok(())
+    if app.peek().chat.queue.waiting_run() == Some(id.as_str()) {
+        if refresh.is_ok() && !continued {
+            super::queue::settled(source, id, ending);
+        } else {
+            app.write().chat.queue.pause_waiting();
+        }
+    }
+    *transcript_message_id = Some(refresh?);
+    Ok(true)
 }
 
 fn observer_retry_delay(source: &Source, result: &Result<bool, ClientError>) -> Option<Duration> {
@@ -691,10 +856,9 @@ async fn reconcile_admission(
     project_view: &crate::features::draft::Edit,
     origin_epoch: u64,
     started: &StartedAgentRun,
-    endpoint: &Result<crate::features::session::Endpoint, ClientError>,
-) -> bool {
+) {
     let Some(binding) = retained.binding.as_ref() else {
-        return false;
+        return;
     };
     let matches = |state: &AppState| {
         crate::features::chat_sessions::state::matches_admission(
@@ -707,19 +871,19 @@ async fn reconcile_admission(
         )
     };
     if !source.app.try_peek().is_ok_and(|state| matches(&state)) {
-        return false;
+        return;
     }
     let Some(old) = old else {
-        return false;
+        return;
     };
     // The handle carries no project/checkout. Read the actual assignment on the
     // captured endpoint. Its backend still enforces current session/grants.
-    let Ok(endpoint) = endpoint else {
-        return false;
-    };
     if source.revalidate_runtime().await.is_err() {
-        return false;
+        return;
     }
+    let Ok(endpoint) = source.owner_endpoint() else {
+        return;
+    };
     let Ok(page) = endpoint
         .transcript_page(
             kanto_contracts::conversations::transcript::TranscriptRequest {
@@ -731,10 +895,10 @@ async fn reconcile_admission(
         )
         .await
     else {
-        return false;
+        return;
     };
     if source.revalidate_runtime().await.is_err() {
-        return false;
+        return;
     }
     if page.entries.len() > 1
         || page
@@ -742,10 +906,10 @@ async fn reconcile_admission(
             .iter()
             .any(|row| row.message.chat_id != started.chat_id)
     {
-        return false;
+        return;
     }
     let Some(project) = page.project else {
-        return false;
+        return;
     };
     let directory = project.directory.as_ref().map(|d| d.id.clone());
     if retained
@@ -753,15 +917,15 @@ async fn reconcile_admission(
         .as_ref()
         .is_some_and(|id| Some(id) != directory.as_ref())
     {
-        return false;
+        return;
     }
     let runtime_current = source.runtime_current();
     let mut app = source.app;
     let Ok(mut state) = app.try_write() else {
-        return false;
+        return;
     };
     if !matches(&state) {
-        return false;
+        return;
     }
     // Origin mapping may reconcile an inactive pane, but no unrelated selectors
     // are changed. Newer manual pins/epochs always win over assignment replies.
@@ -781,7 +945,6 @@ async fn reconcile_admission(
     crate::features::workspace::accepted_origin(
         &mut state, old, binding, ticket, started, &project,
     );
-    current
 }
 
 /// Puts a chat created by an accepted send in the sidebar right away, whichever
@@ -810,6 +973,7 @@ async fn consume_run(
     run_id: &str,
     replay_after: i64,
     replay_through: Option<i64>,
+    attention: Option<crate::features::attention::Live>,
 ) -> Result<bool, ClientError> {
     let app = source.app;
     let chat_id = source.chat_id;
@@ -825,22 +989,18 @@ async fn consume_run(
     }
     let mut projection = Projection::new(app, chat_id);
     let mut replay = ReplayWindow::default();
-    let mut cursor = replay_after;
     let mut replaying = replay_through.is_some_and(|sequence| sequence > replay_after);
     let mut completed = false;
     while let Some(envelope) = stream.next().await? {
         if !source.current() {
             return Err(ClientError::StaleContext);
         }
-        if cursor.checked_add(1) != Some(envelope.sequence) {
-            return Err(ClientError::InvalidResponse);
-        }
-        cursor = envelope.sequence;
         if replaying {
+            let sequence = envelope.sequence;
             replay
                 .push(envelope)
                 .map_err(|_| ClientError::ResponseTooLarge)?;
-            if cursor < replay_through.unwrap_or_default() {
+            if sequence < replay_through.unwrap_or_default() {
                 continue;
             }
             let window = std::mem::take(&mut replay)
@@ -860,7 +1020,11 @@ async fn consume_run(
             continue;
         }
         remember_live_failure(app, chat_id, run_id, &envelope.event);
+        let failed = matches!(envelope.event, AgentEvent::RunFailed { .. });
         if apply_agent_event(app, source.live, chat_id, envelope.event, &mut projection) {
+            if let Some(attention) = attention.filter(|_| failed) {
+                attention.run_failed(chat_id, run_id);
+            }
             completed = true;
             break;
         }
@@ -915,17 +1079,6 @@ async fn refresh_transcript_through(
             },
         )
         .await?;
-    let context_usage = source.endpoint()?.load_chat_context_usage(chat_id).await?;
-    if messages
-        .entries
-        .iter()
-        .any(|entry| entry.message.chat_id != chat_id || entry.message.id <= 0)
-        || context_usage
-            .as_ref()
-            .is_some_and(|usage| usage.chat_id != chat_id)
-    {
-        return Err(ClientError::InvalidResponse);
-    }
     if !source.current() {
         return Err(ClientError::StaleContext);
     }
@@ -934,9 +1087,9 @@ async fn refresh_transcript_through(
         if state.chat.pending_run_chat_id == Some(chat_id) {
             state.chat.pending_run_chat_id = None;
         }
-        state.chat.context_usage = context_usage;
         crate::features::conversations::history::replace(state, messages, through_message_id);
     });
+    super::refresh_context_usage(source);
     Ok(message_id)
 }
 
@@ -1006,15 +1159,21 @@ fn record_run_ending(mut app: Signal<AppState>, chat_id: i64, ending: RunEnding)
 }
 
 fn clear_pending_run(mut app: Signal<AppState>, chat_id: i64) {
+    let state = app.peek();
+    if state.chat.selected_chat as i64 != chat_id
+        || (state.chat.pending_run_chat_id.is_none()
+            && state.chat.activity_run.is_none()
+            && state.chat.run_activity.is_none()
+            && state.chat.activity_retry.is_none())
+    {
+        return;
+    }
+    drop(state);
     app.with_mut(|state| {
-        if state.chat.pending_run_chat_id == Some(chat_id)
-            || (chat_id > 0 && state.chat.pending_run_chat_id == Some(0))
-        {
-            state.chat.pending_run_chat_id = None;
-            state.chat.activity_run = None;
-            state.chat.run_activity = None;
-            state.chat.activity_retry = None;
-        }
+        state.chat.pending_run_chat_id = None;
+        state.chat.activity_run = None;
+        state.chat.run_activity = None;
+        state.chat.activity_retry = None;
     });
 }
 
@@ -1166,12 +1325,9 @@ fn stop_failure_uses_the_toast_without_adding_a_message() {
             let before = app.peek().chat.messages.clone();
             stop_feedback(app, Err(ClientError::Rejected(500)));
             assert!(app.peek().chat.messages == before);
-            assert_eq!(
-                app.peek().ui.shortcut_status.as_deref(),
-                Some("Couldn't stop the run. Try again.")
-            );
+            assert_eq!(app.peek().ui.notice.text(), Some("Couldn't stop the run."));
             stop_feedback(app, Ok(()));
-            assert!(app.peek().ui.shortcut_status.is_none());
+            assert!(app.peek().ui.notice.text().is_none());
         });
         rsx! {}
     });
@@ -1225,6 +1381,7 @@ fn push_message(
         content,
         tool,
         persisted: false,
+        reminder_names: Vec::new(),
     });
     drop(state);
     id

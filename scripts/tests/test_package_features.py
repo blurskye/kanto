@@ -1,7 +1,11 @@
-"""Source-level package/feature regression checks, not Cargo resolution proof."""
+"""Package and installation regression checks, not Cargo resolution proof."""
+import importlib.util
+import os
 from pathlib import Path
+import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -37,7 +41,12 @@ class PackageFeaturesTest(unittest.TestCase):
         self.assertTrue({"kanto-api", "kanto-runtime", "kanto-daemon", "sqlx", "dioxus"}.isdisjoint(names(production)))
         features = document["features"]
         self.assertEqual(features["default"], [])
-        self.assertEqual(features["in-process-client"], ["dep:futures-channel"])
+        self.assertCountEqual(
+            features["in-process-client"],
+            ["dep:futures-channel", "dep:futures-util"],
+        )
+        self.assertIn("url", document["dependencies"])
+        self.assertFalse(document["dependencies"]["url"].get("optional", False))
         self.assertIn("native-client", features["local-client"])
         self.assertIn("native-files", features["local-client"])
         self.assertIn("dep:kanto-iroh-transport", features["iroh-client"])
@@ -45,19 +54,34 @@ class PackageFeaturesTest(unittest.TestCase):
         source = (ROOT / "frontends/client/src/lib.rs").read_text()
         self.assertIn('#[cfg(all(feature = "browser-client", target_arch = "wasm32"))]\npub mod browser;', source)
         self.assertIn('#[cfg(all(feature = "native-client", not(target_arch = "wasm32")))]\npub mod http;', source)
-        self.assertIn('#[cfg(all(target_os = "linux", feature = "local-client"))]\npub mod local;', source)
+        self.assertIn('#[cfg(all(any(unix, windows), feature = "local-client"))]\npub mod local;', source)
 
-    def test_ingress_removed_stale_dependencies_and_client_forwarding(self):
+    def test_ingress_client_edge_is_only_for_iroh_and_fixtures(self):
         document = manifest("backend/api")
         removed = {"fastembed", "qdrant-edge", "rusqlite", "wasmi", "rustls", "webpki-roots", "tokio-tungstenite", "futures-timer"}
         self.assertTrue(removed.isdisjoint(document["dependencies"]))
-        self.assertNotIn("kanto-client", document["dependencies"])
+        client = document["dependencies"]["kanto-client"]
+        self.assertTrue(client["optional"])
+        self.assertEqual(client["features"], ["iroh-client"])
+        # Browser machine management may connect as an Iroh client. The ordinary
+        # ingress and the empty fixture feature must not activate that edge.
+        features = document["features"]
+        self.assertNotIn("kanto-client", features)
+        self.assertIn("dep:kanto-client", features["iroh"])
+        for feature, enabled in features.items():
+            if feature != "iroh":
+                self.assertTrue(
+                    {"iroh", "dep:kanto-client"}.isdisjoint(enabled)
+                    and not any(edge.startswith(("kanto-client/", "kanto-client?/")) for edge in enabled),
+                    f"{feature} must not enable the Iroh client edge",
+                )
         self.assertNotIn("kanto-frontend-shared", document["dependencies"])
         self.assertIn("kanto-client", document["dev-dependencies"])
         self.assertIn("kanto-frontend-shared", document["dev-dependencies"])
-        self.assertEqual(document["features"]["native-client"], [])
         for retired in ("local-client", "native-files", "browser-client", "iroh-client", "wasmi"):
             self.assertNotIn(retired, document["features"])
+        # The empty fixture feature must not forward any client dependencies.
+        self.assertEqual(document["features"].get("native-client", []), [])
 
     def test_installation_has_one_real_neutral_owner(self):
         self.assertTrue((ROOT / "shared/platform/src/installation.rs").is_file())
@@ -69,7 +93,25 @@ class PackageFeaturesTest(unittest.TestCase):
         self.assertIn("pub use kanto_platform::paths::default_data_dir;", source)
         self.assertIn("installation", manifest("shared/platform")["features"])
 
-    def test_ssr_is_explicit_browser_adapter_is_not_in_process_and_mobile_is_remote_only(self):
+        # The user installer is a Linux script.
+        if os.name != "posix":
+            return
+        spec = importlib.util.spec_from_file_location(
+            "install_user_daemon", ROOT / "scripts/install-user-daemon.py"
+        )
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            home = root / "home/user"
+            home.mkdir(parents=True)
+            for xdg in ({}, {"XDG_DATA_HOME": ""}, {"XDG_DATA_HOME": "share"}):
+                env = {"HOME": f"{root}/home/./user", **xdg}
+                with patch.dict(os.environ, env, clear=True):
+                    _, _, data = installer.data_paths()
+                    self.assertEqual(str(data), str(home / ".local/share/kanto"))
+
+    def test_ssr_is_explicit_and_browser_adapter_is_not_in_process(self):
         ui = manifest("frontends/graphical/shared")
         self.assertNotIn("in-process-client", ui["dependencies"]["kanto-client"].get("features", []))
         browser = ui["target"]['cfg(target_arch = "wasm32")']["dependencies"]["kanto-client"]
@@ -79,10 +121,6 @@ class PackageFeaturesTest(unittest.TestCase):
         web = manifest("frontends/graphical/web")
         self.assertIn("kanto-ui/server", web["features"]["server"])
         self.assertNotIn("kanto-ui/iroh", web["features"]["server"])
-        mobile = manifest("frontends/graphical/mobile")
-        self.assertNotIn("kanto-daemon", names(mobile))
-        self.assertNotIn("server", mobile["features"])
-        self.assertIn("remote-client", mobile["features"]["webview"])
 
 
 if __name__ == "__main__":

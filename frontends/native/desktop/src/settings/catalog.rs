@@ -18,6 +18,7 @@ pub enum Page {
     Models,
     Agents,
     Bots,
+    Prompts,
     Connectors,
     Memory,
     Media,
@@ -29,8 +30,8 @@ pub enum Page {
     Hooks,
     EditorTerminal,
     Machines,
+    Projects,
     Secrets,
-    Network,
     Data,
 }
 
@@ -82,9 +83,9 @@ pub const GROUPS: &[Group] = &[
         label: "App",
         pages: &[
             entry(Page::General, "general", "General", icons::KIT_SETTINGS, false,
-                "your name startup machine open with access developer response stats context confirm delete device picture avatar profile password"),
+                "your name startup machine open with access response stats confirm delete"),
             entry(Page::Chat, "chat", "Chat", icons::KIT_CHAT, false,
-                "send enter paste attachments copy buttons composer bottom motion tool calls thinking reasoning codemode script transcript"),
+                "send enter paste attachments copy buttons composer motion tool calls thinking reasoning codemode script transcript"),
             entry(Page::Appearance, "appearance", "Appearance", icons::KIT_PANEL, false,
                 "theme system light dark interface scale code size font reduced motion density layout typography"),
             entry(Page::Notifications, "notifications", "Notifications", icons::KIT_BELL, false,
@@ -99,17 +100,19 @@ pub const GROUPS: &[Group] = &[
             entry(Page::Providers, "providers", "Providers", icons::KIT_PLUG, true,
                 "providers accounts add connection provider account oauth api key credentials reconnect pause resume label remove user agent endpoint memberships"),
             entry(Page::Models, "models", "Models", icons::KIT_LAYERS, true,
-                "pools models pool alias target mapping routing strategy priority weight capabilities catalog model defaults reasoning effort direct pin failover limits reset policy model overrides per model output limit temperature top p presence frequency penalty stop verbosity format schema"),
-            entry(Page::Agents, "agents", "Agents", icons::KIT_BOT, true,
+                "pools models pool slug route account catalog model defaults reasoning effort failover per model system prompt override tool style lean codemode code mode exec script guided codemode pi scripts context limit provider model"),
+            entry(Page::Agents, "agents", "Agents", icons::KIT_CPU, true,
                 "create duplicate delete avatar name instructions prompt custom delegation subagents profile harness tools limits model pool effort save discard"),
             entry(Page::Bots, "bots", "Bots", icons::KIT_MESSAGES, true,
-                "bot defaults copy worktree plain copy engine sandbox container virtual machine remote projects live copy secrets approvals"),
-            entry(Page::Memory, "memory", "Context & memory", icons::KIT_BRAIN, true,
-                "common instructions role tails cadence compaction native harness threshold context memory mode file agent pinned folder memory budget embedding inspect correct delete export index"),
+                "bot defaults engine sandbox container virtual machine remote projects live copy secrets approvals"),
+            entry(Page::Prompts, "prompts", "Prompts", icons::KIT_PROMPT, true,
+                "prompt library shared system reminder linked copy fill ins every agent bot kanto compaction instructions extensions agents.md"),
+            entry(Page::Memory, "memory", "Memory", icons::KIT_BRAIN, true,
+                "memory md folder memory agent embeddings learn recall forget"),
             entry(Page::Media, "media", "Media & voice", icons::KIT_IMAGE, true,
                 "image video transcription speech realtime pool models acquisition privacy devices voices languages native support"),
             entry(Page::Usage, "usage", "Usage", icons::KIT_CHART, true,
-                "quota usage overview accounts reports requests statistics trends tokens cost latency first token time reset benefit capacity freshness filters export"),
+                "quota usage overview accounts reports requests statistics trends tokens cost latency first token time reset benefit capacity freshness filters"),
         ],
     },
     Group {
@@ -117,27 +120,29 @@ pub const GROUPS: &[Group] = &[
         pages: &[
             entry(Page::Tools, "tools", "Tools & permissions", icons::KIT_WRENCH, true,
                 "builtin provider tools approval policy enabled granted scope path program network sandbox enforcement binding pool pinned account connect"),
-            entry(Page::Browser, "browser", "Browser", icons::TOOL_FETCH, true,
-                "web profiles agent access cookies sign-ins default add rename delete"),
             entry(Page::Extensions, "extensions", "Extensions & MCP", icons::KIT_PUZZLE, true,
                 "installed plugins instruction bundles mcp directory search add import configure enable disable permissions secrets version update uninstall discovery failures"),
             entry(Page::Skills, "skills", "Skills", icons::KIT_BOOK, true,
-                "skill SKILL.md agent skills install git url repository folder preview files global project copy move update remove on off this project both enable disable claude agents instructions"),
+                "skill SKILL.md agent skills install git url repository folder preview files personal project copy move update remove on off"),
+            entry(Page::Connectors, "connectors", "Connectors", icons::KIT_CHAT, true,
+                "discord telegram slack external service bot identity destination sender grants action access activity pause reconnect disconnect credentials"),
             entry(Page::Hooks, "hooks", "Hooks", icons::KIT_BOLT, true,
                 "event trigger scripts checks notifications scope filters action permissions timeout order failure policy activity test disabled import"),
             entry(Page::EditorTerminal, "editor-terminal", "Editor & terminal", icons::KIT_TERMINAL, true,
                 "plain manual vim editor choice command KANTO_EDITOR shell keymap language servers formatter diagnostics lifecycle"),
+            entry(Page::Browser, "browser", "Browser", icons::KIT_WINDOW, true,
+                "web agent browser access profiles cookies incognito open links search engine preview trackers recordings frame rate key presses passwords logins sign in autofill"),
         ],
     },
     Group {
         label: "Machine",
         pages: &[
             entry(Page::Machines, "machines", "Machines", icons::KIT_MONITOR, true,
-                "connected machines local hosting paired runtime picker status default pair connect disconnect rename machine draft uploads access devices current sessions paired clients grants revoke roles pool secret resource login security audit pairing phones qr ticket"),
+                "local hosting paired runtime picker status default pair connect disconnect rename machine draft uploads paired devices revoke ticket access"),
+            entry(Page::Projects, "projects", "Projects", icons::KIT_FOLDER, true,
+                "project folder path label"),
             entry(Page::Secrets, "secrets", "Secrets", icons::KIT_KEY, true,
                 "token api key password credentials metadata named secret provider connector mcp service tool hook environment add replace revoke delete expiry consumer reference write only protected"),
-            entry(Page::Network, "network", "Network", icons::KIT_NETWORK, true,
-                "network proxies egress proxy groups endpoints provider account binding bypass inheritance diagnostics transport tls trust verification"),
         ],
     },
     Group {
@@ -147,29 +152,18 @@ pub const GROUPS: &[Group] = &[
     },
 ];
 
-const SEARCH_ONLY: &[Entry] = &[entry(
-    Page::Connectors,
-    "connectors",
-    "Connectors",
-    icons::KIT_PLUG,
-    true,
-    "discord telegram slack external service bot identity destination sender grants action access activity pause reconnect disconnect credentials",
-)];
-
 impl Page {
-    /// Every page, with search-only destinations after the navigation pages.
+    /// Every page, in navigation order.
     pub fn all() -> impl Iterator<Item = Self> {
         GROUPS
             .iter()
             .flat_map(|group| group.pages.iter().map(|entry| entry.page))
-            .chain(SEARCH_ONLY.iter().map(|entry| entry.page))
     }
 
     pub fn entry(self) -> &'static Entry {
         GROUPS
             .iter()
             .flat_map(|group| group.pages)
-            .chain(SEARCH_ONLY)
             .find(|entry| entry.page == self)
             .expect("every settings page has an entry")
     }
@@ -198,11 +192,6 @@ impl Page {
         self.entry().machine
     }
 
-    /// Usage tables need more room than the reading column.
-    pub fn wide(self) -> bool {
-        self == Self::Usage
-    }
-
     /// Whether every word of the query is in the page's title or its search words.
     pub fn matches(self, query: &str) -> bool {
         let entry = self.entry();
@@ -217,7 +206,7 @@ fn words_match(query: &str, haystack: &str) -> bool {
         .all(|word| haystack.contains(&word.to_lowercase()))
 }
 
-/// A row search can find, with the page it sits on. Titles are exactly as the rows show them.
+/// Search terms that lead to a page, not separately openable rows.
 pub struct Row {
     pub title: &'static str,
     pub page: Page,
@@ -237,12 +226,10 @@ pub const ROWS: &[Row] = &[
     row("Edit files", Page::Tools, ""),
     row("Web search", Page::Tools, ""),
     row("Subagents", Page::Tools, ""),
-    row("Todo list", Page::Tools, ""),
+    row("To-dos", Page::Tools, ""),
     row("Tool rules", Page::Tools, ""),
     row("Extensions", Page::Extensions, ""),
-    row("Language tools", Page::Extensions, ""),
     row("MCP servers", Page::Extensions, "mcp"),
-    row("Global", Page::Skills, "skills every project global"),
     row(
         "Install from git URL",
         Page::Skills,
@@ -253,7 +240,6 @@ pub const ROWS: &[Row] = &[
     row("Vim keys", Page::EditorTerminal, ""),
     row("Shell", Page::EditorTerminal, ""),
     row("Language servers", Page::EditorTerminal, "lsp"),
-    row("Use the microphone", Page::Media, "mic"),
     row("Microphone", Page::Media, "mic input"),
     row("Speaker", Page::Media, "output audio"),
     row("Read replies aloud", Page::Media, ""),
@@ -264,12 +250,11 @@ pub const ROWS: &[Row] = &[
     row("Realtime voice", Page::Media, ""),
     row("Send media to the provider", Page::Media, ""),
     row("Machines", Page::Machines, "pair"),
+    row("Projects", Page::Projects, "folder path"),
     row("Paired devices", Page::Machines, "phone pair"),
     row("Profiles", Page::Browser, "add profile"),
     row("Agent profile", Page::Browser, "browser access"),
     row("Default profile", Page::Browser, "make default"),
-    row("Proxy", Page::Network, "http socks"),
-    row("Per-service proxies", Page::Network, ""),
     row("Database", Page::Data, "storage sqlite"),
     row("Files", Page::Data, ""),
     row("Saved items", Page::Data, ""),
@@ -279,7 +264,7 @@ pub const ROWS: &[Row] = &[
     row("Export", Page::Data, ""),
     row("Import", Page::Data, ""),
     row("Version", Page::Data, "update"),
-    row("Diagnostics", Page::Data, "logs debug"),
+    row("Copy diagnostics", Page::Data, "logs debug report bug"),
     row("Licenses", Page::Data, ""),
     row("Add provider", Page::Providers, ""),
     row("API key", Page::Providers, "token secret"),
@@ -287,7 +272,6 @@ pub const ROWS: &[Row] = &[
     row("Weekly limit", Page::Providers, ""),
     row("Balance", Page::Providers, ""),
     row("Filters", Page::Usage, "account model project agent result"),
-    row("Export", Page::Usage, "csv json download"),
     row("Totals", Page::Usage, ""),
     row("Breakdown", Page::Usage, ""),
     row("Activity", Page::Usage, ""),
@@ -296,17 +280,11 @@ pub const ROWS: &[Row] = &[
     row("Lint after edits", Page::Hooks, ""),
     row("Run tests before finishing", Page::Hooks, ""),
     row("Message me when a run ends", Page::Hooks, ""),
-    row("Run tests before git push", Page::Hooks, ""),
     row("Add hook", Page::Hooks, ""),
     row("Import hooks", Page::Hooks, ""),
     row("Telegram", Page::Connectors, ""),
     row("Discord", Page::Connectors, ""),
     row("Slack", Page::Connectors, ""),
-    row(
-        "Project copies",
-        Page::Bots,
-        "bot defaults worktree plain copy",
-    ),
     row("Open with", Page::General, ""),
     row("Startup machine", Page::General, ""),
     row("Your name", Page::General, "display name"),
@@ -316,106 +294,88 @@ pub const ROWS: &[Row] = &[
         "access read only workspace write unrestricted",
     ),
     row("Send with", Page::Chat, ""),
-    row("Paste files as attachments", Page::Chat, ""),
-    row("Composer at the bottom", Page::Chat, ""),
-    row("Composer motion", Page::Chat, "animation"),
-    row("Copy buttons", Page::Chat, "clipboard"),
+    row(super::chat_input::PASTE_FILES, Page::Chat, ""),
     row("Response stats", Page::General, ""),
-    row("Show context sent to the model", Page::General, ""),
     row("Confirm before delete", Page::General, ""),
-    row("Developer mode", Page::General, ""),
     row("Color scheme", Page::Appearance, ""),
     row("Themes", Page::Appearance, ""),
-    row("Accent color", Page::Appearance, ""),
     row("Diff colors", Page::Appearance, ""),
-    row("Chat background", Page::Appearance, ""),
-    row("Background effect", Page::Appearance, ""),
     row("Density", Page::Appearance, "compact spacing"),
     row("Chat width", Page::Appearance, ""),
     row("Reduce motion", Page::Appearance, "animation"),
     row("Code font", Page::Appearance, ""),
     row("Wrap long lines", Page::Appearance, ""),
-    row("Tool calls", Page::Chat, ""),
+    row("Show tool calls", Page::Chat, "compact minimal full"),
     row(
-        "Thinking",
+        super::chat_input::THINKING,
         Page::Chat,
-        "reasoning thought compressed compact full",
+        "reasoning thought compact minimal full",
     ),
-    row("Codemode calls", Page::Chat, "script"),
+    row("Show scripts as", Page::Chat, "codemode script tools"),
     row("Run finished", Page::Notifications, ""),
-    row("A bot needs your OK", Page::Notifications, ""),
+    row("Approval needed", Page::Notifications, ""),
     row("Run failed", Page::Notifications, ""),
     row("Quota low", Page::Notifications, ""),
     row("Scheduled results", Page::Notifications, "schedule"),
     row(
-        "Expiring reset benefits",
+        "Unused resets expiring",
         Page::Notifications,
-        "quota reset",
+        "quota reset benefits",
     ),
     row("Mute on a schedule", Page::Notifications, ""),
     row("Add keybinding", Page::Shortcuts, ""),
-    row("Default for new chats", Page::Models, ""),
+    row("New chats start with", Page::Models, ""),
     row("Pools", Page::Models, ""),
     row("Add pool", Page::Models, ""),
     row("All models", Page::Models, "scripts quickjs codemode"),
-    row(
-        "Models",
-        Page::Models,
-        "overrides temperature top p output limit stop sequences",
-    ),
+    row("Search models", Page::Models, "overrides"),
     row("Add agent", Page::Agents, ""),
     row("Reminder file", Page::Agents, ""),
-    row("Instructions for every agent", Page::Memory, ""),
-    row("Memory", Page::Memory, "remember"),
-    row("Memory size", Page::Memory, ""),
-    row("Saved memories", Page::Memory, ""),
-    row("Compact at", Page::Memory, "compaction context"),
-    row("Prefer native compaction", Page::Memory, ""),
-    row("Goal turn limit", Page::Memory, ""),
-    row("Limit each chat", Page::Memory, "budget"),
-    row("Mode", Page::Memory, ""),
-    row("Agent model", Page::Memory, ""),
-    row("Embeddings", Page::Memory, ""),
-    row("Send memories to this account", Page::Memory, ""),
-    row("Search model", Page::Memory, ""),
+    row("Prompt library", Page::Prompts, ""),
+    row("New prompt", Page::Prompts, ""),
+    row("Kanto compaction prompt", Page::Prompts, ""),
+    row("Instructions from extensions", Page::Prompts, ""),
+    row("Reminder prompt", Page::Prompts, "every turns"),
+    row("How agents remember", Page::Memory, "memory remember mode"),
+    row(
+        "Memory folder",
+        Page::Memory,
+        "memory md file folder notes claude",
+    ),
+    row(
+        "Memory agent",
+        Page::Memory,
+        "memory auto learn background brief recall model",
+    ),
+    row(
+        "Embeddings",
+        Page::Memory,
+        "memory embeddings embedding model search meaning qdrant vector",
+    ),
+    row(
+        "What it knows",
+        Page::Memory,
+        "memory facts learned forget delete search ask tree",
+    ),
 ];
 
-/// Rows whose title and words hold every word of the query, at most twelve.
-pub fn row_hits(query: &str) -> Vec<&'static Row> {
+pub(super) fn hits(query: &str) -> Vec<Page> {
     if query.trim().is_empty() {
         return Vec::new();
     }
-    ROWS.iter()
-        .filter(|row| words_match(query, &format!("{} {}", row.title, row.keywords)))
+    Page::all()
+        .filter(|page| page.matches(query) || matching_row(*page, query).is_some())
         .take(12)
         .collect()
 }
 
-/// One search result: a page, or a row on a page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hit {
-    pub title: &'static str,
-    pub page: Page,
-    /// The row's title, when the hit is a row.
-    pub row: Option<&'static str>,
-}
-
-/// Pages first, then up to twelve rows, each row labelled with its page.
-pub fn hits(query: &str) -> Vec<Hit> {
-    if query.trim().is_empty() {
-        return Vec::new();
-    }
-    let pages = Page::all()
-        .filter(|page| page.matches(query))
-        .map(|page| Hit {
-            title: page.title(),
-            page,
-            row: None,
-        });
-    let rows = row_hits(query).into_iter().map(|row| Hit {
-        title: row.title,
-        page: row.page,
-        row: Some(row.title),
-    });
-    pages.chain(rows).collect()
+pub(super) fn matching_row(page: Page, query: &str) -> Option<&'static str> {
+    ROWS.iter()
+        .filter(|row| row.page == page)
+        .filter(|row| {
+            row.title != super::chat_input::PASTE_FILES
+                || crate::composer::clipboard_files::available()
+        })
+        .find(|row| words_match(query, &format!("{} {}", row.title, row.keywords)))
+        .map(|row| row.title)
 }

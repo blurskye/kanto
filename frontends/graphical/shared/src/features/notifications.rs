@@ -53,6 +53,8 @@ struct Feed {
     source: Source,
     permit: Permit,
     cursor: u64,
+    #[cfg(target_arch = "wasm32")]
+    notices: native::browser::RequestNotices,
 }
 impl Drop for Feed {
     fn drop(&mut self) {
@@ -64,6 +66,7 @@ pub(crate) struct Notifications {
     pub permission: Signal<Permission>,
     pub error: Signal<Option<String>>,
     pub ready: Signal<bool>,
+    pub stream_refusal: Signal<Option<&'static str>>,
     pub last_delivery: Signal<Option<Delivery>>,
     pub permission_pending: Signal<bool>,
     receipt_pending: Signal<bool>,
@@ -85,6 +88,7 @@ fn use_notification_state() -> Notifications {
         permission: Signal::new(Permission::Unknown),
         error: Signal::new(None),
         ready: Signal::new(false),
+        stream_refusal: Signal::new(None),
         last_delivery: Signal::new(None),
         permission_pending: Signal::new(false),
         receipt_pending: Signal::new(false),
@@ -125,7 +129,7 @@ pub(crate) fn provide() -> Notifications {
     let observer = owner.clone();
     use_effect(move || {
         let _ = (foreground(), selection());
-        observer.refresh_permission(None);
+        observer.refresh_permission(false);
     });
     let start = owner.clone();
     use_effect(move || {
@@ -225,15 +229,31 @@ impl Notifications {
         source.runtime_current() && !self.retired.get()
     }
     pub(crate) fn begin(&self, source: Source, after: u64) {
-        *self.feed.borrow_mut() = None;
+        let mut slot = self.feed.borrow_mut();
         if self.source_available(&source) && after <= i64::MAX as u64 {
             *self.active_source.borrow_mut() = Some(source.clone());
-            *self.feed.borrow_mut() = Some(Feed {
-                source,
-                permit: Permit::default(),
-                cursor: after,
-            });
+            if let Some(feed) = slot
+                .as_mut()
+                .filter(|feed| feed.source.app == source.app && feed.source.runtime_current())
+            {
+                // Re-arm queued delivery without closing notices already shown.
+                feed.permit.revoke();
+                feed.permit = Permit::default();
+                feed.source = source;
+                feed.cursor = after;
+            } else {
+                *slot = Some(Feed {
+                    source,
+                    permit: Permit::default(),
+                    cursor: after,
+                    #[cfg(target_arch = "wasm32")]
+                    notices: Default::default(),
+                });
+            }
+        } else {
+            *slot = None;
         }
+        drop(slot);
         let mut revision = self.feed_revision;
         revision.set(crate::features::draft::Edit::default());
         let mut delivery = self.last_delivery;
@@ -246,6 +266,12 @@ impl Notifications {
         self.retired.set(true);
         *self.retired_source.borrow_mut() = self.active_source.borrow().clone();
         self.detach();
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn close_browser_requests(&self) {
+        if let Some(feed) = self.feed.borrow().as_ref() {
+            feed.notices.reconcile(&[]);
+        }
     }
     /// Transport/reconciliation suspension, NOT permission to retire/reopen an
     /// authenticated source. Only a changed scope or explicit baseline can do so.
@@ -302,37 +328,33 @@ impl Notifications {
     }
     // No automatic permission prompt. Foreground observations may retry a
     // failed read once; explicit actions get feedback only in the clicked view.
-    pub(crate) fn refresh_permission(&self, mut feedback: Option<Signal<bool>>) {
+    pub(crate) fn refresh_permission(&self, clicked: bool) {
         let mut owner = self.clone();
         if *owner.permission_pending.peek() {
             return;
         }
         let app = try_consume_context::<Signal<crate::models::AppState>>();
         let current = super::device_preferences::read_is_current(app);
-        if let Some(feedback) = feedback.as_mut() {
-            feedback.set(false);
-        }
         owner.permission_pending.set(true);
         // When invoked by the existing Allow button, start the browser prompt
         // on the click stack rather than from the spawned task.
-        let request = feedback.is_some().then(native::request_permission);
+        let request = clicked.then(native::request_permission);
         Runtime::current().spawn(owner.owner, async move {
-            let view_current = || feedback.is_none_or(|f| f.try_peek().is_ok());
             let requested = match request {
                 Some(request) => request.await.is_ok(),
                 None => true,
             };
-            let observed =
-                observe_permission(|| current() && view_current(), native::permission).await;
+            let observed = observe_permission(&current, native::permission).await;
             if current() {
                 let failed = !requested
                     || observed.is_err()
-                    || (feedback.is_some()
-                        && !observed.as_ref().is_ok_and(Permission::deliverable));
+                    || (clicked && !observed.as_ref().is_ok_and(Permission::deliverable));
                 if let Ok(permission) = observed {
                     owner.permission.set(permission);
                 }
-                set_action_failed(feedback, failed);
+                if let Some(app) = app.filter(|_| clicked && failed) {
+                    crate::features::notice::show(app, "Couldn't change notifications.");
+                }
             }
             owner.permission_pending.set(false);
         });
@@ -357,21 +379,7 @@ impl Notifications {
                 let raw = store::load(Record::NotificationReceipts)
                     .await
                     .map_err(|_| ())?;
-                let mut decoded = raw
-                    .as_deref()
-                    .map(serde_json::from_str::<Journal>)
-                    .transpose()
-                    .map_err(|_| ())?
-                    .unwrap_or_default();
-                if !receipts::valid(&decoded) {
-                    return Err(());
-                }
-                for receipt in &mut decoded.receipts {
-                    if receipt.state == ReceiptState::Pending {
-                        receipt.state = ReceiptState::Unknown;
-                    }
-                }
-                Ok((decoded, raw))
+                Ok((decode_receipts(raw.as_deref())?, raw))
             })
             .await;
             owner.receipt_pending.set(false);
@@ -385,23 +393,6 @@ impl Notifications {
         });
     }
 
-    pub(crate) fn open_permission_settings(&self, feedback: Signal<bool>) {
-        let mut owner = self.clone();
-        if *owner.permission_pending.peek() {
-            return;
-        }
-        let app = try_consume_context::<Signal<crate::models::AppState>>();
-        let current = super::device_preferences::read_is_current(app);
-        set_action_failed(Some(feedback), false);
-        owner.permission_pending.set(true);
-        Runtime::current().spawn(owner.owner, async move {
-            let failed = native::open_settings().await.is_err();
-            if current() {
-                set_action_failed(Some(feedback), failed);
-            }
-            owner.permission_pending.set(false);
-        });
-    }
     /// No UI inference: only an authorized, committed publisher calls this seam.
     /// Returns false on overflow/stale source so parent can resubscribe/reconcile.
     pub(crate) fn committed(&self, device: DeviceExperience, fact: CommittedNotification) -> bool {
@@ -418,6 +409,8 @@ impl Notifications {
         // spawning so a subsequent Save cannot retarget an already queued fact.
         let preferences = device.value.peek().notifications;
         let preferences_revision = device.value.peek().revision;
+        #[cfg(target_arch = "wasm32")]
+        let notices;
         let (source, permit) = {
             let mut slot = self.feed.borrow_mut();
             let Some(feed) = slot.as_mut() else {
@@ -433,6 +426,10 @@ impl Notifications {
                 return false;
             }
             feed.cursor = fact.cursor;
+            #[cfg(target_arch = "wasm32")]
+            {
+                notices = feed.notices.handle();
+            }
             (feed.source.clone(), feed.permit.clone())
         };
         let Some(binding) = source.identity().cloned().filter(|b| b.is_valid()) else {
@@ -487,7 +484,8 @@ impl Notifications {
                 return;
             }
             owner.permission.set(permission.clone());
-            let eligible = allowed(preferences, &permission, fact.kind, minute);
+            let eligible =
+                fact.enabled(preferences) && delivery_allowed(preferences, &permission, minute);
             if let Err(e) = receipts::claim(
                 &mut journal.0,
                 &binding.runtime_id,
@@ -501,9 +499,9 @@ impl Notifications {
             receipts::retain(
                 &mut journal.0,
                 Receipt {
-                    runtime: binding.runtime_id,
+                    runtime: binding.runtime_id.clone(),
                     principal: binding.principal_id,
-                    event_id: fact.event_id,
+                    event_id: fact.event_id.clone(),
                     state: if eligible {
                         ReceiptState::Pending
                     } else {
@@ -560,7 +558,8 @@ impl Notifications {
                     && effect_permit.current()
                     && *device.ready.peek()
                     && preferences_revision == device.value.peek().revision
-                    && allowed(preferences, &permission, fact.kind, minute)
+                    && fact.enabled(preferences)
+                    && delivery_allowed(preferences, &permission, minute)
                 {
                     let Some(device_permit) = device.effect_permit() else {
                         return Delivery::Suppressed;
@@ -573,6 +572,17 @@ impl Notifications {
                     }
                     let _release = Release(device_permit.clone());
                     let physical = effect_permit.intersect(&device_permit);
+                    #[cfg(target_arch = "wasm32")]
+                    if fact.kind.needs_you() {
+                        return notices
+                            .deliver(
+                                fact.event_id,
+                                fact.kind.message(),
+                                preferences.quiet_hours,
+                                physical,
+                            )
+                            .await;
+                    }
                     native::deliver(
                         fact.kind.message(),
                         preferences.sound && permission.sound_supported(),
@@ -620,14 +630,6 @@ impl Notifications {
         true
     }
 }
-fn set_action_failed(mut feedback: Option<Signal<bool>>, failed: bool) {
-    if let Some(feedback) = feedback.as_mut() {
-        if let Ok(mut value) = feedback.try_write() {
-            *value = failed;
-        }
-    }
-}
-
 async fn observe_permission<F: std::future::Future<Output = Permission>>(
     current: impl Fn() -> bool,
     mut read: impl FnMut() -> F,
@@ -662,6 +664,23 @@ async fn persist(journal: &mut (Journal, Option<String>)) -> Result<(), String> 
     journal.1 = Some(raw);
     Ok(())
 }
+fn decode_receipts(raw: Option<&str>) -> Result<Journal, ()> {
+    let mut decoded = raw
+        .map(serde_json::from_str::<Journal>)
+        .transpose()
+        .map_err(|_| ())?
+        .unwrap_or_default();
+    if !receipts::valid(&decoded) {
+        return Err(());
+    }
+    for receipt in &mut decoded.receipts {
+        if receipt.state == ReceiptState::Pending {
+            receipt.state = ReceiptState::Unknown;
+        }
+    }
+    Ok(decoded)
+}
+
 fn saved_choices_match(
     raw: Option<&str>,
     revision: u64,
@@ -669,38 +688,45 @@ fn saved_choices_match(
 ) -> Result<bool, String> {
     let value = raw
         .map(|raw| {
-            kanto_contracts::device_preferences::DevicePreferences::from_saved_json(raw).map_err(
-                |_| {
+            serde_json::from_str::<kanto_contracts::device_preferences::DevicePreferences>(raw)
+                .map_err(|_| {
                     "Saved device settings couldn't be read. Change a setting to replace them."
                         .to_owned()
-                },
-            )
+                })
         })
         .transpose()?
         .unwrap_or_default();
     value.validate().map_err(str::to_owned)?;
     Ok(value.revision == revision && value.notifications == expected)
 }
+#[cfg(test)]
 fn allowed(
     prefs: NotificationPreferences,
     permission: &Permission,
     kind: kanto_contracts::device_preferences::NotificationKind,
     minute: Option<u16>,
 ) -> bool {
-    prefs.enabled(kind)
-        && permission.deliverable()
-        && native::quiet_hours_allow(prefs.quiet_hours, minute)
+    prefs.enabled(kind) && delivery_allowed(prefs, permission, minute)
+}
+fn delivery_allowed(
+    prefs: NotificationPreferences,
+    permission: &Permission,
+    minute: Option<u16>,
+) -> bool {
+    permission.deliverable() && native::quiet_hours_allow(prefs.quiet_hours, minute)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::notifications::BrowserPermission;
     use kanto_contracts::device_preferences::{NotificationKind, QuietHours};
     #[tokio::test]
     async fn permission_read_recovers_without_asking_again() {
-        let mut readings = [Permission::Unknown, Permission::AndroidGranted].into_iter();
+        let granted = Permission::Browser(BrowserPermission::Granted);
+        let mut readings = [Permission::Unknown, granted.clone()].into_iter();
         let permission =
             observe_permission(|| true, || std::future::ready(readings.next().unwrap())).await;
-        assert_eq!(permission, Ok(Permission::AndroidGranted));
+        assert_eq!(permission, Ok(granted));
         assert!(readings.next().is_none());
     }
 
@@ -784,7 +810,6 @@ mod tests {
     }
     #[test]
     fn committed_browser_notice_requires_an_enabled_kind_and_actual_grant() {
-        use crate::platform::notifications::BrowserPermission;
         let event = CommittedNotification {
             event_id: "run-completed:exact".into(),
             cursor: 1,
@@ -813,13 +838,13 @@ mod tests {
         };
         assert!(!allowed(
             p,
-            &Permission::AndroidGranted,
+            &Permission::Browser(BrowserPermission::Granted),
             NotificationKind::Completion,
             None
         ));
         assert!(!allowed(
             p,
-            &Permission::AndroidGranted,
+            &Permission::Browser(BrowserPermission::Granted),
             NotificationKind::Completion,
             Some(60)
         ));
@@ -831,13 +856,13 @@ mod tests {
         ));
         assert!(allowed(
             p,
-            &Permission::LinuxService { sound: false },
+            &Permission::Browser(BrowserPermission::Granted),
             NotificationKind::Completion,
             Some(600)
         ));
         assert!(!allowed(
             p,
-            &Permission::AndroidGranted,
+            &Permission::Browser(BrowserPermission::Granted),
             NotificationKind::Failure,
             Some(600)
         ));

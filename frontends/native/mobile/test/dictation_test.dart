@@ -15,9 +15,14 @@ class _Bridge extends FakeBridge {
   var result = Completer<String>();
   bool ready = true;
   Uint8List? received;
+  final attempts = <(String, bool)>[];
+  int recordingUploads = 0;
   int transcriptions = 0;
   @override
-  Future<api.MediaPreferences> loadMediaPreferences(String machineId) async =>
+  Future<api.MediaPreferences> loadMediaPreferences(
+    String machineId, {
+    bool includeChoices = true,
+  }) async =>
       api.MediaPreferences(
         revision: 1,
         selections: ['', '', ready ? 'transcription' : '', '', ''],
@@ -29,13 +34,29 @@ class _Bridge extends FakeBridge {
         autoplaySpeech: false,
       );
   @override
+  Future<String> uploadRecording(
+    String machineId,
+    int chatId,
+    String operationId,
+    Uint8List bytes,
+  ) async {
+    expect((machineId, chatId), ('a', 42));
+    received = bytes;
+    recordingUploads++;
+    return 'recording-attachment';
+  }
+
+  @override
   Future<String> transcribeRecording(
     String machineId,
     int chatId,
-    Uint8List bytes,
+    String operationId,
+    String attachment,
+    bool resume,
   ) {
     expect((machineId, chatId), ('a', 42));
-    received = bytes;
+    expect(attachment, 'recording-attachment');
+    attempts.add((operationId, resume));
     transcriptions++;
     return result.future;
   }
@@ -61,9 +82,15 @@ void main() {
     expect((await routes.select('removed')).active!.id, 'built-in');
     expect(calls.map((call) => call.method), ['routes', 'selectRoute']);
     expect(calls.last.arguments, 'removed');
-    final acquired = await routes.acquire('saved-but-removed');
+    final acquired = await routes.acquire(
+      'saved-but-removed',
+      captureLimitSeconds: 60,
+    );
     expect(calls.last.method, 'start');
-    expect(calls.last.arguments, {'preferredRoute': 'saved-but-removed'});
+    expect(calls.last.arguments, {
+      'preferredRoute': 'saved-but-removed',
+      'captureLimitSeconds': 60,
+    });
     expect(acquired.active!.id, 'built-in');
   });
 
@@ -89,6 +116,10 @@ void main() {
         captureLimitSeconds: 60,
         autoplaySpeech: false,
       );
+      bridge.machineUpdates.add(const api.MachineUpdate.dataChanged(
+        machineId: 'a',
+        domain: api.PhoneChangeDomain.configuration,
+      ));
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -113,7 +144,7 @@ void main() {
   for (final message in [
     'Set up dictation in Media & voice.',
     'Record something first.',
-    "Couldn't transcribe. Try again.",
+    "Couldn't transcribe.",
   ]) {
     testWidgets('dictation shows one action toast: $message', (tester) async {
       final bridge = _Bridge();
@@ -186,6 +217,10 @@ void main() {
         expect(bridge.received, [1, 2, 3]);
         expect(find.byTooltip('Retry transcription'), findsOneWidget);
         await tester.pump(const Duration(seconds: 61));
+        // The banner's time ran out inside that pump; let its out motion run.
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.pump();
         expect(bridge.transcriptions, 1);
         expect(find.text(message), findsNothing);
         expect(calls, ['start', 'stop']);
@@ -193,7 +228,9 @@ void main() {
         await tester.tap(find.byTooltip('Retry transcription'));
         await tester.pumpAndSettle();
         expect(bridge.transcriptions, 2);
+        expect(bridge.recordingUploads, 1);
         expect(bridge.received, [1, 2, 3]);
+        expect(bridge.attempts.last, (bridge.attempts.first.$1, true));
         expect(text.text, 'DraftRetry result');
       }
       await tester.pumpWidget(const SizedBox.shrink());

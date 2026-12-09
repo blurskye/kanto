@@ -19,31 +19,17 @@ pub(crate) fn DesktopShell(
     #[props(default = true)] active: bool,
     #[props(default)] compact: bool,
 ) -> Element {
-    let mut dashboard = use_signal(|| false);
-    let navigation = use_memo(move || {
-        let state = app.read();
-        (
-            state.chat.selected_chat,
-            state.projects.editor_tabs.selected,
-        )
-    });
-    use_effect(move || {
-        let _ = navigation();
-        dashboard.set(false);
-    });
-    crate::features::workspace::dashboard::use_startup(
-        app,
-        dashboard,
-        active && !compact,
-        on_load_chat,
-    );
+    crate::features::workspace::dashboard::use_startup(app, active && !compact, on_load_chat);
     let controls = crate::components::desktop::composer::compact::provide();
     use_context_provider(|| controls);
     let mut visited_schedules = use_signal(|| false);
+    // Scheduled stays mounted while its tab is open; closing the tab drops it.
     use_effect(move || {
-        if app.read().ui.desktop_scheduled {
-            visited_schedules.set(true);
-            dashboard.set(false);
+        let state = app.read();
+        let (front, open) = (state.ui.desktop_scheduled, state.ui.scheduled_tab.is_some());
+        drop(state);
+        if front || !open {
+            visited_schedules.set(front);
         }
     });
     let snapshot = app.read();
@@ -51,11 +37,12 @@ pub(crate) fn DesktopShell(
     let has_messages = has_messages
         || crate::features::chat_sessions::pending_send::pending_message(&snapshot).is_some();
     let scheduled = snapshot.ui.desktop_scheduled;
-    let showing_dashboard = !compact && dashboard();
+    let showing_dashboard = !compact && crate::features::workspace::tabs::showing(&snapshot);
+    let dashboard_open = !compact && snapshot.ui.dashboard_tab.is_some();
     let chat_hidden = scheduled || showing_dashboard;
     let appearance = try_consume_context::<crate::features::appearance::Appearance>();
     let reduced = appearance.is_some_and(|a| a.value().reduce_motion(*a.system.read()));
-    // The WebView animates CSS spacers without remounting the editor.
+    // The browser animates CSS spacers without remounting the editor.
     let composer_layout = "composer-layout";
     let collapsed = if compact {
         !snapshot.ui.sidebar_open
@@ -70,7 +57,7 @@ pub(crate) fn DesktopShell(
         // The wide window is a grid: the title row over the sidebar and the inset
         // panel. A narrow window keeps the plain flex row of its parent.
         Div { class: "desktop-window", "data-compact": compact.to_string(),
-        if !compact { TitleRow { app, overview: chat_hidden, on_activate: move |_| dashboard.set(false) } }
+        if !compact { TitleRow { app } }
         Div { class: "desktop-sidebar-motion", "data-collapsed": collapsed.to_string(),
             "data-compact": compact.to_string(),
             "data-reduced": reduced.to_string(), inert: if collapsed || !active { Some("") } else { None },
@@ -81,48 +68,31 @@ pub(crate) fn DesktopShell(
                 projects: crate::features::projects::catalog(&snapshot),
                 selected_chat: snapshot.chat.selected_chat,
                 selected_project: crate::features::projects::selected_value(&snapshot),
-                on_new_chat: move |_| {
-                    dashboard.set(false);
-                    let mut app = app;
-                    app.write().ui.desktop_scheduled = false;
-                    crate::features::projects::editor::show_chat(app);
-                    on_new_chat.call(())
-                },
-                on_load_chat: move |id: usize| {
-                    dashboard.set(false);
-                    let mut app = app;
-                    app.write().ui.desktop_scheduled = false;
-                    crate::features::projects::editor::show_chat(app);
-                    on_load_chat.call(id)
-                },
+                on_new_chat,
+                on_load_chat,
                 on_open_modal,
-                dashboard: if compact { None } else { Some(dashboard) },
+                dashboard: !compact,
             }
         }
         if compact && !collapsed {
             Button { class: "kanto-compact-navigation-backdrop", aria_label: "Close navigation", tabindex: "-1",
                 onclick: move |_| { let mut app = app; app.write().ui.sidebar_open = false; } }
         }
-        Main { id: "chat-session-panel", role: if compact { None } else { Some("tabpanel") },
+        Main { id: (!compact).then_some("chat-session-panel"), role: (!compact).then_some("tabpanel"),
             class: "kanto-main-pane relative flex min-w-0 flex-1 flex-col overflow-hidden bg-kanto-canvas",
             inert: if compact && !collapsed { Some("") } else { None },
             if !compact {
-                crate::features::appearance::background::WideBackdrop {
-                    scene: crate::features::appearance::background::scene(
-                        chat_hidden || editor_tab.is_some(),
-                        has_messages || snapshot.chat.loading_chat,
-                    ),
+                crate::features::appearance::backdrop::WideBackdrop {
+                    empty: !chat_hidden && editor_tab.is_none() && !has_messages && !snapshot.chat.loading_chat,
                 }
             }
-            crate::features::workspace::dashboard::MainTrack { app, dashboard, showing: showing_dashboard, scheduled,
-                schedules: visited_schedules(), active, slide: !compact, reduced, on_load_chat,
+            crate::features::workspace::dashboard::MainTrack { app, dashboard_open, showing: showing_dashboard, scheduled,
+                schedules: visited_schedules(), active, panels: !compact, reduced, on_load_chat,
             Div { class: if compact { "desktop-chat-view flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" } else { "kanto-main-panel kanto-main-chat desktop-chat-view flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" },
-                hidden: compact && chat_hidden, aria_hidden: (!compact).then(|| chat_hidden.to_string()), inert: (!active || chat_hidden).then_some(""),
+                hidden: compact && chat_hidden, "data-dashboard-focused": showing_dashboard.to_string(), aria_hidden: (!compact).then(|| chat_hidden.to_string()), inert: (!active || chat_hidden).then_some(""),
             crate::features::workspace::Frame { app, on_load_chat, suspended: !active || chat_hidden, corner: !compact,
             // Only a narrow window has a header row; the wide one names the chat in its tab.
             if compact { TopBar { app, on_new_chat: Some(on_new_chat), editor_title } }
-            crate::features::bootstrap::notice::ConnectionNotice {}
-            crate::features::work::jobs::BackgroundCommands { app }
             if let Some(message) = snapshot.ui.project_load_error.as_deref() {
                 Div { class: "shrink-0 border-b border-kanto-border bg-kanto-panel px-5 py-2 text-xs leading-5 text-kanto-danger", role: "alert", "{message}" }
             }
@@ -170,6 +140,7 @@ mod layout_tests {
                 "This is a populated conversation. The transcript must stay as wide as the composer, with normal wrapping and scrolling. ".repeat(4)
             },
             tool: None, persisted: true,
+            reminder_names: Vec::new(),
         }).collect()
     }
 
@@ -197,8 +168,6 @@ mod layout_tests {
             *control.borrow_mut() = Some(app);
         });
         use_context_provider(|| app);
-        #[cfg(feature = "webview")]
-        crate::features::appearance::provide_test();
         crate::features::goal::provide(
             Err(kanto_client::connection::ClientError::Unauthorized),
             String::new(),
@@ -235,8 +204,6 @@ mod layout_tests {
             *control.0.borrow_mut() = Some(app);
         });
         use_context_provider(|| app);
-        #[cfg(feature = "webview")]
-        crate::features::appearance::provide_test();
         crate::features::goal::provide(
             Err(kanto_client::connection::ClientError::Unauthorized),
             String::new(),
@@ -335,7 +302,7 @@ mod layout_tests {
             .split("class=\"kanto-workbench-corner\"")
             .nth(1)
             .unwrap();
-        assert!(corner.contains("aria-label=\"Open workspace sidebar\""));
+        assert!(corner.contains("aria-label=\"Show side panel\""));
     }
 
     #[test]

@@ -3,6 +3,13 @@ use crate::connection::ClientError;
 use kanto_contracts::identity::{AuthStatus, InitializeRuntimeRequest, SessionBinding};
 use std::future::Future;
 
+/// Whether a principal can identify a paired device's owner.
+pub fn valid_paired_principal(principal: &str) -> bool {
+    !principal.trim().is_empty()
+        && principal.len() <= 256
+        && !principal.chars().any(char::is_control)
+}
+
 /// A transport whose cookie store commits the login response session. Native
 /// login instead returns an explicit credential-bound connection; it must not
 /// implement this interface while ignoring the response credential.

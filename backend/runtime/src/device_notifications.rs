@@ -6,6 +6,18 @@ use crate::{
 };
 use kanto_contracts::device_notifications::*;
 
+/// A restored database no longer reaches the caller's cursor.
+#[derive(Debug)]
+pub struct CursorReset;
+
+impl std::fmt::Display for CursorReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Notification cursor requires a fresh baseline.")
+    }
+}
+
+impl std::error::Error for CursorReset {}
+
 pub async fn page(
     database: &Database,
     principal: &Principal,

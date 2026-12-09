@@ -1,20 +1,23 @@
 //! Definition and reference answers for the agent. Unlike the editor's
 //! definitions, targets may be in any project file: those files are read from
 //! disk, since the server only has this one document open.
-use super::positions::{line_column, Encoding};
+use super::positions::{wire_index, Encoding, Lines};
 use anyhow::{ensure, Context, Result};
-use kanto_contracts::projects::language::{LanguageResult, Place};
+use kanto_contracts::projects::language::{ByteRange, LanguageResult, Place};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     path::{Component, Path},
+    sync::Arc,
 };
 
 const MAX_PLACES: usize = 512;
 const MAX_LINE: usize = 300;
+// Directory reads at most 512 KiB per attempt: 8 MiB total across these files.
+const MAX_SNIPPET_FILES: usize = 16;
 
 /// Reads another project file; shared across await points, so it must be Sync.
-pub(crate) type ReadFile<'a> = &'a (dyn Fn(&str) -> Result<String> + Sync);
+pub(crate) type ReadFile = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 /// What the document and the rest of the project look like to a result parser.
 pub(super) struct Files<'a> {
@@ -24,14 +27,14 @@ pub(super) struct Files<'a> {
     pub text: &'a str,
     /// The version of `text` the server was last given.
     pub version: i32,
-    pub read: ReadFile<'a>,
 }
 
 /// `allowed` says whether the saved tool rules let a location's path be used.
-pub(super) fn parse(
-    files: &Files,
+pub(super) async fn parse(
+    files: &Files<'_>,
     response: &Value,
     allowed: &(dyn Fn(&str) -> bool + Sync),
+    read: &ReadFile,
 ) -> Result<LanguageResult> {
     let values: &[Value] = if response.is_null() {
         &[]
@@ -49,7 +52,8 @@ pub(super) fn parse(
         "Location result limit exceeded."
     );
     let mut places = Vec::new();
-    let mut read = HashMap::new();
+    let mut groups = HashMap::<String, Vec<(usize, &Value)>>::new();
+    let synchronized = Lines::new(files.text);
     for value in values {
         let (uri, range) = if let Some(uri) = value.get("targetUri") {
             (uri, &value["targetSelectionRange"])
@@ -60,13 +64,46 @@ pub(super) fn parse(
         let Some(file) = file_path(uri) else {
             continue;
         };
-        let place = match relative(files.root, &file) {
-            Some(path) if allowed(&path) => inside(files, path, range, &mut read)?,
-            None if allowed(&file.display().to_string()) => outside(&file, range)?,
-            // A location the saved rules deny is left out before its file is read.
-            _ => continue,
-        };
+        let relative = relative(files.root, &file);
+        let inside_project = relative.is_some();
+        let path = relative.unwrap_or_else(|| file.display().to_string());
+        if !allowed(&path) {
+            continue;
+        }
+        let mut place = place_from_wire(path, range)?;
+        if place.path == files.path {
+            let selection = synchronized.range(files.encoding, range)?;
+            if value.get("targetUri").is_some() {
+                let target = synchronized.range(files.encoding, &value["targetRange"])?;
+                ensure!(
+                    target.start <= selection.start && selection.end <= target.end,
+                    "Location selection is outside its target range."
+                );
+            }
+            locate(&mut place, &synchronized, selection)?;
+        } else if inside_project {
+            if let Some(group) = groups.get_mut(&place.path) {
+                group.push((places.len(), range));
+            } else if groups.len() < MAX_SNIPPET_FILES {
+                groups.insert(place.path.clone(), vec![(places.len(), range)]);
+            }
+        }
         places.push(place);
+    }
+    // Read only a few bounded project files. Keep one file at a time, and
+    // await each read so a cancelled request cannot queue the remaining work.
+    for (path, group) in groups {
+        let read = Arc::clone(read);
+        let Ok(text) = tokio::task::spawn_blocking(move || read(&path)).await? else {
+            continue;
+        };
+        let lines = Lines::new(&text);
+        for (index, range) in group {
+            // Disk text is not synchronized and may have changed.
+            if let Ok(bytes) = lines.range(files.encoding, range) {
+                locate(&mut places[index], &lines, bytes)?;
+            }
+        }
     }
     Ok(LanguageResult::Places(places))
 }
@@ -91,61 +128,30 @@ fn relative(root: &Path, file: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
-fn inside(
-    files: &Files,
-    path: String,
-    range: &Value,
-    read: &mut HashMap<String, Option<String>>,
-) -> Result<Place> {
-    let text = if path == files.path {
-        Some(files.text)
-    } else {
-        // Many results fall in one file; read it once.
-        read.entry(path.clone())
-            .or_insert_with(|| (files.read)(&path).ok())
-            .as_deref()
+fn locate(place: &mut Place, lines: &Lines<'_>, bytes: ByteRange) -> Result<()> {
+    let line = (place.line - 1) as usize;
+    let (start, content) = lines.line(line).context("LSP line exceeds buffer.")?;
+    place.column = Some(content[..bytes.start as usize - start].chars().count() as u32 + 1);
+    place.text = content.chars().take(MAX_LINE).collect();
+    Ok(())
+}
+
+fn place_from_wire(path: String, range: &Value) -> Result<Place> {
+    let position = |key: &str| -> Result<(u32, u32)> {
+        let position = &range[key];
+        Ok((
+            wire_index(position, "line")?,
+            wire_index(position, "character")?,
+        ))
     };
-    // A result for a file that cannot be read still says where it is.
-    let Some(text) = text else {
-        return place_from_wire(path, range, String::new());
-    };
-    // Disk may have moved on since the server read the file.
-    let Ok(start) = files.encoding.offset(text, &range["start"]) else {
-        return place_from_wire(path, range, String::new());
-    };
-    let (line, column) = line_column(text, start);
+    let start = position("start")?;
+    let end = position("end")?;
+    ensure!(start.0 <= end.0, "Reversed LSP location lines.");
     Ok(Place {
         path,
-        line,
-        column: Some(column),
-        text: super::positions::line_text(text, line - 1)
-            .unwrap_or_default()
-            .chars()
-            .take(MAX_LINE)
-            .collect(),
-    })
-}
-/// Dependencies and the standard library are not project files and are never read.
-fn outside(file: &Path, range: &Value) -> Result<Place> {
-    place_from_wire(file.display().to_string(), range, String::new())
-}
-fn place_from_wire(path: String, range: &Value, text: String) -> Result<Place> {
-    // Positions are zero-based on the wire; one-based output must not overflow.
-    let number = |key: &str| {
-        range["start"][key]
-            .as_u64()
-            .and_then(|value| u32::try_from(value).ok())
-            .and_then(|value| value.checked_add(1))
-            .context("Invalid location position.")
-    };
-    // Validate the wire position, but never relabel encoding-dependent units
-    // as a character count without authorized source text.
-    number("character")?;
-    Ok(Place {
-        path,
-        line: number("line")?,
+        line: start.0.checked_add(1).context("Invalid location line.")?,
         column: None,
-        text,
+        text: String::new(),
     })
 }
 
@@ -154,28 +160,27 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn files<'a>(read: ReadFile<'a>) -> Files<'a> {
+    fn files() -> Files<'static> {
         Files {
             encoding: Encoding::Utf16,
             root: Path::new("/project"),
             path: "src/main.rs",
             text: "fn main() {}\n",
             version: 1,
-            read,
         }
     }
     fn range(line: u64, start: u64) -> Value {
         json!({"start":{"line":line,"character":start},"end":{"line":line,"character":start+1}})
     }
 
-    #[test]
-    fn places_in_the_document_other_project_files_and_outside_it() {
-        let read = |path: &str| -> Result<String> {
+    #[tokio::test]
+    async fn places_in_the_document_other_project_files_and_outside_it() {
+        let read: ReadFile = Arc::new(|path: &str| -> Result<String> {
             match path {
                 "src/lib.rs" => Ok("// x\nlet 🙂a = 1;\n".into()),
                 _ => anyhow::bail!("missing"),
             }
-        };
+        });
         let response = json!([
             {"uri":"file:///project/src/main.rs","range":range(0,3)},
             {"targetUri":"file:///project/src/lib.rs","targetRange":range(1,0),"targetSelectionRange":range(1,6)},
@@ -183,8 +188,9 @@ mod tests {
             {"uri":"file:///home/me/.cargo/dep/lib.rs","range":range(9,0)},
             {"uri":"untitled:scratch","range":range(0,0)},
         ]);
-        let LanguageResult::Places(places) =
-            parse(&files(&read), &response, &|_: &str| true).unwrap()
+        let LanguageResult::Places(places) = parse(&files(), &response, &|_: &str| true, &read)
+            .await
+            .unwrap()
         else {
             panic!("places required")
         };
@@ -203,26 +209,30 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_location_the_rules_deny_is_left_out_before_its_file_is_read() {
-        let read = |path: &str| -> Result<String> { panic!("the denied file {path} was read") };
+    #[tokio::test]
+    async fn a_location_the_rules_deny_is_left_out_before_its_file_is_read() {
+        let read: ReadFile = Arc::new(|path: &str| panic!("the denied file {path} was read"));
         let LanguageResult::Places(places) = parse(
-            &files(&read),
+            &files(),
             &json!([{"uri":"file:///project/src/private.rs","range":range(0,0)}]),
             &|path: &str| path != "src/private.rs",
+            &read,
         )
+        .await
         .unwrap() else {
             panic!("places required")
         };
         assert!(places.is_empty());
     }
 
-    #[test]
-    fn nothing_and_malformed_answers() {
-        let read = |_: &str| -> Result<String> { anyhow::bail!("unused") };
+    #[tokio::test]
+    async fn nothing_and_malformed_answers() {
+        let read: ReadFile = Arc::new(|_: &str| anyhow::bail!("unused"));
         for empty in [Value::Null, json!([])] {
             assert_eq!(
-                parse(&files(&read), &empty, &|_: &str| true).unwrap(),
+                parse(&files(), &empty, &|_: &str| true, &read)
+                    .await
+                    .unwrap(),
                 LanguageResult::Places(vec![])
             );
         }
@@ -231,34 +241,37 @@ mod tests {
             json!([{}]),
             json!([{"uri":"file:///project/src/main.rs"}]),
         ] {
-            assert!(parse(&files(&read), &bad, &|_: &str| true).is_err());
+            assert!(parse(&files(), &bad, &|_: &str| true, &read).await.is_err());
         }
         // LSP character offsets beyond the line are clamped to its end.
         let LanguageResult::Places(places) = parse(
-            &files(&read),
+            &files(),
             &json!([{"uri":"file:///project/src/main.rs","range":range(0,99)}]),
             &|_: &str| true,
+            &read,
         )
+        .await
         .unwrap() else {
             panic!("places required")
         };
         assert_eq!((places[0].line, places[0].column), (1, Some(13)));
     }
 
-    #[test]
-    fn snippets_and_coordinates_use_the_same_logical_lines() {
-        let read = |_: &str| -> Result<String> { anyhow::bail!("unused") };
+    #[tokio::test]
+    async fn snippets_and_coordinates_use_the_same_logical_lines() {
+        let read: ReadFile = Arc::new(|_: &str| anyhow::bail!("unused"));
         for text in [
             "first\rtarget\rthird",
             "first\rtarget\nthird",
             "first\r\ntarget\rthird",
         ] {
-            let mut files = files(&read);
+            let mut files = files();
             files.text = text;
             let response = json!((0..3)
                 .map(|line| json!({"uri":"file:///project/src/main.rs","range":range(line, 0)}))
                 .collect::<Vec<_>>());
-            let LanguageResult::Places(places) = parse(&files, &response, &|_| true).unwrap()
+            let LanguageResult::Places(places) =
+                parse(&files, &response, &|_| true, &read).await.unwrap()
             else {
                 panic!("places required")
             };
@@ -278,22 +291,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn unreadable_and_external_targets_have_no_character_column() {
-        let read = |_: &str| -> Result<String> { anyhow::bail!("must not read dependencies") };
+    #[tokio::test]
+    async fn unreadable_and_external_targets_have_no_character_column() {
+        let read: ReadFile = Arc::new(|_: &str| anyhow::bail!("must not read dependencies"));
         // Equivalent positions after é🙂 in the three negotiated encodings.
         for (encoding, units) in [
             (Encoding::Utf8, 6),
             (Encoding::Utf16, 3),
             (Encoding::Utf32, 2),
         ] {
-            let mut files = files(&read);
+            let mut files = files();
             files.encoding = encoding;
             let response = json!([
                 {"uri":"file:///project/unreadable.rs","range":range(0,units)},
                 {"uri":"file:///dependency/lib.rs","range":range(0,units)}
             ]);
-            let LanguageResult::Places(places) = parse(&files, &response, &|_| true).unwrap()
+            let LanguageResult::Places(places) =
+                parse(&files, &response, &|_| true, &read).await.unwrap()
             else {
                 panic!("places required")
             };

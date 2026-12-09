@@ -9,16 +9,32 @@ use dioxus::prelude::*;
 use dioxus::server::axum::Extension;
 #[cfg(feature = "server")]
 use kanto_contracts::bots::UpdateBot as UpdateBotRequest;
-use kanto_contracts::bots::{Bot, BotChange, BotChangeTarget, NewBot};
+use kanto_contracts::bots::{
+    Bot, BotBelongings, BotChange, BotChangeTarget, BotCursor, BotMerge, BotPage, NewBot,
+};
 #[cfg(feature = "server")]
-use kanto_runtime::identity::Principal;
+use kanto_runtime::identity::{caller::AuthenticatedCaller, Principal};
 
 #[post("/api/bots/list", principal: Extension<Principal>)]
-pub async fn list_bots() -> Result<Vec<Bot>, ServerFnError> {
+pub async fn list_bots(after: Option<BotCursor>) -> Result<BotPage, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(error)?;
-        kanto_runtime::bots::list(&store.database, &principal)
+        kanto_runtime::bots::page(&store.database, &principal, after.as_ref())
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// When the owner last wrote to each bot, for ordering bot rows.
+#[post("/api/bots/activity", principal: Extension<Principal>)]
+pub async fn bot_activity() -> Result<Vec<kanto_contracts::bots::BotActivity>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::activity(&store.database, &principal)
             .await
             .map_err(error)
     }
@@ -31,6 +47,13 @@ pub async fn create_bot(draft: NewBot) -> Result<Bot, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::validate_new_bot_provider(&store.database, &principal, &draft)
+            .await
+            .map_err(|failure| ServerFnError::ServerError {
+                code: 400,
+                message: failure.to_string(),
+                details: None,
+            })?;
         kanto_runtime::bots::create(&store.database, &principal, &draft)
             .await
             .map_err(error)
@@ -60,17 +83,78 @@ pub async fn update_bot(request: serde_json::Value) -> Result<Bot, ServerFnError
     unreachable!("the client invokes the authenticated backend")
 }
 
-#[post("/api/bots/delete", principal: Extension<Principal>)]
-pub async fn delete_bot(id: String) -> Result<(), ServerFnError> {
+/// Read the bot context shown in its workspace, including secret names only.
+#[post("/api/bots/context", caller: Extension<AuthenticatedCaller>)]
+pub async fn bot_context(id: String) -> Result<kanto_contracts::bots::BotContext, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(error)?;
-        kanto_runtime::bots::delete(&store.database, &principal, &id)
+        kanto_runtime::bots::bot_context(&caller, &id)
             .await
             .map_err(error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("the client invokes the authenticated backend")
+}
+
+#[post("/api/bots/projects/made", caller: Extension<AuthenticatedCaller>)]
+pub async fn bot_made_projects(id: String) -> Result<Vec<String>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::bot_made_projects(&caller, &id)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+#[post("/api/bots/belongings", principal: Extension<Principal>)]
+pub async fn bot_belongings(id: String) -> Result<BotBelongings, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::belongings(&store.database, &principal, &id)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+#[post("/api/bots/delete", principal: Extension<Principal>)]
+pub async fn delete_bot(
+    id: String,
+    projects: Option<kanto_contracts::bots::BotProjectDeletion>,
+) -> Result<(), ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::delete(
+            &store.database,
+            &principal,
+            &id,
+            projects.unwrap_or_default(),
+        )
+        .await
+        .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+#[post("/api/bots/chats", caller: Extension<AuthenticatedCaller>)]
+pub async fn bot_started_chats(
+    id: String,
+    before: Option<i64>,
+) -> Result<kanto_contracts::bots::BotStartedChats, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::started_chats(&caller, &id, before)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("generated transport")
 }
 
 /// The newest thread this bot owns, so tapping a bot reopens its own history.
@@ -87,6 +171,24 @@ pub async fn bot_thread(id: String) -> Result<Option<i64>, ServerFnError> {
     unreachable!("the client invokes the authenticated backend")
 }
 
+/// Count the saved hooks belonging to a bot.
+#[post("/api/bots/hooks/count", caller: Extension<AuthenticatedCaller>)]
+pub async fn bot_hook_count(id: String) -> Result<u64, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::hook_count(&caller, &id)
+            .await
+            .map_err(error)?
+            .ok_or_else(|| ServerFnError::ServerError {
+                code: 404,
+                message: "Bot is unavailable.".into(),
+                details: None,
+            })
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
 /// Every bot copy that differs from its project.
 #[post("/api/bots/changes/list", principal: Extension<Principal>)]
 pub async fn list_bot_changes() -> Result<Vec<BotChange>, ServerFnError> {
@@ -94,6 +196,37 @@ pub async fn list_bot_changes() -> Result<Vec<BotChange>, ServerFnError> {
     {
         let store = crate::resources::store().await.map_err(error)?;
         kanto_runtime::bots::changes::list(&store.database, &principal)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// What one bot left in its copies, for its page.
+#[post("/api/bots/changes/of", principal: Extension<Principal>)]
+pub async fn bot_copy_changes(id: String) -> Result<Vec<BotChange>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::changes::list_for_bot(&store.database, &principal, &id)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// What a bot did lately, newest first, for its Recent list.
+#[post("/api/bots/events", principal: Extension<Principal>)]
+pub async fn bot_events(
+    id: String,
+    before: Option<kanto_contracts::bots::BotEventCursor>,
+) -> Result<kanto_contracts::bots::BotEvents, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let store = crate::resources::store().await.map_err(error)?;
+        kanto_runtime::bots::events(&store.database, &principal, &id, before)
             .await
             .map_err(error)
     }
@@ -115,13 +248,58 @@ pub async fn add_chat_bot(chat_id: i64, bot_id: String) -> Result<Vec<String>, S
     unreachable!("the client invokes the authenticated backend")
 }
 
-/// Throw away what a bot changed in its copy of a project.
-#[post("/api/bots/changes/discard", principal: Extension<Principal>)]
+/// List changed paths of a single authorized recorded copy.
+#[post("/api/bots/changes/review", caller: Extension<AuthenticatedCaller>)]
+pub async fn review_bot_changes(
+    target: BotChangeTarget,
+) -> Result<kanto_contracts::bots::BotChangeReview, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::changes::review(&caller, target)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// Read bounded before/after text for one reviewed path.
+#[post("/api/bots/changes/file", caller: Extension<AuthenticatedCaller>)]
+pub async fn bot_change_file(
+    request: kanto_contracts::bots::BotChangeFileRequest,
+) -> Result<kanto_contracts::bots::BotChangeFile, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::changes::review_file(&caller, request)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// Restore a bot copy to the current project.
+#[post("/api/bots/changes/discard", caller: Extension<AuthenticatedCaller>)]
 pub async fn discard_bot_changes(target: BotChangeTarget) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(error)?;
-        kanto_runtime::bots::changes::discard(&store.database, &principal, &target)
+        kanto_runtime::bots::changes::discard(&caller, target, None)
+            .await
+            .map_err(error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("the client invokes the authenticated backend")
+}
+
+/// Discard the reviewed copy, but not changes made after it was reviewed.
+#[post("/api/bots/changes/discard-reviewed", caller: Extension<AuthenticatedCaller>)]
+pub async fn discard_reviewed_bot_changes(
+    target: BotChangeTarget,
+    expected_revision: String,
+) -> Result<(), ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        kanto_runtime::bots::changes::discard(&caller, target, Some(expected_revision))
             .await
             .map_err(error)
     }
@@ -144,12 +322,11 @@ pub async fn remove_chat_bot(chat_id: i64, bot_id: String) -> Result<Vec<String>
 }
 
 /// Merge a worktree copy's changes into the project; the reply says what landed.
-#[post("/api/bots/changes/merge", principal: Extension<Principal>)]
-pub async fn merge_bot_changes(target: BotChangeTarget) -> Result<String, ServerFnError> {
+#[post("/api/bots/changes/merge", caller: Extension<AuthenticatedCaller>)]
+pub async fn merge_bot_changes(target: BotChangeTarget) -> Result<BotMerge, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(error)?;
-        kanto_runtime::bots::changes::merge(&store.database, &principal, &target)
+        kanto_runtime::bots::changes::merge(&caller, target)
             .await
             .map_err(error)
     }
@@ -184,6 +361,14 @@ fn error(error: anyhow::Error) -> ServerFnError {
             message: failure.to_string(),
             details: None,
         }
+    } else if let Some(failure) =
+        error.downcast_ref::<kanto_runtime::bots::changes::ChangeUnavailable>()
+    {
+        ServerFnError::ServerError {
+            code: 404,
+            message: failure.to_string(),
+            details: None,
+        }
     } else {
         ServerFnError::new(format!("{error:#}"))
     }
@@ -205,10 +390,15 @@ pub(crate) async fn answer_ask(
     kanto_runtime::runs::bot_asks::answer(&resources, &caller, &id, answer.allow)
         .await
         .map(|()| dioxus::server::axum::Json(()))
-        .map_err(|_| {
-            (
-                dioxus::server::axum::http::StatusCode::FORBIDDEN,
-                "Couldn't answer the request. Try again.",
-            )
+        .map_err(|error| {
+            use dioxus::server::axum::http::StatusCode;
+            if error.is::<kanto_runtime::runs::bot_asks::AnswerConflict>() {
+                (StatusCode::CONFLICT, "This request was already answered.")
+            } else {
+                (
+                    StatusCode::FORBIDDEN,
+                    "Couldn't answer the request. Try again.",
+                )
+            }
         })
 }

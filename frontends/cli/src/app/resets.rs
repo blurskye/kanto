@@ -1,7 +1,9 @@
 //! `kanto resets`: banked quota resets per account, through the same calls Settings > Quota &
 //! usage makes.
 
-use crate::connection::Session;
+use super::run_output::one_line;
+use crate::connection::{Session, Target};
+use kanto_client::connection::ClientError;
 use kanto_client::providers::usage_reporting::UsageReportingConnection;
 use kanto_contracts::providers::usage::reporting::{
     AccountUsage, RedeemReset, RefreshResetQuota, ResetOperation, ResetState, ResetSupport,
@@ -11,29 +13,42 @@ use std::io::Write;
 
 pub(super) async fn run(
     session: &Session,
+    target: &Target,
     redeem: Option<String>,
     check: Option<String>,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     if let Some(operation_id) = check {
-        let operation = session.connection().check_reset(operation_id).await?;
+        let operation = session
+            .connection()
+            .check_reset(operation_id)
+            .await
+            .map_err(safe_error)?;
         writeln!(
             output,
             "{} · {}",
-            operation.operation_id,
+            one_line(&operation.operation_id, usize::MAX),
             label(operation.state)
         )?;
         return Ok(());
     }
-    let accounts = session.connection().usage_accounts().await?;
+    let accounts = session
+        .connection()
+        .usage_accounts()
+        .await
+        .map_err(safe_error)?;
     if let Some(account_id) = redeem {
         let account = accounts
             .iter()
             .find(|a| a.account_id == account_id)
             .ok_or_else(|| {
-                anyhow::anyhow!("No account {account_id}. Run `kanto resets` to list accounts.")
+                anyhow::anyhow!(
+                    "No account {}. Run `{}` to list accounts.",
+                    one_line(&account_id, usize::MAX),
+                    target.command("resets")
+                )
             })?;
-        return use_reset(session, account, output).await;
+        return use_reset(session, target, account, output).await;
     }
     if accounts.is_empty() {
         writeln!(output, "No provider accounts yet.")?;
@@ -49,13 +64,14 @@ pub(super) async fn run(
 /// spending another reset.
 async fn use_reset(
     session: &Session,
+    target: &Target,
     account: &AccountUsage,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(account.reset_support, ResetSupport::Supported { .. }),
         "{} doesn't support banked resets.",
-        account.label
+        one_line(&account.label, usize::MAX)
     );
     let quota = session
         .connection()
@@ -63,7 +79,8 @@ async fn use_reset(
             provider_id: account.provider_id.clone(),
             account_id: account.account_id.clone(),
         })
-        .await?;
+        .await
+        .map_err(safe_error)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
@@ -75,27 +92,40 @@ async fn use_reset(
     };
     writeln!(output, "Using a reset ({})", request.operation_id)?;
     output.flush()?;
+    let recovery = target.command(&format!("resets --check {}", request.operation_id));
     let operation = session
         .connection()
-        .redeem_reset(request.clone())
+        .redeem_reset(request)
         .await
         .map_err(|error| {
-            anyhow::anyhow!(
-                "{error} Run `kanto resets --check {}` to see the outcome.",
-                request.operation_id
-            )
+            let error = safe_error(error);
+            anyhow::anyhow!("{error} Run `{recovery}` to see the outcome.")
         })?;
     writeln!(output, "{}", label(operation.state))?;
-    redemption_result(&operation)
+    redemption_result(&operation, &recovery)
 }
 
-fn redemption_result(operation: &ResetOperation) -> anyhow::Result<()> {
+fn redemption_result(operation: &ResetOperation, recovery: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        matches!(operation.state, ResetState::Confirmed | ResetState::RecoveryVerified),
-        "Reset {}: {} Run `kanto resets --check {}` to see the outcome. Do not redeem again automatically.",
-        operation.operation_id, label(operation.state), operation.operation_id
+        matches!(
+            operation.state,
+            ResetState::Confirmed | ResetState::RecoveryVerified
+        ),
+        "Reset {}: {} Run `{recovery}` to see the outcome. Do not redeem again automatically.",
+        one_line(&operation.operation_id, usize::MAX),
+        label(operation.state)
     );
     Ok(())
+}
+
+fn safe_error(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Refused { status, message } => ClientError::Refused {
+            status,
+            message: one_line(&message, usize::MAX),
+        },
+        error => error,
+    }
 }
 
 fn summary(account: &AccountUsage) -> String {
@@ -110,12 +140,14 @@ fn summary(account: &AccountUsage) -> String {
     };
     let mut line = format!(
         "{} · {} · {} · {resets}",
-        account.account_id, account.label, account.provider_id
+        one_line(&account.account_id, usize::MAX),
+        one_line(&account.label, usize::MAX),
+        one_line(&account.provider_id, usize::MAX)
     );
     if let Some(latest) = &account.latest_reset {
         line.push_str(&format!(
             " · last reset {}: {}",
-            latest.operation_id,
+            one_line(&latest.operation_id, usize::MAX),
             label(latest.state)
         ));
     }
@@ -135,10 +167,12 @@ mod tests {
             enabled: true,
             plan: None,
             quota: None,
+            passive_quota: None,
             cached_usage: None,
             unpriced_credit_quantity: None,
             reset_support: support,
             latest_reset: None,
+            reset_history: Vec::new(),
         }
     }
 
@@ -161,13 +195,19 @@ mod tests {
                 revision: 1,
                 updated_at: 0,
             };
-            let result = redemption_result(&operation);
+            let target = Target::Paired {
+                machine: "srv_test".into(),
+            };
+            let recovery = target.command("resets --check submitted-operation");
+            let result = redemption_result(&operation, &recovery);
             assert_eq!(
                 result.is_ok(),
                 matches!(state, ResetState::Confirmed | ResetState::RecoveryVerified)
             );
             if let Err(error) = result {
-                assert!(error.to_string().contains("--check saved-operation"));
+                assert!(error
+                    .to_string()
+                    .contains("kanto --machine srv_test resets --check submitted-operation"));
             }
         }
     }
@@ -190,7 +230,7 @@ mod tests {
             "acct · Work · openai · banked resets unknown"
         );
         supported.latest_reset = Some(ResetOperation {
-            operation_id: "op".into(),
+            operation_id: "o\u{1b}p".into(),
             provider_id: "openai".into(),
             account_id: "acct".into(),
             quota_revision: 1,

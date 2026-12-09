@@ -1,4 +1,4 @@
-//! The WebView input receiver owns only uncommitted OS text, never file contents.
+//! The browser input receiver owns only uncommitted OS text, never file contents.
 //!
 //! The receiver's native value holds the text typed since it was last cleared.
 //! `acknowledged` is the part of that value the buffer has already taken, so an

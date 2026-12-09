@@ -154,8 +154,8 @@ pub(crate) fn copy_pending(
         return None;
     }
     let (message, tone) = match input.copy_text(&request.text) {
-        Ok(true) => ("Copied", super::theme::ACCENT),
-        Ok(false) | Err(_) => ("Couldn't copy. Try again.", super::theme::RED),
+        Ok(true) => ("Copy request sent", super::theme::ACCENT),
+        Ok(false) | Err(_) => ("Couldn't copy.", super::theme::RED),
     };
     action_toast(app, app.selected_id(), message, tone, now);
     Some(())
@@ -203,12 +203,12 @@ where
 
 pub(crate) fn dispatch(app: &mut TuiApp, event: Event) -> anyhow::Result<bool> {
     let notice = match &event {
-        Event::Paste(_) => Some("Couldn't paste the text. Try again."),
+        Event::Paste(_) => Some("Couldn't paste the text."),
         Event::Key(_)
         | Event::Mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(_),
             ..
-        }) => Some("Couldn't finish the action. Try again."),
+        }) => Some("Couldn't finish the action."),
         _ => None,
     };
     let result = match event {
@@ -483,7 +483,6 @@ mod tests {
             }
         }
         let state = TuiState {
-            extension_count: 0,
             connection: crate::connection::Session::new(
                 kanto_client::http::HttpConnection::new("http://localhost:8192", "fixture-token")
                     .unwrap()
@@ -552,7 +551,6 @@ mod tests {
             }
         }
         let mut app = TuiApp::new(TuiState {
-            extension_count: 0,
             connection: crate::connection::Session::new(
                 kanto_client::http::HttpConnection::new("http://127.0.0.1:1", "fixture")
                     .unwrap()

@@ -26,7 +26,6 @@ pub(crate) async fn render(
         kanto_contracts::attachments::ATTACHMENT_PREVIEW_BYTES
     };
     let png_bytes = budget / 4 * 3;
-    let key = format!("{hash}:{edge}");
     let format = match content_type {
         "video/mp4" | "video/quicktime" | "video/3gpp" | "video/3gpp2" => "mov",
         "video/webm" | "video/x-matroska" => "matroska",
@@ -35,14 +34,14 @@ pub(crate) async fn render(
         "video/mp2t" => "mpegts",
         _ => return None,
     };
-    if let Some(png) = CACHE.lock().ok().and_then(|rows| {
-        rows.iter()
-            .find(|(cached, _)| cached == &key)
-            .map(|(_, png)| png.clone())
-    }) {
+    let key = format!("{format}:{hash}:{edge}");
+    if let Some(png) = cached(&key) {
         return Some(png);
     }
     let _permit = DECODERS.acquire().await.ok()?;
+    if let Some(png) = cached(&key) {
+        return Some(png);
+    }
     if file.metadata().ok()?.len() > super::MAX_INPUT_BYTES {
         return None;
     }
@@ -71,6 +70,15 @@ pub(crate) async fn render(
         }
     }
     Some(png)
+}
+
+fn cached(key: &str) -> Option<String> {
+    CACHE
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(cached, _)| cached == key)
+        .map(|(_, png)| png.clone())
 }
 
 async fn frame(file: &File, format: &str, edge: u32, png_bytes: usize) -> Option<String> {

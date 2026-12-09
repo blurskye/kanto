@@ -17,17 +17,22 @@ use gpui::{
 };
 use kanto_contracts::attachments::StoredAttachment;
 use kanto_contracts::device_preferences::{CodemodeCallView, ThinkingView, ToolCallView};
-use kanto_contracts::runs::questions::{PendingQuestion, QuestionStatus};
+use kanto_contracts::runs::{
+    pieces::{ChartKind, Piece, Series},
+    questions::{PendingQuestion, QuestionStatus},
+};
 use kanto_contracts::tools::{
-    project::ProjectToolDetails, ToolPresentation, ToolPresentationKind, ToolSources,
+    project::{FileChangeKind, ProjectToolDetails},
+    ToolPresentation, ToolPresentationKind, ToolSources,
 };
 use kanto_frontend_shared::conversations::chips::{self, ChipKind};
+use kanto_frontend_shared::conversations::pieces::{number_text, progress_fraction, ChartScale};
 use kanto_frontend_shared::conversations::run_projection::{ToolCall, ToolStatus};
 use kanto_frontend_shared::presentation::{
-    diffs::{line_diff, LineOp},
+    diffs::{line_diff_preview, LineDiff, LineOp},
     tool_output::{self, CommandText, ReadPage},
     tool_summary::tool_summary,
-    tool_views::{self, Script, SpawnedAgent, Syntax, OUTPUT_FOLD},
+    tool_views::{self, Script, Syntax, OUTPUT_FOLD},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -37,6 +42,7 @@ use std::{
 
 /// Longest output or diff a call shows in full, so one huge result cannot stall the list.
 const BODY_LINES: usize = 5_000;
+const SCRIPT_PAGE_LINES: usize = 100;
 
 pub(super) const NEW_DIVIDER_TOP: f32 = 4.;
 
@@ -57,6 +63,20 @@ fn new_divider(theme: Theme) -> impl IntoElement {
             a: theme.accent.a * 0.4,
             ..theme.accent
         }))
+}
+
+/// A chat with a bot dates what was said, like messaging: "Today 9:04" centred above it.
+fn day_line(label: &str, theme: Theme) -> impl IntoElement {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .mt(px(22.))
+        .mb(px(12.))
+        .text_size(px(crate::theme::TEXT_CAPTION))
+        .line_height(px(18.))
+        .text_color(theme.muted)
+        .child(label.to_owned())
 }
 
 /// One 30px action under a message, as the web's transcript actions are.
@@ -87,8 +107,8 @@ pub(crate) enum Action {
     Run(usize),
     /// Show a script's whole output, or its first lines again.
     Output(usize),
-    Agent(SpawnedAgent),
-    Editor(crate::editor::link::EditorLink),
+    Agent(String),
+    Editor(kanto_frontend_shared::editor::link::EditorLink),
 }
 
 pub(crate) type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -100,7 +120,6 @@ pub(crate) struct Look<'a> {
     pub tools: ToolCallView,
     /// A run is live, so its unsettled calls spin.
     pub active: bool,
-    pub editor_project: Option<&'a str>,
     pub agents: &'a [kanto_contracts::configuration::StoredAgent],
     pub workers: &'a [kanto_contracts::runs::workers::Worker],
     pub act: Option<&'a dyn Fn(Action) -> Handler>,
@@ -126,7 +145,7 @@ impl ChatView {
             Action::Call(index) => self.toggle_call(index, cx),
             Action::Run(index) => self.toggle_group(index, cx),
             Action::Output(index) => self.toggle_output(index, cx),
-            Action::Agent(agent) => self.open_agent(agent, cx),
+            Action::Agent(run_id) => self.open_agent(run_id, cx),
             Action::Editor(link) => cx.emit(super::ChatEvent::OpenEditor(link)),
         }
     }
@@ -145,7 +164,15 @@ impl ChatView {
         let visible =
             activity.step != ActivityStep::Hidden && row.is_some_and(|(_, fold)| !fold.is_gone());
         let divider = (self.new_row == Some(index)).then(|| new_divider(theme));
-        if !visible && divider.is_none() && activity.line.is_none() {
+        let day = visible
+            .then(|| self.day_lines.get(&index))
+            .flatten()
+            .map(|label| day_line(label, theme));
+        // The chat's open requests follow its newest line, as the mock's run notice does.
+        let tail = (index + 1 == self.activity.len())
+            .then(|| self.transcript_approvals(theme, cx))
+            .flatten();
+        if !visible && divider.is_none() && activity.line.is_none() && tail.is_none() {
             return div().into_any_element();
         }
         let headline = activity.line.as_ref().map(|line| {
@@ -153,7 +180,7 @@ impl ChatView {
                 .run
                 .as_ref()
                 .filter(|_| line.live)
-                .and_then(|run| run.created_at);
+                .and_then(|run| run.clock);
             let gap = match line.first_step {
                 ActivityStep::Inset => 2.,
                 ActivityStep::Pinned => 4.,
@@ -173,9 +200,13 @@ impl ChatView {
         });
         let mut below = px(18.);
         let content = row.filter(|_| visible).map(|(row, fold)| match row {
-            Row::User { text, files } => {
+            Row::User { text, files, bot } => {
                 below = px(24.);
-                user_message(text, files, &self.thumbnails, theme, cx)
+                let message = user_message(index, text, files, &self.thumbnails, theme, cx);
+                match self.said_by(bot.as_deref()) {
+                    Some(said) => bot_said(index, said, message, theme, cx),
+                    None => message,
+                }
             }
             Row::Assistant { text, id } => {
                 below = px(20.);
@@ -187,7 +218,16 @@ impl ChatView {
                 thought
             }
             Row::Tool(tool) => {
-                below = px(2.);
+                if let Some(card) = self.plan_card(index, tool, theme, cx) {
+                    below = px(24.);
+                    return card;
+                }
+                if let Some(card) = self.asked_project_card(tool, theme, cx) {
+                    below = px(20.);
+                    return card;
+                }
+                // The mock's `.tool { margin: 10px 0 }`: 10px between calls.
+                below = px(10.);
                 let chat = cx.entity().downgrade();
                 let act = move |action: Action| -> Handler {
                     let chat = chat.clone();
@@ -200,7 +240,6 @@ impl ChatView {
                     theme,
                     tools: self.tool_view,
                     active: self.run.is_some(),
-                    editor_project: self.folder.as_deref(),
                     agents: self.agents.as_deref().unwrap_or_default(),
                     workers: {
                         let workers = self.bar_workers(cx);
@@ -232,46 +271,68 @@ impl ChatView {
                 }
             }
             Row::Notice(text) => notice(text, theme),
-            Row::Failed => {
+            Row::Reminder { text, names } => {
+                let state = self.reminders.get(&index).copied();
+                reminder_line(index, text, names, state, window, theme, cx)
+            }
+            Row::Failed(reason) => {
+                // The mock's failed run notice: Failed, why, and Retry on the newest. A line
+                // the transcript gave no reason takes the feed's, for the newest failure.
                 below = px(20.);
-                let mut line = run_notice(
-                    icons::LU_ALERT,
-                    super::RUN_FAILURE.to_owned(),
-                    theme.danger,
-                    theme,
-                );
-                if let Some(disabled) = self.retry_button(index) {
-                    line = if disabled {
-                        line.child(div().px(px(8.)).text_color(theme.muted).child("Try again"))
-                    } else {
-                        line.child(
-                            limit_button("try-failed-turn", "Try again", false, false, theme)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    this.retry_failed_turn(index, cx);
-                                })),
-                        )
-                    };
-                    if let Some(error) = self.retry_notice() {
-                        line = line.child(div().w_full().text_color(theme.danger).child(error));
-                    }
+                let retry = self.retry_button(index);
+                let reason = reason
+                    .clone()
+                    .or_else(|| retry.and_then(|_| self.failure_reason(cx)));
+                let mut body = div()
+                    .child(div().text_color(theme.text).child(super::RUN_FAILURE))
+                    .children(reason.map(|reason| notice_meta(reason, theme)));
+                if let Some(disabled) = retry {
+                    body = body.child(
+                        notice_action(("retry-turn", index), "Retry", disabled, theme).when(
+                            !disabled,
+                            |button| {
+                                button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.retry_failed_turn(index, cx)
+                                }))
+                            },
+                        ),
+                    );
                 }
-                line.into_any_element()
+                run_notice_line(icons::LU_ALERT, theme.danger, body, theme).into_any_element()
             }
             Row::UsageLimit { run_id, state } => {
                 below = px(20.);
                 self.usage_limit(index, run_id.is_some(), state, theme, cx)
             }
+            Row::SignedOut {
+                provider_id,
+                account_id,
+                label,
+                ..
+            } => {
+                below = px(20.);
+                self.signed_out_line(index, provider_id, account_id, label, theme, cx)
+            }
+        });
+        // A reminder line reads the rest of its words when it opens.
+        let reminder = matches!(row, Some((Row::Reminder { .. }, _)));
+        let more = (visible && !reminder && self.deferred_at(index).is_some()).then(|| {
+            if self.reading_message.is_some() {
+                div()
+                    .text_color(theme.muted)
+                    .child("Load more")
+                    .into_any_element()
+            } else {
+                crate::settings::layout::outline_button("load-message", "Load more", theme)
+                    .on_click(cx.listener(move |chat, _: &ClickEvent, _, cx| {
+                        chat.load_more_message(index, cx);
+                    }))
+                    .into_any_element()
+            }
         });
         // The web's message column: 840px wide, 20px clear at each side, each item spaced by
         // its own bottom margin, and 24px under the last visible one.
-        let last_visible = self.activity[index + 1..]
-            .iter()
-            .enumerate()
-            .all(|(offset, row)| {
-                row.line.is_none()
-                    && (row.step == ActivityStep::Hidden
-                        || self.folds.get(index + 1 + offset).is_none_or(Fold::is_gone))
-            });
+        let last_visible = self.last_visible_row.is_none_or(|last| index >= last);
         if last_visible {
             below = px(24.);
         }
@@ -284,6 +345,7 @@ impl ChatView {
                 div()
                     .w_full()
                     .max_w(px(column_width()))
+                    .children(day)
                     .children(divider)
                     .children(headline)
                     .children(content.map(|content| {
@@ -299,7 +361,9 @@ impl ChatView {
                                     .border_color(theme.line)
                             })
                             .child(content)
-                    })),
+                            .children(more)
+                    }))
+                    .children(tail),
             )
             .into_any_element()
     }
@@ -360,6 +424,7 @@ impl ChatView {
             .when(shown, |column| {
                 column.child(
                     div()
+                        .id(("thought-markdown", index))
                         .w_full()
                         .italic()
                         .text_size(px(13.5))
@@ -381,21 +446,24 @@ impl ChatView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let body = markdown::answer(
-            text,
-            theme,
-            link_opener(cx),
-            markdown::AnswerRender::new(
-                index,
-                self.answer_pick.clone(),
-                self.transcript_focus.clone(),
-                cx.entity().downgrade(),
+        // The mock's desktop message: 15px on 24px lines (`.message`, 1.6).
+        let body = div()
+            .text_size(px(15.))
+            .line_height(px(24.))
+            .child(markdown::answer(
+                text,
                 theme,
-            ),
-        );
-        let rest = &self.rows[index + 1..];
-        let later_user = rest.iter().any(|row| matches!(row, Row::User { .. }));
-        let shown = (self.run.is_none() || later_user)
+                link_opener(cx),
+                markdown::AnswerRender::new(
+                    index,
+                    self.answer_pick.clone(),
+                    self.transcript_focus.clone(),
+                    cx.entity().downgrade(),
+                    theme,
+                ),
+            ))
+            .into_any_element();
+        let shown = (self.run.is_none() || self.last_user_row.is_some_and(|last| last > index))
             && !matches!(self.rows.get(index + 1), Some(Row::Tool(_)));
         if !shown {
             return body;
@@ -404,12 +472,13 @@ impl ChatView {
             id: ("copy", index).into(),
             text: text.to_owned(),
             label: None,
+            copied: "Copied",
             theme,
             interactive: true,
             message: true,
         };
         let mut row = div().mt(px(8.)).flex().items_center().gap(px(2.));
-        if crate::settings::prefs::copy_allowed() {
+        if !self.message_body_incomplete(index) {
             row = row.child(copy);
         }
         if let Some(message) = id {
@@ -429,43 +498,61 @@ impl ChatView {
 fn activity_line(
     line: &ActivityLine,
     index: usize,
-    created_at: Option<i64>,
+    clock: Option<(std::time::Duration, std::time::Instant)>,
     retry: Option<&super::rows::Retry>,
     theme: Theme,
     cx: &mut Context<ChatView>,
 ) -> AnyElement {
+    // A bot chat's work line (mock botchat/WorkLine.svelte) is smaller and secondary; the
+    // label of the step running now is in the text colour.
+    let work = line.work;
+    let (size, glyph, color) = if work {
+        (12., 13., theme.secondary)
+    } else {
+        (13., 14., theme.muted)
+    };
     let mut button = div()
         .id(("activity", index))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .min_h(px(28.))
+        .gap(px(if work { 7. } else { 8. }))
+        .min_h(px(if work { 26. } else { 28. }))
         .max_w_full()
-        .mx(px(-6.))
-        .px(px(6.))
+        .when(work, |button| button.ml(px(-2.)).pl(px(2.)).pr(px(6.)))
+        .when(!work, |button| button.mx(px(-6.)).px(px(6.)))
         .rounded(px(6.))
-        .text_size(px(13.))
-        .text_color(theme.muted)
+        .text_size(px(size))
+        .text_color(color)
         .when(retry.is_some(), |button| {
-            button.child(icons::icon(icons::KIT_REFRESH, px(14.), theme.muted))
+            button.child(icons::icon(icons::KIT_REFRESH, px(glyph), theme.muted))
         })
         .when(line.live && retry.is_none(), |button| {
             button.child(spinning_glyph(
                 ("activity-loader", index),
                 icons::LU_LOADER,
-                14.,
+                glyph,
                 theme.muted,
                 theme.motion,
             ))
         })
-        .child(div().min_w_0().truncate().child(retry.map_or_else(
-            || line.label.clone(),
-            |retry| retry.label(std::time::Instant::now()),
-        )))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .when(work && line.live, |label| label.text_color(theme.text))
+                .child(retry.map_or_else(
+                    || line.label.clone(),
+                    |retry| retry.label(std::time::Instant::now()),
+                )),
+        )
         .when_some(
-            created_at.filter(|_| retry.is_none()),
-            |button, created_at| {
-                let seconds = super::unix_seconds().saturating_sub(created_at).max(0) as u64;
+            line.time.clone().filter(|_| clock.is_none()),
+            |button, time| button.child(div().flex_none().text_color(theme.muted).child(time)),
+        )
+        .when_some(
+            clock.filter(|_| retry.is_none()),
+            |button, (elapsed, observed_at)| {
+                let seconds = elapsed.saturating_add(observed_at.elapsed()).as_secs();
                 button.child(meta(
                     kanto_frontend_shared::conversations::activity::duration(
                         seconds.saturating_mul(1000),
@@ -498,7 +585,7 @@ fn activity_line(
             } else {
                 icons::LU_CHEVRON_RIGHT
             },
-            px(12.),
+            px(if work { 13. } else { 12. }),
             theme.muted,
         ));
     // The mock fades the button's background and label in 120ms (CSS ease).
@@ -514,7 +601,11 @@ fn activity_line(
                 theme.motion,
             )
             .timing(crate::motion::HOVER, crate::motion::ease)
-            .foreground(theme.muted, theme.secondary, theme.secondary)
+            .foreground(
+                color,
+                if work { theme.text } else { theme.secondary },
+                if work { theme.text } else { theme.secondary },
+            )
             .focus_outline(theme.secondary),
         )
         .into_any_element()
@@ -724,21 +815,17 @@ fn copy_button(
     id: impl Into<ElementId>,
     text: String,
     label: Option<&'static str>,
-) -> Option<AnyElement> {
-    if !crate::settings::prefs::copy_allowed() {
-        return None;
+) -> AnyElement {
+    TranscriptCopy {
+        id: id.into(),
+        text,
+        label,
+        copied: "Copied",
+        theme: look.theme,
+        interactive: look.act.is_some(),
+        message: false,
     }
-    Some(
-        TranscriptCopy {
-            id: id.into(),
-            text,
-            label,
-            theme: look.theme,
-            interactive: look.act.is_some(),
-            message: false,
-        }
-        .into_any_element(),
-    )
+    .into_any_element()
 }
 
 const COPIED_FOR: std::time::Duration = std::time::Duration::from_millis(1600);
@@ -758,19 +845,22 @@ impl CopiedState {
 }
 
 #[derive(IntoElement)]
-struct TranscriptCopy {
-    id: ElementId,
-    text: String,
-    label: Option<&'static str>,
-    theme: Theme,
-    interactive: bool,
-    message: bool,
+pub(super) struct TranscriptCopy {
+    pub(super) id: ElementId,
+    pub(super) text: String,
+    /// The tooltip, and the button's words beside a call. A message's button is its icon.
+    pub(super) label: Option<&'static str>,
+    /// What the label reads for a moment after copying.
+    pub(super) copied: &'static str,
+    pub(super) theme: Theme,
+    pub(super) interactive: bool,
+    pub(super) message: bool,
 }
 
 pub(crate) struct CopyTooltip(pub(crate) &'static str);
 impl gpui::Render for CopyTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(6.)).py(px(4.)).text_size(px(11.)).child(self.0)
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::tooltip::body(self.0, window)
     }
 }
 
@@ -790,7 +880,7 @@ impl RenderOnce for TranscriptCopy {
         });
         let theme = self.theme;
         let label = if copied {
-            "Copied"
+            self.copied
         } else {
             self.label.unwrap_or("Copy")
         };
@@ -801,6 +891,7 @@ impl RenderOnce for TranscriptCopy {
         };
         let mut button = div()
             .id(self.id)
+            .debug_selector(|| "transcript-copy".into())
             .flex_none()
             .flex()
             .items_center()
@@ -857,7 +948,7 @@ impl RenderOnce for TranscriptCopy {
         .colored_child(theme.muted, theme.text, theme.text, move |color| {
             icons::icon(icon, px(if self.message { 17. } else { 14. }), color).into_any_element()
         });
-        if self.label.is_some() {
+        if self.label.is_some() && !self.message {
             feedback = feedback.child(label);
         }
         feedback
@@ -877,7 +968,7 @@ fn kind_icon(tool: &ToolCall, kind: ToolPresentationKind) -> &'static str {
         ToolPresentationKind::Command => icons::LU_TERMINAL,
         ToolPresentationKind::Search => icons::LU_SEARCH,
         ToolPresentationKind::Edit | ToolPresentationKind::Write => icons::LU_PENCIL,
-        ToolPresentationKind::Delegate => icons::LU_BOT,
+        ToolPresentationKind::Delegate => icons::AGENT,
         ToolPresentationKind::List => icons::TOOL_LIST,
         ToolPresentationKind::Fetch => icons::TOOL_FETCH,
         ToolPresentationKind::Memory => icons::TOOL_MEMORY,
@@ -886,7 +977,7 @@ fn kind_icon(tool: &ToolCall, kind: ToolPresentationKind) -> &'static str {
     }
 }
 
-/// The verb and the target of a summary, so the target can read brighter.
+/// The verb and the target of a summary, split so a long target can wrap on its own.
 fn split_target(
     summary: &str,
     target: Option<&str>,
@@ -908,7 +999,7 @@ fn split_target(
     (summary.to_owned(), None)
 }
 
-/// A compressed stretch: "Read 3 files, ran 1 shell command", its failures and a chevron.
+/// A compressed stretch: its summary, failures and a chevron.
 fn run_head(
     look: &Look<'_>,
     index: usize,
@@ -1006,7 +1097,7 @@ fn tool_message(
     let mut parts = vec![(verb.as_str(), None)];
     if let Some(target) = &target {
         parts.push((" ", None));
-        parts.push((target.as_str(), Some(theme.text)));
+        parts.push((target.as_str(), None));
     }
     let mut line = head(look, ("call", index), !expanded, Some(Action::Call(index)))
         .child(glyph(look, ("call-icon", index), icon, 15., color, pending))
@@ -1030,15 +1121,30 @@ fn tool_message(
         ));
     }
     let mut column = div().flex().flex_col().min_w_0().child(line);
+    if tool.status == ToolStatus::Succeeded {
+        if let Some(piece) = presentation
+            .and_then(|p| p.piece.as_ref())
+            .filter(|piece| !piece.is_interactive())
+        {
+            return column
+                .child(body(shown_piece(index, piece, look)))
+                .into_any_element();
+        }
+    }
     if !expanded {
         return column.into_any_element();
     }
     if let Some(sources) = presentation
         .and_then(|p| p.sources.clone())
-        .filter(|sources| !sources.links.is_empty())
+        .filter(|sources| !sources.links.is_empty() || sources.more)
     {
         // A search shows the links it returned; its raw output folds behind one line.
-        column = column.child(source_links(&sources, theme));
+        column = column.child(SourceLinks {
+            index,
+            sources,
+            theme,
+            interactive: look.act.is_some(),
+        });
         let open = look.unfolded.contains(&index);
         let mut toggle = div()
             .id(("raw-output", index))
@@ -1063,12 +1169,195 @@ fn tool_message(
         }
         return column.into_any_element();
     }
-    let content = match readable(tool, presentation) {
-        Some(Readable::Command { text, cut_off }) => command_output(look, index, &text, cut_off),
-        Some(Readable::Read { path, page }) => read_card(look, index, &path, &page),
-        None => tool_details(look, index, tool, presentation),
-    };
+    let readable = presentation.and_then(|presentation| match &presentation.project_details {
+        Some(ProjectToolDetails::Command(outcome))
+            if presentation.kind == ToolPresentationKind::Command =>
+        {
+            tool_output::command_text(&tool.details, outcome)
+                .map(|text| command_output(look, index, &text, outcome.output_truncated))
+        }
+        _ if tool.name == "file_read"
+            && presentation.kind == ToolPresentationKind::Read
+            && tool.status == ToolStatus::Succeeded =>
+        {
+            let path = presentation.target.as_deref().or(tool.target.as_deref())?;
+            let page = tool_output::read_page(&tool.details)?;
+            Some(read_card(look, index, path, &page))
+        }
+        _ => None,
+    });
+    let content = readable.unwrap_or_else(|| tool_details(look, index, tool, presentation));
     column.child(body(content)).into_any_element()
+}
+
+fn shown_piece(index: usize, piece: &Piece, look: &Look<'_>) -> AnyElement {
+    let theme = look.theme;
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(theme.line)
+        .bg(theme.panel)
+        .text_size(px(13.))
+        .text_color(theme.secondary)
+        .children(piece.heading().map(|title| {
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text)
+                .child(title.to_owned())
+        }));
+    match piece {
+        Piece::Table { columns, rows, .. } => {
+            let row = |cells: &[String], header| {
+                div()
+                    .flex()
+                    .border_b_1()
+                    .border_color(theme.line)
+                    .children(cells.iter().map(|cell| {
+                        div()
+                            .flex_none()
+                            .w(px(140.))
+                            .p(px(5.))
+                            .when(header, |cell| cell.font_weight(FontWeight::MEDIUM))
+                            .child(cell.clone())
+                    }))
+            };
+            card = card.child(
+                div()
+                    .id(("piece-table", index))
+                    .max_h(px(360.))
+                    .overflow_scroll()
+                    .child(row(columns, true))
+                    .children(rows.iter().map(|cells| row(cells, false))),
+            );
+        }
+        Piece::Card { body, link, .. } => {
+            card = card.child(body.clone());
+            if let Some(link) = link.as_ref().filter(|link| link.is_web()) {
+                let url = link.url.clone();
+                let label = link.label.clone().unwrap_or_else(|| url.clone());
+                card = card.child(
+                    div()
+                        .id(("piece-link", index))
+                        .text_color(theme.primary)
+                        .child(label)
+                        .when(look.act.is_some(), |link| {
+                            link.cursor_pointer()
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                        }),
+                );
+            }
+        }
+        Piece::Progress { label, value, max } => {
+            let fraction = progress_fraction(*value, *max);
+            card = card
+                .child(format!(
+                    "{label} — {} / {}",
+                    number_text(*value),
+                    number_text(*max)
+                ))
+                .child(
+                    div().h(px(5.)).rounded_full().bg(theme.line).child(
+                        div()
+                            .w(relative(fraction as f32))
+                            .h_full()
+                            .rounded_full()
+                            .bg(theme.accent),
+                    ),
+                );
+        }
+        Piece::Chart {
+            chart,
+            labels,
+            series,
+            ..
+        } => {
+            card = card.child(piece_chart(index, *chart, labels, series, theme));
+        }
+        Piece::Choices { .. } | Piece::Form { .. } => {}
+    }
+    card.into_any_element()
+}
+
+fn piece_chart(
+    index: usize,
+    chart: ChartKind,
+    labels: &[String],
+    series: &[Series],
+    theme: Theme,
+) -> impl IntoElement {
+    let scale = ChartScale::new(series);
+    let colors = [theme.accent, theme.secondary];
+    let plotted = series.to_vec();
+    div()
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let count = plotted.first().map_or(0, |item| item.values.len());
+                    if count == 0 {
+                        return;
+                    }
+                    let step = bounds.size.width * (1.0 / count as f32);
+                    let y =
+                        |value| bounds.bottom() - bounds.size.height * scale.fraction(value) as f32;
+                    for (group, item) in plotted.iter().enumerate() {
+                        let color = colors[group];
+                        let mut line = gpui::PathBuilder::stroke(px(1.5));
+                        for (x, &value) in item.values.iter().enumerate() {
+                            let center = bounds.left() + step * (x as f32 + 0.5);
+                            let point = gpui::point(center, y(value));
+                            if chart == ChartKind::Bar {
+                                let bar = step * (0.7 / plotted.len() as f32);
+                                let left = center - step * 0.35 + bar * group as f32;
+                                let baseline = y(0.);
+                                let area = gpui::Bounds::new(
+                                    gpui::point(left, point.y.min(baseline)),
+                                    gpui::size(
+                                        bar,
+                                        (point.y.max(baseline) - point.y.min(baseline)).max(px(1.)),
+                                    ),
+                                );
+                                window.paint_quad(gpui::fill(area, color));
+                            } else if x == 0 {
+                                line.move_to(point);
+                                let dot = gpui::Bounds::new(
+                                    gpui::point(point.x - px(2.), point.y - px(2.)),
+                                    gpui::size(px(4.), px(4.)),
+                                );
+                                window.paint_quad(gpui::fill(dot, color));
+                            } else {
+                                line.line_to(point);
+                            }
+                        }
+                        if chart == ChartKind::Line {
+                            if let Ok(path) = line.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    }
+                },
+            )
+            .w_full()
+            .h(px(96.)),
+        )
+        .child(
+            div()
+                .id(("piece-chart-values", index))
+                .max_h(px(128.))
+                .overflow_y_scroll()
+                .children(labels.iter().enumerate().map(|(point, label)| {
+                    let values = series
+                        .iter()
+                        .map(|item| format!("{}: {}", item.name, number_text(item.values[point])))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    note(format!("{label} — {values}"), theme)
+                })),
+        )
 }
 
 /// The mock's `.tool-body`: under the row's text, 2px above and 10px below.
@@ -1079,37 +1368,6 @@ fn body(content: AnyElement) -> Div {
         .mb(px(10.))
         .min_w_0()
         .child(content)
-}
-
-/// A finished command or file read in the backend's exact shape. Anything else keeps
-/// its raw output.
-enum Readable {
-    Command { text: CommandText, cut_off: bool },
-    Read { path: String, page: ReadPage },
-}
-
-fn readable(tool: &ToolCall, presentation: Option<&ToolPresentation>) -> Option<Readable> {
-    let presentation = presentation?;
-    match presentation.kind {
-        ToolPresentationKind::Read if tool.status == ToolStatus::Succeeded => {
-            let path = presentation
-                .target
-                .clone()
-                .or_else(|| tool.target.clone())?;
-            Some(Readable::Read {
-                path,
-                page: tool_output::read_page(&tool.details)?,
-            })
-        }
-        ToolPresentationKind::Command => match &presentation.project_details {
-            Some(ProjectToolDetails::Command(outcome)) => Some(Readable::Command {
-                text: tool_output::command_text(&tool.details, outcome)?,
-                cut_off: outcome.output_truncated,
-            }),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// "OUTPUT" in 10px mono capitals, with a copy button at the right.
@@ -1130,7 +1388,7 @@ fn output_head(
         .text_size(px(10.))
         .text_color(look.theme.muted)
         .child(label.to_uppercase())
-        .children(copy_button(look, id, text, None))
+        .child(copy_button(look, id, text, None))
 }
 
 /// Recorded text in 12px mono at 1.6, cut to [`BODY_LINES`] lines.
@@ -1145,13 +1403,17 @@ fn pre(text: &str, theme: Theme) -> Div {
     if rest > 0 {
         shown.push_str(&format!("\n… {rest} more lines"));
     }
+    preformatted(shown, theme)
+}
+
+fn preformatted(text: String, theme: Theme) -> Div {
     div()
         .min_w_0()
         .font_family(theme.mono)
         .text_size(px(12.))
         .line_height(px(19.2))
         .text_color(theme.secondary)
-        .child(shown)
+        .child(text)
 }
 
 fn note(text: impl Into<SharedString>, theme: Theme) -> Div {
@@ -1223,11 +1485,6 @@ fn read_card(look: &Look<'_>, index: usize, path: &str, page: &ReadPage) -> AnyE
         .filter(|name| !name.is_empty())
         .unwrap_or(path)
         .to_owned();
-    let source = page
-        .source
-        .strip_suffix('\n')
-        .map(|text| text.strip_suffix('\r').unwrap_or(text))
-        .unwrap_or(&page.source);
     let head = div()
         .flex()
         .flex_row()
@@ -1249,13 +1506,17 @@ fn read_card(look: &Look<'_>, index: usize, path: &str, page: &ReadPage) -> AnyE
                 .font_family(theme.mono)
                 .child(name),
         )
-        .children(copy_button(
+        .child(copy_button(
             look,
             ("copy-source", index),
             page.source.clone(),
-            Some("Copy exact source"),
+            Some(if page.more {
+                "Copy page"
+            } else {
+                "Copy exact source"
+            }),
         ));
-    let content = if source.is_empty() {
+    let content = if page.source.is_empty() {
         div()
             .px(px(12.))
             .py(px(8.))
@@ -1309,13 +1570,16 @@ fn read_card(look: &Look<'_>, index: usize, path: &str, page: &ReadPage) -> AnyE
         .overflow_hidden()
         .child(head)
         .child(content)
+        .when(page.more, |card| {
+            card.child(note("More lines follow this page.", theme).px(px(10.)))
+        })
         .into_any_element()
 }
 
 /// The changes a call recorded: each file's line diff, and how many files were left out.
-pub(super) fn changes(presentation: &ToolPresentation) -> (Vec<(String, Vec<LineOp>)>, usize) {
+fn changes(presentation: &ToolPresentation) -> (Vec<(String, LineDiff)>, usize) {
     let lines = |value: &str| value.lines().map(str::to_owned).collect::<Vec<_>>();
-    let diff = |before: &str, after: &str| line_diff(&lines(before), &lines(after));
+    let diff = |before: &str, after: &str| line_diff_preview(&lines(before), &lines(after));
     if let Some(ProjectToolDetails::FileEdits {
         files,
         omitted_files,
@@ -1351,31 +1615,52 @@ fn tool_details(
     let theme = look.theme;
     let (files, omitted) = presentation.map(changes).unwrap_or_default();
     let mut column = div().flex().flex_col().gap(px(6.));
-    for (file_index, (path, ops)) in files.iter().enumerate() {
-        let source = presentation.and_then(|p| match &p.project_details {
-            Some(ProjectToolDetails::FileEdits { files, .. }) => files
-                .iter()
-                .find(|file| file.path == *path)
-                .map(|file| file.after.clone()),
-            _ => p.after.clone(),
-        });
-        let editor = look
-            .editor_project
-            .and_then(|project| {
+    let has_files = !files.is_empty();
+    for (file_index, (path, diff)) in files.into_iter().enumerate() {
+        let (kind, source) = presentation
+            .map(|p| match &p.project_details {
+                Some(ProjectToolDetails::FileEdits { files, .. }) => {
+                    let file = &files[file_index];
+                    (
+                        file.kind,
+                        (file.kind != FileChangeKind::Deleted).then(|| file.after.clone()),
+                    )
+                }
+                _ => (FileChangeKind::Modified, p.after.clone()),
+            })
+            .unwrap_or_default();
+        let editor = presentation
+            .filter(|p| {
+                kind != FileChangeKind::Deleted
+                    && (tool.status == ToolStatus::Succeeded
+                        || matches!(
+                            &p.project_details,
+                            Some(ProjectToolDetails::FileEdits { .. })
+                        ))
+            })
+            .and_then(|p| p.edit_checkout.as_ref())
+            .and_then(|checkout| {
                 let target = kanto_contracts::projects::editor::FileTarget {
-                    project_directory_id: project.to_owned(),
-                    path: path.clone(),
+                    project_directory_id: checkout.project_directory_id.clone(),
+                    path: match &checkout.worktree {
+                        Some(worktree) => format!("{worktree}/{path}"),
+                        None => path.clone(),
+                    },
                 };
-                target.valid().then(|| crate::editor::link::EditorLink {
-                    project: project.to_owned(),
-                    path: Some(path.clone()),
-                })
+                target
+                    .valid()
+                    .then(|| kanto_frontend_shared::editor::link::EditorLink {
+                        project: target.project_directory_id,
+                        path: Some(target.path),
+                    })
             })
             .and_then(|link| look.handler(Action::Editor(link)));
         column = column.child(EditCard {
             id: SharedString::from(format!("edit-card-{index}-{file_index}")),
-            path: path.clone(),
-            ops: ops.clone(),
+            path,
+            kind,
+            ops: diff.ops,
+            approximate: diff.approximate,
             source,
             theme,
             interactive: look.act.is_some(),
@@ -1390,7 +1675,7 @@ fn tool_details(
     }
     // The diffs already show what a successful edit wrote; its text output repeats them.
     let repeats = tool.status == ToolStatus::Succeeded
-        && !files.is_empty()
+        && has_files
         && omitted == 0
         && tool.details.trim().is_empty();
     if !repeats {
@@ -1399,7 +1684,7 @@ fn tool_details(
     column.into_any_element()
 }
 
-/// The counts and the context window both come from the diff actually displayed.
+/// Count the additions and removals in an exact diff.
 fn diff_counts(ops: &[LineOp]) -> (usize, usize) {
     (
         ops.iter().filter(|op| matches!(op, LineOp::Add(_))).count(),
@@ -1433,7 +1718,9 @@ struct DiffState {
 struct EditCard {
     id: SharedString,
     path: String,
+    kind: FileChangeKind,
     ops: Vec<LineOp>,
+    approximate: bool,
     source: Option<String>,
     theme: Theme,
     interactive: bool,
@@ -1451,7 +1738,6 @@ impl RenderOnce for EditCard {
             state.full
         });
         let theme = self.theme;
-        let (added, removed) = diff_counts(&self.ops);
         let large = self.ops.len()
             + self
                 .ops
@@ -1460,7 +1746,7 @@ impl RenderOnce for EditCard {
                 .count()
             > 4000;
         let keep = diff_context(&self.ops);
-        let can_elide = added + removed > 0 && self.ops.len() > added && keep.contains(&false);
+        let can_elide = keep.contains(&false);
         let mut header = div()
             .flex()
             .items_center()
@@ -1487,7 +1773,15 @@ impl RenderOnce for EditCard {
                             .to_owned(),
                     ),
             );
-        if !large {
+        header = header.children(match self.kind {
+            FileChangeKind::Created => Some(meta("Created", theme)),
+            FileChangeKind::Deleted => Some(meta("Deleted", theme)),
+            FileChangeKind::Modified => None,
+        });
+        if self.approximate {
+            header = header.child(meta("Approximate diff", theme));
+        } else {
+            let (added, removed) = diff_counts(&self.ops);
             header = header
                 .child(div().text_color(theme.success).child(format!("+{added}")))
                 .child(div().text_color(theme.danger).child(format!("−{removed}")));
@@ -1517,90 +1811,86 @@ impl RenderOnce for EditCard {
             );
         }
         if let Some(source) = &self.source {
-            if crate::settings::prefs::copy_allowed() {
-                header = header.child(TranscriptCopy {
-                    id: (ElementId::from(self.id.clone()), "copy").into(),
-                    text: source.clone(),
-                    label: Some(if large {
-                        "Copy written file"
-                    } else {
-                        "Copy exact source"
-                    }),
-                    theme,
-                    interactive: self.interactive,
-                    message: false,
-                });
-            }
+            header = header.child(TranscriptCopy {
+                id: (ElementId::from(self.id.clone()), "copy").into(),
+                text: source.clone(),
+                label: Some("Copy exact source"),
+                copied: "Copied",
+                theme,
+                interactive: self.interactive,
+                message: false,
+            });
         }
         let mut lines = div()
             .py(px(8.))
             .font_family(theme.mono)
             .text_size(px(12.))
             .line_height(px(19.8));
-        if large {
-            for tokens in
-                tool_views::highlight(self.source.as_deref().unwrap_or_default(), &self.path)
-                    .iter()
-                    .take(BODY_LINES)
-            {
-                lines = lines.child(script_line(tokens, theme));
-            }
-        } else {
-            let mut offset = 0;
-            while offset < self.ops.len().min(BODY_LINES) {
-                if !full && can_elide && !keep[offset] {
-                    let start = offset;
-                    while offset < self.ops.len() && !keep[offset] {
-                        offset += 1;
-                    }
-                    let state = state.clone();
-                    lines = lines.child(
-                        crate::motion::feedback(
-                            div()
-                                .id((self.id.clone(), start))
-                                .w_full()
-                                .min_h(px(26.))
-                                .py(px(4.))
-                                .px(px(12.))
-                                .border_y_1()
-                                .border_color(theme.line)
-                                .text_size(px(11.))
-                                .text_center()
-                                .cursor_pointer()
-                                .on_click(move |_: &ClickEvent, _, cx| {
-                                    state.update(cx, |state, cx| {
-                                        state.full = true;
-                                        cx.notify();
-                                    });
-                                }),
-                            theme.panel,
-                            theme.hover,
-                            theme.hover,
-                            theme.motion,
-                        )
-                        .foreground(theme.muted, theme.text, theme.text)
-                        .child(format!("⋯ {} unchanged lines · Show", offset - start)),
-                    );
+        let mut offset = 0;
+        let mut shown = 0;
+        while offset < self.ops.len() && shown < BODY_LINES {
+            shown += 1;
+            if (large || (!full && can_elide)) && !keep[offset] {
+                let start = offset;
+                while offset < self.ops.len() && !keep[offset] {
+                    offset += 1;
+                }
+                if large {
+                    lines =
+                        lines.child(note(format!("⋯ {} unchanged lines", offset - start), theme));
                     continue;
                 }
-                let (sign, line, color, fill) = match &self.ops[offset] {
-                    LineOp::Context(line) => (" ", line, theme.secondary, None),
-                    LineOp::Remove(line) => {
-                        ("-", line, theme.danger, Some(theme.danger.alpha(0.1)))
-                    }
-                    LineOp::Add(line) => ("+", line, theme.success, Some(theme.success.alpha(0.1))),
-                };
+                let state = state.clone();
                 lines = lines.child(
-                    div()
-                        .flex()
-                        .px(px(10.))
-                        .text_color(color)
-                        .when_some(fill, |row, fill| row.bg(fill))
-                        .child(div().flex_none().w(px(16.)).child(sign))
-                        .child(div().flex_1().min_w_0().child(line.clone())),
+                    crate::motion::feedback(
+                        div()
+                            .id((self.id.clone(), start))
+                            .w_full()
+                            .min_h(px(26.))
+                            .py(px(4.))
+                            .px(px(12.))
+                            .border_y_1()
+                            .border_color(theme.line)
+                            .text_size(px(11.))
+                            .text_center()
+                            .cursor_pointer()
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                state.update(cx, |state, cx| {
+                                    state.full = true;
+                                    cx.notify();
+                                });
+                            }),
+                        theme.panel,
+                        theme.hover,
+                        theme.hover,
+                        theme.motion,
+                    )
+                    .foreground(theme.muted, theme.text, theme.text)
+                    .child(format!("⋯ {} unchanged lines", offset - start)),
                 );
-                offset += 1;
+                continue;
             }
+            let (sign, line, color, fill) = match &self.ops[offset] {
+                LineOp::Context(line) => (" ", line, theme.secondary, None),
+                LineOp::Remove(line) => ("-", line, theme.danger, Some(theme.danger.alpha(0.1))),
+                LineOp::Add(line) => ("+", line, theme.success, Some(theme.success.alpha(0.1))),
+            };
+            lines = lines.child(
+                div()
+                    .flex()
+                    .px(px(10.))
+                    .text_color(color)
+                    .when_some(fill, |row, fill| row.bg(fill))
+                    .child(div().flex_none().w(px(16.)).child(sign))
+                    .child(div().flex_1().min_w_0().child(line.clone())),
+            );
+            offset += 1;
+        }
+        if offset < self.ops.len() {
+            lines = lines.child(note(
+                format!("{} diff lines not shown.", self.ops.len() - offset),
+                theme,
+            ));
         }
         div()
             .min_w_0()
@@ -1636,45 +1926,89 @@ fn card_action(id: ElementId, theme: Theme) -> crate::motion::Feedback {
 }
 
 /// The links a search returned: title, address and excerpt.
-fn source_links(sources: &ToolSources, theme: Theme) -> AnyElement {
-    let mut list = div().ml(px(22.)).flex().flex_col().min_w_0();
-    for (index, source) in sources.links.iter().take(4).enumerate() {
-        let mut link = div()
-            .id(("returned-source", index))
-            .text_color(theme.secondary)
-            .child(source_link_text(&source.title, theme))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .child(source_link_text(&source.url, theme)),
-            );
-        if source.url.starts_with("https://") || source.url.starts_with("http://") {
-            let url = source.url.clone();
-            // The mock's anchors keep their colours on hover/press and have no transition.
-            link = link
-                .cursor_pointer()
-                .hover(move |style| style.text_color(theme.secondary))
-                .active(move |style| style.text_color(theme.secondary))
-                .on_click(move |_, _, cx| cx.open_url(&url));
+#[derive(IntoElement)]
+struct SourceLinks {
+    index: usize,
+    sources: ToolSources,
+    theme: Theme,
+    interactive: bool,
+}
+
+impl RenderOnce for SourceLinks {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = self.theme;
+        let sources = self.sources;
+        let state = window.use_keyed_state(("source-links-open", self.index), cx, |_, _| false);
+        let open = *state.read(cx);
+        let mut list = div()
+            .id(("source-links", self.index))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .when(open, |list| list.max_h(px(360.)).overflow_y_scroll());
+        for (index, source) in sources
+            .links
+            .iter()
+            .take(if open { usize::MAX } else { 4 })
+            .enumerate()
+        {
+            let mut link = div()
+                .id(("returned-source", index))
+                .text_color(theme.secondary)
+                .child(source_link_text(&source.title, theme))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .child(source_link_text(&source.url, theme)),
+                );
+            if source.url.starts_with("https://") || source.url.starts_with("http://") {
+                let url = source.url.clone();
+                // The mock's anchors keep their colours on hover/press and have no transition.
+                link = link
+                    .cursor_pointer()
+                    .hover(move |style| style.text_color(theme.secondary))
+                    .active(move |style| style.text_color(theme.secondary))
+                    .on_click(move |_, _, cx| cx.open_url(&url));
+            }
+            let mut item = div()
+                .py(px(4.))
+                .text_size(px(13.))
+                .text_color(theme.secondary)
+                .child(link);
+            if let Some(excerpt) = &source.excerpt {
+                item = item.child(
+                    div()
+                        .mt(px(3.))
+                        .mb(px(12.))
+                        .text_size(px(12.))
+                        .line_height(px(18.6))
+                        .child(source_excerpt(excerpt)),
+                );
+            }
+            list = list.child(item);
         }
-        let mut item = div()
-            .py(px(4.))
-            .text_size(px(13.))
-            .text_color(theme.secondary)
-            .child(link);
-        if let Some(excerpt) = &source.excerpt {
-            item = item.child(
-                div()
-                    .mt(px(3.))
-                    .mb(px(12.))
-                    .text_size(px(12.))
-                    .line_height(px(18.6))
-                    .child(source_excerpt(excerpt)),
+        let mut column = div().ml(px(22.)).min_w_0().child(list);
+        if sources.more {
+            column = column.child(note("Not all sources were recorded.", theme));
+        }
+        if sources.links.len() > 4 && self.interactive {
+            column = column.child(
+                card_action(("more-sources", self.index).into(), theme)
+                    .child(if open {
+                        "Show fewer sources".to_owned()
+                    } else {
+                        format!("Show {} more sources", sources.links.len() - 4)
+                    })
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        state.update(cx, |open, cx| {
+                            *open = !*open;
+                            cx.notify();
+                        });
+                    }),
             );
         }
-        list = list.child(item);
+        column
     }
-    list.into_any_element()
 }
 
 /// CSS underlines sit 4px below the baseline, rather than at GPUI's font-defined position.
@@ -1770,95 +2104,144 @@ fn search_excerpt_caps_characters_not_bytes() {
     assert_eq!(source_excerpt(&"é".repeat(120)), "é".repeat(120));
 }
 
-/// A spawned worker's face and task; the row opens it in the Subagents panel.
+/// A spawned worker's role and task; the row opens it in the Subagents panel.
 fn agent_row(look: &Look<'_>, index: usize, tool: &ToolCall) -> AnyElement {
     let theme = look.theme;
     let agent = tool_views::spawned_agent(tool);
-    let presentation = tool_views::presentation(tool);
-    let minimal = !look.expanded(index);
-    let worker = look.workers.iter().find(|worker| {
-        worker.parent_run_id.is_some()
-            && tool_views::agent_matches(
-                &agent,
-                &tool_views::Worker {
-                    run_id: &worker.run_id,
-                    agent_id: worker.agent_id.as_deref(),
-                    assignment: &worker.assignment,
-                    assignment_truncated: worker.assignment_truncated,
-                },
-            )
+    let worker = agent.run_id.as_deref().and_then(|id| {
+        look.workers
+            .iter()
+            .find(|worker| worker.parent_run_id.is_some() && worker.run_id == id)
     });
     let profile = crate::avatar::agent::profile(look.agents, Some(&agent.agent), &agent.agent);
     let name = worker
         .map(|worker| worker.name.as_str())
         .or_else(|| profile.map(|profile| profile.name.as_str()))
-        .unwrap_or_default();
+        .unwrap_or(&agent.agent);
     let task = worker
         .map(|worker| worker.assignment.as_str())
         .unwrap_or(&agent.task);
-    let label = crate::avatar::agent::label(name, task);
-    let done = worker.is_some_and(|worker| !worker.status.is_active());
+    let live = worker.is_some_and(|worker| worker.status.is_active());
     let failed = tool_views::failed(tool.status);
-    // An agent that never started has nothing to open; the row says why instead.
-    let openable = !failed && !agent.agent.is_empty();
-    let mut summary = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .child(div().truncate().text_color(theme.text).child(label));
-    if !minimal {
-        summary = summary.child(
+    let action = agent.run_id.filter(|_| !failed).map(Action::Agent);
+    // The mock's WorkMark leads: the spinner while it works, then the ring around how it ended.
+    let lead = if live {
+        agent_slot(true, ("spawned-agent-spinner", index), theme)
+    } else {
+        let end = if failed {
+            crate::workspace::WorkEnd::Failed
+        } else {
+            crate::workspace::WorkEnd::Done
+        };
+        agent_slot(false, ("spawned-agent-spinner", index), theme).child(
+            crate::workspace::work_mark(theme, format!("spawned-agent-{index}"), Some(end)),
+        )
+    };
+    // "Sol · Verify the tests": the role, then the task dimmed after one space, as one line.
+    head(look, ("agent", index), true, action)
+        .child(lead)
+        .child(
             div()
-                .flex_none()
                 .flex()
-                .items_center()
-                .h(px(18.))
-                .ml(px(8.))
-                .px(px(5.))
-                .rounded(px(4.))
-                .border_1()
-                .border_color(theme.line)
-                .font_family(theme.mono)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(px(10.))
-                .text_color(theme.muted)
-                .child(if agent.background {
-                    "background"
-                } else {
-                    "waits"
-                }),
-        );
-    }
-    let action = openable.then(|| Action::Agent(agent.clone()));
-    let mut line = head(look, ("agent", index), minimal, action)
-        .child(crate::avatar::agent::face(name, profile, 18., done, theme))
-        .child(summary);
-    if !minimal || failed {
-        line = line.child(meta(tool_views::status_label(tool.status), theme));
-    }
-    if !minimal {
-        if let Some(ms) = tool_views::duration_ms(tool, presentation.as_ref()) {
-            line = line.child(
-                meta(tool_views::clock(ms), theme)
-                    .min_w(px(20.))
-                    .flex()
-                    .justify_end(),
-            );
-        }
-    }
-    if openable {
-        line = line.child(icons::icon(icons::LU_PANEL_RIGHT, px(13.), theme.muted));
-    }
-    line.into_any_element()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(if live { theme.text } else { theme.muted })
+                        .child(name.to_owned()),
+                )
+                .children((!task.is_empty()).then(|| {
+                    div()
+                        .min_w_0()
+                        .single_line()
+                        .text_color(theme.muted)
+                        .child(format!(" · {}", task.replace(['\n', '\r'], " ")))
+                })),
+        )
+        .children(failed.then(|| meta(tool_views::status_label(tool.status), theme)))
+        .into_any_element()
 }
 
-/// An exec call drawn as its script: the header, then the code, the calls and the output.
+pub(super) fn agent_slot(live: bool, id: impl Into<gpui::ElementId>, theme: Theme) -> Div {
+    div()
+        .w(px(16.))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .children(live.then(|| crate::motion::spinner(id, theme.secondary, theme.motion)))
+}
+
+/// Show one page of recorded output at a time, without shaping off-page lines.
+#[derive(IntoElement)]
+struct ScriptOutput {
+    index: usize,
+    text: String,
+    line_count: usize,
+    theme: Theme,
+    interactive: bool,
+}
+
+impl RenderOnce for ScriptOutput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = self.theme;
+        let pages = self.line_count.div_ceil(SCRIPT_PAGE_LINES);
+        let state = window.use_keyed_state(("script-output-page", self.index), cx, |_, _| 0usize);
+        let page = (*state.read(cx)).min(pages - 1);
+        let first = page * SCRIPT_PAGE_LINES;
+        let text = self
+            .text
+            .split('\n')
+            .skip(first)
+            .take(SCRIPT_PAGE_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut column = div().child(
+            div()
+                .id(SharedString::from(format!(
+                    "script-output-{}-{page}",
+                    self.index
+                )))
+                .max_h(px(512.))
+                .overflow_y_scroll()
+                .child(preformatted(text, theme)),
+        );
+        if pages > 1 {
+            let mut controls = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(note(format!("Page {} of {pages}", page + 1), theme));
+            if self.interactive {
+                for (label, target) in [
+                    ("Previous", page.checked_sub(1)),
+                    ("Next", (page + 1 < pages).then_some(page + 1)),
+                ] {
+                    if let Some(target) = target {
+                        let state = state.clone();
+                        controls = controls.child(
+                            card_action((label, self.index).into(), theme)
+                                .child(label)
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    state.update(cx, |page, cx| {
+                                        *page = target;
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                }
+            }
+            column = column.child(controls);
+        }
+        column
+    }
+}
+
+/// An exec call drawn as the mock's script card: a "Script" head with what the calls changed and
+/// how many there were, the code on demand (always while it runs), one row per call with how it
+/// ended, then what the script returned.
 fn script_card(look: &Look<'_>, index: usize, tool: &ToolCall, calls: &[ToolCall]) -> AnyElement {
     let theme = look.theme;
-    let expanded = look.expanded(index);
     let Script {
         code,
         output,
@@ -1867,73 +2250,106 @@ fn script_card(look: &Look<'_>, index: usize, tool: &ToolCall, calls: &[ToolCall
     let pending = look.active && tool.status.is_running();
     let exec_failed = tool_views::failed(tool.status);
     let failed_calls = calls.iter().filter(|call| call.failed).count();
-    let count = format!(
-        "{} {}",
-        calls.len(),
-        if calls.len() == 1 { "tool" } else { "tools" }
-    );
-    let (icon, color) = if pending {
-        (icons::LU_LOADER, theme.muted)
+    // The code folds away once the script ends; the head opens it again.
+    let code_open = pending || look.flipped.contains(&index);
+    let lead = if pending {
+        crate::workspace::status_running(theme, format!("script-{index}"))
     } else if exec_failed {
-        (icons::LU_ALERT, theme.danger)
+        crate::workspace::work_mark(
+            theme,
+            format!("script-{index}"),
+            Some(crate::workspace::WorkEnd::Failed),
+        )
     } else {
-        (icons::LU_CODE, theme.muted)
+        icons::icon(icons::LU_CODE, px(14.), theme.muted).into_any_element()
     };
-    let verb = if pending {
-        "Running a script"
-    } else {
-        "Ran a script"
-    };
-    let tally = format!(" · {count}");
-    let mut line = head(
-        look,
-        ("script", index),
-        !expanded,
-        Some(Action::Call(index)),
-    )
-    .child(glyph(
-        look,
-        ("script-icon", index),
-        icon,
-        15.,
-        color,
-        pending,
-    ))
-    .child(div().flex_1().min_w_0().child(spans(
-        &[(verb, None), (tally.as_str(), Some(theme.muted))],
-        theme.sans,
-        theme.secondary,
-    )));
+    let mut end = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .font_family(theme.mono)
+        .text_size(px(12.));
     if failed_calls > 0 {
-        line = line.child(meta(format!("{failed_calls} failed"), theme));
-    } else if !pending && !exec_failed {
-        line = line.child(icons::icon(icons::LU_CHECK, px(13.), theme.success));
-    }
-    if expanded {
-        if let Some(ms) = tool_views::duration_ms(tool, tool_views::presentation(tool).as_ref()) {
-            line = line.child(meta(tool_views::format_duration(ms), theme));
+        end = end.child(
+            div()
+                .text_color(theme.danger)
+                .child(format!("{failed_calls} failed")),
+        );
+    } else if exec_failed {
+        end = end.child(div().text_color(theme.danger).child("Failed"));
+    } else {
+        let added: usize = calls.iter().map(|call| call.added).sum();
+        let removed: usize = calls.iter().map(|call| call.removed).sum();
+        end = end.children(line_changes(added, removed, theme));
+        if !pending {
+            end = end.child(div().text_color(theme.muted).child(format!(
+                "{} {}",
+                calls.len(),
+                if calls.len() == 1 { "call" } else { "calls" }
+            )));
         }
-        line = line.child(icons::icon(
-            icons::LU_CHEVRON_DOWN,
-            px(12.),
-            theme.secondary,
-        ));
     }
-    let column = div().flex().flex_col().min_w_0().child(line);
-    if !expanded {
-        return column.into_any_element();
-    }
+    let handler = (!pending)
+        .then(|| look.handler(Action::Call(index)))
+        .flatten();
+    let head = div()
+        .id(("script", index))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(9.))
+        .h(px(36.))
+        .px(px(12.))
+        .text_color(theme.secondary)
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lead),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .text_color(theme.text)
+                .child("Script"),
+        )
+        .child(end)
+        .when_some(handler, |head, handler| {
+            let keyboard = handler.clone();
+            head.cursor_pointer()
+                .hover(move |style| style.bg(theme.hover))
+                .on_click(move |_: &ClickEvent, window, cx| handler(window, cx))
+                .on_key_down(move |event, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        keyboard(window, cx);
+                    }
+                })
+        });
+    // Settings' preview (it has no actions) draws the card flat in its band, as the mock does.
+    let flat = look.act.is_none();
     let mut card = div()
-        .ml(px(22.))
-        .mt(px(4.))
-        .mb(px(10.))
         .min_w_0()
-        .rounded(px(8.))
+        .flex()
+        .flex_col()
+        .rounded(px(11.))
         .border_1()
-        .border_color(theme.line)
-        .bg(theme.panel)
-        .overflow_hidden();
-    if !code.is_empty() {
+        .overflow_hidden()
+        .map(|card| {
+            if flat {
+                card.mt(px(4.)).border_color(gpui::transparent_black())
+            } else {
+                card.my(px(10.)).border_color(theme.line).bg(theme.panel)
+            }
+        })
+        .child(head);
+    if let Some(code) = code.filter(|code| code_open && !code.is_empty()) {
         let mut text = div()
             .id(("script-code", index))
             .overflow_x_scroll()
@@ -1949,94 +2365,141 @@ fn script_card(look: &Look<'_>, index: usize, tool: &ToolCall, calls: &[ToolCall
         card = card.child(
             div()
                 .relative()
-                .border_b_1()
+                .border_t_1()
                 .border_color(theme.line)
                 .child(text)
-                .children(
-                    copy_button(look, ("copy-script", index), code.clone(), None)
-                        .map(|copy| div().absolute().top(px(6.)).right(px(6.)).child(copy)),
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .child(copy_button(
+                            look,
+                            ("copy-script", index),
+                            code.clone(),
+                            None,
+                        )),
                 ),
         );
     }
     if !calls.is_empty() {
-        let mut list = div().py(px(4.)).border_b_1().border_color(theme.line);
+        let mut list = div().p(px(4.)).border_t_1().border_color(theme.line);
         for (position, call) in calls.iter().enumerate() {
-            let (mark, mark_color) = if call.failed {
-                (icons::LU_X, theme.danger)
-            } else if call.pending {
-                (icons::LU_LOADER, theme.muted)
+            let mark = if call.pending && look.active {
+                crate::workspace::status_running(theme, format!("script-{index}-{position}"))
             } else {
-                (icons::LU_CHECK, theme.success)
+                crate::workspace::work_mark(
+                    theme,
+                    format!("script-{index}-{position}"),
+                    Some(if call.failed {
+                        crate::workspace::WorkEnd::Failed
+                    } else {
+                        crate::workspace::WorkEnd::Done
+                    }),
+                )
             };
-            let row = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .min_h(px(28.))
-                .px(px(12.))
-                .font_family(theme.mono)
-                .text_size(px(12.))
-                .line_height(px(16.8))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(16.))
-                        .flex()
-                        .items_center()
-                        .child(glyph(
-                            look,
-                            ("script-call", index * 1000 + position),
-                            mark,
-                            13.,
-                            mark_color,
-                            call.pending && look.active,
-                        )),
+            // A failed call says why at its end, an edit what it changed, and the others their
+            // short result ("2 lines", "4 passed"), or how long they took without one.
+            let result = if call.failed {
+                div()
+                    .flex_none()
+                    .max_w(px(240.))
+                    .truncate()
+                    .text_color(theme.danger)
+                    .child(call.error.clone().unwrap_or_else(|| "Failed".to_owned()))
+            } else if call.added > 0 || call.removed > 0 {
+                div().flex_none().flex().gap(px(4.)).children(line_changes(
+                    call.added,
+                    call.removed,
+                    theme,
+                ))
+            } else {
+                div().flex_none().text_color(theme.muted).child(
+                    call.result
+                        .clone()
+                        .or_else(|| call.duration_ms.map(tool_views::format_duration))
+                        .unwrap_or_default(),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(theme.text)
-                        .child(call.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme.muted)
-                        .child(call.target.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(theme.muted)
-                        .child(call.duration.clone().unwrap_or_default()),
-                );
-            list = list.child(row);
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(9.))
+                    .min_h(px(28.))
+                    .px(px(8.))
+                    .font_family(theme.mono)
+                    .text_size(px(12.))
+                    .line_height(px(16.8))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(mark),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.text)
+                            .child(call.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.muted)
+                            .child(call.target.clone()),
+                    )
+                    .child(result),
+            );
         }
         card = card.child(list);
     }
-    if !output.is_empty() {
-        let lines: Vec<&str> = output.split('\n').collect();
+    if !output.is_empty() && !pending {
+        let line_count = output.split('\n').count();
         let unfolded = look.unfolded.contains(&index);
         let shown = if unfolded {
-            output.clone()
+            ScriptOutput {
+                index,
+                text: output.clone(),
+                line_count,
+                theme,
+                interactive: look.act.is_some(),
+            }
+            .into_any_element()
         } else {
-            lines[..lines.len().min(OUTPUT_FOLD)].join("\n")
+            let first = output
+                .split('\n')
+                .take(OUTPUT_FOLD)
+                .collect::<Vec<_>>()
+                .join("\n");
+            preformatted(first, theme)
+                .text_color(theme.muted)
+                .into_any_element()
         };
         let mut section = div()
             .px(px(12.))
-            .pt(px(6.))
-            .pb(px(10.))
-            .child(output_head(
-                look,
-                ("copy-script-output", index),
-                "Output",
-                output.clone(),
-            ))
-            .child(pre(&shown, theme));
-        if lines.len() > OUTPUT_FOLD {
+            .py(px(8.))
+            .border_t_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .font_family(theme.mono)
+                    .text_size(px(12.))
+                    .line_height(px(19.2))
+                    .text_color(theme.muted)
+                    .child(div().flex_none().child("\u{2192}"))
+                    .child(div().flex_1().min_w_0().child(shown)),
+            );
+        if line_count > OUTPUT_FOLD {
             let mut more = div()
                 .id(("script-more", index))
                 .mt(px(6.))
@@ -2045,7 +2508,7 @@ fn script_card(look: &Look<'_>, index: usize, tool: &ToolCall, calls: &[ToolCall
                 .child(if unfolded {
                     "Show less".to_owned()
                 } else {
-                    format!("Show all {} lines", lines.len())
+                    format!("Show all {line_count} lines")
                 });
             if let Some(handler) = look.handler(Action::Output(index)) {
                 more = more
@@ -2057,7 +2520,29 @@ fn script_card(look: &Look<'_>, index: usize, tool: &ToolCall, calls: &[ToolCall
         }
         card = card.child(section);
     }
-    column.child(card).into_any_element()
+    card.into_any_element()
+}
+
+/// "+added" in green and "−removed" in red, each only when there are any.
+fn line_changes(added: usize, removed: usize, theme: Theme) -> Vec<AnyElement> {
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(
+            div()
+                .text_color(theme.success)
+                .child(format!("+{added}"))
+                .into_any_element(),
+        );
+    }
+    if removed > 0 {
+        parts.push(
+            div()
+                .text_color(theme.danger)
+                .child(format!("\u{2212}{removed}"))
+                .into_any_element(),
+        );
+    }
+    parts
 }
 
 /// One line of a script, coloured as the mock colours scripts.
@@ -2106,19 +2591,23 @@ pub(crate) fn tool_preview(
 ) -> AnyElement {
     let rows: Vec<Row> = calls.into_iter().map(Row::Tool).collect();
     let (folds, scripts) = fold_rows(&rows, tools, codemode, &HashSet::new());
+    // The script's code stays folded, as in a finished chat.
     let none = HashSet::new();
     let look = Look {
         theme,
         tools,
         active: false,
-        editor_project: None,
         agents: &[],
         workers: &[],
         act: None,
         flipped: &none,
         unfolded: &none,
     };
-    let mut column = div().flex().flex_col().gap(px(2.));
+    // Calls keep the chat's 10px around them; the script card sets its own margin.
+    let mut column = div().flex().flex_col().gap(px(10.));
+    if codemode == CodemodeCallView::Tools {
+        column = column.py(px(10.));
+    }
     for (index, (row, fold)) in rows.iter().zip(&folds).enumerate() {
         if let (Row::Tool(tool), false) = (row, fold.is_gone()) {
             column = column.child(tool_row(&look, index, tool, fold, &rows, &scripts));
@@ -2127,7 +2616,68 @@ pub(crate) fn tool_preview(
     column.into_any_element()
 }
 
+/// A bot that started the chat speaks where you would, with its name above and its face beside;
+/// the face opens the bot's page.
+fn bot_said(
+    index: usize,
+    bot: &kanto_contracts::bots::Bot,
+    message: AnyElement,
+    theme: Theme,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
+    let id = bot.id.clone();
+    let face = div()
+        .id(("bot-said-face", index))
+        .flex_none()
+        .size(px(30.))
+        .mt(px(18.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.hover))
+        .child(crate::avatar::avatar(
+            ("bot-said", index),
+            crate::avatar::Look::of(bot),
+            26.,
+            theme,
+        ))
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            cx.emit(super::ChatEvent::EditBot(id.clone()))
+        }));
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_end()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .px(px(6.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.secondary)
+                        .child(bot.name.clone()),
+                )
+                .child(message),
+        )
+        .child(face)
+        .into_any_element()
+}
+
 fn user_message(
+    index: usize,
     text: &str,
     files: &[StoredAttachment],
     thumbnails: &HashMap<String, Arc<Image>>,
@@ -2158,7 +2708,6 @@ fn user_message(
                         &file.content_type,
                         thumbnails.get(&file.id).cloned(),
                         None,
-                        false,
                         theme,
                     ))
                     .child(
@@ -2193,9 +2742,10 @@ fn user_message(
         .border_1()
         .border_color(theme.line)
         .bg(theme.raised)
-        .text_sm()
-        .line_height(px(22.4))
-        .child(sent_message_text(text, theme));
+        // `.user-bubble`: 15px on 24px lines, as the answer.
+        .text_size(px(15.))
+        .line_height(px(24.))
+        .child(sent_message_text(index, text, theme));
     column
         .child(div().w_full().flex().flex_row().justify_end().child(bubble))
         .into_any_element()
@@ -2208,7 +2758,7 @@ struct SentParts {
 }
 
 fn sent_parts(text: &str) -> Option<SentParts> {
-    let draft = chips::parse(text);
+    let (draft, spans) = chips::parse_with_spans(text);
     if draft.chips.is_empty() {
         return None;
     }
@@ -2218,7 +2768,7 @@ fn sent_parts(text: &str) -> Option<SentParts> {
         context: Vec::new(),
     };
     let mut from = 0;
-    for (range, chip) in chips::spans(&draft.text, &draft.chips) {
+    for (range, chip) in spans.into_iter().zip(&draft.chips) {
         parts.text.push_str(&draft.text[from..range.start]);
         from = range.end;
         if matches!(chip.kind, ChipKind::File { .. } | ChipKind::Agent { .. }) {
@@ -2238,12 +2788,29 @@ fn sent_parts(text: &str) -> Option<SentParts> {
     Some(parts)
 }
 
-fn sent_message_text(text: &str, theme: Theme) -> AnyElement {
+fn sent_message_text(index: usize, text: &str, theme: Theme) -> AnyElement {
     let Some(parts) = sent_parts(text) else {
         return text.to_owned().into_any_element();
     };
     let mut body = div().flex().flex_col().min_w_0();
-    for chip in parts.context {
+    for (chip_index, chip) in parts.context.into_iter().enumerate() {
+        let text = match &chip.kind {
+            ChipKind::Paste { text }
+            | ChipKind::Quote { text, .. }
+            | ChipKind::Terminal { text, .. }
+            | ChipKind::Editor { text, .. }
+            | ChipKind::Browser { text, .. } => text,
+            ChipKind::Agent { .. } | ChipKind::File { .. } => unreachable!(),
+        };
+        let copy = TranscriptCopy {
+            id: SharedString::from(format!("sent-context-{index}-{chip_index}")).into(),
+            text: text.clone(),
+            label: Some("Copy text"),
+            copied: "Copied",
+            theme,
+            interactive: true,
+            message: false,
+        };
         let (label, excerpt, note) = match &chip.kind {
             ChipKind::Paste { .. } => (chip.label(), None, ""),
             ChipKind::Quote { text, note } => {
@@ -2266,6 +2833,7 @@ fn sent_message_text(text: &str, theme: Theme) -> AnyElement {
         };
         let note = (!note.is_empty()).then(|| format!("· {note}"));
         let kind = chip.kind;
+        let quote = matches!(&kind, ChipKind::Quote { .. });
         let editor = matches!(&kind, ChipKind::Editor { .. });
         body = body.child(
             div()
@@ -2292,6 +2860,8 @@ fn sent_message_text(text: &str, theme: Theme) -> AnyElement {
                 .child(
                     div()
                         .min_w_0()
+                        // Keep the kind readable; the variable-length excerpt takes the ellipsis.
+                        .when(quote, |label| label.flex_none())
                         .when(editor, |label| label.flex_none().max_w(relative(0.65)))
                         .single_line()
                         .text_color(theme.secondary)
@@ -2305,7 +2875,8 @@ fn sent_message_text(text: &str, theme: Theme) -> AnyElement {
                         .single_line()
                         .text_color(theme.text)
                         .child(text)
-                })),
+                }))
+                .child(copy),
         );
     }
     if !parts.text.trim().is_empty() {
@@ -2343,11 +2914,11 @@ fn sent_text_routes_references_to_pills_without_changing_plain_prompts() {
 }
 
 /// The handler a link in chat text calls: it opens the link in this chat's window.
-fn link_opener(cx: &mut gpui::Context<ChatView>) -> super::markdown::LinkOpener {
+pub(super) fn link_opener(cx: &mut gpui::Context<ChatView>) -> super::markdown::LinkOpener {
     let chat = cx.entity().downgrade();
     std::rc::Rc::new(
-        move |url: &str, _window: &mut gpui::Window, cx: &mut gpui::App| {
-            chat.update(cx, |chat, cx| chat.open_link(url, cx)).ok();
+        move |link, _window: &mut gpui::Window, cx: &mut gpui::App| {
+            chat.update(cx, |chat, cx| chat.open_link(link, cx)).ok();
         },
     )
 }
@@ -2432,7 +3003,7 @@ fn run_notice(icon: &'static str, label: String, color: Hsla, theme: Theme) -> D
         .gap_y(px(6.))
         .min_h(px(crate::theme::ROW))
         .text_size(px(crate::theme::TEXT_BASE))
-        .child(div().flex_none().child(icons::icon(icon, px(14.), color)))
+        .child(icons::icon(icon, px(14.), color))
         .child(
             div()
                 .min_w_0()
@@ -2440,6 +3011,76 @@ fn run_notice(icon: &'static str, label: String, color: Hsla, theme: Theme) -> D
                 .text_color(theme.text)
                 .child(label),
         )
+}
+
+/// The mock's run notice: an icon in a 16 by 24 box, then the body's words, details and buttons
+/// on one line when they fit, wrapping beside the icon when they don't.
+pub(super) fn run_notice_line(icon: &'static str, color: Hsla, body: Div, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .text_size(px(crate::theme::TEXT_BASE))
+        .line_height(px(20.))
+        .text_color(theme.secondary)
+        .child(
+            div()
+                .flex_none()
+                .w(px(16.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icons::icon(icon, px(14.), color)),
+        )
+        .child(
+            body.flex()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(10.))
+                .gap_y(px(4.))
+                .min_w_0()
+                .min_h(px(24.)),
+        )
+}
+
+/// A run notice's detail: muted and small, as the reset time or a failure's reason.
+pub(super) fn notice_meta(text: impl Into<SharedString>, theme: Theme) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(crate::theme::TEXT_SMALL))
+        .text_color(theme.muted)
+        .child(text.into())
+}
+
+/// A run notice's button: a 24px outline in the line colour, secondary words that turn to text.
+pub(super) fn notice_action(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    disabled: bool,
+    theme: Theme,
+) -> crate::motion::Feedback {
+    let clear = gpui::transparent_black();
+    let hover = if disabled { clear } else { theme.hover };
+    let lit = if disabled {
+        theme.secondary
+    } else {
+        theme.text
+    };
+    crate::motion::feedback(div().id(id), clear, hover, hover, theme.motion)
+        .foreground(theme.secondary, lit, lit)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(24.))
+        .px(px(9.))
+        .border_1()
+        .border_color(theme.line)
+        .rounded(px(crate::theme::RADIUS))
+        .text_size(px(crate::theme::TEXT_SMALL))
+        .whitespace_nowrap()
+        .when(!disabled, |button| button.focus_hover().cursor_pointer())
+        .child(label)
 }
 
 fn limit_meta(text: impl Into<SharedString>, theme: Theme) -> Div {
@@ -2453,12 +3094,8 @@ fn limit_meta(text: impl Into<SharedString>, theme: Theme) -> Div {
 struct LimitTooltip(SharedString);
 
 impl gpui::Render for LimitTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(6.))
-            .py(px(4.))
-            .text_size(px(11.))
-            .child(self.0.clone())
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::tooltip::body(self.0.clone(), window)
     }
 }
 
@@ -2504,6 +3141,46 @@ fn limit_button(
 }
 
 impl ChatView {
+    /// The mock's signin notice: "<Provider> is signed out", and on the newest line either
+    /// Sign in again (Settings › Providers at that account) or, once it is signed in, Retry.
+    fn signed_out_line(
+        &self,
+        index: usize,
+        provider_id: &str,
+        account_id: &str,
+        label: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let line = run_notice(
+            icons::LU_ALERT,
+            format!("{label} is signed out"),
+            theme.danger,
+            theme,
+        )
+        .id(("signed-out", index));
+        let current = index + 1 == self.rows.len() && self.run.is_none();
+        if !current {
+            return line.into_any_element();
+        }
+        let action = if self.sign_in_ready {
+            limit_button("signed-out-retry", "Retry", false, false, theme).on_click(
+                cx.listener(move |chat, _: &ClickEvent, _, cx| chat.retry_signed_out(index, cx)),
+            )
+        } else {
+            let (provider_id, account_id) = (provider_id.to_owned(), account_id.to_owned());
+            limit_button("signed-out-sign-in", "Sign in again", false, false, theme).on_click(
+                cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(super::ChatEvent::SignIn {
+                        provider_id: provider_id.clone(),
+                        account_id: Some(account_id.clone()),
+                    })
+                }),
+            )
+        };
+        line.child(action).into_any_element()
+    }
+
     fn usage_limit(
         &self,
         index: usize,
@@ -2513,7 +3190,10 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use crate::dropdown::{self, Placement};
-        use kanto_contracts::{providers::inventory, runs::RunStop};
+        use kanto_contracts::{
+            providers::inventory,
+            runs::{ResumeTrigger, RunStop},
+        };
         let RunStop::UsageLimit {
             provider,
             account_label,
@@ -2523,32 +3203,28 @@ impl ChatView {
         } = &state.stop;
         let provider =
             inventory::find_provider(provider).map_or(provider.as_str(), |item| item.label);
-        let details = format!("{provider} · {account_label} · {}", self.model_name(model));
-        let mut row = run_notice(
-            icons::CLOCK,
-            format!("Usage limit reached · {provider}"),
-            theme.muted,
-            theme,
-        )
-        .id(("usage-limit", index))
-        .tooltip(move |_, cx| cx.new(|_| LimitTooltip(details.clone().into())).into());
+        // The mock's limit notice: "Usage limit", the reset as its detail, and the account it
+        // ran out on in the tooltip.
+        let details = format!("{provider} · {account_label}, {}", self.model_name(model));
+        let mut row = run_notice(icons::CLOCK, "Usage limit".into(), theme.muted, theme)
+            .id(("usage-limit", index))
+            .tooltip(move |_, cx| cx.new(|_| LimitTooltip(details.clone().into())).into());
         if let Some(resumed) = &state.resumed {
-            return row
-                .child(limit_meta(
-                    match resumed.trigger {
-                        kanto_contracts::runs::ResumeTrigger::AtReset => "Resumed at reset".into(),
-                        kanto_contracts::runs::ResumeTrigger::OtherAccount
-                        | kanto_contracts::runs::ResumeTrigger::Unknown => {
-                            format!("Resumed on {provider} · {}", resumed.account_label)
-                        }
-                    },
-                    theme,
-                ))
-                .into_any_element();
+            let label = if resumed.trigger == Some(ResumeTrigger::AtReset) {
+                "Resumed at reset".into()
+            } else if let Some(account) = &resumed.account_label {
+                format!("Resumed on {provider}, {account}")
+            } else {
+                "Resumed".into()
+            };
+            return row.child(limit_meta(label, theme)).into_any_element();
         }
         if let Some(reset) = resets_at {
             row = row.child(limit_meta(
-                super::rows::reset_label(*reset, super::unix_seconds()),
+                kanto_frontend_shared::presentation::resets::resets_in(
+                    *reset,
+                    super::unix_seconds(),
+                ),
                 theme,
             ));
         }
@@ -2639,7 +3315,7 @@ impl ChatView {
                     .child(
                         dropdown::row("limit-model-settings", theme)
                             .child(icons::icon(icons::SETTINGS, px(14.), theme.muted))
-                            .child("Pools & models")
+                            .child("Models")
                             .on_click(cx.listener(|chat, _: &ClickEvent, _, cx| {
                                 chat.dismiss_limit_menu(cx);
                                 cx.emit(super::ChatEvent::PoolsAndModels);
@@ -2675,13 +3351,7 @@ impl ChatView {
                         chat.dismiss_limit_menu(cx)
                     }),
                 ));
-            row = row.child(actions).when(self.limit_error, |row| {
-                row.child(
-                    div()
-                        .text_color(theme.danger)
-                        .child("Couldn't save. Try again."),
-                )
-            });
+            row = row.child(actions);
         }
         row.into_any_element()
     }
@@ -2697,16 +3367,116 @@ fn notice(text: &str, theme: Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn question_lead(status: QuestionStatus) -> &'static str {
-    match status {
-        QuestionStatus::Pending => "Waiting for your answer",
-        QuestionStatus::Answered => "Answered",
-        QuestionStatus::Dismissed => "Dismissed",
-        QuestionStatus::Cancelled => "Not answered, the run stopped",
+/// "Reminded: Budget, Tone", or "Reminded" when the row has no names.
+fn reminder_label(names: &[String]) -> String {
+    if names.is_empty() {
+        "Reminded".to_owned()
+    } else {
+        format!("Reminded: {}", names.join(", "))
     }
 }
 
-/// A single line, including the chosen answers after the question has been answered.
+/// The reminder prompts went to the model here: a quiet line at the end of the turn's side.
+/// The mock's ReminderLine: "Reminded: Stay in budget" at the right under your message, opening
+/// to the words the reminders sent. The chevron turns over 160ms (`ease`); reduced motion turns
+/// it at once.
+fn reminder_line(
+    index: usize,
+    text: &str,
+    names: &[String],
+    state: Option<(bool, std::time::Instant)>,
+    window: &mut Window,
+    theme: Theme,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
+    let open = state.is_some_and(|(open, _)| open);
+    let turn = match state {
+        Some((open, at)) if theme.motion => {
+            let progress = (at.elapsed().as_secs_f32() / REMINDER_TURN).min(1.);
+            if progress < 1. {
+                window.request_animation_frame();
+            }
+            let eased = crate::motion::ease(progress);
+            if open {
+                eased
+            } else {
+                1. - eased
+            }
+        }
+        _ => f32::from(u8::from(open)),
+    };
+    let has_text = !text.trim().is_empty();
+    let group = SharedString::from(format!("reminder-{index}"));
+    let button = div()
+        .id(("reminder", index))
+        .group(group.clone())
+        .max_w_full()
+        .min_h(px(28.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(px(8.))
+        .text_size(px(12.5))
+        .text_color(theme.muted)
+        .child(icons::icon(icons::KIT_REPEAT, px(13.), theme.muted))
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(theme.secondary)
+                .when(has_text, |label| {
+                    label.group_hover(group.clone(), |style| style.text_color(theme.text))
+                })
+                .child(reminder_label(names)),
+        )
+        .when(has_text, |button| {
+            button
+                .cursor_pointer()
+                .hover(move |style| style.bg(theme.hover))
+                .on_click(
+                    cx.listener(move |chat, _: &ClickEvent, _, cx| chat.toggle_reminder(index, cx)),
+                )
+                .child(
+                    svg()
+                        .path(icons::KIT_CHEVRON)
+                        .size(px(13.))
+                        .flex_none()
+                        .text_color(theme.muted)
+                        .with_transformation(gpui::Transformation::rotate(gpui::percentage(
+                            turn * 0.5,
+                        ))),
+                )
+        });
+    div()
+        .flex()
+        .flex_col()
+        .items_end()
+        .min_w_0()
+        .mt(px(4.))
+        .child(button)
+        .when(open && has_text, |line| {
+            line.child(
+                div()
+                    .max_w(px(560.))
+                    .px(px(8.))
+                    .pt(px(2.))
+                    .pb(px(4.))
+                    .text_size(px(12.5))
+                    .line_height(px(12.5 * 1.5))
+                    .text_color(theme.secondary)
+                    .child(text.to_owned()),
+            )
+        })
+        .into_any_element()
+}
+
+/// The reminder chevron's turn, in seconds.
+const REMINDER_TURN: f32 = 0.16;
+
+/// Resolved questions stay in the transcript as a single status line.
 fn question_row(
     question: &PendingQuestion,
     name: Option<&str>,
@@ -2714,74 +3484,143 @@ fn question_row(
     index: usize,
 ) -> AnyElement {
     let theme = look.theme;
-    let (path, color) = match question.status {
-        QuestionStatus::Pending => (icons::LU_LOADER, theme.warning),
-        QuestionStatus::Answered => (icons::CHECK, theme.success),
-        QuestionStatus::Dismissed | QuestionStatus::Cancelled => (icons::CLOSE, theme.muted),
-    };
-    let icon = svg().path(path).size(px(13.)).text_color(color);
-    let icon = if question.status == QuestionStatus::Pending && theme.motion {
-        icon.with_animation(
-            ("question-spinner", index),
-            gpui::Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-            |icon, turn| {
-                icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(turn)))
-            },
-        )
-        .into_any_element()
-    } else {
-        icon.into_any_element()
-    };
-    let answer = question
-        .answers
-        .as_ref()
-        .filter(|answers| question.status == QuestionStatus::Answered && !answers.is_empty())
-        .map(|answers| {
-            answers
-                .iter()
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" · ")
-        });
-    let detail = answer
-        .or_else(|| question.questions.first().map(|q| q.question.clone()))
-        .unwrap_or_default()
-        .replace(['\n', '\r'], " ");
-    div()
-        .mt(px(4.))
+    let label = question
+        .questions
+        .first()
+        .map_or_else(String::new, |q| q.question.replace(['\n', '\r'], " "));
+    let separator = || div().flex_none().child("·");
+    let mut row = div()
+        .id(("question-summary", index))
         .min_w_0()
-        .h(px(28.))
+        .min_h(px(24.))
         .flex()
         .items_center()
         .gap(px(6.))
         .text_size(px(12.))
-        .text_color(theme.secondary)
-        .child(
-            div()
-                .w(px(16.))
-                .flex_none()
-                .flex()
-                .justify_center()
-                .child(icon),
-        )
-        .children(name.map(|name| {
-            div()
-                .max_w(gpui::relative(0.25))
-                .flex_none()
-                .truncate()
-                .text_color(theme.text)
-                .font_weight(FontWeight::MEDIUM)
-                .child(name.to_owned())
-        }))
-        .child(div().flex_none().child(question_lead(question.status)))
-        .child(div().min_w_0().truncate().child(detail))
-        .into_any_element()
+        .text_color(theme.muted);
+    match question.status {
+        QuestionStatus::Pending => {
+            row = row
+                .child(crate::workspace::status_running(
+                    theme,
+                    format!("question-{index}"),
+                ))
+                .children(name.map(|name| {
+                    div()
+                        .flex_none()
+                        .text_color(theme.text)
+                        .child(name.to_owned())
+                }))
+                .child(div().flex_none().child("Waiting for your answer"))
+                .child(separator())
+                .child(div().min_w_0().truncate().child(label));
+        }
+        QuestionStatus::Answered => {
+            let answer = question
+                .answers
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" · ")
+                .replace(['\n', '\r'], " ");
+            row = row
+                .child(icons::icon(icons::CHECK, px(13.), theme.success))
+                .child(
+                    div()
+                        .min_w_0()
+                        .max_w(gpui::relative(0.55))
+                        .truncate()
+                        .child(label),
+                )
+                .child(separator())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text)
+                        .child(answer),
+                );
+        }
+        QuestionStatus::Dismissed | QuestionStatus::Cancelled => {
+            let status = if question.status == QuestionStatus::Dismissed {
+                "Dismissed"
+            } else {
+                "Not answered"
+            };
+            row = row
+                .child(div().w(px(13.)).flex_none().child("−"))
+                .child(div().flex_none().child(status))
+                .child(separator())
+                .child(div().min_w_0().truncate().child(label));
+        }
+    }
+    row.into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reminded_line_names_the_prompts_sent() {
+        assert_eq!(reminder_label(&[]), "Reminded");
+        let names = ["Stay in budget".to_owned(), "Tone".to_owned()];
+        assert_eq!(reminder_label(&names), "Reminded: Stay in budget, Tone");
+    }
+
+    #[gpui::test]
+    fn attachment_with_a_file_read_header_copies_the_raw_body(cx: &mut gpui::TestAppContext) {
+        const RAW: &str = "Read file, lines 1-2. EOF.\n1: first\n2: last";
+        struct Attachment;
+        impl gpui::Render for Attachment {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let presentation = ToolPresentation {
+                    kind: ToolPresentationKind::Read,
+                    title: "Read attachment".into(),
+                    target: Some("notes.txt".into()),
+                    ..Default::default()
+                };
+                let tool = ToolCall {
+                    id: "read".into(),
+                    name: "read_attachment".into(),
+                    title: presentation.title.clone(),
+                    target: presentation.target.clone(),
+                    presentation_json: Some(serde_json::to_string(&presentation).unwrap()),
+                    arguments_json: "{}".into(),
+                    details: RAW.into(),
+                    status: ToolStatus::Succeeded,
+                    duration_ms: None,
+                };
+                let look = Look {
+                    theme: Theme::dark(),
+                    tools: ToolCallView::Full,
+                    active: false,
+                    agents: &[],
+                    workers: &[],
+                    act: Some(&|_| Rc::new(|_, _| {})),
+                    flipped: &HashSet::new(),
+                    unfolded: &HashSet::new(),
+                };
+                tool_call(&look, 0, &tool, None)
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Attachment);
+        cx.run_until_parked();
+        let copy = cx
+            .debug_bounds("transcript-copy")
+            .expect("the attachment has a copy button");
+        cx.simulate_click(copy.center(), gpui::Modifiers::default());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some(RAW)
+            );
+        });
+    }
 
     #[test]
     fn python_read_lines_have_keyword_tokens() {
@@ -2796,8 +3635,8 @@ mod tests {
 
     #[test]
     fn diff_head_counts_added_and_removed_lines() {
-        let ops = line_diff(&["old".into()], &["new".into(), "extra".into()]);
-        assert_eq!(diff_counts(&ops), (2, 1));
+        let diff = line_diff_preview(&["old".into()], &["new".into(), "extra".into()]);
+        assert_eq!(diff_counts(&diff.ops), (2, 1));
     }
 
     #[test]
@@ -2832,10 +3671,13 @@ mod tests {
             files,
             vec![(
                 "src/main.rs".to_owned(),
-                vec![
-                    LineOp::Remove("old 雪".into()),
-                    LineOp::Add("new 雪".into())
-                ]
+                LineDiff {
+                    ops: vec![
+                        LineOp::Remove("old 雪".into()),
+                        LineOp::Add("new 雪".into()),
+                    ],
+                    approximate: false,
+                },
             )]
         );
         assert_eq!(omitted, 1);

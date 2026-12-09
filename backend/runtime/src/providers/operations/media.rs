@@ -1,6 +1,7 @@
 //! Runtime media effect boundary. No scheduler, chat account fallback or replay.
 //! Provider adapters own the requests; this module owns admission, settings,
 //! inputs, outcomes and the saved operation record.
+pub mod dictation;
 pub(crate) mod dispatch;
 pub mod foreground;
 mod reporting;
@@ -22,7 +23,6 @@ use crate::{
         Database,
     },
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::{
     media_settings::*,
     providers::{metadata::Model, operations::ProviderOperation, pools::ModelSelection},
@@ -135,51 +135,35 @@ pub struct OutputFile {
     pub bytes: Vec<u8>,
     pub usage: MediaUsage,
 }
-pub(crate) fn reported_usage(
-    raw: Option<&serde_json::Value>,
-    kind: MediaKind,
-) -> Result<MediaUsage, Failure> {
-    let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
-        return Ok(MediaUsage::default());
+pub(crate) fn reported_usage(raw: Option<&serde_json::Value>, kind: MediaKind) -> MediaUsage {
+    let Some(raw) = raw.filter(|raw| raw.is_object()) else {
+        return MediaUsage::default();
     };
-    if !raw.is_object() {
-        return Err(Failure::Unknown);
-    }
-    let number = |path: &str| -> Result<Option<u64>, Failure> {
+    let number = |path: &str| {
         raw.pointer(path)
-            .filter(|value| !value.is_null())
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|n| *n <= i64::MAX as u64)
-                    .ok_or(Failure::Unknown)
-            })
-            .transpose()
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= crate::providers::usage_reporting::MAX_USAGE_TOKENS)
     };
     let details = if kind == MediaKind::Image {
         "/input_tokens_details"
     } else {
         "/input_token_details"
     };
-    Ok(MediaUsage {
-        input_tokens: number("/input_tokens")?,
-        output_tokens: number("/output_tokens")?,
-        total_tokens: number("/total_tokens")?,
-        input_text_tokens: number(&format!("{details}/text_tokens"))?,
-        input_image_tokens: number(&format!("{details}/image_tokens"))?,
-        input_audio_tokens: number(&format!("{details}/audio_tokens"))?,
-        cached_input_tokens: number(&format!("{details}/cached_tokens"))?,
-        cached_input_text_tokens: number(&format!("{details}/cached_tokens_details/text_tokens"))?,
-        cached_input_image_tokens: number(&format!(
-            "{details}/cached_tokens_details/image_tokens"
-        ))?,
-        cached_input_audio_tokens: number(&format!(
-            "{details}/cached_tokens_details/audio_tokens"
-        ))?,
-        output_text_tokens: number("/output_token_details/text_tokens")?,
-        output_audio_tokens: number("/output_token_details/audio_tokens")?,
+    MediaUsage {
+        input_tokens: number("/input_tokens"),
+        output_tokens: number("/output_tokens"),
+        total_tokens: number("/total_tokens"),
+        input_text_tokens: number(&format!("{details}/text_tokens")),
+        input_image_tokens: number(&format!("{details}/image_tokens")),
+        input_audio_tokens: number(&format!("{details}/audio_tokens")),
+        cached_input_tokens: number(&format!("{details}/cached_tokens")),
+        cached_input_text_tokens: number(&format!("{details}/cached_tokens_details/text_tokens")),
+        cached_input_image_tokens: number(&format!("{details}/cached_tokens_details/image_tokens")),
+        cached_input_audio_tokens: number(&format!("{details}/cached_tokens_details/audio_tokens")),
+        output_text_tokens: number("/output_token_details/text_tokens"),
+        output_audio_tokens: number("/output_token_details/audio_tokens"),
         audio_duration_ms: None,
-    })
+    }
 }
 
 /// The credential operation lock and the account's refresh lock, held from before
@@ -305,19 +289,19 @@ pub(crate) async fn authorized_request_with(
 pub(crate) async fn bounded_response(
     request: AdapterRequest,
     limit: usize,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<(Option<reqwest::header::HeaderValue>, Vec<u8>), Failure> {
     bounded_response_within(request, limit, Duration::from_secs(300)).await
 }
 /// `bounded_response` with the caller's own timeout, for a call a provider may take minutes
 /// to answer. It is still one request: nothing is retried on a timeout or an error.
-pub(crate) async fn bounded_response_within(
+async fn bounded_response_within(
     request: AdapterRequest,
     limit: usize,
     timeout: Duration,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<(Option<reqwest::header::HeaderValue>, Vec<u8>), Failure> {
     // Supplied transport must be configured by network owner with no automatic
     // effect retries/unsafe redirects. Never expose reqwest/remote-body errors.
-    let mut response = request
+    let response = request
         .timeout(timeout)
         .send()
         .await
@@ -331,31 +315,29 @@ pub(crate) async fn bounded_response_within(
             _ => Failure::Unknown,
         });
     }
-    if response.content_length().is_some_and(|n| n > limit as u64) {
-        return Err(Failure::Unknown);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unknown)? {
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(Failure::Unknown);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .cloned();
+    let bytes = crate::providers::inference::network::read_bounded_bytes(response, limit, None)
+        .await
+        .map_err(|_| Failure::Unknown)?;
+    Ok((content_type, bytes))
 }
 pub(crate) async fn json_response(
     request: AdapterRequest,
     limit: usize,
 ) -> Result<serde_json::Value, Failure> {
-    serde_json::from_slice(&bounded_response(request, limit).await?).map_err(|_| Failure::Unknown)
+    let (_, bytes) = bounded_response(request, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| Failure::Unknown)
 }
 pub(crate) async fn json_response_within(
     request: AdapterRequest,
     limit: usize,
     timeout: Duration,
 ) -> Result<serde_json::Value, Failure> {
-    serde_json::from_slice(&bounded_response_within(request, limit, timeout).await?)
-        .map_err(|_| Failure::Unknown)
+    let (_, bytes) = bounded_response_within(request, limit, timeout).await?;
+    serde_json::from_slice(&bytes).map_err(|_| Failure::Unknown)
 }
 
 /// Image inputs are PNG, JPEG or WebP whose bytes match the declared type, within
@@ -449,7 +431,13 @@ impl MediaEffects {
         principal: &Principal,
         id: &str,
     ) -> Result<MediaOperationView, Failure> {
-        let operation = self.record(principal, id).await?;
+        let operation = self.find_record(principal, id).await?.ok_or_else(|| {
+            if id.starts_with("media-") {
+                Failure::NotAccepted
+            } else {
+                Failure::Forbidden
+            }
+        })?;
         Ok(operation.view)
     }
     /// Asks a foreground operation to stop before its next provider send. The lookup
@@ -459,18 +447,30 @@ impl MediaEffects {
     /// its real outcome, and a remote job is not stopped by this call.
     pub async fn cancel(
         &self,
-        principal: &Principal,
+        caller: &AuthenticatedCaller,
         id: &str,
     ) -> Result<MediaOperationView, Failure> {
         if !id.starts_with("media-") || !crate::configuration::media_settings::valid_id(id) {
             return Err(Failure::Invalid);
         }
+        let principal = caller.principal();
+        caller
+            .require_resources(&self.database, principal.user_id(), &self.custody)
+            .map_err(|_| Failure::Forbidden)?;
         let mut tx = self
             .database
             .write_transaction()
             .await
             .map_err(|_| Failure::Unavailable)?;
+        caller
+            .verify_in_transaction(&mut tx)
+            .await
+            .map_err(|_| Failure::Forbidden)?;
         queries::authorize(&mut tx, principal.user_id(), None)
+            .await
+            .map_err(|_| Failure::Forbidden)?;
+        caller
+            .verify_in_transaction(&mut tx)
             .await
             .map_err(|_| Failure::Forbidden)?;
         match queries::operation(&mut tx, principal.user_id(), id)
@@ -486,9 +486,12 @@ impl MediaEffects {
                     .map_err(|_| Failure::Unavailable)?;
             }
             None => {
-                queries::record_pending_cancel(&mut tx, principal.user_id(), id, now()?)
+                if !queries::record_pending_cancel(&mut tx, principal.user_id(), id, now()?)
                     .await
-                    .map_err(|_| Failure::Unavailable)?;
+                    .map_err(|_| Failure::Unavailable)?
+                {
+                    return Err(Failure::Unavailable);
+                }
                 tx.commit().await.map_err(|_| Failure::Unavailable)?;
                 return Err(Failure::NotAccepted);
             }
@@ -507,6 +510,15 @@ impl MediaEffects {
             .ok_or(Failure::Unavailable)
     }
     async fn record(&self, principal: &Principal, id: &str) -> Result<queries::Operation, Failure> {
+        self.find_record(principal, id)
+            .await?
+            .ok_or(Failure::Forbidden)
+    }
+    async fn find_record(
+        &self,
+        principal: &Principal,
+        id: &str,
+    ) -> Result<Option<queries::Operation>, Failure> {
         if !crate::configuration::media_settings::valid_id(id) {
             return Err(Failure::Invalid);
         }
@@ -520,11 +532,12 @@ impl MediaEffects {
             .map_err(|_| Failure::Forbidden)?;
         let operation = queries::operation(&mut tx, principal.user_id(), id)
             .await
-            .map_err(|_| Failure::Unavailable)?
-            .ok_or(Failure::Forbidden)?;
-        queries::authorize(&mut tx, principal.user_id(), Some(&operation.project))
-            .await
-            .map_err(|_| Failure::Forbidden)?;
+            .map_err(|_| Failure::Unavailable)?;
+        if let Some(operation) = &operation {
+            queries::authorize(&mut tx, principal.user_id(), Some(&operation.project))
+                .await
+                .map_err(|_| Failure::Forbidden)?;
+        }
         Ok(operation)
     }
     /// Existing run/tool admission invokes AFTER reserving its accepted budgets.
@@ -684,13 +697,55 @@ impl MediaEffects {
             return Err(Failure::Conflict);
         }
         // The folder is resolved before any writer, and the inputs are checked in it.
-        let project_id = self.prepared_project(principal, &intent).await?;
-        attachments::authorize(&self.database, principal, &project_id)
+        let (project_id, new_scratch) = self.prepared_project(principal, &intent).await?;
+        let result = self
+            .accept_in_project(
+                principal,
+                intent,
+                selection,
+                concrete,
+                model_revision,
+                proof,
+                &project_id,
+            )
+            .await;
+        if new_scratch && result.is_err() {
+            if crate::projects::scratch::remove_unused(&self.database, principal, &project_id)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Could not remove the unused media workspace.");
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_in_project(
+        &self,
+        principal: &Principal,
+        intent: MediaIntent,
+        selection: ModelSelection,
+        concrete: ModelSelection,
+        model_revision: i64,
+        proof: Proof<'_>,
+        project_id: &str,
+    ) -> Result<AdmittedMedia, Failure> {
+        let ModelSelection::Direct {
+            provider_id,
+            account_id,
+            model_id,
+            ..
+        } = &concrete
+        else {
+            return Err(Failure::Invalid);
+        };
+        attachments::authorize(&self.database, principal, project_id)
             .await
             .map_err(|_| Failure::Forbidden)?;
         for input in body_inputs(&intent.body) {
             let attachment =
-                attachments::scoped(&self.database, principal, &project_id, &input.attachment_id)
+                attachments::scoped(&self.database, principal, project_id, &input.attachment_id)
                     .await
                     .map_err(|_| Failure::Forbidden)?;
             if attachment.retired
@@ -722,7 +777,7 @@ impl MediaEffects {
         {
             return Err(Failure::Conflict);
         }
-        queries::authorize(&mut tx, principal.user_id(), Some(&project_id))
+        queries::authorize(&mut tx, principal.user_id(), Some(project_id))
             .await
             .map_err(|_| Failure::Forbidden)?;
         // Writer-bound revision check prevents A-B-A settings edits from being admitted.
@@ -735,15 +790,13 @@ impl MediaEffects {
             return Err(Failure::Conflict);
         }
         let chat_id =
-            resolve_chat(&mut tx, principal.user_id(), &intent, &project_id, proof).await?;
+            resolve_chat(&mut tx, principal.user_id(), &intent, project_id, proof).await?;
         // A scratch folder is tied to its chat in this writer. If another folder is already
         // tied, another admission won, so this one is refused and must be sent again.
         if intent.project_id.is_none() {
             let chat = chat_id.ok_or(Failure::Invalid)?;
             let tied = crate::storage::db::queries::conversations::chat_tools::attach_scratch(
-                &mut tx,
-                &project_id,
-                chat,
+                &mut tx, project_id, chat,
             )
             .await
             .map_err(|_| Failure::Unavailable)?;
@@ -763,10 +816,10 @@ impl MediaEffects {
             provider_id: provider_id.clone(),
             account_id: account_id.clone(),
             model_id: model_id.clone(),
-            project_id: project_id.clone(),
+            project_id: project_id.to_owned(),
             chat_id,
         };
-        if !queries::accept(&mut tx, principal.user_id(), &project_id, &view, now()?)
+        if !queries::accept(&mut tx, principal.user_id(), project_id, &view, now()?)
             .await
             .map_err(|_| Failure::Unavailable)?
         {
@@ -851,9 +904,9 @@ impl MediaEffects {
         &self,
         principal: &Principal,
         intent: &MediaIntent,
-    ) -> Result<String, Failure> {
+    ) -> Result<(String, bool), Failure> {
         if let Some(project) = &intent.project_id {
-            return Ok(project.clone());
+            return Ok((project.clone(), false));
         }
         if !principal.is_admin() {
             return Err(Failure::Forbidden);
@@ -874,10 +927,22 @@ impl MediaEffects {
             if !unbound {
                 return Err(Failure::Forbidden);
             }
+            if let Some(project) =
+                crate::storage::db::queries::conversations::chat_tools::scratch_workspace(
+                    &self.database,
+                    chat,
+                )
+                .await
+                .map_err(|_| Failure::Unavailable)?
+            {
+                return Ok((project, false));
+            }
         }
-        crate::projects::scratch::chat_folder(&self.database, &self.data_dir, principal, chat)
-            .await
-            .map_err(|_| Failure::Unavailable)
+        let project =
+            crate::projects::scratch::chat_folder(&self.database, &self.data_dir, principal, 0)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+        Ok((project, true))
     }
     async fn authorize_account(
         &self,
@@ -936,7 +1001,7 @@ impl MediaEffects {
         tx.rollback().await.map_err(|_| Failure::Unavailable)?;
         let (state, reason) = match current.state {
             MediaState::Accepted => (
-                MediaState::Failed,
+                MediaState::FailedBeforeDispatch,
                 "The operation stopped before it was sent. Nothing was sent.",
             ),
             MediaState::Dispatching | MediaState::Importing => (
@@ -1056,7 +1121,7 @@ impl MediaEffects {
                 .await?,
             );
         }
-        if !matches!(&admitted.intent.body, MediaBody::Transcription { .. }) {
+        if matches!(&admitted.intent.body, MediaBody::Video { .. }) {
             for (mime, bytes) in &input_bytes {
                 image_input_dimensions(mime, bytes)?;
             }
@@ -1264,7 +1329,7 @@ impl MediaEffects {
                 "Another credential operation on this account is in progress. Nothing was sent."
                     .into(),
             );
-            self.settle(principal, view, MediaState::Failed, None)
+            self.settle(principal, view, MediaState::FailedBeforeDispatch, None)
                 .await?;
             return Ok(None);
         };
@@ -1279,6 +1344,10 @@ impl MediaEffects {
         input: &MediaInput,
         limit: usize,
     ) -> Result<(String, Vec<u8>), Failure> {
+        let _permit = attachments::WORKERS
+            .acquire()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
         let attachment =
             attachments::scoped(&self.database, principal, project, &input.attachment_id)
                 .await
@@ -1289,34 +1358,18 @@ impl MediaEffects {
         {
             return Err(Failure::Conflict);
         }
-        let mut bytes = Vec::new();
-        while (bytes.len() as u64) < attachment.file.size {
-            let chunk = attachments::read(
-                &self.database,
-                &self.data_dir,
-                &self.blobs,
-                principal,
-                project,
-                &input.attachment_id,
-                bytes.len() as u64,
-            )
-            .await
-            .map_err(|_| Failure::Unavailable)?;
-            if chunk.total != attachment.file.size
-                || chunk.offset != bytes.len() as u64
-                || chunk.id != input.attachment_id
-            {
-                return Err(Failure::Conflict);
-            }
-            let part = STANDARD
-                .decode(&chunk.data_base64)
-                .map_err(|_| Failure::Unavailable)?;
-            if part.is_empty() || part.len() > limit.saturating_sub(bytes.len()) {
-                return Err(Failure::Invalid);
-            }
-            bytes.extend_from_slice(&part);
-        }
-        if data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)) != input.sha256 {
+        let bytes = attachments::read_payload(
+            &self.database,
+            &self.data_dir,
+            &self.blobs,
+            &attachment,
+            limit,
+        )
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+        if bytes.len() as u64 != attachment.file.size
+            || data_encoding::HEXLOWER.encode(&Sha256::digest(&bytes)) != input.sha256
+        {
             return Err(Failure::Conflict);
         }
         Ok((attachment.file.content_type, bytes))
@@ -1338,18 +1391,19 @@ impl MediaEffects {
         self.advance(principal, view, MediaState::Importing).await?;
         // Validation, compression and blob storage wait outside every writer. Only
         // `publish_output` makes the output visible, and it reads the original proof itself.
-        let staged = attachments::stage(
+        let staged = attachments::stage_bytes(
             &self.database,
             &self.data_dir,
             &self.blobs,
             principal,
-            &kanto_contracts::attachments::UploadAttachment {
+            kanto_contracts::attachments::UploadStart {
                 project_directory_id: project.into(),
                 chat_id: chat,
                 name: file.name,
                 content_type: file.content_type,
-                data_base64: STANDARD.encode(file.bytes),
+                size: file.bytes.len() as u64,
             },
+            move || Ok(file.bytes),
         )
         .await;
         let outcome = match staged {
@@ -1416,7 +1470,7 @@ impl MediaEffects {
         {
             return Err(Failure::Conflict);
         }
-        reporting::settle(&mut tx, principal.user_id(), &next)
+        reporting::settle(&mut tx, principal.user_id(), &next, MediaState::Completed)
             .await
             .map_err(|_| Failure::Unavailable)?;
         tx.commit().await.map_err(|_| Failure::Unavailable)?;
@@ -1531,13 +1585,29 @@ pub(crate) async fn write_state(
             return Err(Failure::Forbidden);
         }
     }
+    let transcript = if transcript.is_some()
+        && !(remote_queries::proof_for_result(&mut tx, principal, &next.operation_id)
+            .await
+            .map_err(|_| Failure::Unavailable)?
+            && queries::authorize(&mut tx, principal, Some(&next.project_id))
+                .await
+                .is_ok())
+    {
+        next.state = MediaState::Failed;
+        next.explanation =
+            Some("Your access changed before the transcript was saved. It was not saved.".into());
+        None
+    } else {
+        transcript
+    };
     if !queries::transition(&mut tx, principal, &next, expected, transcript, now()?)
         .await
         .map_err(|_| Failure::Unavailable)?
     {
         return Err(Failure::Conflict);
     }
-    reporting::settle(&mut tx, principal, &next)
+    // Withholding the result does not turn a successful provider request into a failure.
+    reporting::settle(&mut tx, principal, &next, state)
         .await
         .map_err(|_| Failure::Unavailable)?;
     tx.commit().await.map_err(|_| Failure::Unavailable)?;
@@ -1695,20 +1765,32 @@ mod tests {
     #[test]
     fn reported_usage_keeps_unknown_and_subset_semantics() {
         let raw = serde_json::json!({"input_tokens":12,"output_tokens":4,"input_tokens_details":{"text_tokens":5,"image_tokens":7}});
-        let usage = reported_usage(Some(&raw), MediaKind::Image).unwrap();
+        let usage = reported_usage(Some(&raw), MediaKind::Image);
         assert_eq!(usage.input_tokens, Some(12));
         assert_eq!(usage.input_text_tokens, Some(5));
-        assert_eq!(
-            reported_usage(None, MediaKind::Image).unwrap().input_tokens,
-            None
-        );
-        assert!(reported_usage(
-            Some(&serde_json::json!({"input_tokens":-1})),
-            MediaKind::Image
-        )
-        .is_err());
+        assert_eq!(reported_usage(None, MediaKind::Image).input_tokens, None);
+        let invalid = serde_json::json!({
+            "input_tokens": -1,
+            "output_tokens": u64::MAX,
+            "total_tokens": "unknown",
+            "input_tokens_details": {"image_tokens": 7},
+        });
+        let usage = reported_usage(Some(&invalid), MediaKind::Image);
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, None);
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(usage.input_image_tokens, Some(7));
+        let raw = serde_json::json!({
+            "input_tokens": -1,
+            "output_tokens": 1_000_000_000_000_u64,
+            "total_tokens": 1_000_000_000_001_u64,
+        });
+        let usage = reported_usage(Some(&raw), MediaKind::Image);
+        assert_eq!(usage.input_tokens, None);
+        assert_eq!(usage.output_tokens, Some(1_000_000_000_000));
+        assert_eq!(usage.total_tokens, None);
         let raw = serde_json::json!({"input_token_details":{"audio_tokens":8,"cached_tokens":3},"output_tokens":null});
-        let usage = reported_usage(Some(&raw), MediaKind::Realtime).unwrap();
+        let usage = reported_usage(Some(&raw), MediaKind::Realtime);
         assert_eq!(usage.input_audio_tokens, Some(8));
         assert_eq!(usage.cached_input_tokens, Some(3));
         assert_eq!(usage.output_tokens, None);

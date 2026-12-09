@@ -6,7 +6,8 @@ use dioxus::server::axum::{
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
-use kanto_runtime::identity::{IdentityService, Principal};
+use kanto_runtime::identity::{caller::CallerRefusal, IdentityService, Principal};
+use kanto_runtime::machines::MachineAccessError;
 use kanto_runtime::storage::installed::DurableStore;
 use std::path::PathBuf;
 
@@ -27,18 +28,15 @@ impl VerifiedDevice {
         Self(authority.principal().clone(), authority)
     }
 
-    /// The paired device behind this request, as a stable client label. Without device
-    /// authority there is none, so callers refuse rather than guess one.
-    #[cfg(all(feature = "server", target_os = "linux"))]
-    pub(crate) fn device_binding(&self) -> Option<String> {
-        Some(self.1.device_binding())
-    }
-
     async fn revalidate(&self, state: &HttpState) -> Result<(), StatusCode> {
-        self.1
-            .revalidate()
-            .await
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        self.1.revalidate().await.map_err(|error| {
+            match error.downcast_ref::<MachineAccessError>() {
+                Some(MachineAccessError::DeviceProofRefused(_)) => StatusCode::UNAUTHORIZED,
+                Some(MachineAccessError::AdminRequired) => StatusCode::FORBIDDEN,
+                None if CallerRefusal::is_invalid(&error) => StatusCode::UNAUTHORIZED,
+                None => StatusCode::SERVICE_UNAVAILABLE,
+            }
+        })?;
         let role = state
             .identity
             .user_role(self.0.user_id())
@@ -59,22 +57,33 @@ impl VerifiedDevice {
 #[derive(Clone)]
 pub(crate) struct ContinuationAuthority {
     state: HttpState,
-    headers: HeaderMap,
+    session_token: Option<String>,
     expected: Principal,
     device: Option<VerifiedDevice>,
 }
 impl ContinuationAuthority {
     pub(crate) fn capture(
         state: HttpState,
-        headers: HeaderMap,
+        session_token: Option<String>,
         expected: Principal,
         device: Option<VerifiedDevice>,
     ) -> Self {
         Self {
             state,
-            headers,
+            session_token,
             expected,
             device,
+        }
+    }
+
+    /// A stable browser client label derived from the authenticated session or device.
+    pub(crate) fn browser_client(&self) -> Option<String> {
+        match &self.device {
+            Some(device) => Some(device.1.device_binding()),
+            None => self
+                .session_token
+                .as_deref()
+                .map(kanto_runtime::identity::session_binding),
         }
     }
 
@@ -90,7 +99,7 @@ impl ContinuationAuthority {
                 .map_err(|_| anyhow::anyhow!("This device is no longer paired."))?;
             return Ok(());
         }
-        let current = principal(&self.state, &self.headers)
+        let current = session_principal(&self.state, self.session_token.as_deref())
             .await
             .map_err(|_| anyhow::anyhow!("HTTP session could not be verified."))?;
         anyhow::ensure!(
@@ -112,9 +121,9 @@ pub struct HttpState {
 impl HttpState {
     pub fn new(store: &DurableStore, data_dir: PathBuf, origin: &str) -> anyhow::Result<Self> {
         let policy = HttpPolicy::new(origin)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let runtime_id = kanto_platform::installation::Directory::open(&data_dir)?.identity()?;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let runtime_id: String =
             anyhow::bail!("Protected runtime identity requires a supported installation adapter.");
         Ok(Self {
@@ -127,11 +136,11 @@ impl HttpState {
 
     /// Deployment origin used for same-origin policy, never a request header.
     pub fn origin(&self) -> &str {
-        &self.policy.origin
+        self.policy.origin()
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod engine_policy_tests {
     use super::*;
 
@@ -150,14 +159,26 @@ mod engine_policy_tests {
                 .header("authorization", "Bearer fixture-capability")
                 .body(Default::default())
                 .unwrap();
-            assert!(policy.check(&request).is_ok());
+            let credential = credential(request.headers()).unwrap();
+            assert!(policy.check(&request, credential.as_ref()).is_ok());
             let ordinary = Request::builder()
                 .uri("/api/auth/status")
                 .header("host", "127.0.0.1:4178")
                 .body(Default::default())
                 .unwrap();
-            assert!(policy.check(&ordinary).is_err());
+            assert!(policy.check(&ordinary, None).is_err());
         }
+
+        let mut policy = HttpPolicy::new("http://127.0.0.2:4178").unwrap();
+        assert!(policy
+            .engine_endpoint("127.0.0.2:4178".parse().unwrap())
+            .is_none());
+        let ordinary = Request::builder()
+            .uri("/api/auth/status")
+            .header("host", "127.0.0.2:4178")
+            .body(Default::default())
+            .unwrap();
+        assert!(policy.check(&ordinary, None).is_ok());
     }
 }
 
@@ -167,6 +188,7 @@ pub struct HttpPolicy {
     scheme: String,
     secure: bool,
     development_host_origin: Option<String>,
+    #[cfg(target_os = "linux")]
     engine_host: Option<String>,
 }
 
@@ -197,8 +219,13 @@ impl HttpPolicy {
             scheme: url.scheme().into(),
             secure: url.scheme() == "https",
             development_host_origin: None,
+            #[cfg(target_os = "linux")]
             engine_host: None,
         })
+    }
+
+    pub fn origin(&self) -> &str {
+        &self.origin
     }
 
     pub(crate) fn allow_development_proxy(
@@ -215,10 +242,9 @@ impl HttpPolicy {
 
     /// Composition supplies the actual listener, independently of the public origin.
     /// Only the bearer-protected MCP route accepts this numeric loopback Host.
-    pub fn engine_endpoint(
-        &mut self,
-        mut listener: std::net::SocketAddr,
-    ) -> anyhow::Result<String> {
+    #[cfg(target_os = "linux")]
+    /// Listeners the SDK cannot reach leave ordinary HTTP policy unchanged.
+    pub fn engine_endpoint(&mut self, mut listener: std::net::SocketAddr) -> Option<String> {
         if listener.ip().is_unspecified() {
             listener.set_ip(if listener.is_ipv4() {
                 std::net::Ipv4Addr::LOCALHOST.into()
@@ -226,12 +252,14 @@ impl HttpPolicy {
                 std::net::Ipv6Addr::LOCALHOST.into()
             });
         }
-        anyhow::ensure!(
-            listener.ip().is_loopback(),
-            "SDK MCP requires a listener reachable on numeric loopback."
-        );
+        self.engine_host = None;
+        if listener.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            && listener.ip() != std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        {
+            return None;
+        }
         self.engine_host = Some(listener.to_string());
-        Ok(format!("http://{listener}{}", crate::host::ENGINE_MCP_PATH))
+        Some(format!("http://{listener}{}", crate::host::ENGINE_MCP_PATH))
     }
 
     pub fn cookie(&self, token: &str, max_age: i64) -> String {
@@ -241,7 +269,7 @@ impl HttpPolicy {
         )
     }
 
-    fn check(&self, request: &Request) -> Result<(), StatusCode> {
+    fn check(&self, request: &Request, credential: Option<&Credential>) -> Result<(), StatusCode> {
         let host = request
             .headers()
             .get("host")
@@ -251,13 +279,13 @@ impl HttpPolicy {
         let host_origin = url::Url::parse(&format!("{}://{host}", self.scheme))
             .map_err(|_| StatusCode::BAD_REQUEST)?;
         let normalized_host = host_origin.origin().ascii_serialization();
+        #[cfg(target_os = "linux")]
         let engine = request.uri().path() == crate::host::ENGINE_MCP_PATH
             && request.method() == Method::POST
             && self.engine_host.as_deref() == Some(host)
-            && matches!(
-                credential(request.headers()),
-                Ok(Some(Credential::Bearer(_)))
-            );
+            && matches!(credential, Some(Credential::Bearer(_)));
+        #[cfg(not(target_os = "linux"))]
+        let engine = false;
         if (!engine
             && normalized_host != self.origin
             && self.development_host_origin.as_deref() != Some(normalized_host.as_str()))
@@ -281,10 +309,7 @@ impl HttpPolicy {
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        let cookie_authenticated = matches!(
-            credential(request.headers()),
-            Ok(Some(Credential::Cookie(_)))
-        );
+        let cookie_authenticated = matches!(credential, Some(Credential::Cookie(_)));
         if !matches!(
             *request.method(),
             Method::GET | Method::HEAD | Method::OPTIONS
@@ -297,21 +322,21 @@ impl HttpPolicy {
     }
 }
 
-/// The browser client a session belongs to: its session credential, named by a session
-/// binding rather than the token itself. Request bodies cannot choose it.
-#[cfg(all(feature = "server", target_os = "linux"))]
-pub(crate) fn session_client(headers: &HeaderMap) -> Option<String> {
-    match credential(headers) {
-        Ok(Some(value)) => Some(kanto_runtime::identity::session_binding(value.token())),
-        _ => None,
-    }
+#[derive(Clone)]
+pub(super) enum Credential {
+    Cookie(String),
+    Bearer(String),
 }
 
-pub(super) enum Credential<'a> {
-    Cookie(&'a str),
-    Bearer(&'a str),
+/// Non-secret expectation for SSR, derived from exactly the cookie the gate uses.
+pub fn browser_session_binding(headers: &HeaderMap) -> Result<Option<String>, StatusCode> {
+    Ok(match credential(headers)? {
+        Some(Credential::Cookie(token)) => Some(kanto_runtime::identity::session_binding(&token)),
+        _ => None,
+    })
 }
-impl Credential<'_> {
+
+impl Credential {
     pub(super) fn token(&self) -> &str {
         match self {
             Self::Cookie(v) | Self::Bearer(v) => v,
@@ -319,23 +344,33 @@ impl Credential<'_> {
     }
 }
 
-pub(super) fn credential(headers: &HeaderMap) -> Result<Option<Credential<'_>>, StatusCode> {
-    let authorization = headers.get_all("authorization").iter().collect::<Vec<_>>();
-    if authorization.len() > 1 {
+/// A credential verified as a live HTTP session by the gate, not a device proof.
+#[derive(Clone)]
+pub(super) struct VerifiedSession {
+    pub(super) token: String,
+}
+
+pub(super) fn credential(headers: &HeaderMap) -> Result<Option<Credential>, StatusCode> {
+    let fields = headers.get_all("authorization");
+    let mut authorization = fields.iter();
+    let bearer = authorization.next();
+    if authorization.next().is_some() {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let mut cookies = headers
-        .get_all("cookie")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|part| part.trim().split_once('='))
-        .filter_map(|(key, value)| (key == SESSION_COOKIE).then_some(value));
-    let cookie = cookies.next();
-    if cookies.next().is_some() || (cookie.is_some() && !authorization.is_empty()) {
-        return Err(StatusCode::UNAUTHORIZED);
+    let mut cookie = None;
+    let cookies = headers.get_all("cookie");
+    for field in cookies.iter() {
+        let field = field.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
+        for (key, value) in field
+            .split(';')
+            .filter_map(|part| part.trim().split_once('='))
+        {
+            if key == SESSION_COOKIE && (bearer.is_some() || cookie.replace(value).is_some()) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
     }
-    if let Some(value) = authorization.first() {
+    if let Some(value) = bearer {
         let value = value.to_str().map_err(|_| StatusCode::UNAUTHORIZED)?;
         let (scheme, token) = value.split_once(' ').ok_or(StatusCode::UNAUTHORIZED)?;
         if !scheme.eq_ignore_ascii_case("bearer")
@@ -344,19 +379,27 @@ pub(super) fn credential(headers: &HeaderMap) -> Result<Option<Credential<'_>>, 
         {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        return Ok(Some(Credential::Bearer(token)));
+        return Ok(Some(Credential::Bearer(token.to_owned())));
     }
-    Ok(cookie.map(Credential::Cookie))
+    Ok(cookie.map(|value| Credential::Cookie(value.to_owned())))
 }
 
 pub(crate) async fn principal(
     state: &HttpState,
     headers: &HeaderMap,
 ) -> Result<Option<Principal>, StatusCode> {
-    match credential(headers)? {
-        Some(value) => state
+    let credential = credential(headers)?;
+    session_principal(state, credential.as_ref().map(Credential::token)).await
+}
+
+async fn session_principal(
+    state: &HttpState,
+    session_token: Option<&str>,
+) -> Result<Option<Principal>, StatusCode> {
+    match session_token {
+        Some(token) => state
             .identity
-            .authenticate(value.token(), now()?)
+            .authenticate(token, now()?)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         None => Ok(None),
@@ -386,7 +429,11 @@ pub(crate) async fn asset_gate(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Err(status) = state.policy.check(&request) {
+    let credential = match credential(request.headers()) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = state.policy.check(&request, credential.as_ref()) {
         return status.into_response();
     }
     if !matches!(*request.method(), Method::GET | Method::HEAD) {
@@ -401,7 +448,11 @@ pub(crate) async fn asset_gate(
 }
 
 pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
-    if let Err(status) = state.policy.check(&request) {
+    let credential = match credential(request.headers()) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    if let Err(status) = state.policy.check(&request, credential.as_ref()) {
         return status.into_response();
     }
     let path = request.uri().path().to_owned();
@@ -412,12 +463,12 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
         "/api/auth/status"
             | "/api/auth/login"
             | "/api/auth/logout"
-            | "/api/provider/setup/status"
             | "/api/provider/setup/complete"
             | "/api/daemon/ready"
-            // Each of these checks its own transport: the local session route is
-            // private-socket only, and the link route trusts only its single-use secret.
+            // Local session and bootstrap ticket routes require the private socket.
+            // The browser link route instead checks its single-use secret.
             | "/api/daemon/local-session"
+            | "/api/daemon/bootstrap-ticket"
             | "/api/auth/link"
     );
     // These namespaces belong to the static router. Missing assets must not redirect
@@ -437,22 +488,27 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
     // observation and MCP purposes are separate; neither installs a Principal
     // or an AuthenticatedCaller extension or issues a capability from HTTP.
     #[cfg(target_os = "linux")]
-    if path == crate::host::harness_mcp::MCP {
-        let token = match credential(request.headers()) {
-            Ok(Some(Credential::Bearer(token))) => token.to_owned(),
+    if path == crate::host::ENGINE_MCP_PATH {
+        let token = match credential {
+            Some(Credential::Bearer(token)) => token,
             _ => return StatusCode::UNAUTHORIZED.into_response(),
         };
         return crate::host::harness_mcp::gate(request, next, token).await;
     }
     // Only an in-process, verified transport adapter can install this extension.
     // HTTP headers/JSON can never construct it. Never accept a client-supplied user ID.
-    let authenticated = if let Some(verified) = request.extensions().get::<VerifiedDevice>() {
+    let device = request.extensions().get::<VerifiedDevice>();
+    let is_device = device.is_some();
+    let authenticated = if let Some(verified) = device {
+        if credential.is_some() {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
         if let Err(status) = verified.revalidate(&state).await {
             return status.into_response();
         }
         Some(verified.0.clone())
     } else {
-        match principal(&state, request.headers()).await {
+        match session_principal(&state, credential.as_ref().map(Credential::token)).await {
             Ok(value) => value,
             Err(status) => return status.into_response(),
         }
@@ -479,7 +535,7 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
                 return StatusCode::PRECONDITION_FAILED.into_response();
             }
         } else {
-            let Some(credential) = credential(request.headers()).ok().flatten() else {
+            let Some(credential) = &credential else {
                 return StatusCode::UNAUTHORIZED.into_response();
             };
             let binding = kanto_runtime::identity::session_binding(credential.token());
@@ -507,13 +563,7 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }
-    if is_api
-        && !public
-        && matches!(
-            credential(request.headers()),
-            Ok(Some(Credential::Cookie(_)))
-        )
-    {
+    if is_api && !public && matches!(&credential, Some(Credential::Cookie(_))) {
         if ["x-kanto-runtime", "x-kanto-principal", "x-kanto-session"]
             .iter()
             .any(|name| !request.headers().contains_key(*name))
@@ -522,10 +572,7 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
         }
     }
     if path == "/api/auth/logout"
-        && matches!(
-            credential(request.headers()),
-            Ok(Some(Credential::Cookie(_)))
-        )
+        && matches!(&credential, Some(Credential::Cookie(_)))
         && ["x-kanto-runtime", "x-kanto-principal", "x-kanto-session"]
             .iter()
             .any(|name| !request.headers().contains_key(*name))
@@ -569,7 +616,17 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
         }
     }
     let signed_in = authenticated.is_some();
+    request.extensions_mut().remove::<Principal>();
+    request.extensions_mut().remove::<VerifiedSession>();
+    request.extensions_mut().remove::<ContinuationAuthority>();
     if let Some(principal) = authenticated {
+        if !is_device && matches!(path.as_str(), "/api/auth/status" | "/api/auth/logout") {
+            if let Some(value) = &credential {
+                request.extensions_mut().insert(VerifiedSession {
+                    token: value.token().to_owned(),
+                });
+            }
+        }
         // Never inherit caller proof across requests or infer it from a role or
         // session fingerprint. Capture from the original revocable credential
         // and SAME installation resources after all ingress expectations.
@@ -605,7 +662,7 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
                 .extensions()
                 .get::<VerifiedDevice>()
                 .map(|value| value.1.clone());
-            match crate::auth::caller::capture(resources, &principal, request.headers(), device)
+            match crate::auth::caller::capture(resources, &principal, credential.as_ref(), device)
                 .await
             {
                 Ok(caller) => {
@@ -626,15 +683,30 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
                 .extensions()
                 .get::<VerifiedDevice>()
                 .map(|value| value.1.clone());
-            if let Err(status) =
-                crate::auth::connector_grants::inject(&mut request, &runtime, &principal, device)
-                    .await
+            if let Err(status) = crate::auth::connector_grants::inject(
+                &mut request,
+                &runtime,
+                &principal,
+                device,
+                credential.as_ref(),
+            )
+            .await
             {
                 return status.into_response();
             }
         }
         #[cfg(unix)]
-        if path == "/api/projects/language/lsp" {
+        if matches!(
+            path.as_str(),
+            "/api/conversations/captured-syntax"
+                | "/api/projects/language/open"
+                | "/api/projects/language/change"
+                | "/api/projects/language/syntax"
+                | "/api/projects/language/lsp"
+                | "/api/projects/language/validate-edits"
+                | "/api/projects/language/close"
+                | "/api/projects/language/cancel"
+        ) {
             use kanto_runtime::projects::language::LiveLanguageCaller;
             let device = request
                 .extensions()
@@ -642,7 +714,7 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
                 .map(|value| value.1.clone());
             let caller = if let Some(proof) = device {
                 LiveLanguageCaller::from_device(state.runtime_id.clone(), proof).await
-            } else if let Ok(Some(value)) = credential(request.headers()) {
+            } else if let Some(value) = &credential {
                 LiveLanguageCaller::from_session(
                     state.runtime_id.clone(),
                     state.identity.clone(),
@@ -659,6 +731,13 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
                 _ => return StatusCode::UNAUTHORIZED.into_response(),
             }
         }
+        let device = request.extensions().get::<VerifiedDevice>().cloned();
+        let session_token = credential.map(|value| match value {
+            Credential::Cookie(token) | Credential::Bearer(token) => token,
+        });
+        let continuation =
+            ContinuationAuthority::capture(state.clone(), session_token, principal.clone(), device);
+        request.extensions_mut().insert(continuation);
         request.extensions_mut().insert(principal);
         request
             .extensions_mut()
@@ -667,15 +746,18 @@ pub async fn gate(State(state): State<HttpState>, mut request: Request, next: Ne
             });
     }
     request.extensions_mut().insert(state);
-    // Authentication endpoints must not allocate arbitrary-sized passwords/JSON bodies.
-    if matches!(
-        path.as_str(),
-        "/api/auth/login" | "/api/provider/setup/complete"
-    ) {
-        // A client that stops sending must not hold this unauthenticated task open.
+    // A client that stops sending must not hold an unauthenticated request open.
+    let body_bound = match (path.as_str(), request.method()) {
+        ("/api/auth/login" | "/api/provider/setup/complete" | "/api/auth/password", _) => {
+            Some((16 * 1024, std::time::Duration::from_secs(10)))
+        }
+        ("/api/auth/link", &Method::POST) => Some((1024, std::time::Duration::from_secs(5))),
+        _ => None,
+    };
+    if let Some((cap, deadline)) = body_bound {
         let (parts, body) = request.into_parts();
-        let read = dioxus::server::axum::body::to_bytes(body, 16 * 1024);
-        let body = match tokio::time::timeout(std::time::Duration::from_secs(10), read).await {
+        let read = dioxus::server::axum::body::to_bytes(body, cap);
+        let body = match tokio::time::timeout(deadline, read).await {
             Ok(Ok(value)) => value,
             Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),

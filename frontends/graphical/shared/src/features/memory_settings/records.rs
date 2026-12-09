@@ -1,174 +1,435 @@
-//! Saved memories in Direct and Agent mode: the list, search and export, and the
-//! pin, edit and delete actions on each memory.
+//! What the memory agent knows: a search, like a small composer, by keywords
+//! or by meaning (each match forgettable), or a question the memory agent
+//! answers when sent. The tree itself is never listed.
 use super::*;
 use crate::components::shared::dropdown::{Dropdown, DropdownOption};
-use crate::features::settings::kit::{SkCard, SkRow};
-use crate::features::settings_controls::SettingsModal;
-use kanto_frontend_shared::memory::KINDS;
+use crate::features::settings::kit::{SkCard, SkIcon, SkRow};
+use kanto_contracts::memory::{MemoryLifecycle, MemoryScope, MAX_QUERY_BYTES};
+
+/// How What it knows is searched.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum How {
+    Keywords,
+    Meaning,
+    /// Its model walks the tree when the question is sent.
+    Agent,
+}
+
+impl How {
+    fn value(self) -> &'static str {
+        match self {
+            Self::Keywords => "words",
+            Self::Meaning => "meaning",
+            Self::Agent => "agent",
+        }
+    }
+    fn parse(value: &str) -> Self {
+        match value {
+            "meaning" => Self::Meaning,
+            "agent" => Self::Agent,
+            _ => Self::Keywords,
+        }
+    }
+}
+
+/// The memory agent's answer to the question sent last.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum Asked {
+    Nothing,
+    Asking,
+    /// What it said, and the notes it cited, each forgettable.
+    Answer(String, Vec<kanto_contracts::memory::MemoryAgentMatch>),
+    Failed(&'static str),
+}
 
 #[component]
-pub(super) fn MemoryListSection(
-    editor: MemoryEditor,
-    chat_id: i64,
-    #[props(default)] compact: bool,
-) -> Element {
+pub(super) fn Known(editor: MemoryEditor, chat_id: i64, embeddings: bool) -> Element {
     let MemoryEditor {
         owner,
         records,
-        mut query,
-        mut query_generation,
+        query,
+        query_generation,
         records_generation,
-        exported,
-        export_generation,
-        error,
+        known,
         ..
     } = editor;
-    let owners = owner.peek().as_ref().unwrap().clone();
-    let view = owners.view;
-    let chat_current = view.current() && owners.chat == chat_id;
-    // Without a chat only the user's own memories are listed, and they are edited from a chat.
-    let read_only = chat_id == 0;
-    let search_owner = view.clone();
-    let more_owner = view.clone();
-    let export_owner = view.clone();
-    let next_owner = view;
-    if !compact {
-        return rsx! {
-            div { class: "sk-form", aria_label: "Saved memories",
-                if !chat_current {
-                    p { class: "sk-note", "Open the saved chat or project these memories belong to." }
-                } else if read_only {
-                    p { class: "sk-note", "Open a saved chat to see its project and chat memories." }
-                }
-                div { class: "sk-toolbar", hidden: !chat_current, inert: (!chat_current).then_some(""),
-                    Input { class: "sk-input", aria_label: "Search memories", placeholder: "Search memories", value: query(),
-                        oninput: move |e: FormEvent| {
-                            query.set(e.value());
-                            query_generation += 1;
-                            search_records(search_owner.clone(), chat_id, query, query_generation, records, records_generation, false);
-                        } }
-                    Button { r#type: "button", class: "sk-btn",
-                        onclick: move |_| export_page(export_owner.clone(), chat_id, None, exported, export_generation, error), "Export" }
-                }
-                if chat_current {
-                    match records().page {
-                        Some(page) if page.records.is_empty() => rsx! {
-                            p { class: "sk-empty", if query().is_empty() { "No memories" } else { "No memories match" } }
+    // A forget's own one-line problem, under the matches.
+    let error = use_signal(|| None::<String>);
+    // Agent matches being forgotten, by id.
+    let forgetting = use_signal(Vec::<String>::new);
+    let app = use_context::<Signal<AppState>>();
+    let mut picked = use_signal(|| None::<How>);
+    let asked_agent = use_signal(|| Asked::Nothing);
+    // A forget or a question that failed says so in the notice; the list keeps its Check buttons.
+    use_effect(move || {
+        if let Some(message) = error() {
+            crate::features::notice::show(app, message);
+        }
+    });
+    use_effect(move || {
+        if let Asked::Failed(message) = asked_agent() {
+            crate::features::notice::show(app, message);
+        }
+    });
+    let ask_generation = use_signal(|| 0u64);
+    // Meaning when embeddings are on and Keywords when not, until one is
+    // picked; Meaning goes when embeddings do.
+    let how = match picked() {
+        Some(How::Meaning) if !embeddings => How::Keywords,
+        Some(how) => how,
+        None if embeddings => How::Meaning,
+        None => How::Keywords,
+    };
+    let count = known();
+    // Memories are read for the chat the editor was opened from.
+    let view = owner
+        .peek()
+        .as_ref()
+        .filter(|o| o.chat == chat_id)
+        .map(|o| o.view.clone());
+    let forget_owner = view.clone();
+    let ask_owner = view.clone();
+    let run = move |text: String, how: How| {
+        let Some(view) = view.clone() else {
+            return;
+        };
+        let (mut query, mut query_generation) = (query, query_generation);
+        let (mut ask_generation, mut asked_agent) = (ask_generation, asked_agent);
+        let empty = text.trim().is_empty();
+        query.set(text);
+        query_generation += 1;
+        // A new question, or another way to search, drops the agent's answer to the last one.
+        ask_generation += 1;
+        asked_agent.set(Asked::Nothing);
+        if empty {
+            return;
+        }
+        match how {
+            How::Keywords => search_records(
+                view,
+                chat_id,
+                query,
+                query_generation,
+                records,
+                records_generation,
+                false,
+            ),
+            How::Meaning => search_by_meaning(
+                view,
+                chat_id,
+                query,
+                query_generation,
+                records,
+                records_generation,
+            ),
+            // Sent, not searched as you type.
+            How::Agent => {}
+        }
+    };
+    let mut options = vec![DropdownOption {
+        value: How::Keywords.value().into(),
+        label: "Keywords".into(),
+    }];
+    if embeddings {
+        options.push(DropdownOption {
+            value: How::Meaning.value().into(),
+            label: "Meaning".into(),
+        });
+    }
+    options.push(DropdownOption {
+        value: How::Agent.value().into(),
+        label: "Memory agent".into(),
+    });
+    let agent = how == How::Agent;
+    let send = move |question: String| {
+        if let Some(owner) = ask_owner.clone() {
+            ask(owner, chat_id, question, ask_generation, asked_agent);
+        }
+    };
+    let text = query();
+    let asked = !text.trim().is_empty();
+    let pages = records();
+    // Only matches for what is asked now; an older answer is dropped.
+    let found = pages
+        .page
+        .as_ref()
+        .filter(|_| asked && !agent && pages.query == text)
+        .map(|page| page.records.clone());
+    let answer = asked_agent();
+    let asking = answer == Asked::Asking;
+    let (label, send_label, send_icon) = if agent {
+        ("Ask the memory agent", "Ask", "send")
+    } else {
+        ("Search what it knows", "Search", "search")
+    };
+    let now = crate::platform::clock::now_seconds();
+    let state = app.read();
+    let rows: Vec<(StoredMemory, Signal<RecordEditor>, String)> = found
+        .iter()
+        .flatten()
+        .filter(|m| m.lifecycle != MemoryLifecycle::Deleted)
+        .filter_map(|m| {
+            let retained = pages.retained.iter().find(|r| r.observed.id == m.id)?;
+            let bot = (m.scope == MemoryScope::Bot)
+                .then(|| state.bots.by_id(&m.owner_id).map(|b| b.name.clone()))
+                .map(|name| name.unwrap_or_else(|| "A removed bot".to_owned()));
+            Some((
+                m.clone(),
+                retained.editor,
+                where_and_when(m, bot.as_deref(), now),
+            ))
+        })
+        .collect();
+    drop(state);
+    let run_typed = run.clone();
+    let run_how = run.clone();
+    let run_sent = run;
+    rsx! {
+        section { aria_label: "What it knows",
+            div { class: "sk-section-head",
+                h2 { "What it knows" if let Some(n) = count.filter(|n| *n > 0) { span { class: "sk-count", "{n}" } } }
+            }
+            match count {
+                Some(0) => rsx! { p { class: "sk-empty-line", "Nothing learned yet" } },
+                None => rsx! {},
+                Some(_) => rsx! {
+                    Form { class: "mem-composer",
+                        onsubmit: move |event: FormEvent| {
+                            event.prevent_default();
+                            // Keywords and Meaning already show their matches.
+                            if agent { send(query.peek().clone()) } else { run_sent(query.peek().clone(), how) }
                         },
-                        Some(_) => rsx! {},
-                        None => rsx! {},
+                        Input { class: "mem-composer-input", r#type: "search", aria_label: label, placeholder: label,
+                            autocomplete: "off", spellcheck: "false", enterkeyhint: if agent { "send" } else { "search" }, value: text.clone(),
+                            oninput: move |e: FormEvent| run_typed(e.value(), how) }
+                        div { class: "mem-composer-how",
+                            Dropdown { aria_label: "How to search", value: how.value().to_owned(), options,
+                                on_change: move |value: String| {
+                                    let next = How::parse(&value);
+                                    picked.set(Some(next));
+                                    run_how(query.peek().clone(), next);
+                                } }
+                        }
+                        Button { r#type: "submit", class: "mem-composer-send", aria_label: send_label, title: send_label, disabled: !asked || asking,
+                            SkIcon { name: send_icon, size: 15 } }
                     }
-                }
-                // A change made from another chat can only be checked from here.
-                if !chat_current {
-                    for record in records().retained.into_iter().filter(|r| r.editor.peek().flight.is_some()) {
-                        div { key: "{record.observed.id}", class: "sk-context-alert",
-                            p { role: "status", class: "sk-alert", "A memory change wasn't confirmed." }
-                            Button { r#type: "button", class: "sk-btn", disabled: record.editor.peek().checking,
-                                onclick: move |_| original::check_record(record.editor, records, error), "Check" }
+                    if let Some(message) = pages.error.as_ref().filter(|_| asked && !agent) {
+                        p { role: "alert", class: "sk-alert", "{message}" }
+                    }
+                    if agent {
+                        match answer.clone() {
+                            Asked::Asking => rsx! { p { class: "sk-empty-line mem-searching", SkIcon { name: "loader", size: 14 } "Asking the memory agent" } },
+                            Asked::Answer(text, matches) => rsx! {
+                                div { class: "sk-card mem-answer", aria_label: "Answer", p { "{text}" } }
+                                if !matches.is_empty() {
+                                    div { class: "sk-card mem-facts", aria_label: "Found",
+                                        for cited in matches {
+                                            {let owner = forget_owner.clone(); let id = cited.id.clone(); rsx! {
+                                            SkRow { key: "{cited.id}", title: cited.text.clone(),
+                                                end: rsx! {
+                                                    Button { r#type: "button", class: "sk-icon-btn", aria_label: "Forget", title: "Forget",
+                                                        disabled: forgetting().contains(&id),
+                                                        onclick: { let cited = cited.clone(); move |_| if let Some(owner) = owner.clone() {
+                                                            forget_match(owner, chat_id, cited.clone(), asked_agent, forgetting, known, error)
+                                                        } },
+                                                        SkIcon { name: "x", size: 14 } }
+                                                } }
+                                            }}
+                                        }
+                                    }
+                                }
+                            },
+                            Asked::Failed(_) | Asked::Nothing => rsx! {},
                         }
                     }
-                }
-                SkCard {
-                    for record in records().retained {
-                        MemoryRecordRow { key: "{record.observed.id}",
-                            visible: chat_current && (records.peek().page.as_ref().is_some_and(|p| p.records.iter().any(|m| m.id == record.observed.id))
-                                || record.editor.peek().dirty() || record.editor.peek().composing || record.editor.peek().flight.is_some()),
-                            memory: record.observed.clone(), editor: record.editor, chat_id, read_only, records, records_generation, error,
+                    if !rows.is_empty() {
+                        div { class: "sk-card mem-facts", aria_label: "Found",
+                            for (memory, row, meta) in rows {
+                                {let owner = forget_owner.clone(); rsx! {
+                                SkRow { key: "{memory.id}", title: memory.title.clone(), meta,
+                                    end: rsx! {
+                                        Button { r#type: "button", class: "sk-icon-btn", aria_label: "Forget", title: "Forget",
+                                            disabled: row.read().flight.is_some(),
+                                            onclick: move |_| if let Some(owner) = owner.clone() { forget(owner, row, chat_id, records, records_generation, error) },
+                                            SkIcon { name: "x", size: 14 } }
+                                    } }
+                                }}
+                            }
                         }
+                    } else if found.is_some() {
+                        p { class: "sk-empty-line", "No matches" }
                     }
-                }
-                if chat_current && records().page.is_some_and(|p| p.more) {
-                    Button { r#type: "button", class: "sk-btn ghost", disabled: !records.read().can_append(&query()),
-                        onclick: move |_| search_records(more_owner.clone(), chat_id, query, query_generation, records, records_generation, true), "Show more" }
-                }
-                if let Some(page) = exported() {
-                    if page.owner.current() {
-                        Textarea { class: "sk-input mono", aria_label: "Memory export (JSON)", readonly: true, rows: "8", value: page.text.clone() }
-                        div { class: "sk-toolbar",
-                            Button { r#type: "button", class: "sk-btn", onclick: move |_| copy_export(exported, export_generation, error), "Copy export" }
-                            if page.more {
-                                Button { r#type: "button", class: "sk-btn",
-                                    onclick: move |_| {
-                                        let after = exported.peek().as_ref().and_then(|p| p.after.clone());
-                                        export_page(next_owner.clone(), chat_id, after, exported, export_generation, error);
-                                    }, "Export next page" }
+                    if error().is_some() {
+                        div { class: "sk-context-alert",
+                            for record in pages.retained.iter().filter(|r| r.editor.peek().flight.is_some()) {
+                                Button { key: "{record.observed.id}", r#type: "button", class: "sk-btn", disabled: record.editor.peek().checking,
+                                    onclick: { let editor = record.editor; move |_| original::check_record(editor, records, error) }, "Check" }
                             }
                         }
                     }
-                }
-            }
-        };
-    }
-    rsx! {
-        Section { class: "settings-release-section", aria_label: "Saved memories",
-            h2 { "Saved memories" }
-            if !chat_current {
-                p { class: "settings-release-help", "Open the saved chat or project these memories belong to. Your current edits were kept." }
-            } else if read_only {
-                p { class: "settings-release-help", "Project and chat memories are listed when Settings is opened from a saved chat, where memories can also be edited." }
-            }
-            Div { hidden: !chat_current, inert: (!chat_current).then_some(""),
-                Div { class: "flex gap-2",
-                    Input { class: "kanto-field", aria_label: "Search memories", placeholder: "Search memories", value: query(),
-                        oninput: move |e: FormEvent| { query.set(e.value()); query_generation += 1; } }
-                    Button { class: "settings-release-action",
-                        onclick: move |_| search_records(search_owner.clone(), chat_id, query, query_generation, records, records_generation, false), "Search" }
-                }
-                if let Some(page) = records().page {
-                    if page.records.is_empty() {
-                        p { role: "status", class: "settings-release-help",
-                            if query().is_empty() { "No saved memories yet." } else { "No memories match this search." }
-                        }
-                    }
-                    if page.more {
-                        Button { class: "settings-release-action", disabled: !records.read().can_append(&query()),
-                            onclick: move |_| search_records(more_owner.clone(), chat_id, query, query_generation, records, records_generation, true), "More memories" }
-                    }
-                }
-            }
-            for record in records().retained {
-                Div { key: "{record.observed.id}",
-                    if record.editor.peek().flight.is_some() && !chat_current {
-                        p { role: "status", class: "settings-release-help", "A memory change wasn't confirmed. Check on the machine it was made on." }
-                        Button { class: "settings-release-action", disabled: record.editor.peek().checking,
-                            onclick: move |_| original::check_record(record.editor, records, error), "Check or retry memory change" }
-                    }
-                    MemoryRecordRow {
-                        visible: chat_current && (records.peek().page.as_ref().is_some_and(|p| p.records.iter().any(|m| m.id == record.observed.id))
-                            || record.editor.peek().dirty() || record.editor.peek().composing || record.editor.peek().flight.is_some()),
-                        memory: record.observed, editor: record.editor, chat_id, read_only, records, records_generation, error, compact,
-                    }
-                }
-            }
-            Div { hidden: !chat_current, inert: (!chat_current).then_some(""),
-                Div { class: "settings-release-actions",
-                    Button { class: "settings-release-action",
-                        onclick: move |_| export_page(export_owner.clone(), chat_id, None, exported, export_generation, error), "Export" }
-                    if exported().as_ref().is_some_and(|p| p.more) {
-                        Button { class: "settings-release-action",
-                            onclick: move |_| {
-                                let after = exported.peek().as_ref().and_then(|p| p.after.clone());
-                                export_page(next_owner.clone(), chat_id, after, exported, export_generation, error);
-                            }, "Export next page" }
-                    }
-                }
-            }
-            if let Some(page) = exported() {
-                if page.owner.current() {
-                    label { class: "settings-release-field settings-release-field-wide",
-                        Textarea { aria_label: "Memory export (JSON)", readonly: true, rows: "8", value: page.text.clone() }
-                    }
-                    Div { class: "settings-release-actions",
-                        Button { class: "settings-release-action", onclick: move |_| copy_export(exported, export_generation, error), "Copy export" }
-                    }
-                    p { class: "settings-release-help", "One page of the export. Copy it before loading the next." }
-                } else {
-                    p { class: "settings-release-help", "This export is hidden because the chat or project it came from changed." }
-                }
+                },
             }
         }
     }
+}
+
+/// Sends the question to the memory agent. A newer question or another way to
+/// search drops the answer.
+pub(super) fn ask(
+    owner: RequestOwner,
+    chat: i64,
+    question: String,
+    mut generation: Signal<u64>,
+    mut asked: Signal<Asked>,
+) {
+    let question = question.trim().to_owned();
+    if !owner.current() || question.is_empty() || *asked.peek() == Asked::Asking {
+        return;
+    }
+    if question.len() > MAX_QUERY_BYTES {
+        asked.set(Asked::Failed("The question is too long."));
+        return;
+    }
+    generation += 1;
+    let mine = *generation.peek();
+    asked.set(Asked::Asking);
+    spawn(async move {
+        let current = || owner.current() && *generation.peek() == mine;
+        let result = requests::ask(&owner, current, chat, question).await;
+        if current() {
+            asked.set(match result {
+                Ok(reply) => Asked::Answer(reply.answer, reply.matches),
+                Err(_) => Asked::Failed("Couldn't ask the memory agent."),
+            });
+        } else if *generation.peek() == mine {
+            asked.set(Asked::Nothing);
+        }
+    });
+}
+
+/// Forgets a note the memory agent cited, at the version it saw, so a newer
+/// edit is never forgotten by accident. Once confirmed it leaves the answer.
+pub(super) fn forget_match(
+    owner: RequestOwner,
+    chat: i64,
+    cited: kanto_contracts::memory::MemoryAgentMatch,
+    mut asked: Signal<Asked>,
+    mut forgetting: Signal<Vec<String>>,
+    mut known: Signal<Option<u64>>,
+    mut error: Signal<Option<String>>,
+) {
+    if !owner.current() || forgetting.peek().contains(&cited.id) {
+        return;
+    }
+    let captured = original::operation_id().and_then(|mutation_id| {
+        original::capture(MemoryOperationIntent::Delete(DeleteMemory {
+            chat_id: chat,
+            id: cited.id.clone(),
+            expected_version: cited.version,
+            mutation_id,
+            confirmed: true,
+        }))
+    });
+    let Ok(captured) = captured else {
+        error.set(Some("Nothing was forgotten.".into()));
+        return;
+    };
+    forgetting.write().push(cited.id.clone());
+    error.set(None);
+    owner.clone().spawn(async move {
+        let response = requests::submit(&owner, || true, captured.submitted).await;
+        forgetting.write().retain(|id| id != &cited.id);
+        match response {
+            requests::Attempt::Received(Ok(status))
+                if matches!(status.outcome, MemoryOperationOutcome::ConfirmedMemory(_)) =>
+            {
+                if let Asked::Answer(_, matches) = &mut *asked.write() {
+                    matches.retain(|entry| entry.id != cited.id);
+                }
+                let left = *known.peek();
+                if let Some(count) = left.filter(|count| *count > 0) {
+                    known.set(Some(count - 1));
+                }
+            }
+            requests::Attempt::NotDispatched(_) => error.set(Some("Nothing was forgotten.".into())),
+            requests::Attempt::Received(Ok(status))
+                if matches!(status.outcome, MemoryOperationOutcome::Refused(_)) =>
+            {
+                error.set(Some("Couldn't forget it.".into()))
+            }
+            _ => error.set(Some("Couldn't confirm that it was forgotten.".into())),
+        }
+    });
+}
+
+/// "About you › Study › Ethics · 3d": whose it is, its branch, its age.
+pub(super) fn where_and_when(memory: &StoredMemory, bot: Option<&str>, now: i64) -> String {
+    let whose = match memory.scope {
+        MemoryScope::User => "About you",
+        MemoryScope::Bot => bot.unwrap_or("A removed bot"),
+        MemoryScope::Project => "This project",
+        MemoryScope::Session => "This chat",
+    };
+    let mut parts = vec![whose.to_owned()];
+    parts.extend(
+        memory
+            .folder
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect())
+                    .unwrap_or_default()
+            }),
+    );
+    let place = parts.join(" › ");
+    let at =
+        kanto_frontend_shared::presentation::relative_time::parse_timestamp(&memory.updated_at);
+    match at {
+        Some(at) if now.saturating_sub(at) < 60 => format!("{place} · now"),
+        Some(at) => format!(
+            "{place} · {}",
+            kanto_frontend_shared::presentation::relative_time::relative_time(Some(at), now)
+        ),
+        None => place,
+    }
+}
+
+/// Forgets one memory: a confirmed delete, sent at once.
+pub(super) fn forget(
+    owner: RequestOwner,
+    editor: Signal<RecordEditor>,
+    chat: i64,
+    records: Signal<RecordPages>,
+    generation: Signal<u64>,
+    error: Signal<Option<String>>,
+) {
+    let d = editor.peek().clone();
+    if d.flight.is_some() || !owner.current() {
+        return;
+    }
+    let Ok(mutation) = original::operation_id() else {
+        return;
+    };
+    mutate_record(
+        editor,
+        RecordFlight {
+            identity: Default::default(),
+            owner,
+            request: RecordRequest::Delete {
+                chat,
+                id: d.base.id.clone(),
+                version: d.base.version,
+                mutation,
+            },
+            edit: d.edit,
+        },
+        records,
+        generation,
+        error,
+    );
 }
 
 pub(super) fn search_records(
@@ -189,17 +450,18 @@ pub(super) fn search_records(
     }
     let edit = query_generation();
     let after = if append {
-        records
-            .peek()
-            .page
-            .as_ref()
-            .and_then(|p| p.records.last().map(|m| m.id.clone()))
+        records.peek().after.clone()
     } else {
         None
     };
     let records_scope = records.origin_scope();
     generation += 1;
     let expected = generation();
+    if q.len() > MAX_QUERY_BYTES {
+        records.write().error = Some("The search text is too long.".into());
+        return;
+    }
+    records.write().error = None;
     spawn(async move {
         let fence = || owner.current() && generation() == expected && query_generation() == edit;
         let result = retry_read(fence, || {
@@ -207,344 +469,70 @@ pub(super) fn search_records(
         })
         .await;
         if fence() {
-            if let Ok(next) = result {
-                records.with_mut(|p| {
-                    p.query = q;
-                    p.publish(next, append, records_scope);
-                });
-            }
+            publish_search(records, q, append, records_scope, result);
         }
     });
 }
-pub(super) fn export_page(
+/// Searches by meaning. The answer is ranked, so it is one page; when no
+/// model is ready the machine searches by words instead.
+pub(super) fn search_by_meaning(
     owner: RequestOwner,
     chat: i64,
-    after: Option<String>,
-    mut page: Signal<Option<ExportPage>>,
+    query: Signal<String>,
+    query_generation: Signal<u64>,
+    mut records: Signal<RecordPages>,
     mut generation: Signal<u64>,
-    mut error: Signal<Option<String>>,
 ) {
     if !owner.current() {
         return;
     }
+    let q = query.peek().clone();
+    let edit = query_generation();
+    let records_scope = records.origin_scope();
     generation += 1;
     let expected = generation();
-    owner.clone().spawn(async move {
-        let result = requests::export(&owner, || generation() == expected, chat, after).await;
-        if !owner.current() || generation() != expected {
-            return;
-        }
-        match result {
-            Ok(text) => match serde_json::from_str::<MemoryPage>(&text) {
-                Ok(value) => page.set(Some(ExportPage {
-                    owner,
-                    generation: expected,
-                    after: value.records.last().map(|m| m.id.clone()),
-                    more: value.more,
-                    text,
-                })),
-                Err(_) => error.set(Some("Couldn't read the export.".into())),
-            },
-            Err(_) => error.set(Some("Couldn't load the export.".into())),
+    if q.len() > MAX_QUERY_BYTES {
+        records.write().error = Some("The search text is too long.".into());
+        return;
+    }
+    records.write().error = None;
+    if q.trim().is_empty() {
+        return;
+    }
+    spawn(async move {
+        let fence = || owner.current() && generation() == expected && query_generation() == edit;
+        let result = retry_read(fence, || requests::meaning(&owner, fence, chat, q.clone())).await;
+        if fence() {
+            let page = result.map(|matches| MemoryPage {
+                records: matches.records,
+                more: false,
+            });
+            publish_search(records, q, false, records_scope, page);
         }
     });
 }
-fn copy_export(
-    page: Signal<Option<ExportPage>>,
-    generation: Signal<u64>,
-    mut error: Signal<Option<String>>,
+pub(super) fn publish_search(
+    mut records: Signal<RecordPages>,
+    query: String,
+    append: bool,
+    scope: ScopeId,
+    result: Result<MemoryPage, ClientError>,
 ) {
-    let Some(original) = page.peek().clone() else {
-        return;
-    };
-    let clipboard = consume_context::<crate::platform::clipboard::Clipboard>();
-    original.owner.clone().spawn(async move {
-        let fence = || {
-            generation() == original.generation
-                && page
-                    .peek()
-                    .as_ref()
-                    .is_some_and(|p| p.generation == original.generation)
-        };
-        if original.owner.revalidate().await.is_err() || !original.owner.current() || !fence() {
-            return;
+    records.with_mut(|pages| match result {
+        Ok(page) => {
+            pages.query = query;
+            pages.publish(page, append, scope);
         }
-        let result = clipboard.write(original.text).await;
-        if original.owner.revalidate().await.is_err() || !original.owner.current() || !fence() {
-            return;
-        }
-        if result.is_err() {
-            error.set(Some(
-                "Could not copy to the clipboard. Check this device's clipboard permission.".into(),
-            ));
+        Err(_) => {
+            pages.error = Some(if append {
+                "Couldn't load more memories.".into()
+            } else {
+                "Couldn't search memories.".into()
+            });
         }
     });
 }
 
-#[component]
-fn MemoryRecordRow(
-    memory: StoredMemory,
-    chat_id: i64,
-    read_only: bool,
-    visible: bool,
-    mut editor: Signal<RecordEditor>,
-    records: Signal<RecordPages>,
-    records_generation: Signal<u64>,
-    error: Signal<Option<String>>,
-    #[props(default)] compact: bool,
-) -> Element {
-    let owner = use_context::<ScopedOwner>().0;
-    let observed = memory;
-    let observed_newer = observed.version > editor.peek().base.version;
-    let observed_content = observed.content.clone();
-    let value = editor();
-    let mut editing = use_signal(|| false);
-    let mut confirm = use_signal(|| None::<RecordFlight>);
-    let pin_owner = owner.clone();
-    let correction_owner = owner.clone();
-    let deletion_owner = owner.clone();
-    let review_owner = owner.clone();
-    let hidden = !visible || !owner.current();
-    let busy = value.flight.is_some() || value.composing;
-    let base = &value.base;
-    let meta = meta(base);
-    let title = base.title.clone();
-    let pinned = base.pinned;
-    let pin_label = format!("{} {title}", if pinned { "Unpin" } else { "Pin" });
-    let pin = EventHandler::new(move |()| {
-        let d = editor.peek().clone();
-        if d.flight.is_some() || d.composing || !pin_owner.current() {
-            return;
-        }
-        let Ok(mutation_id) = original::operation_id() else {
-            return;
-        };
-        let request = d.pin_toggle(chat_id, mutation_id);
-        mutate_record(
-            editor,
-            RecordFlight {
-                identity: Default::default(),
-                owner: pin_owner.clone(),
-                request: RecordRequest::Correct(request),
-                edit: d.edit,
-            },
-            records,
-            records_generation,
-            error,
-        );
-    });
-    let delete = EventHandler::new(move |()| {
-        let d = editor.peek();
-        if d.flight.is_some() || d.composing || !deletion_owner.current() {
-            return;
-        }
-        let Ok(mutation) = original::operation_id() else {
-            return;
-        };
-        confirm.set(Some(RecordFlight {
-            identity: Default::default(),
-            owner: deletion_owner.clone(),
-            request: RecordRequest::Delete {
-                chat: chat_id,
-                id: d.base.id.clone(),
-                version: d.base.version,
-                mutation,
-            },
-            edit: d.edit,
-        }));
-    });
-    let save = EventHandler::new(move |()| {
-        let d = editor.peek().clone();
-        if d.flight.is_some()
-            || d.composing
-            || !d.dirty()
-            || d.problem().is_some()
-            || !correction_owner.current()
-        {
-            return;
-        }
-        let Ok(mutation_id) = original::operation_id() else {
-            return;
-        };
-        let request = d.correction(chat_id, mutation_id);
-        mutate_record(
-            editor,
-            RecordFlight {
-                identity: Default::default(),
-                owner: correction_owner.clone(),
-                request: RecordRequest::Correct(request),
-                edit: d.edit,
-            },
-            records,
-            records_generation,
-            error,
-        );
-    });
-    let close = EventHandler::new(move |()| {
-        editor.with_mut(|e| {
-            if e.flight.is_none() && !e.composing && e.dirty() {
-                e.discard();
-            }
-        });
-        editing.set(false);
-    });
-    let confirm_dialog = rsx! {
-        crate::primitives::motion::Presented { open: confirm().is_some(),
-        if let Some(flight) = confirm() {
-            ConfirmSettingsActionDialog { title: "Delete this memory?", description: "Removes it from memory and its search index. Past conversations are not changed.", action: "Delete memory",
-                on_cancel: move |_| confirm.set(None),
-                on_confirm: move |_| { confirm.set(None); mutate_record(editor, flight.clone(), records, records_generation, error); } }
-        }
-        }
-    };
-    let rebase = move |_| {
-        if review_owner.current() {
-            editor.with_mut(|e| e.rebase(&observed));
-        }
-    };
-    if !compact {
-        return rsx! { Div { hidden: hidden, inert: hidden.then_some(""),
-            SkRow { title: title.clone(), meta: meta.clone(), onclick: EventHandler::new(move |()| editing.set(true)) }
-            if value.flight.is_some() {
-                div { class: "sk-context-alert",
-                    p { role: "status", class: "sk-alert", "This change wasn't confirmed." }
-                    Button { r#type: "button", class: "sk-btn", disabled: value.checking, onclick: move |_| original::check_record(editor, records, error), "Check" }
-                }
-            }
-            SettingsModal { title: "Saved memories", open: editing() && !hidden, large: true,
-                on_close: move |_| if !busy { editing.set(false); },
-                div { class: "sk-form",
-                    oncompositionstart: move |_| editor.with_mut(|e| { e.composing = true; e.edited(); }),
-                    oncompositionend: move |_| editor.with_mut(|e| { e.composing = false; e.edited(); }),
-                    Button { r#type: "button", class: "sk-back", disabled: busy, onclick: move |_| editing.set(false),
-                        crate::features::settings_controls::SettingsBackIcon {} "All memories"
-                    }
-                    p { class: "sk-note",
-                        "{base.kind.label()} · {kanto_frontend_shared::memory::scope_label(base.scope)} · From {base.provenance}"
-                        if !base.sources.is_empty() { " · {base.sources.len()} sources" }
-                    }
-                    if observed_newer {
-                        div { class: "sk-context-alert",
-                            p { role: "status", class: "sk-alert", "This memory changed after you opened it." }
-                            Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: rebase, "Use the new version" }
-                        }
-                    }
-                    label { class: "sk-field", span { "Title" }
-                        Input { class: "sk-input", aria_label: "Memory title", readonly: read_only, value: value.title.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.title = e.value(); d.edited(); }) } }
-                    label { class: "sk-field", span { "Memory" }
-                        Textarea { class: "sk-input", rows: "8", aria_label: "Full memory content", readonly: read_only, value: value.content.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.content = e.value(); d.edited(); }) } }
-                    if !read_only {
-                        div { class: "sk-grid",
-                            label { class: "sk-field", span { "Folder" }
-                                Input { class: "sk-input", placeholder: "personal/health", value: value.folder.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.folder = e.value(); d.edited(); }) } }
-                            div { class: "sk-field", span { "Kind" }
-                                Dropdown { value: value.kind.as_str().to_owned(), aria_label: "Kind".to_owned(),
-                                    options: KINDS.into_iter().map(|k| DropdownOption { value: k.as_str().into(), label: k.label().into() }).collect::<Vec<_>>(),
-                                    on_change: move |chosen: String| if let Some(kind) = KINDS.into_iter().find(|k| k.as_str() == chosen) { editor.with_mut(|d| { d.kind = kind; d.edited(); }); } }
-                            }
-                        }
-                        label { class: "sk-field", span { "When it applies" }
-                            Input { class: "sk-input", value: value.when.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.when = e.value(); d.edited(); }) } }
-                    }
-                    if value.dirty() {
-                        if let Some(problem) = value.problem() { p { role: "status", class: "sk-alert", "{problem}" } }
-                    }
-                    div { class: "sk-toolbar",
-                        if !read_only {
-                            Button { r#type: "button", class: "sk-btn danger", disabled: busy, aria_label: "Delete {title}", onclick: move |_| delete.call(()), "Delete" }
-                            Button { r#type: "button", class: "sk-btn", disabled: busy, aria_label: pin_label, onclick: move |_| pin.call(()), if pinned { "Unpin" } else { "Pin" } }
-                        }
-                        span { class: "sk-spacer" }
-                        Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: move |_| close.call(()), if read_only { "Close" } else { "Cancel" } }
-                        if !read_only {
-                            Button { r#type: "button", class: "sk-btn primary", disabled: busy || !value.dirty() || value.problem().is_some(), onclick: move |_| save.call(()), "Save" }
-                        }
-                    }
-                }
-            }
-            {confirm_dialog}
-        } };
-    }
-    rsx! { Div { hidden: hidden, inert: hidden.then_some(""),
-        Div { class: "settings-memory-list-row",
-            Button { class: "settings-row-button", aria_label: "Open {title}", aria_expanded: editing(),
-                onclick: move |_| editing.set(true),
-                span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "memory" } }
-                span { class: "settings-row-copy", strong { "{title}" } small { "{meta}" } }
-                span { class: "settings-row-chevron", crate::features::settings_controls::SettingsChevronIcon {} }
-            }
-            if value.flight.is_some() {
-                p { role: "status", class: "settings-release-help", "This change wasn't confirmed. Check its status." }
-                Button { class: "settings-release-action", disabled: value.checking, onclick: move |_| original::check_record(editor, records, error), "Check or retry memory change" }
-            }
-            if observed_newer {
-                p { role: "status", class: "settings-release-help", "This memory changed after you opened it. Your edit is still based on the older version." }
-                label { class: "settings-release-field settings-release-field-wide",
-                    span { "New saved text" }
-                    Textarea { aria_label: "New saved text", readonly: true, rows: "4", value: observed_content.clone() }
-                }
-                Button { class: "settings-release-action", disabled: busy,
-                    onclick: rebase,
-                    "Keep my edit on the new version" }
-            }
-            crate::features::settings_controls::SettingsModal {
-                title: "Saved memories", open: editing() && !hidden, compact, large: true,
-                on_close: move |_| if !busy { editing.set(false); },
-                Div { class: "settings-memory-record",
-                    Button { class: "settings-memory-back", disabled: busy, onclick: move |_| editing.set(false),
-                        crate::features::settings_controls::SettingsBackIcon {} "All memories"
-                    }
-                    p { class: "settings-release-help",
-                        "{base.kind.label()} · {kanto_frontend_shared::memory::scope_label(base.scope)} · From {base.provenance}"
-                        if !base.sources.is_empty() { " · {base.sources.len()} sources" }
-                    }
-                    if !read_only {
-                    Div { class: "settings-memory-record-actions",
-                        Button { class: "settings-release-action min-w-20", disabled: busy, aria_label: pin_label,
-                            onclick: move |_| pin.call(()),
-                            if pinned { "Unpin" } else { "Pin" }
-                        }
-                        Button { class: "settings-release-action", disabled: busy, aria_label: "Delete {title}",
-                            onclick: move |_| delete.call(()), "Delete" }
-                    }
-                    }
-                    Div { class: "settings-memory-record-fields",
-                    oncompositionstart: move |_| editor.with_mut(|e| { e.composing = true; e.edited(); }),
-                    oncompositionend: move |_| editor.with_mut(|e| { e.composing = false; e.edited(); }),
-                    label { class: "settings-form-field", span { "Title" }
-                        Input { class: "kanto-field", aria_label: "Memory title", readonly: read_only, value: value.title.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.title = e.value(); d.edited(); }) } }
-                    label { class: "settings-form-field", span { "Memory" }
-                        Textarea { class: "kanto-field", rows: "8", aria_label: "Full memory content", readonly: read_only, value: value.content.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.content = e.value(); d.edited(); }) } }
-                    details { class: "settings-release-more", hidden: read_only, inert: read_only.then_some(""), summary { "Details" }
-                    label { class: "grid gap-1 text-sm", "Folder"
-                        Input { class: "kanto-field", placeholder: "personal/health", value: value.folder.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.folder = e.value(); d.edited(); }) } }
-                    label { class: "grid gap-1 text-sm", "Kind"
-                        Select { class: "kanto-field", value: value.kind.as_str(),
-                            onchange: move |e: FormEvent| { if let Some(kind) = KINDS.into_iter().find(|k| k.as_str() == e.value()) { editor.with_mut(|d| { d.kind = kind; d.edited(); }); } },
-                            for kind in KINDS { option { key: "{kind.as_str()}", value: kind.as_str(), "{kind.label()}" } }
-                        } }
-                    label { class: "grid gap-1 text-sm", "When it applies"
-                        Input { class: "kanto-field", value: value.when.clone(), oninput: move |e: FormEvent| editor.with_mut(|d| { d.when = e.value(); d.edited(); }) } }
-                    }
-                    if value.dirty() {
-                        if let Some(problem) = value.problem() {
-                            p { role: "status", class: "settings-release-help", "{problem}" }
-                        }
-                    }
-                    }
-                    Div { class: "settings-modal-actions",
-                        Button { class: "settings-release-action settings-primary", disabled: read_only || busy || !value.dirty() || value.problem().is_some(),
-                            onclick: move |_| save.call(()), "Save" }
-                        Button { class: "settings-release-action", disabled: busy,
-                            onclick: move |_| close.call(()),
-                            if value.dirty() { "Discard changes" } else { "Close" } }
-                    }
-                }
-            }
-        }
-        {confirm_dialog}
-    } }
-}
 pub(super) fn mutate_record(
     mut editor: Signal<RecordEditor>,
     flight: RecordFlight,
@@ -558,6 +546,7 @@ pub(super) fn mutate_record(
         || editor.peek().composing
         || editor.peek().base.id != flight.request.id()
         || editor.peek().base.version != flight.request.version()
+        || editor.peek().base.lifecycle == MemoryLifecycle::Deleted
     {
         return;
     }
@@ -597,25 +586,20 @@ pub(super) fn mutate_record(
         match response {
             requests::Attempt::NotDispatched(_) => {
                 editor.write().flight = None;
-                error.set(Some("The change was not sent. Your edit was kept.".into()));
+                error.set(Some("Nothing was forgotten.".into()));
             }
             requests::Attempt::Received(Ok(status))
                 if original::settle_record(editor, &flight, &original, status.clone(), records) =>
             {
                 error.set(
                     if matches!(status.outcome, MemoryOperationOutcome::Refused(_)) {
-                        Some(
-                            "The change was refused. Review the saved version; your edit was kept."
-                                .into(),
-                        )
+                        Some("Couldn't forget it.".into())
                     } else {
                         None
                     },
                 );
             }
-            _ => error.set(Some(
-                "Couldn't confirm the change. Use Check or retry memory change.".into(),
-            )),
+            _ => error.set(Some("Couldn't confirm that it was forgotten.".into())),
         }
     });
 }

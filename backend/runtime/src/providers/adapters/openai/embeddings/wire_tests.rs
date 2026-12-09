@@ -2,7 +2,7 @@
 //! path and decoder. No paid provider, stored user account or tokenizer stub.
 use super::*;
 use crate::{configuration::network::{HttpDispatchEffect,HttpDispatchGuard,NetworkSettings},
-    credentials::CredentialCustody, providers::{data::AdapterClient,operations::media::RefreshLocks},storage::db::Database};
+    providers::{data::AdapterClient,operations::media::RefreshLocks},storage::db::Database};
 use std::{future::Future,pin::Pin,sync::{Arc,atomic::{AtomicUsize,Ordering}},time::Duration};
 use tokio::io::{AsyncReadExt,AsyncWriteExt};
 
@@ -23,16 +23,30 @@ async fn actual_post_preserves_inputs_dimensions_usage_and_never_replays_lost_re
     crate::storage::db::queries::identity::create_initial_admin(&db,"owner","owner","unused fixture PHC",1).await.unwrap();
     let root=std::env::temp_dir().join(format!("kanto-embedding-wire-{}",uuid::Uuid::new_v4()));
     std::fs::create_dir(&root).unwrap();
-    let custody=CredentialCustody::open(&root,Arc::new(tokio::sync::Mutex::new(()))).unwrap();
+    let store = crate::storage::installed::DurableStore::from_test_database(
+        db.clone(),
+        root.clone(),
+    );
+    let resources = crate::resources::RuntimeResources::from_store(store, &root).unwrap();
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    let custody = resources.credentials.clone();
     let now=crate::providers::usage_reporting::now();
     let network=NetworkSettings::new(db.clone(),custody);
-    network.save(&crate::identity::Principal::verified("owner".into(),"admin".into()),kanto_contracts::network_settings::SaveNetworkSettingsRequest {
-        expected_revision:0,
-        configuration:kanto_contracts::network_settings::NetworkConfiguration {
-            default_egress:kanto_contracts::network_settings::EgressBinding::Direct,
-            proxies:vec![],overrides:vec![],
-        },
-    },now).await.unwrap();
+    network
+        .save(
+            &caller,
+            kanto_contracts::network_settings::SaveNetworkSettingsRequest {
+                expected_revision: 0,
+                configuration: kanto_contracts::network_settings::NetworkConfiguration {
+                    default_egress: kanto_contracts::network_settings::EgressBinding::Direct,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        .unwrap();
     let capture=network.http_client("owner",None,&Default::default(),now).await.unwrap();
     let gate=Arc::new(Gate(AtomicUsize::new(0)));
     let client=AdapterClient::from_captured(capture,db,&super::super::ADAPTER).with_dispatch_guard(gate.clone());
@@ -68,7 +82,8 @@ async fn actual_post_preserves_inputs_dimensions_usage_and_never_replays_lost_re
         });
         let locks=RefreshLocks::default();
         let call=MediaCall {client:&client,model,credential:"owned-fixture-key",locks:&locks};
-        let result=send(&super::super::ADAPTER,call,&texts,2,&endpoint).await;
+        let input = preflight(&model.id, &texts, 2).unwrap();
+        let result = send(&super::super::ADAPTER, call, input, &endpoint).await;
         if lost {assert!(matches!(result,Err(Failure::Unknown)));}
         else {let output=result.unwrap();assert_eq!(output.vectors,vec![vec![1.0,0.0],vec![0.0,1.0]]);assert_eq!(output.total_tokens,12);}
         let request=peer.await.unwrap();

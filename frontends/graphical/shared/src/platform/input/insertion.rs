@@ -14,30 +14,16 @@ impl From<ClientError> for InsertError {
     }
 }
 
-/// Android stays off until its receiver can check the exact DOM editor and its
-/// expected text in the same operation that inserts. WebView's InputConnection
-/// has no conditional insert; EditorInfo.fieldId is optional Android View
-/// metadata, not a DOM identity contract. Reading extracted text before
-/// commitText (even inside beginBatchEdit) cannot bind the edit to that DOM state.
-/// Dioxus 0.7.10's mounted API supplies focus/geometry, not a text transaction.
+/// Only the browser can check the exact DOM editor and its expected text in the
+/// same operation that inserts. Dioxus 0.7.10's mounted API supplies
+/// focus/geometry, not a text transaction.
 pub(crate) fn supported() -> bool {
-    cfg!(any(
-        target_arch = "wasm32",
-        all(
-            target_os = "linux",
-            feature = "webview",
-            not(feature = "server")
-        )
-    ))
+    cfg!(target_arch = "wasm32")
 }
 
 /// Shown beside the disabled Insert control on platforms without a bound target.
 pub(crate) fn support_reason() -> &'static str {
-    if cfg!(target_os = "android") {
-        "Insert isn't available on Android. Copy the text and paste it instead."
-    } else {
-        "Insert is not available on this platform yet."
-    }
+    "Insert is not available on this platform yet."
 }
 
 /// The caller has focused its retained composer editor and checked its owner.
@@ -60,15 +46,7 @@ pub(crate) async fn insert(
         let _ = dom_id;
         return insert_in_browser(&editor, &expected, &text);
     }
-    #[cfg(all(target_os = "linux", feature = "webview", not(feature = "server")))]
-    {
-        let _ = editor;
-        return insert_in_webkit(dom_id, expected, text).await;
-    }
-    #[cfg(not(any(
-        target_arch = "wasm32",
-        all(target_os = "linux", feature = "webview", not(feature = "server"))
-    )))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (editor, dom_id, expected);
         Err(ClientError::Incompatible.into())
@@ -108,43 +86,4 @@ fn insert_in_browser(editor: &MountedEvent, expected: &str, text: &str) -> Resul
                 .then_some(())
                 .ok_or(ClientError::InvalidRequest.into())
         })
-}
-
-/// WebKitGTK inserts only into the textarea the web process finds focused with
-/// this exact DOM id, and replies with what happened. The host never focuses
-/// anything itself.
-#[cfg(all(target_os = "linux", feature = "webview", not(feature = "server")))]
-async fn insert_in_webkit(
-    dom_id: String,
-    expected: String,
-    text: String,
-) -> Result<(), InsertError> {
-    use dioxus_desktop::wry::WebViewExtUnix;
-    use kanto_webkit_extension::protocol::{is_valid_request, InsertOutcome, INSERT_TEXT_MESSAGE};
-    use webkit2gtk::{glib::ToVariant, UserMessageExt, WebViewExt};
-    if !is_valid_request(&dom_id, &expected, &text) {
-        return Err(ClientError::InvalidRequest.into());
-    }
-    let window = dioxus::prelude::try_consume_context::<dioxus_desktop::DesktopContext>()
-        .ok_or(ClientError::Incompatible)?;
-    let parameters = (dom_id.as_str(), expected.as_str(), text.as_str()).to_variant();
-    let message = webkit2gtk::UserMessage::new(INSERT_TEXT_MESSAGE, Some(&parameters));
-    let reply = window
-        .webview
-        .webview()
-        .send_message_to_page_future(&message)
-        .await
-        .map_err(|_| InsertError::Unconfirmed)?;
-    let outcome = reply
-        .parameters()
-        .as_ref()
-        .and_then(|value| value.str())
-        .and_then(InsertOutcome::from_wire)
-        .ok_or(InsertError::Unconfirmed)?;
-    match outcome {
-        InsertOutcome::Inserted => Ok(()),
-        InsertOutcome::NotFocused => Err(ClientError::StaleContext.into()),
-        InsertOutcome::Refused => Err(ClientError::InvalidRequest.into()),
-        InsertOutcome::Unconfirmed => Err(InsertError::Unconfirmed),
-    }
 }

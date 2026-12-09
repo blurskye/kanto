@@ -2,7 +2,8 @@
 //! Uses existing provider_connection_attempts/provider_oauth_scopes; no secrets,
 //! hashes, provider HTTP or independent lifecycle.
 use crate::{
-    providers::accounts::ConnectionAttempt,
+    identity::caller::AuthenticatedCaller,
+    providers::accounts::{service::AccountRefused, ConnectionAttempt},
     storage::db::{Database, Transaction},
 };
 use kanto_contracts::events::{AppEvent, ChangeDomain};
@@ -31,11 +32,43 @@ pub(crate) async fn accept(
     principal: &str,
     attempt: &ConnectionAttempt,
     now: i64,
+    caller: &AuthenticatedCaller,
 ) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
     insert_accepted(&mut tx, principal, attempt, None, now).await?;
-    tx.commit().await?;
-    Ok(())
+    tx.commit().await
+}
+
+/// The caller holds the account lock, so any older open observation has no
+/// task left that can publish it. End it without touching credentials or cache.
+pub(crate) async fn accept_observation(
+    database: &Database,
+    principal: &str,
+    attempt: &ConnectionAttempt,
+    now: i64,
+    caller: &AuthenticatedCaller,
+) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    sqlx::query(
+        "update provider_connection_attempts
+         set status='failed',error='The refresh was replaced by a newer one.',updated_at=$4
+         where provider_id=$2 and account_id=$3 and auth_kind='observation_refresh'
+           and status='outcome_unknown' and id<>$5
+           and id in (select attempt_id from provider_oauth_scopes where principal_id=$1)",
+    )
+    .bind(principal)
+    .bind(&attempt.provider_id)
+    .bind(&attempt.account_id)
+    .bind(now)
+    .bind(&attempt.id)
+    .execute(&mut **tx.transaction_mut())
+    .await?;
+    // If acceptance fails, the update is rolled back as well. Its Accounts
+    // notification covers both changes when the transaction commits.
+    insert_accepted(&mut tx, principal, attempt, None, now).await?;
+    tx.commit().await
 }
 
 #[cfg(test)]
@@ -69,6 +102,64 @@ pub(crate) async fn accept_oauth_in(
     Ok(())
 }
 
+pub(crate) async fn oauth_redirect_pending_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    attempt: &ConnectionAttempt,
+    now: i64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(
+            select 1 from provider_connection_attempts a
+            join provider_oauth_scopes s on s.attempt_id=a.id
+            where a.id=$1 and s.principal_id=$2 and a.provider_id=$3 and a.method=$4
+              and a.account_id is $5 and a.verification_uri=$6 and a.auth_kind='oauth'
+              and a.status='browser_authorization_required'
+              and (a.expires_at is null or a.expires_at>$7)
+        )",
+    )
+    .bind(&attempt.id)
+    .bind(principal)
+    .bind(&attempt.provider_id)
+    .bind(&attempt.method)
+    .bind(&attempt.account_id)
+    .bind(&attempt.verification_uri)
+    .bind(now)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?)
+}
+
+/// An open sign-in may dispatch only against the account and revision it was accepted for.
+pub(crate) async fn oauth_can_dispatch(
+    database: &Database,
+    principal: &str,
+    attempt: &ConnectionAttempt,
+    now: i64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(
+            select 1 from provider_connection_attempts a
+            join provider_oauth_scopes s on s.attempt_id=a.id
+            where a.id=$1 and s.principal_id=$2 and a.provider_id=$3 and a.method=$4
+              and a.account_id is $5 and a.auth_kind='oauth'
+              and a.status in ('outcome_unknown','authorizing','browser_authorization_required','device_code_required')
+              and (a.expires_at is null or a.expires_at>$6)
+              and ((a.account_id is null and s.expected_revision is null) or exists(
+                  select 1 from provider_accounts p
+                  join provider_account_scopes b on b.account_id=p.id
+                  where p.id=a.account_id and p.provider_id=a.provider_id and p.method=a.method
+                    and b.principal_id=s.principal_id and b.revision=s.expected_revision)))",
+    )
+    .bind(&attempt.id)
+    .bind(principal)
+    .bind(&attempt.provider_id)
+    .bind(&attempt.method)
+    .bind(&attempt.account_id)
+    .bind(now)
+    .fetch_one(database.pool())
+    .await?)
+}
+
 /// Sign-ins still open when the runtime starts have no task left to finish them.
 pub(crate) async fn end_unfinished_oauth(database: &Database, now: i64) -> anyhow::Result<u64> {
     let mut tx = database.write_transaction().await?;
@@ -87,8 +178,10 @@ pub(crate) async fn accept_new_account(
     account: &crate::providers::accounts::ProviderAccount,
     attempt: &ConnectionAttempt,
     now: i64,
+    caller: &AuthenticatedCaller,
 ) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
+    caller.verify_in_transaction(&mut tx).await?;
     sqlx::query("insert into provider_accounts(id,provider_id,label,enabled,created_at,updated_at) select $1,$2,$3,$4,$5,$5 where not exists(select 1 from provider_account_tombstones where id=$1)")
         .bind(&account.id).bind(&account.provider_id).bind(&account.label).bind(account.enabled).bind(now).execute(&mut **tx.transaction_mut()).await?;
     sqlx::query("insert into provider_account_scopes(account_id,principal_id) values($1,$2)")
@@ -129,6 +222,7 @@ async fn insert_accepted(
         "insert into provider_connection_attempts(id,provider_id,account_id,auth_kind,status,verification_uri,user_code,expires_at,error,updated_at,method)
          select $1,$2,$3,$4,$5,null,null,null,null,$6,$8 from users u
          where u.id=$7 and u.enabled=1 and u.role='admin'
+           and not exists(select 1 from provider_retired_attempt_ids where id=$1)
            and ($3 is null or exists(
                select 1 from provider_account_scopes s join provider_accounts a on a.id=s.account_id
                where s.account_id=$3 and s.principal_id=u.id and a.provider_id=$2
@@ -137,7 +231,37 @@ async fn insert_accepted(
     )
         .bind(&attempt.id).bind(&attempt.provider_id).bind(&attempt.account_id).bind(&attempt.auth_kind).bind(&attempt.status).bind(now).bind(principal).bind(&attempt.method).bind(expected_revision)
         .execute(&mut **tx.transaction_mut()).await?.rows_affected();
-    anyhow::ensure!(inserted == 1, "Account operation already accepted or resource no longer authorized; inspect, never replay.");
+    if inserted == 0 && expected_revision.is_some() {
+        // A repeated attempt may already have been accepted. Only refuse the
+        // reconnect if there is no existing attempt to inspect.
+        let already_accepted: bool = sqlx::query_scalar(
+            "select exists(
+                select 1 from provider_connection_attempts a
+                join provider_oauth_scopes s on s.attempt_id=a.id
+                where a.id=$1 and s.principal_id=$2 and a.auth_kind='oauth'
+                  and a.provider_id=$3 and a.account_id=$4 and a.method=$5
+                  and s.expected_revision=$6
+            )",
+        )
+        .bind(&attempt.id)
+        .bind(principal)
+        .bind(&attempt.provider_id)
+        .bind(&attempt.account_id)
+        .bind(&attempt.method)
+        .bind(expected_revision)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?;
+        if !already_accepted {
+            return Err(AccountRefused(
+                "Couldn't reconnect this account. Reload it before trying again.".into(),
+            )
+            .into());
+        }
+    }
+    anyhow::ensure!(
+        inserted == 1,
+        "Account operation already accepted or resource no longer authorized; inspect, never replay."
+    );
     sqlx::query("insert into provider_oauth_scopes(attempt_id,principal_id,expected_revision) values($1,$2,$3)")
         .bind(&attempt.id)
         .bind(principal)
@@ -222,6 +346,34 @@ pub(crate) async fn revision(
         .bind(principal).bind(provider).bind(account).fetch_optional(database.pool()).await?)
 }
 
+pub(crate) async fn revision_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    provider: &str,
+    account: &str,
+) -> anyhow::Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "select s.revision from provider_account_scopes s join provider_accounts a on a.id=s.account_id
+         where s.principal_id=$1 and a.provider_id=$2 and a.id=$3",
+    )
+    .bind(principal)
+    .bind(provider)
+    .bind(account)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?)
+}
+
+/// The account no longer matches the revision used for the edit.
+#[derive(Debug)]
+pub struct AccountRevisionConflict;
+
+impl std::fmt::Display for AccountRevisionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Account edit revision conflict; edits were not overwritten.")
+    }
+}
+impl std::error::Error for AccountRevisionConflict {}
+
 /// Metadata-only CAS; a paused account and credential/catalog payload are
 /// untouched. Scope revision and metadata commit together in the same writer.
 pub(crate) async fn update_metadata_in(
@@ -262,10 +414,9 @@ pub(crate) async fn update_metadata_in(
         .bind(&request.id).bind(principal).fetch_optional(&mut **tx.transaction_mut()).await?;
     let changed = sqlx::query("update provider_account_scopes set revision=revision+1,model_revision=model_revision+case when (select enabled from provider_accounts where id=$1) is not $5 or ((select method from provider_accounts where id=$1) is not $6 or (select region from provider_accounts where id=$1) is not $7) then 1 else 0 end,valid=case when ((select method from provider_accounts where id=$1) is not $6 or (select region from provider_accounts where id=$1) is not $7) then false else valid end,observation=case when ((select method from provider_accounts where id=$1) is not $6 or (select region from provider_accounts where id=$1) is not $7) then null else observation end where account_id=$1 and principal_id=$2 and revision=$3 and revision<9223372036854775807 and model_revision<9223372036854775807 and exists(select 1 from provider_accounts a where a.id=$1 and a.provider_id=$4) and exists(select 1 from users u where u.id=$2 and u.enabled=1 and u.role='admin')")
         .bind(&request.id).bind(principal).bind(request.expected_revision).bind(&request.provider_id).bind(request.enabled).bind(method).bind(&request.region).execute(&mut **tx.transaction_mut()).await?.rows_affected();
-    anyhow::ensure!(
-        changed == 1,
-        "Account edit revision conflict; edits were not overwritten."
-    );
+    if changed != 1 {
+        return Err(AccountRevisionConflict.into());
+    }
     let changed = sqlx::query("update provider_accounts set label=$1,enabled=$2,updated_at=$3,method=$6,region=$7 where id=$4 and provider_id=$5")
         .bind(&request.label).bind(request.enabled).bind(now).bind(&request.id).bind(&request.provider_id).bind(method).bind(&request.region).execute(&mut **tx.transaction_mut()).await?.rows_affected();
     anyhow::ensure!(changed == 1, "Account changed before metadata update.");
@@ -277,7 +428,14 @@ pub(crate) async fn update_metadata_in(
     .bind(&request.id)
     .fetch_one(&mut **tx.transaction_mut())
     .await?;
-    if previous != Some(current.1) {
+    if previous == Some(current.1) {
+        let updated = sqlx::query("update provider_quota_samples set revision=$1,payload=json_replace(payload,'$.revision',$1) where account_id=$2 and principal_id=$3 and provider_id=$4 and revision=$5")
+            .bind(next).bind(&request.id).bind(principal).bind(&request.provider_id).bind(request.expected_revision)
+            .execute(&mut **tx.transaction_mut()).await?.rows_affected();
+        if updated != 0 {
+            super::usage_reporting::publish_change_in(tx, principal);
+        }
+    } else {
         tx.publish(
             &current.0,
             AppEvent::DataChanged {
@@ -424,6 +582,8 @@ mod tests {
             .await
             .unwrap();
         let db = &store.database;
+        let (_caller_root, caller) =
+            crate::identity::caller::test_support::caller_for_database(db, "owner").await;
         super::super::reserve_account(
             db,
             "owner",
@@ -452,8 +612,8 @@ mod tests {
             expires_at: None,
             error: None,
         };
-        accept(db, "owner", &effect, 1).await.unwrap();
-        assert!(accept(db, "owner", &effect, 2).await.is_err());
+        accept(db, "owner", &effect, 1, &caller).await.unwrap();
+        assert!(accept(db, "owner", &effect, 2, &caller).await.is_err());
         accept(
             db,
             "owner",
@@ -464,6 +624,7 @@ mod tests {
                 ..effect.clone()
             },
             2,
+            &caller,
         )
         .await
         .unwrap();
@@ -475,8 +636,8 @@ mod tests {
             auth_kind: "oauth".into(),
             ..effect.clone()
         };
-        accept(db, "owner", &sign_in, 2).await.unwrap();
-        assert!(accept(db, "owner", &sign_in, 3).await.is_err());
+        accept(db, "owner", &sign_in, 2, &caller).await.unwrap();
+        assert!(accept(db, "owner", &sign_in, 3, &caller).await.is_err());
         accept(
             db,
             "owner",
@@ -486,6 +647,7 @@ mod tests {
                 ..sign_in.clone()
             },
             3,
+            &caller,
         )
         .await
         .unwrap();
@@ -512,6 +674,7 @@ mod tests {
                     ..effect.clone()
                 },
                 4,
+                &caller,
             )
             .await
             .unwrap();
@@ -553,6 +716,8 @@ mod tests {
             .await
             .unwrap();
         let db = &store.database;
+        let (_caller_root, caller) =
+            crate::identity::caller::test_support::caller_for_database(db, "owner").await;
         let mut attempt = ConnectionAttempt {
             method: String::new(),
             id: "oauth-owned".into(),
@@ -566,7 +731,7 @@ mod tests {
             error: None,
         };
         let mut changes = db.signals().subscribe();
-        accept(db, "owner", &attempt, 1).await.unwrap();
+        accept(db, "owner", &attempt, 1, &caller).await.unwrap();
         let accepted = changes.try_recv().unwrap();
         assert_eq!(accepted.principal, "owner");
         assert_eq!(
@@ -575,7 +740,7 @@ mod tests {
                 domain: ChangeDomain::Accounts
             }
         );
-        assert!(accept(db, "owner", &attempt, 2).await.is_err());
+        assert!(accept(db, "owner", &attempt, 2, &caller).await.is_err());
         assert!(accept(
             db,
             "foreign",
@@ -584,7 +749,8 @@ mod tests {
                 id: "foreign".into(),
                 ..attempt.clone()
             },
-            2
+            2,
+            &caller,
         )
         .await
         .is_err());
@@ -651,8 +817,26 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(accept(db, "owner", &ConnectionAttempt { method: String::new(), account_id: None, ..attempt }, 5).await.is_err(),
-            "retired account cannot erase the accepted nonce: its retained OAuth scope rejects replay");
+        assert_eq!(
+            super::super::oauth_owner(db, "oauth-owned").await.unwrap(),
+            None
+        );
+        assert!(
+            accept(
+                db,
+                "owner",
+                &ConnectionAttempt {
+                    method: String::new(),
+                    account_id: None,
+                    ..attempt
+                },
+                5,
+                &caller,
+            )
+            .await
+            .is_err(),
+            "retiring the account removes sign-in custody, but the nonce remains spent"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

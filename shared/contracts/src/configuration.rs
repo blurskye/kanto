@@ -2,6 +2,9 @@
 //! No provider credentials or device appearance settings belong in this snapshot.
 use crate::conversations::sessions::DefaultRuntimeSelection;
 use serde::{Deserialize, Serialize};
+pub const MAX_AGENT_NAME_BYTES: usize = 512;
+pub const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
+
 mod context_editor;
 pub mod operations;
 pub use context_editor::*;
@@ -11,16 +14,15 @@ pub use chat_budget::OrdinaryChatBudget;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppPreferences {
     pub display_name: String,
-    pub custom_instructions: String,
+    #[serde(default)]
+    pub prompts: crate::prompts::PromptSettings,
     pub composer_motion: bool,
     #[serde(default)]
     pub composer_stick_to_bottom: bool,
     #[serde(default = "default_true")]
     pub subagents_enabled: bool,
     #[serde(default)]
-    pub compaction: CompactionMode,
-    #[serde(default)]
-    pub codemode: Codemode,
+    pub model_rules: crate::providers::model_rules::ModelRules,
     #[serde(default)]
     pub context: ContextPreferences,
     #[serde(default)]
@@ -30,12 +32,9 @@ pub struct AppPreferences {
     /// Explicit installed instruction selection; grants/discovery never inject text.
     #[serde(default)]
     pub instruction_bundles: Vec<crate::extension_settings::ExtensionRef>,
-    /// Explicit saved per-root limits; absence never grants unlimited spending.
+    /// Explicit saved per-root limits; absence imposes no user-configured limit.
     #[serde(default)]
     pub chat_budget: Option<OrdinaryChatBudget>,
-    /// Bot defaults. A project's own copy method overrides `bots.copy_method`.
-    #[serde(default)]
-    pub bots: crate::bots::BotPreferences,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,11 +63,18 @@ pub struct SearchModel {
 }
 
 impl SearchSettings {
+    pub const ID_LIMIT: usize = 512;
+
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id == id.trim()
+            && id.len() <= Self::ID_LIMIT
+            && !id.chars().any(char::is_control)
+    }
+
     pub fn valid(&self) -> bool {
-        let id =
-            |s: &str| !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control);
         self.providers.len() <= 32
-            && self.providers.iter().all(|s| id(s))
+            && self.providers.iter().all(|s| Self::valid_id(s))
             && self
                 .providers
                 .iter()
@@ -79,11 +85,11 @@ impl SearchSettings {
             && self
                 .model_overrides
                 .iter()
-                .all(|(model, provider)| id(model) && id(provider))
+                .all(|(model, provider)| Self::valid_id(model) && Self::valid_id(provider))
             && self
                 .combine_model
                 .as_ref()
-                .is_none_or(|m| id(&m.provider_id) && id(&m.model_id))
+                .is_none_or(|m| Self::valid_id(&m.provider_id) && Self::valid_id(&m.model_id))
     }
 }
 
@@ -103,26 +109,24 @@ pub enum Codemode {
 #[serde(rename_all = "snake_case")]
 pub enum CompactionMode {
     #[default]
-    Harness,
+    Kanto,
     /// Prefer the adapter's native operation; unsupported capability uses the harness.
-    Native,
+    Provider,
 }
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
             display_name: String::new(),
-            custom_instructions: String::new(),
+            prompts: Default::default(),
             composer_motion: true,
             composer_stick_to_bottom: false,
             subagents_enabled: true,
-            compaction: CompactionMode::Harness,
-            codemode: Codemode::Only,
+            model_rules: Default::default(),
             context: ContextPreferences::default(),
             editor: EditorPreferences::default(),
             search: SearchSettings::default(),
             instruction_bundles: Vec::new(),
             chat_budget: None,
-            bots: Default::default(),
         }
     }
 }
@@ -132,6 +136,7 @@ fn default_true() -> bool {
     true
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct StoredAgent {
     pub id: String,
     pub name: String,
@@ -170,15 +175,15 @@ impl Default for TailFile {
 }
 impl TailFile {
     pub fn valid(&self) -> bool {
-        (1..=1000).contains(&self.every_turns)
-            && !self.path.is_empty()
-            && self.path.len() <= 4096
-            && !self.path.contains('\\')
-            && !self.path.chars().any(char::is_control)
-            && self
-                .path
-                .split('/')
-                .all(|part| !matches!(part, "" | "." | ".."))
+        (1..=1000).contains(&self.every_turns) && Self::valid_path(&self.path)
+    }
+
+    pub fn valid_path(path: &str) -> bool {
+        !path.is_empty()
+            && path.len() <= 4096
+            && !path.contains('\\')
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
     }
 }
 pub fn valid_machine_name(name: &str) -> bool {
@@ -214,10 +219,82 @@ pub fn default_main_agent_id<'a>(
 pub struct Configuration {
     pub revision: i64,
     /// A shared Kanto label, never an OS hostname or authorization identity.
-    /// Omitted by older clients; the daemon preserves its current name on save.
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub machine_name: Option<String>,
     pub preferences: AppPreferences,
     pub agents: Vec<StoredAgent>,
     pub default_runtime: Option<DefaultRuntimeSelection>,
+}
+
+/// Delete a saved agent at the revision shown in its confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteAgent {
+    pub id: String,
+    pub expected_revision: i64,
+}
+
+/// The main agent that takes over references, with its current display name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSuccessor {
+    pub id: String,
+    pub name: String,
+}
+
+/// What the confirmation can show before committing a deletion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDeletion {
+    pub revision: i64,
+    pub successor: Option<AgentSuccessor>,
+    pub bot_count: u64,
+}
+
+/// The saved configuration and the successor used by the committed deletion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeletedAgent {
+    pub configuration: Configuration,
+    pub deletion: AgentDeletion,
+}
+
+/// Selectable groups for a saved agent's tool allowlist.
+pub const AGENT_TOOL_GROUPS: [(&str, &str); 7] = [
+    ("read", "Read files"),
+    ("edit", "Edit files"),
+    ("shell", "Run commands"),
+    ("web", "Web search"),
+    ("browser", "Browser"),
+    ("subagents", "Subagents"),
+    ("mcp", "MCP servers"),
+];
+
+/// The mock's read-only allowlist; execution access rules still apply.
+pub const READ_ONLY_AGENT_TOOL_GROUPS: [&str; 2] = ["read", "web"];
+
+impl Configuration {
+    pub fn primary_prompt_agent(&self) -> &str {
+        self.default_runtime
+            .as_ref()
+            .map(|selection| selection.agent_id.as_str())
+            .filter(|id| self.agents.iter().any(|agent| agent.id == *id))
+            .or_else(|| {
+                default_main_agent_id(
+                    self.agents
+                        .iter()
+                        .map(|agent| (agent.id.as_str(), agent.is_main_agent)),
+                )
+            })
+            .or_else(|| self.agents.first().map(|agent| agent.id.as_str()))
+            .unwrap_or(SISYPHUS_AGENT_ID)
+    }
+
+    /// The named personal text block of the primary agent, not a shared prompt.
+    pub fn primary_agent_prompt_text(&self) -> &str {
+        self.preferences
+            .prompts
+            .personal_text(self.primary_prompt_agent())
+    }
+
+    pub fn set_primary_agent_prompt_text(&mut self, text: String) {
+        let id = self.primary_prompt_agent().to_owned();
+        self.preferences.prompts.set_personal_text(&id, text);
+    }
 }

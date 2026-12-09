@@ -3,13 +3,13 @@
 //! selected-machine policy. Detached hook work receives owned copies explicitly.
 use super::{
     dispatch::{self, HookContext},
-    HookEvent, HookInstallation, HookOrigin,
+    HookEvent, HookInstallation,
 };
 use crate::{
     projects::effect::LiveAuthority,
     resources::{RuntimeHandles, RuntimeResources},
     runs::context::AdmittedRunRequest,
-    storage::db::{queries::hooks as q, Database},
+    storage::db::{queries::hooks as q, Database, Transaction},
 };
 use anyhow::{ensure, Result};
 use kanto_contracts::{
@@ -55,16 +55,27 @@ pub(crate) struct NativeHooks {
     run_id: String,
     installation: HookInstallation,
     owner: Option<Arc<crate::runs::coordinator::RunOwner>>,
-    has_hooks: bool,
+    capture: Arc<q::CaptureRecord>,
+    globs: Arc<Vec<Option<globset::GlobSet>>>,
     tool_filters: Vec<Vec<String>>,
     events: Vec<HookEventKind>,
     #[cfg(unix)]
     directory: Option<Arc<crate::projects::Directory>>,
+    #[cfg(unix)]
+    project_copy: bool,
     /// Set on the after-command hooks of a background command, which can run
     /// after its starting run has ended.
     background_job: bool,
 }
-tokio::task_local! { static NATIVE: Option<NativeHooks>; static EFFECT: Option<NativeEffectPermit>; }
+struct EffectScope {
+    permit: Option<NativeEffectPermit>,
+    outer: Option<Arc<EffectScope>>,
+}
+
+tokio::task_local! {
+    static NATIVE: Option<NativeHooks>;
+    static EFFECT: Option<Arc<EffectScope>>;
+}
 
 /// Carries the accepted pre-tool permit through the EXISTING dispatcher, not a
 /// scheduler or grant. Each actual nonproject effect owner must consume this
@@ -76,13 +87,61 @@ pub(crate) fn scope_effect<T>(
 ) -> impl Future<Output = T> {
     // Box before building the scope, not inside an async wrapper's first poll.
     // Task-local installation/drop still occurs on each poll of the SAME task.
-    EFFECT.scope(permit, Box::pin(future))
+    let outer = EFFECT.try_with(Clone::clone).ok().flatten();
+    let scope =
+        (permit.is_some() || outer.is_some()).then(|| Arc::new(EffectScope { permit, outer }));
+    EFFECT.scope(scope, Box::pin(future))
 }
 pub(crate) fn current_effect_authority() -> Option<LiveAuthority> {
     EFFECT
-        .try_with(|permit| permit.as_ref().map(NativeEffectPermit::authority))
+        .try_with(|scope| {
+            scope
+                .as_ref()?
+                .permit
+                .as_ref()
+                .map(NativeEffectPermit::authority)
+        })
         .ok()
         .flatten()
+}
+
+/// A local write rechecks required hooks and their run budget in its transaction,
+/// including an enclosing exec call's permit.
+pub(crate) async fn require_active_effect_in(tx: &mut Transaction<'_>) -> Result<()> {
+    let scope = EFFECT.try_with(Clone::clone).ok().flatten();
+    let mut next = scope.as_deref();
+    while let Some(scope) = next {
+        if let Some(permit) = &scope.permit {
+            let principal = &permit.context.principal;
+            for hook in &permit.hooks {
+                ensure!(
+                    q::active_in(tx, principal.user_id(), hook).await?,
+                    HookDenied
+                );
+                super::configuration::authority(tx, principal, &hook.definition.draft).await?;
+            }
+            if let Some(run) = permit
+                .context
+                .capture
+                .run_id
+                .as_deref()
+                .filter(|_| permit.required())
+            {
+                ensure!(
+                    crate::storage::db::queries::tasks::budget_eligible_in(
+                        tx,
+                        run,
+                        false,
+                        crate::storage::unix_timestamp()? as i64,
+                    )
+                    .await?,
+                    "Accepted hook work-tree budget/deadline is unavailable."
+                );
+            }
+        }
+        next = scope.outer.as_deref();
+    }
+    Ok(())
 }
 
 pub(crate) fn scope<T>(
@@ -137,8 +196,8 @@ pub(crate) async fn load_with_project(
         capture.run_id.as_deref() == Some(run) && !capture.is_test,
         "Hook run capture mismatch."
     );
-    // Sender authority never becomes Principal::verified(owner,admin). Until
-    // action-specific intersections exist, even warning effects are unsupported.
+    // Sender authority never becomes Principal::verified(owner,admin).
+    // Admission skips optional hooks and refuses runs subject to required gates.
     ensure!(
         request.connector_delegation.is_none() || capture.hooks.is_empty(),
         "Delegated hook actions lack sealed action grants; reject before provider effects."
@@ -159,7 +218,7 @@ pub(crate) async fn load_with_project(
             "Required hook work-tree budget is unavailable; no provider dispatch. Admission must establish its real accepted shared budget.");
     }
     #[cfg(unix)]
-    let directory = if let Some((id, directory)) = accepted_project {
+    let (directory, project_copy) = if let Some((id, directory)) = accepted_project {
         ensure!(
             request.project_directory_id.as_deref() == Some(id.as_str()),
             "Hook project differs from accepted protected custody."
@@ -175,43 +234,58 @@ pub(crate) async fn load_with_project(
             );
             Ok(())
         })?;
-        Some(directory)
+        (Some(directory), false)
     } else if let Some(authority) = &request.connector_delegation {
         ensure!(
             authority.restrictions.tools.is_empty(),
             "Connector file tools require original protected project custody."
         );
-        None
-    } else {
-        match &request.project_directory_id {
-            Some(id) => {
-                let project = crate::projects::Projects::new(resources.store.database.clone())
-                    .open_frozen(principal, id)
-                    .await?;
-                // An isolated worker runs in its checkout inside the project, so the
-                // hook guards that same directory as the run's physical scope.
-                let directory = Arc::new(match &request.worktree {
-                    Some(tree) => project.subdirectory(&tree.path, false)?,
-                    None => project,
-                });
-                if let Ok(Some(selected)) = crate::projects::lease::selected_id() {
-                    ensure!(
-                        &selected == id,
-                        "Hook capture differs from physical run project."
-                    );
-                    crate::projects::lease::with_project(|frozen| {
-                        ensure!(
-                            frozen.same_directory(&directory)?,
-                            "Hook project differs from physical run directory."
-                        );
-                        Ok(())
-                    })?;
-                }
-                Some(directory)
+        (None, false)
+    } else if let Some(id) = &request.project_directory_id {
+        let checkout = Box::pin(crate::bots::grants::current_checkout(
+            &resources.store.database,
+            principal,
+            id,
+            request,
+        ))
+        .await?;
+        // Inside an execution scope keep the accepted directory, not the reopened one.
+        let directory = match crate::projects::lease::selected_id() {
+            Ok(Some(selected)) => {
+                ensure!(
+                    &selected == id,
+                    "Hook capture differs from physical run project."
+                );
+                let (_, frozen) = crate::projects::lease::captured_project()?;
+                ensure!(
+                    frozen.same_directory(&checkout.directory)?,
+                    "Hook project differs from physical run directory."
+                );
+                frozen
             }
-            None => None,
-        }
+            Ok(None) => anyhow::bail!("Hook project has no physical run directory."),
+            // Some direct tests and callers load without a task-local scope.
+            Err(_) => Arc::new(checkout.directory),
+        };
+        (Some(directory), checkout.is_copy)
+    } else {
+        (None, false)
     };
+    let globs = capture
+        .hooks
+        .iter()
+        .map(|hook| super::filters::compile_captured(&hook.definition.draft))
+        .collect::<Result<Vec<_>>>()?;
+    let drafts = capture
+        .hooks
+        .iter()
+        .zip(&globs)
+        .filter_map(|(hook, globs)| globs.as_ref().map(|_| &hook.definition.draft));
+    let events = drafts.clone().map(|draft| draft.event).collect();
+    let tool_filters = drafts
+        .filter(|draft| draft.event.has_tool_filters())
+        .map(|draft| draft.filter.tool_kinds.clone())
+        .collect();
     Ok(NativeHooks {
         background_job: false,
         resources: resources.clone(),
@@ -219,27 +293,14 @@ pub(crate) async fn load_with_project(
         run_id: run.into(),
         installation: installation.clone(),
         owner: None,
-        has_hooks: !capture.hooks.is_empty(),
-        tool_filters: capture
-            .hooks
-            .iter()
-            .filter(|hook| {
-                matches!(
-                    hook.definition.draft.event,
-                    HookEventKind::BeforeTool
-                        | HookEventKind::AfterTool
-                        | HookEventKind::AfterFileEdit
-                )
-            })
-            .map(|hook| hook.definition.draft.filter.tool_kinds.clone())
-            .collect(),
-        events: capture
-            .hooks
-            .iter()
-            .map(|hook| hook.definition.draft.event)
-            .collect(),
+        globs: Arc::new(globs),
+        tool_filters,
+        events,
+        capture: Arc::new(capture),
         #[cfg(unix)]
         directory,
+        #[cfg(unix)]
+        project_copy,
     })
 }
 
@@ -355,10 +416,12 @@ pub(crate) async fn require_human_git(
     )
     .await?
     {
-        if hook.definition.draft.failure_policy == HookFailurePolicy::Required
-            && super::filters::matches(&hook.definition.draft, &event)?
-        {
-            anyhow::bail!("Required Git hook needs an accepted work/counter/event scope. Human Git has not installed that admission; no mutation started.");
+        let draft = &hook.definition.draft;
+        if draft.failure_policy == HookFailurePolicy::Required {
+            let globs = super::filters::compile(&draft.filter.file_globs)?;
+            if super::filters::matches(draft, &globs, &event)? {
+                anyhow::bail!("Required Git hook needs an accepted work/counter/event scope. Human Git has not installed that admission; no mutation started.");
+            }
         }
     }
     Ok(())
@@ -392,12 +455,13 @@ pub(crate) fn event(
             target.as_ref().map(|t| t.path.as_str()),
         ),
         kind,
-        origin: HookOrigin::Native,
         tool_kind: tool.map(str::to_owned),
+        command: None,
         file_target: target,
         file,
         intent_fingerprint: None,
         file_targets_observable: observable,
+        file_absent: false,
         original_outcome: outcome,
         needs_you: None,
     }
@@ -434,6 +498,13 @@ pub(crate) fn fingerprint_event(
     use sha2::{Digest, Sha256};
     event.intent_fingerprint =
         Some(data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(&call.arguments)?)));
+    if event.kind == HookEventKind::BeforeTool && call.name == "command_run" {
+        event.command = call
+            .arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+    }
     Ok(event)
 }
 
@@ -538,7 +609,7 @@ impl NativeHooks {
     async fn context(&self, kind: HookEventKind) -> Result<HookContext> {
         #[cfg(not(any(test, feature = "test-support")))]
         ensure!(
-            !self.has_hooks || self.owner.is_some(),
+            self.capture.hooks.is_empty() || self.owner.is_some(),
             "Native hook execution requires the existing physical run-owner claim."
         );
         let terminal =
@@ -566,12 +637,58 @@ impl NativeHooks {
             &self.resources,
             &self.request,
             &self.run_id,
-            &run_capture_id(&self.run_id),
+            self.capture.clone(),
             kind,
             self.background_job,
             reserve,
         ))
         .await?;
+        #[cfg(target_os = "linux")]
+        if context.file_directory_id.is_none()
+            && matches!(
+                self.request.engine(),
+                Some(kanto_contracts::bots::EngineConfig::Container { .. })
+            )
+        {
+            context.file_directory_id = crate::projects::lease::selected_id()
+                .ok()
+                .flatten()
+                .filter(|id| crate::projects::lease::is_container_home(id));
+        }
+        #[cfg(unix)]
+        {
+            // The run's own engine, as for its shell commands. Only command hooks need
+            // it, so one that cannot be built fails those hooks, not file checks.
+            let commands = self
+                .capture
+                .hooks
+                .iter()
+                .any(|hook| hook.definition.draft.action.command().is_some());
+            let sandbox = self
+                .directory
+                .clone()
+                .map(|directory| dispatch::HookSandbox {
+                    directory,
+                    engine: commands
+                        .then(|| {
+                            crate::execution::engine::for_request(
+                                &self.request,
+                                &self.resources.data_dir,
+                                Some(self.resources.credentials.path()),
+                            )
+                            .ok()
+                        })
+                        .flatten(),
+                });
+            if self.project_copy {
+                context.project_copy = Some(
+                    sandbox
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("Project copy hook scope unavailable."))?,
+                );
+            }
+            context.run_sandbox = sandbox;
+        }
         let original = context.live.clone();
         // Capture on the caller BEFORE detached invocation. Terminal events
         // have their own committed scope and must not inherit a closed tool.
@@ -586,10 +703,12 @@ impl NativeHooks {
         let owner = self.owner.clone();
         #[cfg(unix)]
         let directory = self.directory.clone();
+        #[cfg(unix)]
+        let project_copy = self.project_copy;
         let principal = self.request.execution_principal.clone();
         let project = self.request.project_directory_id.clone();
         #[cfg(unix)]
-        let worktree = self.request.worktree.as_ref().map(|tree| tree.path.clone());
+        let request = Arc::new(self.request.clone());
         // Finalization itself does not spend a slot; each actual hook does.
         context.live = Arc::new(move || {
             let original = original.clone();
@@ -603,7 +722,7 @@ impl NativeHooks {
             let principal = principal.clone();
             let project = project.clone();
             #[cfg(unix)]
-            let worktree = worktree.clone();
+            let request = request.clone();
             Box::pin(async move {
                 let _physical_run_owner = owner;
                 if let Some(authority) = &inherited {
@@ -618,16 +737,13 @@ impl NativeHooks {
                 if let (Some(directory), Some(principal), Some(project)) =
                     (directory, principal, project)
                 {
-                    let current = crate::projects::Projects::new(database.clone())
-                        .open_frozen(&principal, &project)
-                        .await?;
-                    // An isolated worker's hook guards its checkout, so compare that folder.
-                    let current = match &worktree {
-                        Some(path) => current.subdirectory(path, false)?,
-                        None => current,
-                    };
+                    let current = Box::pin(crate::bots::grants::current_checkout(
+                        &database, &principal, &project, &request,
+                    ))
+                    .await?;
                     ensure!(
-                        directory.same_directory(&current)?,
+                        current.is_copy == project_copy
+                            && directory.same_directory(&current.directory)?,
                         "Frozen hook project grant changed; no effect may target its replacement."
                     );
                 }
@@ -641,17 +757,24 @@ impl NativeHooks {
         Ok(context)
     }
     pub(crate) async fn observe(&self, event: HookEvent) -> Result<HookGateView> {
-        if !self.has_hooks {
+        if self.events.is_empty() {
             return Ok(HookGateView {
                 allowed: true,
                 invocations: vec![],
-                explanation: "No hooks in the accepted capture.".into(),
+                explanation: "No runnable hooks in the accepted capture.".into(),
             });
         }
         // The dispatcher embeds the installed action arms. Keep that original
         // borrowed leaf out of the enclosing file/native scope's concrete frame.
         let context = Box::pin(self.context(event.kind)).await?;
-        Box::pin(dispatch::dispatch(&context, event, &self.installation)).await
+        let (view, _) = Box::pin(dispatch::dispatch_with_globs(
+            &context,
+            event,
+            &self.installation,
+            &self.globs,
+        ))
+        .await?;
+        Ok(view)
     }
     pub(crate) async fn gate(&self, event: HookEvent) -> Result<NativeEffectPermit> {
         ensure!(
@@ -663,10 +786,11 @@ impl NativeHooks {
             "Only a pre-effect event produces a permit."
         );
         let context = Box::pin(self.context(event.kind)).await?;
-        let view = Box::pin(dispatch::dispatch(
+        let (view, hooks) = Box::pin(dispatch::dispatch_with_globs(
             &context,
-            event.clone(),
+            event,
             &self.installation,
+            &self.globs,
         ))
         .await?;
         crate::runs::cancellation::ensure_not_cancelled(
@@ -677,14 +801,6 @@ impl NativeHooks {
         .await?;
         if !view.allowed {
             return Err(HookDenied.into());
-        }
-        let mut hooks = Vec::new();
-        for hook in &context.capture.hooks {
-            if hook.definition.draft.failure_policy == HookFailurePolicy::Required
-                && super::filters::matches(&hook.definition.draft, &event)?
-            {
-                hooks.push(hook.clone());
-            }
         }
         let permit = NativeEffectPermit { context, hooks };
         permit.recheck().await?;

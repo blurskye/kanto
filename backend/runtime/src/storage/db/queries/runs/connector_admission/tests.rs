@@ -61,6 +61,11 @@ async fn terminal_reply_uses_exact_original_turn_not_later_chat_output_and_never
     let event = fixture::event(&db, "reply").await;
     let chat = queued(&db, &event, "run").await;
     let original = "保持\r\n👩‍💻\n";
+    sqlx::query("insert into messages(chat_id,role,content,steered) values($1,'assistant','intermediate',0),($1,'user','steering',1)")
+        .bind(chat)
+        .execute(db.pool())
+        .await
+        .unwrap();
     sqlx::query("insert into messages(chat_id,role,content) values($1,'assistant',$2)")
         .bind(chat)
         .bind(original)
@@ -107,6 +112,16 @@ async fn terminal_reply_uses_exact_original_turn_not_later_chat_output_and_never
             .as_bytes(),
         original.as_bytes()
     );
+    record_reply_delivery(&mut tx, "run", "delivery")
+        .await
+        .unwrap();
+    assert!(capture_reply(&mut tx, "run").await.unwrap().is_none());
+    let stored: Option<String> =
+        sqlx::query_scalar("select text from connector_reply_captures where run_id='run'")
+            .fetch_one(&mut **tx.transaction_mut())
+            .await
+            .unwrap();
+    assert!(stored.is_none());
     tx.commit().await.unwrap();
 }
 #[tokio::test]

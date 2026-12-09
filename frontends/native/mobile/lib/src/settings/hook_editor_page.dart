@@ -3,12 +3,17 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-import '../phone_motion.dart';
-
 import '../bridge.dart';
 import '../color_tokens.dart';
+import '../mock_icons.dart';
+import '../phone_banner.dart';
+import '../phone_motion.dart';
 import 'focus_settings_dialog.dart';
+import 'hook_activity_page.dart';
+import 'phone_confirm_sheet.dart';
 import 'phone_settings_detail.dart';
+import 'phone_settings_dropdown.dart';
+import 'phone_settings_shell.dart' show PhoneSettingsRoute;
 import 'settings_widgets.dart';
 
 const hookEvents = {
@@ -19,6 +24,7 @@ const hookEvents = {
   'before_success': 'Before finishing',
   'finished': 'Run finished',
   'failed': 'Run failed',
+  'needs_you': 'Needs you',
 };
 String hookEventLabel(Object? event) => hookEvents[event] ?? '';
 String hookActionLabel(Map action) => switch (action['kind']) {
@@ -55,7 +61,6 @@ Map<String, dynamic> newHookDraft(int? template) => {
       'command': {
         'executable': 'bun',
         'arguments': ['run', 'lint'],
-        'directory_id': '',
         'cwd': '.',
         'secrets': [],
       },
@@ -67,7 +72,6 @@ Map<String, dynamic> newHookDraft(int? template) => {
         'command': {
           'executable': 'bun',
           'arguments': ['test'],
-          'directory_id': '',
           'cwd': '.',
           'secrets': [],
         },
@@ -101,12 +105,18 @@ class HookEditorPage extends StatefulWidget {
     required this.id,
     this.row,
     this.template,
+    this.index,
+    this.count = 0,
   });
   final KantoBridge bridge;
   final String machineId;
   final String id;
   final Map<String, dynamic>? row;
   final int? template;
+
+  /// The hook's place among [count] hooks, for Move up and Move down.
+  final int? index;
+  final int count;
   @override
   State<HookEditorPage> createState() => _HookEditorPageState();
 }
@@ -116,6 +126,8 @@ class _HookEditorPageState extends State<HookEditorPage> {
       widget.row?['draft'] as Map<String, dynamic>? ??
       newHookDraft(widget.template);
   late int _revision = widget.row?['revision'] as int? ?? 0;
+  late int? _index = widget.index;
+  late int _count = widget.count;
   final _fields = <String, TextEditingController>{};
   String _event = 'before_run';
   String _scope = 'machine';
@@ -164,6 +176,7 @@ class _HookEditorPageState extends State<HookEditorPage> {
 
   bool get _gate =>
       ['before_run', 'before_tool', 'before_success'].contains(_event);
+  bool get _needsYou => _event == 'needs_you';
   String _text(String name) => _fields[name]!.text;
 
   @override
@@ -208,8 +221,7 @@ class _HookEditorPageState extends State<HookEditorPage> {
       'Name': draft['name'] as String,
       'scopeProject': scope['directory_id'] as String? ?? '',
       'scopeBot': scope['bot_id'] as String? ?? '',
-      'Project':
-          (command['directory_id'] ?? check?['directory_id'] ?? '') as String,
+      'Project': (check?['directory_id'] ?? '') as String,
       'Project-relative file path': (check?['path'] ?? '') as String,
       'Program': (command['executable'] ?? '') as String,
       'Folder': (command['cwd'] ?? '.') as String,
@@ -236,13 +248,15 @@ class _HookEditorPageState extends State<HookEditorPage> {
     _checkFields = false;
   }
 
+  bool get _toolEvent =>
+      ['before_tool', 'after_tool', 'after_file_edit'].contains(_event);
+
   String get _scopeField => _scope == 'project' ? 'scopeProject' : 'scopeBot';
 
   Map<String, dynamic> _draft() {
-    final command = {
+    Map<String, dynamic> command() => {
       'executable': _text('Program'),
       'arguments': jsonDecode(_text('Arguments')),
-      'directory_id': _text('Project'),
       'cwd': _text('Folder'),
       'secrets': jsonDecode(_text('Secrets')),
     };
@@ -256,19 +270,21 @@ class _HookEditorPageState extends State<HookEditorPage> {
           (_scope == 'project' ? 'directory_id' : 'bot_id'): _text(_scopeField),
       },
       'filter': {
-        'tool_kinds': jsonDecode(_text('Tools')),
-        'file_globs': jsonDecode(
-          _text('File patterns in the project (JSON array)'),
-        ),
-        'outcomes': jsonDecode(_text('Run result')),
+        'tool_kinds': _toolEvent ? jsonDecode(_text('Tools')) : <String>[],
+        'file_globs': _toolEvent
+            ? jsonDecode(_text('File patterns in the project (JSON array)'))
+            : <String>[],
+        'outcomes': _event == 'after_tool'
+            ? jsonDecode(_text('Run result'))
+            : <String>[],
       },
       'action': switch (_action) {
-        'command' => {'kind': 'command', 'command': command},
+        'command' => {'kind': 'command', 'command': command()},
         'check' => {
           'kind': 'check',
-          'check': {'kind': 'command', 'command': command},
+          'check': {'kind': 'command', 'command': command()},
         },
-        'formatter' => {'kind': 'managed_formatter', 'command': command},
+        'formatter' => {'kind': 'managed_formatter', 'command': command()},
         'revision' => {
           'kind': 'check',
           'check': {'kind': 'file_revision_unchanged'},
@@ -308,24 +324,12 @@ class _HookEditorPageState extends State<HookEditorPage> {
     if (_busy || _leaving) return;
     final discard =
         !_dirty ||
-        await showFocusSettingsDialog<bool>(
-              context,
-              builder: (context) => AlertDialog(
-                title: const Text('Discard hook edits?'),
-                content: const Text('Discard your changes to this hook?'),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context, false),
-                    child: const Text('Cancel'),
-                  ),
-                  FilledButton(
-                    onPressed: () => Navigator.pop(context, true),
-                    child: const Text('Discard and return'),
-                  ),
-                ],
-              ),
-            ) ==
-            true;
+        await confirmPhoneAction(
+          context: context,
+          title: 'Discard hook edits?',
+          message: 'Discard your changes to this hook?',
+          confirmLabel: 'Discard and return',
+        );
     if (discard && mounted) {
       setState(() => _leaving = true);
       Navigator.pop(context);
@@ -334,18 +338,18 @@ class _HookEditorPageState extends State<HookEditorPage> {
 
   void _clearFeedback() {
     _checkFields = false;
-    ScaffoldMessenger.of(context).hideCurrentSnackBar();
   }
 
-  void _saveRejected() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("Couldn't save the hook. Try again.")),
-    );
-  }
+  void _saveRejected() => showPhoneBanner(context, "Couldn't save the hook.");
 
-  Map<String, dynamic>? _checkedDraft() {
+  Map<String, dynamic>? _checkedDraft({bool saving = false}) {
     _clearFeedback();
     try {
+      if (saving &&
+          _action == 'exists' &&
+          _text('Project-relative file path').isEmpty) {
+        throw const FormatException('Missing project-relative file path');
+      }
       return _draft();
     } on FormatException {
       setState(() => _checkFields = true);
@@ -354,7 +358,7 @@ class _HookEditorPageState extends State<HookEditorPage> {
   }
 
   Future<void> _save() async {
-    final draft = _checkedDraft();
+    final draft = _checkedDraft(saving: true);
     if (draft == null) return;
     setState(() => _busy = true);
     try {
@@ -459,26 +463,159 @@ class _HookEditorPageState extends State<HookEditorPage> {
     }
   }
 
-  Widget _field(String label, {bool json = false}) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(label, style: const TextStyle(fontSize: 13)),
-        const SizedBox(height: 4),
-        TextField(
-          key: ValueKey(label),
-          controller: _fields[label],
-          enabled: !_busy,
-          minLines: json ? 3 : 1,
-          maxLines: json ? 6 : 1,
-          onChanged: (_) => setState(_clearFeedback),
-          style: TextStyle(
-            fontSize: 13,
-            fontFamily: json ? 'Phone Mono' : 'Phone Sans',
+  void _activity() => Navigator.of(context).push<void>(
+    PhoneSettingsRoute(
+      reducedMotion: phoneReducedMotion(context),
+      builder: (_) => HookActivityPage(
+        bridge: widget.bridge,
+        machineId: widget.machineId,
+        row: {...?widget.row, 'revision': _revision, 'draft': _baseline},
+      ),
+    ),
+  );
+
+  // Swaps places with the hook above (-1) or below (1), read fresh from the
+  // machine so the order is never computed from a stale list.
+  Future<void> _shift(int by) async {
+    _clearFeedback();
+    setState(() => _busy = true);
+    try {
+      final rows =
+          (jsonDecode(await widget.bridge.hooksList(widget.machineId)) as List)
+              .cast<Map<String, dynamic>>();
+      final at = rows.indexWhere((row) => row['id'] == widget.id);
+      final next = at + by;
+      if (at < 0 || next < 0 || next >= rows.length) {
+        throw StateError('No hook to swap with');
+      }
+      final mutation = await widget.bridge.hookIdentity(widget.machineId);
+      final row =
+          jsonDecode(
+                await widget.bridge.saveHook(
+                  widget.machineId,
+                  jsonEncode({
+                    'id': widget.id,
+                    'expected_revision': rows[at]['revision'],
+                    'mutation_id': mutation,
+                    'draft': {
+                      ...rows[at]['draft'] as Map,
+                      'order': (rows[next]['draft']['order'] as int) + by,
+                    },
+                  }),
+                ),
+              )
+              as Map<String, dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _revision = row['revision'] as int;
+        _baseline = row['draft'] as Map<String, dynamic>;
+        _fields['Order']!.text = '${_baseline['order']}';
+        _index = next;
+        _count = rows.length;
+      });
+    } catch (_) {
+      if (mounted) showPhoneBanner(context, "Couldn't move the hook.");
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _delete() async {
+    final name = _baseline['name'] as String? ?? 'This hook';
+    final confirmed = await confirmPhoneAction(
+      context: context,
+      title: 'Delete hook?',
+      message: '$name stops running.',
+      confirmLabel: 'Delete',
+    );
+    if (!confirmed || !mounted) return;
+    _clearFeedback();
+    setState(() => _busy = true);
+    try {
+      await widget.bridge.deleteHook(
+        widget.machineId,
+        jsonEncode({
+          'id': widget.id,
+          'expected_revision': _revision,
+          'mutation_id': await widget.bridge.hookIdentity(widget.machineId),
+          'confirmed': true,
+        }),
+      );
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _leaving = true;
+      });
+      Navigator.pop(context);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _busy = false);
+        showPhoneBanner(context, "Couldn't delete the hook.");
+      }
+    }
+  }
+
+  // A saved hook's other actions sit in the ⋯ menu, as in the mock.
+  Widget _menu() {
+    final colors = KantoColors.of(context);
+    final index = _index;
+    PopupMenuItem<VoidCallback> item(
+      String label,
+      String icon,
+      VoidCallback run, {
+      bool danger = false,
+    }) => PopupMenuItem(
+      value: run,
+      child: Row(
+        children: [
+          MockIcon(
+            icon,
+            size: 16,
+            color: danger ? colors.danger : colors.textSecondary,
           ),
-        ),
+          const SizedBox(width: 10),
+          Text(
+            label,
+            style: TextStyle(
+              color: danger ? colors.danger : colors.textPrimary,
+              fontSize: 15,
+            ),
+          ),
+        ],
+      ),
+    );
+    return PopupMenuButton<VoidCallback>(
+      tooltip: 'More actions',
+      enabled: !_busy,
+      icon: MockIcon('more', size: 18, color: colors.textSecondary),
+      onSelected: (run) => run(),
+      itemBuilder: (_) => [
+        item('Activity', 'activity', _activity),
+        if (index != null && index > 0)
+          item('Move up', 'up', () => _shift(-1)),
+        if (index != null && index < _count - 1)
+          item('Move down', 'down', () => _shift(1)),
+        item('Delete hook', 'trash', _delete, danger: true),
       ],
+    );
+  }
+
+  Widget _field(String label, {bool json = false}) => Padding(
+    padding: const EdgeInsets.only(bottom: 10.8),
+    child: PhoneField(
+      label: label,
+      child: TextField(
+        key: ValueKey(label),
+        controller: _fields[label],
+        enabled: !_busy,
+        minLines: json ? 3 : 1,
+        maxLines: json ? 6 : 1,
+        onChanged: (_) => setState(_clearFeedback),
+        style: TextStyle(
+          fontSize: 13,
+          fontFamily: json ? 'Phone Mono' : 'Phone Sans',
+        ),
+      ),
     ),
   );
 
@@ -489,20 +626,11 @@ class _HookEditorPageState extends State<HookEditorPage> {
     ValueChanged<String> onChanged, {
     String? field,
   }) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: DropdownButtonFormField<String>(
+    padding: const EdgeInsets.only(bottom: 10.8),
+    child: PhoneSettingsDropdown<String>(
       key: ValueKey((field ?? label, value, choices.containsKey(value))),
+      title: label,
       initialValue: choices.containsKey(value) ? value : null,
-      isExpanded: true,
-      decoration: InputDecoration(
-        labelText: label,
-        floatingLabelBehavior: FloatingLabelBehavior.always,
-      ),
-      style: TextStyle(
-        fontSize: 13,
-        fontFamily: 'Phone Sans',
-        color: KantoColors.of(context).textPrimary,
-      ),
       items: choices.entries
           .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
           .toList(),
@@ -528,6 +656,7 @@ class _HookEditorPageState extends State<HookEditorPage> {
     child: PhoneSettingsDetail(
       title: 'Hooks',
       surfaceColor: focusSettingsBackground(context),
+      actions: [if (_revision > 0) _menu()],
       children: [
         Row(
           children: [
@@ -543,6 +672,7 @@ class _HookEditorPageState extends State<HookEditorPage> {
         _select('When', _event, hookEvents, (value) {
           _event = value;
           if (!_gate) _required = false;
+          if (_needsYou) _action = 'command';
         }),
         _select('Where', _scope, const {
           'machine': 'This machine',
@@ -557,15 +687,19 @@ class _HookEditorPageState extends State<HookEditorPage> {
             (value) => _fields[_scopeField]!.text = value,
             field: _scopeField,
           ),
-        _select('Do', _action, const {
-          'exists': 'Check: project file exists',
-          'revision': 'Check: file on disk is unchanged',
+        _select('Do', _action, {
+          if (!_needsYou) ...{
+            'exists': 'Check: project file exists',
+            'revision': 'Check: file on disk is unchanged',
+          },
           'command': 'Run a program',
-          'check': 'Run checks',
-          'formatter': 'Format files',
-          'notify': 'Send a message',
+          if (!_needsYou) ...{
+            'check': 'Run checks',
+            'formatter': 'Format files',
+            'notify': 'Send a message',
+          },
         }, (value) => _action = value),
-        if (['exists', 'command', 'check', 'formatter'].contains(_action))
+        if (_action == 'exists')
           _select(
             'Project',
             _text('Project'),
@@ -578,9 +712,11 @@ class _HookEditorPageState extends State<HookEditorPage> {
           _field('Folder'),
           _field('Arguments', json: true),
           _field('Secrets', json: true),
-          const Text(
-            "Commands aren't sandboxed. They run with the machine's permissions.",
-            style: TextStyle(fontSize: 12),
+          Text(
+            _scope == 'project'
+                ? "Commands aren't sandboxed. They run with the machine's permissions."
+                : "Runs in each run's project, with that run's access. A run without a project skips it, or doesn't start if it's required.",
+            style: const TextStyle(fontSize: 12),
           ),
         ],
         if (_action == 'notify')
@@ -592,35 +728,38 @@ class _HookEditorPageState extends State<HookEditorPage> {
           ),
         if (_action == 'formatter')
           const Text(
-            'Formats the file after an agent edit. Skips it if it changed again; your unsaved edits are not replaced.',
+            'The first formatter that changes the file wins. Skips files changed again; never replaces your unsaved edits.',
             style: TextStyle(fontSize: 12),
           ),
         ExpansionTile(
           title: const Text('More settings', style: TextStyle(fontSize: 12)),
           children: [
             if (_action == 'notify') _field('Send to', json: true),
-            _field('Tools', json: true),
-            _field('File patterns in the project (JSON array)', json: true),
-            _field('Run result', json: true),
+            if (_toolEvent) _field('Tools', json: true),
+            if (_toolEvent)
+              _field('File patterns in the project (JSON array)', json: true),
+            if (_event == 'after_tool') _field('Run result', json: true),
             _field('Timeout in seconds (1–30, checks up to 300)'),
             _field('Order'),
-            CheckboxListTile(
-              value: _required,
-              onChanged: _busy || !_gate
-                  ? null
-                  : (value) => setState(() {
-                      _clearFeedback();
-                      _required = value!;
-                    }),
-              title: const Text(
-                'Required check — stops the action if it fails',
+            if (!_needsYou)
+              CheckboxListTile(
+                value: _required,
+                onChanged: _busy || !_gate
+                    ? null
+                    : (value) => setState(() {
+                        _clearFeedback();
+                        _required = value!;
+                      }),
+                title: const Text(
+                  'Required check — stops the action if it fails',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            if (!_needsYou)
+              const Text(
+                'Hooks that run after an action can only warn.',
                 style: TextStyle(fontSize: 12),
               ),
-            ),
-            const Text(
-              'Hooks that run after an action can only warn.',
-              style: TextStyle(fontSize: 12),
-            ),
           ],
         ),
         if (_checkFields)

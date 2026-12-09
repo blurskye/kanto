@@ -11,7 +11,7 @@ pub struct VectorHit {
 }
 
 pub fn backend_status(credential_store: &CredentialStore) -> anyhow::Result<VectorBackendStatus> {
-    let kind = credential_store.effective_setting("KANTO_VECTOR_KIND", "vector.kind", "edge")?;
+    let kind = credential_store.effective_setting("KANTO_VECTOR_KIND", "edge")?;
     Ok(match kind.value.as_str() {
         "edge" => VectorBackendStatus {
             kind: "edge".into(),
@@ -20,31 +20,9 @@ pub fn backend_status(credential_store: &CredentialStore) -> anyhow::Result<Vect
             source: format!("{:?}", kind.source).to_ascii_lowercase(),
         },
         _ => anyhow::bail!(
-            "Only local vector storage is supported. Set KANTO_VECTOR_KIND or vector.kind to edge; existing memory records and local indexes are preserved."
+            "Only local vector storage is supported. Set KANTO_VECTOR_KIND=edge; existing memory records and local indexes are preserved."
         ),
     })
-}
-
-pub async fn test_backend(
-    credential_store: &CredentialStore,
-    data_dir: &Path,
-    lifecycle: &std::sync::Arc<crate::resources::RuntimeLifecycle>,
-) -> anyhow::Result<VectorBackendStatus> {
-    let status = backend_status(credential_store)?;
-    let data_dir = data_dir.to_path_buf();
-    lifecycle
-        .spawn_blocking_effect(None, move || {
-            with_edge_index(
-                &data_dir,
-                crate::memory::embedding::LOCAL_MINILM_ID,
-                crate::memory::embedding::LOCAL_MINILM_DIMENSIONS,
-                |_| Ok(()),
-            )
-        })
-        .ok_or_else(|| anyhow::anyhow!("Runtime stopped; vector health check was not started."))?
-        .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))??;
-    Ok(status)
 }
 
 pub fn upsert(
@@ -72,11 +50,16 @@ pub fn delete_versions(
     memory_id: &str,
     versions: std::ops::RangeInclusive<u64>,
 ) -> anyhow::Result<()> {
+    if versions.is_empty() {
+        return Ok(());
+    }
     backend_status(credential_store)?;
     with_edge_index(data_dir, descriptor, dimensions, |index| {
         index.delete_versions(memory_id, versions)
     })
 }
+
+pub(super) const MAX_SEARCH_HITS: usize = 100;
 
 pub fn search(
     credential_store: &CredentialStore,
@@ -85,15 +68,22 @@ pub fn search(
     dimensions: usize,
     vector: Vec<f32>,
     limit: usize,
-    offset: usize,
+    eligible: Option<&[(String, u64)]>,
 ) -> anyhow::Result<Vec<VectorHit>> {
     validate_vector(&vector, dimensions)?;
-    if !(1..=100).contains(&limit) {
+    if !(1..=MAX_SEARCH_HITS).contains(&limit) {
         anyhow::bail!("Vector search limit must be between 1 and 100.")
     }
     backend_status(credential_store)?;
+    if eligible.is_some_and(|versions| versions.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let filter = eligible.map(|versions| {
+        qdrant_edge::Filter::default()
+            .with_point_ids(versions.iter().map(|(id, version)| point_id(id, *version)))
+    });
     with_edge_index(data_dir, descriptor, dimensions, |index| {
-        index.search(vector, limit, offset)
+        index.search(vector, limit, filter, 0)
     })
 }
 
@@ -142,7 +132,7 @@ fn with_edge_index<T>(
 }
 
 struct EdgeIndex {
-    shard: std::sync::Mutex<qdrant_edge::EdgeShard>,
+    shard: qdrant_edge::EdgeShard,
     descriptor: String,
     _lock: EdgeLock,
 }
@@ -168,7 +158,7 @@ impl EdgeIndex {
             qdrant_edge::EdgeShard::new(&path, config)?
         };
         Ok(Self {
-            shard: std::sync::Mutex::new(shard),
+            shard,
             descriptor: descriptor.into(),
             _lock: process_lock,
         })
@@ -192,15 +182,11 @@ impl EdgeIndex {
             )])),
             payload: Some(qdrant_edge::Payload(payload)),
         };
-        let shard = self
-            .shard
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Qdrant Edge lock is poisoned."))?;
-        shard.update(UpdateOperation::PointOperation(
+        self.shard.update(UpdateOperation::PointOperation(
             PointOperations::UpsertPoints(PointInsertOperations::PointsList(vec![point])),
         ))?;
-        // Flush before the job is acknowledged, even if another operation owns the shard.
-        shard.flush()?;
+        // Flush before the job is acknowledged.
+        self.shard.flush()?;
         Ok(())
     }
 
@@ -212,10 +198,6 @@ impl EdgeIndex {
         use qdrant_edge::{
             Condition, FieldCondition, Filter, PointOperations, ScrollRequest, UpdateOperation,
         };
-        let shard = self
-            .shard
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Qdrant Edge lock is poisoned."))?;
         let mut request = ScrollRequest::new();
         request.limit = Some(256);
         request.filter = Some(Filter::new_must(Condition::Field(
@@ -225,7 +207,7 @@ impl EdgeIndex {
             ),
         )));
         loop {
-            let (points, next) = shard.scroll(request.clone())?;
+            let (points, next) = self.shard.scroll(request.clone())?;
             let ids = points
                 .into_iter()
                 .filter(|point| {
@@ -240,14 +222,14 @@ impl EdgeIndex {
                 .map(|point| point.id)
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
-                shard.update(UpdateOperation::PointOperation(
+                self.shard.update(UpdateOperation::PointOperation(
                     PointOperations::DeletePoints { ids },
                 ))?;
             }
             let Some(next) = next else { break };
             request.offset = Some(next);
         }
-        shard.flush()?;
+        self.shard.flush()?;
         Ok(())
     }
 
@@ -255,30 +237,34 @@ impl EdgeIndex {
         &self,
         vector: Vec<f32>,
         limit: usize,
+        filter: Option<qdrant_edge::Filter>,
         offset: usize,
     ) -> anyhow::Result<Vec<VectorHit>> {
         use qdrant_edge::{
             NamedQuery, QueryEnum, QueryRequest, ScoringQuery, WithPayloadInterface, WithVector,
         };
+        let end = offset
+            .checked_add(limit)
+            .ok_or_else(|| anyhow::anyhow!("Vector search window is too large."))?;
         let request = QueryRequest {
             prefetches: Vec::new(),
             query: Some(ScoringQuery::Vector(QueryEnum::Nearest(NamedQuery {
                 query: vector.into(),
                 using: Some(self.descriptor.clone()),
             }))),
-            filter: None,
+            filter,
             score_threshold: None,
-            limit,
-            offset,
+            limit: end,
+            offset: 0,
             params: None,
             with_vector: WithVector::Bool(false),
             with_payload: WithPayloadInterface::Bool(true),
         };
         self.shard
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Qdrant Edge lock is poisoned."))?
             .query(request)?
             .into_iter()
+            .skip(offset)
+            .take(limit)
             .map(|hit| decode_hit(hit, &self.descriptor))
             .collect()
     }
@@ -414,8 +400,11 @@ mod tests {
         with_edge_index(&a, "isolation-fixture", 2, |first| {
             with_edge_index(&b, "isolation-fixture", 2, |second| {
                 first.upsert("only-a", 1, vec![1.0, 0.0])?;
-                assert_eq!(first.search(vec![1.0, 0.0], 5, 0)?[0].memory_id, "only-a");
-                assert!(second.search(vec![1.0, 0.0], 5, 0)?.is_empty());
+                assert_eq!(
+                    first.search(vec![1.0, 0.0], 5, None, 0)?[0].memory_id,
+                    "only-a"
+                );
+                assert!(second.search(vec![1.0, 0.0], 5, None, 0)?.is_empty());
                 Ok(())
             })
         })
@@ -424,7 +413,7 @@ mod tests {
         drop(lock);
         with_edge_index(&a, "isolation-fixture", 2, |reopened| {
             assert_eq!(
-                reopened.search(vec![1.0, 0.0], 5, 0)?[0].memory_id,
+                reopened.search(vec![1.0, 0.0], 5, None, 0)?[0].memory_id,
                 "only-a"
             );
             Ok(())
@@ -454,7 +443,7 @@ mod tests {
             }
         });
         with_edge_index(&root, "concurrent-fixture", 2, |index| {
-            let hits = index.search(vec![1.0, 0.0], 100, 0)?;
+            let hits = index.search(vec![1.0, 0.0], 100, None, 0)?;
             assert_eq!(hits.len(), 20);
             for worker in 0..4 {
                 for version in 1..=5 {
@@ -489,7 +478,7 @@ mod tests {
         index.upsert("memory", u64::MAX, vec![1.0, 0.0]).unwrap();
         index.delete_versions("memory", 101..=u64::MAX).unwrap();
         index.delete_versions("memory", 1..=99).unwrap();
-        let hits = index.search(vec![1.0, 0.0], 5, 0).unwrap();
+        let hits = index.search(vec![1.0, 0.0], 5, None, 0).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.contains(&VectorHit {
             memory_id: "memory".into(),
@@ -504,6 +493,29 @@ mod tests {
     }
 
     #[test]
+    fn semantic_pages_are_disjoint_and_stop_at_the_end_of_the_index() {
+        let path = crate::storage::db::test_support::TestDirectory::new();
+        let index = EdgeIndex::open(path.to_path_buf(), "page-test", 2).unwrap();
+        for (id, vector) in [
+            ("other-project", vec![1.0, 0.0]),
+            ("other-folder", vec![0.9, 0.1]),
+            ("visible", vec![0.5, 0.5]),
+        ] {
+            index.upsert(id, 1, vector).unwrap();
+        }
+
+        let page = |offset| index.search(vec![1.0, 0.0], 2, None, offset).unwrap();
+        let first = page(0);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].memory_id, "other-project");
+        assert_eq!(first[1].memory_id, "other-folder");
+        let next = page(2);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].memory_id, "visible");
+        assert!(page(3).is_empty());
+    }
+
+    #[test]
     fn qdrant_edge_round_trips_memory_vectors() {
         let path = std::env::temp_dir().join(format!(
             "kanto-qdrant-edge-{}-{}",
@@ -515,10 +527,10 @@ mod tests {
         ));
         let index = EdgeIndex::open(path.clone(), "test-space", 2).unwrap();
         index.upsert("mem_test", 1, vec![1.0, 0.0]).unwrap();
-        let hits = index.search(vec![1.0, 0.0], 5, 0).unwrap();
+        let hits = index.search(vec![1.0, 0.0], 5, None, 0).unwrap();
         assert_eq!(hits[0].memory_id, "mem_test");
         index.delete_versions("mem_test", 1..=1).unwrap();
-        assert!(index.search(vec![1.0, 0.0], 5, 0).unwrap().is_empty());
+        assert!(index.search(vec![1.0, 0.0], 5, None, 0).unwrap().is_empty());
         drop(index);
         let _ = std::fs::remove_dir_all(path);
     }

@@ -4,10 +4,16 @@ use crate::theme::px;
 use crate::{
     net,
     session::{self, Session},
+    settings::prefs::{self, LastChats, OpenWith},
     theme::{Theme, LINE_HEIGHT, TEXT_BASE},
     workspace::Workspace,
 };
-use gpui::{div, prelude::*, AnyElement, Context, Entity, IntoElement, Render, Task, Window};
+use gpui::{
+    div, prelude::*, AnyElement, App, Context, Entity, IntoElement, Render, Subscription, Task,
+    Window,
+};
+use kanto_client::{connection::ClientError, conversations::ConversationConnection};
+use kanto_contracts::conversations::transcript::TranscriptRequest;
 use std::{future::Future, time::Duration};
 
 const STARTUP_GRACE: Duration = Duration::from_secs(10);
@@ -32,9 +38,14 @@ async fn retry_reads<T, F: Future<Output = Result<T, ()>>>(
     .map_err(|_| ())
 }
 
-type Startup = (Session, Option<(String, Session)>);
+enum StartupTarget {
+    Selected(Session, Option<i64>),
+    PinnedUnavailable(String),
+}
 
-async fn startup() -> Result<Startup, ()> {
+type Startup = (Session, StartupTarget);
+
+async fn startup(last_chats: LastChats) -> Result<Startup, ()> {
     let deadline = tokio::time::Instant::now() + STARTUP_GRACE;
     let result = match retry_reads(session::read_startup, STARTUP_GRACE).await {
         Ok(read) => tokio::time::timeout_at(deadline, session::sign_in(read))
@@ -50,30 +61,72 @@ async fn startup() -> Result<Startup, ()> {
             return Err(());
         }
     };
-    let paired = match crate::settings::prefs::startup_machine() {
+    let target = match crate::settings::prefs::startup_machine() {
         kanto_contracts::device_preferences::StartupMachine::Pinned(id) => {
-            // An offline or unpaired machine should never stop this computer opening.
-            tokio::time::timeout(Duration::from_secs(2), Session::paired(&id))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|session| (id, session))
+            match tokio::time::timeout(Duration::from_secs(2), Session::paired(&id)).await {
+                Ok(Ok(session)) => Some(session),
+                _ => {
+                    let label = kanto_client::machines_client::list_machines()
+                        .ok()
+                        .and_then(|machines| {
+                            machines
+                                .into_iter()
+                                .find(|machine| machine.profile.id == id)
+                        })
+                        .map_or_else(
+                            || "your pinned machine".to_owned(),
+                            |machine| machine.profile.label,
+                        );
+                    return Ok((local, StartupTarget::PinnedUnavailable(label)));
+                }
+            }
         }
-        _ => None,
+        kanto_contracts::device_preferences::StartupMachine::PlatformDefault => None,
     };
-    Ok((local, paired))
+    let selected = target.unwrap_or_else(|| local.clone());
+    let mut last_chat = None;
+    if prefs::current().open_with == OpenWith::LastChat {
+        let key = selected.last_chat_key();
+        if let Some((_, chat)) = last_chats
+            .into_iter()
+            .find(|(machine, chat)| machine.as_deref() == Some(key.as_str()) && *chat > 0)
+        {
+            let request = TranscriptRequest {
+                chat_id: chat,
+                before: None,
+                through: i64::MAX,
+                limit: 1,
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                selected.connection.transcript_page(request),
+            )
+            .await;
+            if !matches!(
+                result,
+                Ok(Err(
+                    ClientError::Rejected(404) | ClientError::Refused { status: 404, .. }
+                ))
+            ) {
+                // A temporary connection failure is not proof the saved chat is gone.
+                last_chat = Some(chat);
+            }
+        }
+    }
+    Ok((local, StartupTarget::Selected(selected, last_chat)))
 }
-
-gpui::actions!(kanto_native, [ToggleTools]);
 
 pub struct AppView {
     phase: Phase,
     _startup: Option<Task<()>>,
+    last_chats: LastChats,
+    _workspace_changes: Option<Subscription>,
 }
 
 enum Phase {
     Starting,
     NeedsRetry,
+    PinnedUnavailable { local: Session, label: String },
     Ready(Entity<Workspace>),
 }
 
@@ -82,6 +135,8 @@ impl AppView {
         let mut view = Self {
             phase: Phase::Starting,
             _startup: None,
+            last_chats: prefs::last_chats(),
+            _workspace_changes: None,
         };
         view.start(cx);
         view
@@ -89,7 +144,7 @@ impl AppView {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Starting;
-        let pending = net::spawn(cx, startup());
+        let pending = net::spawn(cx, startup(self.last_chats.clone()));
         self._startup = Some(cx.spawn(async move |this, cx| {
             let result = pending.await;
             this.update(cx, |view, cx| view.on_startup(result, cx)).ok();
@@ -99,18 +154,62 @@ impl AppView {
 
     fn on_startup(&mut self, result: Result<Startup, ()>, cx: &mut Context<Self>) {
         self.phase = match result {
-            Ok((local, Some((id, session)))) => {
-                Phase::Ready(cx.new(|cx| Workspace::new_on(local, session, Some(id), cx)))
+            Ok((local, StartupTarget::Selected(session, last_chat))) => {
+                Phase::Ready(self.create_workspace(local, session, last_chat, cx))
             }
-            Ok((local, None)) => Phase::Ready(cx.new(|cx| Workspace::new(local, cx))),
+            Ok((local, StartupTarget::PinnedUnavailable(label))) => {
+                Phase::PinnedUnavailable { local, label }
+            }
             Err(()) => Phase::NeedsRetry,
         };
         cx.notify();
     }
 
-    fn toggle_tools(&mut self, _: &ToggleTools, _: &mut Window, cx: &mut Context<Self>) {
-        if let Phase::Ready(workspace) = &self.phase {
-            workspace.update(cx, |workspace, cx| workspace.toggle_tools(cx));
+    pub(crate) fn can_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match &self.phase {
+            Phase::Ready(workspace) => {
+                workspace.update(cx, |workspace, cx| workspace.can_close_window(window, cx))
+            }
+            _ => true,
+        }
+    }
+
+    fn create_workspace(
+        &mut self,
+        local: Session,
+        session: Session,
+        last_chat: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> Entity<Workspace> {
+        let workspace =
+            cx.new(|cx| Workspace::new(local, session, crate::live::saved_machines, last_chat, cx));
+        workspace.update(cx, |workspace, cx| workspace.open_setup_if_needed(cx));
+        self._workspace_changes = Some(cx.observe(&workspace, |this, workspace, cx| {
+            let Some((machine, chat)) = workspace.read(cx).current_saved_chat() else {
+                return;
+            };
+            if let Some((_, last)) = this
+                .last_chats
+                .iter_mut()
+                .find(|(key, _)| key.as_deref() == Some(machine.as_str()))
+            {
+                if *last == chat {
+                    return;
+                }
+                *last = chat;
+            } else {
+                this.last_chats.push((Some(machine), chat));
+            }
+            let _ = prefs::save_last_chats(&this.last_chats);
+        }));
+        workspace
+    }
+
+    fn open_local(&mut self, cx: &mut Context<Self>) {
+        if let Phase::PinnedUnavailable { local, .. } = &self.phase {
+            let local = local.clone();
+            self.phase = Phase::Ready(self.create_workspace(local.clone(), local, None, cx));
+            cx.notify();
         }
     }
 }
@@ -156,53 +255,91 @@ mod tests {
     }
 }
 
+fn startup_button(
+    id: &'static str,
+    label: &'static str,
+    theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    crate::motion::feedback(
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(10.))
+            .border_1()
+            .border_color(theme.line_strong)
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_click(on_click),
+        gpui::transparent_black(),
+        theme.hover,
+        theme.hover,
+        theme.motion,
+    )
+    .focus_outline(theme.secondary)
+    .child(label)
+    .into_any_element()
+}
+
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let body = match &self.phase {
             Phase::Starting => message(theme, "Starting Kanto…"),
-            Phase::NeedsRetry => div()
-                .size_full()
-                .p(px(20.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .child(div().mb(px(16.)).child(STARTUP_PROBLEM))
-                        .child(
-                            crate::motion::feedback(
+            Phase::NeedsRetry | Phase::PinnedUnavailable { .. } => {
+                let problem = match &self.phase {
+                    Phase::PinnedUnavailable { label, .. } => format!("Can't reach {label}."),
+                    _ => STARTUP_PROBLEM.to_owned(),
+                };
+                div()
+                    .size_full()
+                    .p(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .child(div().mb(px(16.)).child(problem))
+                            .child(
                                 div()
-                                    .id("startup-retry")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .border_1()
-                                    .border_color(theme.line_strong)
-                                    .rounded(px(6.))
-                                    .text_size(px(12.))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if matches!(view.phase, Phase::NeedsRetry) {
-                                            view.start(cx);
-                                        }
-                                    })),
-                                gpui::transparent_black(),
-                                theme.hover,
-                                theme.hover,
-                                theme.motion,
-                            )
-                            .focus_outline(theme.secondary)
-                            .child("Try again"),
-                        ),
-                )
-                .into_any_element(),
+                                    .gap(px(8.))
+                                    .child(startup_button(
+                                        "startup-retry",
+                                        "Try again",
+                                        theme,
+                                        cx.listener(|view, _, _, cx| {
+                                            if matches!(
+                                                view.phase,
+                                                Phase::NeedsRetry | Phase::PinnedUnavailable { .. }
+                                            ) {
+                                                view.start(cx);
+                                            }
+                                        }),
+                                    ))
+                                    .when(
+                                        matches!(self.phase, Phase::PinnedUnavailable { .. }),
+                                        |buttons| {
+                                            buttons.child(startup_button(
+                                                "startup-local",
+                                                "This computer",
+                                                theme,
+                                                cx.listener(|view, _, _, cx| view.open_local(cx)),
+                                            ))
+                                        },
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Phase::Ready(workspace) => workspace.clone().into_any_element(),
         };
         // The body's font: Inter with the web's character variants, 13px at a 1.5 line height.
@@ -220,7 +357,6 @@ impl Render for AppView {
             })
             .text_size(px(TEXT_BASE))
             .line_height(gpui::relative(LINE_HEIGHT))
-            .on_action(cx.listener(Self::toggle_tools))
             .child(body)
     }
 }

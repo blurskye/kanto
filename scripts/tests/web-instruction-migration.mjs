@@ -3,49 +3,20 @@
 // node scripts/tests/web-instruction-migration.mjs PLAYWRIGHT_MODULE CHROME BUNDLE OUT
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {spawn} from 'node:child_process';
-import {createServer} from 'node:net';
 import {createHash} from 'node:crypto';
-import {mkdir, mkdtemp, readFile, writeFile, open} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, writeFile} from 'node:fs/promises';
 import {resolve, join} from 'node:path';
+import {sessionRequest, startDaemon, withoutInference} from './web-fixture.mjs';
 
 const [modulePath, executablePath, bundleArg, outArg] = process.argv.slice(2);
 assert(modulePath && executablePath && bundleArg && outArg, 'Expected PLAYWRIGHT_MODULE CHROME BUNDLE OUT');
 const bundle = resolve(bundleArg), out = resolve(outArg);
 await mkdir(out, {recursive: true});
 const root = await mkdtemp(join(out, 'kanto-instructions-'));
-await mkdir(join(root, 'home'));
-const reservation = createServer();
-await new Promise(r => reservation.listen(0, '127.0.0.1', r));
-const port = reservation.address().port;
-await new Promise(r => reservation.close(r));
-const origin = `http://127.0.0.1:${port}`;
-const env = {...process.env, HOME: join(root, 'home'), KANTO_DATA_DIR: join(root, 'data'),
-  XDG_DATA_HOME: join(root, 'home', 'data'), XDG_CONFIG_HOME: join(root, 'home', 'config'),
-  XDG_CACHE_HOME: join(root, 'home', 'cache'), DIOXUS_PUBLIC_PATH: join(bundle, 'public'),
-  IP: '127.0.0.1', PORT: String(port)};
-for (const key of Object.keys(env)) {
-  if (/^KANTO_(DATABASE|BOOTSTRAP|CONFIG|STORAGE|VECTOR|WORKSPACE|SERVER_NAME|LIVE_PROVIDER)/.test(key)) delete env[key];
-}
-env.KANTO_SERVER_NAME = 'Fixture workstation';
-const log = await open(join(root, 'daemon.log'), 'w');
-const daemon = spawn(join(bundle, 'server'), [], {cwd: bundle, env, stdio: ['ignore', log.fd, log.fd]});
-let browser, page;
+let daemon, origin, browser, page;
 const errors = [], evidence = [];
 const delay = ms => new Promise(r => setTimeout(r, ms));
-const request = async (path, body = {}, bound = true) => page.evaluate(async ({path, body, bound}) => {
-  const headers = {'Content-Type': 'application/json'};
-  if (bound) {
-    const status = await fetch('/api/auth/status', {method: 'POST', headers, body: '{}'});
-    const {binding} = await status.json();
-    if (!binding) throw Error('Fixture session is not bound');
-    headers['x-kanto-runtime'] = binding.runtime_id;
-    headers['x-kanto-principal'] = binding.principal_id;
-    headers['x-kanto-session'] = binding.session_id;
-  }
-  const response = await fetch(path, {method: 'POST', headers, body: JSON.stringify(body)});
-  return {status: response.status, value: await response.json()};
-}, {path, body, bound});
+const request = (...args) => sessionRequest(page, ...args);
 const load = async () => {
   const result = await request('/api/app/configuration/load');
   assert.equal(result.status, 200);
@@ -55,6 +26,17 @@ const save = async configuration => {
   const result = await request('/api/app/configuration/save', {configuration});
   assert.equal(result.status, 200);
   return result.value;
+};
+const listBots = async () => {
+  const bots = [];
+  let after = null;
+  do {
+    const result = await request('/api/bots/list', {after});
+    assert.equal(result.status, 200);
+    bots.push(...result.value.bots);
+    after = result.value.next;
+  } while (after !== null);
+  return bots;
 };
 const screen = name => page.screenshot({path: join(root, `${name}.png`), fullPage: true});
 const button = name => page.getByRole('button', {name, exact: true});
@@ -71,23 +53,16 @@ const chooseAgent = async panel => {
 let targetAgent;
 
 try {
-  for (let i = 0; i < 300; i++) {
-    assert.equal(daemon.exitCode, null, 'Disposable daemon exited; inspect daemon.log');
-    try { if ((await fetch(origin)).ok) break; } catch {}
-    if (i === 299) throw Error('Disposable daemon did not start');
-    await delay(100);
-  }
+  daemon = await startDaemon({bundle, root, mode: 'standalone', machineName: 'Fixture workstation'});
+  origin = daemon.origin;
   const {chromium} = createRequire(import.meta.url)(modulePath);
   browser = await chromium.launch({executablePath, headless: true});
-  const context = await browser.newContext({viewport: {width: 1280, height: 900}});
-  await context.route('**/*', route => {
-    const url = new URL(route.request().url());
-    if (['/api/v2/agent/run/start', '/api/v2/tasks/submit', '/api/agent/run/start', '/api/tasks/submit'].includes(url.pathname)) {
-      errors.push('Unexpected inference request blocked');
-      return route.abort();
-    }
-    return url.origin === origin ? route.continue() : route.abort();
-  });
+  const context = await browser.newContext({viewport: {width: 1280, height: 900}, serviceWorkers: 'block'});
+  await context.route('**/*', withoutInference(origin, errors, [
+    '/api/app/configuration/save', '/api/app/configuration/operations/submit',
+    '/api/app/configuration/operations/status', '/api/bots/create', '/api/bots/update',
+    '/api/settings/agents/files',
+  ]));
   page = await context.newPage();
   page.on('pageerror', error => errors.push(String(error)));
   await page.goto(origin);
@@ -120,13 +95,17 @@ try {
   for (const width of [1280, 393]) {
     await page.setViewportSize({width, height: width === 1280 ? 900 : 852});
     const seeded = await load();
-    seeded.preferences.custom_instructions = `Shared fixture rule ${width}.`;
+    seeded.preferences.prompts.agents[seeded.agents[0].id] = { remind_every: 1, blocks: [{
+      id: 'personal-instructions', name: 'Personal instructions', kind: 'text', part: 'system',
+      on: true, body: `Shared fixture rule ${width}.`, from: null,
+    }] };
     seeded.agents[0].prompt = `Agent fixture rule ${width}.`;
     const before = await save(seeded);
     await navigate('/settings');
     await button('Rename machine').click();
     const machineName = page.getByRole('textbox', {name: 'Machine name', exact: true});
     await machineName.waitFor();
+    const renameDialog = page.getByRole('dialog', {name: 'Rename machine', exact: true});
     assert.equal(await machineName.inputValue(), before.machine_name, 'Root settings prefill the daemon name');
     assert.equal(await button('Personalization').count(), 0);
     await screen(`machine-root-${width}`);
@@ -137,7 +116,7 @@ try {
     await panel.waitFor();
     await chooseAgent(panel);
     await button('Preview move').press('Enter');
-    const combined = `${before.preferences.custom_instructions}\n\n${before.agents[0].prompt}`;
+    const combined = `${before.preferences.prompts.agents[before.agents[0].id].blocks[0].body}\n\n${before.agents[0].prompt}`;
     assert.equal(await panel.getByLabel('Agent instructions after move', {exact: true}).inputValue(), combined);
     assert(await panel.getByLabel('Existing shared instructions', {exact: true}).evaluate(e => e.readOnly));
     assert.deepEqual(await load(), before, 'Preview cannot persist anything');
@@ -153,14 +132,26 @@ try {
     const competing = structuredClone(before);
     competing.preferences.display_name = `Concurrent owner edit ${width}`;
     const winner = await save(competing);
-    let saves = 0;
-    const count = req => { if (req.url().endsWith('/api/app/configuration/save')) saves++; };
+    const submits = [];
+    const submitRoute = '/api/app/configuration/operations/submit';
+    const isSubmit = req => new URL(req.url()).pathname === submitRoute && req.method() === 'POST';
+    const count = req => { if (isSubmit(req)) submits.push(req.postDataJSON().submitted); };
     page.on('request', count);
+    const response = page.waitForResponse(r => isSubmit(r.request()));
     await button('Confirm move to agent').click();
-    await settle("document.body.textContent.includes('Save not confirmed')");
+    const rejected = await response;
+    assert.equal(rejected.status(), 200);
+    const original = rejected.request().postDataJSON().submitted;
+    assert.equal(original.configuration.revision, before.revision);
+    assert.equal(original.configuration.agents[0].prompt, combined);
+    assert.deepEqual((await rejected.json()).Rejected, {
+      reference: original.reference, expected_revision: before.revision, reason: 'conflict',
+    });
+    await panel.getByText(/^The settings changed\./).waitFor();
     await delay(400);
     page.off('request', count);
-    assert.equal(saves, 1, 'Conflict must not trigger automatic retries');
+    assert.deepEqual(submits, [original], 'Conflict must not trigger automatic retries');
+    const saves = submits.length;
     assert.deepEqual(await load(), winner, 'Rejected move cannot partially change source or target');
     await screen(`conflict-${width}`);
     // Reload, review, then commit via the actual Rust component.
@@ -172,7 +163,7 @@ try {
     const moved = await load();
     const expected = structuredClone(winner);
     expected.revision++;
-    expected.preferences.custom_instructions = '';
+    delete expected.preferences.prompts.agents[expected.agents[0].id];
     expected.agents[0].prompt = combined;
     assert.deepEqual(moved, expected, 'Exactly source and selected agent must change in one revision');
     const stale = await request('/api/app/configuration/save', {configuration: winner});
@@ -184,81 +175,106 @@ try {
     await screen(`moved-${width}`);
     // A later machine rename must not resurrect instructions or overwrite the owner name.
     await navigate('/settings');
+    await button('Rename machine').click();
+    const rename = renameDialog.getByRole('button', {name: 'Rename', exact: true});
     await machineName.fill('   ');
-    assert(await button('Save configuration').isDisabled());
-    await machineName.fill('x'.repeat(65));
-    assert(await button('Save configuration').isDisabled());
+    assert(await rename.isDisabled());
+    assert.equal(await machineName.getAttribute('maxlength'), '64');
     await machineName.fill(`  Workstation ${width}  `);
-    await button('Save configuration').click();
-    await settle("document.body.textContent.includes('Saved selected settings')");
+    await rename.click();
+    await renameDialog.waitFor({state: 'hidden'});
     const final = await load();
-    assert.equal(final.preferences.custom_instructions, '');
+    assert.equal(final.preferences.prompts.agents[final.agents[0].id], undefined);
     assert.equal(final.agents[0].prompt, combined);
     assert.equal(final.preferences.display_name, winner.preferences.display_name);
     assert.equal(final.machine_name, `Workstation ${width}`);
-    assert.equal(await machineName.inputValue(), final.machine_name);
     await reloadPage();
+    await button('Rename machine').click();
     assert.equal(await machineName.inputValue(), final.machine_name, 'Rename persists across reload');
     await screen(`machine-renamed-${width}`);
     // Bot identity works before a provider is connected. An existing model pin
     // is not permission to replace it when the user picks another specialist.
+    const phone = width < 760;
     const pinned = {name: `Pinned bot ${width}`, icon: '🔭', instructions: 'Keep exact bot instructions.',
       agent_id: targetAgent, provider: 'offline-fixture', model: 'keep-model', thinking_variant: 'High',
-      machine: '', ask_first: []};
+      ask_first: ['commands']};
     const created = await request('/api/bots/create', {draft: pinned});
     assert.equal(created.status, 200);
+    assert.deepEqual(created.value.ask_first, pinned.ask_first);
     const openBots = async () => {
       await navigate('/');
-      if (width < 760) await button('Open navigation').click();
+      if (phone) await button('Open navigation').click();
       await page.getByRole('tab', {name: 'Bots', exact: true}).click();
     };
-    await openBots();
-    await button(`Edit ${pinned.name}`).click();
-    const editor = page.getByRole('dialog', {name: 'Bot settings', exact: true});
-    await editor.getByLabel('Name', {exact: true}).fill(`Reviewed bot ${width}`);
-    await editor.getByRole('button', {name: new RegExp(`^${initial.agents[1].name}`)}).click();
-    assert.match(await editor.getByRole('button', {name: 'Bot model', exact: true}).textContent(), /keep-model/);
-    assert.equal(await editor.getByLabel('Bot reasoning', {exact: true}).inputValue(), 'High');
-    assert.match(await editor.textContent(), /not enforced yet/);
-    assert.equal(await editor.getByRole('button', {name: /^Ask first|^Run freely/}).count(), 0);
+    const editorNamed = name => page.getByRole(phone ? 'dialog' : 'region', {name, exact: true});
+    const editBot = async name => {
+      await openBots();
+      if (phone) await button(`Open ${name}`).click();
+      await button(`Edit ${name}`).click();
+      return editorNamed(name);
+    };
+    const getBot = async () => {
+      const savedBots = await request('/api/bots/list');
+      assert.equal(savedBots.status, 200);
+      return savedBots.value.find(bot => bot.id === created.value.id);
+    };
+    const trigger = (editor, name) => editor.getByRole('button', {name, exact: true});
+    const choose = async (editor, name, option) => {
+      await trigger(editor, name).click();
+      await page.getByRole('listbox', {name, exact: true})
+        .getByRole('option', {name: option, exact: true}).click();
+    };
+    const reasoning = phone ? 'Bot reasoning' : 'Bot thinking';
+    const high = phone ? 'High' : 'High · Unavailable';
+    const renamed = `Reviewed bot ${width}`;
+    let editor = await editBot(pinned.name);
+    await editor.getByLabel('Name', {exact: true}).fill(renamed);
+    await choose(editor, 'Bot agent', initial.agents[1].name);
+    assert.equal((await trigger(editor, 'Bot model').textContent()).trim(), 'keep-model · offline-fixture · Unavailable');
+    assert.equal((await trigger(editor, reasoning).textContent()).trim(), high);
     await screen(`bot-settings-${width}`);
-    await editor.getByLabel('Standing instructions', {exact: true}).hover();
-    await page.mouse.wheel(0, 600);
-    await settle("(()=>{const e=document.querySelector('[aria-label=\"Bot permissions\"]');if(!e)return false;const r=e.getBoundingClientRect();return r.top>=56&&r.bottom<=innerHeight})()");
+    const commands = editor.getByRole(phone ? 'region' : 'radiogroup', {name: 'Run commands', exact: true});
+    const ask = commands.getByRole(phone ? 'button' : 'radio', {name: 'Ask first', exact: true});
+    await commands.scrollIntoViewIfNeeded();
+    assert.equal(await ask.getAttribute(phone ? 'aria-pressed' : 'aria-checked'), 'true');
     await screen(`bot-settings-controls-${width}`);
-    await editor.getByRole('button', {name: 'Save', exact: true}).click();
+    await trigger(editor, 'Save').click();
     await editor.waitFor({state: 'hidden'});
-    const savedBots = await request('/api/bots/list');
-    assert.equal(savedBots.status, 200);
-    const updated = savedBots.value.find(bot => bot.id === created.value.id);
-    assert.deepEqual(updated, {...created.value, name: `Reviewed bot ${width}`, agent_id: initial.agents[1].id});
+    const updated = await getBot();
+    assert.deepEqual(updated, {...created.value, name: renamed, agent_id: initial.agents[1].id,
+      revision: created.value.revision + 1});
+    editor = await editBot(renamed);
+    assert.equal(await editor.getByLabel('Instructions', {exact: true}).inputValue(), pinned.instructions);
+    assert.equal((await trigger(editor, reasoning).textContent()).trim(), high);
+    await choose(editor, reasoning, 'Model default');
+    await trigger(editor, 'Save').click();
+    await editor.waitFor({state: 'hidden'});
+    assert.deepEqual(await getBot(), {...updated, thinking_variant: '', revision: updated.revision + 1});
     await openBots();
-    await button(`Edit Reviewed bot ${width}`).click();
-    assert.equal(await editor.getByLabel('Standing instructions', {exact: true}).inputValue(), pinned.instructions);
-    assert.equal(await editor.getByLabel('Bot reasoning', {exact: true}).inputValue(), 'High');
-    await editor.getByLabel('Bot reasoning', {exact: true}).selectOption('');
-    await editor.getByRole('button', {name: 'Save', exact: true}).click();
-    await editor.waitFor({state: 'hidden'});
-    const explicitReasoning = await request('/api/bots/list');
-    assert.deepEqual(explicitReasoning.value.find(bot => bot.id === created.value.id), {...updated, thinking_variant: ''});
-    await button(width < 760 ? 'New bot' : 'Create bot').click();
-    const fresh = page.getByRole('dialog', {name: 'New bot', exact: true});
-    await fresh.getByLabel('Name', {exact: true}).fill(`New teammate ${width}`);
-    await fresh.getByLabel('Name', {exact: true}).press('Tab');
-    await settle("document.activeElement.id === 'bot-instructions'");
-    await fresh.getByLabel('Standing instructions', {exact: true}).press('Shift+Tab');
-    await settle("document.activeElement.id === 'bot-name'");
-    await fresh.getByLabel('Standing instructions', {exact: true}).fill('Bot-local fixture instructions.');
-    await fresh.getByRole('button', {name: 'Create bot', exact: true}).click();
+    await button('Create bot').click();
+    const fresh = editorNamed('New bot');
+    const nameField = fresh.getByLabel('Name', {exact: true});
+    const instructions = fresh.getByLabel('Instructions', {exact: true});
+    await nameField.fill(`New teammate ${width}`);
+    if (!phone) {
+      await nameField.press('Tab');
+      assert(await instructions.evaluate(e => e === document.activeElement));
+      await instructions.press('Shift+Tab');
+      assert(await nameField.evaluate(e => e === document.activeElement));
+    }
+    await instructions.fill('Bot-local fixture instructions.');
+    const create = phone
+      ? trigger(fresh, 'Create bot')
+      : trigger(fresh.locator('footer.sk-detail-foot'), 'Add');
+    await create.click();
     await fresh.waitFor({state: 'hidden'});
-    const roster = await request('/api/bots/list');
-    assert.equal(roster.status, 200);
-    const newcomer = roster.value.find(bot => bot.name === `New teammate ${width}`);
+    const roster = await listBots();
+    const newcomer = roster.find(bot => bot.name === `New teammate ${width}`);
     assert.equal(newcomer.instructions, 'Bot-local fixture instructions.');
     evidence.push({width, beforeRevision: before.revision, competingRevision: winner.revision,
       migratedRevision: moved.revision, finalRevision: final.revision, saveRequestsOnConflict: saves,
       machineName: {rootPrefilled: true, renamed: final.machine_name, reloaded: true, invalidSaveDisabled: true, ownerNamePreserved: true},
-      botSetup: {created: true, edited: true, pinsPreserved: true, legacyApprovalPreserved: true, reasoningChangedExplicitly: true, reloaded: true, keyboardOrderBothDirections: true, controlsReachedByWheel: true}});
+      botSetup: {created: true, edited: true, pinsPreserved: true, reasoningChangedExplicitly: true, reloaded: true}});
   }
   assert.deepEqual(errors, []);
   const serverHash = createHash('sha256').update(await readFile(join(bundle, 'server'))).digest('hex');
@@ -273,11 +289,9 @@ try {
   console.error(`FAIL: ${root}`);
   throw error;
 } finally {
-  if (browser) await browser.close();
-  if (daemon.exitCode === null) {
-    daemon.kill('SIGTERM');
-    for (let i = 0; i < 50 && daemon.exitCode === null; i++) await delay(100);
-    if (daemon.exitCode === null) daemon.kill('SIGKILL');
+  try {
+    await browser?.close();
+  } finally {
+    await daemon?.stop();
   }
-  await log.close();
 }

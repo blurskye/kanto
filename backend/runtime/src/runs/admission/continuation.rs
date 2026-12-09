@@ -7,16 +7,14 @@
 //! any new attempt. A stopped, failed, revoked or exhausted root is not
 //! resurrected: its reports stay queued, inspectable and marked with the
 //! reason, for the conversation's next root.
-use super::freeze_prepared_in;
+use super::{freeze_prepared_in, original_authority};
 use crate::identity::{IdentityService, Principal};
 use crate::runs::{context::AdmittedRunRequest, coordinator::RunContext, service};
 use crate::storage::db::queries::{
-    runs::{
-        chat_admission, original_authority as authority_queries, root_reports as report_queries,
-    },
+    runs::{chat_admission, root_reports as report_queries},
     tasks as budget_queries,
 };
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 use kanto_contracts::runs::AgentRunMode;
 
 /// Admit the continuation of `chat`'s latest root attempt, or None when it
@@ -78,42 +76,15 @@ pub(crate) async fn admit(context: &RunContext<'_>, chat: i64) -> anyhow::Result
         tx.rollback().await?;
         return Ok(None);
     }
-    // Preflight may have waited for this writer while the owner changed the
-    // bot/project grant. Never capture today's epochs for yesterday's intent.
-    if !authority_queries::current_in(&mut tx, &previous, &request).await? {
-        tx.rollback().await?;
-        return refuse(
-            database,
-            chat,
-            &previous,
-            "The root's original accepted authority was revoked.",
-        )
-        .await;
-    }
-    // The new attempt answers the reports, not the original files; the earlier
-    // turns' manifest stays authorized for their history.
-    request.attachment_ids.clear();
-    let goal = chat_admission::load_goal(&mut tx, chat).await?;
-    let prompt = request.prompt.clone();
-    request.bind_chat(chat, prompt, goal);
-    let provisional = request.encode_snapshot()?;
-    report_queries::insert_continuation_in(&mut tx, &next, chat, &provisional, &previous).await?;
-    if !budget_queries::continue_budget(&mut tx, &principal, &previous, &next, now).await? {
-        tx.rollback().await?;
-        return refuse(
-            database,
-            chat,
-            &previous,
-            "The root has no remaining accepted work limits.",
-        )
-        .await;
-    }
-    if let Err(error) = freeze_prepared_in(
+    let principal = Principal::verified(principal, role);
+    if let Err(error) = write_in(
         &mut tx,
         context,
-        &Principal::verified(principal.clone(), role),
+        &principal,
+        &previous,
         &next,
         &mut request,
+        now,
     )
     .await
     {
@@ -123,30 +94,44 @@ pub(crate) async fn admit(context: &RunContext<'_>, chat: i64) -> anyhow::Result
         }
         return Err(error);
     }
+    tx.commit().await?;
+    Ok(Some(next))
+}
+
+/// Write a successor after the caller has locked its chat and checked eligibility.
+pub(super) async fn write_in(
+    tx: &mut Transaction<'_>,
+    context: &RunContext<'_>,
+    principal: &Principal,
+    previous: &str,
+    next: &str,
+    request: &mut AdmittedRunRequest,
+    now: i64,
+) -> anyhow::Result<()> {
+    // The original files remain available to their history, not as new input.
+    request.attachment_ids.clear();
+    let chat = request.chat_id;
+    let goal = chat_admission::load_goal(tx, chat).await?;
+    request.bind_chat(chat, request.prompt.clone(), goal);
+    let provisional = request.encode_snapshot()?;
+    report_queries::insert_continuation_in(tx, next, chat, &provisional, previous).await?;
+    anyhow::ensure!(
+        budget_queries::continue_budget(tx, principal.user_id(), previous, next, now).await?,
+        "The root has no remaining accepted work limits."
+    );
+    freeze_prepared_in(tx, context, principal, next, request, false).await?;
     anyhow::ensure!(
         chat_admission::freeze_queued_request(
-            &mut tx,
-            &next,
-            &principal,
+            tx,
+            next,
+            principal.user_id(),
             &provisional,
             &request.encode_snapshot()?,
         )
         .await?,
         "Continuation snapshot changed before acceptance."
     );
-    authority_queries::continue_root_in(&mut tx, &previous, &next, &request).await?;
-    if !authority_queries::current_in(&mut tx, &next, &request).await? {
-        tx.rollback().await?;
-        return refuse(
-            database,
-            chat,
-            &previous,
-            "The root's original accepted authority cannot be inherited.",
-        )
-        .await;
-    }
-    tx.commit().await?;
-    Ok(Some(next))
+    original_authority::continue_in(tx, previous, next, request).await
 }
 
 /// A permanent refusal for this root is recorded on its waiting reports so the

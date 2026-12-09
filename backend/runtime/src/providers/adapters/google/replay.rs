@@ -36,6 +36,30 @@ impl Capture {
     }
 }
 
+/// Trim an interrupted exchange without changing any retained signed part.
+pub(in crate::providers) fn retain_paired_calls(items: &mut [Value], paired: &[bool]) {
+    let [item] = items else {
+        return;
+    };
+    if item["type"] != "gemini_parts" {
+        return;
+    }
+    let Some(parts) = item.get_mut("parts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if parts
+        .iter()
+        .filter(|part| part.get("functionCall").is_some())
+        .count()
+        != paired.len()
+    {
+        return;
+    }
+    // The portable calls were captured in part order, even for parts with no ID.
+    let mut paired = paired.iter().copied();
+    parts.retain(|part| part.get("functionCall").is_none() || paired.next() == Some(true));
+}
+
 pub(super) fn parts(
     message: &ChatMessage,
     request: &ChatRequest,
@@ -78,7 +102,10 @@ pub(super) fn parts(
     for (original, call) in calls.iter().zip(&message.tool_calls) {
         anyhow::ensure!(
             original["name"].as_str() == Some(call.name.as_str())
-                && original.get("args").unwrap_or(&Value::Null) == &call.arguments,
+                && original.get("args").map_or_else(
+                    || call.arguments.as_object().is_some_and(|args| args.is_empty()),
+                    |args| args == &call.arguments,
+                ),
             "Gemini replay tool call changed"
         );
         if let Some(id) = original.get("id").and_then(Value::as_str) {
@@ -163,7 +190,7 @@ mod tests {
                 cache_key: Some("account-a".into()),
                 realtime_call: None,
                 realtime_text_only: false,
-                model_settings: Default::default(),
+                operation_output_budget: None,
                 thinking_variant: None,
                 speed_variant: None,
                 messages: vec![assistant],
@@ -174,6 +201,32 @@ mod tests {
                 .prepare_request(&model, &request, false)
                 .unwrap();
             assert_eq!(prepared.body["contents"][0]["parts"], json!(original));
+
+            for kept in 0..2 {
+                let assistant = request.messages[0].clone();
+                let call = &assistant.tool_calls[kept];
+                let mut result = ChatMessage::text(ChatRole::Tool, "Interrupted");
+                result.tool_call_id = Some(call.id.clone());
+                result.tool_name = Some(call.name.clone());
+                let mut recovered = request.clone();
+                recovered.messages = crate::providers::protocols::omit_unpaired_calls(vec![
+                    assistant,
+                    result,
+                    ChatMessage::text(ChatRole::User, "Continue"),
+                ]);
+                let prepared = super::super::ADAPTER
+                    .prepare_request(&model, &recovered, false)
+                    .unwrap();
+                assert_eq!(
+                    prepared.body["contents"][0]["parts"],
+                    json!([original[0], original[kept + 1]])
+                );
+                assert_eq!(
+                    prepared.body["contents"][1]["parts"][0]["functionResponse"]["id"],
+                    json!(request.messages[0].tool_calls[kept].id)
+                );
+            }
+
             assert!(!events.iter().any(|event| matches!(event, ChatStreamEvent::Delta {text} | ChatStreamEvent::ThinkingDelta {text} if text.contains("private-signature"))));
             request.cache_key = Some("account-b".into());
             assert!(!super::super::ADAPTER

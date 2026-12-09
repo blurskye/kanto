@@ -3,8 +3,37 @@ use super::*;
 use dioxus::server::axum::{http::HeaderMap, routing::post, Json, Router};
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
+
+struct TestDirectory(PathBuf);
+impl TestDirectory {
+    fn new() -> Self {
+        Self::in_dir(Path::new("/tmp"))
+    }
+
+    fn in_dir(parent: &Path) -> Self {
+        let path = parent.join(format!("ka-{:032x}", rand::random::<u128>()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn definitive_identity_rejections_allow_correction_but_transport_failures_are_uncertain() {
     for code in [400, 401, 403, 409, 422, 429] {
@@ -24,6 +53,44 @@ fn definitive_identity_rejections_allow_correction_but_transport_failures_are_un
 }
 
 #[test]
+fn malformed_or_foreign_session_is_unusable() {
+    let bytes = br#"{"installation_id":"here","user_id":"owner","token":"saved-token"}"#;
+    assert!(decode_saved_session(b"{broken", "here").is_none());
+    assert!(decode_saved_session(bytes, "elsewhere").is_none());
+    assert!(decode_saved_session(bytes, "here").is_some());
+}
+
+#[test]
+fn oversized_private_saved_session_is_unusable() {
+    let path = std::env::temp_dir().join(format!(
+        "kanto-local-session-{:032x}",
+        rand::random::<u128>()
+    ));
+    let directory = Arc::new(Directory::open(&path).unwrap());
+    let file = directory.file("native-session.json", true).unwrap();
+    file.set_len((files::MAX_FILE + 1) as u64).unwrap();
+    let daemon = LocalDaemon {
+        ready: DaemonReady {
+            api_version: API_VERSION,
+            installation_id: "fixture-installation".into(),
+            instance_id: "fixture-instance".into(),
+            origin: format!("http://localhost:{DEFAULT_PORT}"),
+            setup_required: false,
+        },
+        directory,
+        client: reqwest::Client::new(),
+    };
+    let oversized = daemon.saved_session();
+    file.set_permissions(std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    let not_private = daemon.saved_session();
+    std::fs::remove_dir_all(path).unwrap();
+
+    assert!(matches!(oversized, Ok(None)));
+    assert!(not_private.is_err());
+}
+
+#[test]
 fn configured_port_is_explicit_and_invalid_values_never_fall_back() {
     const CHILD: &str = "KANTO_LOCAL_PORT_EXPECTED";
     if let Ok(expected) = std::env::var(CHILD) {
@@ -36,8 +103,7 @@ fn configured_port_is_explicit_and_invalid_values_never_fall_back() {
         }
         return;
     }
-    let root =
-        std::env::temp_dir().join(format!("kanto-local-port-{:032x}", rand::random::<u128>()));
+    let root = TestDirectory::new();
     for (index, (configured, expected)) in [
         (None, "http://localhost:8192"),
         (Some("18192"), "http://localhost:18192"),
@@ -57,7 +123,7 @@ fn configured_port_is_explicit_and_invalid_values_never_fall_back() {
                 "--nocapture",
             ])
             .env(CHILD, expected)
-            .env("KANTO_DATA_DIR", root.join(index.to_string()))
+            .env("KANTO_DATA_DIR", root.path().join(index.to_string()))
             .env_remove("KANTO_DAEMON_PORT");
         if let Some(port) = configured {
             command.env("KANTO_DAEMON_PORT", port);
@@ -70,23 +136,28 @@ fn configured_port_is_explicit_and_invalid_values_never_fall_back() {
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
 async fn incompatible_private_daemon_is_rejected_before_session_disclosure() {
-    for mismatch in ["old_version", "future_version", "installation", "port"] {
-        let path = std::env::temp_dir().join(format!(
-            "kanto-local-protocol-{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .unwrap();
-        let installation = LocalInstallation::open(&path, DEFAULT_PORT).unwrap();
+    use axum::{extract::Request, http::header, response::IntoResponse};
+    use kanto_contracts::identity::SessionBinding;
+
+    for mismatch in [
+        Some("old_version"),
+        Some("future_version"),
+        Some("installation"),
+        Some("port"),
+        Some("winner_exits"),
+        None,
+    ] {
+        let winner_exits = mismatch == Some("winner_exits");
+        let path = TestDirectory::new();
+        let installation = LocalInstallation::open(path.path(), DEFAULT_PORT).unwrap();
         let directory = &installation.directory;
         let lock = directory.file("daemon.lock", true).unwrap();
         lock.try_lock().unwrap();
+        let mut lock = Some(lock);
+        let winner_lock = Arc::new(Mutex::new(if winner_exits { lock.take() } else { None }));
         let id = directory.identity().unwrap();
         directory
             .write(
@@ -105,43 +176,110 @@ async fn incompatible_private_daemon_is_rejected_before_session_disclosure() {
             std::fs::Permissions::from_mode(0o600),
         )
         .unwrap();
-        let leaked = Arc::new(AtomicBool::new(false));
-        let seen = leaked.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let readiness = calls.clone();
+        let sign_in = calls.clone();
+        let unexpected = calls.clone();
+        let binding = SessionBinding {
+            runtime_id: id.clone(),
+            principal_id: "fixture".into(),
+            session_id: "ab".repeat(32),
+        };
         let ready = DaemonReady {
             api_version: match mismatch {
-                "old_version" => 1,
-                "future_version" => API_VERSION + 1,
+                Some("old_version") => 1,
+                Some("future_version") => API_VERSION + 1,
                 _ => API_VERSION,
             },
-            installation_id: if mismatch == "installation" {
+            installation_id: if mismatch == Some("installation") {
                 "other-installation".into()
             } else {
                 id
             },
             instance_id: "fixture-instance".into(),
-            origin: if mismatch == "port" {
+            origin: if mismatch == Some("port") {
                 format!("http://localhost:{}", DEFAULT_PORT + 1)
             } else {
                 installation.origin()
             },
-            setup_required: false,
+            setup_required: true,
         };
-        let app = Router::new().route(
-            "/api/daemon/ready",
-            post(move |headers: HeaderMap| {
-                seen.store(headers.contains_key("authorization"), Ordering::SeqCst);
-                let ready = ready.clone();
-                async { Json(ready) }
-            }),
-        );
+        let app = Router::new()
+            .route(
+                "/api/daemon/ready",
+                post(move |headers: HeaderMap| {
+                    readiness.lock().unwrap().push((
+                        "/api/daemon/ready".to_owned(),
+                        headers.contains_key(header::AUTHORIZATION),
+                    ));
+                    let ready = ready.clone();
+                    let exited = winner_lock.lock().unwrap().take().is_some();
+                    async move {
+                        if exited {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            Json(ready).into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/daemon/local-session",
+                post(move |headers: HeaderMap| {
+                    sign_in.lock().unwrap().push((
+                        "/api/daemon/local-session".to_owned(),
+                        headers.contains_key(header::AUTHORIZATION),
+                    ));
+                    let binding = binding.clone();
+                    async {
+                        (
+                            [(header::SET_COOKIE, "kanto_session=fixture-token")],
+                            Json(binding),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .fallback(move |request: Request| {
+                unexpected.lock().unwrap().push((
+                    request.uri().path().to_owned(),
+                    request.headers().contains_key(header::AUTHORIZATION),
+                ));
+                async { axum::http::StatusCode::NOT_FOUND }
+            });
         let server = tokio::spawn(async move {
             axum::serve(socket, app).await.unwrap();
         });
-        assert!(installation.connect().await.is_err());
-        assert!(!leaked.load(Ordering::SeqCst));
+        let mut expected = vec![("/api/daemon/ready".to_owned(), false)];
+        if winner_exits {
+            let authority = directory.file("daemon.lock", false).unwrap();
+            assert!(daemon_locked(&authority).unwrap());
+            let deadline = Instant::now() + Duration::from_secs(3);
+            assert!(installation
+                .wait_for_locked_daemon(&authority, deadline)
+                .await
+                .unwrap()
+                .is_none());
+        } else {
+            let attached = installation.connect().await;
+            if mismatch.is_none() {
+                let daemon = attached.unwrap();
+                assert!(!daemon.ready.setup_required);
+                expected.push(("/api/daemon/local-session".to_owned(), false));
+
+                let saved = path.path().join("native-session.json");
+                std::fs::write(&saved, vec![0; files::MAX_FILE + 1]).unwrap();
+                assert!(daemon.saved_connection().await.unwrap().is_none());
+
+                std::fs::set_permissions(saved, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(daemon.saved_connection().await.is_err());
+            } else {
+                assert!(attached.is_err(), "{mismatch:?}");
+            }
+        }
+        assert_eq!(*calls.lock().unwrap(), expected, "{mismatch:?}");
         server.abort();
         let _ = server.await;
-        std::fs::remove_dir_all(path).unwrap();
     }
 }
 
@@ -152,17 +290,8 @@ async fn access_protocol_exact_attach_and_post_attach_downgrade_fail_closed() {
     use axum::response::IntoResponse;
     use kanto_contracts::{daemon::admission, runs::AgentChatIntent, tasks::SubmitTask};
     use serde_json::json;
-    use std::sync::Mutex;
-
-    let path = std::env::temp_dir().join(format!(
-        "kanto-local-access-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .unwrap();
-    let installation = LocalInstallation::open(&path, DEFAULT_PORT).unwrap();
+    let path = TestDirectory::new();
+    let installation = LocalInstallation::open(path.path(), DEFAULT_PORT).unwrap();
     let directory = &installation.directory;
     let id = directory.identity().unwrap();
     directory
@@ -238,7 +367,6 @@ async fn access_protocol_exact_attach_and_post_attach_downgrade_fail_closed() {
     });
     let daemon = installation.connect().await.unwrap();
     assert_eq!(daemon.ready.api_version, API_VERSION);
-    assert_eq!(API_VERSION, 2);
     let (_, connection) = daemon.connection().await.unwrap();
     let input: AgentChatIntent = serde_json::from_value(
         json!({"chat_id":7,"prompt":"inspect","access_scope":"read_only","mode":"build"}),
@@ -264,25 +392,17 @@ async fn access_protocol_exact_attach_and_post_attach_downgrade_fail_closed() {
     );
     server.abort();
     let _ = server.await;
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]
 async fn failed_start_names_the_last_useful_log_line_and_the_log() {
-    let path =
-        std::env::temp_dir().join(format!("kanto-local-start-{:032x}", rand::random::<u128>()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .unwrap();
-    // A free port of this test's own; the default port is never touched here.
-    let port = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let installation = LocalInstallation::open(&path, port).unwrap();
-    let executable = path.join("refusing-daemon");
+    let path = TestDirectory::new();
+    // The fixture child exits without binding a port; test post-spawn diagnostics.
+    let installation = LocalInstallation::open(path.path(), 1).unwrap();
+    let authority = installation.directory.file("daemon.lock", true).unwrap();
+    // The short socket directory may be on a noexec mount; honor TMPDIR for the script.
+    let executable_directory = TestDirectory::in_dir(&std::env::temp_dir().canonicalize().unwrap());
+    let executable = executable_directory.path().join("refusing-daemon");
     std::fs::write(
         &executable,
         "#!/bin/sh\necho '      ▀▀▄ █▄█' >&2\necho 'Error: fixture refused to start' >&2\nexit 1\n",
@@ -290,11 +410,15 @@ async fn failed_start_names_the_last_useful_log_line_and_the_log() {
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let error = installation
-        .ensure_running(&executable)
+        .spawn_daemon(
+            &executable,
+            Instant::now() + Duration::from_secs(5),
+            &authority,
+        )
         .await
         .err()
         .expect("a daemon that exits 1 must not count as started");
-    let log = path.join("daemon.log");
+    let log = path.path().join("daemon.log");
     assert_eq!(
         error.to_string(),
         format!(
@@ -302,5 +426,4 @@ async fn failed_start_names_the_last_useful_log_line_and_the_log() {
             log.display()
         )
     );
-    std::fs::remove_dir_all(path).unwrap();
 }

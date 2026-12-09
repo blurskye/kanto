@@ -35,11 +35,11 @@ fn require(
     );
     Ok(())
 }
-fn intent(submitted: &SubmitConfigurationOperation) -> anyhow::Result<String> {
+fn verify_fingerprint(submitted: &SubmitConfigurationOperation) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec(&submitted.configuration)?;
     anyhow::ensure!(
-        bytes.len() <= 1024 * 1024,
-        "Original configuration intent exceeds bounds."
+        bytes.len() <= kanto_contracts::configuration::MAX_CONFIGURATION_BYTES,
+        Failure::Invalid
     );
     let digest = Sha256::digest(&bytes);
     let fingerprint: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -47,7 +47,7 @@ fn intent(submitted: &SubmitConfigurationOperation) -> anyhow::Result<String> {
         fingerprint == submitted.reference.fingerprint,
         ReferenceConflict
     );
-    Ok(String::from_utf8(bytes)?)
+    Ok(())
 }
 
 pub async fn submit(
@@ -57,7 +57,8 @@ pub async fn submit(
     submitted: SubmitConfigurationOperation,
 ) -> anyhow::Result<ConfigurationOperationStatus> {
     require(resources, caller, verified_runtime, &submitted.reference)?;
-    // Verify before ANY waits; this is the same original lifecycle Admission.
+    verify_fingerprint(&submitted)?;
+    // Check the caller before waiting for the writer.
     let _admission = caller
         .admit_for(
             &resources.store.database,
@@ -65,24 +66,20 @@ pub async fn submit(
             &resources.credentials,
         )
         .await?;
-    let original_intent = intent(&submitted)?;
     let mut tx = resources.store.database.write_transaction().await?;
     caller.verify_in_transaction(&mut tx).await?;
     if let Some(original) =
         journal::find(&mut tx, caller.principal().user_id(), &submitted.reference).await?
     {
-        if original.fingerprint != submitted.reference.fingerprint
-            || original.intent != original_intent
-        {
+        if original.fingerprint != submitted.reference.fingerprint {
             return Err(ReferenceConflict.into());
         }
         caller.verify_in_transaction(&mut tx).await?;
         tx.rollback().await?;
-        return Ok(original.status); // BEFORE compatibility merge/preparation/CAS.
+        return Ok(original.status); // Before preparation or CAS.
     }
     let mut value = submitted.configuration.clone();
-    // Reuse save_verified's ONE original-authority compatibility/validation/CAS
-    // path; only the journal participates additionally in this SAME writer.
+    // Reuse save_verified's validation and CAS in the same writer as the outcome.
     let status = match stage_verified(&mut tx, caller, &mut value).await {
         Ok(()) => ConfigurationOperationStatus::Accepted(ConfigurationOperationReceipt {
             reference: submitted.reference.clone(),
@@ -91,7 +88,9 @@ pub async fn submit(
         }),
         Err(error) => {
             let reason = match error.downcast_ref::<Failure>() {
-                Some(Failure::Invalid) => ConfigurationOperationRejection::Invalid,
+                Some(Failure::Invalid | Failure::AgentMissing | Failure::NoAgentSuccessor) => {
+                    ConfigurationOperationRejection::Invalid
+                }
                 Some(Failure::Conflict) => ConfigurationOperationRejection::Conflict,
                 None => return Err(error), // Missing proof/driver outcome is NOT a recorded refusal.
             };
@@ -103,14 +102,7 @@ pub async fn submit(
         }
     };
     caller.verify_in_transaction(&mut tx).await?;
-    journal::record(
-        &mut tx,
-        caller.principal().user_id(),
-        &submitted,
-        &original_intent,
-        &status,
-    )
-    .await?;
+    journal::record(&mut tx, caller.principal().user_id(), &submitted, &status).await?;
     caller.verify_in_transaction(&mut tx).await?;
     // Ambiguous commit is NOT reported as rollback/refusal. Status reads the
     // original identity; the client never issues submit again after ACK loss.

@@ -1,5 +1,6 @@
 //! Best-effort allowance refresh and verified quota publication before routing.
 use super::*;
+use crate::storage::db::queries::providers::usage_reporting as usage_queries;
 use futures_util::{stream::FuturesUnordered, StreamExt};
 
 const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
@@ -60,7 +61,7 @@ pub(crate) async fn refresh_pool_usage(
         }
         let mut accounts = BTreeSet::new();
         let pending = FuturesUnordered::new();
-        for route in selected.exact_targets() {
+        for route in selected.enabled_targets() {
             if matches!(route.provider_id.as_str(), "openai" | "claude")
                 && accounts.insert(route.account_id.clone())
             {
@@ -166,35 +167,33 @@ async fn refresh_usage_if_expired(
     )
     .await?
     .is_some_and(|q| match after_reset {
-        Some(reset) => q.observed_at >= reset,
+        Some(reset) => q.has_allowance_observation && q.observed_at >= reset,
         None => q.fresh || now.saturating_sub(q.observed_at) < REFRESH_INTERVAL,
     }) {
         return Ok(());
     }
-    let (revision, observation) = crate::providers::accounts::observation::account_observation(
+    let (revision, _) = crate::providers::accounts::observation::account_observation(
         context.database,
         principal,
         &route.provider_id,
         &route.account_id,
     )
     .await?;
-    let mut sample = reporting
-        .quota(principal, &route.account_id)
-        .await?
-        .unwrap_or_else(|| {
-            crate::providers::accounts::observation::quota_reporting_snapshot(
-                &route.provider_id,
-                &route.account_id,
-                revision as u64,
-                &observation,
-            )
-        });
-    // An attempted read, including one cancelled by the overall timeout, must
-    // not cause another provider round trip next turn. Never mark it fresh.
-    sample.observed_at = now;
-    sample.fresh_until = now;
-    sample.source = format!("{}:allowance_refresh_attempt", route.provider_id);
-    reporting.record_quota(principal, &sample).await?;
+    // A timeout still counts as an attempt, but must not replace the last windows.
+    let retry_before = after_reset.unwrap_or_else(|| now.saturating_sub(REFRESH_INTERVAL - 1));
+    if !usage_queries::record_refresh_attempt(
+        context.database,
+        principal,
+        &route.provider_id,
+        &route.account_id,
+        revision,
+        now,
+        retry_before,
+    )
+    .await?
+    {
+        return Ok(());
+    }
     let adapter = crate::providers::adapters::account_adapter(
         context.database,
         &route.provider_id,
@@ -214,6 +213,7 @@ async fn refresh_usage_if_expired(
         &route.account_id,
     )
     .await?
+    .with_runtime_data_dir(&context.data_dir)
     .with_dispatch_guard(guard.clone())
     .with_token_received(crate::credentials::service::rotation_callback(
         context.database,
@@ -251,13 +251,17 @@ async fn refresh_usage_if_expired(
         &remote,
         crate::providers::usage_reporting::now(),
     )?;
-    let snapshot = crate::providers::accounts::observation::quota_reporting_snapshot(
+    let snapshot = crate::providers::accounts::observation::remote_quota_snapshot(
         &route.provider_id,
         &route.account_id,
         u64::try_from(revision)?,
         &observation,
+        remote.codex_usage.as_ref(),
     );
-    reporting.record_quota(principal, &snapshot).await
+    if snapshot.windows.is_empty() {
+        return Ok(());
+    }
+    reporting.record_passive_quota(principal, &snapshot).await
 }
 
 pub(crate) async fn synchronize_usage_quota(
@@ -284,19 +288,18 @@ pub(crate) async fn synchronize_usage_quota(
         .await?
         .filter(|a| a.provider_id == provider)
         .ok_or(Failure::Denied)?;
-    if !selected.enabled
-        || !selected.valid
-        || u64::try_from(selected.revision)? != decision.revision
-    {
+    if !selected.enabled || !selected.valid {
+        // Routing handles ineligible accounts; quota synchronization is optional.
+        return Ok(());
+    }
+    if u64::try_from(selected.revision)? != decision.revision {
         return Err(Failure::Conflict.into());
     }
     let key = if let Some(subject) = decision.subject_key.strip_prefix("subject:") {
         if !valid_id(subject) {
             return Err(Failure::Denied.into());
         }
-        // The current reporting seam proves identity within the provider. A
-        // concrete gateway adapter with globally verified upstream issuer may
-        // instead call publish_capacity with that VerifiedQuotaSubject directly.
+        // The reporting sample proves identity within this provider.
         let key = VerifiedQuotaSubject {
             issuer: provider.into(),
             identity: subject.into(),
@@ -316,31 +319,57 @@ pub(crate) async fn synchronize_usage_quota(
         format!("account:{account}")
     };
     let previous = queries::capacity_facts(&mut tx, &key).await?;
-    // A cached read is not a new observation. Order publications across accounts
-    // by their source time, even when the blocked value did not change.
-    if previous
-        .as_ref()
-        .is_some_and(|f| f.observed_at >= decision.observed_at)
-    {
+    let observed_at = decision
+        .observed_at_millis
+        .map_or(decision.observed_at as f64, |millis| millis as f64 / 1000.0);
+    let quota_revision = i64::try_from(decision.revision)?;
+    let mut facts = previous.unwrap_or_else(|| CapacityFacts {
+        key,
+        revision: 0,
+        max_concurrent: 1,
+        quota_blocked: None,
+        quota_observed_at: None,
+        comparison_group: None,
+        remaining_ppm: None,
+        next_reset_at: None,
+        recovery_at: None,
+        quota_account: None,
+        quota_revision: None,
+        cooldown_until: None,
+        observed_at,
+        valid_until: decision.fresh_until,
+    });
+    let revision = facts.revision;
+    let newer_windows = revision == 0
+        || observed_at > facts.observed_at
+        || (observed_at == facts.observed_at
+            && facts.quota_account.as_deref() == Some(account)
+            && facts
+                .quota_revision
+                .is_some_and(|previous| quota_revision > previous));
+    // Windows and confirmed permission may come from different reads or accounts.
+    let permission = decision
+        .confirmed_exhausted
+        .filter(|&(_, at)| facts.quota_observed_at.is_none_or(|previous| at > previous));
+    if !newer_windows && permission.is_none() {
         tx.commit().await?;
         return Ok(());
     }
-    let revision = previous.as_ref().map_or(0, |f| f.revision);
-    let next = revision.checked_add(1).ok_or(Failure::Conflict)?;
-    let facts = CapacityFacts {
-        key,
-        revision: next,
-        max_concurrent: previous.as_ref().map_or(1, |f| f.max_concurrent),
-        quota_blocked: decision
-            .confirmed_exhausted
-            .or(previous.as_ref().and_then(|f| f.quota_blocked)),
-        comparison_group: decision.comparison_group,
-        remaining_ppm: decision.remaining_ppm,
-        next_reset_at: decision.next_reset_at,
-        cooldown_until: previous.as_ref().and_then(|f| f.cooldown_until),
-        observed_at: decision.observed_at,
-        valid_until: decision.fresh_until,
-    };
+    if let Some((blocked, at)) = permission {
+        facts.quota_blocked = Some(blocked);
+        facts.quota_observed_at = Some(at);
+    }
+    if newer_windows {
+        facts.comparison_group = decision.comparison_group;
+        facts.remaining_ppm = decision.remaining_ppm;
+        facts.next_reset_at = decision.next_reset_at;
+        facts.recovery_at = decision.recovery_at;
+        facts.quota_account = Some(account.to_owned());
+        facts.quota_revision = Some(quota_revision);
+        facts.observed_at = observed_at;
+        facts.valid_until = decision.fresh_until;
+    }
+    facts.revision = revision.checked_add(1).ok_or(Failure::Conflict)?;
     if !queries::publish_capacity(&mut tx, &facts, revision).await? {
         return Err(Failure::Conflict.into());
     }

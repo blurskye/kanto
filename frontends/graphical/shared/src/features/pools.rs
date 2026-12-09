@@ -1,6 +1,7 @@
 //! Feature-owned Pools / Aliases / Catalog. Never writes chat/agent selections.
 mod conflict;
 mod desktop;
+mod family;
 mod form;
 mod state;
 use crate::{
@@ -16,6 +17,8 @@ use kanto_client::{
 };
 use kanto_contracts::providers::pools::*;
 use state::{Editor, State, Tab};
+
+const UNCONFIRMED: &str = "Couldn't confirm the save. Check the saved pools before saving again.";
 
 pub(super) fn account_choices(
     app: &AppState,
@@ -39,7 +42,10 @@ pub(super) fn account_choices(
                 label: a.label.clone(),
                 credential_present: a.credential_present,
                 enabled: a.status == ProviderAccountStatus::Ready,
-                claim_required: a.status == ProviderAccountStatus::ClaimRequired,
+                claim_required: matches!(
+                    a.status,
+                    ProviderAccountStatus::ClaimRequired | ProviderAccountStatus::Claimed
+                ),
                 signed_in_as: None,
                 plan: None,
             },
@@ -48,6 +54,21 @@ pub(super) fn account_choices(
     rows.extend(state.account_lists.values().flatten().cloned());
     rows
 }
+fn settle_composition(mut state: Signal<State>, key: &str) {
+    if !state
+        .try_peek()
+        .is_ok_and(|s| s.editors.get(key).is_some_and(|e| e.activity.composing))
+    {
+        return;
+    }
+    if let Ok(mut s) = state.try_write() {
+        if let Some(editor) = s.editors.get_mut(key) {
+            editor.activity.composition(false);
+        }
+        s.prune_closed_editors();
+    }
+}
+
 fn reply_current(state: Signal<State>, source: &run_view::Source) -> bool {
     source.current() && state.try_peek().is_ok()
 }
@@ -72,6 +93,10 @@ fn refresh(app: Signal<AppState>, mut state: Signal<State>, more: bool) {
         s.request = request.clone();
         s.source = Some(source.clone());
     });
+    let check_key = {
+        let s = state.peek();
+        s.conflict_key.clone().filter(|_| s.unconfirmed)
+    };
     source.clone().spawn(async move {
         let result = match source.endpoint() {
             Ok(c) => c.list_pools(ListPools { after, limit: 50 }).await,
@@ -84,8 +109,11 @@ fn refresh(app: Signal<AppState>, mut state: Signal<State>, more: bool) {
             s.loading = false;
             match result {
                 Ok(page) => {
-                    if s.unconfirmed {
-                        s.conflict = s.editor().and_then(|editor| {
+                    if let Some(key) = check_key
+                        .as_ref()
+                        .filter(|key| s.unconfirmed && s.conflict_key.as_ref() == Some(*key))
+                    {
+                        s.conflict = s.editors.get(key).and_then(|editor| {
                             page.pools
                                 .iter()
                                 .find(|pool| {
@@ -96,23 +124,38 @@ fn refresh(app: Signal<AppState>, mut state: Signal<State>, more: bool) {
                                 })
                                 .cloned()
                         });
-                        s.conflict_key = s.selected.clone();
                     }
                     s.merge_page(page);
+                    s.prune_closed_editors();
                 }
                 Err(error) => s.error = Some(error.to_string()),
             }
         });
     });
 }
-fn open(app: Signal<AppState>, mut state: Signal<State>, pool: PoolView) {
-    let source = run_view::capture(app);
+fn open(source: run_view::Source, mut state: Signal<State>, pool: PoolView) {
     state.with_mut(|s| {
-        let key = format!("scope-{}:{}", s.scope_number, pool.id);
-        s.selected = Some(key.clone());
+        let prefix = format!("scope-{}:", s.scope_number);
+        let key = s
+            .editors
+            .iter()
+            .find(|(key, editor)| {
+                key.starts_with(&prefix) && editor.base.as_ref().is_some_and(|p| p.id == pool.id)
+            })
+            .map_or_else(|| format!("{prefix}{}", pool.id), |(key, _)| key.clone());
+        let pool = s
+            .page
+            .as_ref()
+            .and_then(|page| page.pools.iter().find(|row| row.id == pool.id))
+            .filter(|row| row.revision >= pool.revision)
+            .cloned()
+            .unwrap_or(pool);
         s.editors
-            .entry(key)
-            .or_insert_with(|| Editor::new(Some(pool.clone()), pool.configuration, source));
+            .entry(key.clone())
+            .or_insert_with(|| Editor::new(Some(pool.clone()), pool.configuration.clone(), source));
+        s.sync_clean_editors(&pool);
+        s.selected = Some(key);
+        s.prune_closed_editors();
         s.conflict = None;
         s.preflight = None;
         s.error = None;
@@ -121,22 +164,18 @@ fn open(app: Signal<AppState>, mut state: Signal<State>, pool: PoolView) {
 fn new_pool(app: Signal<AppState>, mut state: Signal<State>, duplicate: bool) {
     let source = run_view::capture(app);
     state.with_mut(|s| {
-        let mut draft = if duplicate {
-            s.editor().map(|e| e.draft.clone()).unwrap_or_default()
+        let draft = if duplicate {
+            let Some(editor) = s.editor() else {
+                return;
+            };
+            let draft = &editor.draft;
+            draft.clone().duplicate(
+                format!("{}-copy", draft.slug),
+                format!("{} copy", draft.label),
+            )
         } else {
             PoolDraft::default()
         };
-        if duplicate {
-            draft.slug = format!("{}-copy", draft.slug);
-            draft.label = format!("{} copy", draft.label);
-            draft.paused = true;
-            for alias in &mut draft.aliases {
-                alias.id = None;
-                for target in &mut alias.targets {
-                    target.id = None;
-                }
-            }
-        }
         // A counter that is never reused: a discarded draft's key must not be taken over by a new one.
         let serial = s.next_draft;
         s.next_draft = s
@@ -147,23 +186,36 @@ fn new_pool(app: Signal<AppState>, mut state: Signal<State>, duplicate: bool) {
         s.editors
             .insert(key.clone(), Editor::new(None, draft, source));
         s.selected = Some(key);
+        s.prune_closed_editors();
         s.error = None;
         s.preflight = None;
         s.conflict = None;
     });
 }
-pub(super) fn save_editor(mut state: Signal<State>) {
+pub(super) fn save_editor(app: Signal<AppState>, state: Signal<State>) {
+    start_save(app, state, true);
+}
+/// A saved pool's instant save: a number still being typed keeps its last
+/// valid value. False when nothing was sent.
+pub(super) fn autosave_editor(app: Signal<AppState>, state: Signal<State>) -> bool {
+    start_save(app, state, false)
+}
+fn start_save(app: Signal<AppState>, mut state: Signal<State>, strict: bool) -> bool {
+    if !state.peek().pending {
+        state.with_mut(State::fill_identities);
+    }
     let Some(editor) = state.peek().editor().cloned() else {
-        return;
+        return false;
     };
     if state.peek().pending
         || state.peek().unconfirmed
         || editor.activity.composing
-        || !editor.invalid_numbers.is_empty()
+        || (strict && !editor.invalid_numbers.is_empty())
         || !editor.source.current()
         || !editor.dirty()
+        || editor.draft.slug.is_empty()
     {
-        return;
+        return false;
     }
     let key = state.peek().selected.clone().unwrap_or_default();
     let request = editor.request();
@@ -172,6 +224,7 @@ pub(super) fn save_editor(mut state: Signal<State>) {
     let source = editor.source;
     state.with_mut(|s| {
         s.pending = true;
+        s.pending_editor = Some(key.clone());
         s.error = None;
         s.conflict = None;
     });
@@ -186,11 +239,13 @@ pub(super) fn save_editor(mut state: Signal<State>) {
         match result {
             Ok(view) => state.with_mut(|s| {
                 s.pending = false;
+                s.pending_editor = None;
                 s.unconfirmed = false;
                 if let Some(editor) = s.editors.get_mut(&key) {
                     editor.acknowledge(view.clone(), &activity, &identities);
                 }
                 s.publish(view);
+                s.prune_closed_editors();
             }),
             Err(error) => {
                 let latest = if error == ClientError::Conflict {
@@ -204,23 +259,34 @@ pub(super) fn save_editor(mut state: Signal<State>) {
                 if !reply_current(state, &source) {
                     return;
                 }
+                let unconfirmed = matches!(
+                    error,
+                    ClientError::Offline
+                        | ClientError::InvalidResponse
+                        | ClientError::Rejected(503)
+                );
                 state.with_mut(|s| {
                     s.pending = false;
-                    s.unconfirmed = matches!(
-                        error,
-                        ClientError::Offline
-                            | ClientError::InvalidResponse
-                            | ClientError::Rejected(503)
-                    );
-                    s.error = Some(error.to_string());
+                    s.pending_editor = None;
+                    s.unconfirmed = unconfirmed;
                     s.conflict = latest;
                     s.conflict_key = Some(key.clone());
+                    s.prune_closed_editors();
                 });
+                crate::features::notice::show(
+                    app,
+                    if unconfirmed {
+                        UNCONFIRMED.to_owned()
+                    } else {
+                        error.to_string()
+                    },
+                );
             }
         }
     });
+    true
 }
-pub(super) fn inspect_alias(mut state: Signal<State>, alias_index: usize) {
+pub(super) fn inspect_alias(app: Signal<AppState>, mut state: Signal<State>, alias_index: usize) {
     let Some(editor) = state.peek().editor().cloned() else {
         return;
     };
@@ -234,7 +300,7 @@ pub(super) fn inspect_alias(mut state: Signal<State>, alias_index: usize) {
         return;
     };
     if editor.dirty() {
-        state.with_mut(|s| s.error = Some("Save before checking routes.".into()));
+        crate::features::notice::show(app, "Save before checking routes.");
         return;
     }
     let request = PreflightPool {
@@ -260,13 +326,10 @@ pub(super) fn inspect_alias(mut state: Signal<State>, alias_index: usize) {
         {
             return;
         }
-        state.with_mut(|s| match result {
-            Ok(view) => {
-                s.preflight = Some(view);
-                s.error = None;
-            }
-            Err(error) => s.error = Some(error.to_string()),
-        });
+        match result {
+            Ok(view) => state.with_mut(|s| s.preflight = Some(view)),
+            Err(error) => crate::features::notice::show(app, error.to_string()),
+        }
     });
 }
 /// Reads the saved accounts of the chosen provider, so the account list is current.
@@ -321,7 +384,10 @@ fn load_catalog(app: Signal<AppState>, mut state: Signal<State>) {
         });
     });
 }
-fn retire(mut state: Signal<State>, request: PoolRevision) {
+fn retire(app: Signal<AppState>, mut state: Signal<State>, request: PoolRevision) {
+    if state.peek().pending || state.peek().unconfirmed {
+        return;
+    }
     let Some(editor) = state.peek().editor().cloned() else {
         return;
     };
@@ -338,7 +404,7 @@ fn retire(mut state: Signal<State>, request: PoolRevision) {
     let activity = editor.activity.edit;
     state.with_mut(|s| {
         s.pending = true;
-        s.error = None;
+        s.pending_editor = Some(key.clone());
     });
     source.clone().spawn(async move {
         let result = match source.endpoint() {
@@ -348,22 +414,32 @@ fn retire(mut state: Signal<State>, request: PoolRevision) {
         if !reply_current(state, &source) {
             return;
         }
-        state.with_mut(|s| {
+        let failure = state.with_mut(|s| {
             s.pending = false;
-            match result {
+            s.pending_editor = None;
+            let failure = match result {
                 Ok(view) => {
                     if let Some(editor) = s.editors.get_mut(&key) {
                         editor.acknowledge(view.clone(), &activity, &identities);
                     }
                     s.publish(view);
+                    None
                 }
                 Err(error) => {
                     s.unconfirmed =
                         matches!(error, ClientError::Offline | ClientError::InvalidResponse);
-                    s.error = Some(error.to_string());
+                    if s.unconfirmed {
+                        s.conflict_key = Some(key.clone());
+                    }
+                    Some(error.to_string())
                 }
-            }
+            };
+            s.prune_closed_editors();
+            failure
         });
+        if let Some(message) = failure {
+            crate::features::notice::show(app, message);
+        }
     });
 }
 
@@ -384,10 +460,26 @@ pub(crate) fn PoolsModelsPanel(
             refresh(app, state, false);
         }
     });
+    use_effect(use_reactive!(|active| {
+        if !active {
+            state.with_mut(State::close_editor);
+        }
+    }));
     let stale = state.read().source.as_ref().is_some_and(|s| !s.current());
     let selected = state.read().selected.clone();
     let current = state.read().editor().cloned();
     let tab = state.read().tab;
+    let shown = selected.as_ref().filter(|_| active && tab != Tab::Catalog);
+    // Keep dirty inputs mounted for native Undo, but don't mount clean closed forms.
+    let forms: Vec<_> = state
+        .read()
+        .editors
+        .iter()
+        .filter_map(|(key, editor)| {
+            let visible = shown == Some(key);
+            (visible || editor.has_edits()).then(|| (key.clone(), visible))
+        })
+        .collect();
     let search = state.read().search.to_lowercase();
     let rows = state
         .read()
@@ -424,20 +516,35 @@ pub(crate) fn PoolsModelsPanel(
                 div { class: "settings-section-head",
                     h2 { "Pools" }
                     Button { disabled: !active || stale || state.read().pending, onclick: move |_| new_pool(app, state, false),
-                        if compact { "+ New pool" } else { crate::features::settings_controls::SettingsMenuIcon { name: "add" } "New pool" }
+                        crate::features::settings_controls::SettingsMenuIcon { name: "add" } "New pool"
                     }
                 }
             }
             if stale {
                 p { role: "alert", "The machine or account changed. These drafts are read-only." }
                 Button { disabled: !active, onclick: move |_| {
-                    state.with_mut(|s| { s.scope_number = s.scope_number.checked_add(1).expect("scope epoch exhausted"); s.source = None; s.page = None; s.selected = None; s.pending = false; s.loading = false; s.unconfirmed = false; s.error = None; s.conflict = None; s.preflight = None; s.catalog = None; s.account_lists.clear(); s.request = Edit::default(); });
+                    state.with_mut(|s| {
+                        s.scope_number = s.scope_number.checked_add(1).expect("scope epoch exhausted");
+                        s.source = None;
+                        s.page = None;
+                        s.pending = false;
+                        s.pending_editor = None;
+                        s.loading = false;
+                        s.unconfirmed = false;
+                        s.error = None;
+                        s.conflict = None;
+                        s.conflict_key = None;
+                        s.preflight = None;
+                        s.catalog = None;
+                        s.account_lists.clear();
+                        s.request = Edit::default();
+                        s.close_editor();
+                    });
                     refresh(app, state, false);
                 }, "Use current computer (keep drafts)" }
             }
             if let Some(error) = state.read().error.clone() { p { role: "alert", "{error}" } }
             if state.read().unconfirmed {
-                p { role: "status", "Couldn't confirm the save. Check the saved pools before saving again." }
                 Button { disabled: !active || stale || state.read().loading, onclick: move |_| refresh(app, state, false), "Check saved pools" }
             }
             div { hidden: tab == Tab::Catalog, inert: (tab == Tab::Catalog || !active).then_some("true"),
@@ -452,11 +559,11 @@ pub(crate) fn PoolsModelsPanel(
                 }
                 div { class: "pool-master-detail", "data-detail": selected.is_some().to_string(),
                     aside { aria_label: "Saved pools",
-                        if state.read().loading { p { role: "status", "Loading saved pools…" } }
+                        if state.read().loading { crate::components::shared::loading::Loading { label: "Loading saved pools" } }
                         else if state.read().page.as_ref().is_some_and(|p| p.pools.is_empty()) { p { class: if compact { "" } else { "settings-empty" }, "No pools yet" } }
                         for pool in rows {
                             Button { key: "{pool.id}", class: "pool-list-row settings-row-button", aria_pressed: current.as_ref().and_then(|e| e.base.as_ref()).is_some_and(|p| p.id == pool.id), disabled: !active || stale,
-                                onclick: { let pool = pool.clone(); move |_| open(app, state, pool.clone()) },
+                                onclick: { let pool = pool.clone(); move |_| open(run_view::capture(app), state, pool.clone()) },
                                 span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "pools" } }
                                 span { class: "settings-row-copy", strong { "{pool.configuration.label}" }
                                     small { "{pool.configuration.slug} · {pool.configuration.aliases.iter().map(|a| a.targets.len()).sum::<usize>()} routes"
@@ -467,7 +574,7 @@ pub(crate) fn PoolsModelsPanel(
                         }
                         if state.read().page.as_ref().is_some_and(|p| p.next_after.is_some()) { Button { disabled: state.read().loading || stale || !active, onclick: move |_| refresh(app, state, true), "More pools" } }
                         for (key, editor) in state.read().editors.iter().filter(|(_, e)| e.base.is_none() || !e.source.current()) {
-                            Button { key: "{key}", disabled: !active, onclick: { let key = key.clone(); move |_| state.with_mut(|s| s.selected = Some(key.clone())) },
+                            Button { key: "{key}", disabled: !active, onclick: { let key = key.clone(); move |_| state.with_mut(|s| { s.selected = Some(key.clone()); s.prune_closed_editors(); }) },
                                 if editor.source.current() { "Unsaved: {editor.draft.label}" } else { "Kept read-only: {editor.draft.label}" }
                             }
                         }
@@ -475,27 +582,27 @@ pub(crate) fn PoolsModelsPanel(
                     crate::features::settings_controls::SettingsModal {
                         title: current.as_ref().map(|e| e.draft.label.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "New pool".into()),
                         open: active && selected.is_some() && tab != Tab::Catalog, compact,
-                        on_close: move |_| state.with_mut(|s| { s.selected = None; s.tab = Tab::Pools; }),
+                        on_close: move |_| state.with_mut(|s| { s.close_editor(); s.tab = Tab::Pools; }),
                         nav { class: "pool-tabs", aria_label: "Pool sections",
                             Button { aria_pressed: tab == Tab::Pools, onclick: move |_| state.with_mut(|s| s.tab = Tab::Pools), "General" }
                             Button { aria_pressed: tab == Tab::Aliases, onclick: move |_| state.with_mut(|s| s.tab = Tab::Aliases), "Aliases" }
                         }
-                        for key in state.read().editors.keys().cloned().collect::<Vec<_>>() {
-                            div { key: "{key}", hidden: selected.as_ref() != Some(&key), inert: (selected.as_ref() != Some(&key) || !active).then_some("true"),
-                                form::PoolEditor { state, app, editor_key: key.clone(), active: active && !stale && selected.as_ref() == Some(&key), aliases_only: tab == Tab::Aliases }
+                        for (key, visible) in forms {
+                            div { key: "{key}", hidden: !visible, inert: (!visible).then_some(""),
+                                form::PoolEditor { state, app, editor_key: key.clone(), active: visible && !stale, aliases_only: tab == Tab::Aliases }
                             }
                         }
                         if let Some(editor) = current {
                             if !editor.source.current() { p { role: "status", "Draft from another machine. It's read-only here." } }
                             div { class: "pool-actions",
-                                Button { disabled: !active || stale || !editor.source.current() || state.read().pending || editor.base.as_ref().is_some_and(|p| p.retired) || state.read().unconfirmed || !editor.dirty() || editor.activity.composing || !editor.invalid_numbers.is_empty(),
-                                    onclick: move |_| save_editor(state), if state.read().pending { "Saving…" } else { "Save pool" } }
-                                Button { disabled: !active || state.read().pending || !editor.dirty(), onclick: move |_| state.with_mut(|s| {
-                                    if let Some(key) = s.selected.clone() { if let Some(e) = s.editors.get_mut(&key) { if let Some(base) = &e.base { e.draft = base.configuration.clone(); e.activity.edited(); e.rekey(); } else { s.editors.remove(&key); s.selected = None; } } }
+                                Button { disabled: !active || stale || !editor.source.current() || state.read().pending || editor.base.as_ref().is_some_and(|p| p.retired) || state.read().unconfirmed || !editor.dirty() || editor.draft.slug.is_empty() || editor.activity.composing || !editor.invalid_numbers.is_empty(),
+                                    onclick: move |_| save_editor(app, state), if state.read().pending { "Saving…" } else { "Save pool" } }
+                                Button { disabled: !active || state.read().pending || !editor.has_edits(), onclick: move |_| state.with_mut(|s| {
+                                    if let Some(key) = s.selected.clone() { if let Some(e) = s.editors.get_mut(&key) { if let Some(base) = &e.base { e.draft = base.configuration.clone(); e.activity.composition(false); e.rekey(); } else { s.editors.remove(&key); s.selected = None; } } }
                                 }), "Discard changes" }
-                                Button { disabled: !active || stale || !editor.source.current() || state.read().pending, onclick: move |_| new_pool(app, state, true), "Duplicate configuration" }
+                                Button { disabled: !active || stale || !editor.source.current() || state.read().pending, onclick: move |_| new_pool(app, state, true), "Copy this draft" }
                                 if let Some(base) = editor.base.clone().filter(|p| !p.retired) {
-                                    Button { disabled: !active || stale || !editor.source.current() || state.read().pending || editor.dirty(), onclick: move |_| confirm.set(Some(PoolRevision { pool_id: base.id.clone(), expected_revision: base.revision })), "Retire pool" }
+                                    Button { disabled: !active || stale || !editor.source.current() || state.read().pending || state.read().unconfirmed || editor.dirty(), onclick: move |_| confirm.set(Some(PoolRevision { pool_id: base.id.clone(), expected_revision: base.revision })), "Retire pool" }
                                 }
                             }
                         } else { p { "Choose a pool to edit it, or create one." } }
@@ -520,7 +627,7 @@ pub(crate) fn PoolsModelsPanel(
                         Button { class: "settings-row-button", disabled: !active || stale, onclick: move |_| state.with_mut(|s| s.tab = Tab::Catalog),
                             span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "search" } }
                             span { class: "settings-row-copy", strong { "Browse models" } small { "See what each account offers" } }
-                            span { class: "settings-row-chevron", "›" }
+                            span { class: "settings-row-chevron", aria_hidden: "true", crate::features::settings_controls::SettingsChevronIcon {} }
                         }
                     }
                 }
@@ -567,7 +674,7 @@ pub(crate) fn PoolsModelsPanel(
             crate::primitives::motion::Presented { open: active && confirm().is_some(),
             if active { if let Some(request) = confirm() {
                 crate::features::dialogs::ConfirmSettingsActionDialog { title: "Retire this pool?", description: "Agents and chats that use this pool stop working until you choose another model.", action: "Retire pool",
-                    on_cancel: move |_| confirm.set(None), on_confirm: move |_| { confirm.set(None); retire(state, request.clone()); }
+                    on_cancel: move |_| confirm.set(None), on_confirm: move |_| { confirm.set(None); retire(app, state, request.clone()); }
                 }
             } }
             }

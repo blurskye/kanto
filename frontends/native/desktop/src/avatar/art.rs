@@ -6,7 +6,7 @@ use gpui::{point, App, Bounds, EntityId, Hsla, PathBuilder, Pixels, Point, Rende
 use kanto_frontend_shared::presentation::bot_face::{body, bot_face, eyes, ink, mix, Eye, Face};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// The face's viewBox is `3 3 94 94`; the raster reaches this far past it on every side, so
@@ -164,6 +164,10 @@ impl Key {
     fn upright(&self) -> bool {
         self.lean == UPRIGHT.map(|value| (value * 1000.).round() as i32)
     }
+    fn same_body(&self, other: &Self) -> bool {
+        self.look == other.look && self.felt == other.felt && self.pixels == other.pixels
+    }
+
     fn lean(&self) -> Lean {
         self.lean.map(|value| value as f32 / 1000.)
     }
@@ -174,31 +178,25 @@ struct Entry {
     used: Instant,
 }
 
-/// Rendered bodies. Upright faces stay until the cache is full; leaning ones, which only live
-/// while a pointer is over their row, leave after a moment unused. Each leaves the window's
-/// atlas with it.
+/// Rendered bodies. Inactive upright faces stay until the cache is full; inactive leans can
+/// also age out. Each leaves the atlas on eviction.
 #[derive(Default)]
 struct Cache {
     ready: HashMap<Key, Entry>,
-    pending: HashSet<Key>,
-    swept: Option<Instant>,
+    pending: HashMap<Key, HashSet<EntityId>>,
 }
 
 const UPRIGHT_KEPT: usize = 160;
-const LEANING_KEPT: Duration = Duration::from_secs(2);
+const LEANING_KEPT: usize = 32;
+const LEANING_AGE: Duration = Duration::from_secs(2);
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::default();
 }
 
-/// The body raster for `key` if it is ready. Otherwise it starts rendering in the background
-/// (once) and the view is drawn again when it lands; until then the caller shows what it has.
-pub(super) fn body_image(
-    key: &Key,
-    view: EntityId,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Arc<RenderImage>> {
+/// While a body is rendering, skip intermediate leaning poses. Repaint waiting views
+/// when it lands so each can request its current pose.
+pub(super) fn body_image(key: &Key, view: EntityId, cx: &mut App) -> Option<Arc<RenderImage>> {
     let now = Instant::now();
     let found = CACHE.with_borrow_mut(|cache| {
         cache.ready.get_mut(key).map(|entry| {
@@ -206,11 +204,19 @@ pub(super) fn body_image(
             entry.image.clone()
         })
     });
-    sweep(now, window);
     if found.is_some() {
         return found;
     }
-    let started = CACHE.with_borrow_mut(|cache| cache.pending.insert(key.clone()));
+    let started = CACHE.with_borrow_mut(|cache| {
+        if let Some((_, views)) = cache.pending.iter_mut().find(|(active, _)| {
+            *active == key || (!key.upright() && !active.upright() && active.same_body(key))
+        }) {
+            views.insert(view);
+            return false;
+        }
+        cache.pending.insert(key.clone(), HashSet::from([view]));
+        true
+    });
     if started {
         let svg = body_svg(&bot_face(&key.look), key.felt, key.pixels, key.lean());
         let key = key.clone();
@@ -219,56 +225,59 @@ pub(super) fn body_image(
             .spawn(async move { rasterize(svg.as_bytes()) });
         cx.spawn(async move |cx| {
             let image = raster.await;
-            CACHE.with_borrow_mut(|cache| {
-                cache.pending.remove(&key);
-                if let Some(image) = image {
-                    cache.ready.insert(
-                        key,
-                        Entry {
-                            image,
-                            used: Instant::now(),
-                        },
-                    );
+            cx.update(|cx| {
+                let now = Instant::now();
+                let views = CACHE.with_borrow_mut(|cache| {
+                    let views = cache.pending.remove(&key).unwrap_or_default();
+                    if let Some(image) = image {
+                        cache.ready.insert(key, Entry { image, used: now });
+                    }
+                    views
+                });
+                sweep(cx);
+                for view in views {
+                    cx.notify(view);
                 }
-            });
-            cx.update(|cx| cx.notify(view)).ok();
+            })
+            .ok();
         })
         .detach();
     }
-    None
+    // Use the latest finished lean while the current pose is still rendering.
+    if key.upright() {
+        return None;
+    }
+    CACHE.with_borrow(|cache| {
+        cache
+            .ready
+            .iter()
+            .filter(|(ready, _)| !ready.upright() && ready.same_body(key))
+            .max_by_key(|(_, entry)| entry.used)
+            .map(|(_, entry)| entry.image.clone())
+    })
 }
 
-fn sweep(now: Instant, window: &mut Window) {
+fn sweep(cx: &mut App) {
+    let now = Instant::now();
     let gone: Vec<Arc<RenderImage>> = CACHE.with_borrow_mut(|cache| {
-        if cache
-            .swept
-            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(1))
-        {
-            return Vec::new();
-        }
-        cache.swept = Some(now);
-        let mut gone: Vec<Key> = cache
-            .ready
-            .iter()
-            .filter(|(key, entry)| !key.upright() && now.duration_since(entry.used) > LEANING_KEPT)
-            .map(|(key, _)| key.clone())
-            .collect();
-        let mut upright: Vec<(&Key, Instant)> = cache
-            .ready
-            .iter()
-            .filter(|(key, _)| key.upright())
-            .map(|(key, entry)| (key, entry.used))
-            .collect();
-        if upright.len() > UPRIGHT_KEPT {
-            upright.sort_by_key(|(_, used)| *used);
-            let extra = upright.len() - UPRIGHT_KEPT;
-            gone.extend(
-                upright
-                    .into_iter()
-                    .take(extra)
-                    .filter(|(_, used)| now.duration_since(*used) > LEANING_KEPT)
-                    .map(|(key, _)| key.clone()),
-            );
+        let mut gone = Vec::new();
+        for (upright, limit) in [(true, UPRIGHT_KEPT), (false, LEANING_KEPT)] {
+            let mut recent = Vec::new();
+            for (key, entry) in &cache.ready {
+                if key.upright() != upright || Arc::strong_count(&entry.image) != 1 {
+                    continue;
+                }
+                if !upright && now.duration_since(entry.used) > LEANING_AGE {
+                    gone.push(key.clone());
+                } else {
+                    recent.push((key, entry.used));
+                }
+            }
+            let extra = recent.len().saturating_sub(limit);
+            if extra != 0 {
+                recent.sort_by_key(|(_, used)| *used);
+                gone.extend(recent.into_iter().take(extra).map(|(key, _)| key.clone()));
+            }
         }
         gone.iter()
             .filter_map(|key| cache.ready.remove(key))
@@ -276,7 +285,7 @@ fn sweep(now: Instant, window: &mut Window) {
             .collect()
     });
     for image in gone {
-        window.drop_image(image).ok();
+        cx.drop_image(image, None);
     }
 }
 
@@ -396,9 +405,8 @@ impl Pose {
 }
 
 /// Paint one face: its body raster and its eyes. `bounds` is the face box and `scale` the
-/// New look pop-in about its centre. `shown` is the raster this face last drew; while a new
-/// one renders (a lean, a size), that one stands in, and before any has landed only the eyes
-/// show.
+/// New look pop-in about its centre. While a new raster renders, `shown` can stand in if it
+/// is still cached; before any has landed only the eyes show.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_face(
     look: &str,
@@ -406,7 +414,7 @@ pub(super) fn paint_face(
     bounds: Bounds<Pixels>,
     scale: f32,
     pose: Pose,
-    shown: &mut Option<Arc<RenderImage>>,
+    shown: &mut Option<Weak<RenderImage>>,
     view: EntityId,
     window: &mut Window,
     cx: &mut App,
@@ -415,12 +423,17 @@ pub(super) fn paint_face(
     let scaled = Bounds::centered_at(bounds.center(), bounds.size.map(|side| side * scale));
     let pixels = raster_pixels(f32::from(bounds.size.width), window.scale_factor());
     let wanted = Key::new(look, felt, pixels, pose.lean);
-    if let Some(image) = body_image(&wanted, view, window, cx) {
-        *shown = Some(image);
-    } else if shown.is_none() && pose.lean != UPRIGHT {
-        *shown = body_image(&Key::new(look, felt, pixels, UPRIGHT), view, window, cx);
-    }
-    if let Some(image) = shown.clone() {
+    let image = body_image(&wanted, view, cx)
+        .or_else(|| shown.as_ref().and_then(Weak::upgrade))
+        .or_else(|| {
+            if pose.lean == UPRIGHT {
+                return None;
+            }
+            body_image(&Key::new(look, felt, pixels, UPRIGHT), view, cx)
+        });
+    *shown = image.as_ref().map(Arc::downgrade);
+    if let Some(image) = image {
+        super::keep_image_for_scene(&image, window, cx, sweep);
         window
             .paint_image(raster_bounds(scaled), Default::default(), image, 0, false)
             .ok();

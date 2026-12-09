@@ -9,8 +9,10 @@ use crate::models::AppState;
 pub(crate) use cache::save_authorized;
 use dioxus::prelude::*;
 pub(crate) use editors::MessageEditors;
-pub(crate) use state::{remember_access_intent, retained_access_intent, EditorOwner, Key, State};
-pub(crate) use tabs::ChatTabs;
+pub(crate) use state::{
+    forget_access_intent, remember_access_intent, retained_access_intent, EditorOwner, Key, State,
+};
+pub(crate) use tabs::{close_current_tab, move_current_tab, strip_len, ChatTabs};
 
 /// Above shell/layout/Settings so editors are not disposed by route changes.
 pub(crate) fn provide(app: Signal<AppState>) {
@@ -76,24 +78,31 @@ pub(crate) fn select(mut app: Signal<AppState>, owner: EditorOwner) {
     }
 }
 
-pub(crate) fn close(mut app: Signal<AppState>, owner: EditorOwner) {
+pub(crate) fn close(mut app: Signal<AppState>, owner: EditorOwner) -> bool {
     prepare(app);
     let blocker = state::blocker(&app.peek());
     if let Some(error) = blocker {
-        app.write().chat.submission_notice = Some(error.into());
-        return;
+        crate::features::notice::show(app, error);
+        return false;
     }
     if active_owner(&app.peek()) == Some(owner) {
         freeze_live(app);
     }
     let result = app.with_mut(|state| state::close(state, owner));
-    if result.as_ref().is_ok_and(|next| next.is_some()) {
-        crate::primitives::focus::current().invalidate();
-    }
     match result {
-        Ok(Some(chat)) if chat > 0 => crate::features::conversations::reload_selected_chat(app),
-        Ok(_) => {}
-        Err(error) => app.write().chat.submission_notice = Some(error.into()),
+        Ok(state::Close::Switched(chat)) => {
+            crate::primitives::focus::current().invalidate();
+            if chat > 0 {
+                crate::features::conversations::reload_selected_chat(app);
+            }
+            true
+        }
+        Ok(state::Close::Closed) => true,
+        Ok(state::Close::Unchanged) => false,
+        Err(error) => {
+            crate::features::notice::show(app, error);
+            false
+        }
     }
 }
 

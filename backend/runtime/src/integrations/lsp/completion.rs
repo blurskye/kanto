@@ -1,14 +1,19 @@
 //! Decode protocol insertion semantics on the backend, never by guessing from
 //! dollar characters in frontend source. Unsupported items remain inspectable.
 use super::{
-    positions::Encoding,
+    positions::{wire_index, Encoding, Lines},
     session::{optional_string, string},
 };
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::projects::language::{CompletionItem, TextEdit};
 use serde_json::Value;
 
-pub(super) fn item(encoding: Encoding, text: &str, value: &Value) -> Result<CompletionItem> {
+pub(super) fn item(
+    encoding: Encoding,
+    lines: &Lines<'_>,
+    offset: u32,
+    value: &Value,
+) -> Result<CompletionItem> {
     let label = string(value, "label")?;
     let detail = optional_string(value, "detail")?;
     let format = integer(value, "insertTextFormat")?;
@@ -33,25 +38,32 @@ pub(super) fn item(encoding: Encoding, text: &str, value: &Value) -> Result<Comp
             .get("textEdit")
             .is_some_and(|edit| edit.get("insert").is_some() || edit.get("replace").is_some())
     {
-        let reason = "Unavailable: completion requires unsupported snippets, commands, indentation or additional edits.";
-        return Ok(CompletionItem {
+        return Ok(read_only(
             label,
-            detail: Some(
-                detail.map_or_else(|| reason.into(), |detail| format!("{detail}\n{reason}")),
-            ),
-            insert_text: None,
-            edit: None,
-        });
+            detail,
+            "Unavailable: completion requires unsupported snippets, commands, indentation or additional edits.",
+        ));
     }
-    let edit = value
-        .get("textEdit")
-        .map(|edit| {
-            Ok::<_, anyhow::Error>(TextEdit {
-                range: encoding.range(text, &edit["range"])?,
-                text: string(edit, "newText")?,
-            })
+    let edit = if let Some(edit) = value.get("textEdit") {
+        let wire = &edit["range"];
+        let range = lines.range(encoding, wire)?;
+        if wire_index(&wire["start"], "line")? != wire_index(&wire["end"], "line")?
+            || offset < range.start
+            || offset > range.end
+        {
+            return Ok(read_only(
+                label,
+                detail,
+                "Unavailable: completion edit must be on one line and include the cursor.",
+            ));
+        }
+        Some(TextEdit {
+            range,
+            text: string(edit, "newText")?,
         })
-        .transpose()?;
+    } else {
+        None
+    };
     // LSP's explicit default: absent insertText uses label. Dollar characters
     // in PlainText are literal source, not a request to expand a snippet.
     let insert_text = Some(optional_string(value, "insertText")?.unwrap_or_else(|| label.clone()));
@@ -62,6 +74,16 @@ pub(super) fn item(encoding: Encoding, text: &str, value: &Value) -> Result<Comp
         edit,
     })
 }
+
+fn read_only(label: String, detail: Option<String>, reason: &str) -> CompletionItem {
+    CompletionItem {
+        label,
+        detail: Some(detail.map_or_else(|| reason.into(), |detail| format!("{detail}\n{reason}"))),
+        insert_text: None,
+        edit: None,
+    }
+}
+
 fn integer(value: &Value, key: &str) -> Result<u64> {
     match value.get(key) {
         None => Ok(1),
@@ -78,10 +100,10 @@ mod tests {
     #[test]
     fn plain_text_and_label_defaults_preserve_literal_template_source() {
         for text in ["console", "${name}", "$0", "é🙂"] {
-            let value = item(Encoding::Utf16, "", &json!({"label":text})).unwrap();
+            let value = item(Encoding::Utf16, &Lines::new(""), 0, &json!({"label":text})).unwrap();
             assert_eq!(value.insert_text.as_deref(), Some(text));
         }
-        let value = item(Encoding::Utf16, "é", &json!({"label":"template", "insertTextFormat":1,
+        let value = item(Encoding::Utf16, &Lines::new("é"), 2, &json!({"label":"template", "insertTextFormat":1,
             "additionalTextEdits":[], "textEdit":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"${name}"}})).unwrap();
         assert_eq!(value.edit.unwrap().text, "${name}");
     }
@@ -99,7 +121,7 @@ mod tests {
             for (key, data) in extra.as_object().unwrap() {
                 value[key] = data.clone();
             }
-            let decoded = item(Encoding::Utf16, "", &value).unwrap();
+            let decoded = item(Encoding::Utf16, &Lines::new(""), 0, &value).unwrap();
             assert_eq!(decoded.label, "kept label");
             assert!(decoded
                 .detail
@@ -110,7 +132,8 @@ mod tests {
         for bad in [json!("2"), json!(null), json!(99)] {
             assert!(item(
                 Encoding::Utf16,
-                "",
+                &Lines::new(""),
+                0,
                 &json!({"label":"x","insertTextFormat":bad})
             )
             .is_err());

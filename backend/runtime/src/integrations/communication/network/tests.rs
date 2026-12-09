@@ -34,22 +34,19 @@ async fn retained_settings_connector_stop_denies_last_http_and_socket_boundary()
         .create_initial_admin("owner", "owner", "unused fixture hash", 1)
         .await
         .unwrap();
-    let custody =
-        crate::credentials::CredentialCustody::open(&root, store.provider_operations.clone())
-            .unwrap();
+    let resources = crate::resources::RuntimeResources::from_store(store.clone(), &root).unwrap();
+    let custody = resources.credentials.clone();
     let owner = SettingsConnectorHttp::new(NetworkSettings::new(store.database.clone(), custody));
     let now = super::super::now().unwrap();
     let session = store.identity().issue_session("owner", now).await.unwrap();
-    let principal = store
-        .identity()
-        .authenticate(&session.token, now)
-        .await
-        .unwrap()
-        .unwrap();
+    let caller =
+        crate::identity::caller::AuthenticatedCaller::from_session(resources, session.token)
+            .await
+            .unwrap();
     owner
         .settings
         .save(
-            &principal,
+            &caller,
             kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                 expected_revision: 0,
                 configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -58,7 +55,6 @@ async fn retained_settings_connector_stop_denies_last_http_and_socket_boundary()
                     overrides: vec![],
                 },
             },
-            now,
         )
         .await
         .unwrap();
@@ -72,13 +68,50 @@ async fn retained_settings_connector_stop_denies_last_http_and_socket_boundary()
         .await
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let request = capture
-        .post(format!("http://{}", listener.local_addr().unwrap()))
-        .bearer_auth("fixture-secret");
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let request = || capture.post(url.as_str()).bearer_auth("fixture-secret");
+    let headers = reqwest::header::HeaderMap::from_iter([(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_static("Bearer fixture-secret"),
+    )]);
+    assert_eq!(
+        capture.websocket_headers(headers.clone()).await.unwrap()[reqwest::header::AUTHORIZATION],
+        "Bearer fixture-secret"
+    );
+    let mut peer = tokio::task::JoinSet::new();
+    peer.spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (head, _) = super::super::tests::read_http_request(&mut socket)
+            .await
+            .unwrap();
+        assert!(head.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("authorization")
+                    && value.trim() == "Bearer fixture-secret"
+            })
+        }));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        listener
+    });
+    assert_eq!(
+        request().send().await.unwrap().status(),
+        reqwest::StatusCode::OK
+    );
+    let listener = peer.join_next().await.unwrap().unwrap();
+    let retained = request();
     lifecycle.request_stop();
-    let error = request.send().await.unwrap_err().to_string();
-    assert!(!error.contains("fixture-secret"));
-    assert!(capture.websocket_headers(Default::default()).await.is_err());
+    let error = retained.send().await.unwrap_err().to_string();
+    assert_eq!(error, "Fixture lifecycle stopped; no dispatch.");
+    let error = capture
+        .websocket_headers(headers)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, "Fixture lifecycle stopped; no dispatch.");
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(30), listener.accept())
             .await
@@ -116,6 +149,176 @@ async fn runtime_fixture() -> (ConnectorRuntime, db::ConnectionRecord, std::path
     tx.commit().await.unwrap();
     (runtime, record, root)
 }
+#[tokio::test]
+async fn telegram_denial_survives_edits_only_for_the_same_bot() {
+    check_telegram_edit(false).await;
+    check_telegram_edit(true).await;
+}
+
+async fn check_telegram_edit(replace_bot: bool) {
+    use crate::integrations::communication::inbound::VerifiedMessage;
+    use kanto_contracts::connectors::{CredentialCheck, SwitchConnector};
+
+    let (runtime, record, root) = runtime_fixture().await;
+    let guard = CurrentConnector::capture(&runtime, &record, Some(1), None, None)
+        .await
+        .unwrap();
+    let mut draft = record.definition.draft.clone();
+    let bot = draft.bot_id.clone();
+    let message = VerifiedMessage {
+        event_id: "5".into(),
+        sender_id: "43".into(),
+        destination: draft.access.destinations[0].clone(),
+        text: "fixture".into(),
+        mentioned: true,
+    };
+    runtime
+        .receive(&guard, Some(message.clone()), r#"{"offset":6}"#)
+        .await
+        .unwrap();
+
+    // No offset was sent back to Telegram before editing broadened access.
+    draft.access.sender_ids.push(message.sender_id.clone());
+    let id = &record.definition.id;
+    let mut tx = runtime.database.write_transaction().await.unwrap();
+    db::save(
+        &mut tx,
+        "owner",
+        id,
+        Some(1),
+        &draft,
+        &record.credentials,
+        2,
+    )
+    .await
+    .unwrap();
+    let identity = if replace_bot {
+        "replacement".to_owned()
+    } else {
+        record.identity.unwrap()
+    };
+    db::checked(
+        &mut tx,
+        "owner",
+        id,
+        2,
+        &CredentialCheck {
+            connection_id: id.clone(),
+            revision: 2,
+            identity: identity.clone(),
+            checked_at: 2,
+            scopes: vec![],
+            explanation: "fixture metadata".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let binding = db::switch(
+        &mut tx,
+        "owner",
+        &SwitchConnector {
+            bot_id: bot,
+            expected_binding_revision: 2,
+            expected_connection_id: None,
+            connection_id: Some(id.clone()),
+            expected_connection_revision: Some(2),
+        },
+        2,
+    )
+    .await
+    .unwrap();
+    let current = db::get(&mut tx, "owner", id).await.unwrap().unwrap();
+    let cursor: serde_json::Value = serde_json::from_str(&current.cursor).unwrap();
+    assert_eq!(cursor["offset"].as_i64(), (!replace_bot).then_some(6));
+    tx.commit().await.unwrap();
+
+    let guard = CurrentConnector::capture(&runtime, &current, Some(binding.revision), None, None)
+        .await
+        .unwrap();
+    let mut fresh = message.clone();
+    fresh.event_id = "6".into();
+    runtime
+        .receive(&guard, Some(message), r#"{"offset":6}"#)
+        .await
+        .unwrap();
+    runtime
+        .receive(&guard, Some(fresh), r#"{"offset":7}"#)
+        .await
+        .unwrap();
+    // Dispatch only exposes one pending delivery per conversation at a time.
+    // Inspect both received rows here; the test is about admission and deduplication.
+    let payloads: Vec<String> = sqlx::query_scalar(
+        "select payload from connector_inbound where connection_id=$1 and state='received'",
+    )
+    .bind(id)
+    .fetch_all(runtime.database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    let mut events = payloads
+        .iter()
+        .map(|payload| {
+            let payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+            payload["message"]["event_id"].as_str().unwrap().to_owned()
+        })
+        .collect::<Vec<_>>();
+    events.sort();
+    let mut expected = vec![format!("{identity}:6")];
+    if replace_bot {
+        expected.insert(0, format!("{identity}:5"));
+    }
+    assert_eq!(events, expected);
+}
+
+#[tokio::test]
+async fn corrupt_received_row_does_not_stop_admission_pass() {
+    let (runtime, _, root) = runtime_fixture().await;
+    let database = &runtime.database;
+    db::delegation::tests::event(database, "valid").await;
+    let mut tx = database.write_transaction().await.unwrap();
+    db::receive(
+        &mut tx,
+        "bad",
+        "connection",
+        1,
+        1,
+        "bad-platform-event",
+        "another-conversation",
+        "42",
+        "{",
+        true,
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    runtime.admit_pending().await.unwrap();
+    // The fixture does not install work admission. Both rows must have been
+    // processed and blocked, not left received or claimed.
+    assert!(db::pending_inbound(database, "").await.unwrap().is_empty());
+    let activity = db::activity(
+        database,
+        "owner",
+        &kanto_contracts::connectors::ConnectorActivityRequest {
+            id: "connection".into(),
+            after: 0,
+            limit: 100,
+        },
+    )
+    .await
+    .unwrap();
+    let blocked: Vec<_> = activity
+        .items
+        .iter()
+        .filter(|item| item.kind == "blocked")
+        .collect();
+    assert_eq!(blocked.len(), 2);
+    assert!(blocked
+        .iter()
+        .any(|item| item.explanation == "Saved message data is invalid; no work was started."));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn actual_binding_guard_rejects_owner_aba_after_capture_without_dial_or_frame() {
     let (runtime, record, root) = runtime_fixture().await;

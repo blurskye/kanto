@@ -71,29 +71,35 @@ pub fn row_status(facts: &StatusFacts) -> RowStatus {
     }
 }
 
-/// Collect facts for this chat, including its bot ask for use on a bot row.
-pub fn facts_from(feed: &AttentionFeed, chat: &StoredChatSummary, running: bool) -> StatusFacts {
-    let mut facts = StatusFacts {
-        working: running,
-        limited: chat.limited,
-        done_unseen: matches!(
-            (chat.seen_through, chat.last_message_id),
-            (Some(seen), Some(last)) if last > seen
-        ),
-        ..StatusFacts::default()
-    };
-    for row in &feed.rows {
-        if row.chat_id != Some(chat.id) || row.seen {
-            continue;
-        }
-        match &row.kind {
-            AttentionKind::BotAsk { .. } => facts.bot_ask = true,
-            AttentionKind::Question { .. } => facts.question = true,
-            AttentionKind::FailedRun { .. } => facts.failed_unseen = true,
+impl StatusFacts {
+    pub fn add_attention(&mut self, kind: &AttentionKind) {
+        match kind {
+            AttentionKind::BotAsk { .. } => self.bot_ask = true,
+            AttentionKind::Question { .. } => self.question = true,
+            AttentionKind::FailedRun { .. } => self.failed_unseen = true,
             _ => {}
         }
     }
-    facts
+
+    pub fn with_chat(mut self, chat: &StoredChatSummary, running: bool) -> Self {
+        self.working = running;
+        self.limited = chat.limited;
+        self.done_unseen = chat
+            .last_message_id
+            .is_some_and(|last| chat.seen_through.is_none_or(|seen| last > seen));
+        self
+    }
+}
+
+/// Collect facts for this chat, including its bot ask for use on a bot row.
+pub fn facts_from(feed: &AttentionFeed, chat: &StoredChatSummary, running: bool) -> StatusFacts {
+    let mut facts = StatusFacts::default();
+    for row in &feed.rows {
+        if row.chat_id == Some(chat.id) && !row.seen {
+            facts.add_attention(&row.kind);
+        }
+    }
+    facts.with_chat(chat, running)
 }
 
 pub const STATUS_SETTLE_MS: u64 = 5_000;

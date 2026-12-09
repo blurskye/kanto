@@ -9,10 +9,11 @@ async fn captured_instruction_reference_rechecks_without_substituting_current_te
     let principal = fixture.caller.principal().clone();
     let owner =
         crate::extensions::settings::ExtensionSettings::new(fixture.fixture.database.clone());
+    let caller = fixture.caller.clone();
     let original = "日本\r\n👩‍💻\n\n";
     let installed = owner
         .install(
-            &principal,
+            &caller,
             InstallExtension {
                 expected_revision: None,
                 bundle: ExtensionBundle::Instructions {
@@ -27,11 +28,12 @@ async fn captured_instruction_reference_rechecks_without_substituting_current_te
         .unwrap();
     let granted = owner
         .configure(
-            &principal,
+            &caller,
             ConfigureExtension {
                 reference: installed.reference,
+                policy_revision: installed.policy_revision,
                 enabled: true,
-                granted_tools: vec![],
+                allowed_tools: vec![],
                 instructions_granted: true,
             },
         )
@@ -63,11 +65,12 @@ async fn captured_instruction_reference_rechecks_without_substituting_current_te
     );
     let disabled = owner
         .configure(
-            &principal,
+            &caller,
             ConfigureExtension {
                 reference: granted.reference,
+                policy_revision: granted.policy_revision,
                 enabled: false,
-                granted_tools: vec![],
+                allowed_tools: vec![],
                 instructions_granted: true,
             },
         )
@@ -75,11 +78,12 @@ async fn captured_instruction_reference_rechecks_without_substituting_current_te
         .unwrap();
     owner
         .configure(
-            &principal,
+            &caller,
             ConfigureExtension {
                 reference: disabled.reference,
+                policy_revision: disabled.policy_revision,
                 enabled: true,
-                granted_tools: vec![],
+                allowed_tools: vec![],
                 instructions_granted: true,
             },
         )
@@ -137,9 +141,10 @@ async fn exact_frozen_registry_binding_executes_wasm_then_revocation_denies_with
     };
     let owner =
         crate::extensions::settings::ExtensionSettings::new(fixture.fixture.database.clone());
+    let caller = fixture.caller.clone();
     let installed = owner
         .install(
-            &principal,
+            &caller,
             InstallExtension {
                 expected_revision: None,
                 bundle: ExtensionBundle::Wasm {
@@ -155,11 +160,12 @@ async fn exact_frozen_registry_binding_executes_wasm_then_revocation_denies_with
         .unwrap();
     let granted = owner
         .configure(
-            &principal,
+            &caller,
             ConfigureExtension {
                 reference: installed.reference,
+                policy_revision: installed.policy_revision,
                 enabled: true,
-                granted_tools: vec!["echo".into()],
+                allowed_tools: vec!["echo".into()],
                 instructions_granted: false,
             },
         )
@@ -168,7 +174,10 @@ async fn exact_frozen_registry_binding_executes_wasm_then_revocation_denies_with
     fixture
         .accept("installed-run", AccessScope::FullAccess)
         .await;
-    assert_eq!(fixture.request.tool_policy_revision, Some(0));
+    assert_eq!(
+        fixture.request.tool_policy_revision,
+        Some(granted.policy_revision)
+    );
     let mut definitions = crate::tools::registry::builtin_tools().to_vec();
     crate::tools::registry::append_installed(&fixture.request, &mut definitions).unwrap();
     let binding = fixture.request.installed_tools[0].clone();
@@ -201,11 +210,12 @@ async fn exact_frozen_registry_binding_executes_wasm_then_revocation_denies_with
     );
     owner
         .configure(
-            &principal,
+            &caller,
             ConfigureExtension {
                 reference: granted.reference,
+                policy_revision: granted.policy_revision,
                 enabled: false,
-                granted_tools: vec![],
+                allowed_tools: vec![],
                 instructions_granted: false,
             },
         )
@@ -283,7 +293,7 @@ mod script_effect_fixture;
 
 #[tokio::test]
 async fn exec_saved_rules_deny_before_starting_a_worker() {
-    for (enabled, choice) in [(false, RuleChoice::Allow), (true, RuleChoice::Block)] {
+    for (enabled, choice) in [(false, ToolApproval::Default), (true, ToolApproval::Off)] {
         let mut fixture = TestProject::unaccepted().await;
         let mut config = crate::configuration::service::load(
             &fixture.fixture.database,
@@ -291,16 +301,19 @@ async fn exec_saved_rules_deny_before_starting_a_worker() {
         )
         .await
         .unwrap();
-        config.preferences.codemode = kanto_contracts::configuration::Codemode::Only;
+        config.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Only);
         crate::configuration::service::save_verified(&fixture.resources, &fixture.caller, config)
             .await
             .unwrap();
         let mut saved = rule("exec");
-        saved.enabled = enabled;
-        saved.rule = choice;
+        saved.set_approval(choice);
+        if !enabled {
+            saved.set_on(false);
+        }
         crate::policy::settings::ToolPolicies::new(fixture.fixture.database.clone())
             .save(
-                fixture.caller.principal(),
+                &fixture.caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
@@ -366,99 +379,147 @@ async fn exec_saved_rules_deny_before_starting_a_worker() {
 /// gets no `tool_search`. A script must still search the whole catalog.
 #[tokio::test]
 async fn exec_search_works_when_every_tool_is_already_direct() {
-    let mut fixture = TestProject::unaccepted().await;
-    let mut config =
-        crate::configuration::service::load(&fixture.fixture.database, fixture.caller.principal())
-            .await
-            .unwrap();
-    config.preferences.codemode = kanto_contracts::configuration::Codemode::Only;
-    let agent_id = config.agents[0].id.clone();
-    crate::configuration::service::save_verified(&fixture.resources, &fixture.caller, config)
+    use kanto_contracts::configuration::Codemode;
+
+    for mode in [Codemode::On, Codemode::Only] {
+        // The source project must be outside the runtime's private data.
+        let source = test_support::TestDirectory::new();
+        let mut fixture =
+            TestProject::unaccepted_at(Fixture::sqlite().await, source.join("project")).await;
+        let mut config = crate::configuration::service::load(
+            &fixture.fixture.database,
+            fixture.caller.principal(),
+        )
         .await
         .unwrap();
-    let bot = crate::bots::create(
-        &fixture.fixture.database,
-        fixture.caller.principal(),
-        &kanto_contracts::bots::NewBot {
-            name: "Search fixture".into(),
-            agent_id,
-            provider: "custom".into(),
-            model: "fixture".into(),
-            thinking_variant: "Default".into(),
-            ask_first: vec![],
-            projects: kanto_contracts::bots::BotProjects::All { copy: false },
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    // A thread keeps the bot it was given: bind the chat first, so admission resolves
-    // the same identity the stored run carries.
-    crate::bots::set_chat_bot(
-        &fixture.fixture.database,
-        fixture.caller.principal(),
-        fixture.intent.chat_id,
-        &bot.id,
-    )
-    .await
-    .unwrap();
-    fixture
-        .accept("script-search", AccessScope::FullAccess)
-        .await;
-    let tools = crate::tools::registry::declared_tools(
-        &fixture.fixture.database,
-        &fixture.credentials,
-        &fixture.handles.provider_operations,
-        &fixture.request,
-    )
-    .await
-    .unwrap();
-    assert!(
-        !tools.direct.iter().any(|tool| tool.name == "tool_search"),
-        "the model's own list does not change"
-    );
-    let call = ToolCall {
-        id: "outer".into(),
-        name: "exec".into(),
-        arguments: json!({"code":"await tools.search('grep')"}),
-    };
-    let budget = std::sync::atomic::AtomicUsize::new(0);
-    script_effect_fixture::scope(
-        &fixture.resources,
-        &fixture.caller,
-        &fixture.request,
-        &fixture.run,
-        async {
-            let result = crate::tools::codemode::execute(
-                &fixture.fixture.database,
-                &fixture.fixture.root,
-                &fixture.credential_store,
-                &fixture.credentials,
-                &fixture.handles,
-                &fixture.request,
-                fixture.request.chat_id(),
-                &fixture.run,
-                0,
-                &call,
-                &budget,
-                crate::tools::registry::builtin_tools(),
-            )
+        config.preferences.model_rules.all.codemode = Some(mode);
+        let agent_id = config.agents[0].id.clone();
+        crate::configuration::service::save_verified(&fixture.resources, &fixture.caller, config)
+            .await
+            .unwrap();
+        let bot = crate::bots::create(
+            &fixture.fixture.database,
+            fixture.caller.principal(),
+            &kanto_contracts::bots::NewBot {
+                name: "Search fixture".into(),
+                agent_id,
+                provider: "custom".into(),
+                model: "fixture".into(),
+                thinking_variant: "Default".into(),
+                ask_first: vec![],
+                tag: None,
+                browser: false,
+                projects: kanto_contracts::bots::BotProjects {
+                    any_project: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // A thread keeps the bot it was given: bind the chat first, so admission resolves
+        // the same identity the stored run carries.
+        crate::bots::set_chat_bot(
+            &fixture.fixture.database,
+            fixture.caller.principal(),
+            fixture.intent.chat_id,
+            &bot.id,
+        )
+        .await
+        .unwrap();
+        fixture
+            .accept("script-search", AccessScope::FullAccess)
             .await;
-            assert!(result.ok, "{}", result.output);
-            assert!(result.output.contains("file.grep"), "{}", result.output);
-            Ok(())
-        },
-    )
-    .await
-    .unwrap();
+        assert_eq!(fixture.request.bot_id(), Some(bot.id.as_str()));
+        assert_eq!(
+            fixture.request.project_directory_id(),
+            Some(fixture.id.as_str())
+        );
+
+        // Queued acceptance doesn't run startup, which provisions the copy
+        // before dispatch reopens it. Use that same access-checked path here.
+        Box::pin(crate::bots::grants::frozen_directory(
+            &fixture.fixture.database,
+            &fixture.resources.data_dir,
+            fixture.caller.principal().user_id(),
+            &fixture.request,
+            &fixture.id,
+        ))
+        .await
+        .expect("first FullAccess run must provision the bot's project copy");
+        let copy =
+            crate::bots::grants::copy_path(&fixture.resources.data_dir, &bot.id, &fixture.id);
+        assert_eq!(
+            std::fs::read_to_string(copy.join("file")).unwrap(),
+            fixture.bytes()
+        );
+
+        let tools = crate::tools::registry::declared_tools(
+            &fixture.fixture.database,
+            &fixture.credentials,
+            &fixture.handles.provider_operations,
+            &fixture.request,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !tools.direct.iter().any(|tool| tool.name == "tool_search"),
+            "the model's own list does not change"
+        );
+        assert!(tools.deferred.is_empty());
+        assert!(tools.direct.iter().any(|tool| tool.name == "grep"));
+        assert_eq!(crate::tools::codemode::scripting(&fixture.request), mode);
+        let declared = crate::tools::codemode::expose(&fixture.request, mode, tools.direct);
+        assert!(!declared.iter().any(|tool| tool.name == "tool_search"));
+        #[cfg(target_os = "linux")]
+        let code = "[await tools.search('grep'), await tools.search('command_output')]";
+        #[cfg(not(target_os = "linux"))]
+        let code = "await tools.search('grep')";
+        let call = ToolCall {
+            id: "outer".into(),
+            name: "exec".into(),
+            arguments: json!({"code": code}),
+        };
+        let budget = std::sync::atomic::AtomicUsize::new(0);
+        script_effect_fixture::scope(
+            &fixture.resources,
+            &fixture.caller,
+            &fixture.request,
+            &fixture.run,
+            async {
+                let result = crate::tools::codemode::execute(
+                    &fixture.fixture.database,
+                    &fixture.fixture.root,
+                    &fixture.credential_store,
+                    &fixture.credentials,
+                    &fixture.handles,
+                    &fixture.request,
+                    fixture.request.chat_id(),
+                    &fixture.run,
+                    0,
+                    &call,
+                    &budget,
+                    &declared,
+                )
+                .await;
+                assert!(result.ok, "{}", result.output);
+                assert!(result.output.contains("file.grep"), "{}", result.output);
+                #[cfg(target_os = "linux")]
+                assert!(result.output.contains("shell.status"), "{}", result.output);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
 }
 
 fn rule(name: &str) -> ToolRule {
     ToolRule {
         tool: name.into(),
-        enabled: true,
-        granted: true,
-        rule: RuleChoice::Allow,
+        approval: ToolApproval::Default,
+        previous_approval: None,
         projects: None,
         paths: None,
         programs: None,
@@ -480,12 +541,11 @@ async fn saved_permission_aba_after_real_lease_wait_denies_both_dispatchers_with
         let task = fixture.dispatch(direct, None);
         reached(&probe).await;
         let owner = crate::policy::settings::ToolPolicies::new(fixture.fixture.database.clone());
-        let principal = fixture.caller.principal();
         let mut denied = rule("file_patch");
-        denied.enabled = false;
+        denied.set_on(false);
         let first = owner
             .save(
-                &principal,
+                &fixture.caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
@@ -498,7 +558,7 @@ async fn saved_permission_aba_after_real_lease_wait_denies_both_dispatchers_with
             .unwrap();
         owner
             .save(
-                &principal,
+                &fixture.caller,
                 SaveToolPolicy {
                     expected_revision: first.revision,
                     policy: ToolPolicy {
@@ -527,14 +587,13 @@ async fn saved_permission_aba_after_real_lease_wait_denies_both_dispatchers_with
 async fn admitted_path_rule_is_applied_to_actual_native_read_and_edit_targets() {
     let mut fixture = TestProject::unaccepted().await;
     let owner = crate::policy::settings::ToolPolicies::new(fixture.fixture.database.clone());
-    let principal = fixture.caller.principal().clone();
     let mut read = rule("file_read");
     read.paths = Some(vec!["allowed".into()]);
     let mut write = rule("file_patch");
     write.paths = Some(vec!["allowed".into()]);
     let view = owner
         .save(
-            &principal,
+            &fixture.caller,
             SaveToolPolicy {
                 expected_revision: 0,
                 policy: ToolPolicy {
@@ -576,6 +635,7 @@ async fn admitted_path_rule_is_applied_to_actual_native_read_and_edit_targets() 
                         "policy-run",
                         0,
                         &call,
+                        &[],
                         crate::tools::web_fetch::public_only,
                     )
                     .await,

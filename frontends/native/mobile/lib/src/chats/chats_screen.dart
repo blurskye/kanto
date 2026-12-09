@@ -4,22 +4,25 @@ import 'package:flutter/material.dart';
 
 import '../bridge.dart';
 import '../chat/chat_screen.dart';
-import '../chat/composer_choices.dart';
 import '../chat/pending_sends.dart';
 import '../chat/top_bar.dart';
 import '../color_tokens.dart';
 import '../dashboard/dashboard_screen.dart';
 import '../pairing/pairing_screen.dart';
+import '../phone_banner.dart';
+import '../phone_motion.dart';
 import '../rust/api.dart' as api;
 import '../settings/machine_details.dart';
 import '../settings/settings_form_dialog.dart';
 import '../settings/notification_delivery.dart';
 import '../settings/phone_preferences.dart';
+import '../settings/phone_settings_shell.dart' show PhoneSettingsRoute;
+import '../settings/projects_page.dart' show ProjectDetailPage;
+import '../settings/quota_usage_page.dart' show QuotaUsagePage;
 import '../settings/settings_screen.dart';
-import '../settings/schedules_page.dart';
+import '../settings/scheduled_page.dart';
 import '../sidebar/drawer_shell.dart';
 import '../sidebar/sidebar.dart';
-import '../sidebar/sidebar_parts.dart' show drawerRow;
 import '../sidebar/bot_page.dart';
 import '../sidebar/chat_options.dart';
 import '../sidebar/name_dialog.dart';
@@ -33,10 +36,12 @@ class ChatsScreen extends StatefulWidget {
     super.key,
     required this.bridge,
     required this.pendingSends,
+    this.initialMachines,
   });
 
   final KantoBridge bridge;
   final PendingSends pendingSends;
+  final List<api.MachineSummary>? initialMachines;
 
   @override
   State<ChatsScreen> createState() => _ChatsScreenState();
@@ -45,12 +50,17 @@ class ChatsScreen extends StatefulWidget {
 /// The chat on the card, with the runtime it belongs to.
 typedef _Current = ({String machineId, int id, String title});
 
-enum _Read { machines, chats, bots, previews, attention }
+enum _Read { machines, chats, remembered, bots, previews, attention }
 
 class _ChatsScreenState extends State<ChatsScreen> {
   List<api.MachineSummary> _machines = const [];
-  String? _machineId;
+  final _activeMachine = ValueNotifier<String?>(null);
+  String? get _machineId => _activeMachine.value;
   List<api.ProjectGroup> _groups = const [];
+  String? _nextChats;
+  int? _chatsRevision;
+  Object? _loadingMore;
+  Object? _choosingStartChat;
   List<api.BotInfo> _bots = const [];
   List<api.LatestWords> _latest = const [];
   api.AttentionFeed? _attention;
@@ -65,33 +75,47 @@ class _ChatsScreenState extends State<ChatsScreen> {
   final _readRetries = <_Read, Timer>{};
   Timer? _reload;
   int _machineEpoch = 0;
-  final Map<(String, int), String> _chatBots = {};
-  String? _actionFeedback;
-  Timer? _toastTimer;
-  (String, String)? _projectDraft;
+  final _creatingChats = <String>{};
+  bool _openCreatedChat = false;
+
+  /// The chat whose browser opens with it, from a takeover's Open.
+  ({String machineId, int chatId})? _openBrowser;
+  final _projectDrafts = <String, String>{};
   bool _drawerOpen = false;
+  bool _drawerHasPage = false;
+  var _sidebarKey = GlobalKey<SidebarState>();
   _Current? _current;
-  final Map<(String, int), ComposerChoices> _composerChoices = {};
+  api.RememberedChatSummary? _remembered;
 
   /// Never repeat an automatic create whose result may have been lost.
   final _startedFor = <String>{};
   bool _started = false;
+  bool _machinesLoaded = false;
   bool _startupRouteOpen = true;
   bool _restoreLastChat = true;
+
+  void _rememberSelection() {
+    final chat = _current;
+    if (chat != null) {
+      PhonePreferencesScope.maybeOf(context)?.rememberChat(
+        chat.machineId,
+        chat.id,
+      );
+    }
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (_started) return;
     _started = true;
-    final preferences = PhonePreferencesScope.maybeOf(context);
-    _start(preferences: preferences);
+    _start();
   }
 
   @override
   void dispose() {
     _reload?.cancel();
-    _toastTimer?.cancel();
+    _activeMachine.dispose();
     for (final retry in _readRetries.values) {
       retry.cancel();
     }
@@ -126,7 +150,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
         // The count shows at once; the rows behind the faces follow.
         setState(() {
           final rows = _attention?.rows ?? const <api.AttentionRow>[];
-          _attention = api.AttentionFeed(rows: rows, count: count);
+          _attention = api.AttentionFeed(
+            rows: rows,
+            count: count,
+          );
         });
         _reloadSoon();
       case api.MachineUpdate_RunChanged(
@@ -140,10 +167,8 @@ class _ChatsScreenState extends State<ChatsScreen> {
           'running',
           'cancelling',
         }.contains(status);
-        final known = _groups.any(
-          (group) => group.chats.any((chat) => chat.id == chatId),
-        );
-        if (going != (_running[chatId] == runId)) {
+        final changed = going != (_running[chatId] == runId);
+        if (changed) {
           setState(() {
             if (going) {
               _running[chatId] = runId;
@@ -152,10 +177,12 @@ class _ChatsScreenState extends State<ChatsScreen> {
             }
           });
         }
-        if (!known || !going) _reloadSoon();
+        final readingChats = _invalidateChatRead();
+        if (changed || !going || readingChats) _reloadSoon();
       case api.MachineUpdate_RunSettled(:final runId):
         if (!current) break;
         setState(() => _running.removeWhere((_, run) => run == runId));
+        _invalidateChatRead();
         _reloadSoon();
       case api.MachineUpdate_DataChanged(
         machineId: final source,
@@ -165,6 +192,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
             source == machineId &&
             (domain == api.PhoneChangeDomain.all ||
                 domain == api.PhoneChangeDomain.sidebar)) {
+          _refreshRemembered(machineId);
           _reloadSoon();
         }
       case api.MachineUpdate_WorkersChanged():
@@ -175,37 +203,59 @@ class _ChatsScreenState extends State<ChatsScreen> {
     }
   }
 
+  bool _invalidateChatRead() {
+    _readRetries.remove(_Read.chats)?.cancel();
+    final continuation = _loadingMore;
+    _loadingMore = null;
+    return _readTokens.remove(_Read.chats) != null || continuation != null;
+  }
+
   /// A burst of pushes loads the lists once.
   void _reloadSoon() {
     _reload?.cancel();
     _reload = Timer(const Duration(milliseconds: 300), _load);
   }
 
-  void _start({String? select, PhonePreferences? preferences}) {
+  void _start({String? select}) {
     final epoch = _machineEpoch;
-    _read(_Read.machines, widget.bridge.pairedMachines, (machines) {
-      setState(() => _machines = machines);
+    void apply(List<api.MachineSummary> machines) {
+      if (!mounted) return;
+      final firstLoad = !_machinesLoaded;
+      setState(() {
+        _machines = machines;
+        _machinesLoaded = true;
+      });
       _watchMachines();
-      final id =
-          (epoch == _machineEpoch ? select : null) ??
-          _machineId ??
-          _defaultMachine(machines)?.id;
-      if (select != null) {
-        if (id != null) _selectMachine(id);
-      } else {
-        unawaited(_openStartup(id, preferences));
+      bool paired(String? id) => machines.any((machine) => machine.id == id);
+      if (select != null && epoch == _machineEpoch && paired(select)) {
+        _startupRouteOpen = false;
+        _selectMachine(select);
+      } else if (firstLoad) {
+        unawaited(_openStartup());
+      } else if (_machineId != null && !paired(_machineId)) {
+        _startupRouteOpen = false;
+        _selectMachine(null);
       }
-    });
+    }
+
+    final initialMachines = widget.initialMachines;
+    if (select == null && initialMachines != null) {
+      scheduleMicrotask(() => apply(initialMachines));
+    } else {
+      _read(_Read.machines, (_) => widget.bridge.pairedMachines(), apply);
+    }
   }
 
-  Future<void> _openStartup(String? id, PhonePreferences? preferences) async {
+  Future<void> _openStartup() async {
+    final preferences = PhonePreferencesScope.read(context);
     if (preferences != null && !preferences.loaded) await preferences.load();
-    if (!mounted) return;
+    if (!mounted || !_startupRouteOpen) return;
+    final id = _defaultMachine(_machines)?.id;
     final destination =
         preferences?.value?.startupDestination ??
         api.PhoneStartupDestination.lastChat;
     if (id != null && _machineId == null) {
-      setState(() => _machineId = id);
+      setState(() => _activeMachine.value = id);
       switch (destination) {
         case api.PhoneStartupDestination.lastChat:
           break;
@@ -222,7 +272,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
     _load();
   }
 
-  void _read<T>(_Read kind, Future<T> Function() load, void Function(T) apply) {
+  void _read<T>(
+    _Read kind,
+    Future<T> Function(bool Function() current) load,
+    void Function(T) apply,
+  ) {
     final token = Object();
     final epoch = _machineEpoch;
     _readTokens[kind] = token;
@@ -232,9 +286,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
         _readTokens[kind] == token &&
         (kind == _Read.machines || epoch == _machineEpoch);
     Future<void> attempt(int delay) async {
+      if (!current()) return;
       late final T value;
       try {
-        value = await load();
+        value = await load(current);
       } catch (_) {
         if (current()) {
           _readRetries[kind] = Timer(Duration(milliseconds: delay), () {
@@ -244,7 +299,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
         }
         return;
       }
-      if (current()) apply(value);
+      if (current()) {
+        _readTokens.remove(kind);
+        apply(value);
+      }
     }
 
     unawaited(attempt(500));
@@ -270,53 +328,170 @@ class _ChatsScreenState extends State<ChatsScreen> {
   void _load() {
     final machineId = _machineId;
     if (machineId == null) return;
-    _read(_Read.chats, () => widget.bridge.listChats(machineId), (groups) {
+    _loadingMore = null;
+    final count = _chatCount(_groups);
+    _read(_Read.chats, (current) => _refreshChats(machineId, current, count), (page) {
       setState(() {
-        _groups = groups;
-        _running
-          ..clear()
-          ..addAll({
-            for (final group in groups)
-              for (final chat in group.chats)
-                if (chat.runningRunId != null) chat.id: chat.runningRunId!,
-          });
+        _groups = page.groups;
+        _nextChats = page.next;
+        _chatsRevision = page.revision;
+        _running.clear();
+        _recordRunning(page.groups);
       });
-      if (_current == null && !_startupRouteOpen) {
-        final remembered = _restoreLastChat
-            ? PhonePreferencesScope.maybeOf(context)?.value?.lastChats
-            : null;
-        _restoreLastChat = false;
-        _chooseStartChat(machineId, remembered);
-      }
+      _readPreviews(machineId);
+      _openListedChat(machineId);
     });
-    _read(_Read.bots, () => widget.bridge.listBots(machineId), (bots) {
+    _read(_Read.bots, (_) => widget.bridge.listBots(machineId), (bots) {
       setState(() => _bots = bots);
     });
-    _read(_Read.previews, () => widget.bridge.latestWords(machineId), (latest) {
-      setState(() => _latest = latest);
-    });
-    _read(_Read.attention, () => widget.bridge.attentionList(machineId), (
-      feed,
-    ) {
+    _read(_Read.attention, (_) => widget.bridge.attentionList(machineId), (feed) {
       setState(() => _attention = feed);
     });
   }
 
-  /// The authorized list validates the remembered chat on the selected machine.
-  void _chooseStartChat(
+  static int _chatCount(List<api.ProjectGroup> groups) =>
+      groups.fold(0, (total, group) => total + group.chats.length);
+
+  Future<api.ChatSidebar> _refreshChats(
     String machineId,
-    List<api.RememberedChat>? remembered,
+    bool Function() current,
+    int count,
+  ) async {
+    var page = await widget.bridge.chatSidebar(machineId);
+    var groups = page.groups;
+    // A refresh reloads only the extent already visible to the user.
+    while (current() && _chatCount(groups) < count && page.next != null) {
+      final next = await widget.bridge.chatSidebar(machineId, after: page.next);
+      if (!current()) break;
+      if (next.revision != page.revision || next.next == page.next ||
+          (_chatCount(next.groups) == 0 && next.next != null)) {
+        throw StateError('Chat list changed.');
+      }
+      groups = _appendChats(groups, next.groups);
+      page = next;
+    }
+    return api.ChatSidebar(revision: page.revision, groups: groups, next: page.next);
+  }
+
+  static List<api.ProjectGroup> _appendChats(
+    List<api.ProjectGroup> previous,
+    List<api.ProjectGroup> next,
   ) {
-    final chats = [for (final group in _groups) ...group.chats];
-    for (final reference in remembered ?? const <api.RememberedChat>[]) {
-      if (reference.machineId != machineId) continue;
-      for (final chat in chats) {
-        if (chat.id == reference.chatId) {
-          _open(chat);
-          return;
-        }
+    final seen = {
+      for (final group in previous)
+        for (final chat in group.chats) chat.id,
+    };
+    final groups = {for (final group in previous) group.projectId: group};
+    for (final group in next) {
+      if (group.chats.any((chat) => !seen.add(chat.id))) {
+        throw StateError('Chat list contains duplicate rows.');
+      }
+      groups[group.projectId] = api.ProjectGroup(
+        projectId: group.projectId,
+        title: group.title,
+        chats: [...?groups[group.projectId]?.chats, ...group.chats],
+      );
+    }
+    return groups.values.toList();
+  }
+
+  void _recordRunning(List<api.ProjectGroup> groups) {
+    for (final group in groups) {
+      for (final chat in group.chats) {
+        final run = chat.runningRunId;
+        if (run != null) _running[chat.id] = run;
       }
     }
+  }
+
+  void _readPreviews(String machineId) {
+    final groupChats = [
+      for (final group in _groups)
+        for (final chat in group.chats)
+          if (chat.botIds.length > 1) chat.id,
+    ];
+    _read(_Read.previews, (_) => widget.bridge.latestWords(machineId, groupChats), (latest) {
+      setState(() => _latest = latest);
+    });
+  }
+
+  Future<void> _loadMore() async {
+    final machineId = _machineId;
+    final after = _nextChats;
+    if (machineId == null || after == null || _loadingMore != null ||
+        _readTokens.containsKey(_Read.chats)) {
+      return;
+    }
+    final token = Object();
+    _loadingMore = token;
+    bool current() => mounted && _loadingMore == token && _machineId == machineId;
+    try {
+      final page = await widget.bridge.chatSidebar(machineId, after: after);
+      if (!current()) return;
+      if (page.revision != _chatsRevision || page.next == after ||
+          (_chatCount(page.groups) == 0 && page.next != null)) {
+        throw StateError('Chat list changed.');
+      }
+      final groups = _appendChats(_groups, page.groups);
+      setState(() {
+        _groups = groups;
+        _nextChats = page.next;
+        _recordRunning(page.groups);
+      });
+      _readPreviews(machineId);
+    } catch (_) {
+      if (current()) _load();
+    } finally {
+      if (_loadingMore == token) _loadingMore = null;
+    }
+  }
+
+  void _openListedChat(String machineId) {
+    if (_current != null || _startupRouteOpen ||
+        _creatingChats.contains(machineId) || _choosingStartChat != null) {
+      return;
+    }
+    final remembered = _restoreLastChat
+        ? PhonePreferencesScope.maybeOf(context)?.value?.lastChats
+        : null;
+    _restoreLastChat = false;
+    final token = Object();
+    _choosingStartChat = token;
+    unawaited(_chooseListedChat(machineId, remembered, token).whenComplete(() {
+      if (_choosingStartChat == token) _choosingStartChat = null;
+    }));
+  }
+
+  Future<void> _chooseListedChat(
+    String machineId, List<api.RememberedChat>? remembered, Object token,
+  ) async {
+    bool current() => mounted && _choosingStartChat == token &&
+        _machineId == machineId && _current == null &&
+        !_startupRouteOpen && !_creatingChats.contains(machineId);
+    for (final reference in remembered ?? const <api.RememberedChat>[]) {
+      if (reference.machineId != machineId) continue;
+      for (final group in _groups) {
+        for (final chat in group.chats) {
+          if (chat.id == reference.chatId) {
+            _open(chat);
+            return;
+          }
+        }
+      }
+      // Resolve one authorized chat by ID without scanning the remaining pages.
+      try {
+        final remembered = await widget.bridge.rememberedChat(machineId, reference.chatId);
+        if (!current()) return;
+        if (remembered != null) {
+          _open(remembered.chat, remembered: remembered);
+          return;
+        }
+      } catch (_) {
+        if (!current()) return;
+      }
+    }
+    if (!current()) return;
+    final chats = _groups.expand((group) => group.chats);
     if (chats.isEmpty) {
       if (_startedFor.add(machineId)) unawaited(_newChat(null, startup: true));
       return;
@@ -325,79 +500,136 @@ class _ChatsScreenState extends State<ChatsScreen> {
     setState(() {
       _current = (machineId: machineId, id: newest.id, title: newest.title);
     });
+    _rememberSelection();
   }
 
-  void _selectMachine(String machineId, {_Current? chat}) {
+  void _refreshRemembered(String machineId) {
+    final previous = _remembered;
+    final selection = _current;
+    if (previous == null || selection == null ||
+        selection.machineId != machineId || selection.id != previous.chat.id) {
+      return;
+    }
+    bool sameSelection() => identical(_remembered, previous) &&
+        _current?.machineId == machineId && _current?.id == selection.id;
+    _read(_Read.remembered, (_) async {
+      if (!sameSelection()) return null;
+      return widget.bridge.rememberedChat(machineId, selection.id);
+    }, (updated) {
+      if (!sameSelection()) return;
+      setState(() {
+        _remembered = updated;
+        if (updated != null) {
+          _current = (machineId: machineId, id: selection.id, title: updated.chat.title);
+        }
+      });
+    });
+  }
+
+  void _selectMachine(String? machineId, {_Current? chat}) {
     if (_machineId == machineId) return;
-    _clearToast();
     _machineEpoch++;
+    _choosingStartChat = null;
+    _loadingMore = null;
+    _nextChats = null;
+    _chatsRevision = null;
+    _openCreatedChat = false;
     _restoreLastChat = false;
     _reload?.cancel();
     setState(() {
-      _machineId = machineId;
+      _activeMachine.value = machineId;
+      _drawerHasPage = false;
+      _sidebarKey = GlobalKey<SidebarState>();
       _groups = const [];
       _bots = const [];
       _latest = const [];
       _attention = null;
       _running.clear();
       _current = chat;
+      _remembered = null;
     });
+    _rememberSelection();
     _load();
   }
 
-  void _clearToast() {
-    _toastTimer?.cancel();
-    if (_actionFeedback != null) setState(() => _actionFeedback = null);
-  }
-
-  void _toast(String message) {
-    _toastTimer?.cancel();
-    setState(() => _actionFeedback = message);
-    _toastTimer = Timer(const Duration(seconds: 4), _clearToast);
-  }
-
-  void _open(api.ChatSummary chat) {
+  void _open(api.ChatSummary chat, {api.RememberedChatSummary? remembered}) {
     final machineId = _machineId;
     if (machineId == null) return;
-    _clearToast();
     _restoreLastChat = false;
+    _openCreatedChat = false;
     setState(() {
       _current = (machineId: machineId, id: chat.id, title: chat.title);
-      if (chat.botIds.length == 1) _chatBots[(machineId, chat.id)] = chat.botIds.single;
+      _remembered = remembered;
       _drawerOpen = false;
     });
+    _rememberSelection();
   }
 
   Future<void> _newChat(int? projectId, {bool startup = false}) async {
     final machineId = _machineId;
-    if (machineId == null) return;
+    if (machineId == null || _creatingChats.contains(machineId)) return;
     final epoch = _machineEpoch;
-    if (!startup) _clearToast();
-    final int id;
-    try {
-      id = await widget.bridge.createChat(machineId, projectId);
-    } catch (_) {
-      if (!startup && mounted && epoch == _machineEpoch) {
-        _toast("Couldn't create the chat. Try again.");
-      }
-      return;
-    }
-    _startedFor.remove(machineId);
-    if (!mounted || epoch != _machineEpoch) return;
-    if (startup && _current != null) return;
     setState(() {
-      _current = (machineId: machineId, id: id, title: 'New chat');
-      _drawerOpen = false;
+      _creatingChats.add(machineId);
+      _openCreatedChat = true;
     });
-    if (!_startupRouteOpen) _load();
+    bool canOpen() => mounted && epoch == _machineEpoch && _openCreatedChat;
+    var failed = false;
+    try {
+      if (!startup &&
+          projectId == null &&
+          _current == null &&
+          _startedFor.contains(machineId)) {
+        // A lost create reply may still have left a chat on the machine.
+        final page = await widget.bridge.chatSidebar(machineId);
+        if (!canOpen()) return;
+        final chats = page.groups.expand((group) => group.chats);
+        if (chats.isNotEmpty) {
+          _open(chats.reduce((a, b) => a.id > b.id ? a : b));
+          _load();
+          return;
+        }
+      }
+      final id = await widget.bridge.createChat(machineId, projectId);
+      _startedFor.remove(machineId);
+      if (!mounted || machineId != _machineId) return;
+      if (canOpen()) {
+        _open(
+          api.ChatSummary(
+            id: id,
+            title: 'New chat',
+            botIds: const [],
+            unread: 0,
+          ),
+        );
+      }
+      if (!_startupRouteOpen) _load();
+    } catch (_) {
+      failed = true;
+      if (!startup && canOpen()) {
+        showPhoneBanner(context, "Couldn't create the chat.");
+      }
+    } finally {
+      _creatingChats.remove(machineId);
+      if (mounted && machineId == _machineId) {
+        setState(() {});
+        if (failed && startup && _current == null && !_startupRouteOpen) {
+          if (_groups.any((group) => group.chats.isNotEmpty)) {
+            _openListedChat(machineId);
+          } else if (!_readTokens.containsKey(_Read.chats)) {
+            _load();
+          }
+        }
+      }
+    }
   }
 
   Future<void> _pairAnother() async {
     final machine = await Navigator.of(context).push<api.MachineSummary>(
       MaterialPageRoute<api.MachineSummary>(
-        builder: (_) => PairingScreen(
+        builder: (pairing) => PairingScreen(
           bridge: widget.bridge,
-          onPaired: (machine) => Navigator.of(context).pop(machine),
+          onPaired: (machine) => Navigator.of(pairing).pop(machine),
         ),
       ),
     );
@@ -487,13 +719,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
   }
 
   void _openDrawer() {
-    _clearToast();
     setState(() => _drawerOpen = true);
     _load();
   }
 
   void _closeDrawer() {
-    _clearToast();
     setState(() => _drawerOpen = false);
   }
 
@@ -503,16 +733,25 @@ class _ChatsScreenState extends State<ChatsScreen> {
       context,
       bridge: widget.bridge,
       machines: _machines,
+      pendingSends: widget.pendingSends,
       markAsk: markAsk,
     );
     if (chat == null || !mounted) return;
+    _openBrowser = chat.browser
+        ? (machineId: chat.machineId, chatId: chat.chatId)
+        : null;
     final current = (
       machineId: chat.machineId,
       id: chat.chatId,
       title: chat.title,
     );
     if (chat.machineId == _machineId) {
-      setState(() => _current = current);
+      _openCreatedChat = false;
+      setState(() {
+        _current = current;
+        _remembered = null;
+      });
+      _rememberSelection();
       _load();
     } else {
       _selectMachine(chat.machineId, chat: current);
@@ -523,29 +762,28 @@ class _ChatsScreenState extends State<ChatsScreen> {
     final machineId = _machineId;
     if (machineId == null) return;
     final epoch = _machineEpoch;
-    _clearToast();
-    final draft = _projectDraft;
+    final draft = _projectDrafts[machineId];
     final title = await showDialog<String>(
       context: context,
       builder: (_) => NameDialog(
         title: 'Create project',
         action: 'Create',
-        initial: draft != null && draft.$1 == machineId ? draft.$2 : '',
+        initial: draft ?? '',
       ),
     );
     if (title == null || !mounted || epoch != _machineEpoch) return;
+    _projectDrafts[machineId] = title;
+    hidePhoneBanner(context);
     try {
       await widget.bridge.createProject(machineId, title);
     } catch (_) {
       if (mounted && epoch == _machineEpoch) {
-        _projectDraft = (machineId, title);
-        _toast("Couldn't save the project.");
+        showPhoneBanner(context, "Couldn't save the project.");
       }
       return;
     }
-    if (!mounted || epoch != _machineEpoch) return;
-    _projectDraft = null;
-    _load();
+    if (_projectDrafts[machineId] == title) _projectDrafts.remove(machineId);
+    if (mounted && epoch == _machineEpoch) _load();
   }
 
   Future<void> _botPage([api.BotInfo? bot]) async {
@@ -556,6 +794,8 @@ class _ChatsScreenState extends State<ChatsScreen> {
       bridge: widget.bridge,
       machineId: machineId,
       bot: bot,
+      onOpenChat: (chat) => _leaveSettings(() => _open(chat)),
+      onOpenSchedules: () => _leaveSettings(_openScheduled),
     );
     if (mounted && machineId == _machineId) _load();
   }
@@ -564,19 +804,24 @@ class _ChatsScreenState extends State<ChatsScreen> {
     final machineId = _machineId;
     if (machineId == null) return;
     final epoch = _machineEpoch;
-    _clearToast();
     final int chatId;
     try {
-      chatId = await widget.bridge.createChat(machineId, null);
-      await widget.bridge.addChatBot(machineId, chatId, bot.id);
+      chatId = await widget.bridge.createChatWithBot(machineId, bot.id);
     } catch (_) {
       if (mounted && epoch == _machineEpoch) {
-        _toast("Couldn't open the chat. Try again.");
+        showPhoneBanner(context, "Couldn't open the chat.");
       }
       return;
     }
     if (!mounted || epoch != _machineEpoch) return;
-    _open(api.ChatSummary(id: chatId, title: 'New chat', botIds: [bot.id]));
+    _open(
+      api.ChatSummary(
+        id: chatId,
+        title: 'New chat',
+        botIds: [bot.id],
+        unread: 0,
+      ),
+    );
     _load();
   }
 
@@ -588,45 +833,31 @@ class _ChatsScreenState extends State<ChatsScreen> {
       return;
     }
     final epoch = _machineEpoch;
-    _clearToast();
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Remove ${bot.name}?'),
-        content: const Text('Its chats stay. It stops answering.'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Remove'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted || epoch != _machineEpoch) return;
     try {
-      await widget.bridge.deleteBot(machineId, bot.id);
+      final deleted = await confirmDeleteBot(
+        context,
+        bridge: widget.bridge,
+        machineId: machineId,
+        bot: bot,
+      );
+      if (!deleted) return;
     } catch (_) {
       if (mounted && epoch == _machineEpoch) {
-        _toast("Couldn't remove the bot. Try again.");
+        showPhoneBanner(context, "Couldn't delete the bot.");
       }
       return;
     }
     if (mounted && epoch == _machineEpoch) _load();
   }
 
-  Future<void> _chatChoice(api.ChatSummary chat, ChatChoice choice) async {
+  Future<void> _chatChoice(
+    api.ChatSummary chat,
+    int? projectId,
+    ChatChoice choice,
+    int epoch,
+  ) async {
     final machineId = _machineId;
-    if (machineId == null) return;
-    int? projectId;
-    for (final group in _groups) {
-      if (group.chats.any((item) => item.id == chat.id)) {
-        projectId = group.projectId;
-      }
-    }
+    if (machineId == null || epoch != _machineEpoch) return;
     final title = await applyChatChoice(
       context,
       choice: choice,
@@ -635,8 +866,8 @@ class _ChatsScreenState extends State<ChatsScreen> {
       chat: chat,
       projectId: projectId,
     );
-    if (!mounted || machineId != _machineId || title == null) return;
-    if (_current?.id == chat.id) {
+    if (!mounted || epoch != _machineEpoch || title == null) return;
+    if (choice is! MoveChat && _current?.id == chat.id) {
       setState(
         () => _current = title.isEmpty
             ? null
@@ -651,8 +882,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
     unawaited(
       Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
-          builder: (_) =>
-              SchedulesPage(bridge: widget.bridge, machineId: _machineId),
+          builder: (_) => ScheduledPage(
+            bridge: widget.bridge,
+            machineId: _machineId,
+            pendingSends: widget.pendingSends,
+          ),
         ),
       ),
     );
@@ -660,94 +894,179 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
   String? _projectTitle(int chatId) {
     for (final group in _groups) {
-      if (group.projectId != null &&
-          group.chats.any((chat) => chat.id == chatId)) {
-        return group.title;
+      if (group.chats.any((chat) => chat.id == chatId)) {
+        return group.projectId == null ? null : group.title;
       }
     }
-    return null;
+    final remembered = _remembered;
+    final projectId = remembered?.projectId;
+    if (remembered?.chat.id != chatId || projectId == null) return null;
+    return _groups.where((group) => group.projectId == projectId).firstOrNull?.title;
   }
 
-  void _openSettings() {
+  Future<void> _openSettings() async {
     _closeDrawer();
     unawaited(
       Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
-          builder: (_) =>
-              SettingsScreen(bridge: widget.bridge, machineId: _machineId),
+          builder: (_) => ValueListenableBuilder<String?>(
+            valueListenable: _activeMachine,
+            builder: (_, machineId, _) => SettingsScreen(
+              bridge: widget.bridge,
+              machineId: machineId,
+              onMachinesChanged: _refreshMachines,
+              onOpenChat: (chat) => _leaveSettings(() => _open(chat)),
+              onOpenSchedules: () => _leaveSettings(_openScheduled),
+            ),
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    _read(_Read.machines, (_) => widget.bridge.pairedMachines(), (machines) {
+      setState(() => _machines = machines);
+      _watchMachines();
+    });
+  }
+
+  /// Usage for the machine in use, from the drawer's footer.
+  void _openUsage() {
+    _closeDrawer();
+    unawaited(
+      Navigator.of(context).push<void>(
+        PhoneSettingsRoute<void>(
+          reducedMotion: phoneReducedMotion(context),
+          builder: (_) => ValueListenableBuilder<String?>(
+            valueListenable: _activeMachine,
+            builder: (_, machineId, _) =>
+                QuotaUsagePage(bridge: widget.bridge, machineId: machineId),
+          ),
         ),
       ),
     );
   }
 
+  /// A project's settings, from its sidebar page's Edit project.
+  Future<void> _editProject(int projectId) async {
+    final machineId = _machineId;
+    if (machineId == null) return;
+    final epoch = _machineEpoch;
+    _closeDrawer();
+    final api.ProjectChoice? project;
+    try {
+      final projects = await widget.bridge.projects(machineId);
+      project = projects
+          .where((choice) => choice.projectId == projectId)
+          .firstOrNull;
+    } catch (_) {
+      if (mounted && epoch == _machineEpoch) {
+        showPhoneBanner(context, "Couldn't open the project.");
+      }
+      return;
+    }
+    if (project == null || !mounted || epoch != _machineEpoch) return;
+    final choice = project;
+    await Navigator.of(context).push<void>(
+      PhoneSettingsRoute<void>(
+        reducedMotion: phoneReducedMotion(context),
+        builder: (_) => ProjectDetailPage(
+          bridge: widget.bridge,
+          machineId: machineId,
+          project: choice,
+          onOpenChat: (chat) => _leaveSettings(() => _open(chat)),
+          onOpenSchedules: () => _leaveSettings(_openScheduled),
+        ),
+      ),
+    );
+    if (mounted && epoch == _machineEpoch) _load();
+  }
+
+  /// Closes settings, then opens what a settings page asked for.
+  void _leaveSettings(VoidCallback then) {
+    final own = ModalRoute.of(context);
+    if (!mounted || own == null) return;
+    Navigator.of(context).popUntil((route) => route == own);
+    then();
+  }
+
+  void _refreshMachines() {
+    if (mounted) _start();
+  }
+
   @override
   Widget build(BuildContext context) {
-    final message = _actionFeedback;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        _buildDrawer(),
-        if (message != null)
-          Positioned(
-            bottom:
-                MediaQuery.paddingOf(context).bottom +
-                (_drawerOpen ? drawerRow + 14.4 : 0) +
-                18,
-            left: 16,
-            right: 16,
-            child: PhoneActionToast(message: message),
-          ),
-      ],
-    );
+    if (_machinesLoaded && _machines.isEmpty) {
+      return PairingScreen(
+        bridge: widget.bridge,
+        onPaired: (machine) => _start(select: machine.id),
+      );
+    }
+    return _buildDrawer();
   }
 
   Widget _buildDrawer() {
     final machine = _machine;
     final current = _current;
-    return PopScope(
-      canPop: !_drawerOpen,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _drawerOpen) _closeDrawer();
+    final remembered = _remembered?.chat;
+    final summary = _groups
+        .expand((group) => group.chats)
+        .where((chat) => chat.id == current?.id)
+        .firstOrNull ?? (remembered?.id == current?.id ? remembered : null);
+    final botIds = summary?.botIds;
+    final botId = botIds?.length == 1 ? botIds!.single : null;
+    final canCreate = machine != null && !_creatingChats.contains(machine.id);
+    final VoidCallback? newChat = canCreate
+        ? () => unawaited(_newChat(null))
+        : null;
+    final epoch = _machineEpoch;
+    return DrawerShell(
+      open: _drawerOpen,
+      fullWidth: _drawerHasPage,
+      onBack: () => _sidebarKey.currentState?.back() ?? false,
+      onClose: _closeDrawer,
+      onSettled: (open) {
+        setState(() => _drawerOpen = open);
+        if (open) _load();
       },
-      child: DrawerShell(
-        open: _drawerOpen,
-        onClose: _closeDrawer,
-        onSettled: (open) {
-          _clearToast();
-          setState(() => _drawerOpen = open);
-          if (open) _load();
-        },
-        drawer: Sidebar(
-          key: ValueKey(_machineId),
-          groups: _groups,
-          bots: _bots,
-          latest: _latest,
-          attention: _attention,
-          running: _running.keys.toSet(),
-          currentChatId: current?.id,
-          currentBotId: current == null
-              ? null
-              : _chatBots[(current.machineId, current.id)],
-          machineLabel: machine?.label,
-          onScheduled: _openScheduled,
-          onNewBotChat: (bot) => unawaited(_newBotChat(bot)),
-          onNewBot: () => unawaited(_botPage()),
-          onBotChoice: (bot, choice) => unawaited(_botChoice(bot, choice)),
-          onChatChoice: (chat, choice) => unawaited(_chatChoice(chat, choice)),
-          onCreateProject: () => unawaited(_createProject()),
-          onOpenChat: _open,
-          onNewChat: machine == null ? null : () => unawaited(_newChat(null)),
-          onNewProjectChat: (projectId) => unawaited(_newChat(projectId)),
-          onMachine: () => unawaited(_showRuntimes()),
-          onSettings: _openSettings,
-          onDashboard: () => unawaited(_openDashboard()),
-        ),
-        card: (progress) => _card(progress, current),
+      drawer: Sidebar(
+        key: _sidebarKey,
+        onPageChanged: (hasPage) => setState(() => _drawerHasPage = hasPage),
+        groups: _groups,
+        onMoreChats: _nextChats == null ? null : () => unawaited(_loadMore()),
+        bots: _bots,
+        latest: _latest,
+        attention: _attention,
+        running: _running.keys.toSet(),
+        currentChatId: current?.id,
+        currentBotId: botId,
+        machineLabel: machine?.label,
+        onScheduled: _openScheduled,
+        onNewBotChat: (bot) => unawaited(_newBotChat(bot)),
+        onNewBot: () => unawaited(_botPage()),
+        onBotChoice: (bot, choice) => unawaited(_botChoice(bot, choice)),
+        onChatChoice: (chat, projectId, choice) =>
+            unawaited(_chatChoice(chat, projectId, choice, epoch)),
+        onCreateProject: () => unawaited(_createProject()),
+        onEditProject: (projectId) => unawaited(_editProject(projectId)),
+        onOpenChat: _open,
+        onNewChat: newChat,
+        onNewProjectChat: canCreate ? (projectId) => unawaited(_newChat(projectId)) : null,
+        onMachine: () => unawaited(_showRuntimes()),
+        onSettings: _openSettings,
+        onDashboard: () => unawaited(_openDashboard()),
+        onUsage: _openUsage,
       ),
+      card: (progress) => _card(progress, current, summary, botId, newChat),
     );
   }
 
-  Widget _card(double progress, _Current? current) {
+  Widget _card(
+    double progress,
+    _Current? current,
+    api.ChatSummary? summary,
+    String? botId,
+    VoidCallback? newChat,
+  ) {
     if (current == null) {
       // The drawer still opens while no chat is selected.
       return Scaffold(
@@ -759,10 +1078,18 @@ class _ChatsScreenState extends State<ChatsScreen> {
               child: PhoneTopBar(
                 title: 'Kanto',
                 onMenu: _openDrawer,
-                onNewChat: null,
                 onWorkspace: null,
               ),
             ),
+            if (newChat != null && _startedFor.contains(_machineId))
+              Expanded(
+                child: Center(
+                  child: TextButton(
+                    onPressed: newChat,
+                    child: const Text('New chat'),
+                  ),
+                ),
+              ),
           ],
         ),
       );
@@ -773,12 +1100,13 @@ class _ChatsScreenState extends State<ChatsScreen> {
       machineId: current.machineId,
       chatId: current.id,
       title: current.title,
-      openingChat: _groups
-          .expand((group) => group.chats)
-          .where((chat) => chat.id == current.id)
-          .firstOrNull,
+      openingChat: summary,
+      machineLabel: _machines
+          .where((machine) => machine.id == current.machineId)
+          .firstOrNull
+          ?.label,
       projectTitle: _projectTitle(current.id),
-      botId: _chatBots[(current.machineId, current.id)],
+      botId: botId,
       onBotAsk: (id) => unawaited(
         _openDashboard(markAsk: (machineId: current.machineId, askId: id)),
       ),
@@ -787,13 +1115,16 @@ class _ChatsScreenState extends State<ChatsScreen> {
         _load();
       },
       pendingSends: widget.pendingSends,
-      composerChoices: _composerChoices.putIfAbsent((
-        current.machineId,
-        current.id,
-      ), ComposerChoices.new),
+      bots: _bots,
+      onOpenBot: (bot) => unawaited(_botPage(bot)),
+      onOpenChat: (chat) => _open(chat.chat, remembered: chat),
+      onProjectChanged: _load,
+      openBrowser:
+          _openBrowser == (machineId: current.machineId, chatId: current.id),
+      onBrowserOpened: () => _openBrowser = null,
       onMenu: _openDrawer,
-      onNewChat: () => unawaited(_newChat(null)),
       contentOpacity: 1 - 0.5 * progress,
+      transcriptVisible: !_drawerOpen && progress == 0,
     );
   }
 }

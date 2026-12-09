@@ -14,43 +14,6 @@ const DESKTOP: &str = ".kanto-app[data-phone=false]";
 pub(super) const MOTION: &str = include_str!("motion.css");
 const REDUCED: &str = "*,*::before,*::after{scroll-behavior:auto!important;animation:none!important;transition:none!important}.composer-stage-motion{will-change:auto!important}.thinking-shimmer{color:var(--kanto-text-secondary)!important;background:none!important}.phone-address-progress::after{width:100%!important;opacity:.5}";
 
-/// The canvas color a palette paints the exposed root with. Read from the same
-/// CSS the app ships so the boot script and the palette cannot drift.
-fn canvas_color(css: &str) -> &str {
-    css.split("--kanto-canvas:")
-        .nth(1)
-        .and_then(|rest| rest.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("#181818")
-}
-
-/// The canvas hex the palette resolves to, so the native chrome can match it.
-pub(crate) fn canvas_hex(dark: bool) -> &'static str {
-    canvas_color(if dark { DARK } else { LIGHT })
-}
-
-/// A palette variable's value, for the colours the native chrome mirrors.
-fn var_color<'a>(css: &'a str, name: &str) -> &'a str {
-    css.split(&format!("{name}:"))
-        .nth(1)
-        .and_then(|rest| rest.split(';').next())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("#181818")
-}
-
-/// The surface behind the panes: the sidebar colour while the drawer is open
-/// (the strip the lifted card is inset from), the canvas otherwise.
-pub(crate) fn shell_hex(dark: bool, lifted: bool) -> &'static str {
-    let css = if dark { DARK } else { LIGHT };
-    if lifted {
-        var_color(css, "--kanto-sidebar")
-    } else {
-        canvas_color(css)
-    }
-}
-
 fn policy_css(value: DeviceAppearance, system: SystemAppearance) -> String {
     let light = if value.dark(system) { "" } else { LIGHT };
     let scheme = if value.dark(system) { "dark" } else { "light" };
@@ -74,9 +37,9 @@ fn policy_css(value: DeviceAppearance, system: SystemAppearance) -> String {
             "@media(prefers-reduced-motion:reduce){{{REDUCED}}}"
         ));
     }
+    css.push_str(".bg-kanto-diff-add.text-kanto-success{color:var(--kanto-diff-add-fg,var(--kanto-success))}.bg-kanto-diff-remove.text-kanto-danger{color:var(--kanto-diff-remove-fg,var(--kanto-danger))}");
     css.push_str(&layout_css(value));
     css.push_str(&code_css(value));
-    css.push_str(".settings-chat-backdrop{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;pointer-events:none}@media(max-width:760px){.settings-chat-backdrop{display:none}}");
     css
 }
 
@@ -154,24 +117,16 @@ fn desktop_tint(value: DeviceAppearance, dark: bool) -> String {
 }
 
 fn palette_tint(value: DeviceAppearance, dark: bool) -> (u16, f64) {
-    use super::model::Palette;
-    let palette = if dark {
+    if dark {
         value.theme_dark
     } else {
         value.theme_light
-    };
-    match palette {
-        Palette::Kanto => (0, 0.0),
-        Palette::Ocean => (235, 0.025),
-        Palette::Grove => (160, 0.02),
-        Palette::Ember => (45, 0.02),
-        Palette::Iris => (295, 0.025),
-        Palette::Rose => (355, 0.025),
     }
+    .tint()
 }
 
 fn palette_css(value: DeviceAppearance, dark: bool) -> String {
-    use super::model::{DiffColors, Palette};
+    use super::model::Palette;
     let palette = if dark {
         value.theme_dark
     } else {
@@ -219,29 +174,16 @@ fn palette_css(value: DeviceAppearance, dark: bool) -> String {
             css.push_str(&format!("--kanto-{name}:oklch({lightness} {tint} {hue});"));
         }
     }
-    if palette != Palette::Kanto || value.accent.is_some() {
-        let accent = value
-            .accent
-            .map(|v| format!("#{v:06x}"))
-            .unwrap_or_else(|| palette.accent(dark).into());
+    if palette != Palette::Kanto {
+        let accent = palette.accent(dark);
         css.push_str(&format!("--kanto-accent:{accent};--kanto-link:{accent};--kanto-accent-soft:color-mix(in srgb,{accent} 15%,transparent);"));
-    }
-    let diff = match (value.diff_colors, dark) {
-        (DiffColors::Default, _) => None,
-        (DiffColors::Colorblind, true) => Some(("#6cb6ff", "#ffad5c", "#132f4c", "#4a2d10")),
-        (DiffColors::Colorblind, false) => Some(("#1f63c4", "#b35400", "#dbeaff", "#fde6cf")),
-        (DiffColors::HighContrast, true) => Some(("#a6f4c0", "#ffbcc2", "#1e5b36", "#6b2723")),
-        (DiffColors::HighContrast, false) => Some(("#0f5127", "#86141f", "#bfe9cd", "#f5c4bf")),
-    };
-    if let Some((add, remove, add_bg, remove_bg)) = diff {
-        css.push_str(&format!("--kanto-success:{add};--kanto-danger:{remove};--kanto-diff-add:{add_bg};--kanto-diff-remove:{remove_bg};"));
     }
     css
 }
 
 fn layout_css(value: DeviceAppearance) -> String {
-    let width = if value.wide_chat() { 1120 } else { 840 };
-    let desktop_width = width * 9 / 10;
+    // The mock's reading column: 840px, or 1100px when the chat is set to wide.
+    let width = if value.wide_chat() { 1100 } else { 840 };
     let density = if value.compact_density() {
         // Desktop spacing only: never shrink scaled touch targets or change
         // input/editor ownership. DOM nodes and focus stay mounted.
@@ -249,7 +191,7 @@ fn layout_css(value: DeviceAppearance) -> String {
     } else {
         ""
     };
-    format!(".chat-message-column{{max-width:{width}px!important}}.composer-stage{{width:min({width}px,calc(100% - 40px))}}.kanto-main-pane{{--desktop-chat-width:{desktop_width}px}}.kanto-main-pane .chat-message-column{{max-width:{desktop_width}px!important}}{density}")
+    format!(".chat-message-column{{max-width:{width}px!important}}.composer-stage{{width:min({width}px,calc(100% - 40px))}}.kanto-main-pane{{--desktop-chat-width:{width}px}}.kanto-main-pane .chat-message-column{{max-width:{width}px!important}}{density}")
 }
 
 fn viewport_css(measured: Option<(f64, f64)>) -> String {
@@ -260,18 +202,7 @@ fn viewport_css(measured: Option<(f64, f64)>) -> String {
             .unwrap_or_else(|| format!("calc({fallback} / var(--ui-scale))"))
     };
     let width = dimension(measured.map(|size| size.0), "100vw");
-    // Android's native IME container resizes on the keyboard's own timeline.
-    // Never pin its CSS height to a delayed Rust viewport snapshot. Old hosts
-    // publish the visual viewport locally into the optional override instead.
-    let height = if cfg!(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )) {
-        "calc(var(--kanto-visual-height, 100dvh) / var(--ui-scale))".to_owned()
-    } else {
-        dimension(measured.map(|size| size.1), "100dvh")
-    };
+    let height = dimension(measured.map(|size| size.1), "100dvh");
     format!("--kanto-viewport-width:{width}!important;--kanto-viewport-height:{height}!important")
 }
 
@@ -287,9 +218,6 @@ pub(crate) fn AppearanceStyle() -> Element {
         if (appearance.ready)() {
             let value = (appearance.value)();
             crate::platform::appearance::boot::remember(value.theme);
-            crate::platform::appearance::paint_native_chrome(canvas_hex(
-                value.dark((appearance.system)()),
-            ));
         }
     });
     let viewport = viewport_css(viewport.0());
@@ -353,36 +281,11 @@ mod tests {
     }
 
     #[test]
-    fn canvas_color_reads_the_shipped_palettes() {
-        assert_eq!(canvas_color(DARK), "#0f0f0f");
-        assert_eq!(canvas_color(LIGHT), "#f7f7f5");
-        assert_eq!(canvas_hex(true), "#0f0f0f");
-        assert_eq!(canvas_hex(false), "#f7f7f5");
-        // The lifted card is inset from the sidebar colour, so the native
-        // status bar follows the sidebar while the drawer owns the screen.
-        assert_eq!(shell_hex(true, true), "#0f0f0f");
-        assert_eq!(shell_hex(true, false), "#0f0f0f");
-        assert_eq!(shell_hex(false, true), "#efefec");
-        assert_eq!(shell_hex(false, false), "#f7f7f5");
-    }
-
-    #[test]
     fn viewport_css_respects_platform_height_owner_and_normalized_width() {
-        let native = cfg!(all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        ));
-        let initial_height = if native {
-            "calc(var(--kanto-visual-height, 100dvh) / var(--ui-scale))"
-        } else {
-            "calc(100dvh / var(--ui-scale))"
-        };
-        let measured_height = if native { initial_height } else { "640px" };
-        assert_eq!(viewport_css(None), format!("--kanto-viewport-width:calc(100vw / var(--ui-scale))!important;--kanto-viewport-height:{initial_height}!important"));
+        assert_eq!(viewport_css(None), "--kanto-viewport-width:calc(100vw / var(--ui-scale))!important;--kanto-viewport-height:calc(100dvh / var(--ui-scale))!important");
         assert_eq!(
             viewport_css(Some((960.0, 640.0))),
-            format!("--kanto-viewport-width:960px!important;--kanto-viewport-height:{measured_height}!important")
+            "--kanto-viewport-width:960px!important;--kanto-viewport-height:640px!important"
         );
         assert_eq!(viewport_css(Some((f64::NAN, 0.0))), viewport_css(None));
     }
@@ -402,8 +305,8 @@ mod tests {
             .with_density(true)
             .with_chat_width(true);
         let css = layout_css(value);
-        assert!(css.contains(".chat-message-column{max-width:1120px!important}"));
-        assert!(css.contains(".composer-stage{width:min(1120px"));
+        assert!(css.contains(".chat-message-column{max-width:1100px!important}"));
+        assert!(css.contains(".composer-stage{width:min(1100px"));
         assert!(css.contains("@media(min-width:761px)"));
         assert!(!css.contains("textarea") && !css.contains("animation") && !css.contains("44px"));
         assert!(layout_css(DeviceAppearance::default()).contains("max-width:840px"));
@@ -465,15 +368,13 @@ mod tests {
                 let declaration = declaration.trim();
                 let motion =
                     declaration.starts_with("animation") || declaration.starts_with("transition");
-                // The IME offset maps the keyboard's position; it is geometry, not decoration.
-                if motion && declaration.contains("!important") && !declaration.contains("none") {
-                    assert!(
-                        declaration.contains("kanto-ime-offset")
-                            || declaration.starts_with("animation-timeline"),
-                        "{}: {declaration}",
-                        path.display()
-                    );
-                }
+                assert!(
+                    !(motion
+                        && declaration.contains("!important")
+                        && !declaration.contains("none")),
+                    "{}: {declaration}",
+                    path.display()
+                );
             }
         }
         let reduced = policy_css(

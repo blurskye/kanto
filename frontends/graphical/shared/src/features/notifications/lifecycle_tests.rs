@@ -182,12 +182,7 @@ fn cas_fixture_loser_never_dispatches_and_lost_settlement_ack_is_unknown_not_rep
     assert_eq!(stored.borrow().as_ref().unwrap(), &raw);
     // Crash/lost settlement ACK leaves durable Pending. Reload consumes that
     // identity as Unknown; it does not invoke the native adapter a second time.
-    let mut restored: Journal = serde_json::from_str(stored.borrow().as_ref().unwrap()).unwrap();
-    for receipt in &mut restored.receipts {
-        if receipt.state == ReceiptState::Pending {
-            receipt.state = ReceiptState::Unknown;
-        }
-    }
+    let restored = decode_receipts(stored.borrow().as_deref()).unwrap();
     assert!(receipts::valid(&restored));
     assert_eq!(restored.receipts[0].state, ReceiptState::Unknown);
     assert_eq!(effects.get(), 1);

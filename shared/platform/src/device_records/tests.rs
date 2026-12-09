@@ -3,7 +3,7 @@
 use super::write::{Operations, System};
 use super::*;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::OsStr,
     fs::{self, DirBuilder},
     io::Read,
@@ -20,35 +20,15 @@ impl Fixture {
         let base = std::env::var_os("KANTO_DEVICE_RECORD_TEST_ROOT")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                // Beside the test binary: under the cargo target directory, whose
-                // ancestors are not world-writable (unlike /tmp).
-                let base = std::env::current_exe()
+                std::env::current_exe()
                     .unwrap()
                     .parent()
                     .unwrap()
-                    .join("device-record-tests");
-                std::fs::create_dir_all(&base).unwrap();
-                std::fs::set_permissions(
-                    &base,
-                    <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-                )
-                .unwrap();
-                base
+                    .to_owned()
             });
-        // Capture validates the actual entire physical ancestor chain first.
-        let probe =
-            Root::capture(&base).expect("fixture base must have protected physical ancestors");
-        probe
-            .read(Path::new("nonexistent-fixture-probe"), 4096)
-            .unwrap();
-        assert_eq!(
-            fs::metadata(&base).unwrap().uid(),
-            rustix::process::geteuid().as_raw()
-        );
-        assert_eq!(
-            fs::metadata(&base).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        let base = base.canonicalize().expect("existing fixture parent");
+        // Validate the physical parent and all its ancestors without chmod.
+        Root::capture(&base).expect("fixture base must have protected physical ancestors");
         let path = base.join(format!(
             "records-{}-{}",
             std::process::id(),
@@ -578,7 +558,8 @@ struct Faults {
     file_sync: bool,
     rename: bool,
     rename_after: bool,
-    directory_sync: bool,
+    directory_sync_failure: Option<usize>,
+    directory_sync_inodes: RefCell<Vec<u64>>,
     cleanup: bool,
     renames: Cell<usize>,
 }
@@ -608,7 +589,9 @@ impl Operations for Faults {
         }
     }
     fn sync_directory(&self, directory: &directory::Directory) -> Result<(), RecordError> {
-        if self.directory_sync {
+        let mut inodes = self.directory_sync_inodes.borrow_mut();
+        inodes.push(directory.file.metadata().unwrap().ino());
+        if self.directory_sync_failure == Some(inodes.len()) {
             Err(RecordError::Io(std::io::ErrorKind::Other))
         } else {
             System.sync_directory(directory)
@@ -641,7 +624,7 @@ fn pre_rename_file_sync_fault_retains_previous_bytes_and_cleans_only_temp() {
             b"unrelated temp-like entry",
         );
         let failure = root
-            .write_inner(Path::new("record"), b"new", 4096, &faults)
+            .write_inner(Path::new("record"), b"new", 4096, Some(4096), &faults)
             .unwrap_err();
         assert_eq!(failure.publication, Publication::NotPublished);
         assert_eq!(failure.cleanup, Cleanup::Removed);
@@ -666,7 +649,7 @@ fn rename_errors_allow_reload_and_retry_on_the_same_root() {
             ..Default::default()
         };
         let failure = root
-            .write_inner(Path::new("record"), b"intended", 4096, &faults)
+            .write_inner(Path::new("record"), b"intended", 4096, Some(4096), &faults)
             .unwrap_err();
         assert_eq!(
             failure.publication,
@@ -714,43 +697,52 @@ fn rename_errors_allow_reload_and_retry_on_the_same_root() {
 fn post_rename_sync_fault_is_uncertain_and_reconciliation_never_replays() {
     let fixture = Fixture::new();
     let root = fixture.root();
-    root.write(Path::new("record"), b"previous", 4096).unwrap();
+    let record = Path::new("nested/record");
     let faults = Faults {
-        directory_sync: true,
+        directory_sync_failure: Some(2),
         ..Default::default()
     };
     let failure = root
-        .write_inner(Path::new("record"), b"new", 4096, &faults)
+        .write_inner(record, b"new", 4096, Some(4096), &faults)
         .unwrap_err();
     assert_eq!(failure.publication, Publication::PublishedDurabilityUnknown);
     assert_eq!(failure.cleanup, Cleanup::NotNeeded);
-    assert_eq!(fixture.bytes("record"), b"new");
+    assert_eq!(fs::read(fixture.path.join(record)).unwrap(), b"new");
     assert!(!failure
         .to_string()
         .contains("previous setting was retained"));
     assert_eq!(faults.renames.get(), 1);
-    let inode = fs::metadata(fixture.path.join("record")).unwrap().ino();
     assert_eq!(
-        root.write_inner(Path::new("record"), b"newer", 4096, &faults)
-            .unwrap_err()
-            .publication,
-        Publication::PublishedDurabilityUnknown
+        *faults.directory_sync_inodes.borrow(),
+        [
+            fs::metadata(fixture.path.join("nested")).unwrap().ino(),
+            fs::metadata(&fixture.path).unwrap().ino(),
+        ]
     );
+    let inode = fs::metadata(fixture.path.join(record)).unwrap().ino();
+    let blocked = root.write_text(record, "newer", 4096).unwrap_err();
+    assert_eq!(blocked.publication, Publication::PublishedDurabilityUnknown);
+    assert_eq!(blocked.cause, RecordError::UncertainPublication);
     assert_eq!(faults.renames.get(), 1);
-    assert!(root.reconcile(Path::new("record"), b"wrong", 4096).is_err());
-    root.reconcile(Path::new("record"), b"new", 4096).unwrap();
+    assert!(root.reconcile(record, b"wrong", 4096).is_err());
+    root.reconcile(record, b"new", 4096).unwrap();
     assert_eq!(
-        fs::metadata(fixture.path.join("record")).unwrap().ino(),
+        fs::metadata(fixture.path.join(record)).unwrap().ino(),
         inode
     );
-    root.write_inner(Path::new("record"), b"reloaded", 4096, &faults)
+    assert_eq!(faults.renames.get(), 1);
+    let faults = Faults {
+        directory_sync_failure: Some(1),
+        ..Default::default()
+    };
+    root.write_inner(record, b"reloaded", 4096, Some(4096), &faults)
         .unwrap_err();
     assert_eq!(
-        root.read(Path::new("record"), 4096).unwrap().unwrap(),
-        b"reloaded"
+        root.read_text(record, 4096).unwrap().as_deref(),
+        Some("reloaded")
     );
-    root.write(Path::new("record"), b"next", 4096).unwrap();
-    assert_eq!(fixture.bytes("record"), b"next");
+    root.write(record, b"next", 4096).unwrap();
+    assert_eq!(fs::read(fixture.path.join(record)).unwrap(), b"next");
 }
 
 #[test]
@@ -765,7 +757,7 @@ fn failed_temp_cleanup_is_distinct_and_never_erases_unrelated_entries() {
         ..Default::default()
     };
     let failure = root
-        .write_inner(Path::new("record"), b"new", 4096, &faults)
+        .write_inner(Path::new("record"), b"new", 4096, Some(4096), &faults)
         .unwrap_err();
     assert_eq!(failure.publication, Publication::NotPublished);
     assert_eq!(failure.cleanup, Cleanup::TemporaryRetained);
@@ -781,11 +773,11 @@ fn pre_publication_cleanup_directory_sync_failure_does_not_claim_durable_removal
     root.write(Path::new("record"), b"previous", 4096).unwrap();
     let faults = Faults {
         file_sync: true,
-        directory_sync: true,
+        directory_sync_failure: Some(1),
         ..Default::default()
     };
     let failure = root
-        .write_inner(Path::new("record"), b"new", 4096, &faults)
+        .write_inner(Path::new("record"), b"new", 4096, Some(4096), &faults)
         .unwrap_err();
     assert_eq!(failure.publication, Publication::NotPublished);
     assert_eq!(failure.cleanup, Cleanup::RemovalDurabilityUnknown);
@@ -867,6 +859,7 @@ fn failed_write_cleanup_uses_only_held_directory_after_root_rename_and_rebind() 
             Path::new("record"),
             b"new",
             4096,
+            Some(4096),
             &ReboundCleanup {
                 app: app.clone(),
                 held: held.clone(),
@@ -933,6 +926,7 @@ fn cleanup_never_deletes_a_temp_name_replaced_with_another_inode() {
             Path::new("record"),
             b"new",
             4096,
+            Some(4096),
             &ReplacedTemp {
                 app: fixture.path.clone(),
             },
@@ -963,11 +957,11 @@ fn uncertain_reconciliation_refuses_equal_bytes_on_a_replacement_inode() {
     let fixture = Fixture::new();
     let root = fixture.root();
     let faults = Faults {
-        directory_sync: true,
+        directory_sync_failure: Some(1),
         ..Default::default()
     };
     assert_eq!(
-        root.write_inner(Path::new("record"), b"intended", 4096, &faults)
+        root.write_inner(Path::new("record"), b"intended", 4096, Some(4096), &faults)
             .unwrap_err()
             .publication,
         Publication::PublishedDurabilityUnknown

@@ -63,6 +63,7 @@ fn isolated() {
                     .mode(0o700)
                     .create(&case)
                     .unwrap();
+                eprintln!("running native child fixture scenario {index}");
                 races.extend(check(&case, phase).await);
             }
             assert!(
@@ -79,6 +80,7 @@ fn isolated() {
             )
             .unwrap();
         });
+        println!("native child fixture completed");
         return;
     }
     use std::os::unix::fs::DirBuilderExt;
@@ -127,15 +129,20 @@ fn isolated() {
             "--nocapture",
         ])
         .env("KANTO_CHILD_LOOP_FIXTURE", "1")
+        // The unoptimized fixture polls deeply nested run admission, delegation
+        // and recovery futures. Keep the larger stack limited to this process.
+        .env("RUST_MIN_STACK", (8 * 1024 * 1024).to_string())
         .env("NO_PROXY", "localhost,127.0.0.1,::1")
         .current_dir(&root)
         .output()
         .unwrap();
 
     assert!(
-        output.status.success(),
-        "native-child acceptance failed: {}\n{}",
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("native child fixture completed"),
+        "native-child acceptance failed: {}\n{}\n{}",
         root.display(),
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -404,23 +411,23 @@ async fn infer(
                     "{results:?}"
                 );
                 if inner {
-                    delegate("PROHIBITED_DEPTH_THREE")
+                    let tools = body["tools"].as_array().expect("grandchild tool list");
+                    assert!(
+                        !tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "subagent_start"),
+                        "a depth-two worker must not be offered another delegation"
+                    );
+                    (
+                        json!({"content":"Grandchild verified the actual file and the depth limit."}),
+                        "stop",
+                    )
                 } else {
                     (
                         json!({"content":"Child inspected, wrote and verified proof.txt."}),
                         "stop",
                     )
                 }
-            }
-            4 if inner => {
-                assert!(results[3]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("depth limit"));
-                (
-                    json!({"content":"Grandchild verified the actual file and the depth rejection."}),
-                    "stop",
-                )
             }
             _ => panic!("unexpected extra model turn"),
         }
@@ -459,12 +466,12 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         runs::{AgentEvent, RunLifecycleState},
     };
     use kanto_runtime::{
-        credentials::store::CredentialStore,
-        projects::{lease, Projects},
+        projects::lease,
         runs::{coordinator, lifecycle, service},
         storage::db::queries::runs as repository,
     };
-    let root = root.to_path_buf();
+    let data_dir = root.join("data");
+    std::fs::create_dir(&data_dir).unwrap();
     let project_path = root.join("project");
     std::fs::create_dir(&project_path).unwrap();
     std::fs::write(project_path.join("input.txt"), "fixture marker\n").unwrap();
@@ -484,8 +491,8 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
     // Match canonical durability. Cancellation may retire a pooled connection;
     // an ephemeral in-memory database can then disappear with that connection.
     let store = kanto_runtime::storage::installed::DurableStore::connect_at(
-        &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
-        &root,
+        &format!("sqlite://{}", data_dir.join("fixture.sqlite3").display()),
+        &data_dir,
     )
     .await
     .unwrap();
@@ -516,17 +523,8 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
     .await
     .unwrap();
     let grant = selected.directory.unwrap().id;
-    let directory = Projects::new(store.database.clone())
-        .open_frozen("owner", &grant)
-        .await
-        .unwrap();
-    let credential_store = CredentialStore::open_in(&root).unwrap();
-    let resources = kanto_runtime::resources::RuntimeResources::from_store_and_credential_store(
-        store.clone(),
-        credential_store.clone(),
-        &root,
-    )
-    .unwrap();
+    let resources =
+        kanto_runtime::resources::RuntimeResources::from_store(store.clone(), &data_dir).unwrap();
     let credentials = resources.credentials.clone();
     let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
         resources.clone(),
@@ -564,8 +562,9 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         .unwrap();
     configuration.preferences.subagents_enabled = true;
     // These fixtures test direct tool calls; the default codemode is Only, so pin Off here.
-    configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
-    configuration.preferences.custom_instructions = "FROZEN_COMMON_WORKER_RULES".into();
+    configuration.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
+    configuration.set_primary_agent_prompt_text("FROZEN_COMMON_WORKER_RULES".into());
     let agent = &mut configuration.agents[0];
     agent.is_subagent = true;
     agent.provider = "custom".into();
@@ -576,6 +575,7 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
     let agent_id = agent.id.clone();
     let mut parent = agent.clone();
     parent.id = "parent-only-profile".into();
+    parent.name = "Parent fixture".into();
     parent.is_main_agent = true;
     parent.is_subagent = false;
     parent.prompt = "PARENT_ONLY_ROLE".into();
@@ -599,18 +599,19 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         &principal,
         &kanto_contracts::bots::NewBot {
             name: "Parent bot".into(),
-            instructions: "PARENT_ONLY_BOT_IDENTITY".into(),
+            instructions: "UNUSED_PARENT_BOT_STACK".into(),
             agent_id: "parent-only-profile".into(),
             provider: "custom".into(),
             model: "child-fixture".into(),
-            projects: kanto_contracts::bots::BotProjects::Some(vec![
+            projects: kanto_contracts::bots::BotProjects::chosen(vec![
                 kanto_contracts::bots::ProjectGrant {
                     project_id: grant.clone(),
-                    mode: kanto_contracts::bots::GrantMode::Live,
                 },
             ]),
             // This test covers what a worker inherits, not the approval question.
             ask_first: vec![],
+            tag: None,
+            browser: false,
             ..Default::default()
         },
     )
@@ -649,13 +650,24 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         .as_str()
         .unwrap()
         .contains("PARENT_ONLY_ROLE"));
-    assert!(accepted["instructions"]
-        .as_str()
-        .unwrap()
-        .contains("PARENT_ONLY_BOT_IDENTITY"));
+    let parent_instructions = accepted["instructions"].as_str().unwrap();
+    assert!(parent_instructions.contains("You are Parent bot"));
+    assert!(!parent_instructions.contains("UNUSED_PARENT_BOT_STACK"));
     lifecycle::mark_running(&store.database, "parent-fixture")
         .await
         .unwrap();
+    // The fixture starts the parent directly; give it the same copy that
+    // normal run startup provisions before delegating.
+    let directory = kanto_runtime::bots::grants::start_directory(
+        &store.database,
+        &data_dir,
+        "owner",
+        &bot,
+        &grant,
+    )
+    .await
+    .unwrap();
+    let copy = kanto_runtime::bots::grants::copy_path(&data_dir, &bot.id, &grant);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         lease::scope(
@@ -683,23 +695,27 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
     std::fs::write(root.join("result.txt"), format!("{result:?}")).unwrap();
     assert!(
         !captured.is_empty(),
-        "fixture did not reach the child provider"
+        "fixture did not reach the child provider: {result:?}"
     );
     for name in ["file_read", "file_patch"] {
         assert!(captured[0]["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name)),
             "H0: child did not receive {name}; current child cannot execute its assignment. Result: {result:?}");
     }
     let answer = result.expect("child deadline").expect("child execution");
-    assert_eq!(answer, "Child inspected, wrote and verified proof.txt.");
+    assert_eq!(
+        answer.output,
+        "Child inspected, wrote and verified proof.txt."
+    );
     assert_eq!(
         captured.len(),
         4,
         "read, write, verification and final response must use the real loop"
     );
     assert_eq!(
-        std::fs::read_to_string(project_path.join("proof.txt")).unwrap(),
+        std::fs::read_to_string(copy.join("proof.txt")).unwrap(),
         "verified fixture marker\n"
     );
+    assert!(!project_path.join("proof.txt").exists());
     let child_context = serde_json::to_string(&captured).unwrap();
     assert!(!child_context.contains("PRIVATE_PARENT_TRANSCRIPT"));
     assert!(child_context.contains("FROZEN_COMMON_WORKER_RULES"));
@@ -709,7 +725,7 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         "Worker inherited its parent's selected identity"
     );
     assert!(
-        !child_context.contains("PARENT_ONLY_BOT_IDENTITY"),
+        !child_context.contains("You are Parent bot"),
         "Worker inherited a private bot identity instead of its assignment"
     );
     let children = repository::descendant_agent_runs(&store.database, "parent-fixture")
@@ -737,7 +753,7 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         "worker account pin must be exact"
     );
     // The worker keeps the bot's permissions and hooks, not its instructions
-    // (checked above: no PARENT_ONLY_BOT_IDENTITY in the worker's context).
+    // (checked above: no parent bot identity in the worker's context).
     assert_eq!(
         child_request.bot_id(),
         Some(bot.id.as_str()),
@@ -775,7 +791,7 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
             .count(),
         3
     );
-    assert_eq!(history.last().unwrap().content, answer);
+    assert_eq!(history.last().unwrap().content, answer.output);
     let parent =
         kanto_runtime::storage::db::queries::conversations::load_chat(&store.database, chat)
             .await
@@ -790,15 +806,18 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         .await
         .unwrap();
     assert_eq!(tree.root_run_id.as_deref(), Some("parent-fixture"));
+    assert_eq!(tree.root_chat_id, Some(chat));
     assert_eq!(tree.workers.len(), 2);
     assert_eq!(tree.workers[1].chat_id, child.chat_id);
     assert_eq!(tree.workers[1].status, RunLifecycleState::Completed);
     assert_eq!(tree.workers[1].model_id.as_deref(), Some("child-fixture"));
-    assert!(
-        kanto_runtime::runs::workers::inspect(&store.database, "another-owner", chat)
-            .await
-            .is_err()
-    );
+    let denied = kanto_runtime::runs::workers::inspect(&store.database, "another-owner", chat)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        super::worker_inspection_error(denied),
+        super::ServerFnError::ServerError { code: 403, .. }
+    ));
     assert_eq!(
         kanto_runtime::runs::workers::inspect(&store.database, "owner", child.chat_id)
             .await
@@ -906,12 +925,18 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
     .is_err());
 
     // Admission rollback must not leave an orphan conversation or parent event.
+    let high_water =
+        kanto_runtime::runs::events::events_after(&store.database, "parent-fixture", 0)
+            .await
+            .unwrap()
+            .last()
+            .map_or(0, |(sequence, _)| *sequence);
     let pool = store
         .database
         .sqlite_pool()
         .expect("fixture database uses SQLite");
     sqlx::query("create trigger reject_child before insert on agent_runs when NEW.parent_run_id is not null begin select raise(abort,'fixture admission failure'); end").execute(pool).await.unwrap();
-    assert!(kanto_runtime::runs::children::delegate(
+    let error = kanto_runtime::runs::children::delegate(
         &context,
         "parent-fixture",
         chat,
@@ -923,7 +948,16 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         None,
     )
     .await
-    .is_err());
+    .expect_err("the injected child insert must fail");
+    assert!(format!("{error:#}").contains("fixture admission failure"));
+    let delta =
+        kanto_runtime::runs::events::events_after(&store.database, "parent-fixture", high_water)
+            .await
+            .unwrap();
+    assert!(!delta.iter().any(|(_, event)| matches!(
+        event,
+        kanto_contracts::runs::AgentEvent::ChildRunStarted { .. }
+    )));
     assert_eq!(store.list_chats().await.unwrap().len(), baseline_chats);
     assert_eq!(
         repository::descendant_agent_runs(&store.database, "parent-fixture")
@@ -1089,14 +1123,14 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         .await
         .unwrap()
         .unwrap();
-        assert!(answer.contains("Recursive execution verified"));
+        assert!(answer.output.contains("Recursive execution verified"));
         let recursive = repository::descendant_agent_runs(&store.database, "recursive-parent")
             .await
             .unwrap();
         assert_eq!(
             recursive.len(),
             2,
-            "Rejected depth-three attempt must not create a chat/run"
+            "Only the two admitted delegation levels must create chats/runs"
         );
         for id in &recursive {
             assert_eq!(
@@ -1105,7 +1139,11 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
             );
         }
         let all = calls.lock().unwrap().clone();
-        assert_eq!(all.len() - before_recursive, 7);
+        assert_eq!(
+            all.len() - before_recursive,
+            6,
+            "two parent turns and four grandchild turns"
+        );
         assert!(all
             .iter()
             .all(|body| !body.to_string().contains("PRIVATE_PARENT_TRANSCRIPT")));
@@ -1288,20 +1326,17 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         )
         .await
         .unwrap();
-        // The announced tool is closed with an Unknown "Interrupted: ..." result
-        // (persist_unfinished_tools) so the transcript never leaves it in-flight.
-        // What it must never contain is a result that claims the call succeeded.
-        for message in eof_tool_history
+        // Close the announced call without claiming execution or success.
+        let tool_results: Vec<_> = eof_tool_history
             .iter()
             .filter(|message| message.role == "tool")
-        {
-            assert!(
-            message.tool_success.is_none()
-                && message.content.starts_with("Interrupted:")
-                && message.content.contains("terminal marker"),
-            "a truncated tool call may only leave an honest interrupted marker, never a successful result: {message:?}"
-        );
-        }
+            .collect();
+        assert_eq!(tool_results.len(), 1);
+        let interrupted = tool_results[0];
+        assert_eq!(interrupted.tool_name.as_deref(), Some("file_patch"));
+        assert_eq!(interrupted.tool_success, None);
+        assert!(interrupted.content.starts_with("Interrupted:"));
+        assert!(interrupted.content.contains("terminal marker"));
         assert!(
             eof_tool_history
                 .iter()
@@ -1309,7 +1344,8 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
             "no tool result may claim success for a truncated turn"
         );
         assert!(
-            !project_path.join("truncated-write.txt").exists(),
+            !copy.join("truncated-write.txt").exists()
+                && !project_path.join("truncated-write.txt").exists(),
             "the truncated tool call must not have written a file"
         );
     }
@@ -1432,7 +1468,7 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
             stop.is_ok(),
             "an explicit stop must still complete: {stop:?}"
         );
-        assert_eq!(stop.unwrap(), "explicit stop answer");
+        assert_eq!(stop.unwrap().output, "explicit stop answer");
     }
     // Competing admission/cancellation transactions must serialize in either
     // order: reject admission, or include the admitted child in cancellation.
@@ -1532,7 +1568,6 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
             &calls,
             &request,
             &agent_id,
-            chat,
             scenario,
         )
         .await;
@@ -1548,6 +1583,22 @@ async fn check(root: &std::path::Path, phase: Phase) -> Vec<Value> {
         .clean());
     provider.abort();
     let _ = provider.await;
+    if phase == Phase::Complete {
+        store.database.sqlite_pool().unwrap().close().await;
+        // The caller is already authenticated. The closed pool must fail inside the
+        // route's chat authorization, before worker inspection reads the root.
+        let (mut parts, ()) = axum::http::Request::new(()).into_parts();
+        parts.extensions.insert(resources.clone());
+        parts.extensions.insert(principal.clone());
+        let unavailable = dioxus::fullstack::FullstackContext::new(parts)
+            .scope(super::inspect_workers(chat))
+            .await
+            .unwrap_err();
+        let super::ServerFnError::ServerError { code, .. } = unavailable else {
+            panic!("worker storage failure must have an HTTP status");
+        };
+        assert_eq!(code, 503);
+    }
     races
 }
 

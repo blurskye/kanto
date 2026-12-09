@@ -8,6 +8,9 @@ use crate::{
 };
 use serde_json::Value;
 
+#[cfg(feature = "native-files")]
+pub use kanto_platform::private_file;
+
 pub type NativeConnection = ServiceConnection<NativeTransport>;
 #[derive(Clone)]
 pub enum NativeTransport {
@@ -19,10 +22,50 @@ pub enum NativeBody {
     Remote(IrohBody),
 }
 impl NativeConnection {
+    /// The account bound to the saved credential, for UI scoping only.
+    pub fn principal_id(&self) -> Option<&str> {
+        match &self.0 {
+            NativeTransport::Local(transport) => transport.local_principal(),
+            NativeTransport::Remote(transport) => transport.expected_principal(),
+        }
+    }
+
+    /// The endpoint the paired transport authenticates on each connection.
+    pub fn paired_endpoint_id(&self) -> Option<String> {
+        match &self.0 {
+            NativeTransport::Remote(transport) => Some(transport.endpoint_id()),
+            NativeTransport::Local(_) => None,
+        }
+    }
+
+    /// Compare local session or paired device credentials without exposing secrets.
+    pub fn same_authenticated_connection(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (NativeTransport::Local(a), NativeTransport::Local(b)) => a.same_session(b),
+            _ => self.same_pairing(other),
+        }
+    }
+
+    /// Can a fresh verification of this pairing also cover an earlier view's connection?
+    pub fn same_pairing(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (NativeTransport::Remote(a), NativeTransport::Remote(b)) => a.same_pairing(b),
+            _ => false,
+        }
+    }
+
     /// Transport shape only, never authentication or an execution grant.
     /// Keep protected transport internals private to the client owner.
     pub fn uses_cookie_identity(&self) -> bool {
         matches!(&self.0, NativeTransport::Local(_))
+    }
+
+    /// The account verified on the managed daemon's private socket.
+    pub fn local_principal(&self) -> Option<&str> {
+        match &self.0 {
+            NativeTransport::Local(transport) => transport.local_principal(),
+            NativeTransport::Remote(_) => None,
+        }
     }
 }
 impl From<HttpConnection> for NativeConnection {
@@ -45,6 +88,21 @@ impl Body for NativeBody {
 }
 impl Transport for NativeTransport {
     type Body = NativeBody;
+
+    fn expected_principal(&self) -> Option<&str> {
+        match self {
+            Self::Local(transport) => transport.expected_principal(),
+            Self::Remote(transport) => transport.expected_principal(),
+        }
+    }
+
+    async fn bind_principal(&self) -> Result<Self, ClientError> {
+        match self {
+            Self::Local(transport) => transport.bind_principal().await.map(Self::Local),
+            Self::Remote(transport) => transport.bind_principal().await.map(Self::Remote),
+        }
+    }
+
     async fn post(
         &self,
         path: &str,

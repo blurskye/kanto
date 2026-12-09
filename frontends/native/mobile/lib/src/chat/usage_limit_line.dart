@@ -3,9 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
+import '../loading_spinner.dart';
+import '../phone_banner.dart';
 import '../rust/api.dart' as api;
 import '../settings/pools_models_page.dart';
-import 'activity.dart';
+import 'activity.dart' show activityDuration;
 import 'chat_controller.dart';
 
 class UsageLimitLine extends StatefulWidget {
@@ -29,6 +31,10 @@ class _UsageLimitLineState extends State<UsageLimitLine> {
   bool _busy = false;
   api.PhoneUsageLimit get _limit => widget.limit;
   ChatController get _chat => widget.controller;
+  bool get _showsReset =>
+      !_limit.resumedAtReset &&
+      _limit.resumedAccount == null &&
+      _limit.resetsAt != null;
   int get _remaining =>
       (_limit.resetsAt ?? 0) - DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
@@ -42,14 +48,15 @@ class _UsageLimitLineState extends State<UsageLimitLine> {
   void didUpdateWidget(UsageLimitLine oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.limit.resetsAt != _limit.resetsAt ||
-        oldWidget.limit.canResume != _limit.canResume) {
+        oldWidget.limit.resumedAtReset != _limit.resumedAtReset ||
+        oldWidget.limit.resumedAccount != _limit.resumedAccount) {
       _updateClock();
     }
   }
 
   void _updateClock() {
     _ticker?.cancel();
-    if (!_limit.canResume || _remaining <= 0) return;
+    if (!_showsReset || _remaining <= 0) return;
     _ticker = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (_remaining <= 0) timer.cancel();
       setState(() {});
@@ -68,11 +75,7 @@ class _UsageLimitLineState extends State<UsageLimitLine> {
     final saved = await _chat.changeUsageLimit(widget.id, on: on, account: account);
     if (!mounted) return;
     setState(() => _busy = false);
-    if (!saved) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("Couldn't save. Try again.")),
-      );
-    }
+    if (!saved) showPhoneBanner(context, "Couldn't save.");
   }
 
   Future<void> _chooseAccount() async {
@@ -112,7 +115,9 @@ class _UsageLimitLineState extends State<UsageLimitLine> {
       detail = 'Resumed at reset';
     } else if (_limit.resumedAccount case final String account) {
       detail = 'Resumed on ${_limit.provider} · $account';
-    } else if (_limit.resetsAt != null) {
+    } else if (!_limit.canResume && _limit.successorRunId != null) {
+      detail = 'Resumed';
+    } else if (_showsReset) {
       detail = _remaining <= 0
           ? 'Reset'
           : 'Resets in ${activityDuration(_remaining)}';
@@ -190,7 +195,7 @@ class _UsageAccountSheet extends StatelessWidget {
         children: [
           const ListTile(title: Text('Use another account')),
           if (snapshot.connectionState != ConnectionState.done)
-            const Center(child: CircularProgressIndicator())
+            const LoadingSpinner('Loading accounts')
           else if (snapshot.hasError)
             const ListTile(title: Text("Couldn't load accounts."))
           else if (snapshot.data!.isEmpty)
@@ -205,7 +210,7 @@ class _UsageAccountSheet extends StatelessWidget {
           const Divider(height: 1),
           ListTile(
             leading: const Icon(Icons.layers_outlined),
-            title: const Text('Pools & models'),
+            title: const Text('Models'),
             onTap: () => Navigator.of(context).pop(const _UsageChoice(null)),
           ),
         ],

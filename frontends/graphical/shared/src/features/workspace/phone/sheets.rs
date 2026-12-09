@@ -5,56 +5,43 @@ use super::{shown_url, tab_name, PhoneIcon};
 use crate::components::mobile::sheet::{use_sheet_gate, Sheet};
 use crate::primitives::controls::Anchor;
 
-/// What the New tab page and the sheet's new row open, in design order.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Choice {
-    Browser,
-    Terminal,
-    Editor,
-    Subagents,
+pub(super) fn icon(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Browser => "globe",
+        Tool::Terminal => "terminal",
+        Tool::Editor => "code",
+        Tool::Subagents => "users",
+        Tool::Desktop => "desktop",
+        Tool::Chats => "chat",
+        Tool::Projects => "folder",
+        Tool::Activity => "activity",
+    }
 }
-pub(super) const CHOICES: [Choice; 4] = [
-    Choice::Browser,
-    Choice::Terminal,
-    Choice::Editor,
-    Choice::Subagents,
-];
-impl Choice {
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Browser => "Browser",
-            Self::Terminal => "Terminal",
-            Self::Editor => "Editor",
-            Self::Subagents => "Subagents",
+
+/// The Editor is its own screen on a phone; the others open as tabs.
+pub(super) fn open(mut app: Signal<AppState>, scope: &Scope, tool: Tool, editor: bool) -> bool {
+    let snapshot = app.peek();
+    if !scope.current(&snapshot)
+        || state::blocked(&snapshot)
+        || launch_blocker(&snapshot, scope, tool, true).is_some()
+    {
+        return false;
+    }
+    drop(snapshot);
+    if tool == Tool::Editor {
+        return crate::features::projects::editor::open_selected_project(app);
+    }
+    let opened = {
+        let mut app = app.write();
+        if editor {
+            app.workspace.reveal(scope);
         }
+        app.workspace.add(scope, tool).is_some()
+    };
+    if opened && editor {
+        crate::features::projects::editor::show_chat(app);
     }
-    pub(super) fn icon(self) -> &'static str {
-        match self {
-            Self::Browser => "globe",
-            Self::Terminal => "terminal",
-            Self::Editor => "code",
-            Self::Subagents => "users",
-        }
-    }
-    pub(super) fn tool(self) -> Tool {
-        match self {
-            Self::Browser => Tool::Browser,
-            Self::Terminal => Tool::Terminal,
-            Self::Editor => Tool::Editor,
-            Self::Subagents => Tool::Subagents,
-        }
-    }
-    pub(super) fn available(self, context: &Contexts) -> bool {
-        context.available(self.tool())
-    }
-    /// The Editor is its own screen on a phone; the others open as tabs.
-    pub(super) fn open(self, mut app: Signal<AppState>, scope: &Scope) {
-        if self == Self::Editor {
-            crate::features::projects::editor::open_selected_project(app);
-        } else {
-            app.write().workspace.add(scope, self.tool());
-        }
-    }
+    opened
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,6 +61,7 @@ pub(super) struct Row {
     detail: String,
     icon: &'static str,
     favicon: Option<String>,
+    pending_text: bool,
     current: bool,
 }
 
@@ -83,30 +71,25 @@ pub(super) fn rows(state: &AppState, entry: &state::Entry, editor: bool) -> Vec<
     let mut rows: Vec<Row> = entry
         .tabs
         .iter()
-        .filter(|tab| tab.tool != Some(Tool::Editor))
+        .filter(|tab| tab.tool != Tool::Editor)
         .map(|tab| Row {
             opens: Opens::Tab(tab.id),
             name: tab_name(tab),
             detail: match tab.tool {
-                Some(Tool::Browser)
+                Tool::Browser
                     if !tab.browser.url.is_empty() && tab.browser.url != "about:blank" =>
                 {
                     shown_url(&tab.browser.url).to_owned()
                 }
                 _ => String::new(),
             },
-            icon: match tab.tool {
-                Some(Tool::Browser) => "globe",
-                Some(Tool::Terminal) => "terminal",
-                Some(Tool::Subagents) => "users",
-                None => "plus",
-                _ => "panel",
-            },
+            icon: icon(tab.tool),
             favicon: tab
                 .browser
                 .icon
                 .clone()
-                .filter(|_| tab.tool == Some(Tool::Browser)),
+                .filter(|icon| tab.tool == Tool::Browser && icon.starts_with("data:image/")),
+            pending_text: tab.page_text.is_some(),
             current: !editor && entry.active == tab.id,
         })
         .collect();
@@ -124,6 +107,7 @@ pub(super) fn rows(state: &AppState, entry: &state::Entry, editor: bool) -> Vec<
                 detail: tab.label.clone(),
                 icon: "code",
                 favicon: None,
+                pending_text: false,
                 current: editor && showing == Some(tab.id),
             }),
     );
@@ -133,14 +117,7 @@ pub(super) fn rows(state: &AppState, entry: &state::Entry, editor: bool) -> Vec<
 /// Open the workspace over the chat, as when leaving the Editor for a tab.
 fn reveal(mut app: Signal<AppState>, scope: &Scope) {
     crate::features::projects::editor::show_chat(app);
-    if !app
-        .peek()
-        .workspace
-        .get(scope)
-        .is_some_and(|entry| entry.open)
-    {
-        app.write().workspace.toggle(scope.clone());
-    }
+    app.write().workspace.reveal(scope);
 }
 
 #[component]
@@ -148,14 +125,12 @@ pub(super) fn ToolsSheet(
     app: Signal<AppState>,
     entry: state::Entry,
     rows: Vec<Row>,
-    context: Contexts,
     busy: Vec<u64>,
     active: bool,
     editor: bool,
     on_close: EventHandler<()>,
 ) -> Element {
     let gate = use_sheet_gate();
-    let stores = use_context::<Stores>();
     let pane = entry.id;
     let sheet_id = format!("phone-tools-sheet-{pane}");
     use_hook({
@@ -163,8 +138,21 @@ pub(super) fn ToolsSheet(
         move || crate::primitives::focus::request(&sheet_id)
     });
     let scope = entry.scope.clone();
+    // A group: a row of faces on top picks whose place the lists show.
+    let live = use_hook(try_consume_context::<crate::features::attention::Live>);
+    let (bots, who) = {
+        let state = app.read();
+        let bots = place::place_bots(&state);
+        let feed = live.and_then(|live| live.feed.read().clone());
+        let who = place::who(&state, &bots, entry.who.as_deref(), feed.as_ref());
+        (bots, who)
+    };
+    let choices = offered(&app.read());
     rsx! {
         Sheet { label: "Tools", gate, id: sheet_id, variant: "tools", on_close,
+            if let Some(who) = who.filter(|_| bots.len() > 1) {
+                place::Faces { app, scope: scope.clone(), pane, bots: bots.clone(), who, own: true, disabled: !active, phone: true }
+            }
             if !rows.is_empty() {
                 ul { class: "phone-tool-list", aria_label: "Open tools",
                     for row in rows {
@@ -173,8 +161,6 @@ pub(super) fn ToolsSheet(
                             let running = matches!(opens, Opens::Tab(id) if busy.contains(&id));
                             let select_scope = scope.clone();
                             let close_scope = scope.clone();
-                            let close_stores = stores.clone();
-                            let close_context = context.clone();
                             rsx! {
                                 ToolRow { key: "{opens:?}", row, gate, running,
                                     on_select: move |_| {
@@ -192,7 +178,7 @@ pub(super) fn ToolsSheet(
                                     on_remove: move |_| {
                                         if !active || !close_scope.current(&app.peek()) { return; }
                                         match opens {
-                                            Opens::Tab(id) => close_tab(app, &close_stores, &close_context, &close_scope, pane, id),
+                                            Opens::Tab(id) => { close_visible_tab(app, &close_scope, &VisibleTab::Tool(id)); },
                                             Opens::Editor(id) => crate::features::projects::editor::close_tab(app, id),
                                         }
                                     },
@@ -203,22 +189,39 @@ pub(super) fn ToolsSheet(
                 }
             }
             Div { class: "phone-tool-new", role: "group", aria_label: "Open a new tool",
-                for choice in CHOICES {
+                for choice in choices.into_iter().filter(|choice| !choice.place()) {
                     {
                         let scope = scope.clone();
-                        let available = choice.available(&context);
+                        let note = launch_blocker(&app.read(), &scope, choice, true);
                         rsx! {
-                            Button { key: "{choice.label()}", r#type: "button", disabled: !active || !available,
-                                title: if available { None } else { context.launch_note(choice.tool()) },
+                            Button { key: "{choice.label()}", r#type: "button", disabled: !active || note.is_some(), title: note,
                                 onclick: move |_| {
                                     if gate.swallowed() || !active || !scope.current(&app.peek()) { return; }
-                                    on_close.call(());
-                                    if editor && choice != Choice::Editor { reveal(app, &scope); }
-                                    choice.open(app, &scope);
+                                    if open(app, &scope, choice, editor) { on_close.call(()); }
                                 },
-                                span { class: "phone-tool-icon", PhoneIcon { name: choice.icon() } }
+                                span { class: "phone-tool-icon", PhoneIcon { name: icon(choice) } }
                                 "{choice.label()}"
-                                if let Some(hint) = context.launch_note(choice.tool()) { small { class: "workspace-launch-hint", "{hint}" } }
+                                if let Some(hint) = note { small { class: "workspace-launch-hint", "{hint}" } }
+                            }
+                        }
+                    }
+                }
+            }
+            // A bot chat's lists, after a divider.
+            if !bots.is_empty() {
+                Div { class: "phone-tool-new", role: "group", aria_label: "Its lists",
+                    for choice in Tool::PLACES {
+                        {
+                            let scope = scope.clone();
+                            rsx! {
+                                Button { key: "{choice.label()}", r#type: "button", disabled: !active,
+                                    onclick: move |_| {
+                                        if gate.swallowed() || !active || !scope.current(&app.peek()) { return; }
+                                        if open(app, &scope, choice, editor) { on_close.call(()); }
+                                    },
+                                    span { class: "phone-tool-icon", PhoneIcon { name: icon(choice) } }
+                                    "{choice.label()}"
+                                }
                             }
                         }
                     }
@@ -292,33 +295,20 @@ fn ToolRow(
 ) -> Element {
     let mut slide = use_signal(Slide::default);
     let mut width = use_signal(|| 320.0_f64);
-    let mut gone = use_signal(|| None::<f64>);
-    let style = if let Some(side) = gone() {
-        Some(format!(
-            "transform:translateX({}px);opacity:0",
-            side * width()
-        ))
-    } else {
-        let shown = slide();
-        shown.dragging.then(|| {
-            let opacity = (1.0 - shown.dx.abs() / width().max(1.0)).max(0.3);
-            format!(
-                "transform:translateX({}px);opacity:{opacity};transition:none",
-                shown.dx
-            )
-        })
-    };
+    let shown = slide();
+    let style = shown.dragging.then(|| {
+        let opacity = (1.0 - shown.dx.abs() / width().max(1.0)).max(0.3);
+        format!(
+            "transform:translateX({}px);opacity:{opacity};transition:none",
+            shown.dx
+        )
+    });
     let name = row.name.clone();
+    let close_note = close_note(running, row.pending_text);
     let mut lift = move |event: PointerEvent, cancelled: bool| {
-        if let Some(side) = slide.write().up(event.pointer_id(), width(), cancelled) {
-            if running {
-                return;
-            }
-            gone.set(Some(side));
-            spawn(async move {
-                futures_timer::Delay::new(std::time::Duration::from_millis(140)).await;
-                on_remove.call(());
-            });
+        let close = slide.write().up(event.pointer_id(), width(), cancelled);
+        if close.is_some() && close_note.is_none() {
+            on_remove.call(());
         }
     };
     rsx! {
@@ -329,7 +319,7 @@ fn ToolRow(
                 }
             },
             onpointerdown: move |event: PointerEvent| {
-                if event.pointer_type() != "mouse" && event.is_primary() {
+                if close_note.is_none() && event.pointer_type() != "mouse" && event.is_primary() {
                     let point = event.client_coordinates();
                     slide.write().down(event.pointer_id(), point.x, point.y);
                 }
@@ -347,7 +337,7 @@ fn ToolRow(
                 },
                 span { class: "phone-tool-icon",
                     if let Some(icon) = row.favicon.clone() {
-                        img { class: "phone-site-icon", src: "{icon}", alt: "", width: "18", height: "18" }
+                        img { class: "phone-site-icon", src: "{icon}", alt: "", width: "18", height: "18", referrerpolicy: "no-referrer" }
                     } else {
                         PhoneIcon { name: row.icon }
                     }
@@ -357,8 +347,8 @@ fn ToolRow(
                     if !row.detail.is_empty() { span { class: "phone-tool-where", "{row.detail}" } }
                 }
             }
-            Button { class: "phone-tool-close", r#type: "button", aria_label: "Close {name}", disabled: running,
-                title: if running { Some("Stop the shell to close this tab") } else { None },
+            Button { class: "phone-tool-close", r#type: "button", aria_label: "Close {name}", disabled: close_note.is_some(),
+                title: close_note,
                 onpointerdown: move |event: PointerEvent| event.stop_propagation(),
                 onclick: move |_| { if !gate.swallowed() { on_remove.call(()); } },
                 PhoneIcon { name: "x" }
@@ -367,12 +357,21 @@ fn ToolRow(
     }
 }
 
+fn close_note(running: bool, pending_text: bool) -> Option<&'static str> {
+    if running {
+        Some("Stop the shell to close this tab")
+    } else if pending_text {
+        Some("Send or discard the page text first")
+    } else {
+        None
+    }
+}
+
 /// More: only the rare things for the tool on screen.
 #[component]
 pub(super) fn MoreSheet(
     app: Signal<AppState>,
     entry: state::Entry,
-    context: Contexts,
     busy: Vec<u64>,
     editor: bool,
     on_close: EventHandler<()>,
@@ -384,7 +383,6 @@ pub(super) fn MoreSheet(
             && entry.tool() == Some(Tool::Browser)
             && (menu.pane, menu.tab) == (entry.id, entry.active)
     });
-    let stores = use_context::<Stores>();
     let clipboard = try_use_context::<crate::platform::clipboard::Clipboard>();
     let sheet_id = format!("phone-tools-more-sheet-{}", entry.id);
     use_hook({
@@ -399,15 +397,18 @@ pub(super) fn MoreSheet(
     };
     let url = tab
         .as_ref()
-        .filter(|tab| !editor && tab.tool == Some(Tool::Browser))
-        .map(|tab| tab.browser.url.clone())
-        .filter(|url| !url.is_empty() && url != "about:blank");
+        .filter(|tab| !editor && tab.tool == Tool::Browser)
+        .and_then(|tab| crate::features::browser::external_page_url(&tab.browser.url))
+        .map(|url| url.to_string());
     let name = match &tab {
         _ if editor => "Editor".to_owned(),
-        Some(tab) if tab.tool.is_some_and(|tool| tool != Tool::Browser) => tab.label(),
+        Some(tab) if tab.tool != Tool::Browser => tab.label(),
         _ => "tab".to_owned(),
     };
-    let running = !editor && busy.contains(&entry.active);
+    let note = close_note(
+        !editor && busy.contains(&entry.active),
+        !editor && tab.as_ref().is_some_and(|tab| tab.page_text.is_some()),
+    );
     let scope = entry.scope.clone();
     let pane = entry.id;
     let active_tab = entry.active;
@@ -424,8 +425,7 @@ pub(super) fn MoreSheet(
                                 spawn(async move {
                                     let status = if write.await.is_ok() { "Link copied" } else { "Could not copy the link" };
                                     let mut app = app;
-                                    app.write().ui.shortcut_status = Some(status.into());
-                                    crate::features::shortcuts::clear_shortcut_status(app);
+                                    crate::features::notice::show(app, status);
                                 });
                             } },
                             PhoneIcon { name: "copy" }
@@ -458,16 +458,18 @@ pub(super) fn MoreSheet(
                         }
                     }
                 }
-                Button { r#type: "button", disabled: running,
-                    title: if running { Some("Stop the shell to close this tab") } else { None },
+                Button { r#type: "button", disabled: note.is_some(), title: note,
                     onclick: move |_| {
                         if gate.swallowed() || !scope.current(&app.peek()) { return; }
-                        on_close.call(());
-                        match editor_tab {
-                            Some(id) => crate::features::projects::editor::close_tab(app, id),
-                            None if !editor => close_tab(app, &stores, &context, &scope, pane, active_tab),
-                            None => {}
-                        }
+                        let closed = match editor_tab {
+                            Some(id) => {
+                                crate::features::projects::editor::close_tab(app, id);
+                                true
+                            }
+                            None if !editor => close_visible_tab(app, &scope, &VisibleTab::Tool(active_tab)),
+                            None => false,
+                        };
+                        if closed { on_close.call(()); }
                     },
                     PhoneIcon { name: "x" }
                     "Close {name}"

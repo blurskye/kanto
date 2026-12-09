@@ -29,23 +29,25 @@ pub(crate) enum CommandLane {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SandboxUnavailable;
+pub(crate) struct SandboxUnavailable(Platform);
 
 impl std::fmt::Display for SandboxUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Commands need Auto-review or Full access on Windows for now.")
+        f.write_str(match self.0 {
+            Platform::Windows => "Commands need Auto-review or Full access on Windows for now.",
+            _ => "Commands need Auto-review or Full access on this machine.",
+        })
     }
 }
 
 impl std::error::Error for SandboxUnavailable {}
 
-/// Choose the chat command lane, or refuse before a restricted Windows run
-/// can reach any command engine. Explicit bot engines are still selected
-/// separately where those engines are supported.
+/// Choose the default sandbox for restricted commands. Explicit bot engines
+/// are selected separately on Linux.
 pub(crate) fn select(
     platform: Platform,
     access: Option<AccessScope>,
-    bot: bool,
+    explicit_bot_engine: bool,
 ) -> Result<CommandLane, SandboxUnavailable> {
     if !matches!(
         access,
@@ -54,9 +56,9 @@ pub(crate) fn select(
         return Ok(CommandLane::Host);
     }
     match platform {
-        Platform::Windows => Err(SandboxUnavailable),
-        Platform::Linux if !bot => Ok(CommandLane::Bubblewrap),
+        Platform::Linux if !explicit_bot_engine => Ok(CommandLane::Bubblewrap),
+        Platform::Linux => Ok(CommandLane::Host),
         Platform::MacOs => Ok(CommandLane::Seatbelt),
-        _ => Ok(CommandLane::Host),
+        _ => Err(SandboxUnavailable(platform)),
     }
 }

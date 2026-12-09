@@ -19,7 +19,9 @@ fn definition() -> ScheduleDefinition {
             timezone: "UTC".into(),
         },
         overlap: OverlapPolicy::SkipWhileActive,
-        missed: MissedPolicy::Skip { grace_seconds: 30 },
+        missed: MissedPolicy::Skip,
+        approval: ScheduleApproval::AskEachTime,
+        target_chat_id: None,
         limits: kanto_contracts::tasks::TaskLimits {
             model_attempts: 2,
             tool_calls: 3,
@@ -31,39 +33,6 @@ fn definition() -> ScheduleDefinition {
     }
 }
 
-#[tokio::test]
-async fn largest_accepted_event_arguments_remain_readable_after_trigger_injection() {
-    let db = q::tests::fixture().await;
-    let id = "00000000-0000-4000-8000-000000000093";
-    let mut definition = q::tests::event_definition();
-    definition.workflow.as_mut().unwrap().args = serde_json::json!({"payload": ""});
-    let overhead = serde_json::to_vec(&definition).unwrap().len();
-    let room = MAX_SNAPSHOT_BYTES - TRIGGER_RESERVE_BYTES - overhead;
-    definition.workflow.as_mut().unwrap().args["payload"] = serde_json::json!("x".repeat(room));
-    validate_saved_size(&definition).unwrap();
-    let mut too_large = definition.clone();
-    too_large.workflow.as_mut().unwrap().args["payload"] = serde_json::json!("x".repeat(room + 1));
-    assert!(validate_saved_size(&too_large).is_err());
-    save_project_work(&db, id, definition).await;
-    project_run(&db, "run-accepted-boundary", "project").await;
-    assert!(crate::runs::lifecycle::settle(
-        &db,
-        "run-accepted-boundary",
-        TerminalStatus::Completed,
-        None
-    )
-    .await
-    .unwrap());
-    let rows = activity(&db, &owner_principal(), id.into(), None)
-        .await
-        .unwrap()
-        .occurrences;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0].source_run_id.as_deref(),
-        Some("run-accepted-boundary")
-    );
-}
 /// A pin is part of occurrence identity. Prompt schedules keep their stored
 /// bytes and hash, and the same pinned version reconciles to one identity.
 #[test]
@@ -111,7 +80,13 @@ fn occurrence(definition: ScheduleDefinition) -> q::Occurrence {
             reason: None,
             work: None,
             execution_status: None,
+            started_at: None,
+            finished_at: None,
+            outcome: None,
+            delivery: ResultDelivery::NotSent,
             result_through_message_id: None,
+            summary: None,
+            report: None,
             source_run_id: None,
         },
     }
@@ -172,7 +147,7 @@ fn paused_schedules_keep_exact_pool_refs() {
 #[tokio::test]
 async fn persisted_paused_retired_pool_reference_cannot_activate_or_run_now() {
     let db = q::tests::fixture().await;
-    let principal = Principal::verified("owner".into(), "admin".into());
+    let caller = db.owner().await;
     let mut definition = q::tests::definition();
     definition.paused = true;
     definition.selection = ScheduleSelection::Pool {
@@ -185,15 +160,14 @@ async fn persisted_paused_retired_pool_reference_cannot_activate_or_run_now() {
         expected_revision: 0,
         definition: definition.clone(),
     };
-    let view = save_with_calendar(&db, &principal, request, &FixedCalendar, 100)
+    let view = save_with_calendar(&caller, request, &FixedCalendar, 100)
         .await
         .unwrap();
     assert_eq!(view.definition, definition);
     assert_eq!(view.next_at, None);
     assert!(view.support_reason.is_some());
     assert!(pause(
-        &db,
-        &principal,
+        &caller,
         PauseSchedule {
             target: ScheduleMutation {
                 id: view.id.clone(),
@@ -205,8 +179,7 @@ async fn persisted_paused_retired_pool_reference_cannot_activate_or_run_now() {
     .await
     .is_err());
     assert!(run_now_at(
-        &db,
-        &principal,
+        &caller,
         RunScheduleNow {
             target: ScheduleMutation {
                 id: view.id.clone(),
@@ -219,15 +192,82 @@ async fn persisted_paused_retired_pool_reference_cannot_activate_or_run_now() {
     .await
     .is_err());
     assert_eq!(
-        load(&db, &principal, view.id).await.unwrap().definition,
+        load(&db, caller.principal(), view.id)
+            .await
+            .unwrap()
+            .definition,
         definition
     );
 }
 #[tokio::test]
+async fn revoked_session_cannot_save_a_schedule_for_an_enabled_owner() {
+    let db = q::tests::fixture().await;
+    let owner = db.owner().await;
+    let resources = owner.resources();
+    let identity = resources.store.identity();
+    let session = identity
+        .issue_session("owner", unix_timestamp().unwrap() as i64)
+        .await
+        .unwrap();
+    let caller = AuthenticatedCaller::from_session(resources.clone(), session.token.clone())
+        .await
+        .unwrap();
+    identity.revoke_session(&session.token).await.unwrap();
+    let mut definition = q::tests::definition();
+    definition.paused = true;
+    let request = SaveSchedule {
+        id: "00000000-0000-4000-8000-000000000094".into(),
+        expected_revision: 0,
+        definition,
+    };
+    let refused = save_with_calendar(&caller, request.clone(), &FixedCalendar, 100)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        refused.downcast_ref::<Failure>(),
+        Some(Failure::Unavailable)
+    ));
+    let saved = save_with_calendar(&owner, request, &FixedCalendar, 100)
+        .await
+        .unwrap();
+    assert_eq!(saved.revision, 1);
+}
+
+#[tokio::test]
+async fn retire_rechecks_the_session_in_the_writer() {
+    let db = q::tests::fixture().await;
+    let row = q::tests::inserted(&db).await;
+    let resources = db.owner().await.resources().clone();
+    let identity = resources.store.identity();
+    let session = identity
+        .issue_session("owner", unix_timestamp().unwrap() as i64)
+        .await
+        .unwrap();
+    let caller = AuthenticatedCaller::from_session(resources.clone(), session.token.clone())
+        .await
+        .unwrap();
+    identity.revoke_session(&session.token).await.unwrap();
+    let target = ScheduleMutation {
+        id: row.id.clone(),
+        expected_revision: row.revision,
+    };
+    let error = retire(&caller, target.clone()).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Failure>(),
+        Some(Failure::Unavailable)
+    ));
+    let fresh = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    assert!(retire(&fresh, target).await.unwrap().retired);
+}
+
+#[tokio::test]
 async fn repaired_unavailable_one_shot_keeps_original_time_and_is_claimed_once() {
     let db = q::tests::fixture().await;
-    let principal = Principal::verified("owner".into(), "admin".into());
+    let caller = db.owner().await;
     let mut definition = q::tests::definition();
+    definition.selection = q::tests::available_direct_selection(&db).await;
     definition.paused = true;
     definition.timing = ScheduleTiming::Once {
         at: 150,
@@ -241,8 +281,7 @@ async fn repaired_unavailable_one_shot_keeps_original_time_and_is_claimed_once()
     };
     let id = "00000000-0000-4000-8000-000000000081".to_owned();
     let saved = save_with_calendar(
-        &db,
-        &principal,
+        &caller,
         SaveSchedule {
             id: id.clone(),
             expected_revision: 0,
@@ -257,8 +296,7 @@ async fn repaired_unavailable_one_shot_keeps_original_time_and_is_claimed_once()
     definition.selection = direct;
     definition.paused = false;
     let repaired = save_with_calendar(
-        &db,
-        &principal,
+        &caller,
         SaveSchedule {
             id: id.clone(),
             expected_revision: 1,
@@ -273,23 +311,23 @@ async fn repaired_unavailable_one_shot_keeps_original_time_and_is_claimed_once()
     let mut tx = db.transaction().await.unwrap();
     let row = q::load(&mut tx, "owner", &id).await.unwrap().unwrap();
     tx.commit().await.unwrap();
-    assert!(claim_due(&db, &FixedCalendar, &row, 150).await.unwrap());
-    assert!(!claim_due(&db, &FixedCalendar, &row, 150).await.unwrap());
+    assert!(claim_due(&db, &FixedCalendar, &row, 150, 0).await.unwrap());
+    assert!(!claim_due(&db, &FixedCalendar, &row, 150, 0).await.unwrap());
 }
 
 #[tokio::test]
 async fn consumed_one_shot_is_not_rearmed_by_name_edit_or_pause_resume() {
     let db = q::tests::fixture().await;
-    let principal = Principal::verified("owner".into(), "admin".into());
+    let caller = db.owner().await;
     let mut definition = q::tests::definition();
+    definition.selection = q::tests::available_direct_selection(&db).await;
     definition.timing = ScheduleTiming::Once {
         at: 10,
         timezone: "UTC".into(),
     };
     let id = "00000000-0000-4000-8000-000000000080".to_owned();
     save_with_calendar(
-        &db,
-        &principal,
+        &caller,
         SaveSchedule {
             id: id.clone(),
             expected_revision: 0,
@@ -303,12 +341,11 @@ async fn consumed_one_shot_is_not_rearmed_by_name_edit_or_pause_resume() {
     let mut tx = db.transaction().await.unwrap();
     let row = q::load(&mut tx, "owner", &id).await.unwrap().unwrap();
     tx.commit().await.unwrap();
-    assert!(claim_due(&db, &FixedCalendar, &row, 10).await.unwrap());
+    assert!(claim_due(&db, &FixedCalendar, &row, 10, 0).await.unwrap());
     definition.name = "Name only".into();
     assert_eq!(
         save_with_calendar(
-            &db,
-            &principal,
+            &caller,
             SaveSchedule {
                 id: id.clone(),
                 expected_revision: 1,
@@ -323,8 +360,7 @@ async fn consumed_one_shot_is_not_rearmed_by_name_edit_or_pause_resume() {
         None
     );
     let paused = pause(
-        &db,
-        &principal,
+        &caller,
         PauseSchedule {
             target: ScheduleMutation {
                 id: id.clone(),
@@ -337,8 +373,7 @@ async fn consumed_one_shot_is_not_rearmed_by_name_edit_or_pause_resume() {
     .unwrap();
     assert_eq!(
         pause(
-            &db,
-            &principal,
+            &caller,
             PauseSchedule {
                 target: ScheduleMutation {
                     id,
@@ -371,185 +406,66 @@ fn explicit_limits_required_no_default_spend_or_auto_enable() {
     definition.limits.elapsed_seconds = 0;
     assert!(validate(&definition).is_err());
     definition.limits.elapsed_seconds = 30;
-    definition.missed = MissedPolicy::Latest {
-        within_seconds: 8 * 86400,
-    };
+    definition.approval = ScheduleApproval::RunByItself;
     assert!(validate(&definition).is_err());
 }
-fn project_work_definition() -> ScheduleDefinition {
-    let mut definition = definition();
-    definition.timing = ScheduleTiming::AfterProjectWork {
-        outcomes: vec![HookOriginalOutcome::Succeeded],
+#[tokio::test]
+async fn resume_and_run_now_refuse_off_agents_and_unroutable_models() {
+    let db = q::tests::fixture().await;
+    let owner = db.owner().await;
+    let mut definition = q::tests::definition();
+    definition.paused = true;
+    definition.selection = q::tests::available_direct_selection(&db).await;
+    definition.agent_id = Some("off-agent".into());
+    let row = q::tests::insert_definition(&db, definition).await;
+    let check = async |expected| {
+        let target = ScheduleMutation {
+            id: row.id.clone(),
+            expected_revision: row.revision,
+        };
+        let refused = pause(
+            &owner,
+            PauseSchedule {
+                target: target.clone(),
+                paused: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.to_string(), expected);
+        let refused = run_now_at(
+            &owner,
+            RunScheduleNow {
+                target,
+                operation_id: "run-before-ready".into(),
+            },
+            50,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.to_string(), expected);
     };
-    definition.workflow = Some(ScheduledWorkflow {
-        reference: kanto_contracts::workflows::Reference {
-            id: "review-projects".into(),
-            revision: 2,
-        },
-        args: serde_json::json!({"topics": ["first"]}),
-    });
-    definition
-}
-#[test]
-fn project_work_trigger_needs_saved_workflow_explicit_project_and_outcome() {
-    assert!(validate(&project_work_definition()).is_ok());
-    let mut missing_workflow = project_work_definition();
-    missing_workflow.workflow = None;
-    assert!(validate(&missing_workflow).is_err());
-    let mut missing_project = project_work_definition();
-    missing_project.project_directory_id = None;
-    assert!(validate(&missing_project).is_err());
-    let mut no_outcome = project_work_definition();
-    no_outcome.timing = ScheduleTiming::AfterProjectWork {
-        outcomes: Vec::new(),
-    };
-    assert!(validate(&no_outcome).is_err());
-    let mut array_args = project_work_definition();
-    array_args.workflow.as_mut().unwrap().args = serde_json::json!(["not", "an", "object"]);
-    assert!(validate(&array_args).is_err());
-}
-#[test]
-fn project_work_trigger_has_no_clock_time_and_reserves_the_trigger_argument() {
-    let definition = project_work_definition();
-    assert_eq!(support_reason(&FixedCalendar, &definition), None);
-    assert_eq!(
-        calendar::first(&FixedCalendar, &definition.timing, 0).unwrap(),
-        None
-    );
-    assert!(reserve_trigger_key(&definition).is_ok());
-    let mut forged = definition.clone();
-    forged.workflow.as_mut().unwrap().args = serde_json::json!({"trigger": {"run_id": "forged"}});
-    assert!(reserve_trigger_key(&forged).is_err());
-}
-#[test]
-fn project_work_snapshot_adds_only_the_trigger_argument() {
-    let saved = project_work_definition();
-    let mut snapshot = saved.clone();
-    add_trigger(&mut snapshot, "source-run", HookOriginalOutcome::Failed).unwrap();
-    assert_eq!(saved_definition(&snapshot, true), saved);
-    assert_ne!(saved_definition(&snapshot, false), saved);
-    assert_ne!(
-        request_hash(&snapshot).unwrap(),
-        request_hash(&saved).unwrap()
-    );
-    let args = &snapshot.workflow.as_ref().unwrap().args;
-    assert_eq!(args["trigger"]["run_id"], "source-run");
-    assert_eq!(args["trigger"]["outcome"], "failed");
-}
-fn owner_principal() -> Principal {
-    Principal::verified("owner".into(), "admin".into())
-}
-async fn save_project_work(db: &Database, id: &str, definition: ScheduleDefinition) {
-    let mut tx = db.write_transaction().await.unwrap();
-    assert!(q::save(
-        &mut tx,
-        "owner",
-        &SaveSchedule {
-            id: id.into(),
-            expected_revision: 0,
-            definition,
-        },
-        None,
-        0,
-    )
-    .await
-    .unwrap());
-    tx.commit().await.unwrap();
-}
-async fn project_run(db: &Database, run: &str, project: &str) {
-    crate::storage::db::queries::runs::submissions::fixture::insert_agent_run(
-        db,
-        run,
-        1,
-        &format!(r#"{{"execution_principal":"owner","workspace_id":"{project}"}}"#),
+    check(AGENT_UNAVAILABLE).await;
+    let mut agent = crate::storage::db::queries::registry::reviewer_agent();
+    agent.id = "off-agent".into();
+    agent.name = "Schedule routing fixture".into();
+    crate::configuration::service::save_agent(&db, &agent)
+        .await
+        .unwrap();
+    check(AGENT_UNAVAILABLE).await;
+    agent.is_main_agent = true;
+    crate::configuration::service::save_agent(&db, &agent)
+        .await
+        .unwrap();
+    crate::storage::db::test_support::execute(
+        &db,
+        "update provider_accounts set enabled=false where id='original-account'",
     )
     .await
     .unwrap();
-}
-#[tokio::test]
-async fn settled_root_run_records_one_project_work_occurrence() {
-    let db = q::tests::fixture().await;
-    let id = "00000000-0000-4000-8000-000000000091";
-    save_project_work(&db, id, q::tests::event_definition()).await;
-    project_run(&db, "root-run", "project").await;
-    assert!(
-        crate::runs::lifecycle::settle(&db, "root-run", TerminalStatus::Completed, None)
-            .await
-            .unwrap()
-    );
-    // The terminal row already won, so a repeated settlement records nothing new.
-    assert!(
-        !crate::runs::lifecycle::settle(&db, "root-run", TerminalStatus::Completed, None)
-            .await
-            .unwrap()
-    );
-    let occurrences = activity(&db, &owner_principal(), id.into(), None)
+    check(DIRECT_UNAVAILABLE).await;
+    assert!(q::activity_page(&db, "owner", &row.id, None)
         .await
         .unwrap()
-        .occurrences;
-    assert_eq!(occurrences.len(), 1);
-    assert_eq!(occurrences[0].source_run_id.as_deref(), Some("root-run"));
-    assert_eq!(occurrences[0].state, OccurrenceState::Queued);
-    let mut tx = db.transaction().await.unwrap();
-    let snapshot = q::find_occurrence(&mut tx, "owner", &occurrences[0].id)
-        .await
-        .unwrap()
-        .unwrap();
-    tx.commit().await.unwrap();
-    let args = &snapshot.definition.workflow.as_ref().unwrap().args;
-    assert_eq!(args["trigger"]["run_id"], "root-run");
-    assert_eq!(args["trigger"]["outcome"], "succeeded");
-    // The saved schedule keeps its own arguments; only the admitted snapshot has the trigger.
-    let mut tx = db.transaction().await.unwrap();
-    let saved = q::load(&mut tx, "owner", id).await.unwrap().unwrap();
-    tx.commit().await.unwrap();
-    assert!(saved
-        .definition
-        .workflow
-        .as_ref()
-        .unwrap()
-        .args
-        .get("trigger")
-        .is_none());
-}
-#[tokio::test]
-async fn outcome_filter_and_persisted_cancellation_decide_the_trigger() {
-    let db = q::tests::fixture().await;
-    let id = "00000000-0000-4000-8000-000000000092";
-    let mut definition = q::tests::event_definition();
-    definition.timing = ScheduleTiming::AfterProjectWork {
-        outcomes: vec![HookOriginalOutcome::Cancelled],
-    };
-    save_project_work(&db, id, definition).await;
-    project_run(&db, "failed-run", "project").await;
-    project_run(&db, "elsewhere-run", "other-project").await;
-    project_run(&db, "racing-run", "project").await;
-    // A failed root is outside this saved outcome filter.
-    assert!(
-        crate::runs::lifecycle::settle(&db, "failed-run", TerminalStatus::Failed, None)
-            .await
-            .unwrap()
-    );
-    // Another project never matches this schedule.
-    assert!(
-        crate::runs::lifecycle::settle(&db, "elsewhere-run", TerminalStatus::Cancelled, None)
-            .await
-            .unwrap()
-    );
-    // A completion that loses to a durable cancellation request persists as cancelled.
-    sqlx::query("update agent_runs set lifecycle_status='cancelling' where id='racing-run'")
-        .execute(db.sqlite_pool().expect("SQLite fixture"))
-        .await
-        .unwrap();
-    assert!(
-        crate::runs::lifecycle::settle(&db, "racing-run", TerminalStatus::Completed, None)
-            .await
-            .unwrap()
-    );
-    let occurrences = activity(&db, &owner_principal(), id.into(), None)
-        .await
-        .unwrap()
-        .occurrences;
-    assert_eq!(occurrences.len(), 1);
-    assert_eq!(occurrences[0].source_run_id.as_deref(), Some("racing-run"));
+        .is_empty());
 }

@@ -76,8 +76,9 @@ impl ProviderAdapter for FireworksAdapter {
             let (payg, account_label) = match account {
                 Ok(account) => {
                     let endpoint = format!(
-                        "https://api.fireworks.ai/v1/accounts/{}/quotas?pageSize=200",
-                        account.id
+                        "https://api.fireworks.ai/v1/accounts/{}/quotas/{}",
+                        account.id,
+                        payg::MONTHLY_QUOTA
                     );
                     let payg = fetch_authenticated_json(
                         client,
@@ -86,7 +87,7 @@ impl ProviderAdapter for FireworksAdapter {
                         stored_credential,
                     )
                     .await
-                    .and_then(|raw| payg::parse_quotas(&raw))
+                    .and_then(|raw| payg::parse_monthly_quota(&raw, &account.id))
                     .map(super::payg::Status::Available)
                     .unwrap_or(super::payg::Status::Unavailable);
                     (payg, account.label)
@@ -99,6 +100,7 @@ impl ProviderAdapter for FireworksAdapter {
                 payg,
                 account_label,
                 updated_credential: None,
+                codex_usage: None,
             })
         })
     }

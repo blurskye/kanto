@@ -40,6 +40,11 @@ fn row_status_prioritizes_facts_and_keeps_waiting_groups_stable() {
 fn row_status_uses_chat_facts_and_settles_only_after_working() {
     use RowStatus::*;
     let mut chat = StoredChatSummary {
+        started_by: None,
+        running_since: None,
+        queued: false,
+        unread: 0,
+        order: None,
         id: 1,
         title: String::new(),
         updated_at: String::new(),
@@ -89,6 +94,8 @@ fn row_status_uses_chat_facts_and_settles_only_after_working() {
     chat.seen_through = chat.last_message_id;
     assert_eq!(raw(&feed, &chat, false), Idle);
     chat.seen_through = None;
+    assert_eq!(raw(&feed, &chat, false), Done);
+    chat.last_message_id = None;
     assert_eq!(raw(&feed, &chat, false), Idle);
 
     chat.limited = true;
@@ -101,6 +108,7 @@ fn row_status_uses_chat_facts_and_settles_only_after_working() {
                 chat_id: 1,
                 run_id: "r".into(),
                 tool_call_id: "t".into(),
+                handoff: None,
                 questions: vec![],
                 created_at: 0,
                 answers: None,
@@ -118,6 +126,7 @@ fn row_status_uses_chat_facts_and_settles_only_after_working() {
             bot_name: "Bot".into(),
             action: String::new(),
             command: None,
+            command_truncated: Some(false),
             scope: BotScope::Commands,
         },
     ));

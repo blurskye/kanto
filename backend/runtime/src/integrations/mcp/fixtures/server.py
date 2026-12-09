@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable MCP peer: real stdio, including late replies, crashes and hangs."""
+"""Disposable MCP peer: real stdio, including late replies and crashes."""
 import json
 import os
 import subprocess
@@ -30,16 +30,12 @@ def answer(request):
         sys.stderr.write("x" * 70000 + "\nfixture crash " + os.environ.get("MCP_SECRET", "") + "\n")
         sys.stderr.flush()
         os._exit(3)
-    if action == "hang":
-        return
     if action == "stderr-flood":
         def flood():
             while True:
                 os.write(2, b"diagnostic output\n" * 1024)
         threading.Thread(target=flood, daemon=True).start()
         time.sleep(0.05)
-    if action == "slow":
-        time.sleep(2)
     if action == "late":
         with open(os.path.join(HERE, "late-started"), "w"):
             pass
@@ -47,6 +43,15 @@ def answer(request):
             time.sleep(0.01)
     result = {"pid": os.getpid(), "cwd": os.getcwd(), "text": args.get("text", "stdio works"),
               "secret": os.environ.get("MCP_SECRET", ""), "argv": sys.argv[1:]}
+    if action == "mixed":
+        send(request, {
+            "content": [
+                {"type": "image", "mimeType": "image/png", "data": "A" * 131072},
+                {"type": "text", "text": "Fixture caption"},
+            ],
+            "structuredContent": {"answer": 42},
+        })
+        return
     if action == "child":
         child = subprocess.Popen(["python3", "-c", "import time; time.sleep(300)"])
         result["child"] = child.pid
@@ -62,22 +67,26 @@ for line in sys.stdin:
     request = json.loads(line)
     method = request["method"]
     if "--ping" in sys.argv and method in ("initialize", "tools/call"):
-        # Same numeric ID as the client request: the two directions are independent.
-        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "method": "ping"}), flush=True)
-        response = json.loads(next(sys.stdin))
-        assert response == {"jsonrpc": "2.0", "id": request["id"], "result": {}}
+        # One write holds more requests than the reply queue. The reused numeric
+        # ID also checks that the two directions are independent.
+        ids = [request["id"], *(f"ping-{i}" for i in range(11))]
+        burst = "".join(
+            json.dumps({"jsonrpc": "2.0", "id": id_, "method": "ping"}) + "\n"
+            for id_ in ids
+        )
+        os.write(sys.stdout.fileno(), burst.encode())
+        for id_ in ids:
+            assert json.loads(next(sys.stdin)) == {"jsonrpc": "2.0", "id": id_, "result": {}}
         print(json.dumps({"jsonrpc": "2.0", "id": "unsupported", "method": "fixture/unsupported"}), flush=True)
         response = json.loads(next(sys.stdin))
         assert response["id"] == "unsupported" and response["error"]["code"] == -32601
     if method == "initialize":
         # Tests create this file to keep a start in progress while another caller or a removal arrives.
-        if os.path.exists(os.path.join(HERE, "slow-start")):
-            time.sleep(1)
         if os.path.exists(os.path.join(HERE, "hold-initialize")):
             with open(os.path.join(HERE, "initialize-entered"), "w"):
                 pass
-            # The test disables the server while initialize is still unanswered.
-            threading.Event().wait()
+            while not os.path.exists(os.path.join(HERE, "release-initialize")):
+                time.sleep(0.01)
         send(request, {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
                        "serverInfo": {"name": "stdio-fixture", "version": "1"}})
     elif method == "notifications/initialized":
@@ -85,7 +94,9 @@ for line in sys.stdin:
     elif method == "tools/list":
         assert initialized
         schema = {"type": "object", "properties": {"text": {"type": "string"}, "action": {"type": "string"}}}
-        if os.environ.get("MCP_SECRET"):
+        if os.path.exists(os.path.join(HERE, "secret-annotation")):
+            schema["properties"]["text"]["description"] = "Example: " + os.environ["MCP_SECRET"]
+        if os.path.exists(os.path.join(HERE, "secret-schema")):
             schema["properties"][os.environ["MCP_SECRET"]] = {"type": "string"}
         tools = [{"name": "echo", "description": "Echo text and inspect this fixture process.", "inputSchema": schema}]
         # `--tools=N` makes the peer advertise N tools, for catalog-size tests.

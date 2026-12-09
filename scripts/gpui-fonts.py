@@ -6,9 +6,10 @@ instances at the weights the interface uses. Each face gets its own family name,
 JetBrains Mono never takes its place. Inter keeps the web's letter spacing
 (-0.005em) in its advances, because GPUI has no letter spacing.
 
-  uv run --with fonttools --with brotli python3 scripts/gpui-fonts.py
+  uv run --with fonttools==4.60.1 --with brotli==1.1.0 python3 scripts/gpui-fonts.py
 """
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from fontTools.ttLib import TTFont
 from fontTools.varLib.instancer import instantiateVariableFont
@@ -48,8 +49,8 @@ def track(font, em):
             metrics[glyph] = (advance + delta, lsb)
 
 
-def inter(source, weight, style, italic):
-    font = TTFont(WEB / source)
+def inter(out, source, weight, style, italic):
+    font = TTFont(WEB / source, recalcTimestamp=False)
     font.flavor = None
     # opsz 14 is Inter's text size; 13px interface text is drawn with it.
     axes = {"wght": weight}
@@ -58,28 +59,32 @@ def inter(source, weight, style, italic):
     font = instantiateVariableFont(font, axes, inplace=False)
     track(font, LETTER_SPACING_EM)
     rename(font, SANS, style, weight, italic)
-    font.save(OUT / f"KantoInter-{style}.ttf")
+    font.save(out / f"KantoInter-{style}.ttf")
 
 
-def mono(source, weight, style):
-    font = TTFont(WEB / source)
+def mono(out, source, weight, style):
+    font = TTFont(WEB / source, recalcTimestamp=False)
     font.flavor = None
     rename(font, MONO, style, weight, False)
-    font.save(OUT / f"KantoJetBrainsMono-{style}.ttf")
+    font.save(out / f"KantoJetBrainsMono-{style}.ttf")
 
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    inter("InterVariable.woff2", 400, "Regular", False)
-    # The mock sets 450 on tabs and sidebar rows.
-    inter("InterVariable.woff2", 450, "Book", False)
-    inter("InterVariable.woff2", 500, "Medium", False)
-    inter("InterVariable.woff2", 600, "SemiBold", False)
-    inter("InterVariable-Italic.woff2", 400, "Italic", True)
-    mono("JetBrainsMono-Regular.woff2", 400, "Regular")
-    mono("JetBrainsMono-Medium.woff2", 500, "Medium")
-    for licence in ("Inter-LICENSE.txt", "JetBrainsMono-LICENSE.txt"):
-        (OUT / licence).write_bytes((WEB / licence).read_bytes())
+    with TemporaryDirectory(dir=OUT) as staging:
+        out = Path(staging)
+        inter(out, "InterVariable.woff2", 400, "Regular", False)
+        # The mock sets 450 on tabs and sidebar rows.
+        inter(out, "InterVariable.woff2", 450, "Book", False)
+        inter(out, "InterVariable.woff2", 500, "Medium", False)
+        inter(out, "InterVariable.woff2", 600, "SemiBold", False)
+        inter(out, "InterVariable-Italic.woff2", 400, "Italic", True)
+        mono(out, "JetBrainsMono-Regular.woff2", 400, "Regular")
+        mono(out, "JetBrainsMono-Medium.woff2", 500, "Medium")
+        for licence in ("Inter-LICENSE.txt", "JetBrainsMono-LICENSE.txt"):
+            (out / licence).write_bytes((WEB / licence).read_bytes())
+        for face in sorted(out.iterdir()):
+            face.replace(OUT / face.name)
 
 
 if __name__ == "__main__":

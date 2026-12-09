@@ -1,22 +1,21 @@
 //! Thin typed ingress; composition supplies one runtime owner and verified caller.
 use dioxus::prelude::*;
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", unix))]
 use dioxus::server::axum::Extension;
 use kanto_contracts::projects::language::*;
-#[cfg(feature = "server")]
-use kanto_runtime::identity::Principal;
 #[cfg(all(feature = "server", unix))]
 use kanto_runtime::projects::language::{LanguageRefusal, LanguageService, LiveLanguageCaller};
 #[cfg(all(feature = "server", unix))]
 use std::sync::Arc;
 
-#[post("/api/projects/language/open", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/open", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn open_language_document(
     request: OpenDocument,
 ) -> Result<DocumentOpened, ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner.open(&principal, request).await.map_err(error);
+        return owner.open(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -26,13 +25,14 @@ pub async fn open_language_document(
         ))
     }
 }
-#[post("/api/projects/language/change", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/change", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn change_language_document(
     request: ChangeDocument,
 ) -> Result<DocumentVersion, ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner.change(&principal, request).await.map_err(error);
+        return owner.change(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -42,11 +42,12 @@ pub async fn change_language_document(
         ))
     }
 }
-#[post("/api/projects/language/syntax", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/syntax", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn project_syntax(request: SyntaxRequest) -> Result<SyntaxView, ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner.syntax(&principal, request).await.map_err(error);
+        return owner.syntax(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -56,6 +57,7 @@ pub async fn project_syntax(request: SyntaxRequest) -> Result<SyntaxView, Server
         ))
     }
 }
+#[cfg(any(unix, not(feature = "server")))]
 #[post("/api/projects/language/lsp", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn project_language_operation(
     request: LanguageRequest,
@@ -72,16 +74,14 @@ pub async fn project_language_operation(
         ))
     }
 }
-#[post("/api/projects/language/validate-edits", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/validate-edits", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn validate_language_edits(
     request: ValidateEdits,
 ) -> Result<Vec<BufferEditProposal>, ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner
-            .validate_edits(&principal, request)
-            .await
-            .map_err(error);
+        return owner.validate_edits(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -91,11 +91,12 @@ pub async fn validate_language_edits(
         ))
     }
 }
-#[post("/api/projects/language/close", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/close", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn close_language_document(request: DocumentVersion) -> Result<(), ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner.close(&principal, request).await.map_err(error);
+        return owner.close(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -105,11 +106,12 @@ pub async fn close_language_document(request: DocumentVersion) -> Result<(), Ser
         ))
     }
 }
-#[post("/api/projects/language/cancel", principal: Extension<Principal>, owner: Extension<Arc<LanguageService>>)]
+#[cfg(any(unix, not(feature = "server")))]
+#[post("/api/projects/language/cancel", caller: Extension<LiveLanguageCaller>, owner: Extension<Arc<LanguageService>>)]
 pub async fn cancel_language_request(request: CancelLanguageRequest) -> Result<(), ServerFnError> {
     #[cfg(all(feature = "server", unix))]
     {
-        return owner.cancel(&principal, request).await.map_err(error);
+        return owner.cancel(&caller, request).await.map_err(error);
     }
     #[cfg(not(all(feature = "server", unix)))]
     {
@@ -119,6 +121,72 @@ pub async fn cancel_language_request(request: CancelLanguageRequest) -> Result<(
         ))
     }
 }
+// No project folder opens here, so the editor's language routes refuse.
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/open")]
+pub async fn open_language_document(
+    request: OpenDocument,
+) -> Result<DocumentOpened, ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/change")]
+pub async fn change_language_document(
+    request: ChangeDocument,
+) -> Result<DocumentVersion, ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/syntax")]
+pub async fn project_syntax(request: SyntaxRequest) -> Result<SyntaxView, ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/lsp")]
+pub async fn project_language_operation(
+    request: LanguageRequest,
+) -> Result<LanguageReply, ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/validate-edits")]
+pub async fn validate_language_edits(
+    request: ValidateEdits,
+) -> Result<Vec<BufferEditProposal>, ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/close")]
+pub async fn close_language_document(request: DocumentVersion) -> Result<(), ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+#[cfg(all(feature = "server", not(unix)))]
+#[post("/api/projects/language/cancel")]
+pub async fn cancel_language_request(request: CancelLanguageRequest) -> Result<(), ServerFnError> {
+    let _ = request;
+    Err(ServerFnError::new(
+        kanto_runtime::projects::FILES_UNAVAILABLE,
+    ))
+}
+
 #[cfg(all(feature = "server", unix))]
 fn error(error: anyhow::Error) -> ServerFnError {
     // Domain errors here contain no server stderr/protocol bodies/credentials.

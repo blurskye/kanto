@@ -22,7 +22,7 @@ impl TuiApp {
         Ok(())
     }
     fn request_memory_settings(&mut self, operation: Operation) -> anyhow::Result<()> {
-        let write = matches!(operation, Operation::Submit(_) | Operation::SaveFile { .. });
+        let write = matches!(operation, Operation::Submit(_));
         if write && self.state.runtime.is_none() {
             self.selected_mut().transcript.settings.memory.status = operation.failure().into();
             return Ok(());

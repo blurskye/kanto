@@ -227,7 +227,10 @@ fn reported_usage(raw: &Value) -> MediaUsage {
 }
 
 fn count(object: &Value, key: &str) -> Option<u64> {
-    object.get(key)?.as_u64().filter(|count| *count <= i64::MAX as u64)
+    object
+        .get(key)?
+        .as_u64()
+        .filter(|count| *count <= crate::providers::usage_reporting::MAX_USAGE_TOKENS)
 }
 
 /// The provider does not promise unique modalities. Repeated entries leave that
@@ -256,7 +259,10 @@ fn modality_counts<'a>(object: &'a Value, key: &str) -> Vec<(&'a str, u64)> {
 /// The file's state decides the poll. A state that is left out has its default value,
 /// STATE_UNSPECIFIED, which is still processing. Any other value is unknown.
 fn parse_file(raw: &Value, base: &str, name: &str) -> VideoPoll {
-    let state = match raw.get("state") {
+    let Some(file) = raw.as_object() else {
+        return VideoPoll::Unknown(UNKNOWN_STATE);
+    };
+    let state = match file.get("state") {
         None => "STATE_UNSPECIFIED",
         Some(state) => state.as_str().unwrap_or_default(),
     };

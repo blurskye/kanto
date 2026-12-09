@@ -1,137 +1,266 @@
-//! The "+" button and its menu: "Upload files…" and "Saved files". Choosing a row
-//! closes the menu and asks the chat to do the work.
+//! The "+" button. A click picks files to upload at once. Holding it for 450ms, right-clicking it
+//! or pressing the context-menu key opens Saved files instead, and the click that ends a hold
+//! picks nothing. Held, it sinks to .86 over 450ms and springs back in 120ms when let go (the
+//! mock's ComposerActions and .composer-add). There is no menu.
 
-use super::{Composer, ComposerEvent, Menu};
+use super::{Composer, ComposerEvent};
 use crate::{
-    chat::transcript::CopyTooltip,
-    dropdown::{self, Placement},
     icons,
-    theme::{px, Theme, ROW},
+    motion::Transition,
+    theme::{px, Theme},
 };
-use gpui::{div, prelude::*, AnyElement, ClickEvent, Context, Window};
+use gpui::{
+    div, prelude::*, ClickEvent, Context, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseUpEvent, Task, Window,
+};
+use std::time::Duration;
 
-/// The menu's natural height: two 28px rows, 4px padding and the hairline. A menu opens above
-/// the button when it would not fit below it.
-const MENU_HEIGHT: f32 = 2. * ROW + 8. + 2.;
+/// The round "+" button and its glyph.
+const ADD: f32 = 36.;
+const PLUS: f32 = 21.;
+/// How long a press lasts before it opens Saved files (the mock's HOLD_MS), and how long the
+/// button takes to sink while held.
+pub(super) const HOLD: Duration = Duration::from_millis(450);
+/// How fast the button springs back when let go (.composer-add's 120ms transform).
+pub(super) const RELEASE: Duration = Duration::from_millis(120);
+/// How far a held button sinks (.composer-add.pressing).
+pub(super) const PRESSED_SCALE: f32 = 0.86;
+pub(super) const TOOLTIP: &str = "Add files (hold for Saved files)";
 
-/// The web keeps 16px between a menu and the window edge.
-const EDGE_GAP: f32 = 16.;
+/// The "+" button's press.
+pub(super) struct AddPress {
+    /// Pressed and not let go yet: the button sinks.
+    pressing: bool,
+    /// The press became a hold, so the click that ends it picks no files.
+    held: bool,
+    timer: Option<Task<()>>,
+    scale: Transition,
+    mix: f32,
+}
 
-impl Composer {
-    pub(super) fn attach_control(
-        &self,
-        theme: Theme,
-        window: &Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> AnyElement {
-        let open = self.menu == Some(Menu::Attach);
-        let trigger = self.attach_trigger(theme, cx);
-        let menu = open.then(|| menu_panel(theme, cx));
-        dropdown::floating(
-            trigger,
-            menu,
-            self.attach_placement(window),
-            px(8.),
-            cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| this.close_menu(window, cx)),
-        )
+impl AddPress {
+    pub(super) fn new() -> Self {
+        Self {
+            pressing: false,
+            held: false,
+            timer: None,
+            scale: Transition::new(1., RELEASE).with_easing(crate::motion::css_ease_out),
+            mix: 1.,
+        }
     }
 
-    fn attach_trigger(&self, theme: Theme, cx: &mut Context<Self>) -> crate::motion::Feedback {
+    /// Steps the button's scale: down over 450ms while pressed, back over 120ms.
+    pub(super) fn step(&mut self, enabled: bool, window: &mut Window) {
+        let (target, duration) = if self.pressing {
+            (PRESSED_SCALE, HOLD)
+        } else {
+            (1., RELEASE)
+        };
+        let enabled = enabled && !crate::settings::prefs::reduces_motion();
+        self.mix = self.scale.draw_timed(target, duration, enabled, window);
+    }
+}
+
+/// The context-menu key (or Shift+F10) opens Saved files, as a right-click does.
+fn opens_saved(keystroke: &Keystroke) -> bool {
+    let modifiers = keystroke.modifiers;
+    match keystroke.key.as_str() {
+        "menu" => !modifiers.modified(),
+        "f10" => modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform,
+        _ => false,
+    }
+}
+
+impl Composer {
+    pub(super) fn attach_control(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = self.add.mix;
+        let ink = theme.text;
         crate::motion::feedback(
-            div().id("composer-add"),
+            div()
+                .id("composer-add")
+                .debug_selector(|| "composer-add".into()),
             gpui::transparent_black(),
             theme.hover,
             theme.hover,
             theme.motion,
         )
         .focus_outline(theme.secondary)
-        .focus_outline_style(1.5, 1., ROW / 2.)
-        .colored_child(theme.secondary, theme.text, theme.text, move |ink| {
-            icons::icon(icons::PLUS, px(21.), ink).into_any_element()
+        .focus_outline_style(1.5, 1., ADD / 2.)
+        // The face is drawn at the press's own scale; the 36px hit area stays put.
+        .face(PRESSED_SCALE, move |fill, _| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(ADD * scale))
+                .rounded_full()
+                .bg(fill)
+                .child(icons::icon(icons::PLUS, px(PLUS * scale), ink))
+                .into_any_element()
         })
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(ROW))
-        .h(px(ROW))
+        .w(px(ADD))
+        .h(px(ADD))
         .rounded_full()
         .cursor_pointer()
-        .tooltip(|_, cx| cx.new(|_| CopyTooltip("Add files")).into())
-        .child(dropdown::measure(self.attach_bounds.clone()))
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle(Menu::Attach, cx)))
+        .tooltip(crate::tooltip::text(TOOLTIP))
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if !*hovered {
+                this.release_add(cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.press_add(cx)),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| this.release_add(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseUpEvent, _, cx| this.release_add(cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_saved(cx);
+            }),
+        )
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            if opens_saved(&event.keystroke) {
+                cx.stop_propagation();
+                this.open_saved(cx);
+            }
+        }))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.click_add(cx)))
     }
 
-    /// Below the button unless the menu does not fit there and fits above it.
-    /// Before the button has been painted once, the menu opens below.
-    fn attach_placement(&self, window: &Window) -> Placement {
-        let Some(button) = self.attach_bounds.get() else {
-            return Placement::Below { end: false };
-        };
-        let viewport = window.viewport_size();
-        let below = viewport.height - button.bottom() - px(EDGE_GAP);
-        let above = button.top() - px(EDGE_GAP);
-        if below < px(MENU_HEIGHT) && above > below {
-            Placement::Above { end: false }
-        } else {
-            Placement::Below { end: false }
+    /// A press starts the hold: after 450ms it opens Saved files.
+    fn press_add(&mut self, cx: &mut Context<Self>) {
+        self.add.held = false;
+        self.add.pressing = true;
+        self.add.timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOLD).await;
+            this.update(cx, |this, cx| {
+                this.add.held = true;
+                this.open_saved(cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Letting go (or leaving the button) before the hold ends it; the button springs back.
+    fn release_add(&mut self, cx: &mut Context<Self>) {
+        if self.add.pressing {
+            self.add.pressing = false;
+            self.add.timer = None;
+            cx.notify();
         }
     }
-}
 
-fn menu_panel(theme: Theme, cx: &mut Context<Composer>) -> AnyElement {
-    dropdown::surface(theme)
-        .w(px(280.))
-        .child(menu_row(
-            icons::PLUS,
-            "Upload files…",
-            theme,
-            ComposerEvent::UploadFiles,
-            cx,
-        ))
-        .child(menu_row(
-            icons::FOLDER,
-            "Saved files",
-            theme,
-            ComposerEvent::SavedFiles,
-            cx,
-        ))
-        .into_any_element()
-}
+    fn open_saved(&mut self, cx: &mut Context<Self>) {
+        self.add.pressing = false;
+        self.add.timer = None;
+        cx.emit(ComposerEvent::SavedFiles);
+        cx.notify();
+    }
 
-/// The web's `composer-menu-row`: the shared 28px menu row. Choosing it closes the menu and
-/// emits `event`.
-fn menu_row(
-    glyph: &'static str,
-    label: &'static str,
-    theme: Theme,
-    event: ComposerEvent,
-    cx: &mut Context<Composer>,
-) -> impl IntoElement {
-    dropdown::row(label, theme)
-        .child(dropdown::row_icon(glyph, theme))
-        .child(label)
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.close_menu(window, cx);
-            cx.emit(event.clone());
-        }))
+    /// A click picks files, unless it ends a hold that already opened Saved files.
+    fn click_add(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.add.held) {
+            return;
+        }
+        cx.emit(ComposerEvent::UploadFiles);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AppContext, TestAppContext};
+    use std::{cell::RefCell, rc::Rc};
+
+    fn watch(
+        composer: &gpui::Entity<Composer>,
+        cx: &mut TestAppContext,
+    ) -> Rc<RefCell<Vec<ComposerEvent>>> {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(composer, move |_, event: &ComposerEvent, _| {
+                seen.borrow_mut().push(event.clone())
+            })
+            .detach()
+        });
+        events
+    }
+
+    #[test]
+    fn the_button_matches_the_mock() {
+        assert_eq!(HOLD, Duration::from_millis(450));
+        assert_eq!(RELEASE, Duration::from_millis(120));
+        assert_eq!(PRESSED_SCALE, 0.86);
+        assert_eq!(TOOLTIP, "Add files (hold for Saved files)");
+    }
 
     #[gpui::test]
-    fn opening_files_does_not_fill_the_add_button(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext;
+    fn a_click_picks_files_at_once(cx: &mut TestAppContext) {
         let composer = cx.new(Composer::new);
+        let events = watch(&composer, cx);
         composer.update(cx, |composer, cx| {
-            composer.menu = Some(Menu::Attach);
-            let trigger = composer.attach_trigger(Theme::dark(), cx);
-            assert_eq!(
-                trigger.background_target(false, false, false),
-                gpui::transparent_black()
-            );
+            composer.press_add(cx);
+            assert!(composer.add.pressing);
+            composer.release_add(cx);
+            composer.click_add(cx);
         });
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), [ComposerEvent::UploadFiles]);
+        // The released press opens nothing later.
+        cx.executor().advance_clock(HOLD);
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), [ComposerEvent::UploadFiles]);
+    }
+
+    #[gpui::test]
+    fn a_hold_opens_saved_files_and_its_click_picks_nothing(cx: &mut TestAppContext) {
+        let composer = cx.new(Composer::new);
+        let events = watch(&composer, cx);
+        composer.update(cx, |composer, cx| composer.press_add(cx));
+        cx.executor().advance_clock(HOLD - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty());
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(*events.borrow(), [ComposerEvent::SavedFiles]);
+        composer.update(cx, |composer, cx| {
+            assert!(!composer.add.pressing);
+            composer.release_add(cx);
+            composer.click_add(cx);
+            // The next click is a plain click again.
+            composer.press_add(cx);
+            composer.release_add(cx);
+            composer.click_add(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            [ComposerEvent::SavedFiles, ComposerEvent::UploadFiles]
+        );
+    }
+
+    #[test]
+    fn the_context_menu_key_opens_saved_files() {
+        let key = |text: &str| Keystroke::parse(text).unwrap();
+        assert!(opens_saved(&key("menu")));
+        assert!(opens_saved(&key("shift-f10")));
+        assert!(!opens_saved(&key("f10")));
+        assert!(!opens_saved(&key("ctrl-menu")));
     }
 }

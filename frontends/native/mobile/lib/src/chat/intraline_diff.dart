@@ -77,26 +77,28 @@ List<TextSpan> emphasizeChanges(
 ) {
   final ranges = changedRanges(text, counterpart);
   final result = <TextSpan>[];
-  var cursor = 0;
+  if (ranges.isEmpty) return tokens;
+  var offset = 0;
+  var rangeIndex = 0;
   for (final token in tokens) {
     final value = token.text ?? '';
-    final start = cursor;
-    cursor += value.length;
-    final boundaries = <int>{start, cursor};
-    for (final range in ranges) {
-      for (final boundary in [range.start, range.end]) {
-        if (boundary > start && boundary < cursor) boundaries.add(boundary);
+    final end = offset + value.length;
+    var cursor = offset;
+    while (cursor < end) {
+      while (rangeIndex < ranges.length && ranges[rangeIndex].end <= cursor) {
+        rangeIndex++;
       }
-    }
-    final sorted = boundaries.toList()..sort();
-    for (var i = 0; i + 1 < sorted.length; i++) {
-      final at = sorted[i];
-      final changed = ranges.any(
-        (range) => at >= range.start && at < range.end,
-      );
+      final range = rangeIndex < ranges.length ? ranges[rangeIndex] : null;
+      final changed = range != null && range.start <= cursor;
+      final boundary = range == null
+          ? end
+          : changed
+          ? range.end
+          : range.start;
+      final next = boundary < end ? boundary : end;
       result.add(
         TextSpan(
-          text: value.substring(at - start, sorted[i + 1] - start),
+          text: value.substring(cursor - offset, next - offset),
           style: changed
               ? (token.style ?? const TextStyle()).copyWith(
                   backgroundColor: background,
@@ -104,7 +106,9 @@ List<TextSpan> emphasizeChanges(
               : token.style,
         ),
       );
+      cursor = next;
     }
+    offset = end;
   }
   return result;
 }

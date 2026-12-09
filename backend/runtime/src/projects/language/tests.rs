@@ -90,7 +90,7 @@ impl Fixture {
     async fn open(&self, path: &str, text: &str, language: &str) -> DocumentOpened {
         self.service
             .open(
-                &self.principal,
+                &self.caller().await,
                 OpenDocument {
                     scope: self.scope.clone(),
                     path: path.into(),
@@ -102,14 +102,56 @@ impl Fixture {
             .await
             .unwrap()
     }
+    #[cfg(target_os = "linux")]
+    fn fixture_config(&self) -> kanto_contracts::lsp::LspServerConfig {
+        lsp::read_registry(&self.root)
+            .unwrap()
+            .into_iter()
+            .find(|server| server.id == "fixture")
+            .unwrap()
+    }
     fn install_fake(&self) {
-        fixture_server::register(&self.root, &self.principal, &[]);
+        fixture_server::register(&self.root, &[]);
     }
     async fn caller(&self) -> LiveLanguageCaller {
         LiveLanguageCaller::authenticate(
             self.service.runtime_id.clone(),
             self.service.database.clone(),
             self.token.clone(),
+        )
+        .await
+        .unwrap()
+    }
+    #[cfg(target_os = "linux")]
+    async fn agent_project(&self, chat_id: i64) -> RunLanguageProject {
+        let id = self.scope.project_directory_id.clone();
+        let directory = Projects::new(self.service.database.clone())
+            .open_frozen(self.principal.user_id(), &id)
+            .await
+            .unwrap();
+        let request = serde_json::from_value(json!({
+            "prompt": "Inspect a file",
+            "chat_id": chat_id,
+            "workspace_id": id,
+            "execution_principal": self.principal.user_id(),
+        }))
+        .unwrap();
+        RunLanguageProject {
+            request: Arc::new(request),
+            id,
+            directory: Arc::new(directory),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn agent_caller(&self, chat_id: i64) -> LiveLanguageCaller {
+        LiveLanguageCaller::for_run(
+            self.service.runtime_id().into(),
+            self.identity.clone(),
+            self.principal.user_id(),
+            Some(kanto_contracts::runs::access::AccessScope::FullAccess),
+            Arc::new(|| Box::pin(async { Ok(()) })),
+            self.agent_project(chat_id).await,
         )
         .await
         .unwrap()
@@ -145,7 +187,7 @@ impl Fixture {
         .unwrap();
         (
             self.service
-                .document(&self.principal, version)
+                .document(&self.caller().await, version)
                 .await
                 .unwrap(),
             pids,
@@ -155,19 +197,21 @@ impl Fixture {
 #[tokio::test]
 async fn saved_language_disable_and_operation_gates_do_not_spawn_or_replace_exact_text() {
     let f = Fixture::new().await;
+    fixture_server::register(&f.root, &["--pull"]);
     let mut config = crate::configuration::service::load(&f.service.database, &f.principal)
         .await
         .unwrap();
     config.preferences.editor.language_servers =
         vec![kanto_contracts::configuration::LanguageServerChoice {
             language: "rust".into(),
-            server_id: None,
-            formatting: false,
-            diagnostics: false,
+            server_id: Some("fixture".into()),
+            formatting: true,
+            diagnostics: true,
         }];
-    crate::configuration::service::save_verified(&f.resources, &f.configuration_caller, config)
-        .await
-        .unwrap();
+    let mut config =
+        crate::configuration::service::save_verified(&f.resources, &f.configuration_caller, config)
+            .await
+            .unwrap();
     let text = "literal\r\n日本👩‍💻\n";
     let version = f.open("main.rs", text, "rust").await.document;
     let caller = f.caller().await;
@@ -177,39 +221,78 @@ async fn saved_language_disable_and_operation_gates_do_not_spawn_or_replace_exac
         request_id: uuid::Uuid::new_v4().to_string(),
         operation,
     };
+    let formatting = LanguageOperation::Formatting {
+        tab_size: 4,
+        insert_spaces: true,
+    };
+    let reply = f
+        .service
+        .lsp(&caller, request(formatting.clone()))
+        .await
+        .unwrap();
+    assert!(matches!(reply.result, LanguageResult::EditProposal(_)));
+    let reply = f
+        .service
+        .lsp(&caller, request(LanguageOperation::Diagnostics))
+        .await
+        .unwrap();
+    assert!(matches!(reply.result, LanguageResult::Diagnostics { .. }));
+    let document = f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .unwrap();
+    let processes = || {
+        std::fs::read_dir(f.root.join("project"))
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("processes-")
+            })
+            .count()
+    };
+    let started = processes();
+    assert_eq!(started, 1);
+    let saved = &mut config.preferences.editor.language_servers[0];
+    saved.formatting = false;
+    saved.diagnostics = false;
+    let mut config =
+        crate::configuration::service::save_verified(&f.resources, &f.configuration_caller, config)
+            .await
+            .unwrap();
+    for (operation, expected) in [
+        (formatting, "Formatting is disabled"),
+        (LanguageOperation::Diagnostics, "Diagnostics are disabled"),
+    ] {
+        let reply = f.service.lsp(&caller, request(operation)).await.unwrap();
+        assert!(
+            matches!(reply.result, LanguageResult::Unavailable { reason } if reason.starts_with(expected))
+        );
+        assert!(document.state.lock().await.server.is_some());
+        assert_eq!(
+            processes(),
+            started,
+            "operation gates must not spawn a replacement"
+        );
+    }
+    config.preferences.editor.language_servers[0].server_id = None;
+    crate::configuration::service::save_verified(&f.resources, &f.configuration_caller, config)
+        .await
+        .unwrap();
     let reply = f
         .service
         .lsp(&caller, request(LanguageOperation::Hover { offset: 0 }))
         .await
         .unwrap();
-    assert!(matches!(reply.result, LanguageResult::Unavailable { .. }));
-    let document = f.service.document(&f.principal, &version).await.unwrap();
-    assert_eq!(document.state.lock().await.syntax.text, text);
+    assert!(
+        matches!(reply.result, LanguageResult::Unavailable { reason } if reason.contains("explicitly disabled"))
+    );
     assert!(document.state.lock().await.server.is_none());
-    let mut config = crate::configuration::service::load(&f.service.database, &f.principal)
-        .await
-        .unwrap();
-    config.preferences.editor.language_servers =
-        vec![kanto_contracts::configuration::LanguageServerChoice {
-            language: "rust".into(),
-            server_id: Some("fixture".into()),
-            formatting: false,
-            diagnostics: false,
-        }];
-    crate::configuration::service::save_verified(&f.resources, &f.configuration_caller, config)
-        .await
-        .unwrap();
-    for operation in [
-        LanguageOperation::Formatting {
-            tab_size: 4,
-            insert_spaces: true,
-        },
-        LanguageOperation::Diagnostics,
-    ] {
-        let reply = f.service.lsp(&caller, request(operation)).await.unwrap();
-        assert!(matches!(reply.result, LanguageResult::Unavailable { .. }));
-        assert!(document.state.lock().await.server.is_none());
-    }
+    assert_eq!(processes(), started);
     assert_eq!(document.state.lock().await.syntax.text, text);
     f.finish().await;
 }
@@ -222,13 +305,13 @@ async fn live_paired_language_caller_rechecks_its_exact_device() {
     let now = auth_now().unwrap();
     let endpoint = "a".repeat(64);
     let other_endpoint = "b".repeat(64);
-    let own = "device_AAAAAAAAAAAAAAAAAAAA";
-    let other = "device_BBBBBBBBBBBBBBBBBBBB";
+    let own = "dev_AAAAAAAAAAAAAAAAAAAA";
+    let other = "dev_BBBBBBBBBBBBBBBBBBBB";
     for (id, peer) in [(own, &endpoint), (other, &other_endpoint)] {
         let invitation = format!("invite_{id}");
         machines
             .create_pairing_invitation(
-                &f.principal,
+                &f.configuration_caller,
                 &invitation,
                 &crate::machines::secret_hash(&[1; 32]),
                 now + 60,
@@ -254,12 +337,12 @@ async fn live_paired_language_caller_rechecks_its_exact_device() {
         .unwrap();
     assert_eq!(caller.verify().await.unwrap(), f.principal);
     machines
-        .revoke_device(&f.principal, other, now)
+        .revoke_device(&f.configuration_caller, other)
         .await
         .unwrap();
     assert_eq!(caller.verify().await.unwrap(), f.principal);
     machines
-        .revoke_device(&f.principal, own, now)
+        .revoke_device(&f.configuration_caller, own)
         .await
         .unwrap();
     assert!(caller.verify().await.is_err());
@@ -274,6 +357,7 @@ async fn live_paired_language_caller_rechecks_its_exact_device() {
 #[tokio::test]
 async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     let f = Fixture::new().await;
+    let caller = f.caller().await;
     let opened = f
         .open("main.rs", "fn main() {\n let x = \"é🙂\";\n}\n", "rust")
         .await;
@@ -283,7 +367,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     };
     let length = f
         .service
-        .document(&f.principal, &opened.document)
+        .document(&f.caller().await, &opened.document)
         .await
         .unwrap()
         .state
@@ -295,7 +379,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     let view = f
         .service
         .syntax(
-            &f.principal,
+            &f.caller().await,
             SyntaxRequest {
                 range: ByteRange {
                     start: 0,
@@ -312,7 +396,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     let next = f
         .service
         .change(
-            &f.principal,
+            &caller,
             ChangeDocument {
                 document: opened.document.clone(),
                 next_revision: 2,
@@ -324,26 +408,35 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
         )
         .await
         .unwrap();
-    assert!(f.service.syntax(&f.principal, request).await.is_err());
+    assert!(f.service.syntax(&f.caller().await, request).await.is_err());
     let mut wrong = next.clone();
     wrong.scope.client_epoch = "epoch-b".into();
-    assert!(f.service.close(&f.principal, wrong).await.is_err());
+    assert!(f.service.close(&caller, wrong).await.is_err());
     let mut wrong = next.clone();
     wrong.scope.runtime_id = "different-runtime".into();
-    assert!(f.service.close(&f.principal, wrong).await.is_err());
-    assert!(f
-        .service
-        .close(
-            &Principal::verified("other".into(), "admin".into()),
-            next.clone()
-        )
+    assert!(f.service.close(&caller, wrong).await.is_err());
+    sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','admin',true,1,1)")
+        .execute(f.service.database.sqlite_pool().unwrap())
         .await
-        .is_err());
+        .unwrap();
+    let other = f
+        .identity
+        .issue_session("other", auth_now().unwrap())
+        .await
+        .unwrap();
+    let other = LiveLanguageCaller::from_session(
+        f.scope.runtime_id.clone(),
+        f.identity.clone(),
+        other.token,
+    )
+    .await
+    .unwrap();
+    assert!(f.service.close(&other, next.clone()).await.is_err());
     for path in ["../escape", "/absolute", "./main.rs", "a/../main.rs"] {
         assert!(f
             .service
             .open(
-                &f.principal,
+                &f.caller().await,
                 OpenDocument {
                     scope: f.scope.clone(),
                     path: path.into(),
@@ -359,7 +452,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     assert!(f
         .service
         .open(
-            &f.principal,
+            &f.caller().await,
             OpenDocument {
                 scope: f.scope.clone(),
                 path: "link.rs".into(),
@@ -375,7 +468,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
     assert_eq!(
         f.service
             .syntax(
-                &f.principal,
+                &f.caller().await,
                 SyntaxRequest {
                     document: plain.document,
                     range: ByteRange { start: 0, end: 6 }
@@ -390,7 +483,7 @@ async fn unsaved_revision_scope_and_plain_text_fallback_never_save_files() {
         std::fs::read_to_string(f.root.join("project/main.rs")).unwrap(),
         "disk content\n"
     );
-    f.service.close(&f.principal, next).await.unwrap();
+    f.service.close(&caller, next).await.unwrap();
     f.finish().await;
 }
 #[tokio::test]
@@ -415,24 +508,36 @@ async fn multi_file_validation_rejects_all_on_stale_unsafe_or_overlapping_edits(
     };
     assert_eq!(
         f.service
-            .validate_edits(&f.principal, good.clone())
+            .validate_edits(&f.caller().await, good.clone())
             .await
             .unwrap(),
         good.proposals
     );
     let mut bad = good.clone();
     bad.proposals[1].document.revision = 0;
-    assert!(f.service.validate_edits(&f.principal, bad).await.is_err());
+    assert!(f
+        .service
+        .validate_edits(&f.caller().await, bad)
+        .await
+        .is_err());
     let mut bad = good.clone();
     bad.proposals[1].path = "../outside.rs".into();
-    assert!(f.service.validate_edits(&f.principal, bad).await.is_err());
+    assert!(f
+        .service
+        .validate_edits(&f.caller().await, bad)
+        .await
+        .is_err());
     let mut bad = good;
     let duplicate = bad.proposals[0].edits[0].clone();
     bad.proposals[0].edits.push(duplicate);
-    assert!(f.service.validate_edits(&f.principal, bad).await.is_err());
+    assert!(f
+        .service
+        .validate_edits(&f.caller().await, bad)
+        .await
+        .is_err());
     assert_eq!(
         f.service
-            .document(&f.principal, &a)
+            .document(&f.caller().await, &a)
             .await
             .unwrap()
             .state
@@ -444,7 +549,7 @@ async fn multi_file_validation_rejects_all_on_stale_unsafe_or_overlapping_edits(
     );
     assert_eq!(
         f.service
-            .document(&f.principal, &b)
+            .document(&f.caller().await, &b)
             .await
             .unwrap()
             .state
@@ -470,7 +575,7 @@ async fn idle_eviction_and_resource_caps_preserve_user_disk_and_explicit_reopen(
     assert!(f
         .service
         .open(
-            &f.principal,
+            &f.caller().await,
             OpenDocument {
                 scope: f.scope.clone(),
                 path: "main.rs".into(),
@@ -490,7 +595,7 @@ async fn idle_eviction_and_resource_caps_preserve_user_disk_and_explicit_reopen(
     f.service.evict_idle().unwrap();
     assert!(f
         .service
-        .document(&f.principal, &versions[0])
+        .document(&f.caller().await, &versions[0])
         .await
         .is_err());
     f.open("main.rs", "retained unsaved", "unknown").await;
@@ -506,7 +611,11 @@ async fn replaced_project_root_cannot_reuse_a_document() {
     let version = f.open("main.rs", "unsaved", "rust").await.document;
     std::fs::rename(f.root.join("project"), f.root.join("old-project")).unwrap();
     std::fs::create_dir(f.root.join("project")).unwrap();
-    assert!(f.service.document(&f.principal, &version).await.is_err());
+    assert!(f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .is_err());
     f.finish().await;
 }
 #[tokio::test]
@@ -540,7 +649,7 @@ async fn fake_lsp_reuses_process_syncs_unsaved_unicode_and_gates_capabilities() 
     version = f
         .service
         .change(
-            &f.principal,
+            &caller,
             ChangeDocument {
                 document: version,
                 next_revision: 2,
@@ -631,7 +740,7 @@ async fn cancel_stalled_child_cleans_owned_process_group() {
         assert!(f.root.join("project/stalled").exists());
         f.service
             .cancel(
-                &f.principal,
+                &caller,
                 CancelLanguageRequest {
                     document,
                     request_id: "cancel-this".into(),
@@ -645,11 +754,8 @@ async fn cancel_stalled_child_cleans_owned_process_group() {
     })
     .await
     .unwrap();
-    assert!(result.is_err());
-    let pids: Vec<i32> = serde_json::from_str(
-        &std::fs::read_to_string(f.root.join("project/processes.json")).unwrap(),
-    )
-    .unwrap();
+    assert!(matches!(result, Err(ref error) if error.is::<LanguageRequestCancelled>()));
+    let pids = fixture_server::single_processes(&f.root.join("project"));
     fixture_server::join_stopped(&f.service).await;
     fixture_server::assert_stopped(&pids).await;
     f.finish().await;
@@ -681,7 +787,7 @@ async fn a_project_without_chats_opens_changes_answers_and_closes() {
     let changed = f
         .service
         .change(
-            &f.principal,
+            &caller,
             ChangeDocument {
                 document: opened.document,
                 next_revision: 2,
@@ -694,7 +800,7 @@ async fn a_project_without_chats_opens_changes_answers_and_closes() {
         .await
         .unwrap();
     assert_eq!(changed.revision, 2);
-    f.service.close(&f.principal, changed).await.unwrap();
+    f.service.close(&caller, changed).await.unwrap();
 }
 
 #[tokio::test]
@@ -705,7 +811,7 @@ async fn a_chat_id_of_zero_is_a_refusal_not_a_server_error() {
     let error = f
         .service
         .open(
-            &f.principal,
+            &f.caller().await,
             OpenDocument {
                 scope,
                 path: "main.rs".into(),

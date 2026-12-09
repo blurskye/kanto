@@ -3,18 +3,26 @@ use crate::{
     features::{
         dialogs::ConfirmSettingsActionDialog,
         draft::{Activity, Edit},
+        hooks::{join_command, split_command},
         run_view, session,
     },
     models::AppState,
     primitives::controls::{Button, Div, Input, Section, Select, Textarea},
 };
 use dioxus::prelude::*;
-use kanto_client::{mcp_settings::McpSettingsConnection, secrets::SecretsConnection};
-use kanto_contracts::{mcp_settings::*, secrets::*};
+use kanto_client::{
+    mcp_settings::McpSettingsConnection, permissions_settings::PermissionsSettingsConnection,
+    secrets::SecretsConnection,
+};
+use kanto_contracts::{
+    mcp_settings::*,
+    secrets::*,
+    tools::policy::{SaveToolPolicy, ToolApproval, ToolPolicyView, ToolRule},
+};
 mod desktop;
 pub(crate) use desktop::tool_label;
 /// Plain help text. RSX text is a format string, so these braces must not appear inline.
-const ENVIRONMENT_EXAMPLE: &str = r#"Example: [{"name":"API_KEY","secret":{"id":"my-key","revision":1}}]. Commands run in the run's project directory, or the runtime data directory without a project."#;
+const ENVIRONMENT_EXAMPLE: &str = r#"Example: [{"name":"API_KEY","secret":{"id":"my-key","revision":1}}]. Use saved secret references, not their values."#;
 #[derive(Clone)]
 struct Draft {
     source: run_view::Source,
@@ -22,42 +30,88 @@ struct Draft {
     expected: Option<i64>,
     definition: McpDefinition,
     json: Option<String>,
-    arguments: String,
+    // Only the wide editor accepts an unparsed command line.
+    command: Option<String>,
     environment: String,
 }
 impl Draft {
-    fn request(&self) -> Result<SaveMcpServer, String> {
-        let mut definition = match &self.json {
-            Some(s) => serde_json::from_str::<McpDefinition>(s)
-                .map_err(|_| "Paste an MCP server definition without secrets.".to_owned())?,
-            None => self.definition.clone(),
-        };
-        if self.json.is_none() {
-            if let McpTransport::Stdio {
-                arguments,
-                environment,
-                ..
-            } = &mut definition.transport
-            {
-                *arguments = self
-                    .arguments
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                *environment = serde_json::from_str(&self.environment).map_err(|_| {
-                    "Environment must be a JSON array of secret names, not values.".to_owned()
-                })?;
+    fn from_server(source: run_view::Source, view: &McpServerView) -> Self {
+        let environment = match &view.definition.transport {
+            McpTransport::Stdio { environment, .. } => {
+                serde_json::to_string_pretty(environment).unwrap_or_else(|_| "[]".into())
             }
+            McpTransport::StreamableHttp { .. } => "[]".into(),
+        };
+        Self {
+            source,
+            activity: Activity::default(),
+            expected: Some(view.reference.revision),
+            definition: view.definition.clone(),
+            json: None,
+            command: None,
+            environment,
         }
-        if self.expected.is_some() && definition.id != self.definition.id {
-            return Err("Update must retain the saved server ID.".into());
+    }
+
+    fn set_local(&mut self, local: bool) {
+        if local == matches!(self.definition.transport, McpTransport::Stdio { .. }) {
+            return;
         }
-        Ok(SaveMcpServer {
+        self.command = None;
+        self.environment = "[]".into();
+        self.definition.transport = if local {
+            McpTransport::Stdio {
+                executable: String::new(),
+                arguments: vec![],
+                project_id: String::new(),
+                environment: vec![],
+            }
+        } else {
+            McpTransport::StreamableHttp {
+                endpoint: String::new(),
+                bearer: None,
+            }
+        };
+    }
+
+    /// What Save sends: a pasted MCP config is imported (its environment
+    /// values become secrets); anything else saves one definition.
+    fn request(&self) -> Result<Saving, String> {
+        if let Some(json) = &self.json {
+            if json.trim().is_empty() {
+                return Err("Paste an MCP config.".into());
+            }
+            return Ok(Saving::Import(ImportMcpServers {
+                json: SecretInput::new(json.clone()),
+                project_id: None,
+            }));
+        }
+        let mut definition = self.definition.clone();
+        if let McpTransport::Stdio {
+            executable,
+            arguments,
+            environment,
+            ..
+        } = &mut definition.transport
+        {
+            if let Some(command) = &self.command {
+                let mut words = split_command(command)?.into_iter();
+                *executable = words.next().unwrap_or_default();
+                *arguments = words.collect();
+            }
+            *environment = serde_json::from_str(&self.environment).map_err(|_| {
+                "Environment must be a JSON array of secret names, not values.".to_owned()
+            })?;
+        }
+        Ok(Saving::Definition(SaveMcpServer {
             expected_revision: self.expected,
             definition,
-        })
+        }))
     }
+}
+enum Saving {
+    Definition(SaveMcpServer),
+    Import(ImportMcpServers),
 }
 #[derive(Clone)]
 struct Grants {
@@ -69,7 +123,7 @@ struct Grants {
 }
 impl Grants {
     fn dirty(&self) -> bool {
-        self.enabled != self.view.enabled || self.tools != self.view.granted_tools
+        self.enabled != self.view.enabled || self.tools != self.view.allowed_tools
     }
 }
 #[derive(Clone)]
@@ -82,9 +136,6 @@ pub(crate) fn McpSettingsPanel(
     app: Signal<AppState>,
     #[props(default = true)] active: bool,
     #[props(default = true)] compact: bool,
-    /// Wide layout: the Extensions "Add" menu asks for a new server (`false`) or a JSON import (`true`).
-    #[props(default)]
-    intent: Option<Signal<Option<bool>>>,
 ) -> Element {
     session::provide();
     let mut page = use_signal(|| None::<McpPage>);
@@ -95,14 +146,17 @@ pub(crate) fn McpSettingsPanel(
     let mut grants = use_signal(|| None::<Grants>);
     let mut search = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
+    let notices = crate::features::notice::use_notices();
     let mut pending = use_signal(|| false);
     let mut refresh = use_signal(|| 0u64);
     let mut loads = use_signal(Edit::default);
     let mut flight = use_signal(Edit::default);
     let mut metadata_source = use_signal(|| None::<run_view::Source>);
     let mut action = use_signal(|| None::<(run_view::Source, Action)>);
-    let mut last_discovery = use_signal(|| None::<(run_view::Source, String)>);
+    let mut last_discovery = use_signal(|| None::<(run_view::Source, DiscoverMcpTools)>);
     let mut discovery_receipt = use_signal(|| None::<McpDiscoveryView>);
+    // Each tool's Off / On / Always allow is its rule in the tool policy.
+    let mut policy = use_signal(|| None::<ToolPolicyView>);
     let identity = use_memo(move || {
         let s = app.read();
         (
@@ -122,7 +176,17 @@ pub(crate) fn McpSettingsPanel(
         let generation = Edit::default();
         loads.set(generation.clone());
         refs.set(vec![]);
+        policy.set(None);
         spawn(async move {
+            let r = match source.endpoint() {
+                Ok(e) => e.load_tool_policy().await,
+                Err(e) => Err(e),
+            };
+            if !source.current() || *loads.peek() != generation {
+                return;
+            }
+            // Without the policy the tool pickers stay disabled; the list still loads.
+            policy.set(r.ok());
             let r = match source.endpoint() {
                 Ok(e) => e.list_mcp_settings(None).await,
                 Err(e) => Err(e),
@@ -197,7 +261,7 @@ pub(crate) fn McpSettingsPanel(
             expected: None,
             json: import.then(String::new),
             definition,
-            arguments: String::new(),
+            command: None,
             environment: "[]".into(),
         }));
     };
@@ -211,7 +275,7 @@ pub(crate) fn McpSettingsPanel(
         let request = match d.request() {
             Ok(r) => r,
             Err(e) => {
-                error.set(Some(e));
+                notices.show(e);
                 return;
             }
         };
@@ -221,8 +285,12 @@ pub(crate) fn McpSettingsPanel(
         flight.set(operation.clone());
         pending.set(true);
         spawn(async move {
+            let import = matches!(request, Saving::Import(_));
             let result = match source.endpoint() {
-                Ok(e) => e.save_mcp_settings(request).await,
+                Ok(e) => match request {
+                    Saving::Definition(request) => e.save_mcp_settings(request).await.map(|_| ()),
+                    Saving::Import(request) => e.import_mcp_settings(request).await.map(|_| ()),
+                },
                 Err(e) => Err(e),
             };
             if !source.current()
@@ -235,7 +303,17 @@ pub(crate) fn McpSettingsPanel(
                 return;
             }
             pending.set(false);
-            match result {Ok(_)=>{draft.set(None);grants.set(None);refresh+=1;error.set(None)},Err(e)=>error.set(Some(format!("{e} Couldn't confirm the change. Your edits were kept; refresh before continuing.")))}
+            match result {
+                Ok(()) => {
+                    draft.set(None);
+                    grants.set(None);
+                    editor_open.set(false);
+                    refresh += 1;
+                    error.set(None)
+                }
+                Err(_) if import => notices.show("Couldn't import these servers."),
+                Err(e) => notices.show(format!("{e} Couldn't confirm the change. Your edits were kept; refresh before continuing.")),
+            }
         });
     };
     let mut save_grants = move |_: ()| {
@@ -255,8 +333,10 @@ pub(crate) fn McpSettingsPanel(
                 Ok(e) => {
                     e.configure_mcp_settings(ConfigureMcpServer {
                         reference: g.view.reference,
+                        policy_revision: g.view.policy_revision,
+                        expected_discovery: None,
                         enabled: g.enabled,
-                        granted_tools: g.tools,
+                        allowed_tools: g.tools,
                     })
                     .await
                 }
@@ -278,61 +358,245 @@ pub(crate) fn McpSettingsPanel(
                         source,
                         activity: Default::default(),
                         enabled: v.enabled,
-                        tools: v.granted_tools.clone(),
+                        tools: v.allowed_tools.clone(),
                         view: v,
                     }));
                     refresh += 1;
                     error.set(None)
                 }
-                Err(e) => error.set(Some(e.to_string())),
+                Err(e) => notices.show(e.to_string()),
             }
         });
     };
-    // The Extensions "Add" menu opens the add or import dialog here.
-    use_effect(move || {
-        let Some(mut intent) = intent else {
-            return;
-        };
-        let Some(import) = intent() else {
-            return;
-        };
-        intent.set(None);
-        // `add` keeps the first render's view; check the live state here.
-        if *pending.peek()
-            || draft.peek().is_some()
-            || grants.peek().as_ref().is_some_and(|g| g.dirty())
-        {
+    // A row's switch turns its server on or off at once, keeping its tools.
+    let mut set_enabled = move |(view, on): (McpServerView, bool)| {
+        if pending() || retained {
             return;
         }
-        let mut add = add;
-        add(import, false);
-    });
-    // Discovery status and the confirm step, shared by both layouts.
-    let operations = rsx! {
-        if let Some((receipt_source,operation_id))=last_discovery() {
-            details {summary {"Discovery status"}
-                if let Some(receipt)=discovery_receipt(){p {role:"status","Discovery {receipt.state:?} for version {receipt.reference.revision}"}}else{p {role:"status","Discovery hasn't finished. Check its status below."}}
-                Button {class:"kanto-button",disabled:busy || !receipt_source.current(),onclick:move |_|{
-                    let source=receipt_source.clone();let id=operation_id.clone();if !source.current() || pending(){return}let operation=Edit::default();flight.set(operation.clone());pending.set(true);
-                    spawn(async move {let result=match source.endpoint(){Ok(e)=>e.inspect_mcp_discovery(id).await,Err(e)=>Err(e)};
-                        if !source.current() || *flight.peek()!=operation{return}pending.set(false);match result {Ok(view)=>discovery_receipt.set(Some(view)),Err(e)=>error.set(Some(format!("Couldn't confirm discovery: {e}")))}
-                    });
-                },"Check discovery status"}
+        let source = run_view::capture(app);
+        let operation = Edit::default();
+        flight.set(operation.clone());
+        pending.set(true);
+        spawn(async move {
+            let result = match source.endpoint() {
+                Ok(e) => {
+                    e.configure_mcp_settings(ConfigureMcpServer {
+                        reference: view.reference,
+                        policy_revision: view.policy_revision,
+                        expected_discovery: None,
+                        enabled: on,
+                        allowed_tools: view.allowed_tools,
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            if !source.current() || *flight.peek() != operation {
+                return;
+            }
+            pending.set(false);
+            match result {
+                Ok(_) => refresh += 1,
+                Err(e) => notices.show(e.to_string()),
+            }
+        });
+    };
+    // A tool's picker saves its rule at once, then reads the server back so
+    // its on count and policy revision match.
+    let set_approval = move |(name, approval): (String, ToolApproval)| {
+        let Some(g) = grants.peek().clone() else {
+            return;
+        };
+        let Some(current) = policy.peek().clone() else {
+            return;
+        };
+        if pending() || !g.source.current() {
+            return;
+        }
+        let key = g.view.reference.tool_policy_key(&name);
+        let mut next = current.policy.clone();
+        match next.rules.iter_mut().find(|rule| rule.tool == key) {
+            Some(rule) => rule.set_approval(approval),
+            None => {
+                let mut rule = ToolRule::unrestricted(key.clone());
+                rule.set_approval(approval);
+                next.rules.push(rule);
             }
         }
-        crate::primitives::motion::Presented { open: action().is_some(),
-        if let Some((action_source,selected))=action() {
-            ConfirmSettingsActionDialog {title:"MCP operation on selected machine?".to_owned(),description:match &selected {Action::Remove(_)=>"Removes this server. Tool calls already running may finish.".to_owned(),Action::Discover(_,_)=>"Connects to this server (or starts its local command) to list its tools. Local commands aren't sandboxed.".to_owned()},action:"Confirm operation".to_owned(),on_cancel:move |_|action.set(None),on_confirm:move |_|{
-                if pending() || stale || !action_source.current(){return}let selected=selected.clone();let source=action_source.clone();
-                if let Action::Discover(_,id)=&selected {last_discovery.set(Some((source.clone(),id.clone())));discovery_receipt.set(None);}
-                action.set(None);pending.set(true);let operation=Edit::default();flight.set(operation.clone());
-                spawn(async move {let result=match source.endpoint(){Ok(e)=>match selected {Action::Remove(r)=>e.remove_mcp_settings(r).await,Action::Discover(reference,operation_id)=>e.discover_mcp_settings(DiscoverMcpTools {reference,operation_id}).await.map(|_|())},Err(e)=>Err(e)};
-                    if !source.current() || *flight.peek()!=operation{return}pending.set(false);match result {Ok(())=>{grants.set(None);refresh+=1;error.set(None)},Err(e)=>error.set(Some(format!("{e} Refresh before trying again.")))}
-                });
-            }}
+        // A rule that says only what the tool does anyway is no rule at all.
+        next.rules
+            .retain(|rule| rule.tool != key || *rule != ToolRule::unrestricted(key.clone()));
+        let source = g.source.clone();
+        let server = g.view.reference.id.clone();
+        let operation = Edit::default();
+        flight.set(operation.clone());
+        pending.set(true);
+        spawn(async move {
+            let result = async {
+                let endpoint = source.endpoint()?;
+                let saved = endpoint
+                    .save_tool_policy(SaveToolPolicy {
+                        expected_revision: current.revision,
+                        policy: next,
+                    })
+                    .await?;
+                if *flight.peek() == operation && source.current() {
+                    policy.set(Some(saved));
+                }
+                read_discovered_server(endpoint, page, &server).await
+            }
+            .await;
+            if *flight.peek() != operation || !source.current() {
+                return;
+            }
+            pending.set(false);
+            match result {
+                Ok(row) => {
+                    apply_discovery(page, grants, &server, row);
+                    error.set(None)
+                }
+                Err(_) => {
+                    notices.show("Couldn't save the tool's setting.");
+                    refresh += 1;
+                }
+            }
+        });
+    };
+    let discovery = last_discovery().filter(|(source, _)| source.current());
+    let receipt = discovery_receipt();
+    let check_discovery = EventHandler::new(move |()| {
+        let Some((source, request)) = last_discovery.peek().clone() else {
+            return;
+        };
+        if pending() || !source.current() {
+            return;
         }
+        let operation = Edit::default();
+        flight.set(operation.clone());
+        pending.set(true);
+        spawn(async move {
+            let result = async {
+                let endpoint = source.endpoint()?;
+                let Some(receipt) = endpoint.inspect_mcp_discovery(request.operation_id).await?
+                else {
+                    return Ok(());
+                };
+                if receipt.reference != request.reference {
+                    return Err(kanto_client::connection::ClientError::InvalidResponse);
+                }
+                if *flight.peek() != operation || !source.current() {
+                    return Ok(());
+                }
+                let terminal = matches!(
+                    receipt.state,
+                    DiscoveryState::Confirmed | DiscoveryState::Unknown
+                );
+                discovery_receipt.set(Some(receipt));
+                if terminal {
+                    let row = read_discovered_server(endpoint, page, &request.reference.id).await?;
+                    if *flight.peek() == operation && source.current() {
+                        apply_discovery(page, grants, &request.reference.id, row);
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            if *flight.peek() == operation && source.current() {
+                pending.set(false);
+                if let Err(e) = result {
+                    notices.show(format!("Couldn't check discovery: {e}"));
+                }
+            }
+        });
+    });
+    let discovery_status = discovery.map(|(_, request)| DiscoveryStatus {
+        reference: request.reference,
+        receipt,
+        busy,
+        check: check_discovery,
+    });
+    let confirm = rsx! {
+        crate::primitives::motion::Presented { open: action().is_some(),
+            if let Some((action_source, selected)) = action() {
+                ConfirmSettingsActionDialog {
+                    title: "MCP operation on selected machine?",
+                    description: match &selected {
+                        Action::Remove(_) => "Removes this server. Tool calls already running may finish.",
+                        Action::Discover(_, _) => "Connects to this server (or starts its local command) to list its tools. Local commands aren't sandboxed.",
+                    }.to_owned(),
+                    action: "Confirm operation",
+                    on_cancel: move |_| action.set(None),
+                    on_confirm: move |_| {
+                        if pending() || stale || !action_source.current() { return; }
+                        let source = action_source.clone();
+                        let selected = selected.clone();
+                        let operation = Edit::default();
+                        action.set(None);
+                        flight.set(operation.clone());
+                        pending.set(true);
+                        spawn(async move {
+                            match selected {
+                                Action::Remove(reference) => {
+                                    let result = match source.endpoint() {
+                                        Ok(endpoint) => endpoint.remove_mcp_settings(reference).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    if !source.current() || *flight.peek() != operation { return; }
+                                    pending.set(false);
+                                    match result {
+                                        Ok(()) => {
+                                            grants.set(None);
+                                            refresh += 1;
+                                            error.set(None);
+                                        }
+                                        Err(e) => notices.show(e.to_string()),
+                                    }
+                                }
+                                Action::Discover(reference, operation_id) => {
+                                    let request = DiscoverMcpTools { reference, operation_id };
+                                    last_discovery.set(Some((source.clone(), request.clone())));
+                                    discovery_receipt.set(None);
+                                    let result = match source.endpoint() {
+                                        Ok(endpoint) => endpoint.discover_mcp_settings(request.clone()).await,
+                                        Err(error) => Err(error),
+                                    };
+                                    if !source.current() || *flight.peek() != operation { return; }
+                                    pending.set(false);
+                                    match result {
+                                        Ok(view) => {
+                                            apply_discovery(page, grants, &request.reference.id, Some(view));
+                                            discovery_receipt.set(Some(McpDiscoveryView {
+                                                operation_id: request.operation_id,
+                                                reference: request.reference,
+                                                state: DiscoveryState::Confirmed,
+                                            }));
+                                            error.set(None);
+                                        }
+                                        Err(e) => notices.show(format!("Couldn't confirm discovery: {e}")),
+                                    }
+                                }
+                            }
+                        });
+                    },
+                }
+            }
         }
     };
+    let in_grants = editor_open()
+        && draft.peek().is_none()
+        && grants.peek().as_ref().is_some_and(|g| {
+            g.source.current()
+                && discovery_status
+                    .as_ref()
+                    .is_some_and(|status| status.reference.id == g.view.reference.id)
+        });
+    let operations = rsx! {
+        if !in_grants {
+            if let Some(status) = discovery_status.as_ref() { {status.render()} }
+        }
+        {confirm}
+    };
+    let discovery_status = discovery_status.filter(|_| in_grants);
     if !compact {
         return desktop::page(desktop::Page {
             app,
@@ -350,23 +614,23 @@ pub(crate) fn McpSettingsPanel(
             loads,
             flight,
             action,
-            last_discovery,
-            discovery_receipt,
+            discovery_status,
             blocked,
             retained,
             stale: stale || metadata_stale,
             save: EventHandler::new(save),
             save_grants: EventHandler::new(save_grants),
+            set_approval: EventHandler::new(set_approval),
+            policy: policy(),
             operations,
+            add: EventHandler::new(move |import: bool| add(import, false)),
+            set_enabled: EventHandler::new(set_enabled),
         });
     }
     rsx! {Section {class:"grid gap-2",inert:if active{None}else{Some("")},aria_hidden:(!active).to_string(),
         oncompositionstart:move |_|{draft.with_mut(|d|if let Some(d)=d{d.activity.composition(true)});grants.with_mut(|g|if let Some(g)=g{g.activity.composition(true)})},
         oncompositionend:move |_|{draft.with_mut(|d|if let Some(d)=d{d.activity.composition(false)});grants.with_mut(|g|if let Some(g)=g{g.activity.composition(false)})},
-        Div {class:"flex items-center justify-between gap-3",
-            h2 {class:"text-xs font-medium text-kanto-muted","MCP servers"}
-            Button {class:"kanto-button",disabled:blocked || retained,onclick:move |_|add(false,false),if !compact {crate::components::shared::icons::IconPlus {}} else {"+ "} "Add server"}
-        }
+        div {class:"sk-section-head",h2 {"MCP servers"}}
         if let Some(e)=error(){p {role:"alert","{e}"}}
         if stale || metadata_stale {p {role:"alert","The machine or session changed. Discard your edits to continue."}}
         if page.read().as_ref().is_some_and(|p|p.items.len()>4) || !search().is_empty() {
@@ -377,33 +641,44 @@ pub(crate) fn McpSettingsPanel(
             Button {class:"kanto-button",onclick:move |_|editor_open.set(true),"Continue editing"}
         }
         if let Some(p)=page() {
-            if p.items.is_empty(){Div {class:"rounded-xl border border-kanto-border bg-kanto-panel p-8 text-center text-xs text-kanto-muted","No servers yet"}}
-            for v in p.items.into_iter().filter(|v|format!("{} {}",v.definition.label,v.reference.id).to_lowercase().contains(&search().to_lowercase())) {
-                Button {key:"{v.reference.id}",class:"kanto-setting-row w-full rounded-xl border border-kanto-border bg-kanto-panel px-3 text-left",disabled:blocked || retained,onclick:{let v=v.clone();move |_|{editor_open.set(true);grants.set(Some(Grants {source:run_view::capture(app),activity:Default::default(),enabled:v.enabled,tools:v.granted_tools.clone(),view:v.clone()}));}},
-                    span {class:"grid gap-1",span {class:"text-[13px] font-medium","{v.definition.label}"}span {class:"text-xs text-kanto-muted","{v.granted_tools.len()} of {v.tools.len()} tools allowed"}}
-                    if !v.enabled {span {class:"text-xs text-kanto-muted","Off"}} span {aria_hidden:"true","›"}
+            crate::features::settings::kit::SkCard {
+                for v in p.items.iter().filter(|v|format!("{} {}",v.definition.label,v.reference.id).to_lowercase().contains(&search().to_lowercase())).cloned() {
+                    crate::features::settings::kit::SkRow {key:"{v.reference.id}",title:v.definition.label.clone(),icon:"plug",meta:desktop::row_meta(&v),
+                        onclick:(!blocked && !retained).then(|| { let v=v.clone(); EventHandler::new(move |()| {
+                            editor_open.set(true);
+                            grants.set(Some(Grants {source:run_view::capture(app),activity:Default::default(),enabled:v.enabled,tools:v.allowed_tools.clone(),view:v.clone()}));
+                        }) }),
+                        end: rsx! {
+                            if desktop::location(&v.definition).is_empty() { span { class: "sk-chip warn", "Needs a command" } }
+                            else { crate::features::settings::kit::SkSwitch { label: format!("Use {}", v.definition.label), value: v.enabled, disabled: blocked || retained,
+                                on_change: { let v = v.clone(); move |on: bool| set_enabled((v.clone(), on)) } } }
+                        },
+                    }
                 }
+                if p.items.is_empty() { p { class: "sk-empty-line", "No servers yet" } }
+                crate::features::settings::kit::MenuButton { label: "Add server", row: true, disabled: blocked || retained,
+                    items: vec![crate::features::settings::kit::MenuItem::new("server", "New server").icon("plug"), crate::features::settings::kit::MenuItem::new("json", "Import JSON…").icon("download")],
+                    on_pick: move |value: String| add(value == "json", false) }
             }
             if let Some(after)=p.next_after {p {class:"text-xs text-kanto-muted","Searches loaded servers only. Load more to search the rest."}
-                Button {class:"kanto-button",disabled:busy,onclick:move |_|{let source=run_view::capture(app);let after=after.clone();let generation=loads.peek().clone();spawn(async move {let r=match source.endpoint(){Ok(e)=>e.list_mcp_settings(Some(after)).await,Err(e)=>Err(e)};if !source.current() || *loads.peek()!=generation{return}match r {Ok(next)=>page.with_mut(|p|if let Some(p)=p{for row in next.items {if !p.items.iter().any(|v|v.reference.id==row.reference.id){p.items.push(row)}}p.next_after=next.next_after}),Err(e)=>error.set(Some(e.to_string()))}});},"Load more"}
+                Button {class:"kanto-button",disabled:busy,onclick:move |_|{let source=run_view::capture(app);let after=after.clone();let generation=loads.peek().clone();spawn(async move {let r=match source.endpoint(){Ok(e)=>e.list_mcp_settings(Some(after)).await,Err(e)=>Err(e)};if !source.current() || *loads.peek()!=generation{return}match r {Ok(next)=>page.with_mut(|p|if let Some(p)=p{for row in next.items {if !p.items.iter().any(|v|v.reference.id==row.reference.id){p.items.push(row)}}p.next_after=next.next_after}),Err(e)=>notices.show(e.to_string())}});},"Load more"}
             }
         }
         if editor_open() {
         if let Some(d)=draft() {
             crate::features::dialogs::SettingsDialog {title:if d.expected.is_some(){"Edit definition"}else if d.json.is_some(){"Import server"}else{"Add server"},desktop:!compact,subtitle:if compact {""} else {"Starts off"},blocked:busy || d.activity.composing,on_close:move |_|editor_open.set(false),
-                if let Some(e)=error(){p {role:"alert","{e}"}}
                 if compact { p {class:"text-xs text-kanto-muted","Starts off"} }
                 Div {class:"grid gap-4",
                 if d.json.is_none() {
                     label {class:"grid gap-1","Name",Input {class:"kanto-input",value:d.definition.label.clone(),disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|d.definition.label=e.value())}}
                     label {class:"grid gap-1","Runs",Select {class:"kanto-input",disabled:blocked,value:if matches!(d.definition.transport,McpTransport::Stdio{..}){"local"}else{"https"},
-                        onchange:move |e:FormEvent|edit(draft,|d|{d.definition.transport=if e.value()=="local" {McpTransport::Stdio {executable:String::new(),arguments:vec![],project_id:String::new(),environment:vec![]}} else {McpTransport::StreamableHttp{endpoint:String::new(),bearer:None}};}),
+                        onchange:move |e:FormEvent|edit(draft,|d|d.set_local(e.value()=="local")),
                         option {value:"https","Remote"} option {value:"local","Local command"}
                     }}
                 }
                 if let Some(json)=d.json.clone() {
                     label {class:"grid gap-1","Server JSON",Textarea {class:"kanto-input min-h-40",value:json,disabled:blocked,oninput:move |e:FormEvent|draft.with_mut(|d|if let Some(d)=d{d.json=Some(e.value());d.activity.edited()})}}
-                    p {class:"text-xs text-kanto-muted","Use secret names for credentials; never put them in arguments. Servers aren't sandboxed."}
+                    p {class:"text-xs text-kanto-muted","Environment values are saved as secrets. Servers aren't sandboxed."}
                 }else{
                     if let McpTransport::StreamableHttp {endpoint,bearer}=d.definition.transport.clone() {
                         label {class:"grid gap-1","Address",Input {class:"kanto-input",value:endpoint,disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|if let McpTransport::StreamableHttp {endpoint,..}=&mut d.definition.transport{*endpoint=e.value()})}}
@@ -414,13 +689,46 @@ pub(crate) fn McpSettingsPanel(
                             for secret in eligible(&refs(),&d.definition.id){option {value:"{secret.reference.id}:{secret.reference.revision}","{secret.definition.name}"}}
                         }}
                     }
-                    if let McpTransport::Stdio {executable,project_id,..}=d.definition.transport.clone() {
-                        label {class:"grid gap-1","Command",Input {class:"kanto-input",value:executable,disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|if let McpTransport::Stdio {executable,..}=&mut d.definition.transport{*executable=e.value()})}}
-                        label {class:"grid gap-1","Arguments (one per line)",Textarea {class:"kanto-input",value:d.arguments.clone(),disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|d.arguments=e.value())}}
+                    if let McpTransport::Stdio {executable,arguments,project_id,..}=d.definition.transport.clone() {
+                        label { class: "grid gap-1", "Command"
+                            Input { class: "kanto-input", value: executable, disabled: blocked,
+                                oninput: move |e: FormEvent| edit(draft, |d| if let McpTransport::Stdio { executable, .. } = &mut d.definition.transport {
+                                    *executable = e.value();
+                                }) }
+                        }
+                        fieldset { class: "grid gap-1", disabled: blocked,
+                            legend { "Arguments" }
+                            for (index, argument) in arguments.into_iter().enumerate() {
+                                Div { key: "{index}", class: "flex items-center gap-2",
+                                    Textarea { class: "kanto-input min-w-0 flex-1", rows: "1", value: argument,
+                                        aria_label: format!("Argument {}", index + 1),
+                                        oninput: move |e: FormEvent| edit(draft, |d| {
+                                            if let McpTransport::Stdio { arguments, .. } = &mut d.definition.transport {
+                                                if let Some(argument) = arguments.get_mut(index) {
+                                                    *argument = e.value();
+                                                }
+                                            }
+                                        }) }
+                                    Button { r#type: "button", class: "kanto-button", aria_label: format!("Remove argument {}", index + 1),
+                                        onclick: move |_| edit(draft, |d| {
+                                            if let McpTransport::Stdio { arguments, .. } = &mut d.definition.transport {
+                                                if index < arguments.len() {
+                                                    arguments.remove(index);
+                                                }
+                                            }
+                                        }), "Remove" }
+                                }
+                            }
+                            Button { r#type: "button", class: "kanto-button",
+                                onclick: move |_| edit(draft, |d| {
+                                    if let McpTransport::Stdio { arguments, .. } = &mut d.definition.transport {
+                                        arguments.push(String::new());
+                                    }
+                                }), "Add argument" }
+                        }
                         details {class:"settings-release-more",summary {"Advanced"}
                         label {class:"grid gap-1","Discovery project ID (optional)",Input {class:"kanto-input",value:project_id,disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|if let McpTransport::Stdio {project_id,..}=&mut d.definition.transport{*project_id=e.value()})}}
-                        label {"Environment secrets (JSON array of names)",Textarea {class:"kanto-input",value:d.environment.clone(),disabled:blocked,oninput:move |e:FormEvent|edit(draft,|d|d.environment=e.value())}}
-                        p {class:"text-xs text-kanto-muted","{ENVIRONMENT_EXAMPLE}"}
+                        EnvironmentEditor { draft, value: d.environment.clone(), blocked, compact: true }
                         }
                     }
                     p {class:"text-xs text-kanto-muted","Save first, then choose this server under Secrets."}
@@ -438,19 +746,29 @@ pub(crate) fn McpSettingsPanel(
         if editor_open() && draft().is_none() {
         if let Some(g)=grants() {
             crate::features::dialogs::SettingsDialog {title:g.view.definition.label.clone(),desktop:!compact,blocked:busy || g.activity.composing,on_close:move |_|{if grants.peek().as_ref().is_some_and(|g|!g.dirty()){grants.set(None);}editor_open.set(false);},
-                if let Some(e)=error(){p {role:"alert","{e}"}}
                 Div {class:"overflow-hidden rounded-xl border border-kanto-border bg-kanto-panel",
-                    label {class:"settings-tool-row flex items-center justify-between",span {"On"},Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:g.enabled,disabled:blocked,onchange:move |e:FormEvent|grants.with_mut(|g|if let Some(g)=g{g.enabled=e.checked();g.activity.edited()})}}
+                    label {class:"settings-tool-row flex items-center justify-between",span {"On"},Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:g.enabled,disabled:blocked,onchange:move |e:FormEvent|{grants.with_mut(|g|if let Some(g)=g{g.enabled=e.checked();g.activity.edited()});save_grants(())}}}
                     Div {class:"settings-tool-row flex items-center justify-between",
                         span {"Tools",small {class:"block text-kanto-muted",if g.view.discovery==DiscoveryState::Confirmed{"{g.view.tools.len()} found"}else{"Not checked yet"}}}
                         Button {class:"kanto-button",disabled:blocked || g.dirty() || !g.view.enabled || g.view.discovery==DiscoveryState::Pending,onclick:{let r=g.view.reference.clone();move |_|action.set(Some((run_view::capture(app),Action::Discover(r.clone(),crate::features::secrets::new_id()))))},"Find tools"}
                     }
                 }
-                for tool in g.view.tools.clone(){label {class:"settings-tool-row flex items-center justify-between",Input {class:"settings-tool-switch",r#type:"checkbox",role:"switch",checked:g.tools.contains(&tool.name),disabled:blocked || g.view.discovery!=DiscoveryState::Confirmed,onchange:{let name=tool.name.clone();move |e:FormEvent|grants.with_mut(|g|if let Some(g)=g{g.tools.retain(|v|v!=&name);if e.checked(){g.tools.push(name.clone())}g.activity.edited()})}},"{tool.name}"}details {summary {"{tool.name} schema / description"}p {"{tool.description}"}pre {class:"whitespace-pre-wrap break-all text-xs","{tool.input_schema}"}}}
+                if let Some(status) = discovery_status.as_ref() { {status.render()} }
+                for tool in g.view.tools.clone() {
+                    crate::components::shared::dropdown::Dropdown { key: "{tool.name}",
+                        value: desktop::approval_key(policy().map_or(ToolApproval::Off, |p| p.policy.approval(&g.view.reference.tool_policy_key(&tool.name)))).to_owned(),
+                        options: desktop::approval_options(), aria_label: tool_label(&tool.name),
+                        row: Some(tool_label(&tool.name)), row_icon: Some("wrench".to_owned()),
+                        disabled: blocked || g.dirty() || g.view.discovery != DiscoveryState::Confirmed || policy().is_none(),
+                        on_change: { let name = tool.name.clone(); move |next: String| if let Some(approval) = desktop::parse_approval(&next) {
+                            let mut set_approval = set_approval;
+                            set_approval((name.clone(), approval));
+                        } } }
+                    details {summary {"{tool.name} schema / description"}p {"{tool.description}"}pre {class:"whitespace-pre-wrap break-all text-xs","{tool.input_schema}"}}
+                }
                 Div {class:"flex flex-wrap gap-2",
-                    Button {class:"kanto-button",disabled:busy && !stale,onclick:move |_|{flight.set(Default::default());pending.set(false);grants.set(None);refresh+=1},"Discard / close"}
-                    Button {class:"kanto-button",disabled:blocked || !g.dirty() || g.activity.composing,onclick:move |_|save_grants(()),"Save"}
-                    Button {class:"kanto-button",disabled:blocked || g.dirty() || draft.peek().is_some(),onclick:{let view=g.view.clone();move |_|{let (arguments,environment)=match &view.definition.transport {McpTransport::Stdio {arguments,environment,..}=>(arguments.join("\n"),serde_json::to_string_pretty(environment).unwrap()),_=>(String::new(),"[]".into())};draft.set(Some(Draft {source:run_view::capture(app),activity:Default::default(),expected:Some(view.reference.revision),definition:view.definition.clone(),json:None,arguments,environment}))}},"Edit definition"}
+                    Button {class:"kanto-button",disabled:busy && !stale,onclick:move |_|{flight.set(Default::default());pending.set(false);grants.set(None);refresh+=1},"Close"}
+                    Button {class:"kanto-button",disabled:blocked || g.dirty() || draft.peek().is_some(),onclick:{let view=g.view.clone();move |_|{draft.set(Some(Draft::from_server(run_view::capture(app),&view)))}},"Edit definition"}
                     Button {class:"kanto-button",disabled:blocked || g.dirty(),onclick:{let r=g.view.reference.clone();move |_|action.set(Some((run_view::capture(app),Action::Remove(r.clone()))))},"Remove…"}
                 }
             }
@@ -459,6 +777,114 @@ pub(crate) fn McpSettingsPanel(
         {operations}
     }}
 }
+#[component]
+fn EnvironmentEditor(
+    draft: Signal<Option<Draft>>,
+    value: String,
+    blocked: bool,
+    #[props(default)] compact: bool,
+) -> Element {
+    rsx! {
+        label { class: if compact { "grid gap-1" } else { "sk-field" },
+            span { "Environment secrets (JSON)" }
+            Textarea { class: if compact { "kanto-input" } else { "sk-input mono" },
+                value, disabled: blocked,
+                oninput: move |e: FormEvent| edit(draft, |d| d.environment = e.value()) }
+            small { "{ENVIRONMENT_EXAMPLE}" }
+        }
+    }
+}
+
+struct DiscoveryStatus {
+    reference: McpRef,
+    receipt: Option<McpDiscoveryView>,
+    busy: bool,
+    check: EventHandler<()>,
+}
+
+impl DiscoveryStatus {
+    fn render(&self) -> Element {
+        let check = self.check;
+        let revision = self.reference.revision;
+        let message = match self.receipt.as_ref().map(|receipt| receipt.state) {
+            Some(DiscoveryState::Confirmed) => "Tool discovery finished.",
+            Some(DiscoveryState::Unknown) => "Tool discovery couldn't be confirmed.",
+            _ if self.busy => "Finding tools…",
+            _ => "Tool discovery hasn't been confirmed.",
+        };
+        rsx! {
+            div {
+                p { role: "status", "{message} Submitted version: {revision}." }
+                Button { class: "kanto-button", disabled: self.busy,
+                    onclick: move |_| check.call(()), "Check discovery status" }
+            }
+        }
+    }
+}
+
+async fn read_discovered_server(
+    endpoint: &impl McpSettingsConnection,
+    page: Signal<Option<McpPage>>,
+    server: &str,
+) -> Result<Option<McpServerView>, kanto_client::connection::ClientError> {
+    let mut after = page.peek().as_ref().and_then(|page| {
+        page.items
+            .iter()
+            .rev()
+            .find(|row| row.reference.id.as_str() < server)
+            .map(|row| row.reference.id.clone())
+    });
+    loop {
+        let next = endpoint.list_mcp_settings(after).await?;
+        if let Some(row) = next
+            .items
+            .into_iter()
+            .find(|row| row.reference.id.as_str() >= server)
+        {
+            return Ok((row.reference.id == server).then_some(row));
+        }
+        let Some(cursor) = next.next_after else {
+            return Ok(None);
+        };
+        after = Some(cursor);
+    }
+}
+
+fn apply_discovery(
+    mut page: Signal<Option<McpPage>>,
+    mut grants: Signal<Option<Grants>>,
+    server: &str,
+    view: Option<McpServerView>,
+) {
+    page.with_mut(|page| {
+        if let Some(page) = page {
+            if let Some(index) = page.items.iter().position(|row| row.reference.id == server) {
+                if let Some(view) = &view {
+                    page.items[index] = view.clone();
+                } else {
+                    page.items.remove(index);
+                }
+            }
+        }
+    });
+    grants.with_mut(|grants| {
+        if grants
+            .as_ref()
+            .is_some_and(|g| g.source.current() && g.view.reference.id == server && !g.dirty())
+        {
+            if let Some(view) = view {
+                if let Some(g) = grants.as_mut() {
+                    g.enabled = view.enabled;
+                    g.tools = view.allowed_tools.clone();
+                    g.view = view;
+                }
+            } else {
+                *grants = None;
+            }
+        }
+    });
+}
+
 fn edit(mut draft: Signal<Option<Draft>>, f: impl FnOnce(&mut Draft)) {
     draft.with_mut(|d| {
         if let Some(d) = d {
@@ -473,7 +899,7 @@ fn eligible(refs: &[SecretView], server: &str) -> Vec<SecretView> {
     refs.iter()
         .filter(|s| {
             s.state == SecretState::Configured
-                && s.definition.project_id.is_none()
+                && s.definition.owner == SecretOwner::You
                 && s.definition.consumers.contains(&SecretConsumer {
                     kind: SecretConsumerKind::McpEnvironment,
                     id: server.into(),
@@ -494,8 +920,9 @@ mod tests {
                 revision: 1,
             },
             definition: SecretDefinition {
+                metadata: None,
                 name: "Token".into(),
-                project_id: None,
+                owner: SecretOwner::You,
                 consumers: vec![SecretConsumer {
                     kind: SecretConsumerKind::McpEnvironment,
                     id: "a".into(),
@@ -503,11 +930,24 @@ mod tests {
                 }],
                 expires_at: None,
             },
-            source: SecretSource::Stored,
             state: SecretState::Configured,
             updated_at: 1,
         };
         assert_eq!(eligible(&[s.clone()], "a").len(), 1);
         assert!(eligible(&[s], "b").is_empty());
+    }
+
+    #[test]
+    fn a_tool_offers_off_on_and_always_allow_and_each_choice_reads_back() {
+        let labels: Vec<_> = desktop::approval_options()
+            .into_iter()
+            .map(|o| o.label)
+            .collect();
+        assert_eq!(labels, ["Off", "On", "Always allow"]);
+        for option in desktop::approval_options() {
+            let approval = desktop::parse_approval(&option.value).expect("every option parses");
+            assert_eq!(desktop::approval_key(approval), option.value);
+        }
+        assert_eq!(desktop::parse_approval("allow"), None);
     }
 }

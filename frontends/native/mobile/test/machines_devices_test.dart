@@ -1,13 +1,16 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/bridge.dart';
-import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/settings/access_devices_page.dart';
+import 'package:kanto/src/grabber_sheet.dart';
 import 'package:kanto/src/settings/connected_machines_page.dart';
+import 'package:kanto/src/settings/paired_devices_section.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> pump(WidgetTester tester, Widget page) async {
@@ -104,25 +107,58 @@ void main() {
       ..add(const api.MachineUpdate.dataChanged(
         machineId: 'desk',
         domain: api.PhoneChangeDomain.accounts,
-      ))
-      ..add(const api.MachineUpdate.dataChanged(
-        machineId: 'desk',
-        domain: api.PhoneChangeDomain.machines,
-      ))
-      ..add(const api.MachineUpdate.dataChanged(
-        machineId: 'desk',
-        domain: api.PhoneChangeDomain.configuration,
-      ))
-      ..add(const api.MachineUpdate.reconnecting(reason: 'Disconnected'))
-      ..add(const api.MachineUpdate.dataChanged(
-        machineId: 'desk',
-        domain: api.PhoneChangeDomain.all,
       ));
+    await Future<void>.delayed(Duration.zero);
+    expect(counts, [1]);
+
+    for (final (domain, count) in [
+      (api.PhoneChangeDomain.machines, 2),
+      (api.PhoneChangeDomain.configuration, 3),
+      (api.PhoneChangeDomain.all, 4),
+    ]) {
+      bridge.deviceCount = count;
+      if (domain == api.PhoneChangeDomain.all) {
+        bridge.machineUpdates.add(
+          const api.MachineUpdate.reconnecting(reason: 'Disconnected'),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(counts, [1, 2, 3]);
+      }
+      bridge.machineUpdates.add(
+        api.MachineUpdate.dataChanged(machineId: 'desk', domain: domain),
+      );
+      await Future<void>.delayed(Duration.zero);
+    }
     await bridge.machineUpdates.close();
     await done;
     expect(bridge.reads, ['desk', 'desk', 'desk', 'desk']);
-    expect(counts, [1, 2, 2, 2]);
+    expect(counts, [1, 2, 3, 4]);
   });
+
+  Future<void> openName(WidgetTester tester) async {
+    await tester.tap(find.text('Name'));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> toggleDefault(WidgetTester tester) async {
+    await openName(tester);
+    await tester.tap(
+      find.descendant(
+        of: find.widgetWithText(SettingsSwitchRow, 'Open this machine first'),
+        matching: find.byType(Switch),
+      ),
+    );
+    await tester.pumpAndSettle();
+  }
+
+  bool defaultSwitch(WidgetTester tester) => tester
+      .widget<Switch>(
+        find.descendant(
+          of: find.widgetWithText(SettingsSwitchRow, 'Open this machine first'),
+          matching: find.byType(Switch),
+        ),
+      )
+      .value;
 
   testWidgets(
     'machine actions report rejection without losing the list on refresh',
@@ -137,40 +173,35 @@ void main() {
         ],
       );
       await pump(tester, ConnectedMachinesPage(bridge: bridge));
-      Future<void> select(String label) async {
-        await tester.tap(find.text('Desk computer'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text(label));
-        await tester.pumpAndSettle();
-      }
 
-      await select('Make default');
-      expect(find.text("Couldn't save. Try again."), findsOneWidget);
+      await toggleDefault(tester);
+      expect(find.text("Couldn't save."), findsOneWidget);
       expect(bridge.machines.single.isDefault, isFalse);
-      await select('Forget Desk computer');
-      await tester.tap(find.widgetWithText(FilledButton, 'Forget'));
+      await openName(tester);
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Forget machine'));
       await tester.pumpAndSettle();
-      expect(
-        find.text("Couldn't remove the machine. Try again."),
-        findsOneWidget,
-      );
-      expect(find.byType(PhoneSettingsToast), findsOneWidget);
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Forget'));
+      await tester.pumpAndSettle();
+      expect(find.text("Couldn't remove the machine."), findsOneWidget);
+      expect(banner, findsOneWidget);
       expect(find.textContaining('private'), findsNothing);
       expect(bridge.machines.single.label, 'Desk computer');
 
+      await dismissBanner(tester);
       bridge.reject = false;
       bridge.failPairedReads = 1;
-      await select('Make default');
+      // A saved change refreshes the list; the failed read retries once.
+      final readsBefore = bridge.pairedReads;
+      await toggleDefault(tester);
       expect(find.text('Desk computer'), findsWidgets);
-      expect(find.byType(PhoneSettingsToast), findsNothing);
+      expect(banner, findsNothing);
       expect(find.textContaining('paired read detail'), findsNothing);
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
-      expect(bridge.pairedReads, 3);
+      expect(bridge.pairedReads - readsBefore, 2);
       expect(bridge.actions, ['default:desk', 'forget:desk', 'default:desk']);
-      await tester.tap(find.text('Desk computer'));
-      await tester.pumpAndSettle();
-      expect(find.text('Clear default'), findsOneWidget);
+      await openName(tester);
+      expect(defaultSwitch(tester), isTrue);
     },
   );
 
@@ -184,36 +215,32 @@ void main() {
       await pump(
         tester,
         Scaffold(
-          body: AccessDevicesPage(
-            bridge: bridge,
-            machineId: 'desk',
-            embedded: true,
+          body: ListView(
+            children: [PairedDevicesSection(bridge: bridge, machineId: 'desk')],
           ),
         ),
       );
       Future<void> revoke() async {
-        await tester.tap(find.byTooltip('Revoke Work phone'));
+        await tester.tap(find.text('Work phone'));
         await tester.pumpAndSettle();
-        await tester.tap(find.widgetWithText(FilledButton, 'Revoke'));
+        await tester.tap(find.widgetWithText(PhoneSheetAction, 'Revoke access'));
         await tester.pumpAndSettle();
       }
 
       await tester.tap(find.text('Add device'));
       await tester.pumpAndSettle();
-      expect(find.text("Couldn't add the device. Try again."), findsOneWidget);
+      expect(find.text("Couldn't add the device."), findsOneWidget);
       await revoke();
-      expect(
-        find.text("Couldn't remove the device. Try again."),
-        findsOneWidget,
-      );
-      expect(find.byType(PhoneSettingsToast), findsOneWidget);
+      expect(find.text("Couldn't remove the device."), findsOneWidget);
+      expect(banner, findsOneWidget);
       expect(find.text('Work phone'), findsOneWidget);
       expect(find.textContaining('private'), findsNothing);
 
+      await dismissBanner(tester);
       bridge.reject = false;
       bridge.deviceReadFailures = 1;
       await revoke();
-      expect(find.byType(PhoneSettingsToast), findsNothing);
+      expect(banner, findsNothing);
       expect(find.text('Work phone'), findsOneWidget);
       await tester.pump(const Duration(seconds: 1));
       await tester.pumpAndSettle();
@@ -227,7 +254,9 @@ void main() {
     },
   );
 
-  testWidgets('machines show which one is the default', (tester) async {
+  testWidgets('the default machine shows in its sheet, not as a badge', (
+    tester,
+  ) async {
     final bridge = FakeBridge(
       machines: [
         api.MachineSummary(id: 'desk', label: 'Desk computer', isDefault: true),
@@ -236,12 +265,12 @@ void main() {
     );
     await pump(tester, ConnectedMachinesPage(bridge: bridge));
 
+    // The default machine is shown first and the header switches machines.
     expect(find.text('Desk computer'), findsWidgets);
-    expect(find.text('Lab box'), findsWidgets);
-    expect(find.text('In use'), findsOneWidget);
-    await tester.tap(find.text('Desk computer'));
-    await tester.pumpAndSettle();
-    expect(find.text('Clear default'), findsOneWidget);
+    expect(find.text('Default'), findsNothing);
+    expect(find.text('In use'), findsNothing);
+    await openName(tester);
+    expect(defaultSwitch(tester), isTrue);
   });
 
   testWidgets('making a machine the default saves it', (tester) async {
@@ -253,15 +282,16 @@ void main() {
     );
     await pump(tester, ConnectedMachinesPage(bridge: bridge));
 
+    await tester.tap(find.bySemanticsLabel(RegExp('^Settings for Desk')));
+    await tester.pumpAndSettle();
+    expect(find.text('Settings for'), findsOneWidget);
     await tester.tap(find.text('Lab box').last);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Make default'));
-    await tester.pumpAndSettle();
+    await toggleDefault(tester);
 
     expect(bridge.defaultChanges.single, 'lab');
-    await tester.tap(find.text('Lab box'));
-    await tester.pumpAndSettle();
-    expect(find.text('Clear default'), findsOneWidget);
+    await openName(tester);
+    expect(defaultSwitch(tester), isTrue);
   });
 
   testWidgets(
@@ -274,54 +304,187 @@ void main() {
       );
       await pump(tester, ConnectedMachinesPage(bridge: bridge));
 
-      await tester.tap(find.text('Lab box'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Forget Lab box'));
+      await openName(tester);
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Forget machine'));
       await tester.pumpAndSettle();
       expect(find.text('Forget Lab box?'), findsOneWidget);
-      await tester.tap(find.widgetWithText(FilledButton, 'Forget'));
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Forget'));
       await tester.pumpAndSettle();
 
       expect(bridge.forgotten.single, 'lab');
       expect(find.text('Lab box'), findsNothing);
+      expect(find.text('No machines are paired yet.'), findsOneWidget);
     },
   );
 
-  testWidgets('access shows the paired devices and revoking one asks first', (
+  testWidgets('paired devices open a sheet whose button revokes the device', (
     tester,
   ) async {
-    final bridge = FakeBridge()
+    final bridge = FakeBridge(
+      machines: [
+        api.MachineSummary(id: 'desk', label: 'Desk', isDefault: true),
+      ],
+    )
       ..pairedDevicesValue = [
         api.DeviceRow(id: 'phone-1', name: 'Work phone', enabled: true),
+        api.DeviceRow(id: 'phone-2', name: 'Old tablet', enabled: false),
       ];
-    await pump(tester, AccessDevicesPage(bridge: bridge, machineId: 'desk'));
+    await pump(tester, ConnectedMachinesPage(bridge: bridge));
 
-    expect(find.text('Work phone'), findsOneWidget);
     expect(find.text('Paired devices'), findsOneWidget);
-    expect(find.text('Refresh access'), findsNothing);
-    await tester.tap(find.byTooltip('Refresh'));
+    expect(find.text('Revoked'), findsOneWidget);
+    expect(find.byTooltip('Refresh'), findsNothing);
+    await tester.tap(find.text('Work phone'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Revoke Work phone'));
-    await tester.pumpAndSettle();
-    expect(find.text('Revoke Work phone?'), findsOneWidget);
-    await tester.tap(find.widgetWithText(FilledButton, 'Revoke'));
+    expect(
+      find.text('It has to pair again to reconnect. Its chats stay.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Revoke access'));
     await tester.pumpAndSettle();
 
     expect(bridge.revokedDevices.single, 'phone-1');
     expect(find.text('Work phone'), findsNothing);
   });
 
-  testWidgets('a pairing ticket is shown for another phone', (tester) async {
+  testWidgets('Add device shows a code to copy for another device', (
+    tester,
+  ) async {
     final bridge = FakeBridge()
       ..pairingOfferValue = api.PairingOfferView(
         ticket: 'abc-123',
-        expiresAt: 0,
+        expiresAt: DateTime.now().millisecondsSinceEpoch ~/ 1000 + 3600,
       );
-    await pump(tester, AccessDevicesPage(bridge: bridge, machineId: 'desk'));
+    await pump(
+      tester,
+      Scaffold(
+        body: ListView(
+          children: [PairedDevicesSection(bridge: bridge, machineId: 'desk')],
+        ),
+      ),
+    );
 
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
     await tester.tap(find.text('Add device'));
     await tester.pumpAndSettle();
 
+    expect(find.text('Add a device'), findsOneWidget);
     expect(find.text('abc-123'), findsOneWidget);
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Copy code'));
+    await tester.pump();
+    await tester.pump();
+    expect(copied, 'abc-123');
+    expect(find.widgetWithText(PhoneSheetAction, 'Copied'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  group('owner password', () {
+    Future<void> openPassword(WidgetTester tester, FakeBridge bridge) async {
+      await pump(tester, ConnectedMachinesPage(bridge: bridge));
+      await tester.tap(find.text('Password'));
+      await tester.pumpAndSettle();
+    }
+
+    Finder field(String label) => find.descendant(
+      of: find.widgetWithText(PhoneField, label),
+      matching: find.byType(TextField),
+    );
+
+    List<api.MachineSummary> desk() => [
+      api.MachineSummary(id: 'machine-a', label: 'Desk', isDefault: true),
+    ];
+
+    testWidgets('a new owner password is saved and the row says so', (
+      tester,
+    ) async {
+      final bridge = FakeBridge(machines: desk())
+        ..accountValue = api.AccountStatus(username: 'owner', hasPassword: false);
+      await pump(tester, ConnectedMachinesPage(bridge: bridge));
+      expect(find.text('Not set'), findsOneWidget);
+      await tester.tap(find.text('Password'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Set password'), findsOneWidget);
+      expect(find.text('owner'), findsOneWidget);
+      expect(field('Current password'), findsNothing);
+      await tester.enterText(field('New password'), 'correct horse battery');
+      await tester.enterText(
+        field('Repeat new password'),
+        'correct horse battery',
+      );
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(bridge.ownerPasswordSaves.single.machineId, 'machine-a');
+      expect(bridge.ownerPasswordSaves.single.currentPassword, isNull);
+      expect(bridge.ownerPasswordSaves.single.password, 'correct horse battery');
+      expect(find.text('Set password'), findsNothing);
+      expect(find.text('Set'), findsOneWidget);
+    });
+
+    testWidgets('a rejected password save keeps the sheet and what was typed', (
+      tester,
+    ) async {
+      final bridge = FakeBridge(machines: desk())
+        ..accountValue = api.AccountStatus(username: 'owner', hasPassword: true)
+        ..ownerPasswordError =
+            'The current password is incorrect, or the session has ended.';
+      await openPassword(tester, bridge);
+
+      expect(find.text('Change password'), findsOneWidget);
+      await tester.enterText(field('Current password'), 'wrong password');
+      await tester.enterText(field('New password'), 'correct horse battery');
+      await tester.enterText(
+        field('Repeat new password'),
+        'correct horse battery',
+      );
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Save'));
+      await tester.pumpAndSettle();
+
+      expect(bridge.ownerPasswordSaves, isEmpty);
+      expect(
+        tester.widget<TextField>(field('Repeat new password')).controller!.text,
+        'correct horse battery',
+      );
+      expect(
+        find.textContaining('The current password is incorrect'),
+        findsNothing,
+      );
+      expect(find.text("Couldn't save the password."), findsOneWidget);
+      await dismissBanner(tester);
+      await tester.enterText(field('Repeat new password'), 'updated password');
+      await tester.pump();
+      expect(find.text("Couldn't save the password."), findsNothing);
+    });
+
+    testWidgets('the password row waits for the account and keeps it on a '
+        'failed read', (tester) async {
+      final bridge = FakeBridge(machines: desk())
+        ..accountError = 'private account detail';
+      await pump(tester, ConnectedMachinesPage(bridge: bridge));
+      expect(find.text('Set'), findsNothing);
+      expect(find.text('Not set'), findsNothing);
+      expect(find.textContaining('private account detail'), findsNothing);
+      await tester.tap(find.text('Password'));
+      await tester.pumpAndSettle();
+      expect(find.text('Set password'), findsNothing);
+
+      bridge.accountError = null;
+      bridge.accountValue = api.AccountStatus(
+        username: 'Jamie',
+        hasPassword: true,
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('Set'), findsOneWidget);
+    });
   });
 }

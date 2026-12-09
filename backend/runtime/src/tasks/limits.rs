@@ -48,9 +48,25 @@ async fn debit(
 }
 async fn reserve(database: &Database, run: &str, model: bool) -> anyhow::Result<()> {
     let reserved = debit(database, run, model, true).await?;
+    require_reservation(database, run, reserved).await
+}
+
+pub(crate) async fn require_reservation(
+    database: &Database,
+    run: &str,
+    reserved: Option<bool>,
+) -> anyhow::Result<()> {
     if reserved == Some(true) {
         return Ok(());
     }
+    reservation_failed(database, run, reserved).await
+}
+
+pub(crate) async fn reservation_failed(
+    database: &Database,
+    run: &str,
+    reserved: Option<bool>,
+) -> anyhow::Result<()> {
     if let Some((_task, root)) = task_queries::task_for_run(database, run).await? {
         crate::runs::cancellation::request_cancellation(database, &root).await?;
         anyhow::bail!(

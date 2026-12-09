@@ -457,6 +457,7 @@ fn enter_mode_render_and_poll_never_start_and_explicit_stop_never_fakes_cleanup(
         .message
         .contains("The terminal didn't answer."));
     assert!(!terminals.can_retire());
+    assert!(terminals.tabs[0].stop_check.is_some());
     terminals.tabs[0].stop_check.as_mut().unwrap().due = Some(Instant::now());
     let check = poll(&mut terminals).unwrap();
     assert!(matches!(&check.call, Call::Read(read) if read.session_id == "session-one"));
@@ -481,6 +482,7 @@ fn offline() -> TerminalFailure {
         message: "The selected runtime could not be reached. Work was not resubmitted.".into(),
         definite: false,
         missing: false,
+        not_running: false,
     }
 }
 
@@ -521,14 +523,12 @@ fn rejected_input_is_shown_once_without_leaking_or_repeating_it() {
                 message: "PRIVATE TERMINAL REJECTION".into(),
                 definite: true,
                 missing: false,
+                not_running: false,
             }),
         })
         .unwrap();
     let screen = text(&paint(&terminals, 80, 24, false));
-    assert_eq!(
-        screen.matches("Couldn't send the keys. Try again.").count(),
-        1
-    );
+    assert_eq!(screen.matches("Couldn't send the keys.").count(), 1);
     assert!(!screen.contains("PRIVATE TERMINAL REJECTION"));
     assert!(terminals.tabs[0].session.pending().is_none());
     assert!(!terminals.can_retire());
@@ -546,6 +546,7 @@ fn missing_runtime_session_is_detached_not_running_and_does_not_lose_custody() {
                 message: "The terminal session is gone.".into(),
                 definite: false,
                 missing: true,
+                not_running: false,
             }),
         })
         .unwrap();
@@ -574,6 +575,7 @@ fn explicitly_forgetting_a_missing_terminal_releases_its_quit_blocker() {
                 message: "The terminal session is gone.".into(),
                 definite: false,
                 missing: true,
+                not_running: false,
             }),
         })
         .unwrap();
@@ -587,6 +589,11 @@ fn explicitly_forgetting_a_missing_terminal_releases_its_quit_blocker() {
             .cleanup_confirmed
     );
     assert!(press(&mut terminals, KeyCode::F(4)).is_none());
+    assert!(
+        !terminals.can_retire(),
+        "opening the confirmation does not forget"
+    );
+    assert!(press(&mut terminals, KeyCode::Char('y')).is_none());
     assert!(terminals.can_retire());
     assert!(terminals.tabs[0].message.is_empty());
 }
@@ -601,8 +608,10 @@ fn read_errors_label_last_observation_and_cleanup_alone_can_retire_unsent_input(
             result: Err(offline()),
         })
         .unwrap();
-    assert_eq!(terminals.tabs[0].state_label(), "running");
-    assert!(terminals.tabs[0].message.is_empty());
+    assert_eq!(
+        terminals.tabs[0].state_label(),
+        "not current · last known screen"
+    );
     assert!(terminals.input_cursor_visible());
     let request = press(&mut terminals, KeyCode::F(3)).unwrap();
     accept(&mut terminals, request);

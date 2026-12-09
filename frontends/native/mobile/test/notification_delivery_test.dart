@@ -39,6 +39,7 @@ class _NotificationBridge extends FakeBridge {
       'baseline': current,
       'next': current,
       'more': false,
+      'open_requests': <String>[],
       'events': hasNew
           ? [{'event_id': 'finished-$current', 'cursor': current, 'kind': 'completion'}]
           : [],
@@ -69,7 +70,7 @@ void main() {
     final preferences = PhonePreferences(bridge);
     addTearDown(preferences.dispose);
     await preferences.load();
-    await preferences.update(preferences.value!.copyWith(
+    await preferences.update((saved) => saved.copyWith(
       notifications: changeNotification(defaultNotifications, 'completion', true),
     ));
     final shown = <String>[];
@@ -124,7 +125,7 @@ void main() {
       await preferences.load();
       var value = changeNotification(defaultNotifications, 'bot_ask', false);
       expect(notificationEnabled(value, 'bot_ask'), isFalse);
-      expect(notificationLabels['bot_ask'], 'A bot needs your OK');
+      expect(notificationLabels['bot_ask'], 'Approval needed');
       for (final kind in [
         'completion',
         'bot_ask',
@@ -138,7 +139,7 @@ void main() {
       ]) {
         value = changeNotification(value, kind, true);
         await preferences.update(
-          preferences.value!.copyWith(notifications: value),
+          (saved) => saved.copyWith(notifications: value),
         );
         expect(
           notificationEnabled(

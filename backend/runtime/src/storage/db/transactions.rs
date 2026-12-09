@@ -12,10 +12,9 @@ use anyhow::Context;
 /// Dropping an uncommitted transaction rolls it back; callers do not receive a
 /// raw SQLx handle and therefore cannot commit a subset of the operation.
 pub struct Transaction<'a> {
-    inner: sqlx::Transaction<'a, sqlx::Sqlite>,
-    _writer: Option<tokio::sync::OwnedMutexGuard<()>>,
-    /// Told to the rest of the runtime only if this transaction commits.
-    signals: std::sync::Arc<super::signals::Signals>,
+    inner: sqlx::Transaction<'static, sqlx::Sqlite>,
+    writer: Option<tokio::sync::OwnedMutexGuard<()>>,
+    database: &'a Database,
     pending: Vec<super::signals::Pending>,
 }
 
@@ -25,8 +24,8 @@ impl Database {
     pub async fn transaction(&self) -> anyhow::Result<Transaction<'_>> {
         Ok(Transaction {
             inner: self.pool().begin().await?,
-            _writer: None,
-            signals: self.shared_signals(),
+            writer: None,
+            database: self,
             pending: Vec::new(),
         })
     }
@@ -48,8 +47,8 @@ impl Database {
         .context("Timed out waiting for the database writer.")?;
         Ok(Transaction {
             inner: self.pool().begin_with("BEGIN IMMEDIATE").await?,
-            _writer: Some(writer),
-            signals: self.shared_signals(),
+            writer: Some(writer),
+            database: self,
             pending: Vec::new(),
         })
     }
@@ -58,16 +57,36 @@ impl Database {
 impl<'a> Transaction<'a> {
     /// Durably commit every query executed on this transaction.
     pub async fn commit(self) -> anyhow::Result<()> {
-        self.inner.commit().await?;
-        for pending in self.pending {
-            match pending {
-                super::signals::Pending::Touch(principal) => self.signals.touch(&principal),
-                super::signals::Pending::Event(principal, event) => {
-                    self.signals.publish(&principal, event)
+        let Self {
+            inner,
+            writer,
+            database,
+            pending,
+        } = self;
+        if pending.is_empty() {
+            let _writer = writer;
+            inner.commit().await?;
+            return Ok(());
+        }
+        // Retain the writer until the committed signals have been published.
+        let database = database.clone();
+        tokio::spawn(async move {
+            let _writer = writer;
+            inner.commit().await?;
+            for item in pending {
+                match item {
+                    super::signals::Pending::Run(run) => database.signals().wake_run(&run),
+                    super::signals::Pending::Touch(principal) => {
+                        database.signals().touch(&principal)
+                    }
+                    super::signals::Pending::Event(principal, event) => {
+                        database.signals().publish(&principal, event);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
+        .await?
     }
 
     /// This person's attention list may change once this transaction commits.
@@ -92,16 +111,32 @@ impl<'a> Transaction<'a> {
             .push(super::signals::Pending::Event(principal.to_owned(), event));
     }
 
+    /// Wake readers of this run if this transaction commits.
+    pub(crate) fn wake_run(&mut self, run: &str) {
+        use super::signals::Pending;
+        if !self
+            .pending
+            .iter()
+            .any(|signal| matches!(signal, Pending::Run(id) if id == run))
+        {
+            self.pending.push(Pending::Run(run.to_owned()));
+        }
+    }
+
     /// Discard every query executed on this transaction.
     pub async fn rollback(self) -> anyhow::Result<()> {
         self.inner.rollback().await?;
         Ok(())
     }
 
+    pub(crate) fn database(&self) -> &Database {
+        self.database
+    }
+
     /// Borrowed transaction handed to concrete query functions.
     pub(in crate::storage::db) fn transaction_mut(
         &mut self,
-    ) -> &mut sqlx::Transaction<'a, sqlx::Sqlite> {
+    ) -> &mut sqlx::Transaction<'static, sqlx::Sqlite> {
         &mut self.inner
     }
 }
@@ -126,7 +161,7 @@ mod tests {
         let database = Database::connect("sqlite::memory:").await.unwrap();
         let pool = database.sqlite_pool().expect("sqlite fixture");
         sqlx::query(
-            "create table chats(id integer primary key, title text not null, project_id integer)",
+            "create table chats(id integer primary key, title text not null, project_id integer, updated_at text)",
         )
         .execute(pool)
         .await
@@ -162,9 +197,11 @@ mod tests {
         crate::storage::db::queries::identity::create_local_owner(&database, "owner", "owner", 1)
             .await
             .unwrap();
-        crate::storage::db::queries::identity::create_session(&database, "token", "owner", 100, 1)
-            .await
-            .unwrap();
+        crate::storage::db::queries::identity::create_verified_session(
+            &database, "token", "owner", 100, 1, None,
+        )
+        .await
+        .unwrap();
         sqlx::query("insert into chats(id,title) values(1,'Fixture')")
             .execute(database.pool())
             .await
@@ -248,9 +285,11 @@ mod tests {
         crate::storage::db::queries::identity::create_local_owner(&database, "owner", "owner", 1)
             .await
             .unwrap();
-        crate::storage::db::queries::identity::create_session(&database, "token", "owner", 100, 1)
-            .await
-            .unwrap();
+        crate::storage::db::queries::identity::create_verified_session(
+            &database, "token", "owner", 100, 1, None,
+        )
+        .await
+        .unwrap();
         sqlx::query("insert into chats(id,title) values(1,'Fixture')")
             .execute(database.pool())
             .await
@@ -265,7 +304,9 @@ mod tests {
                     &database,
                     "owner",
                     &kanto_contracts::bots::Bot {
+                        memory: kanto_contracts::memory::MemoryLayers::BOTH,
                         secrets: Vec::new(),
+
                         id: format!("bot-{index}"),
                         name: "Bot".into(),
                         icon: "bot".into(),
@@ -278,6 +319,8 @@ mod tests {
                         thinking_variant: String::new(),
                         engine: Default::default(),
                         ask_first: vec![],
+                        tag: None,
+                        browser: false,
                         projects: Default::default(),
                         created_at: 0,
                         revision: 1,
@@ -342,33 +385,39 @@ mod tests {
     async fn dropped_transaction_rolls_back_every_query_module() {
         let database = fixture().await;
         {
-            let mut tx = database.transaction().await.unwrap();
-            sidebar::touch_lock(&mut tx).await.unwrap();
+            let mut tx = database.write_transaction().await.unwrap();
+            sidebar::bump_version(&mut tx).await.unwrap();
             edit::rename(&mut tx, 1, "changed").await.unwrap();
             // Dropped without commit.
         }
         assert_eq!(title(&database).await, "original");
+        let mut tx = database.transaction().await.unwrap();
+        assert_eq!(sidebar::revision(&mut tx).await.unwrap(), 0);
     }
 
     /// Explicit rollback on one module discards a write made through another.
     #[tokio::test]
     async fn explicit_rollback_discards_cross_module_writes() {
         let database = fixture().await;
-        let mut tx = database.transaction().await.unwrap();
-        sidebar::touch_lock(&mut tx).await.unwrap();
+        let mut tx = database.write_transaction().await.unwrap();
+        sidebar::bump_version(&mut tx).await.unwrap();
         edit::rename(&mut tx, 1, "changed").await.unwrap();
         tx.rollback().await.unwrap();
         assert_eq!(title(&database).await, "original");
+        let mut tx = database.transaction().await.unwrap();
+        assert_eq!(sidebar::revision(&mut tx).await.unwrap(), 0);
     }
 
     /// Commit persists both modules' writes together.
     #[tokio::test]
     async fn commit_persists_cross_module_writes() {
         let database = fixture().await;
-        let mut tx = database.transaction().await.unwrap();
-        sidebar::touch_lock(&mut tx).await.unwrap();
+        let mut tx = database.write_transaction().await.unwrap();
+        sidebar::bump_version(&mut tx).await.unwrap();
         edit::rename(&mut tx, 1, "changed").await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(title(&database).await, "changed");
+        let mut tx = database.transaction().await.unwrap();
+        assert_eq!(sidebar::revision(&mut tx).await.unwrap(), 1);
     }
 }

@@ -2,8 +2,7 @@
    mock's phone-tools.css: where you are on top, one bottom bar, bottom sheets.
    The mock draws the phone at 90 %: its plain px are ×0.9 here, and its
    zoom-divided sizes stay whole device px through --ui-scale. */
-.kanto-chat-workbench[data-phone=true] .kanto-workbench-header[hidden],
-.kanto-chat-workbench[data-phone=true] .kanto-workspace-launcher[hidden] { display: none; }
+.kanto-chat-workbench[data-phone=true] .kanto-workbench-header[hidden] { display: none; }
 .kanto-chat-workbench[data-phone=true], .kanto-ide-tab {
   --phone-bar: calc(52px / var(--ui-scale, 1));
   --phone-touch: max(44px, calc(44px / var(--ui-scale, 1)));
@@ -14,8 +13,8 @@
 .phone-tool-top { display: flex; flex: none; align-items: center; gap: 7.2px; min-height: var(--phone-bar); padding: calc(5.4px + env(safe-area-inset-top, 0px)) 10.8px 5.4px; background: var(--kanto-canvas); }
 .phone-tool-title { padding-inline: 14.4px; }
 .phone-tool-title h2 { flex: 1; min-width: 0; margin: 0; overflow: hidden; color: var(--kanto-text-primary); font-size: 15.3px; font-weight: 650; line-height: 1.25; text-overflow: ellipsis; white-space: nowrap; }
-.phone-tool-badge { display: inline-flex; flex: none; align-items: center; gap: 5.4px; min-height: var(--phone-touch); padding: 0; border: 0; background: transparent; color: var(--kanto-warning); font-size: 10.8px; white-space: nowrap; }
-.phone-tool-badge .phone-icon { width: 11.7px; height: 11.7px; }
+.phone-tool-badge { display: inline-flex; flex: none; align-items: center; gap: 5.4px; min-height: var(--phone-touch); justify-content: center; min-width: var(--phone-touch); padding: 0; border: 0; background: transparent; color: var(--kanto-text-secondary); }
+.phone-tool-badge .phone-icon { width: 16.2px; height: 16.2px; }
 
 .phone-address { position: relative; }
 .phone-address-pill { display: flex; flex: 1; align-items: center; gap: 9px; min-width: 0; height: calc(44px / var(--ui-scale, 1)); padding: 0 3.6px 0 12.6px; border: 1px solid transparent; border-radius: 12.6px; background: var(--kanto-raised); color: var(--kanto-text-primary); }
@@ -34,7 +33,6 @@
 .phone-address-progress { position: absolute; right: 0; bottom: 0; left: 0; height: 2px; overflow: hidden; pointer-events: none; }
 .phone-address-progress::after { content: ""; display: block; width: 40%; height: 100%; border-radius: 1px; background: var(--kanto-text-primary); animation: phone-address-loading 1.2s ease-in-out infinite; }
 @keyframes phone-address-loading { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
-.kanto-browser[data-phone=true] .kanto-browser-loading { display: none; }
 /* Bottom: fixed places, so a thumb learns them. */
 .phone-tool-bar { display: grid; flex: none; grid-template-columns: repeat(5, 1fr); align-items: center; margin-top: auto; min-height: var(--phone-bar); padding: 1.8px 7.2px env(safe-area-inset-bottom, 0px); border-top: 1px solid color-mix(in srgb, var(--kanto-border) 70%, transparent); background: var(--kanto-canvas); }
 .phone-tool-bar button { display: grid; place-items: center; justify-self: center; width: calc(48px / var(--ui-scale, 1)); height: calc(48px / var(--ui-scale, 1)); padding: 0; border: 0; border-radius: 10.8px; background: transparent; color: var(--kanto-text-primary); }
@@ -94,13 +92,15 @@
 .kanto-browser[data-phone=true] .kanto-browser-surface:has(> .phone-new-tab) { display: flex; flex-direction: column; }
 .phone-new-tab { align-self: stretch; flex: 1; min-height: 0; padding: 14.4px 10.8px; overflow-y: auto; }
 .phone-new-tab h2 { margin: 0 3.6px 5.4px; color: var(--kanto-text-muted); font-size: 11.7px; font-weight: 600; }
-.phone-new-tab ul { margin: 0; padding: 0; list-style: none; }
-.phone-new-tab button { display: flex; align-items: center; gap: 10.8px; width: 100%; min-height: calc(56px / var(--ui-scale, 1)); padding: 5.4px 3.6px; border: 0; border-radius: 10.8px; background: transparent; color: var(--kanto-text-primary); text-align: left; cursor: pointer; transition: background .12s, color .12s; }
+/* One card of rows, as the mock's sk-card. */
+.phone-new-tab ul { margin: 0; padding: 0; list-style: none; overflow: hidden; border-radius: 14.4px; background: var(--kanto-raised); }
+.phone-new-tab li + li { border-top: 1px solid var(--kanto-border); }
+.phone-new-tab button { display: flex; align-items: center; gap: 10.8px; width: 100%; min-height: calc(56px / var(--ui-scale, 1)); padding: 5.4px 12.6px; border: 0; border-radius: 0; background: transparent; color: var(--kanto-text-primary); text-align: left; cursor: pointer; transition: background .12s, color .12s; }
 .phone-new-tab button:hover { background: transparent; }
 .phone-new-tab button:active:not(:disabled) { background: var(--kanto-hover); }
 .phone-new-tab button:disabled { opacity: .45; cursor: not-allowed; }
 .phone-new-tab button:focus-visible { outline: 2px solid var(--kanto-text-primary); outline-offset: 3px; }
-.phone-new-tab .phone-tool-icon { background: var(--kanto-raised); }
+.phone-new-tab .phone-tool-icon { background: transparent; }
 .phone-new-tab .phone-tool-icon svg { width: 16.2px; height: 16.2px; }
 .phone-new-tab .phone-tool-icon svg:has(text) { stroke: none; }
 .kanto-chat-workbench[data-reduced=true] .phone-new-tab button { transition: none; }
@@ -111,17 +111,6 @@
 /* Subagents: task, then agent · state, with a mark that reads at a glance. */
 .kanto-chat-workbench[data-phone=true] .kanto-subagents { padding: 3.6px 7.2px; }
 .kanto-chat-workbench[data-phone=true] .kanto-subagents > div > .kanto-workspace-notice { margin-inline: 7.2px; }
-.phone-work-list { margin: 0; padding: 0; list-style: none; }
-.phone-work-row { display: flex; align-items: center; gap: 12.6px; width: 100%; min-height: calc(64px / var(--ui-scale, 1)); padding: 7.2px; border: 0; border-radius: 10.8px; background: transparent; color: var(--kanto-text-primary); text-align: left; }
-.phone-work-row { cursor: pointer; }
-.phone-work-row:hover, .phone-work-row:active { background: var(--kanto-hover); }
-@keyframes phone-work-spin { to { transform: rotate(360deg); } }
-.phone-work-text { display: flex; flex: 1; flex-direction: column; gap: 2.7px; min-width: 0; }
-.phone-work-title { display: -webkit-box; overflow: hidden; font-size: 13.5px; font-weight: 600; line-height: 1.3; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
-.phone-work-meta { overflow: hidden; color: var(--kanto-text-muted); font-size: 11.7px; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
-.phone-work-row[data-state=running] .phone-work-state { color: var(--kanto-accent); }
-.phone-work-row[data-state=done] .phone-work-state { color: var(--kanto-success); }
-.phone-work-row[data-state=failed] .phone-work-state { color: var(--kanto-danger); }
 
 /* Terminal keys: flat chips above the bar, still a full thumb high. */
 .phone-terminal-keys { display: flex; flex: none; gap: 5.4px; padding: 5.4px 7.2px; border-top: 0; background: var(--kanto-canvas); }
@@ -131,9 +120,9 @@
 .kanto-chat-workbench[data-phone=true] .kanto-terminal-tools[hidden] { display: none; }
 
 /* The Editor is its own screen; the bar below it already clears the home indicator. */
-.kanto-ide-tab:has(> .phone-tool-bar) .phone-editor-statusbar { padding-bottom: 0; }
+.kanto-ide-tab:has(> .phone-tool-bar) .kanto-editor-status { padding-bottom: 0; }
 
-.kanto-app[data-phone=true] :is(.phone-tool-bar button, .phone-tool-badge, .phone-address-action, .phone-tool-open, .phone-tool-close, .phone-tool-new button, .phone-tool-actions :is(button, a), .phone-surfaces button, .phone-work-row):focus-visible {
+.kanto-app[data-phone=true] :is(.phone-tool-bar button, .phone-tool-badge, .phone-address-action, .phone-tool-open, .phone-tool-close, .phone-tool-new button, .phone-tool-actions :is(button, a), .phone-surfaces button):focus-visible {
   outline: 1.5px solid color-mix(in srgb, var(--kanto-text-primary) 45%, transparent);
   outline-offset: -1.5px;
 }
@@ -148,5 +137,11 @@
 .workspace-launch-hint { color:var(--kanto-text-muted); font-size:11px; }
 .phone-tool-new button:disabled:has(.workspace-launch-hint) { opacity:1; }
 .phone-surfaces button:disabled:has(.workspace-launch-hint) { opacity:1; }
-.phone-work-check { display:grid; place-items:center; width:29px; height:29px; flex:none; border-radius:50%; background:color-mix(in srgb, var(--kanto-success) 20%, transparent); color:var(--kanto-success); }
-.phone-work-title { display:block; text-overflow:ellipsis; white-space:nowrap; }
+.phone-tool-title h2.phone-tool-command { font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace; font-size: 14px; font-weight: 500; }
+/* A group's or a started chat's bot at the top bar's end, and the faces row on top of Tools. */
+.workbench-who-phone { display: grid; place-items: center; flex: none; width: var(--phone-touch, 44px); height: var(--phone-touch, 44px); }
+.phone-tool-who { display: flex; gap: 4px; overflow-x: auto; padding: 0 4px 8px; scrollbar-width: none; }
+.phone-tool-who .workbench-who-face { display: grid; flex: none; justify-items: center; gap: 4px; width: 76px; height: auto; min-height: var(--phone-touch, 44px); padding: 6px 4px; border-radius: 14px; color: var(--kanto-text-secondary); font-size: 12px; box-shadow: none; }
+.phone-tool-who .workbench-who-face > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-tool-who .workbench-who-face[aria-checked=true] { background: var(--kanto-hover); color: var(--kanto-text-primary); box-shadow: none; }
+.phone-tool-divider { height: 1px; margin: 6px 0; background: var(--kanto-border); }

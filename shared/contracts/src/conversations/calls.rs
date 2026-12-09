@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 
 /// 100 ms of mono PCM16 at 24 kHz.
 pub const MIN_TURN_BYTES: usize = 4_800;
+
+/// Call operation IDs are 1–128 ASCII letters, digits, hyphens or underscores.
+pub fn valid_call_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StartCall {

@@ -69,6 +69,15 @@ pub(crate) struct WorkbenchJob<C> {
     client_epoch: String,
     request: Request,
 }
+impl<C> WorkbenchJob<C> {
+    pub fn is_terminal_read(&self) -> bool {
+        matches!(
+            &self.request,
+            Request::Terminal(request)
+                if matches!(&request.call, kanto_frontend_shared::terminal::Call::Read(_))
+        )
+    }
+}
 enum Request {
     File(files::FileRequest),
     Language(editor::LanguageRequest),
@@ -446,12 +455,23 @@ impl<C: Clone> Workbench<C> {
             copy: self.files.copy.take(),
         }
     }
+    pub fn poll_language_cleanup(&mut self) -> Option<WorkbenchJob<C>> {
+        self.files
+            .poll_language_cleanup()
+            .map(|request| self.job(Request::Language(request)))
+    }
+
+    pub fn retire_language(&mut self) -> Vec<WorkbenchJob<C>> {
+        self.files
+            .retire_language()
+            .into_iter()
+            .map(|request| self.job(Request::Language(request)))
+            .collect()
+    }
+
     /// Drive on the UI tick, outside draw. Closed views never start new services.
     pub fn poll(&mut self, viewport: Rect) -> Vec<WorkbenchJob<C>> {
-        let cleanup = self
-            .files
-            .poll_language_cleanup()
-            .map(|r| self.job(Request::Language(r)));
+        let cleanup = self.poll_language_cleanup();
         if !self.open {
             return cleanup.into_iter().collect();
         }
@@ -493,17 +513,25 @@ impl<C: Clone> Workbench<C> {
             .chain(requests.into_iter().map(|r| self.job(r)))
             .collect()
     }
+    pub fn poll_terminal_cleanup(&mut self) -> Option<WorkbenchJob<C>> {
+        let request = self.terminals.poll_stop_check()?;
+        Some(self.job(Request::Terminal(request)))
+    }
+
+    pub fn owns_outcome(&self, outcome: &WorkbenchOutcome<C>, current: &ClientSession<C>) -> bool {
+        // Compare with the actual retained client, not the capture itself.
+        outcome.session.reply(Ok(())).into_current(current).is_ok()
+            && self.session.reply(Ok(())).into_current(current).is_ok()
+            && outcome.chat_id == self.chat_id
+            && outcome.client_epoch == self.client_epoch
+    }
+
     pub fn apply(
         &mut self,
         outcome: WorkbenchOutcome<C>,
         current: &ClientSession<C>,
     ) -> Result<(), ClientError> {
-        // Validate against the retained owner's *current* client, including A→B→A,
-        // not a captured client compared to itself. Never release pending custody
-        // on stale outcomes: parent must retain/reconcile the originating owner.
-        outcome.session.reply(Ok(())).into_current(current)?;
-        self.session.reply(Ok(())).into_current(current)?;
-        if outcome.chat_id != self.chat_id || outcome.client_epoch != self.client_epoch {
+        if !self.owns_outcome(&outcome, current) {
             return Err(ClientError::StaleContext);
         }
         match outcome.result {
@@ -513,6 +541,32 @@ impl<C: Clone> Workbench<C> {
         }
     }
 }
+impl<C> WorkbenchJob<C> {
+    pub(super) fn is_language_close(&self) -> bool {
+        matches!(&self.request, Request::Language(request) if request.is_close())
+    }
+}
+
+impl<C> WorkbenchOutcome<C> {
+    pub fn retired_language(self) -> Option<WorkbenchJob<C>> {
+        let Outcome::Language(reply) = self.result else {
+            return None;
+        };
+        let document = reply.created_document().or_else(|| {
+            let (document, _, result) = reply.closed()?;
+            let error = result.as_ref().err()?;
+            (!error.definitely_rejected() && !matches!(error, ClientError::Rejected(410)))
+                .then(|| document.clone())
+        })?;
+        Some(WorkbenchJob {
+            session: self.session,
+            chat_id: self.chat_id,
+            client_epoch: self.client_epoch,
+            request: Request::Language(editor::LanguageRequest::close(document, 0)),
+        })
+    }
+}
+
 impl<C: EditorConnection + ProjectFilesConnection + LanguageConnection + TerminalConnection>
     WorkbenchJob<C>
 {
@@ -587,7 +641,7 @@ pub(crate) fn draw_with(
         projection
             .context_label
             .filter(|label| !label.is_empty())
-            .map(|label| format!("Workspace · {}", safe_text(label)))
+            .map(|label| format!("Workspace · {}", crate::render::display_text(label)))
             .unwrap_or_else(|| "Workspace".into())
     };
     let terminal_focused = projection.section == WorkbenchSection::Terminal
@@ -747,17 +801,4 @@ fn body_area(area: Rect) -> Rect {
         area.width.saturating_sub(2),
         area.height.saturating_sub(4),
     )
-}
-
-/// Prevent remote/control strings from escaping into the controlling terminal.
-fn safe_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || c == '\u{7f}' {
-                '�'
-            } else {
-                c
-            }
-        })
-        .collect()
 }

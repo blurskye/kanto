@@ -1,10 +1,13 @@
 //! Numbers and chart scaling for `show` pieces, shared by graphical and terminal clients.
 use kanto_contracts::runs::pieces::Series;
 
-/// A chart value as short text: whole numbers without a fraction, others to two places.
+/// Short chart labels without rounding small nonzero values to zero.
 pub fn number_text(value: f64) -> String {
     if value.fract() == 0.0 && value.abs() < 1e15 {
         return format!("{value:.0}");
+    }
+    if value != 0.0 && value.abs() < 0.005 {
+        return format!("{value:e}");
     }
     let text = format!("{value:.2}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()

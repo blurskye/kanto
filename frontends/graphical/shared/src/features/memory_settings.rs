@@ -1,33 +1,27 @@
-//! Memory settings: how Kanto remembers things between chats, the memory file in
-//! File mode, and the saved memories in Direct and Agent mode.
+//! Settings › Memory: how agents remember, the memory agent, and what it
+//! knows.
 use crate::{
     features::{
-        dialogs::ConfirmSettingsActionDialog,
         run_view,
         settings_services::{retry_read, RequestOwner},
     },
     models::AppState,
-    primitives::controls::{Button, Div, Input, Section, Select, Textarea},
+    primitives::controls::{Button, Form, Input},
 };
 use dioxus::prelude::*;
 use kanto_client::connection::ClientError;
 use kanto_contracts::{
     memory::{
-        EmbeddingDescriptor, MemoryKind, MemoryMode, MemorySettings, StoredMemory,
+        EmbeddingDescriptor, MemoryKind, MemoryLayers, MemorySettings, StoredMemory,
         UpdateMemoryRequest,
     },
     memory::{EmbeddingInitializationState, MemoryPage, MemorySettingsSnapshot},
     providers::pools::ModelSelection,
 };
-use kanto_frontend_shared::memory::{
-    agent_model_name, budget_tokens,
-    file::{FileDraft, FileState},
-    meta, mode_help, mode_label, pin_toggle, RecordFields, BUDGET_TOKENS, MODES,
-};
+use kanto_frontend_shared::memory::{agent_model_name, mode_label, RecordFields};
 mod agent_model;
-mod desktop;
-mod file;
 mod original;
+mod page;
 mod records;
 mod requests;
 mod state;
@@ -40,16 +34,13 @@ use state::*;
 pub(crate) struct MemoryEditor {
     owner: Signal<Option<MemoryOwners>>,
     draft: Signal<Option<SettingsDraft>>,
-    file: Signal<Option<FileDraft>>,
-    /// Whether a file read is running; only one runs at a time.
-    file_reading: Signal<bool>,
     records: Signal<RecordPages>,
     descriptors: Signal<Vec<EmbeddingDescriptor>>,
     query: Signal<String>,
     query_generation: Signal<u64>,
     records_generation: Signal<u64>,
-    exported: Signal<Option<ExportPage>>,
-    export_generation: Signal<u64>,
+    /// How many memories the memory agent keeps, for What it knows.
+    known: Signal<Option<u64>>,
     initialization_intent: Signal<Option<EmbeddingIntent>>,
     initialization: Signal<Option<kanto_contracts::memory::EmbeddingInitialization>>,
     initialization_generation: Signal<u64>,
@@ -73,43 +64,35 @@ impl MemoryEditor {
         !self.draft.try_peek().is_ok_and(|d| {
             d.as_ref()
                 .is_none_or(|d| !d.pending && !d.composing && !d.dirty())
-        }) || !self
-            .file
-            .try_peek()
-            .is_ok_and(|f| f.as_ref().is_none_or(|f| !f.unsaved()))
-            || !self.records.try_peek().is_ok_and(|records| {
-                records.retained.iter().all(|r| {
-                    r.editor
-                        .try_peek()
-                        .is_ok_and(|e| e.flight.is_none() && !e.composing && !e.dirty())
-                })
+        }) || !self.records.try_peek().is_ok_and(|records| {
+            records.retained.iter().all(|r| {
+                r.editor
+                    .try_peek()
+                    .is_ok_and(|e| e.flight.is_none() && !e.composing && !e.dirty())
             })
-            || !self.initialization_intent.try_peek().is_ok_and(|intent| {
-                intent.is_none()
-                    || self.initialization.try_peek().is_ok_and(|state| {
-                        state.as_ref().is_some_and(|s| {
-                            matches!(
-                                s.state,
-                                EmbeddingInitializationState::Completed
-                                    | EmbeddingInitializationState::Failed
-                            )
-                        })
+        }) || !self.initialization_intent.try_peek().is_ok_and(|intent| {
+            intent.is_none()
+                || self.initialization.try_peek().is_ok_and(|state| {
+                    state.as_ref().is_some_and(|s| {
+                        matches!(
+                            s.state,
+                            EmbeddingInitializationState::Completed
+                                | EmbeddingInitializationState::Failed
+                        )
                     })
-            })
+                })
+        })
     }
     fn in_scope(scope: ScopeId) -> Self {
         Self {
             owner: Signal::new_in_scope(None, scope),
             draft: Signal::new_in_scope(None, scope),
-            file: Signal::new_in_scope(None, scope),
-            file_reading: Signal::new_in_scope(false, scope),
             records: Signal::new_in_scope(RecordPages::default(), scope),
             descriptors: Signal::new_in_scope(vec![], scope),
             query: Signal::new_in_scope(String::new(), scope),
             query_generation: Signal::new_in_scope(0, scope),
             records_generation: Signal::new_in_scope(0, scope),
-            exported: Signal::new_in_scope(None, scope),
-            export_generation: Signal::new_in_scope(0, scope),
+            known: Signal::new_in_scope(None, scope),
             initialization_intent: Signal::new_in_scope(None, scope),
             initialization: Signal::new_in_scope(None, scope),
             initialization_generation: Signal::new_in_scope(0, scope),
@@ -126,8 +109,6 @@ pub(crate) fn MemorySettingsPanel(
     #[props(default)] editor: Option<MemoryEditor>,
     #[props(default)] compact: bool,
 ) -> Element {
-    let mut editing_options = use_signal(|| false);
-    let mut browsing = use_signal(|| false);
     let app = use_context::<Signal<AppState>>();
     let source = use_hook(move || run_view::capture(app));
     let scope = source.connection.owner;
@@ -145,21 +126,14 @@ pub(crate) fn MemorySettingsPanel(
     }
     let owners = retained.owner.peek().as_ref().unwrap().clone();
     let runtime = owners.runtime;
-    let view = owners.view;
-    let original_chat = owners.chat;
-    use_context_provider(|| ScopedOwner(view.clone()));
     let MemoryEditor {
         mut draft,
-        mut file,
-        file_reading,
-        mut records,
+        records,
         mut descriptors,
-        query,
-        query_generation,
-        mut records_generation,
-        mut initialization_intent,
-        mut initialization,
-        mut initialization_generation,
+        mut known,
+        initialization_intent,
+        initialization,
+        initialization_generation,
         error,
         mut retry,
         mut reviewed,
@@ -182,21 +156,9 @@ pub(crate) fn MemorySettingsPanel(
         )
     };
     let load_runtime = runtime.clone();
-    let load_view = view.clone();
-    let records_scope = records.origin_scope();
-    let view_lifetime = use_signal(|| ());
     use_effect(move || {
         let generation = retry();
         let runtime = load_runtime.clone();
-        let view = load_view.clone();
-        records_generation.with_mut(|g| {
-            *g = g
-                .checked_add(1)
-                .expect("memory record generation exhausted")
-        });
-        let records_request = *records_generation.peek();
-        let q = query.peek().clone();
-        let query_edit = *query_generation.peek();
         spawn(async move {
             let current = || runtime.current() && generation == retry();
             if draft.peek().is_none() {
@@ -204,17 +166,19 @@ pub(crate) fn MemorySettingsPanel(
                 if !current() {
                     return;
                 }
-                let Ok(value) = result else {
-                    return;
-                };
                 if draft.peek().is_none() {
-                    draft.set(Some(SettingsDraft::new(value)));
+                    match result {
+                        Ok(value) => {
+                            draft.set(Some(SettingsDraft::new(value)));
+                            error.set(None);
+                        }
+                        Err(_) => {
+                            error.set(Some("Couldn't load memory settings.".into()));
+                            return;
+                        }
+                    }
                 }
             }
-            let mode = draft
-                .peek()
-                .as_ref()
-                .map_or(MemoryMode::Off, |d| d.base.settings.mode);
             let descriptor_read = async {
                 if let Ok(items) =
                     retry_read(current, || requests::descriptors(&runtime, current)).await
@@ -224,46 +188,41 @@ pub(crate) fn MemorySettingsPanel(
                     }
                 }
             };
-            let memory_read = async {
-                if mode == MemoryMode::File {
-                    // Keep the flight as long as the file editor lives, so its busy flag is
-                    // always released. Retrying requires this particular page to stay open.
-                    let runtime = runtime.clone();
-                    runtime.clone().spawn(async move {
-                        let current = || {
-                            view_lifetime.try_peek().is_ok()
-                                && runtime.current()
-                                && generation == retry()
-                        };
-                        let _ = file::read_file(&runtime, file, file_reading, true, current).await;
-                    });
-                }
-                if mode.uses_records()
-                    && original_chat == chat_id
-                    && view.current()
-                    && records.peek().page.is_none()
+            let count_read = async {
+                if let Ok(count) =
+                    retry_read(current, || requests::knowledge_count(&runtime, current)).await
                 {
-                    let current = || {
-                        current()
-                            && view.current()
-                            && records_generation() == records_request
-                            && query_generation() == query_edit
-                    };
-                    let result = retry_read(current, || {
-                        requests::records(&view, current, chat_id, q.clone(), None)
-                    })
-                    .await;
                     if current() {
-                        if let Ok(value) = result {
-                            records.with_mut(|p| {
-                                p.query = q;
-                                p.publish(value, false, records_scope);
-                            });
-                        }
+                        known.set(Some(count));
                     }
                 }
             };
-            futures_util::join!(descriptor_read, memory_read);
+            futures_util::join!(descriptor_read, count_read);
+        });
+    });
+    // A forgotten memory leaves What it knows: count again once it is gone.
+    let forgotten = use_memo(move || {
+        records
+            .read()
+            .retained
+            .iter()
+            .filter(|r| r.observed.lifecycle == kanto_contracts::memory::MemoryLifecycle::Deleted)
+            .count()
+    });
+    let count_runtime = runtime.clone();
+    use_effect(move || {
+        if forgotten() == 0 {
+            return;
+        }
+        let runtime = count_runtime.clone();
+        let generation = *retry.peek();
+        spawn(async move {
+            let current = || runtime.current() && generation == *retry.peek();
+            if let Ok(count) = requests::knowledge_count(&runtime, current).await {
+                if current() {
+                    known.set(Some(count));
+                }
+            }
         });
     });
     // Initial loading already fetches the descriptors. A confirmed mode
@@ -273,7 +232,7 @@ pub(crate) fn MemorySettingsPanel(
         draft
             .read()
             .as_ref()
-            .map(|d| (d.base.revision, d.base.settings.mode))
+            .map(|d| (d.base.revision, d.base.settings.layers))
     });
     let mut seen_binding = use_signal(|| None);
     let descriptor_owner = runtime.clone();
@@ -309,22 +268,12 @@ pub(crate) fn MemorySettingsPanel(
             }
         });
     });
-    let file_unsaved = use_memo(move || file.read().as_ref().is_some_and(FileDraft::unsaved));
-    // Desktop saves each finished change once; a refused save waits for the
-    // next change instead of retrying in a loop.
+    // Each finished change saves once; a refused save waits for the next
+    // change instead of retrying in a loop.
     let mut tried = use_signal(|| None::<u64>);
     let auto_owner = runtime.clone();
     use_effect(move || {
-        if compact {
-            return;
-        }
-        let unsaved_file = file_unsaved();
-        let Some(edit) = draft.read().as_ref().map(|d| {
-            let leaves_file = d.base.settings.mode == MemoryMode::File
-                && d.value.mode != MemoryMode::File
-                && unsaved_file;
-            (d.request().is_some() && !leaves_file).then_some(d.edit)
-        }) else {
+        let Some(edit) = draft.read().as_ref().map(|d| d.request().map(|_| d.edit)) else {
             tried.set(None);
             return;
         };
@@ -334,244 +283,120 @@ pub(crate) fn MemorySettingsPanel(
             spawn(async move { save_settings(draft, error, owner) });
         }
     });
-    if !compact {
-        return desktop::section(desktop::Page {
-            app,
-            editor: retained,
-            runtime: runtime.clone(),
-            chat_id,
-            browsing,
-            file_unsaved,
-        });
-    }
-    let Some(value) = draft() else {
-        return rsx! {
-            Section { class: "settings-release-section", aria_label: "Memory settings",
-                h2 { "Memory" }
-            }
-        };
+    page::page(page::Page {
+        app,
+        editor: retained,
+        runtime: runtime.clone(),
+        chat_id,
+        compact,
+    })
+}
+
+fn setup_for_selection(
+    draft: &SettingsDraft,
+    intent: Option<EmbeddingIntent>,
+    state: Option<kanto_contracts::memory::EmbeddingInitialization>,
+) -> bool {
+    let selected = draft.value.embedding_descriptor.as_ref();
+    draft.value.layers.agent
+        && selected.is_some()
+        && selected == draft.base.settings.embedding_descriptor.as_ref()
+        && intent.as_ref().is_none_or(|intent| {
+            state.as_ref().is_some_and(|state| {
+                intent.accepts(state)
+                    && (state.state == EmbeddingInitializationState::Failed
+                        || state.state == EmbeddingInitializationState::Completed
+                            && selected != Some(&intent.descriptor))
+            })
+        })
+}
+
+/// A setup whose start wasn't confirmed: one quiet line and a check. A
+/// running setup shows on the embedding model's row instead.
+#[component]
+fn PendingEmbeddingSetup(editor: MemoryEditor) -> Element {
+    let Some(intent) = (editor.initialization_intent)() else {
+        return rsx! {};
     };
-    let current = runtime.current();
-    let save_owner = runtime.clone();
-    let review_owner = runtime.clone();
-    let model_owner = runtime.clone();
-    let (low, high) = (BUDGET_TOKENS.start(), BUDGET_TOKENS.end());
-    let shown = value.base.settings.mode;
-    let mode = value.value.mode;
-    // Leaving File mode would hide file text that has not been saved.
-    let leaves_file = shown == MemoryMode::File && mode != MemoryMode::File && file_unsaved();
-    let review_text = reviewed().map(|r| saved_summary(&r.saved.settings, &descriptors.peek()));
-    let missing_choice = value
-        .value
-        .embedding_descriptor
+    let state = (editor.initialization)().filter(|state| intent.accepts(state));
+    if state
         .as_ref()
-        .is_some_and(|id| !descriptors.peek().iter().any(|d| &d.id == id));
-    let provider_choice = descriptors
-        .peek()
-        .iter()
-        .find(|d| Some(&d.id) == value.value.embedding_descriptor.as_ref())
-        .and_then(|d| d.provider.clone());
-    let remote_selected = value
-        .value
-        .embedding_descriptor
-        .as_deref()
-        .is_some_and(|id| id.starts_with("provider-"));
+        .is_some_and(|s| s.state != EmbeddingInitializationState::Unknown)
+    {
+        return rsx! {};
+    }
     rsx! {
-        Section { class: "settings-release-section", aria_label: "Memory settings",
-            h2 { "Memory" }
-            if let Some(message) = error() { p { role: "alert", class: "settings-release-error", "{message}" } }
-            if !current { p { role: "status", class: "settings-release-help", "The machine or session changed. Your edits weren't applied." } }
-            if value.pending {
-                p { role: "status", class: "settings-release-help", "The last save may not have gone through. Check below." }
-                Button { class: "settings-release-action", disabled: value.checking, onclick: move |_| original::check_settings(draft, error), "Check or retry save" }
-            }
-            Div { class: "settings-card",
-                div { class: "settings-media-row",
-                    Button { class: "settings-media-title", onclick: move |_| editing_options.set(true),
-                        span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "memory" } }
-                        span { class: "settings-row-copy", strong { "Memory" } small { if !mode.enabled() { "Off until you turn it on" } else { "{mode_label(mode)}" } } }
-                    }
-                    Input { r#type: "checkbox", role: "switch", aria_label: "Enable memory", checked: mode.enabled(), disabled: !current || value.pending || value.composing || file_unsaved(),
-                        onchange: move |event: FormEvent| draft.with_mut(|d| if let Some(d) = d {
-                            d.value.mode = if event.checked() { if d.base.settings.mode.enabled() { d.base.settings.mode } else { MemoryMode::Direct } } else { MemoryMode::Off };
-                            d.edited();
-                        })
-                    }
-                }
-                label { class: "settings-media-row", span { "Tokens per lookup" }
-                    Input { class: "settings-memory-budget", aria_label: "Tokens per lookup", r#type: "number", min: "{low}", max: "{high}", value: value.budget.clone(), disabled: !current || value.pending,
-                        oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d { d.budget = e.value(); d.edited(); }) }
-                }
-                if shown != MemoryMode::File {
-                    Button { class: "settings-row-button", disabled: !shown.uses_records(), onclick: move |_| browsing.set(true),
-                        span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "data" } }
-                        span { class: "settings-row-copy", strong { "Saved memories" }
-                            small { if !shown.uses_records() { "Turn on memory to browse" } else if let Some(page) = records().page { "{page.records.len()} here" if page.more { " · More available" } } else { "Not loaded" } }
-                        }
-                        span { class: "settings-row-chevron", "›" }
-                    }
-                }
-            }
-            crate::features::settings_controls::SettingsModal {
-                title: "Memory", open: editing_options(), compact,
-                on_close: move |_| editing_options.set(false),
-                footer: rsx! { Button { class: "settings-release-action settings-primary", onclick: move |_| editing_options.set(false), "Done" } },
-            Div { class: "grid gap-3",
-                oncompositionstart: move |_| draft.with_mut(|d| if let Some(d) = d { d.composing = true; d.edited(); }),
-                oncompositionend: move |_| draft.with_mut(|d| if let Some(d) = d { d.composing = false; d.edited(); }),
-                Div { class: "grid gap-1",
-                    label { class: "grid gap-1 text-sm", "Mode"
-                        Select { class: "kanto-field", value: mode.as_str(),
-                            onchange: move |e: FormEvent| {
-                                if let Some(next) = MODES.into_iter().find(|m| m.as_str() == e.value()) {
-                                    draft.with_mut(|d| if let Some(d) = d { d.value.mode = next; d.edited(); });
-                                }
-                            },
-                            for option_mode in MODES { option { key: "{option_mode.as_str()}", value: option_mode.as_str(), "{mode_label(option_mode)}" } }
-                        }
-                    }
-                    p { class: "text-xs text-kanto-muted", "{mode_help(mode)}" }
-                }
-                if mode == MemoryMode::Agent { agent_model::AgentModelPicker { app, draft, active: current } }
-                if value.budget_shown() {
-                    label { class: "grid gap-1 text-sm", "Memory budget (tokens)",
-                        Input { class: "kanto-field", r#type: "number", min: "{low}", max: "{high}", value: value.budget.clone(),
-                            oninput: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d { d.budget = e.value(); d.edited(); }) }
-                    }
-                    if !value.numbers_valid() { p { role: "status", class: "text-xs text-kanto-muted", "Enter a budget between {low} and {high} tokens to save." } }
-                }
-                if mode.uses_records() {
-                    label { class: "grid gap-1 text-sm", "Embeddings",
-                        Select { class: "kanto-field", value: value.value.embedding_descriptor.clone().unwrap_or_default(),
-                            onchange: move |e: FormEvent| draft.with_mut(|d| if let Some(d) = d { d.value.embedding_descriptor = (!e.value().is_empty()).then(|| e.value()); d.value.provider_embedding=None; d.edited(); }),
-                            option { value: "", "Off · text search" }
-                            if missing_choice { option { value: value.value.embedding_descriptor.clone().unwrap_or_default(), disabled: true, "Saved model · not in the list" } }
-                            for descriptor in descriptors() { option { key: "{descriptor.id}", value: descriptor.id,
-                                "{descriptor.label} · {descriptor.dimensions} dimensions · {descriptor.source}" } }
-                        }
-                    }
-                    if let Some(binding) = provider_choice {
-                        p { class: "text-xs text-kanto-muted", "Your memories are sent to this OpenAI account to build search. This may cost money." }
-                        label { class: "flex items-center gap-2 text-sm",
-                            Input { r#type: "checkbox", checked: value.value.provider_embedding.as_ref()==Some(&binding),
-                                onchange: move |event: FormEvent| draft.with_mut(|d| if let Some(d)=d {
-                                    if event.checked() {d.value.provider_embedding=Some(binding.clone());}
-                                    else {d.value.provider_embedding=None;d.value.embedding_descriptor=None;}
-                                    d.edited();
-                                }) }
-                            "I allow this account and model to process my memory text and queries."
-                        }
-                        p { class: "text-xs text-kanto-muted", "Memories over 8 KB use text search only. Choose Off and save to stop sending them." }
-                    } else if remote_selected {
-                        p { class: "text-xs text-kanto-muted", "The saved model isn't available. Choose a model and allow it again, or choose Off." }
-                    } else if !remote_selected {
-                        p { class: "text-xs text-kanto-muted", "Local search runs on this machine. Set up the model to download it." }
-                    }
-                    Div { class: "settings-release-actions",
-                        Button { class: "settings-release-action",
-                            disabled: remote_selected || !current || value.pending || value.composing || initialization_intent().is_some() || value.value.embedding_descriptor.is_none() || value.value.embedding_descriptor != value.base.settings.embedding_descriptor,
-                            onclick: move |_| initialize_embedding(draft, initialization_intent, initialization, initialization_generation, error, model_owner.clone()),
-                            "Prepare saved embedding model" }
-                        if initialization_intent().is_some() {
-                            Button { class: "settings-release-action", disabled: !current,
-                                onclick: move |_| check_embedding(initialization_intent, initialization, initialization_generation, error), "Check setup status" }
-                        }
-                    }
-                    if let Some(intent) = initialization_intent() {
-                        if let Some(state) = initialization() {
-                            p { role: "status", class: "text-xs text-kanto-muted", "Embedding model setup: {setup_state_label(state.state)}" }
-                            if state.state == EmbeddingInitializationState::Failed {
-                                Div { class: "settings-release-actions",
-                                    Button { class: "settings-release-action", disabled: !intent.owner.current(),
-                                        onclick: move |_| {
-                                            if initialization.peek().as_ref().is_some_and(|s| intent.accepts(s) && s.state == EmbeddingInitializationState::Failed) && intent.owner.current() {
-                                                initialization_generation += 1;
-                                                initialization_intent.set(None);
-                                                initialization.set(None);
-                                            }
-                                        }, "Try setting up the embedding model again" }
-                                }
-                            }
-                        } else {
-                            p { role: "status", class: "text-xs text-kanto-muted", "Search model setup hasn't finished." }
-                        }
-                    }
-                }
-                if leaves_file { p { role: "status", class: "text-xs text-kanto-muted", "Save or reload the memory file before changing the mode." } }
-                Div { class: "settings-release-actions",
-                    Button { class: "settings-release-action", disabled: value.pending || value.composing || !value.dirty(),
-                        onclick: move |_| draft.with_mut(|d| if let Some(d) = d {
-                            if !d.pending && !d.composing {
-                                d.value = d.base.settings.clone();
-                                d.budget = d.base.settings.context_budget_tokens.to_string();
-                                d.agent_model_label = None;
-                                d.edited();
-                            }
-                        }), "Discard changes" }
-                    Button { class: "settings-release-action", disabled: !current || value.request().is_none() || leaves_file,
-                        onclick: move |_| save_settings(draft, error, save_owner.clone()),
-                        "Save memory settings" }
-                    Button { class: "settings-release-action", disabled: !current || value.composing,
-                        onclick: move |_| review_settings(draft, reviewed, review_generation, error, review_owner.clone()), "Review saved version" }
-                }
-                if let (Some(review), Some(text)) = (reviewed(), review_text) {
-                    p { class: "text-xs text-kanto-muted", "Saved version: {text}. Your edits are unchanged." }
-                    Div { class: "settings-release-actions",
-                        Button { class: "settings-release-action", disabled: value.pending || !review.current(&value, review_generation()) || review.saved.revision < value.base.revision,
-                            onclick: move |_| draft.with_mut(|d| if let Some(d) = d {
-                                if !d.pending && review.current(d, review_generation()) && review.saved.revision >= d.base.revision {
-                                    d.base = review.saved.clone();
-                                    d.edited();
-                                    reviewed.set(None);
-                                }
-                            }), "Keep my edits on this version" }
-                    }
-                }
-            }
-            }
-            if value.dirty() || value.pending {
-                Div { class: "settings-savebar",
-                    Button { class: "settings-release-action", disabled: value.pending || value.composing, onclick: move |_| draft.with_mut(|d| if let Some(d) = d {
-                        d.value = d.base.settings.clone(); d.budget = d.base.settings.context_budget_tokens.to_string(); d.agent_model_label = None; d.edited();
-                    }), "Discard changes" }
-                    Button { class: "settings-release-action settings-primary", disabled: !current || value.request().is_none() || leaves_file,
-                        onclick: { let owner = runtime.clone(); move |_| save_settings(draft, error, owner.clone()) }, "Save" }
-                }
-            }
-        }
-        if shown == MemoryMode::File { file::MemoryFileSection { editor: retained, compact } }
-        if shown != MemoryMode::File {
-            crate::features::settings_controls::SettingsModal {
-                title: "Saved memories", subtitle: "Past chats are never changed", open: browsing(), large: true, compact,
-                on_close: move |_| browsing.set(false),
-                records::MemoryListSection { editor: retained, chat_id, compact }
+        div { class: "sk-context-alert",
+            p { role: "status", class: "sk-alert", "Couldn't confirm the embedding model setup." }
+            Button { r#type: "button", class: "sk-btn",
+                disabled: !intent.owner.current(),
+                onclick: move |_| check_embedding(editor.initialization_intent, editor.initialization, editor.initialization_generation, editor.error),
+                "Check"
             }
         }
     }
 }
 
-fn setup_state_label(state: EmbeddingInitializationState) -> &'static str {
-    match state {
-        EmbeddingInitializationState::Accepted => "started",
-        EmbeddingInitializationState::Running => "in progress",
-        EmbeddingInitializationState::Completed => "finished",
-        EmbeddingInitializationState::Failed => "failed",
-        EmbeddingInitializationState::Unknown => "unknown",
+#[component]
+fn SettingsReviewActions(editor: MemoryEditor) -> Element {
+    let MemoryEditor {
+        mut draft,
+        mut reviewed,
+        review_generation,
+        descriptors,
+        mut error,
+        ..
+    } = editor;
+    let (Some(value), Some(review)) = (draft(), reviewed()) else {
+        return rsx! {};
+    };
+    let ready = !value.pending
+        && review.current(&value, review_generation())
+        && review.saved.revision >= value.base.revision;
+    let summary = saved_summary(&review.saved.settings, &descriptors.peek());
+    let generation = review.generation;
+    let use_version = EventHandler::new(move |keep_edits: bool| {
+        let Some(review) = reviewed
+            .peek()
+            .clone()
+            .filter(|review| review.generation == generation)
+        else {
+            return;
+        };
+        draft.with_mut(|draft| {
+            if let Some(d) = draft.as_mut().filter(|d| {
+                !d.pending
+                    && review.current(d, *review_generation.peek())
+                    && review.saved.revision >= d.base.revision
+            }) {
+                d.use_reviewed(review.saved, keep_edits);
+                reviewed.set(None);
+                error.set(None);
+            }
+        });
+    });
+    let button = "sk-btn";
+    rsx! {
+        p { class: "sk-note", "Saved version: {summary}. Your edits are unchanged." }
+        div { class: "sk-toolbar",
+            if value.dirty() {
+                Button { class: button, disabled: !ready,
+                    onclick: move |_| use_version.call(true), "Keep my edits on this version" }
+            }
+            Button { class: button, disabled: !ready, onclick: move |_| use_version.call(false),
+                if value.dirty() { "Discard edits and reload" } else { "Use saved version" }
+            }
+        }
     }
 }
+
 /// The saved settings in one plain line, for comparing with unsaved edits.
 fn saved_summary(settings: &MemorySettings, descriptors: &[EmbeddingDescriptor]) -> String {
-    let mut parts = vec![mode_label(settings.mode).to_owned()];
-    if settings.mode == MemoryMode::Agent {
+    let mut parts = vec![mode_label(settings.layers).to_owned()];
+    if settings.layers.agent {
         parts.push(format!("agent model: {}", agent_model_name(settings, None)));
     }
-    if settings.mode.enabled() {
-        parts.push(format!(
-            "memory budget {} tokens",
-            settings.context_budget_tokens
-        ));
-    }
-    if settings.mode.uses_records() {
+    if settings.layers.agent {
         parts.push(match &settings.embedding_descriptor {
             None => "embeddings off".into(),
             Some(id) => format!(
@@ -609,7 +434,7 @@ fn initialize_embedding(
     mut error: Signal<Option<String>>,
     owner: RequestOwner,
 ) {
-    if !owner.current() || initialization_intent.peek().is_some() {
+    if !owner.current() {
         return;
     }
     let Some(d) = draft.peek().clone().filter(|d| {
@@ -619,7 +444,20 @@ fn initialize_embedding(
     }) else {
         return;
     };
-    let Some(descriptor) = d.base.settings.embedding_descriptor.clone() else {
+    if !setup_for_selection(
+        &d,
+        initialization_intent.peek().clone(),
+        initialization.peek().clone(),
+    ) {
+        return;
+    }
+    let Some(descriptor) = d
+        .base
+        .settings
+        .embedding_descriptor
+        .clone()
+        .filter(|id| !id.starts_with("provider-"))
+    else {
         return;
     };
     let intent = EmbeddingIntent {
@@ -629,6 +467,7 @@ fn initialize_embedding(
         descriptor,
         edit: d.edit,
     };
+    initialization.set(None);
     initialization_intent.set(Some(intent.clone()));
     generation += 1;
     let expected = generation();
@@ -666,7 +505,7 @@ fn initialize_embedding(
                 error.set(Some("Setup was refused because the saved embedding settings changed. Review saved version before trying again.".into()));
             }
             requests::Attempt::Received(Ok(value))
-                if intent.owner.current() && fence() && intent.accepts(&value) =>
+                if intent.owner.current() && intent.accepts(&value) =>
             {
                 initialization.set(Some(value));
                 error.set(None);
@@ -826,14 +665,17 @@ fn review_settings(
             return;
         }
         match result {
-            Ok(saved) if saved.revision >= revision => reviewed.set(Some(SettingsReview {
-                saved,
-                owner,
-                edit,
-                revision,
-                operation,
-                generation: expected,
-            })),
+            Ok(saved) if saved.revision >= revision => {
+                reviewed.set(Some(SettingsReview {
+                    saved,
+                    owner,
+                    edit,
+                    revision,
+                    operation,
+                    generation: expected,
+                }));
+                error.set(None);
+            }
             _ => error.set(Some(
                 "Couldn't load memory settings. Your edits were kept.".into(),
             )),
@@ -847,33 +689,9 @@ pub(crate) fn memory_mutation_id(operation: &str, id: &str) -> String {
     )
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod original_tests;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests;

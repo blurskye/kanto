@@ -1,26 +1,66 @@
 use super::places::{self, Files};
 use super::{
-    positions::Encoding,
+    positions::{Encoding, Lines, Position},
     protocol::{Process, ServerBusy, STILL_ANALYZING},
 };
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::{lsp::LspServerConfig, projects::language::*};
 use serde_json::{json, Value};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// How long a request waits for a server that is still loading before it reports the server as busy.
 const READY_WAIT: Duration = Duration::from_secs(6);
 /// How long a push-only server gets to publish a report for the current document version.
 const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(3);
+const MAX_COMPLETIONS: usize = 512;
+
+pub(crate) struct CheckedOperation<'a> {
+    operation: &'a LanguageOperation,
+    position: Option<Position>,
+}
+impl<'a> CheckedOperation<'a> {
+    pub fn new(operation: &'a LanguageOperation, text: &str) -> Result<Self> {
+        let position = match operation {
+            LanguageOperation::Hover { offset }
+            | LanguageOperation::Completion { offset }
+            | LanguageOperation::Definitions { offset }
+            | LanguageOperation::Locate { offset, .. } => Some(Position::at(text, *offset)?),
+            LanguageOperation::Rename { offset, new_name } => {
+                ensure!(
+                    !new_name.is_empty()
+                        && new_name.len() <= 256
+                        && !new_name.chars().any(char::is_control),
+                    "Invalid new name."
+                );
+                Some(Position::at(text, *offset)?)
+            }
+            LanguageOperation::Formatting { tab_size, .. } => {
+                ensure!((1..=16).contains(tab_size), "Invalid formatting tab size.");
+                None
+            }
+            LanguageOperation::Symbols | LanguageOperation::Diagnostics => None,
+        };
+        Ok(Self {
+            operation,
+            position,
+        })
+    }
+}
 
 pub(crate) struct DocumentServer {
     process: Process,
     encoding: Encoding,
     capabilities: Value,
+    push_only_diagnostics: bool,
     uri: String,
     root: PathBuf,
     root_uri: String,
     initialized: bool,
+    // For incremental sync, the end of the text last sent to the server.
+    incremental_end: Option<Value>,
     version: i32,
     revision: u64,
     config: LspServerConfig,
@@ -51,10 +91,12 @@ impl DocumentServer {
             process,
             encoding: Encoding::Utf16,
             capabilities: Value::Null,
+            push_only_diagnostics: false,
             uri,
             root: project,
             root_uri,
             initialized: false,
+            incremental_end: None,
             version: 1,
             revision,
             config: config.clone(),
@@ -89,6 +131,14 @@ impl DocumentServer {
             .filter(|v| v.is_object())
             .context("Server did not provide capabilities.")?
             .clone();
+        // rust-analyzer can publish diagnostics independently of empty pull reports.
+        // Prefer the server's own identity, since the registered command may be a wrapper.
+        self.push_only_diagnostics = match result["serverInfo"]["name"].as_str() {
+            Some(name) => name == "rust-analyzer",
+            None => Path::new(&self.config.command)
+                .file_name()
+                .is_some_and(|name| name == "rust-analyzer"),
+        };
         let encoding =
             Encoding::negotiate(capabilities.get("positionEncoding").and_then(Value::as_str))?;
         let sync = &capabilities["textDocumentSync"];
@@ -105,6 +155,9 @@ impl DocumentServer {
                 "Server cannot synchronize opened buffers."
             );
         }
+        self.incremental_end = (change == Some(2))
+            .then(|| Position::at(text, text.len() as u32).map(|end| encoding.position(text, end)))
+            .transpose()?;
         self.process.notify("initialized", json!({})).await?;
         self.process.diagnostics.track(&self.uri, self.version);
         self.process.notify("textDocument/didOpen", json!({"textDocument":{"uri":self.uri,"languageId":language,"version":1,"text":text}})).await?;
@@ -112,6 +165,9 @@ impl DocumentServer {
         self.capabilities = capabilities;
         self.initialized = true;
         Ok(())
+    }
+    pub fn id(&self) -> &str {
+        &self.config.id
     }
     pub fn matches_config(&self, config: &LspServerConfig) -> bool {
         &self.config == config
@@ -147,15 +203,14 @@ impl DocumentServer {
     /// `read` loads another project file from disk; the server only has this
     /// document open, so results in other files are placed against disk text.
     /// `allowed` filters location results before those files are read.
-    /// One request for the open document. A server still analyzing it gives an unavailable answer, not
-    /// an error, so the editor can ask again.
+    /// A server still analyzing the document reports pending work so the editor can ask again.
     pub async fn operation(
         &mut self,
         document: &DocumentVersion,
         path: &str,
         text: &str,
-        operation: &LanguageOperation,
-        read: places::ReadFile<'_>,
+        operation: CheckedOperation<'_>,
+        read: &places::ReadFile,
         allowed: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<LanguageResult> {
         match self
@@ -163,7 +218,7 @@ impl DocumentServer {
             .await
         {
             Err(error) if error.downcast_ref::<ServerBusy>().is_some() => {
-                Ok(LanguageResult::Unavailable {
+                Ok(LanguageResult::Pending {
                     reason: STILL_ANALYZING.into(),
                 })
             }
@@ -175,8 +230,8 @@ impl DocumentServer {
         document: &DocumentVersion,
         path: &str,
         text: &str,
-        operation: &LanguageOperation,
-        read: places::ReadFile<'_>,
+        operation: CheckedOperation<'_>,
+        read: &places::ReadFile,
         allowed: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<LanguageResult> {
         ensure!(self.initialized, "LSP document is not initialized.");
@@ -186,29 +241,39 @@ impl DocumentServer {
                 .checked_add(1)
                 .context("LSP document version exhausted; reopen session.")?;
             self.process.diagnostics.track(&self.uri, self.version);
-            self.process.notify("textDocument/didChange", json!({"textDocument":{"uri":self.uri,"version":self.version},"contentChanges":[{"text":text}]})).await?;
+            let mut change = json!({"text":text});
+            if let Some(end) = &mut self.incremental_end {
+                change["range"] = json!({"start":{"line":0,"character":0},"end":end});
+                *end = self
+                    .encoding
+                    .position(text, Position::at(text, text.len() as u32)?);
+            }
+            self.process.notify("textDocument/didChange", json!({"textDocument":{"uri":self.uri,"version":self.version},"contentChanges":[change]})).await?;
             self.revision = document.revision;
         }
         // A server that is still loading answers with empty results. Wait until it has finished, so an
         // empty answer means no problems or no match, not an unfinished analysis.
         if !self.process.await_ready(READY_WAIT).await? {
-            return Ok(LanguageResult::Unavailable {
-                reason: STILL_ANALYZING.into(),
-            });
+            return Err(ServerBusy.into());
         }
+        let CheckedOperation {
+            operation,
+            position,
+        } = operation;
         if matches!(operation, LanguageOperation::Diagnostics) {
             return self.diagnostics(text).await;
         }
+        let position = position.map(|position| self.encoding.position(text, position));
         let (method, capability, mut params) = match operation {
-            LanguageOperation::Hover { offset } => (
+            LanguageOperation::Hover { .. } => (
                 "textDocument/hover",
                 "hoverProvider",
-                json!({"position":self.encoding.position(text,*offset)?}),
+                json!({"position":position}),
             ),
-            LanguageOperation::Completion { offset } => (
+            LanguageOperation::Completion { .. } => (
                 "textDocument/completion",
                 "completionProvider",
-                json!({"position":self.encoding.position(text,*offset)?}),
+                json!({"position":position}),
             ),
             LanguageOperation::Symbols => (
                 "textDocument/documentSymbol",
@@ -218,48 +283,37 @@ impl DocumentServer {
             LanguageOperation::Formatting {
                 tab_size,
                 insert_spaces,
-            } => {
-                ensure!((1..=16).contains(tab_size), "Invalid formatting tab size.");
-                (
-                    "textDocument/formatting",
-                    "documentFormattingProvider",
-                    json!({"options":{"tabSize":tab_size,"insertSpaces":insert_spaces}}),
-                )
-            }
-            LanguageOperation::Definitions { offset } => (
+            } => (
+                "textDocument/formatting",
+                "documentFormattingProvider",
+                json!({"options":{"tabSize":tab_size,"insertSpaces":insert_spaces}}),
+            ),
+            LanguageOperation::Definitions { .. } => (
                 "textDocument/definition",
                 "definitionProvider",
-                json!({"position":self.encoding.position(text,*offset)?}),
+                json!({"position":position}),
             ),
             LanguageOperation::Locate {
                 target: LocateTarget::Definition,
-                offset,
+                ..
             } => (
                 "textDocument/definition",
                 "definitionProvider",
-                json!({"position":self.encoding.position(text,*offset)?}),
+                json!({"position":position}),
             ),
             LanguageOperation::Locate {
                 target: LocateTarget::References,
-                offset,
+                ..
             } => (
                 "textDocument/references",
                 "referencesProvider",
-                json!({"position":self.encoding.position(text,*offset)?,"context":{"includeDeclaration":true}}),
+                json!({"position":position,"context":{"includeDeclaration":true}}),
             ),
-            LanguageOperation::Rename { offset, new_name } => {
-                ensure!(
-                    !new_name.is_empty()
-                        && new_name.len() <= 256
-                        && !new_name.chars().any(char::is_control),
-                    "Invalid new name."
-                );
-                (
-                    "textDocument/rename",
-                    "renameProvider",
-                    json!({"position":self.encoding.position(text,*offset)?,"newName":new_name}),
-                )
-            }
+            LanguageOperation::Rename { new_name, .. } => (
+                "textDocument/rename",
+                "renameProvider",
+                json!({"position":position,"newName":new_name}),
+            ),
             LanguageOperation::Diagnostics => unreachable!(),
         };
         if !advertised(&self.capabilities[capability]) {
@@ -277,11 +331,11 @@ impl DocumentServer {
                 }
                 let range = response
                     .get("range")
-                    .map(|range| self.encoding.range(text, range))
+                    .map(|range| Lines::new(text).range(self.encoding, range))
                     .transpose()?;
                 Ok(LanguageResult::Hover { contents, range })
             }
-            LanguageOperation::Completion { .. } => {
+            LanguageOperation::Completion { offset } => {
                 ensure!(
                     response.get("itemDefaults").is_none(),
                     "Completion list defaults are not implemented by this adapter."
@@ -297,24 +351,23 @@ impl DocumentServer {
                         .context("Invalid completion result.")?
                         .as_slice()
                 };
-                ensure!(items.len() <= 512, "Completion result limit exceeded.");
-                let mut result = Vec::new();
-                for item in items {
-                    result.push(super::completion::item(self.encoding, text, item)?);
-                }
+                let lines = Lines::new(text);
+                let decoded = items
+                    .iter()
+                    .take(MAX_COMPLETIONS)
+                    .map(|item| super::completion::item(self.encoding, &lines, *offset, item))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(LanguageResult::Completion {
-                    items: result,
-                    incomplete: response
-                        .get("isIncomplete")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    items: decoded,
+                    incomplete: items.len() > MAX_COMPLETIONS
+                        || response.get("isIncomplete").and_then(Value::as_bool) == Some(true),
                 })
             }
             LanguageOperation::Symbols => {
                 let mut symbols = Vec::new();
                 if !response.is_null() {
                     self.symbols(
-                        text,
+                        &Lines::new(text),
                         response.as_array().context("Invalid symbols response.")?,
                         0,
                         &mut symbols,
@@ -330,9 +383,10 @@ impl DocumentServer {
                         .as_array()
                         .context("Invalid formatting response.")?;
                     ensure!(array.len() <= 128, "Formatting edit limit exceeded.");
+                    let lines = Lines::new(text);
                     array
                         .iter()
-                        .map(|edit| self.edit(text, edit))
+                        .map(|edit| self.edit(&lines, edit))
                         .collect::<Result<Vec<_>>>()?
                 };
                 Ok(LanguageResult::EditProposal(vec![BufferEditProposal {
@@ -351,19 +405,20 @@ impl DocumentServer {
                     path,
                     text,
                     version: self.version,
-                    read,
                 };
                 if matches!(operation, LanguageOperation::Rename { .. }) {
                     super::rename::parse(&files, &response, allowed)
                 } else {
-                    places::parse(&files, &response, allowed)
+                    places::parse(&files, &response, allowed, read).await
                 }
             }
             LanguageOperation::Diagnostics => unreachable!(),
         }
     }
     async fn diagnostics(&mut self, text: &str) -> Result<LanguageResult> {
-        let pulled = if advertised(&self.capabilities["diagnosticProvider"]) {
+        let pull =
+            !self.push_only_diagnostics && advertised(&self.capabilities["diagnosticProvider"]);
+        let pulled = if pull {
             let mut params = json!({"textDocument":{"uri":self.uri}});
             if let Some(identifier) = self.capabilities["diagnosticProvider"].get("identifier") {
                 ensure!(
@@ -372,8 +427,8 @@ impl DocumentServer {
                 );
                 params["identifier"] = identifier.clone();
             }
-            // No previousResultId: require a full response for this exact
-            // request revision, not an unchanged report from an older buffer.
+            // No previousResultId: require a full response for this exact request.
+            // Related documents have no retained revision and are ignored.
             let response = self
                 .process
                 .request("textDocument/diagnostic", params)
@@ -382,15 +437,6 @@ impl DocumentServer {
                 response.get("kind").and_then(Value::as_str) == Some("full"),
                 "Expected full revision-bound diagnostic report."
             );
-            if response.get("relatedDocuments").is_some_and(|value| {
-                !value.is_null() && value.as_object().is_none_or(|items| !items.is_empty())
-            }) {
-                return Ok(LanguageResult::Unavailable {
-                    reason:
-                        "Related-document diagnostics are not revision-grounded by this adapter."
-                            .into(),
-                });
-            }
             Some(super::diagnostics::parse(
                 self.encoding,
                 text,
@@ -424,7 +470,7 @@ impl DocumentServer {
                         });
                     }
                     None if pulled.is_none() => {
-                        return Ok(LanguageResult::Unavailable {
+                        return Ok(LanguageResult::Pending {
                             reason: "The language server has not published diagnostics for this version yet.".into(),
                         });
                     }
@@ -437,15 +483,15 @@ impl DocumentServer {
             incomplete: false,
         })
     }
-    fn edit(&self, text: &str, edit: &Value) -> Result<TextEdit> {
+    fn edit(&self, lines: &Lines<'_>, edit: &Value) -> Result<TextEdit> {
         Ok(TextEdit {
-            range: self.encoding.range(text, &edit["range"])?,
+            range: lines.range(self.encoding, &edit["range"])?,
             text: string(edit, "newText")?,
         })
     }
     fn symbols(
         &self,
-        text: &str,
+        lines: &Lines<'_>,
         values: &[Value],
         depth: usize,
         output: &mut Vec<DocumentSymbol>,
@@ -459,9 +505,15 @@ impl DocumentServer {
                     location.get("uri").and_then(Value::as_str) == Some(self.uri.as_str()),
                     "Symbol location is outside the opened document."
                 );
-                &location["range"]
+                lines.range(self.encoding, &location["range"])?
             } else {
-                &value["range"]
+                let full = lines.range(self.encoding, &value["range"])?;
+                let selection = lines.range(self.encoding, &value["selectionRange"])?;
+                ensure!(
+                    full.start <= selection.start && selection.end <= full.end,
+                    "Symbol selection is outside its declaration range."
+                );
+                selection
             };
             output.push(DocumentSymbol {
                 name: string(value, "name")?,
@@ -470,11 +522,11 @@ impl DocumentServer {
                     .and_then(Value::as_u64)
                     .filter(|k| *k <= u32::MAX as u64)
                     .context("Invalid symbol kind.")? as u32,
-                range: self.encoding.range(text, range)?,
+                range,
             });
             if let Some(children) = value.get("children") {
                 self.symbols(
-                    text,
+                    lines,
                     children.as_array().context("Invalid symbol children.")?,
                     depth + 1,
                     output,

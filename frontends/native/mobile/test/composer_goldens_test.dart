@@ -112,6 +112,12 @@ FakeBridge _bridge() {
     agentId: 'sisyphus',
     providerId: 'opencode-zen',
     modelId: 'kimi-k2',
+    modelSelection: api.PhoneModelSelection_Direct(
+      providerId: 'opencode-zen',
+      accountId: 'a1',
+      modelId: 'kimi-k2',
+      protocol: api.PhoneModelProtocol.openAiResponses,
+    ),
     effort: 'low',
     access: api.AccessChoice.workspaceWrite,
   );
@@ -125,38 +131,6 @@ FakeBridge _bridge() {
 
 /// The state the web frame shows: GPT-6.1 Sol on Codex, on a chat that has no
 /// message yet, with no advanced controls.
-api.ModelSettingsPage _advancedPage() => api.ModelSettingsPage(
-  target: api.ModelSettingsTarget(
-    providerId: 'openai_codex',
-    accountId: 'codex',
-    modelId: 'gpt-6.1-sol',
-    chatId: null,
-    catalogRevision: 4,
-  ),
-  revision: 2,
-  hasChatOverride: false,
-  modelDefault: _blankSettings(),
-  effective: _blankSettings(),
-  capabilities: api.ModelSettingsCapabilities(
-    verbosity: const [],
-    text: false,
-    json: false,
-    jsonSchema: false,
-  ),
-);
-
-api.ModelSettingsValues _blankSettings() => api.ModelSettingsValues(
-  maxOutputTokens: '',
-  temperature: '',
-  topP: '',
-  presencePenalty: '',
-  frequencyPenalty: '',
-  stops: '',
-  format: 'default',
-  schemaName: '',
-  schema: '',
-);
-
 void main() {
   setUpAll(loadPhoneFonts);
 
@@ -169,7 +143,7 @@ void main() {
         'regression test.';
     const note = 'Is this still true?';
     final bridge = FakeBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.assistant(
             id: 'm:1',
@@ -205,7 +179,6 @@ void main() {
         title: 'Review the research pipeline',
         pendingSends: PendingSends(),
         onMenu: () {},
-        onNewChat: () {},
         onFork: (_) {},
       ),
     );
@@ -293,6 +266,12 @@ void main() {
         agentId: 'sisyphus',
         providerId: 'opencode-zen',
         modelId: 'kimi-k2',
+        modelSelection: api.PhoneModelSelection_Direct(
+          providerId: 'opencode-zen',
+          accountId: 'a1',
+          modelId: 'kimi-k2',
+          protocol: api.PhoneModelProtocol.openAiResponses,
+        ),
         effort: 'low',
         access: api.AccessChoice.workspaceWrite,
         project: api.ProjectChoice(
@@ -309,6 +288,7 @@ void main() {
             name: 'notes.md',
             contentType: 'text/markdown',
             size: BigInt.from(2048),
+            sizeLabel: '2 KB',
           ),
           kind: 'File',
           sizeLabel: '2 KB',
@@ -321,6 +301,7 @@ void main() {
             name: 'diagram.png',
             contentType: 'image/png',
             size: BigInt.from(49152),
+            sizeLabel: '48 KB',
           ),
           kind: 'Image',
           sizeLabel: '48 KB',
@@ -381,6 +362,12 @@ void main() {
         agentId: 'sisyphus',
         providerId: 'openai_codex',
         modelId: 'gpt-6.1-sol',
+        modelSelection: api.PhoneModelSelection_Direct(
+          providerId: 'openai_codex',
+          accountId: 'a1',
+          modelId: 'gpt-6.1-sol',
+          protocol: api.PhoneModelProtocol.openAiResponses,
+        ),
         effort: 'high',
         access: api.AccessChoice.workspaceWrite,
       );
@@ -395,38 +382,16 @@ void main() {
       );
     });
 
-    testWidgets('advanced model settings ($mode)', (tester) async {
-      final bridge = _bridge()..modelSettingsPage = _advancedPage();
-      bridge.runtime = const api.ChatRuntime(
-        agentId: 'main',
-        providerId: 'openai_codex',
-        modelId: 'gpt-6.1-sol',
-        modelSelection: api.PhoneModelSelection_Direct(
-          providerId: 'openai_codex',
-          accountId: 'codex',
-          modelId: 'gpt-6.1-sol',
-          protocol: api.PhoneModelProtocol.openAiResponses,
-        ),
-        effort: 'high',
-        access: api.AccessChoice.workspaceWrite,
-      );
-      await _surface(tester, brightness, _host(bridge));
-      await tester.tap(find.text('open sheet'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Advanced model settings'));
-      await tester.tap(find.text('Advanced model settings'));
-      await tester.pumpAndSettle();
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/advanced_settings_$mode.png'),
-      );
-    });
-
     testWidgets('workspace panel ($mode)', (tester) async {
       await _surface(
         tester,
         brightness,
-        WorkspacePanel(bridge: FakeBridge(), machineId: 'machine-a', chatId: 1),
+        WorkspacePanel(
+          bridge: FakeBridge(),
+          machineId: 'machine-a',
+          chatId: 1,
+          pendingSends: PendingSends(),
+        ),
       );
       await expectLater(
         find.byType(MaterialApp),

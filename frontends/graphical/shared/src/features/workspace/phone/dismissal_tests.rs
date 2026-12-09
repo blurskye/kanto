@@ -48,9 +48,9 @@ fn fixture(capture: Capture) -> Element {
     rsx! {
         Div {
             crate::components::mobile::shell::MobileTopBar {
-                app, on_new_chat: |_| {}, on_toggle_sidebar: move |_| navigation.set(true),
+                app, on_toggle_sidebar: move |_| navigation.set(true),
             }
-            Bar { app, entry, active: true, context: Contexts::default(), busy: vec![], composing: false }
+            Bar { app, entry, active: true, composing: false }
             if navigation() { span { "Navigation opened" } }
         }
     }
@@ -188,19 +188,28 @@ fn settle(dom: &mut VirtualDom, ids: &mut BTreeMap<String, ElementId>, capture: 
 fn escape_removes_sheet_restores_tools_focus_and_unblocks_navigation() {
     // The renderer converter is process-wide; isolate it from parallel fixtures.
     const CHILD: &str = "KANTO_PHONE_TOOLS_DISMISSAL";
+    const DONE: &str = "phone tools dismissal verified";
     if std::env::var_os(CHILD).is_none() {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = stringify!(escape_removes_sheet_restores_tools_focus_and_unblocks_navigation);
+        let filter = format!("{module}::{name}");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "features::workspace::phone::dismissal_tests::escape_removes_sheet_restores_tools_focus_and_unblocks_navigation", "--nocapture"])
-            .env(CHILD, "1").output().unwrap();
+            .args(["--exact", &filter, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
         assert!(
-            output.status.success(),
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == DONE),
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
-    dioxus::html::set_event_converter(Box::new(Converter));
+    let _converter = crate::install_test_event_converter(Converter);
     let capture = Capture::default();
     let mut dom = VirtualDom::new_with_props(fixture, capture.clone());
     let initial = dom.rebuild_to_vec();
@@ -270,4 +279,5 @@ fn escape_removes_sheet_restores_tools_focus_and_unblocks_navigation() {
     event(&dom, ids["mobile-navigation-trigger"], "click", Input);
     settle(&mut dom, &mut ids, &capture);
     assert!(dioxus::ssr::render(&dom).contains("Navigation opened"));
+    println!("\n{DONE}");
 }

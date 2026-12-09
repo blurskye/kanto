@@ -7,21 +7,21 @@ use dioxus::server::axum::Extension;
 pub use kanto_contracts::lsp::*;
 pub use kanto_contracts::projects::language::TrustedServerView;
 #[cfg(feature = "server")]
-use kanto_runtime::identity::Principal;
+use kanto_runtime::{identity::Principal, integrations::lsp};
 
-#[post("/api/lsp/register", principal: Extension<Principal>)]
-pub async fn register_lsp_server(config: LspServerConfig) -> Result<LspResult, ServerFnError> {
+#[post("/api/lsp/register", caller: Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn register_lsp_server(
+    config: LspServerConfig,
+    if_absent: Option<bool>,
+) -> Result<LspResult, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if !principal.is_admin() {
-            return Err(ServerFnError::new("LSP registration is not authorized."));
-        }
-        return kanto_runtime::integrations::lsp::register_server(
-            &crate::resources::data_dir().map_err(error)?,
-            &principal,
-            config,
-        )
-        .map_err(error);
+        let result = if if_absent == Some(true) {
+            lsp::register_server_if_absent(&caller, config).await
+        } else {
+            lsp::register_server(&caller, config).await
+        };
+        return result.map_err(error);
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls authenticated backend")
@@ -43,7 +43,6 @@ pub async fn list_lsp_servers() -> Result<Vec<TrustedServerView>, ServerFnError>
             .map(|server| TrustedServerView {
                 configured_arguments: !server.args.is_empty(),
                 configured_environment: !server.env.is_empty(),
-                configured_working_directory: server.working_dir.is_some(),
                 id: server.id,
                 language_id: server.language_id,
                 command: server.command,

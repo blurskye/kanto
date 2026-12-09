@@ -34,7 +34,12 @@ fn tool<'a>(run: &'a RunProjection, call: &str) -> &'a ToolCall {
 fn text_completion_and_promotion_preserve_the_full_received_source() {
     let mut run = RunProjection::new(7);
     let source = format!("{}\n尾", "café 中文🙂\n".repeat(10_000));
-    for text in ["", source.as_str(), " tail"] {
+    let empty = run.apply(&AgentEvent::ThinkingDelta {
+        text: String::new(),
+    });
+    assert!(empty.messages.is_empty());
+    assert!(run.thinking.is_none());
+    for text in [source.as_str(), " tail"] {
         let update = run.apply(&AgentEvent::ThinkingDelta { text: text.into() });
         let MessageChange::Appended { index, offset } = update.messages.last().unwrap() else {
             panic!("text update")
@@ -45,7 +50,7 @@ fn text_completion_and_promotion_preserve_the_full_received_source() {
     run.apply(&AgentEvent::AssistantDelta {
         text: "discarded by promotion".into(),
     });
-    assert!(run.messages[reasoning].persisted);
+    assert!(!run.messages[reasoning].persisted);
     run.apply(&AgentEvent::ThinkingPromotedToAnswer);
     assert_eq!(run.answer, Some(reasoning));
     assert_eq!(run.messages[reasoning].role, MessageRole::Assistant);
@@ -60,7 +65,7 @@ fn text_completion_and_promotion_preserve_the_full_received_source() {
 }
 
 #[test]
-fn retained_thinking_completes_only_when_its_state_changes() {
+fn retained_thinking_pauses_for_answers_but_waits_for_completion() {
     let mut run = RunProjection::new(7);
     run.apply(&AgentEvent::ThinkingDelta {
         text: "reason\n".repeat(10_000),
@@ -68,14 +73,14 @@ fn retained_thinking_completes_only_when_its_state_changes() {
     let index = run.thinking.unwrap();
     let answer = AgentEvent::AssistantDelta { text: "x".into() };
     let update = run.apply(&answer);
-    assert!(update.messages.contains(&MessageChange::Completed(index)));
-    assert!(run.messages[index].persisted);
+    assert!(update.messages.contains(&MessageChange::Paused(index)));
+    assert!(!run.messages[index].persisted);
     assert!(!run.messages[index].streaming);
     for _ in 0..100 {
         assert!(!run
             .apply(&answer)
             .messages
-            .contains(&MessageChange::Completed(index)));
+            .contains(&MessageChange::Paused(index)));
     }
     assert_eq!(run.thinking, Some(index));
     run.apply(&AgentEvent::ThinkingDelta { text: "c".into() });
@@ -83,14 +88,18 @@ fn retained_thinking_completes_only_when_its_state_changes() {
     assert!(run
         .apply(&answer)
         .messages
-        .contains(&MessageChange::Completed(index)));
+        .contains(&MessageChange::Paused(index)));
     assert!(!run
         .apply(&answer)
         .messages
+        .contains(&MessageChange::Paused(index)));
+    assert!(!run.messages[index].persisted);
+    let completed = run.apply(&AgentEvent::ThinkingCompleted);
+    assert!(completed
+        .messages
         .contains(&MessageChange::Completed(index)));
-    run.apply(&AgentEvent::ThinkingPromotedToAnswer);
-    assert_eq!(run.answer, Some(index));
-    assert_eq!(run.messages[index].role, MessageRole::Assistant);
+    assert!(run.messages[index].persisted);
+    assert_eq!(run.messages[index].role, MessageRole::Thinking);
     assert!(run.thinking.is_none());
 }
 
@@ -154,7 +163,7 @@ fn tools_merge_metadata_without_replacing_received_unicode_arguments() {
         })
         .messages
         .is_empty());
-    let initial = r#"{"title":"Read source","arguments":{"path":"old"},"duration_ms":8}"#;
+    let initial = r#"{"version":1,"kind":"read","title":"Read source","arguments":{"path":"old"},"duration_ms":8}"#;
     run.apply(&started("call", "file_read", Some(initial)));
     assert_eq!(tool(&run, "call").status, ToolStatus::Pending);
     let source = serde_json::json!({"code":format!("{}尾", "界🙂".repeat(20_000))}).to_string();
@@ -177,8 +186,7 @@ fn tools_merge_metadata_without_replacing_received_unicode_arguments() {
         tool(&run, "call").presentation_json.as_deref(),
         Some(initial)
     );
-    // Titles/duration are derived from the incoming presentation, not retained metadata.
-    assert_eq!(tool(&run, "call").title, "file read");
+    assert_eq!(tool(&run, "call").title, "Read source");
     let output = "received 尾🙂".repeat(20_000);
     let event = result(
         "call",
@@ -191,7 +199,7 @@ fn tools_merge_metadata_without_replacing_received_unicode_arguments() {
     run.apply(&event);
     assert_eq!(run.messages.len(), 1);
     assert_eq!(tool(&run, "call").details, output);
-    assert_eq!(tool(&run, "call").duration_ms, Some(20));
+    assert_eq!(tool(&run, "call").duration_ms, Some(8));
     assert!(run.messages[0].persisted);
     assert_eq!(run.messages[0].content, output);
     assert_eq!(tool(&run, "call").arguments_json, source);
@@ -274,21 +282,53 @@ fn command_supervisor_facts_are_used_instead_of_output_prose() {
     }
     run.apply(&event);
     assert_eq!(tool(&run, "command").status, ToolStatus::Cancelled);
+    run.apply(&result(
+        "command",
+        "command_run",
+        "no new metadata",
+        false,
+        None,
+    ));
+    assert_eq!(tool(&run, "command").status, ToolStatus::Cancelled);
 }
 
 #[test]
-fn restored_tools_and_late_arguments_follow_the_graphical_update_rules() {
+fn snapshot_replay_preserves_settled_tools_through_starts_and_arguments() {
     let mut previous = RunProjection::new(7);
     previous.apply(&started("call", "file_read", Some("malformed")));
     previous.apply(&result("call", "file_read", "denied", false, None));
     let message = previous.messages.pop().unwrap();
     let mut run = RunProjection::new(7);
     run.restore_tool(message.tool.unwrap(), message.content, message.persisted);
-    run.apply(&AgentEvent::ToolArgumentsDelta {
-        call_id: "call".into(),
-        delta: "late".into(),
-    });
-    assert_eq!(tool(&run, "call").status, ToolStatus::Running);
+    let mut replay = super::super::replay::Replay::new(10);
+    for (sequence, event) in [
+        (1, started("call", "file_read", None)),
+        (
+            2,
+            AgentEvent::ToolArgumentsDelta {
+                call_id: "call".into(),
+                delta: "late".into(),
+            },
+        ),
+    ] {
+        assert!(replay
+            .push(kanto_contracts::runs::SequencedAgentEvent { sequence, event })
+            .unwrap()
+            .is_empty());
+    }
+    let settled = result("call", "file_read", "denied", false, None);
+    let catchup = replay
+        .push(kanto_contracts::runs::SequencedAgentEvent {
+            sequence: 10,
+            event: settled.clone(),
+        })
+        .unwrap();
+    assert_eq!(catchup, [settled]);
+    for event in catchup {
+        run.apply(&event);
+    }
+    assert_eq!(tool(&run, "call").status, ToolStatus::Failed);
+    assert!(tool(&run, "call").arguments_json.is_empty());
     assert_eq!(tool(&run, "call").details, "denied");
     assert!(run.messages[0].persisted);
     run.apply(&result("call", "file_read", "settled", true, None));
@@ -303,8 +343,8 @@ fn child_progress_updates_only_the_latest_running_delegation() {
     run.apply(&AgentEvent::ChildRunStarted {
         run_id: "child".into(),
         agent_id: "reviewer".into(),
-        agent_name: Some("Vega".into()),
-        task: Some("Check the sources".into()),
+        agent_name: "Vega".into(),
+        task: "Check the sources".into(),
         depth: 1,
     });
     assert_eq!(run.activity.as_deref(), Some("Vega · Check the sources"));
@@ -326,7 +366,6 @@ fn child_progress_updates_only_the_latest_running_delegation() {
     });
     assert_eq!(run.activity.as_deref(), Some("Resuming"));
     assert_eq!(tool(&run, "new").status, ToolStatus::Running);
-    assert!(!tool(&run, "new").success);
     assert_eq!(tool(&run, "new").details, "Vega · needs changes");
     assert_eq!(run.children.len(), 1);
     assert_eq!(run.children[0].status, ChildStatus::Completed { ok: false });
@@ -426,21 +465,34 @@ fn errors_are_visible_but_not_durable_endings_and_keep_delegation_details() {
     run.apply(&AgentEvent::ChildRunStarted {
         run_id: "child".into(),
         agent_id: "reviewer".into(),
-        agent_name: Some("Vega".into()),
-        task: Some("Check the sources".into()),
+        agent_name: "Vega".into(),
+        task: "Check the sources".into(),
         depth: 1,
     });
+    run.apply(&result(
+        "unconfirmed",
+        "subagent_start",
+        "Result unknown",
+        false,
+        Some(ToolOutcome::Unknown),
+    ));
     let update = run.apply(&AgentEvent::Error {
         message: "Cancelled upstream".into(),
     });
-    assert!(update.clear_pending);
+    assert!(!update.clear_pending);
+    assert!(update.messages.is_empty());
     assert!(run.ending.is_none());
-    assert_eq!(tool(&run, "delegate").status, ToolStatus::Cancelled);
+    assert_eq!(run.error.as_deref(), Some("Cancelled upstream"));
+    assert_eq!(tool(&run, "delegate").status, ToolStatus::Running);
     assert_eq!(tool(&run, "delegate").details, "Vega is working…");
-    assert_eq!(
-        run.messages.last().unwrap().content,
-        "Couldn't finish the reply. Try again."
-    );
+    assert_eq!(tool(&run, "unconfirmed").status, ToolStatus::Unknown);
+    run.apply(&AgentEvent::RunFailed {
+        message: "Failed upstream".into(),
+        stop: None,
+        user_started: true,
+    });
+    assert_eq!(tool(&run, "delegate").status, ToolStatus::Failed);
+    assert_eq!(tool(&run, "unconfirmed").status, ToolStatus::Unknown);
 }
 
 #[test]

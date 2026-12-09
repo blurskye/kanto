@@ -30,6 +30,20 @@ impl ScheduledSubmission {
     pub fn intent(&self) -> &SubmitTask {
         &self.input
     }
+    /// Existing local chat selected by the owner, if this run reuses one.
+    pub(crate) fn target_chat(&self) -> Option<i64> {
+        self.occurrence.definition.target_chat_id
+    }
+
+    pub(crate) async fn require_target_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        principal: &Principal,
+        chat: i64,
+    ) -> anyhow::Result<()> {
+        super::check_target_in(tx, principal, &self.occurrence.definition, chat).await
+    }
+
     /// Exact saved workflow version pinned by this occurrence, if it runs one.
     pub fn scheduled_workflow(&self) -> Option<&ScheduledWorkflow> {
         self.occurrence.definition.workflow.as_ref()
@@ -60,14 +74,10 @@ impl ScheduledSubmission {
         occurrence: q::Occurrence,
     ) -> anyhow::Result<Self> {
         let input = task_intent(&occurrence)?;
-        let destructive = occurrence.definition.access_scope
-            != kanto_contracts::runs::access::AccessScope::ReadOnly
-            && occurrence.definition.limits.tool_calls > 0;
         let epochs = q::authority::epochs(
             tx,
             &occurrence.principal,
             occurrence.definition.bot_id.as_deref(),
-            destructive,
         )
         .await?
         .ok_or_else(|| anyhow::anyhow!("Schedule current owner/bot authority is unavailable."))?;
@@ -93,6 +103,7 @@ impl ScheduledSubmission {
             principal.is_admin()
                 && principal.user_id() == o.principal
                 && request.execution_principal.as_deref() == Some(o.principal.as_str())
+                && d.target_chat_id.is_none_or(|chat| chat == request.chat_id)
                 && request.prompt == d.prompt
                 && request.project_directory_id == d.project_directory_id
                 && request.access_scope == Some(d.access_scope)
@@ -136,7 +147,7 @@ impl ScheduledSubmission {
                         && request.model_selection.as_ref() == Some(&expected),
                     "Schedule pool revision was substituted."
                 );
-                crate::providers::pools::recheck_admission(tx, selected, &o.principal).await?;
+                crate::providers::pools::recheck_admission(tx, selected, &o.principal, 0).await?;
             }
         }
         let current = q::find_occurrence(tx, &o.principal, &o.view.id)
@@ -150,20 +161,17 @@ impl ScheduledSubmission {
                 && current.definition == *d
                 && schedule.revision == o.view.schedule_revision
                 && !schedule.retired
-                && schedule.definition
-                    == super::saved_definition(d, o.view.source_run_id.is_some()),
+                && schedule.definition == *d,
             "Schedule occurrence/configuration changed while common admission was preparing."
         );
-        let destructive = d.access_scope != kanto_contracts::runs::access::AccessScope::ReadOnly
-            && d.limits.tool_calls > 0;
+        super::check_run_in(tx, principal, d).await?;
         let mut expected = self.epochs.clone();
         if d.bot_id.is_none() && request.bot_id.is_some() {
-            let actual =
-                q::authority::epochs(tx, &o.principal, request.bot_id.as_deref(), destructive)
-                    .await?
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("Resolved schedule bot authority is unavailable.")
-                    })?;
+            let actual = q::authority::epochs(tx, &o.principal, request.bot_id.as_deref())
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Resolved schedule bot authority is unavailable.")
+                })?;
             anyhow::ensure!(
                 actual.owner == expected.owner,
                 "Schedule owner role epoch changed during preparation."
@@ -176,7 +184,6 @@ impl ScheduledSubmission {
             run,
             &o.principal,
             request.bot_id.as_deref(),
-            destructive,
             &expected,
         )
         .await
@@ -193,9 +200,7 @@ pub(crate) async fn ask_to_post(
         return Ok(true);
     }
     require_current_effect(database, run).await?;
-    let policy = crate::policy::settings::ToolPolicies::new(database.clone());
-    if policy
-        .current_bot(request)
+    if crate::runs::bot_asks::current_bot(database, request)
         .await?
         .is_some_and(|bot| bot.ask_first.contains(&BotScope::Messages))
     {

@@ -63,7 +63,7 @@ fn start() -> StartTerminal {
     StartTerminal {
         scope: scope(),
         operation_id: "stable-start".into(),
-        acknowledgement: None,
+        acknowledgement: Some(HostAccessAcknowledgement::FullHostAccess),
         size: TerminalSize::default(),
     }
 }
@@ -115,7 +115,7 @@ async fn selected_transport_preserves_scope_consent_sequences_and_viewport() {
     );
     assert_eq!(
         client.0.calls.borrow()[0].1["request"]["acknowledgement"],
-        Value::Null
+        json!("full_host_access")
     );
 }
 

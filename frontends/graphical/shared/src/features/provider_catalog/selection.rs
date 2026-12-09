@@ -1,6 +1,5 @@
-use crate::features::provider_catalog::state::{
-    PersistedRuntimeSelection, ProviderAccount, ProviderAccountStatus,
-};
+use super::state::ProviderAccountStatus;
+use super::state::{PersistedRuntimeSelection, ProviderAccount};
 use crate::models::AppState;
 use kanto_client::providers::{ProviderAccountsConnection as _, ProviderCatalogConnection as _};
 use kanto_contracts::providers::accounts::ProviderAccountView;
@@ -117,6 +116,52 @@ pub(crate) fn publish_catalog(
     }
 }
 
+/// While `active`, load the model list of each signed-in account that has none yet.
+pub(crate) fn use_ready_catalogs(app: dioxus::prelude::Signal<AppState>, active: bool) {
+    use dioxus::prelude::*;
+    let ready = use_memo(move || {
+        app.read()
+            .auth
+            .accounts
+            .iter()
+            .filter(|account| account.status == ProviderAccountStatus::Ready)
+            .map(|account| (account.provider_id.clone(), account.id.clone()))
+            .collect::<Vec<_>>()
+    });
+    use_effect(use_reactive!(|active| {
+        let mut accounts = ready();
+        accounts.retain(|key| !app.peek().account_catalogs.contains_key(key));
+        if !active || accounts.is_empty() {
+            return;
+        }
+        let source = crate::features::run_view::capture(app);
+        let mut app = app;
+        spawn(async move {
+            for (provider, account) in accounts {
+                let Ok(endpoint) = source.endpoint() else {
+                    break;
+                };
+                let result = endpoint.list_provider_models(provider, account).await;
+                if !source.current() {
+                    return;
+                }
+                if let Ok(catalog) = result {
+                    app.with_mut(|state| {
+                        let ready = state.auth.accounts.iter().any(|account| {
+                            account.provider_id == catalog.provider_id
+                                && account.id == catalog.account_id
+                                && account.status == ProviderAccountStatus::Ready
+                        });
+                        if ready {
+                            publish_catalog(state, catalog);
+                        }
+                    });
+                }
+            }
+        });
+    }));
+}
+
 pub(crate) async fn fetch_selection<
     C: kanto_client::providers::ProviderAccountsConnection
         + kanto_client::providers::ProviderCatalogConnection,
@@ -164,83 +209,6 @@ pub(crate) async fn fetch_connected_selection(
     fetch_selection(connection, provider, None).await
 }
 
-/// The caller retains the original intent before calling. No transport retry,
-/// catalog refresh, account-count identity or ambient session lookup belongs here.
-pub(crate) async fn connect_for_setup(
-    source: &super::setup::Source,
-    request: kanto_contracts::providers::accounts::ConnectProviderAccountRequest,
-) -> Result<ProviderAccountView, kanto_client::connection::ClientError> {
-    source.endpoint()?.connect_provider_account(request).await
-}
-
-pub(crate) async fn setup_journal(
-    source: &super::setup::Source,
-) -> Result<
-    kanto_contracts::providers::accounts::AccountOperationPage,
-    kanto_client::connection::ClientError,
-> {
-    let page = source
-        .endpoint()?
-        .pending_provider_account_operations()
-        .await?;
-    source.endpoint()?;
-    Ok(page)
-}
-
-pub(crate) async fn setup_operation_status(
-    source: &super::setup::Source,
-    id: String,
-) -> Result<
-    kanto_contracts::providers::accounts::AccountOperationView,
-    kanto_client::connection::ClientError,
-> {
-    let receipt = source
-        .endpoint()?
-        .provider_account_operation_status(id.clone())
-        .await?;
-    source.endpoint()?;
-    if receipt.id != id {
-        return Err(kanto_client::connection::ClientError::InvalidResponse);
-    }
-    Ok(receipt)
-}
-
-/// A connected original receipt, not this list, proves acceptance. Lists are
-/// used only to display the receipt's exact daemon-allocated account today.
-pub(crate) async fn setup_account(
-    source: &super::setup::Source,
-    provider: String,
-    account: String,
-) -> Result<ProviderAccountView, kanto_client::connection::ClientError> {
-    let rows = source
-        .endpoint()?
-        .list_provider_accounts(provider.clone())
-        .await?;
-    source.endpoint()?;
-    rows.into_iter()
-        .find(|row| row.provider_id == provider && row.id == account)
-        .ok_or(kanto_client::connection::ClientError::InvalidResponse)
-}
-
-pub(crate) async fn setup_catalog(
-    source: &super::setup::Source,
-    provider: String,
-    account: String,
-) -> Result<
-    kanto_contracts::providers::catalog::AccountCatalog,
-    kanto_client::connection::ClientError,
-> {
-    let catalog = source
-        .endpoint()?
-        .list_provider_models(provider.clone(), account.clone())
-        .await?;
-    source.endpoint()?;
-    if catalog.provider_id != provider || catalog.account_id != account {
-        return Err(kanto_client::connection::ClientError::InvalidResponse);
-    }
-    Ok(catalog)
-}
-
 #[cfg(test)]
 pub(crate) fn should_refresh(last: Option<&str>, current: &str) -> bool {
     last != Some(current)
@@ -263,9 +231,7 @@ pub(crate) fn denied(provider_id: &str) -> PersistedSelectionResponses {
 /// using; a late reply for another account/provider never rewrites it.
 impl AppState {
     pub(crate) fn catalog_account(&self, provider: &str) -> Option<String> {
-        let ready = |a: &&ProviderAccount| {
-            a.provider_id == provider && a.status == ProviderAccountStatus::Ready
-        };
+        let ready = |a: &&ProviderAccount| a.provider_id == provider && a.usable();
         // A removed or signed-out account must not hide the one that replaced it.
         if self.effective_provider() == provider {
             if let Some(id) = self.auth.active_account_id.as_ref().filter(|id| {
@@ -291,15 +257,7 @@ impl AppState {
     ) -> Option<&[kanto_contracts::providers::catalog::CatalogModelView]> {
         let account = self.catalog_account(provider)?;
         self.account_catalogs
-            .values()
-            .find(|catalog| catalog.provider_id == provider && catalog.account_id == account)
-            .filter(|catalog| {
-                self.auth.accounts.iter().any(|candidate| {
-                    candidate.provider_id == catalog.provider_id
-                        && candidate.id == catalog.account_id
-                        && candidate.status == ProviderAccountStatus::Ready
-                })
-            })
+            .get(&(provider.to_owned(), account))
             .map(|catalog| catalog.models.as_slice())
     }
     /// Derived display projection, never a provider-wide entitlement/cache.
@@ -313,11 +271,6 @@ impl AppState {
             .values()
             .filter(|c| {
                 self.catalog_account(&c.provider_id).as_deref() == Some(c.account_id.as_str())
-                    && self.auth.accounts.iter().any(|a| {
-                        a.provider_id == c.provider_id
-                            && a.id == c.account_id
-                            && a.status == ProviderAccountStatus::Ready
-                    })
             })
             .map(|c| {
                 let chat_models = c
@@ -439,6 +392,7 @@ mod tests {
                 accounts: vec![],
                 models_status: 200,
                 models: vec![CatalogModelView {
+                    family: None,
                     id: "go-model".into(),
                     label: "Go Model".into(),
                     selection_notice: None,
@@ -477,6 +431,7 @@ mod tests {
                 accounts: vec![],
                 models_status: 200,
                 models: vec![CatalogModelView {
+                    family: None,
                     id: "fixture".into(),
                     label: "Fixture".into(),
                     selection_notice: None,
@@ -531,6 +486,7 @@ mod tests {
             (
                 200,
                 vec![CatalogModelView {
+                    family: None,
                     id: "m".into(),
                     label: "Model".into(),
                     selection_notice: None,
@@ -651,6 +607,7 @@ mod tests {
                 accounts: vec![],
                 models_status: 200,
                 models: vec![CatalogModelView {
+                    family: None,
                     id: "late-a-model".into(),
                     label: "Late".into(),
                     selection_notice: None,

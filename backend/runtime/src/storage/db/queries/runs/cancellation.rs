@@ -1,8 +1,9 @@
 //! Conditional subtree cancellation under the root admission lock.
 //! Domain lifecycle types own the target, phase and allowed source states;
 //! storage commits the status changes and their events together.
+use crate::identity::caller::AuthenticatedCaller;
 use crate::runs::lifecycle::{ActiveStatus, RunPhase};
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 use crate::storage::unix_timestamp;
 
 // A continued root still owns unfinished workers of its earlier attempts.
@@ -14,10 +15,25 @@ macro_rules! run_tree {
     };
 }
 
-/// Cancel this run and every active descendant. Root-before-child locking
-/// serializes the tree snapshot with concurrent child admission on both drivers.
+/// Cancel this run and every active descendant in one write transaction.
 pub async fn request_agent_run_cancellation(
     database: &Database,
+    run_id: &str,
+    event_json: &str,
+    caller: Option<&AuthenticatedCaller>,
+) -> anyhow::Result<u64> {
+    let mut tx = database.write_transaction().await?;
+    if let Some(caller) = caller {
+        anyhow::ensure!(caller.resources().store.database.same_instance(database));
+        caller.verify_in_transaction(&mut tx).await?;
+    }
+    let changed = request_agent_run_cancellation_in(&mut tx, run_id, event_json).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+pub(crate) async fn request_agent_run_cancellation_in(
+    tx: &mut Transaction<'_>,
     run_id: &str,
     event_json: &str,
 ) -> anyhow::Result<u64> {
@@ -25,66 +41,67 @@ pub async fn request_agent_run_cancellation(
     let sources = super::lifecycle::state_slots(cancel.sources())?;
     let now = unix_timestamp()? as i64;
     let updated_at = now.to_string();
-    let descendants = concat!(run_tree!(), "select agent_runs.id from agent_runs join descendants using(id) where lifecycle_status in ($2,$3,$4)");
+    let descendants = concat!(
+        run_tree!(),
+        "select agent_runs.id from agent_runs join descendants using(id) where lifecycle_status in ($2,$3,$4)"
+    );
+    let mut resume_stops = sqlx::QueryBuilder::new(format!(
+        concat!(
+            run_tree!(),
+            "select r.id from agent_runs r join descendants d on d.id=r.id where (({}) and {} is not null) or r.resume_at_reset=1"
+        ),
+        super::resume::ELIGIBLE,
+        super::resume::STOP,
+    ));
     let update = "update agent_runs set status=$2,lifecycle_status=$3,phase=$4,cancel_requested_at=$5,updated_at=$6 where id=$1 and lifecycle_status in ($7,$8,$9)";
-    macro_rules! cancel_subtree {
-        ($pool:expr) => {{
-            let mut tx = $pool.begin().await?;
-            sqlx::query("update agent_runs set attempt=attempt where id=(select coalesce(root_run_id,id) from agent_runs where id=$1)")
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-            // Stop intent survives completed attempts and follows already
-            // linked successors, including one admitted just before this stop.
-            // Terminal outcomes are not rewritten.
-            sqlx::query(concat!(run_tree!(), "update agent_runs set cancel_requested_at=coalesce(cancel_requested_at,$2) where id in (select id from descendants)"))
-                .bind(run_id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            let ids: Vec<String> = sqlx::query_scalar(descendants)
-                .bind(run_id)
-                .bind(sources[0].as_str())
-                .bind(sources[1].as_str())
-                .bind(sources[2].as_str())
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut changed = 0;
-            for id in &ids {
-                let affected = sqlx::query(update)
-                    .bind(id)
-                    .bind(cancel.legacy())
-                    .bind(cancel.state().as_str())
-                    .bind(RunPhase::Cancelling.as_str())
-                    .bind(now)
-                    .bind(&updated_at)
-                    .bind(sources[0].as_str())
-                    .bind(sources[1].as_str())
-                    .bind(sources[2].as_str())
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                if affected == 0 {
-                    continue;
-                }
-                changed += affected;
-                super::events::append_agent_event_in_transaction(&mut tx, id, event_json).await?;
-            }
-            tx.commit().await?;
-            for id in &ids {
-                if let Err(error) =
-                    crate::storage::db::queries::live::announce_run(database, id).await
-                {
-                    tracing::debug!(%error, "A run change was not announced.");
-                }
-            }
-            Ok(changed)
-        }};
+    // Collect quota stops before recording cancellation, which removes eligibility.
+    let resume_stops: Vec<String> = resume_stops
+        .build_query_scalar()
+        .bind(run_id)
+        .fetch_all(&mut **tx.transaction_mut())
+        .await?;
+    // Stop intent survives completed attempts and follows already
+    // linked successors, including one admitted just before this stop.
+    // Terminal outcomes are not rewritten.
+    sqlx::query(concat!(run_tree!(), "update agent_runs set cancel_requested_at=coalesce(cancel_requested_at,$2),resume_at_reset=0 where id in (select id from descendants)"))
+        .bind(run_id)
+        .bind(now)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    let ids: Vec<String> = sqlx::query_scalar(descendants)
+        .bind(run_id)
+        .bind(sources[0].as_str())
+        .bind(sources[1].as_str())
+        .bind(sources[2].as_str())
+        .fetch_all(&mut **tx.transaction_mut())
+        .await?;
+    let mut changed = 0;
+    for id in &ids {
+        let affected = sqlx::query(update)
+            .bind(id)
+            .bind(cancel.legacy())
+            .bind(cancel.state().as_str())
+            .bind(RunPhase::Cancelling.as_str())
+            .bind(now)
+            .bind(&updated_at)
+            .bind(sources[0].as_str())
+            .bind(sources[1].as_str())
+            .bind(sources[2].as_str())
+            .execute(&mut **tx.transaction_mut())
+            .await?
+            .rows_affected();
+        if affected == 0 {
+            continue;
+        }
+        changed += affected;
+        super::events::append_serialized_in(tx, id, event_json).await?;
     }
-    {
-        let pool = database.pool();
-        cancel_subtree!(pool)
+    for id in ids.into_iter().chain(resume_stops) {
+        if let Err(error) = super::super::live::announce_run_change_in(tx, &id).await {
+            tracing::debug!(%error, "A run change was not announced.");
+        }
     }
+    Ok(changed)
 }
 
 /// The same linked-attempt subtree used by cancellation, including its root.

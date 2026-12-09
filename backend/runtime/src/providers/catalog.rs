@@ -2,6 +2,10 @@
 use kanto_contracts::providers::metadata::Model;
 use std::collections::BTreeSet;
 
+pub(super) fn usable_model_id(id: &str) -> bool {
+    !id.trim().is_empty() && super::usage_reporting::bounded(id).is_ok()
+}
+
 /// Stateless shape validation for any authenticated remote snapshot.
 pub fn validate_provider_models(provider_id: &str, models: &[Model]) -> anyhow::Result<()> {
     anyhow::ensure!(
@@ -11,7 +15,7 @@ pub fn validate_provider_models(provider_id: &str, models: &[Model]) -> anyhow::
     let mut seen = BTreeSet::new();
     for model in models {
         anyhow::ensure!(
-            !model.id.trim().is_empty() && !model.endpoint.trim().is_empty(),
+            usable_model_id(&model.id) && !model.endpoint.trim().is_empty(),
             "remote catalog returned an invalid model descriptor"
         );
         anyhow::ensure!(

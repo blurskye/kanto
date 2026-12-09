@@ -439,6 +439,8 @@ async fn a_save_lost_before_the_writer_retries_the_exact_submission_once() {
     let flight = original(app);
     assert!(app.peek().configuration_pending);
     assert_eq!(*transport.writes.borrow(), 0);
+    app.write().auth.selection_epoch = Default::default();
+    app.write().runtime.selection_epoch = Default::default();
     dom.in_scope(ScopeId::APP, || check(app));
     pump(&mut dom);
     assert!(!app.peek().configuration_pending);
@@ -449,6 +451,50 @@ async fn a_save_lost_before_the_writer_retries_the_exact_submission_once() {
     dom.in_scope(ScopeId::APP, || check(app));
     pump(&mut dom);
     assert_eq!(*transport.writes.borrow(), 1);
+}
+
+#[tokio::test]
+async fn agent_save_lost_before_the_writer_retries_after_switching_retained_chats() {
+    let transport = Transport::new();
+    transport.miss_first_write.set(true);
+    let (mut dom, probe) = mount(transport.owner().await);
+    let mut app = probe.borrow().app.unwrap();
+    app.with_mut(|state| {
+        crate::features::chat_sessions::state::activate(state, 2).unwrap();
+        state.runtime.selection_epoch = Edit::default();
+        crate::features::chat_sessions::state::activate(state, 1).unwrap();
+        state.agents.items[0].name = "Renamed profile".into();
+        state.configuration_edit.edited();
+    });
+    dom.in_scope(probe.borrow().child.unwrap(), || {
+        drop(super::super::save_agents(app))
+    });
+    pump(&mut dom);
+    let flight = original(app);
+    assert!(app.peek().settings.original.needs_check());
+    assert_eq!(transport.submit_count(), 1);
+    assert_eq!(*transport.writes.borrow(), 0);
+
+    app.with_mut(|state| crate::features::chat_sessions::state::activate(state, 2).unwrap());
+    assert!(!flight.0.source.runtime_current());
+    assert!(flight.0.source.authority_current());
+    dom.in_scope(ScopeId::APP, || check(app));
+    pump(&mut dom);
+
+    assert!(!app.peek().configuration_pending);
+    assert!(app.peek().settings.original.flight.as_ref() == Some(&flight));
+    assert!(transport
+        .row
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .matches(&flight.0.submitted));
+    assert_eq!(transport.submit_count(), 2);
+    assert_eq!(*transport.writes.borrow(), 1);
+    assert_eq!(
+        app.peek().configuration.as_ref().unwrap().agents[0].name,
+        "Renamed profile"
+    );
 }
 
 #[tokio::test]

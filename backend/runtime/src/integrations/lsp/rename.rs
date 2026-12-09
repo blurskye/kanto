@@ -1,6 +1,9 @@
 //! A rename answer becomes new file text. The agent publishes it through the
 //! same edit path as file_patch, so nothing is written here.
-use super::places::{relative_uri, Files};
+use super::{
+    places::{relative_uri, Files},
+    positions::Lines,
+};
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::{projects::language::LanguageResult, tools::project::FileChange};
 use serde_json::Value;
@@ -18,8 +21,23 @@ pub(super) fn parse(
     if response.is_null() {
         return Ok(LanguageResult::Rename(vec![]));
     }
-    ensure!(response.is_object(), "Invalid rename workspace edit.");
-    if let Some(changes) = response.get("changes") {
+    let object = response
+        .as_object()
+        .context("Invalid rename workspace edit.")?;
+    ensure!(
+        object.is_empty()
+            || ["changes", "documentChanges", "changeAnnotations"]
+                .iter()
+                .any(|field| object.contains_key(*field)),
+        "Invalid rename workspace edit."
+    );
+    if let Some(annotations) = object.get("changeAnnotations") {
+        ensure!(
+            annotations.is_object(),
+            "Invalid rename change annotations."
+        );
+    }
+    if let Some(changes) = object.get("changes") {
         ensure!(changes.is_object(), "Invalid rename changes.");
     }
     if let Some(changes) = response.get("documentChanges") {
@@ -76,14 +94,12 @@ pub(super) fn parse(
             path == files.path,
             "The rename reaches a file whose source revision is not synchronized with the language server. Nothing was changed."
         );
-        let before = files.text.to_owned();
-        let after =
-            apply(files, &before, &list).with_context(|| format!("Cannot rename in {path}"))?;
-        if after != before {
+        let after = apply(files, &list).with_context(|| format!("Cannot rename in {path}"))?;
+        if after != files.text {
             changes.push(FileChange {
                 kind: kanto_contracts::tools::project::FileChangeKind::Modified,
                 path,
-                before,
+                before: files.text.to_owned(),
                 after,
             });
         }
@@ -106,11 +122,12 @@ fn collect<'a>(
     Ok(())
 }
 
-fn apply(files: &Files, text: &str, edits: &[&Value]) -> Result<String> {
+fn apply(files: &Files, edits: &[&Value]) -> Result<String> {
     ensure!(edits.len() <= 4096, "Too many rename edits in one file.");
+    let lines = Lines::new(files.text);
     let mut spans = Vec::with_capacity(edits.len());
     for edit in edits {
-        let range = files.encoding.range(text, &edit["range"])?;
+        let range = lines.range(files.encoding, &edit["range"])?;
         let new_text = edit["newText"]
             .as_str()
             .context("Invalid rename replacement.")?;
@@ -121,14 +138,19 @@ fn apply(files: &Files, text: &str, edits: &[&Value]) -> Result<String> {
         spans.windows(2).all(|pair| pair[0].1 <= pair[1].0),
         "The server's rename edits overlap."
     );
-    let mut after = text.to_owned();
-    for (start, end, new_text) in spans.into_iter().rev() {
-        after.replace_range(start..end, new_text);
+    let removed: usize = spans.iter().map(|(start, end, _)| end - start).sum();
+    let added: usize = spans.iter().map(|(_, _, text)| text.len()).sum();
+    let length = files.text.len() - removed + added;
+    ensure!(length <= MAX_FILE, "The renamed file would be too large.");
+
+    let mut after = String::with_capacity(length);
+    let mut copied = 0;
+    for (start, end, new_text) in spans {
+        after.push_str(&files.text[copied..start]);
+        after.push_str(new_text);
+        copied = end;
     }
-    ensure!(
-        after.len() <= MAX_FILE,
-        "The renamed file would be too large."
-    );
+    after.push_str(&files.text[copied..]);
     Ok(after)
 }
 
@@ -141,7 +163,6 @@ mod tests {
 
     #[test]
     fn a_rename_reaching_a_denied_file_is_refused_before_it_is_read() {
-        let read = |path: &str| -> Result<String> { panic!("the denied file {path} was read") };
         let response = json!({"changes":{"file:///project/src/lib.rs":[edit(0, 0, 3, "new")]}});
         let error = parse(
             &Files {
@@ -150,7 +171,6 @@ mod tests {
                 path: "src/main.rs",
                 text: "old();\n",
                 version: 1,
-                read: &read,
             },
             &response,
             &|path: &str| path == "src/main.rs",
@@ -161,7 +181,6 @@ mod tests {
 
     #[test]
     fn an_unsynchronized_cross_file_rename_is_refused_before_reading_newer_text() {
-        let read = |_: &str| -> Result<String> { panic!("post-response text is not a revision") };
         let error = parse(
             &Files {
                 encoding: Encoding::Utf16,
@@ -169,7 +188,6 @@ mod tests {
                 path: "src/main.rs",
                 text: "old();\n",
                 version: 1,
-                read: &read,
             },
             &json!({"changes":{"file:///project/src/lib.rs":[edit(0,0,3,"new")]}}),
             &|_| true,
@@ -184,12 +202,6 @@ mod tests {
         json!({"range":{"start":{"line":line,"character":start},"end":{"line":line,"character":end}},"newText":text})
     }
     fn run(response: Value) -> Result<LanguageResult> {
-        let read = |path: &str| -> Result<String> {
-            match path {
-                "src/lib.rs" => Ok("use 🙂old;\nold(old)\n".into()),
-                _ => anyhow::bail!("missing"),
-            }
-        };
         parse(
             &Files {
                 encoding: Encoding::Utf16,
@@ -197,7 +209,6 @@ mod tests {
                 path: "src/main.rs",
                 text: "old();\n",
                 version: 1,
-                read: &read,
             },
             &response,
             &|_: &str| true,
@@ -264,6 +275,7 @@ mod tests {
             json!(true),
             json!([]),
             json!(42),
+            json!({"unexpected": []}),
             json!({"changes": []}),
             json!({"changes": false}),
             json!({"documentChanges": {}}),

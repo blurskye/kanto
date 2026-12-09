@@ -24,42 +24,83 @@ pub(crate) fn max_dimensions(model: &str) -> Option<usize> {
     }
 }
 
+/// Maximum UTF-8 bytes per input; 32 inputs also fit the request token limit.
+pub(crate) const MAX_INPUT_BYTES: usize = 8192;
+
+/// Inputs accepted by the embedding route before usage is reserved.
+pub struct EmbeddingInput<'a> {
+    model: &'a str,
+    texts: &'a [String],
+    dimensions: usize,
+}
+
 /// These models use byte-level BPE. UTF-8 byte length is a conservative upper
 /// bound, not the context owner's rough bytes/4 estimate or an exact tokenizer.
 /// This deliberately refuses some valid long inputs instead of silently cutting
 /// memory text. 32 * 8192 also stays below the 300,000-token request maximum.
-pub(crate) fn preflight(model: &str, texts: &[String], dimensions: usize) -> Result<(), Failure> {
+pub(crate) fn preflight<'a>(
+    model: &'a str,
+    texts: &'a [String],
+    dimensions: usize,
+) -> Result<EmbeddingInput<'a>, Failure> {
     let max = max_dimensions(model).ok_or(Failure::Unsupported)?;
-    if dimensions == 0 || dimensions > max || texts.is_empty() || texts.len() > 32
-        || texts.iter().any(|s| s.trim().is_empty() || s.len() > 8192 || s.contains('\0'))
+    if dimensions == 0
+        || dimensions > max
+        || texts.is_empty()
+        || texts.len() > 32
+        || texts
+            .iter()
+            .any(|s| s.trim().is_empty() || s.len() > MAX_INPUT_BYTES || s.contains('\0'))
     {
         return Err(Failure::Invalid);
     }
-    Ok(())
+    Ok(EmbeddingInput {
+        model,
+        texts,
+        dimensions,
+    })
 }
 
 pub(crate) fn embed<'a>(
     adapter: &'a ApiKeyProtocolAdapter,
     call: MediaCall<'a>,
-    texts: &'a [String],
-    dimensions: usize,
+    input: EmbeddingInput<'a>,
 ) -> MediaFuture<'a, EmbeddingOutput> {
-    Box::pin(async move {
-        // Fixed official origin. A catalog chat endpoint cannot reroute memory.
-        send(adapter,call,texts,dimensions,"https://api.openai.com/v1/embeddings").await
-    })
+    // Fixed official origin. A catalog chat endpoint cannot reroute memory.
+    Box::pin(send(
+        adapter,
+        call,
+        input,
+        "https://api.openai.com/v1/embeddings",
+    ))
 }
 
 async fn send(
-    adapter: &ApiKeyProtocolAdapter, call: MediaCall<'_>, texts: &[String], dimensions: usize, endpoint: &str,
+    adapter: &ApiKeyProtocolAdapter,
+    call: MediaCall<'_>,
+    input: EmbeddingInput<'_>,
+    endpoint: &str,
 ) -> Result<EmbeddingOutput, Failure> {
-    preflight(&call.model.id,texts,dimensions)?;
-    if !call.model.supports(kanto_contracts::providers::operations::ProviderOperation::Embeddings) {
+    let EmbeddingInput {
+        model,
+        texts,
+        dimensions,
+    } = input;
+    if call.model.id.as_str() != model
+        || !call
+            .model
+            .supports(kanto_contracts::providers::operations::ProviderOperation::Embeddings)
+    {
         return Err(Failure::Unsupported);
     }
-    let request=authorized_request(adapter,call,endpoint).await?.json(&json!({"model":call.model.id,"input":texts,"dimensions":dimensions,"encoding_format":"float"}));
-    let raw=json_response(request,8*1024*1024).await?;
-    decode(raw,&call.model.id,texts.len(),dimensions)
+    let request = authorized_request(adapter, call, endpoint).await?.json(&json!({
+        "model": model,
+        "input": texts,
+        "dimensions": dimensions,
+        "encoding_format": "float",
+    }));
+    let raw = json_response(request, 8 * 1024 * 1024).await?;
+    decode(raw, model, texts.len(), dimensions)
 }
 
 fn decode(raw: serde_json::Value, model: &str, count: usize, dimensions: usize) -> Result<EmbeddingOutput, Failure> {

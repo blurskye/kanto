@@ -268,7 +268,7 @@ fn read_json<T: serde::de::DeserializeOwned>(
             .take(MAX_JSON_BYTES + 1)
             .read_to_end(&mut bytes)?;
     } else {
-        std::fs::File::open(path)
+        kanto_platform::native_files::open_regular_file(path)
             .with_context(|| format!("Open {}", path.display()))?
             .take(MAX_JSON_BYTES + 1)
             .read_to_end(&mut bytes)?;

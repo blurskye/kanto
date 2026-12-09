@@ -281,9 +281,10 @@ def check_thinking(client, env, root, post, token, run, owned):
         # Durable facts: the run events and the assembled transcript message must
         # hold the same exact text the stream produced.
         with sqlite3.connect(root / 'data/kanto.sqlite3') as db:
-            stored_rows = db.execute("select chat_id,content from messages where role='thinking' order by id").fetchall()
-            chat_id, stored = next(((chat_id, content) for chat_id, content in stored_rows
-                                    if MARKER_FIRST in content), (None, None))
+            stored_rows = db.execute("select id,chat_id,content from messages where role='thinking' order by id").fetchall()
+            message_id, chat_id, stored = next(
+                ((message_id, chat_id, content) for message_id, chat_id, content in stored_rows
+                 if MARKER_FIRST in content), (None, None, None))
             assert chat_id is not None, stored_rows
             assert_reasoning_exact(stored)
             event_rows = db.execute('select event_json from agent_run_events order by run_id,sequence').fetchall()
@@ -308,17 +309,35 @@ def check_thinking(client, env, root, post, token, run, owned):
             except AssertionError:
                 assert time.monotonic() < deadline, 'daemon did not restart for the reload check'
                 time.sleep(0.2)
-        status, body, _ = post('/api/app/chat/load', {'chat_id': chat_id}, token, native=True)
-        assert status == 200, body
-        reloaded = json.loads(body)
-        reloaded_thinking = [message['content'] for message in reloaded if message['role'] == 'thinking']
-        assert any(content == reasoning_text() for content in reloaded_thinking), [
-            len(content) for content in reloaded_thinking]
+        before = None
+        while True:
+            status, body, _ = post('/api/conversations/transcript', {'request': {
+                'chat_id': chat_id, 'through': 2**63 - 1, 'before': before, 'limit': 20,
+            }}, token, native=True)
+            assert status == 200, body
+            page = json.loads(body)
+            entry = next((row for row in page['entries'] if row['message']['id'] == message_id), None)
+            if entry is not None:
+                break
+            cursor = page['next_before']
+            assert cursor is not None and (before is None or cursor < before), page
+            before = cursor
+        assert entry['message']['role'] == 'thinking', entry
+        reloaded_thinking = entry['message']['content']
+        while len(reloaded_thinking) < entry['content_chars']:
+            status, body, _ = post('/api/conversations/content', {'request': {
+                'chat_id': chat_id, 'message_id': message_id, 'offset': len(reloaded_thinking),
+            }}, token, native=True)
+            assert status == 200, body
+            chunk = json.loads(body)
+            assert chunk['total_chars'] == entry['content_chars'] and chunk['text'], chunk
+            reloaded_thinking += chunk['text']
+        assert_reasoning_exact(reloaded_thinking)
         (root / 'thinking-reload.json').write_text(json.dumps({
             'chat_id': chat_id, 'reasoning_length': len(reasoning_text()),
             'streamed_length': len(streamed), 'stored_length': len(stored),
-            'reloaded_length': len(reloaded_thinking[0]),
-            'markers': [MARKER_FIRST in streamed, MARKER_FIRST in stored, MARKER_FIRST in reloaded_thinking[0]],
+            'reloaded_length': len(reloaded_thinking),
+            'markers': [MARKER_FIRST in streamed, MARKER_FIRST in stored, MARKER_FIRST in reloaded_thinking],
             'provider_requests': requests, 'restarted': True,
         }, indent=2))
     finally:

@@ -1,10 +1,8 @@
-//! Concrete Settings release composition of existing/sibling feature owners.
-//! This context is installed only after the feature owners' authenticated transports
-//! and lifecycle owners are wired. No feature state is created in the application root.
+//! Concrete Settings composition of the existing feature owners.
 use super::{catalog::SettingsTab, SettingsPanelAssembly, SettingsPanelProps};
 use dioxus::prelude::*;
 
-pub(crate) fn release_panels() -> SettingsPanelAssembly {
+pub(super) fn release_panels() -> SettingsPanelAssembly {
     SettingsPanelAssembly {
         quota_usage: Some(quota),
         providers_accounts: Some(providers),
@@ -23,7 +21,6 @@ pub(crate) fn release_panels() -> SettingsPanelAssembly {
         editor_terminal: Some(editor),
         media_voice: Some(media),
         extensions_mcp: Some(extensions_mcp),
-        ..Default::default()
     }
 }
 fn quota(props: SettingsPanelProps) -> Element {
@@ -39,15 +36,12 @@ fn pools(props: SettingsPanelProps) -> Element {
     rsx! {
         crate::features::pools::PoolsModelsPanel { app: props.app, active: props.active, compact: props.compact }
         super::MachineDefaultsPanel { app: props.app }
+        crate::features::context_settings::ContextCompaction { app: props.app }
     }
 }
 fn agents(props: SettingsPanelProps) -> Element {
     let page = use_signal(crate::features::agents::state::AgentsPage::default);
-    if props.compact {
-        rsx! { crate::features::agents::AgentsSettingsPanel { app: props.app, page, compact: true, active: props.active } }
-    } else {
-        rsx! { crate::features::agents::DesktopAgentsPage { app: props.app, page, active: props.active } }
-    }
+    rsx! { crate::features::agents::AgentsSettings { app: props.app, page, compact: props.compact, active: props.active } }
 }
 fn tools(props: SettingsPanelProps) -> Element {
     rsx! {
@@ -62,9 +56,8 @@ fn tools(props: SettingsPanelProps) -> Element {
     }
 }
 fn storage(props: SettingsPanelProps) -> Element {
-    let editor = use_signal(crate::features::storage::StorageEditor::default);
     rsx! {
-        crate::features::storage::StorageSettingsPanel { editor: Some(editor), active: props.active, compact: props.compact }
+        crate::features::storage::StorageSettingsPanel { active: props.active, compact: props.compact }
     }
 }
 fn backup(props: SettingsPanelProps) -> Element {
@@ -75,9 +68,10 @@ fn diagnostics(props: SettingsPanelProps) -> Element {
 }
 fn connectors(props: SettingsPanelProps) -> Element {
     if props.compact {
-        return rsx! { crate::features::connectors::ConnectorsSettingsPanel { app: props.app, active: props.active, compact: true } };
+        rsx! { crate::features::connectors::ConnectorsSettingsPanel { app: props.app, active: props.active } }
+    } else {
+        rsx! { crate::features::connectors::desktop::AllConnections { app: props.app } }
     }
-    rsx! { super::bots::DesktopBotsPanel { app: props.app, active: props.active } }
 }
 fn hooks(props: SettingsPanelProps) -> Element {
     rsx! { crate::features::hooks::HooksSettingsPanel { app: props.app, active: props.active, compact: props.compact } }
@@ -89,19 +83,16 @@ fn secrets(props: SettingsPanelProps) -> Element {
     rsx! { crate::features::secrets::SecretsSettingsPanel { app: props.app, active: props.active, compact: props.compact } }
 }
 fn extensions_mcp(props: SettingsPanelProps) -> Element {
-    // Wide layout: the Extensions "Add" menu opens the MCP dialogs.
-    let intent = use_signal(|| None::<bool>);
-    let mcp_intent = (!props.compact).then_some(intent);
     rsx! {
         div { class: if props.compact { "grid gap-7" } else { "ext-mcp" },
-            crate::features::extensions::ExtensionsSettingsPanel { app: props.app, active: props.active, compact: props.compact, mcp_intent }
-            crate::features::mcp_settings::McpSettingsPanel { app: props.app, active: props.active, compact: props.compact, intent: mcp_intent }
+            crate::features::extensions::ExtensionsSettingsPanel { app: props.app, active: props.active, compact: props.compact }
+            crate::features::mcp_settings::McpSettingsPanel { app: props.app, active: props.active, compact: props.compact }
         }
     }
 }
 fn context_memory(props: SettingsPanelProps) -> Element {
     let chat_id = props.app.read().chat.selected_chat as i64;
-    rsx! { crate::features::context_settings::ContextSettingsPanel { app: props.app, chat_id, compact: props.compact } }
+    rsx! { crate::features::memory_settings::MemorySettingsPanel { chat_id, compact: props.compact } }
 }
 fn editor(props: SettingsPanelProps) -> Element {
     rsx! { crate::features::editor_settings::EditorSettingsPanel { app: props.app, compact: props.compact } }

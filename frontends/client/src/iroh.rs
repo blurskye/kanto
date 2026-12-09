@@ -2,9 +2,10 @@
 //! method/path/JSON envelopes the HTTP transport uses, so every typed operation
 //! works identically over a paired remote machine.
 use crate::connection::ClientError;
+use crate::identity::valid_paired_principal;
 use crate::service::{check_response_body, Body, Deadline, ServiceConnection, Transport};
 use kanto_iroh_transport::{
-    application::{ApplicationReply, ApplicationRequest},
+    application::{ApplicationReply, ApplicationRequest, RequestError},
     ControlRequest, EndpointAddr,
 };
 use serde_json::Value;
@@ -40,7 +41,7 @@ pub fn paired_device_identity(
     status: kanto_contracts::identity::AuthStatus,
     expected_principal: &str,
 ) -> Result<PairedDeviceIdentity, ClientError> {
-    if expected_principal.is_empty() {
+    if !valid_paired_principal(expected_principal) {
         return Err(ClientError::InvalidRequest);
     }
     if !status.authenticated {
@@ -49,11 +50,11 @@ pub fn paired_device_identity(
     if status.binding.is_some() {
         return Err(ClientError::InvalidResponse);
     }
-    if status.runtime_id.len() != 32 || !status.runtime_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !kanto_contracts::identity::valid_runtime_id(&status.runtime_id) {
         return Err(ClientError::InvalidResponse);
     }
     let principal_id = status.principal_id.ok_or(ClientError::InvalidResponse)?;
-    if principal_id.is_empty() || principal_id.len() > 256 {
+    if !valid_paired_principal(&principal_id) {
         return Err(ClientError::InvalidResponse);
     }
     if principal_id != expected_principal {
@@ -70,12 +71,17 @@ pub fn paired_device_identity(
 pub struct IrohTransport {
     address: EndpointAddr,
     auth: ControlRequest,
+    principal_id: String,
 }
 
 impl IrohConnection {
     /// Construct from protected pairing state without binding a network endpoint.
-    pub(crate) fn saved(address: EndpointAddr, auth: ControlRequest) -> Self {
-        ServiceConnection(IrohTransport { address, auth })
+    pub(crate) fn saved(address: EndpointAddr, auth: ControlRequest, principal_id: String) -> Self {
+        ServiceConnection(IrohTransport {
+            address,
+            auth,
+            principal_id,
+        })
     }
 
     /// Verify the paired device session with the selected peer before any
@@ -90,8 +96,26 @@ impl IrohConnection {
     }
 }
 
+impl IrohTransport {
+    pub(crate) fn endpoint_id(&self) -> String {
+        self.address.id.to_string()
+    }
+
+    pub(crate) fn same_pairing(&self, other: &Self) -> bool {
+        self.address.id == other.address.id
+            && self.auth.device_id == other.auth.device_id
+            && self.auth.device_secret == other.auth.device_secret
+            && self.auth.protocol_version == other.auth.protocol_version
+    }
+}
+
 impl Transport for IrohTransport {
     type Body = IrohBody;
+
+    fn expected_principal(&self) -> Option<&str> {
+        Some(self.principal_id.as_str()).filter(|id| valid_paired_principal(id))
+    }
+
     async fn post(
         &self,
         path: &str,
@@ -109,10 +133,11 @@ impl Transport for IrohTransport {
         deadline: Deadline,
     ) -> Result<IrohBody, ClientError> {
         let streaming = matches!(deadline, Deadline::Stream);
-        let expires = match deadline {
-            Deadline::Unary(duration) => Some(tokio::time::Instant::now() + duration),
-            Deadline::Stream => None,
-        };
+        let expires = tokio::time::Instant::now()
+            + match deadline {
+                Deadline::Unary(duration) => duration,
+                Deadline::Stream => std::time::Duration::from_secs(30),
+            };
         let encoded = serde_json::to_vec(&body).map_err(|_| ClientError::InvalidRequest)?;
         let request = ApplicationRequest {
             auth: self.auth.clone(),
@@ -120,33 +145,38 @@ impl Transport for IrohTransport {
             path: path.to_owned(),
             content_type: "application/json".into(),
             body: encoded,
-        };
-        if !kanto_iroh_transport::application::valid_request(&request) {
-            return Err(ClientError::InvalidRequest);
         }
+        .prepare()
+        .map_err(|error| match error {
+            RequestError::TooLarge => ClientError::Rejected(413),
+            RequestError::Invalid => ClientError::InvalidRequest,
+        })?;
         let client = crate::machines_client::native_client()
             .await
             .map_err(|_| ClientError::Offline)?;
-        let response_timeout = expires.map_or(std::time::Duration::from_secs(30), |expires| {
-            expires.saturating_duration_since(tokio::time::Instant::now())
-        });
+        let response_timeout = expires.saturating_duration_since(tokio::time::Instant::now());
         let reply = client
-            .call(self.address.clone(), request, response_timeout)
+            .call_prepared(self.address.clone(), request, response_timeout)
             .await
-            .map_err(|error| {
-                if error.is::<kanto_iroh_transport::application::RequestTooLarge>() {
-                    ClientError::Refused {
-                        status: 413,
-                        message: error.to_string(),
-                    }
-                } else {
-                    ClientError::Offline
-                }
-            })?;
+            .map_err(|_| ClientError::Offline)?;
         let status = reply.head.status;
         let content_type = reply.head.content_type.clone();
-        let mut body = IrohBody { reply, expires };
+        let expires = if matches!(status, 400 | 422) {
+            // A heartbeat is not error-body progress. Bound the entire refusal
+            // read even when the caller asked for a long-lived stream.
+            let refusal_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            expires.min(refusal_deadline)
+        } else {
+            expires
+        };
+        let mut body = IrohBody {
+            reply,
+            expires: Some(expires),
+        };
         check_response_body(status, Some(content_type.as_str()), streaming, &mut body).await?;
+        if streaming {
+            body.expires = None;
+        }
         Ok(body)
     }
 }
@@ -178,6 +208,10 @@ mod tests {
     struct SlowBody;
 
     impl kanto_iroh_transport::BootstrapService for SlowBody {
+        async fn check_invitation(&self, _: &[u8; 16], _: &[u8; 32]) -> bool {
+            unreachable!()
+        }
+
         async fn handle(
             &self,
             _: kanto_iroh_transport::EndpointId,
@@ -187,6 +221,10 @@ mod tests {
         }
     }
     impl kanto_iroh_transport::ControlService for SlowBody {
+        async fn is_active_endpoint(&self, _: kanto_iroh_transport::EndpointId) -> bool {
+            unreachable!()
+        }
+
         async fn authenticate(
             &self,
             _: kanto_iroh_transport::EndpointId,
@@ -200,8 +238,8 @@ mod tests {
             &self,
             _: kanto_iroh_transport::EndpointId,
             _: &ControlRequest,
-        ) -> bool {
-            true
+        ) -> Result<(), u16> {
+            Ok(())
         }
         async fn handle(
             &self,

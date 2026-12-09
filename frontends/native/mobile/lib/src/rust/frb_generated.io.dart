@@ -23,8 +23,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerBrowserWatchPtr;
 
   CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_JobOutputWatchPtr => wire
+      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatchPtr;
+
+  CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_MachineWatchPtr => wire
       ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatchPtr;
+
+  CrossPlatformFinalizerArg
+  get rust_arc_decrement_strong_count_PhoneLivePtr => wire
+      ._rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLivePtr;
 
   CrossPlatformFinalizerArg
   get rust_arc_decrement_strong_count_RunWatchPtr => wire
@@ -40,8 +48,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    dynamic raw,
+  );
+
+  @protected
   MachineWatch
   dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    dynamic raw,
+  );
+
+  @protected
+  PhoneLive
+  dco_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     dynamic raw,
   );
 
@@ -58,8 +78,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    dynamic raw,
+  );
+
+  @protected
   MachineWatch
   dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    dynamic raw,
+  );
+
+  @protected
+  PhoneLive
+  dco_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     dynamic raw,
   );
 
@@ -76,8 +108,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    dynamic raw,
+  );
+
+  @protected
   MachineWatch
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    dynamic raw,
+  );
+
+  @protected
+  PhoneLive
+  dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     dynamic raw,
   );
 
@@ -97,6 +141,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_StreamSink_phone_browser_update_Sse(dynamic raw);
 
   @protected
+  RustStreamSink<PhoneJobOutputUpdate>
+  dco_decode_StreamSink_phone_job_output_update_Sse(dynamic raw);
+
+  @protected
   RustStreamSink<RunUpdate> dco_decode_StreamSink_run_update_Sse(dynamic raw);
 
   @protected
@@ -107,9 +155,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AccessOption dco_decode_access_option(dynamic raw);
-
-  @protected
-  AccountChoice dco_decode_account_choice(dynamic raw);
 
   @protected
   AccountStatus dco_decode_account_status(dynamic raw);
@@ -127,16 +172,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentEditor dco_decode_agent_editor(dynamic raw);
 
   @protected
-  AgentModelReadiness dco_decode_agent_model_readiness(dynamic raw);
+  AgentRow dco_decode_agent_row(dynamic raw);
 
   @protected
-  AgentRow dco_decode_agent_row(dynamic raw);
+  AgentSaved dco_decode_agent_saved(dynamic raw);
 
   @protected
   AgentTailFile dco_decode_agent_tail_file(dynamic raw);
 
   @protected
   AppearanceOptions dco_decode_appearance_options(dynamic raw);
+
+  @protected
+  AskedChatView dco_decode_asked_chat_view(dynamic raw);
+
+  @protected
+  AskedProjectCall dco_decode_asked_project_call(dynamic raw);
 
   @protected
   AttachmentChunk dco_decode_attachment_chunk(dynamic raw);
@@ -157,16 +208,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AttentionRow dco_decode_attention_row(dynamic raw);
 
   @protected
+  BackupImportOutcome dco_decode_backup_import_outcome(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  BotBelongingsView dco_decode_bot_belongings_view(dynamic raw);
 
   @protected
   BotChangeInfo dco_decode_bot_change_info(dynamic raw);
 
   @protected
   BotEngine dco_decode_bot_engine(dynamic raw);
-
-  @protected
-  BotEngineText dco_decode_bot_engine_text(dynamic raw);
 
   @protected
   BotGrant dco_decode_bot_grant(dynamic raw);
@@ -181,7 +235,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BotProjects dco_decode_bot_projects(dynamic raw);
 
   @protected
-  BotScopeRow dco_decode_bot_scope_row(dynamic raw);
+  BotSecretGrant dco_decode_bot_secret_grant(dynamic raw);
+
+  @protected
+  BotStartedChatRow dco_decode_bot_started_chat_row(dynamic raw);
+
+  @protected
+  BotStartedChatsPage dco_decode_bot_started_chats_page(dynamic raw);
 
   @protected
   BotVmImage dco_decode_bot_vm_image(dynamic raw);
@@ -196,19 +256,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentTailFile dco_decode_box_autoadd_agent_tail_file(dynamic raw);
 
   @protected
+  AskedProjectCall dco_decode_box_autoadd_asked_project_call(dynamic raw);
+
+  @protected
   AttentionAccount dco_decode_box_autoadd_attention_account(dynamic raw);
 
   @protected
   bool dco_decode_box_autoadd_bool(dynamic raw);
 
   @protected
-  BotEngine dco_decode_box_autoadd_bot_engine(dynamic raw);
-
-  @protected
   BotInfo dco_decode_box_autoadd_bot_info(dynamic raw);
-
-  @protected
-  BotProjects dco_decode_box_autoadd_bot_projects(dynamic raw);
 
   @protected
   BotVmImage dco_decode_box_autoadd_bot_vm_image(dynamic raw);
@@ -218,6 +275,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ContextUsage dco_decode_box_autoadd_context_usage(dynamic raw);
+
+  @protected
+  DashboardSpend dco_decode_box_autoadd_dashboard_spend(dynamic raw);
 
   @protected
   DevicePreferences dco_decode_box_autoadd_device_preferences(dynamic raw);
@@ -235,7 +295,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GoalIntent dco_decode_box_autoadd_goal_intent(dynamic raw);
 
   @protected
+  int dco_decode_box_autoadd_i_32(dynamic raw);
+
+  @protected
   PlatformInt64 dco_decode_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  LibraryPromptRow dco_decode_box_autoadd_library_prompt_row(dynamic raw);
+
+  @protected
+  MachineSummary dco_decode_box_autoadd_machine_summary(dynamic raw);
 
   @protected
   MediaImageOptions dco_decode_box_autoadd_media_image_options(dynamic raw);
@@ -263,10 +332,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MemorySettingsView dco_decode_box_autoadd_memory_settings_view(dynamic raw);
 
   @protected
-  ModelSettingsLimit dco_decode_box_autoadd_model_settings_limit(dynamic raw);
-
-  @protected
-  ModelSettingsSave dco_decode_box_autoadd_model_settings_save(dynamic raw);
+  ModelRuleScope dco_decode_box_autoadd_model_rule_scope(dynamic raw);
 
   @protected
   PhoneBranch dco_decode_box_autoadd_phone_branch(dynamic raw);
@@ -275,10 +341,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneBrowserView dco_decode_box_autoadd_phone_browser_view(dynamic raw);
 
   @protected
+  PhoneBrowserWaiting dco_decode_box_autoadd_phone_browser_waiting(dynamic raw);
+
+  @protected
+  PhoneCheckoutIssue dco_decode_box_autoadd_phone_checkout_issue(dynamic raw);
+
+  @protected
   PhoneCodeFont dco_decode_box_autoadd_phone_code_font(dynamic raw);
 
   @protected
+  PhoneCodemode dco_decode_box_autoadd_phone_codemode(dynamic raw);
+
+  @protected
+  PhoneCompaction dco_decode_box_autoadd_phone_compaction(dynamic raw);
+
+  @protected
   PhoneConnectorTest dco_decode_box_autoadd_phone_connector_test(dynamic raw);
+
+  @protected
+  PhoneDesktopAction dco_decode_box_autoadd_phone_desktop_action(dynamic raw);
 
   @protected
   PhoneExtensionRef dco_decode_box_autoadd_phone_extension_ref(dynamic raw);
@@ -287,7 +368,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneFile dco_decode_box_autoadd_phone_file(dynamic raw);
 
   @protected
+  PhoneLiveStats dco_decode_box_autoadd_phone_live_stats(dynamic raw);
+
+  @protected
   PhoneMcpRef dco_decode_box_autoadd_phone_mcp_ref(dynamic raw);
+
+  @protected
+  PhoneModelRule dco_decode_box_autoadd_phone_model_rule(dynamic raw);
 
   @protected
   PhoneModelSelection dco_decode_box_autoadd_phone_model_selection(dynamic raw);
@@ -296,10 +383,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneNotifications dco_decode_box_autoadd_phone_notifications(dynamic raw);
 
   @protected
-  PhoneResetOperation dco_decode_box_autoadd_phone_reset_operation(dynamic raw);
+  PhonePromptLibrary dco_decode_box_autoadd_phone_prompt_library(dynamic raw);
+
+  @protected
+  PhonePromptStack dco_decode_box_autoadd_phone_prompt_stack(dynamic raw);
+
+  @protected
+  PhoneResetKind dco_decode_box_autoadd_phone_reset_kind(dynamic raw);
 
   @protected
   PhoneRowStatus dco_decode_box_autoadd_phone_row_status(dynamic raw);
+
+  @protected
+  PhoneSavedResets dco_decode_box_autoadd_phone_saved_resets(dynamic raw);
 
   @protected
   PhoneSkillListingScope dco_decode_box_autoadd_phone_skill_listing_scope(
@@ -310,10 +406,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneSkillTarget dco_decode_box_autoadd_phone_skill_target(dynamic raw);
 
   @protected
+  PhoneStackOwner dco_decode_box_autoadd_phone_stack_owner(dynamic raw);
+
+  @protected
+  PhoneSummaryModel dco_decode_box_autoadd_phone_summary_model(dynamic raw);
+
+  @protected
+  PhoneTerminalScope dco_decode_box_autoadd_phone_terminal_scope(dynamic raw);
+
+  @protected
+  PhoneToolPresentation dco_decode_box_autoadd_phone_tool_presentation(
+    dynamic raw,
+  );
+
+  @protected
+  PhoneToolRuleChange dco_decode_box_autoadd_phone_tool_rule_change(
+    dynamic raw,
+  );
+
+  @protected
   PhoneUsageLimit dco_decode_box_autoadd_phone_usage_limit(dynamic raw);
 
   @protected
   PhoneUsageQuery dco_decode_box_autoadd_phone_usage_query(dynamic raw);
+
+  @protected
+  PhoneWorkers dco_decode_box_autoadd_phone_workers(dynamic raw);
 
   @protected
   ProjectChoice dco_decode_box_autoadd_project_choice(dynamic raw);
@@ -342,10 +460,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  SavedMemoryRow dco_decode_box_autoadd_saved_memory_row(dynamic raw);
+  RememberedChatSummary dco_decode_box_autoadd_remembered_chat_summary(
+    dynamic raw,
+  );
 
   @protected
-  SecretRow dco_decode_box_autoadd_secret_row(dynamic raw);
+  ServingSettings dco_decode_box_autoadd_serving_settings(dynamic raw);
+
+  @protected
+  ToolPolicySnapshot dco_decode_box_autoadd_tool_policy_snapshot(dynamic raw);
 
   @protected
   ToolScript dco_decode_box_autoadd_tool_script(dynamic raw);
@@ -372,6 +495,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UsageOutcome dco_decode_box_autoadd_usage_outcome(dynamic raw);
 
   @protected
+  ChatEditSnapshot dco_decode_chat_edit_snapshot(dynamic raw);
+
+  @protected
   ChatGoal dco_decode_chat_goal(dynamic raw);
 
   @protected
@@ -384,16 +510,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ChatRuntime dco_decode_chat_runtime(dynamic raw);
 
   @protected
+  ChatSendFailure dco_decode_chat_send_failure(dynamic raw);
+
+  @protected
   ChatSidebar dco_decode_chat_sidebar(dynamic raw);
 
   @protected
   ChatSummary dco_decode_chat_summary(dynamic raw);
 
   @protected
+  ConnectorPairCodeView dco_decode_connector_pair_code_view(dynamic raw);
+
+  @protected
   ConnectorRow dco_decode_connector_row(dynamic raw);
 
   @protected
   ContextUsage dco_decode_context_usage(dynamic raw);
+
+  @protected
+  CreatedServingKeyRow dco_decode_created_serving_key_row(dynamic raw);
+
+  @protected
+  DashboardAccount dco_decode_dashboard_account(dynamic raw);
+
+  @protected
+  DashboardAccounts dco_decode_dashboard_accounts(dynamic raw);
+
+  @protected
+  DashboardLimit dco_decode_dashboard_limit(dynamic raw);
+
+  @protected
+  DashboardSpend dco_decode_dashboard_spend(dynamic raw);
 
   @protected
   DevicePreferences dco_decode_device_preferences(dynamic raw);
@@ -423,6 +570,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EffortOption dco_decode_effort_option(dynamic raw);
 
   @protected
+  EmbeddingModelRow dco_decode_embedding_model_row(dynamic raw);
+
+  @protected
+  EmbeddingSetupView dco_decode_embedding_setup_view(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -438,19 +591,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 dco_decode_i_64(dynamic raw);
 
   @protected
-  InstructionsView dco_decode_instructions_view(dynamic raw);
+  LatestWords dco_decode_latest_words(dynamic raw);
 
   @protected
-  LatestWords dco_decode_latest_words(dynamic raw);
+  LibraryPromptRow dco_decode_library_prompt_row(dynamic raw);
 
   @protected
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
   List<AccessOption> dco_decode_list_access_option(dynamic raw);
-
-  @protected
-  List<AccountChoice> dco_decode_list_account_choice(dynamic raw);
 
   @protected
   List<AgentChoice> dco_decode_list_agent_choice(dynamic raw);
@@ -477,7 +627,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<BotPoolChoice> dco_decode_list_bot_pool_choice(dynamic raw);
 
   @protected
-  List<BotScopeRow> dco_decode_list_bot_scope_row(dynamic raw);
+  List<BotSecretGrant> dco_decode_list_bot_secret_grant(dynamic raw);
+
+  @protected
+  List<BotStartedChatRow> dco_decode_list_bot_started_chat_row(dynamic raw);
 
   @protected
   List<ChatRow> dco_decode_list_chat_row(dynamic raw);
@@ -487,6 +640,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<ConnectorRow> dco_decode_list_connector_row(dynamic raw);
+
+  @protected
+  List<DashboardAccount> dco_decode_list_dashboard_account(dynamic raw);
+
+  @protected
+  List<DashboardLimit> dco_decode_list_dashboard_limit(dynamic raw);
 
   @protected
   List<DeviceRow> dco_decode_list_device_row(dynamic raw);
@@ -501,7 +660,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<EffortOption> dco_decode_list_effort_option(dynamic raw);
 
   @protected
+  List<EmbeddingModelRow> dco_decode_list_embedding_model_row(dynamic raw);
+
+  @protected
   List<LatestWords> dco_decode_list_latest_words(dynamic raw);
+
+  @protected
+  List<LibraryPromptRow> dco_decode_list_library_prompt_row(dynamic raw);
 
   @protected
   List<List<PhoneTerminalCell>> dco_decode_list_list_phone_terminal_cell(
@@ -518,7 +683,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<MediaModelChoice> dco_decode_list_media_model_choice(dynamic raw);
 
   @protected
+  List<MemoryAgentMatchRow> dco_decode_list_memory_agent_match_row(dynamic raw);
+
+  @protected
+  List<MemoryFact> dco_decode_list_memory_fact(dynamic raw);
+
+  @protected
   List<ModelChoice> dco_decode_list_model_choice(dynamic raw);
+
+  @protected
+  List<ModelPromptRow> dco_decode_list_model_prompt_row(dynamic raw);
+
+  @protected
+  List<ModelRuleModel> dco_decode_list_model_rule_model(dynamic raw);
+
+  @protected
+  List<ModelRuleProvider> dco_decode_list_model_rule_provider(dynamic raw);
+
+  @protected
+  List<PhoneBackgroundJob> dco_decode_list_phone_background_job(dynamic raw);
 
   @protected
   List<PhoneBarAgent> dco_decode_list_phone_bar_agent(dynamic raw);
@@ -533,6 +716,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PhoneConnectorActivity> dco_decode_list_phone_connector_activity(
     dynamic raw,
   );
+
+  @protected
+  List<PhoneConnectorPairCandidate>
+  dco_decode_list_phone_connector_pair_candidate(dynamic raw);
 
   @protected
   List<PhoneExtensionView> dco_decode_list_phone_extension_view(dynamic raw);
@@ -550,6 +737,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PhoneModelSelection> dco_decode_list_phone_model_selection(dynamic raw);
 
   @protected
+  List<PhonePromptBlock> dco_decode_list_phone_prompt_block(dynamic raw);
+
+  @protected
+  List<PhonePromptPart> dco_decode_list_phone_prompt_part(dynamic raw);
+
+  @protected
+  List<PhonePromptUse> dco_decode_list_phone_prompt_use(dynamic raw);
+
+  @protected
+  List<PhoneSavedReset> dco_decode_list_phone_saved_reset(dynamic raw);
+
+  @protected
   List<PhoneSenderGrant> dco_decode_list_phone_sender_grant(dynamic raw);
 
   @protected
@@ -557,6 +756,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PhoneTerminalCell> dco_decode_list_phone_terminal_cell(dynamic raw);
+
+  @protected
+  List<PhoneToolSource> dco_decode_list_phone_tool_source(dynamic raw);
 
   @protected
   List<PhoneUsageAccount> dco_decode_list_phone_usage_account(dynamic raw);
@@ -568,7 +770,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PhoneUsageRequest> dco_decode_list_phone_usage_request(dynamic raw);
 
   @protected
+  List<PhoneUsedReset> dco_decode_list_phone_used_reset(dynamic raw);
+
+  @protected
   List<PhoneWorker> dco_decode_list_phone_worker(dynamic raw);
+
+  @protected
+  List<PhoneWorktree> dco_decode_list_phone_worktree(dynamic raw);
+
+  @protected
+  List<PoolAliasRow> dco_decode_list_pool_alias_row(dynamic raw);
 
   @protected
   List<PoolRow> dco_decode_list_pool_row(dynamic raw);
@@ -627,22 +838,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<RowAppend> dco_decode_list_row_append(dynamic raw);
 
   @protected
+  List<RowTime> dco_decode_list_row_time(dynamic raw);
+
+  @protected
+  List<RowWriter> dco_decode_list_row_writer(dynamic raw);
+
+  @protected
   List<RunHistoryRow> dco_decode_list_run_history_row(dynamic raw);
 
   @protected
   List<SavedFileRow> dco_decode_list_saved_file_row(dynamic raw);
 
   @protected
-  List<SavedMemoryRow> dco_decode_list_saved_memory_row(dynamic raw);
+  List<ScheduleRow> dco_decode_list_schedule_row(dynamic raw);
 
   @protected
-  List<ScheduleRow> dco_decode_list_schedule_row(dynamic raw);
+  List<ScheduleRunRow> dco_decode_list_schedule_run_row(dynamic raw);
+
+  @protected
+  List<ScheduleWorkflowRow> dco_decode_list_schedule_workflow_row(dynamic raw);
 
   @protected
   List<ScriptCall> dco_decode_list_script_call(dynamic raw);
 
   @protected
   List<SecretRow> dco_decode_list_secret_row(dynamic raw);
+
+  @protected
+  List<ServedModelRow> dco_decode_list_served_model_row(dynamic raw);
+
+  @protected
+  List<ServingKeyRow> dco_decode_list_serving_key_row(dynamic raw);
 
   @protected
   List<SpeedChoice> dco_decode_list_speed_choice(dynamic raw);
@@ -681,6 +907,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<UsageReportBucket> dco_decode_list_usage_report_bucket(dynamic raw);
 
   @protected
+  List<UsedDay> dco_decode_list_used_day(dynamic raw);
+
+  @protected
+  List<UsedPart> dco_decode_list_used_part(dynamic raw);
+
+  @protected
   MachineDetails dco_decode_machine_details(dynamic raw);
 
   @protected
@@ -714,28 +946,40 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MediaVideoPeople dco_decode_media_video_people(dynamic raw);
 
   @protected
+  MemoryAgentAnswerView dco_decode_memory_agent_answer_view(dynamic raw);
+
+  @protected
+  MemoryAgentMatchRow dco_decode_memory_agent_match_row(dynamic raw);
+
+  @protected
+  MemoryFact dco_decode_memory_fact(dynamic raw);
+
+  @protected
+  MemorySearchView dco_decode_memory_search_view(dynamic raw);
+
+  @protected
   MemorySettingsView dco_decode_memory_settings_view(dynamic raw);
 
   @protected
   ModelChoice dco_decode_model_choice(dynamic raw);
 
   @protected
-  ModelSettingsCapabilities dco_decode_model_settings_capabilities(dynamic raw);
+  ModelMenu dco_decode_model_menu(dynamic raw);
 
   @protected
-  ModelSettingsLimit dco_decode_model_settings_limit(dynamic raw);
+  ModelPromptRow dco_decode_model_prompt_row(dynamic raw);
 
   @protected
-  ModelSettingsPage dco_decode_model_settings_page(dynamic raw);
+  ModelRuleModel dco_decode_model_rule_model(dynamic raw);
 
   @protected
-  ModelSettingsSave dco_decode_model_settings_save(dynamic raw);
+  ModelRuleProvider dco_decode_model_rule_provider(dynamic raw);
 
   @protected
-  ModelSettingsTarget dco_decode_model_settings_target(dynamic raw);
+  ModelRuleScope dco_decode_model_rule_scope(dynamic raw);
 
   @protected
-  ModelSettingsValues dco_decode_model_settings_values(dynamic raw);
+  ModelRulesPage dco_decode_model_rules_page(dynamic raw);
 
   @protected
   NoticeKind dco_decode_notice_kind(dynamic raw);
@@ -750,6 +994,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentTailFile? dco_decode_opt_box_autoadd_agent_tail_file(dynamic raw);
 
   @protected
+  AskedProjectCall? dco_decode_opt_box_autoadd_asked_project_call(dynamic raw);
+
+  @protected
   bool? dco_decode_opt_box_autoadd_bool(dynamic raw);
 
   @protected
@@ -757,6 +1004,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ContextUsage? dco_decode_opt_box_autoadd_context_usage(dynamic raw);
+
+  @protected
+  DashboardSpend? dco_decode_opt_box_autoadd_dashboard_spend(dynamic raw);
 
   @protected
   DeviceProfileInfo? dco_decode_opt_box_autoadd_device_profile_info(
@@ -773,7 +1023,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GoalIntent? dco_decode_opt_box_autoadd_goal_intent(dynamic raw);
 
   @protected
+  int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
+
+  @protected
   PlatformInt64? dco_decode_opt_box_autoadd_i_64(dynamic raw);
+
+  @protected
+  MachineSummary? dco_decode_opt_box_autoadd_machine_summary(dynamic raw);
 
   @protected
   MediaImageOptions? dco_decode_opt_box_autoadd_media_image_options(
@@ -800,15 +1056,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  ModelSettingsLimit? dco_decode_opt_box_autoadd_model_settings_limit(
+  PhoneBranch? dco_decode_opt_box_autoadd_phone_branch(dynamic raw);
+
+  @protected
+  PhoneBrowserWaiting? dco_decode_opt_box_autoadd_phone_browser_waiting(
     dynamic raw,
   );
 
   @protected
-  PhoneBranch? dco_decode_opt_box_autoadd_phone_branch(dynamic raw);
+  PhoneCheckoutIssue? dco_decode_opt_box_autoadd_phone_checkout_issue(
+    dynamic raw,
+  );
 
   @protected
   PhoneCodeFont? dco_decode_opt_box_autoadd_phone_code_font(dynamic raw);
+
+  @protected
+  PhoneCodemode? dco_decode_opt_box_autoadd_phone_codemode(dynamic raw);
+
+  @protected
+  PhoneCompaction? dco_decode_opt_box_autoadd_phone_compaction(dynamic raw);
+
+  @protected
+  PhoneFile? dco_decode_opt_box_autoadd_phone_file(dynamic raw);
+
+  @protected
+  PhoneLiveStats? dco_decode_opt_box_autoadd_phone_live_stats(dynamic raw);
 
   @protected
   PhoneModelSelection? dco_decode_opt_box_autoadd_phone_model_selection(
@@ -821,12 +1094,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  PhoneResetOperation? dco_decode_opt_box_autoadd_phone_reset_operation(
+  PhoneResetKind? dco_decode_opt_box_autoadd_phone_reset_kind(dynamic raw);
+
+  @protected
+  PhoneRowStatus? dco_decode_opt_box_autoadd_phone_row_status(dynamic raw);
+
+  @protected
+  PhoneSavedResets? dco_decode_opt_box_autoadd_phone_saved_resets(dynamic raw);
+
+  @protected
+  PhoneSummaryModel? dco_decode_opt_box_autoadd_phone_summary_model(
     dynamic raw,
   );
 
   @protected
-  PhoneRowStatus? dco_decode_opt_box_autoadd_phone_row_status(dynamic raw);
+  PhoneToolPresentation? dco_decode_opt_box_autoadd_phone_tool_presentation(
+    dynamic raw,
+  );
+
+  @protected
+  PhoneWorkers? dco_decode_opt_box_autoadd_phone_workers(dynamic raw);
 
   @protected
   ProjectChoice? dco_decode_opt_box_autoadd_project_choice(dynamic raw);
@@ -841,6 +1128,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProviderSignInTarget? dco_decode_opt_box_autoadd_provider_sign_in_target(
+    dynamic raw,
+  );
+
+  @protected
+  RememberedChatSummary? dco_decode_opt_box_autoadd_remembered_chat_summary(
     dynamic raw,
   );
 
@@ -872,6 +1164,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String>? dco_decode_opt_list_String(dynamic raw);
 
   @protected
+  List<ModelPromptRow>? dco_decode_opt_list_model_prompt_row(dynamic raw);
+
+  @protected
+  List<PhoneBranch>? dco_decode_opt_list_phone_branch(dynamic raw);
+
+  @protected
   List<PhoneModelSelection>? dco_decode_opt_list_phone_model_selection(
     dynamic raw,
   );
@@ -886,7 +1184,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PairingOfferView dco_decode_pairing_offer_view(dynamic raw);
 
   @protected
+  PhoneApproval dco_decode_phone_approval(dynamic raw);
+
+  @protected
+  PhoneBackgroundJob dco_decode_phone_background_job(dynamic raw);
+
+  @protected
   PhoneBarAgent dco_decode_phone_bar_agent(dynamic raw);
+
+  @protected
+  PhoneBlockContent dco_decode_phone_block_content(dynamic raw);
 
   @protected
   PhoneBranch dco_decode_phone_branch(dynamic raw);
@@ -904,6 +1211,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneBrowserView dco_decode_phone_browser_view(dynamic raw);
 
   @protected
+  PhoneBrowserWaiting dco_decode_phone_browser_waiting(dynamic raw);
+
+  @protected
   PhoneChangeDomain dco_decode_phone_change_domain(dynamic raw);
 
   @protected
@@ -913,10 +1223,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneCheckout dco_decode_phone_checkout(dynamic raw);
 
   @protected
+  PhoneCheckoutIssue dco_decode_phone_checkout_issue(dynamic raw);
+
+  @protected
   PhoneCodeFont dco_decode_phone_code_font(dynamic raw);
 
   @protected
+  PhoneCodemode dco_decode_phone_codemode(dynamic raw);
+
+  @protected
   PhoneCodemodeCallView dco_decode_phone_codemode_call_view(dynamic raw);
+
+  @protected
+  PhoneCompaction dco_decode_phone_compaction(dynamic raw);
 
   @protected
   PhoneConnectorActivity dco_decode_phone_connector_activity(dynamic raw);
@@ -936,10 +1255,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneConnectorDetail dco_decode_phone_connector_detail(dynamic raw);
 
   @protected
+  PhoneConnectorPairCandidate dco_decode_phone_connector_pair_candidate(
+    dynamic raw,
+  );
+
+  @protected
   PhoneConnectorTest dco_decode_phone_connector_test(dynamic raw);
 
   @protected
   PhoneDeliveryState dco_decode_phone_delivery_state(dynamic raw);
+
+  @protected
+  PhoneDesktopAction dco_decode_phone_desktop_action(dynamic raw);
+
+  @protected
+  PhoneDesktopKey dco_decode_phone_desktop_key(dynamic raw);
+
+  @protected
+  PhoneDesktopView dco_decode_phone_desktop_view(dynamic raw);
 
   @protected
   PhoneDirectory dco_decode_phone_directory(dynamic raw);
@@ -965,6 +1298,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneFileEntry dco_decode_phone_file_entry(dynamic raw);
 
   @protected
+  PhoneJobOutputUpdate dco_decode_phone_job_output_update(dynamic raw);
+
+  @protected
+  PhoneJobState dco_decode_phone_job_state(dynamic raw);
+
+  @protected
+  PhoneLibrarySave dco_decode_phone_library_save(dynamic raw);
+
+  @protected
+  PhoneLiveStats dco_decode_phone_live_stats(dynamic raw);
+
+  @protected
   PhoneMcpDiscovery dco_decode_phone_mcp_discovery(dynamic raw);
 
   @protected
@@ -986,6 +1331,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneModelProtocol dco_decode_phone_model_protocol(dynamic raw);
 
   @protected
+  PhoneModelRule dco_decode_phone_model_rule(dynamic raw);
+
+  @protected
+  PhoneModelRuleSave dco_decode_phone_model_rule_save(dynamic raw);
+
+  @protected
   PhoneModelSelection dco_decode_phone_model_selection(dynamic raw);
 
   @protected
@@ -995,22 +1346,46 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneNotifications dco_decode_phone_notifications(dynamic raw);
 
   @protected
+  PhonePromptBlock dco_decode_phone_prompt_block(dynamic raw);
+
+  @protected
+  PhonePromptLibrary dco_decode_phone_prompt_library(dynamic raw);
+
+  @protected
+  PhonePromptPart dco_decode_phone_prompt_part(dynamic raw);
+
+  @protected
+  PhonePromptPreview dco_decode_phone_prompt_preview(dynamic raw);
+
+  @protected
+  PhonePromptStack dco_decode_phone_prompt_stack(dynamic raw);
+
+  @protected
+  PhonePromptUse dco_decode_phone_prompt_use(dynamic raw);
+
+  @protected
+  PhonePromptUseMode dco_decode_phone_prompt_use_mode(dynamic raw);
+
+  @protected
   PhoneQuestionStatus dco_decode_phone_question_status(dynamic raw);
 
   @protected
-  PhoneResetOperation dco_decode_phone_reset_operation(dynamic raw);
+  PhoneResetKind dco_decode_phone_reset_kind(dynamic raw);
 
   @protected
-  PhoneResetState dco_decode_phone_reset_state(dynamic raw);
-
-  @protected
-  PhoneResetView dco_decode_phone_reset_view(dynamic raw);
+  PhoneResetOutcome dco_decode_phone_reset_outcome(dynamic raw);
 
   @protected
   PhoneRowStatus dco_decode_phone_row_status(dynamic raw);
 
   @protected
-  PhoneRule dco_decode_phone_rule(dynamic raw);
+  PhoneRuleSave dco_decode_phone_rule_save(dynamic raw);
+
+  @protected
+  PhoneSavedReset dco_decode_phone_saved_reset(dynamic raw);
+
+  @protected
+  PhoneSavedResets dco_decode_phone_saved_resets(dynamic raw);
 
   @protected
   PhoneSendShortcut dco_decode_phone_send_shortcut(dynamic raw);
@@ -1040,13 +1415,28 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneSkillTarget dco_decode_phone_skill_target(dynamic raw);
 
   @protected
+  PhoneStackOwner dco_decode_phone_stack_owner(dynamic raw);
+
+  @protected
+  PhoneStackSave dco_decode_phone_stack_save(dynamic raw);
+
+  @protected
   PhoneStartupDestination dco_decode_phone_startup_destination(dynamic raw);
 
   @protected
   PhoneSubagentBar dco_decode_phone_subagent_bar(dynamic raw);
 
   @protected
+  PhoneSummaryModel dco_decode_phone_summary_model(dynamic raw);
+
+  @protected
   PhoneTerminalCell dco_decode_phone_terminal_cell(dynamic raw);
+
+  @protected
+  PhoneTerminalError dco_decode_phone_terminal_error(dynamic raw);
+
+  @protected
+  PhoneTerminalScope dco_decode_phone_terminal_scope(dynamic raw);
 
   @protected
   PhoneTerminalView dco_decode_phone_terminal_view(dynamic raw);
@@ -1059,6 +1449,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   PhoneToolCallView dco_decode_phone_tool_call_view(dynamic raw);
+
+  @protected
+  PhoneToolLimit dco_decode_phone_tool_limit(dynamic raw);
+
+  @protected
+  PhoneToolPresentation dco_decode_phone_tool_presentation(dynamic raw);
+
+  @protected
+  PhoneToolRuleChange dco_decode_phone_tool_rule_change(dynamic raw);
+
+  @protected
+  PhoneToolSource dco_decode_phone_tool_source(dynamic raw);
 
   @protected
   PhoneUsageAccount dco_decode_phone_usage_account(dynamic raw);
@@ -1085,7 +1487,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneUsageRequestPage dco_decode_phone_usage_request_page(dynamic raw);
 
   @protected
+  PhoneUsedReset dco_decode_phone_used_reset(dynamic raw);
+
+  @protected
   PhoneWorker dco_decode_phone_worker(dynamic raw);
+
+  @protected
+  PhoneWorkerStatus dco_decode_phone_worker_status(dynamic raw);
+
+  @protected
+  PhoneWorkers dco_decode_phone_workers(dynamic raw);
+
+  @protected
+  PhoneWorktree dco_decode_phone_worktree(dynamic raw);
+
+  @protected
+  PoolAliasRow dco_decode_pool_alias_row(dynamic raw);
+
+  @protected
+  PoolListPage dco_decode_pool_list_page(dynamic raw);
 
   @protected
   PoolRow dco_decode_pool_row(dynamic raw);
@@ -1098,6 +1518,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProjectName dco_decode_project_name(dynamic raw);
+
+  @protected
+  ProjectToolCountsView dco_decode_project_tool_counts_view(dynamic raw);
 
   @protected
   PromptKind dco_decode_prompt_kind(dynamic raw);
@@ -1151,7 +1574,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RememberedChat dco_decode_remembered_chat(dynamic raw);
 
   @protected
+  RememberedChatSummary dco_decode_remembered_chat_summary(dynamic raw);
+
+  @protected
   RowAppend dco_decode_row_append(dynamic raw);
+
+  @protected
+  RowTime dco_decode_row_time(dynamic raw);
+
+  @protected
+  RowWriter dco_decode_row_writer(dynamic raw);
 
   @protected
   RunHistoryKind dco_decode_run_history_kind(dynamic raw);
@@ -1184,13 +1616,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SavedFileRow dco_decode_saved_file_row(dynamic raw);
 
   @protected
-  SavedMemoriesPage dco_decode_saved_memories_page(dynamic raw);
+  ScheduleHistoryPage dco_decode_schedule_history_page(dynamic raw);
 
   @protected
-  SavedMemoryRow dco_decode_saved_memory_row(dynamic raw);
+  ScheduleListPage dco_decode_schedule_list_page(dynamic raw);
 
   @protected
   ScheduleRow dco_decode_schedule_row(dynamic raw);
+
+  @protected
+  ScheduleRunRow dco_decode_schedule_run_row(dynamic raw);
+
+  @protected
+  ScheduleWorkflowRow dco_decode_schedule_workflow_row(dynamic raw);
+
+  @protected
+  ScheduleZones dco_decode_schedule_zones(dynamic raw);
 
   @protected
   ScriptCall dco_decode_script_call(dynamic raw);
@@ -1205,7 +1646,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendOutcome dco_decode_send_outcome(dynamic raw);
 
   @protected
+  ServedModelRow dco_decode_served_model_row(dynamic raw);
+
+  @protected
+  ServingKeyRow dco_decode_serving_key_row(dynamic raw);
+
+  @protected
+  ServingSettings dco_decode_serving_settings(dynamic raw);
+
+  @protected
+  ServingView dco_decode_serving_view(dynamic raw);
+
+  @protected
   SpeedChoice dco_decode_speed_choice(dynamic raw);
+
+  @protected
+  ToolPolicySnapshot dco_decode_tool_policy_snapshot(dynamic raw);
 
   @protected
   ToolRuleChoice dco_decode_tool_rule_choice(dynamic raw);
@@ -1301,6 +1757,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UsageTokens dco_decode_usage_tokens(dynamic raw);
 
   @protected
+  UsedDay dco_decode_used_day(dynamic raw);
+
+  @protected
+  UsedPart dco_decode_used_part(dynamic raw);
+
+  @protected
   BigInt dco_decode_usize(dynamic raw);
 
   @protected
@@ -1313,8 +1775,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MachineWatch
   sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneLive
+  sse_decode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     SseDeserializer deserializer,
   );
 
@@ -1331,8 +1805,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MachineWatch
   sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneLive
+  sse_decode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     SseDeserializer deserializer,
   );
 
@@ -1349,8 +1835,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  JobOutputWatch
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   MachineWatch
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneLive
+  sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
     SseDeserializer deserializer,
   );
 
@@ -1370,6 +1868,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   sse_decode_StreamSink_phone_browser_update_Sse(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<PhoneJobOutputUpdate>
+  sse_decode_StreamSink_phone_job_output_update_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<RunUpdate> sse_decode_StreamSink_run_update_Sse(
     SseDeserializer deserializer,
   );
@@ -1382,9 +1886,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   AccessOption sse_decode_access_option(SseDeserializer deserializer);
-
-  @protected
-  AccountChoice sse_decode_account_choice(SseDeserializer deserializer);
 
   @protected
   AccountStatus sse_decode_account_status(SseDeserializer deserializer);
@@ -1402,18 +1903,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AgentEditor sse_decode_agent_editor(SseDeserializer deserializer);
 
   @protected
-  AgentModelReadiness sse_decode_agent_model_readiness(
-    SseDeserializer deserializer,
-  );
+  AgentRow sse_decode_agent_row(SseDeserializer deserializer);
 
   @protected
-  AgentRow sse_decode_agent_row(SseDeserializer deserializer);
+  AgentSaved sse_decode_agent_saved(SseDeserializer deserializer);
 
   @protected
   AgentTailFile sse_decode_agent_tail_file(SseDeserializer deserializer);
 
   @protected
   AppearanceOptions sse_decode_appearance_options(SseDeserializer deserializer);
+
+  @protected
+  AskedChatView sse_decode_asked_chat_view(SseDeserializer deserializer);
+
+  @protected
+  AskedProjectCall sse_decode_asked_project_call(SseDeserializer deserializer);
 
   @protected
   AttachmentChunk sse_decode_attachment_chunk(SseDeserializer deserializer);
@@ -1434,16 +1939,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AttentionRow sse_decode_attention_row(SseDeserializer deserializer);
 
   @protected
+  BackupImportOutcome sse_decode_backup_import_outcome(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
+
+  @protected
+  BotBelongingsView sse_decode_bot_belongings_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BotChangeInfo sse_decode_bot_change_info(SseDeserializer deserializer);
 
   @protected
   BotEngine sse_decode_bot_engine(SseDeserializer deserializer);
-
-  @protected
-  BotEngineText sse_decode_bot_engine_text(SseDeserializer deserializer);
 
   @protected
   BotGrant sse_decode_bot_grant(SseDeserializer deserializer);
@@ -1458,7 +1970,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BotProjects sse_decode_bot_projects(SseDeserializer deserializer);
 
   @protected
-  BotScopeRow sse_decode_bot_scope_row(SseDeserializer deserializer);
+  BotSecretGrant sse_decode_bot_secret_grant(SseDeserializer deserializer);
+
+  @protected
+  BotStartedChatRow sse_decode_bot_started_chat_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BotStartedChatsPage sse_decode_bot_started_chats_page(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BotVmImage sse_decode_bot_vm_image(SseDeserializer deserializer);
@@ -1475,6 +1997,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  AskedProjectCall sse_decode_box_autoadd_asked_project_call(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   AttentionAccount sse_decode_box_autoadd_attention_account(
     SseDeserializer deserializer,
   );
@@ -1483,13 +2010,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
-  BotEngine sse_decode_box_autoadd_bot_engine(SseDeserializer deserializer);
-
-  @protected
   BotInfo sse_decode_box_autoadd_bot_info(SseDeserializer deserializer);
-
-  @protected
-  BotProjects sse_decode_box_autoadd_bot_projects(SseDeserializer deserializer);
 
   @protected
   BotVmImage sse_decode_box_autoadd_bot_vm_image(SseDeserializer deserializer);
@@ -1499,6 +2020,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ContextUsage sse_decode_box_autoadd_context_usage(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DashboardSpend sse_decode_box_autoadd_dashboard_spend(
     SseDeserializer deserializer,
   );
 
@@ -1524,7 +2050,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   GoalIntent sse_decode_box_autoadd_goal_intent(SseDeserializer deserializer);
 
   @protected
+  int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64 sse_decode_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  LibraryPromptRow sse_decode_box_autoadd_library_prompt_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MachineSummary sse_decode_box_autoadd_machine_summary(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MediaImageOptions sse_decode_box_autoadd_media_image_options(
@@ -1562,12 +2101,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  ModelSettingsLimit sse_decode_box_autoadd_model_settings_limit(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ModelSettingsSave sse_decode_box_autoadd_model_settings_save(
+  ModelRuleScope sse_decode_box_autoadd_model_rule_scope(
     SseDeserializer deserializer,
   );
 
@@ -1580,12 +2114,37 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhoneBrowserWaiting sse_decode_box_autoadd_phone_browser_waiting(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneCheckoutIssue sse_decode_box_autoadd_phone_checkout_issue(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneCodeFont sse_decode_box_autoadd_phone_code_font(
     SseDeserializer deserializer,
   );
 
   @protected
+  PhoneCodemode sse_decode_box_autoadd_phone_codemode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneCompaction sse_decode_box_autoadd_phone_compaction(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneConnectorTest sse_decode_box_autoadd_phone_connector_test(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneDesktopAction sse_decode_box_autoadd_phone_desktop_action(
     SseDeserializer deserializer,
   );
 
@@ -1598,7 +2157,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneFile sse_decode_box_autoadd_phone_file(SseDeserializer deserializer);
 
   @protected
+  PhoneLiveStats sse_decode_box_autoadd_phone_live_stats(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneMcpRef sse_decode_box_autoadd_phone_mcp_ref(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneModelRule sse_decode_box_autoadd_phone_model_rule(
     SseDeserializer deserializer,
   );
 
@@ -1613,12 +2182,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  PhoneResetOperation sse_decode_box_autoadd_phone_reset_operation(
+  PhonePromptLibrary sse_decode_box_autoadd_phone_prompt_library(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhonePromptStack sse_decode_box_autoadd_phone_prompt_stack(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneResetKind sse_decode_box_autoadd_phone_reset_kind(
     SseDeserializer deserializer,
   );
 
   @protected
   PhoneRowStatus sse_decode_box_autoadd_phone_row_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneSavedResets sse_decode_box_autoadd_phone_saved_resets(
     SseDeserializer deserializer,
   );
 
@@ -1633,12 +2217,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhoneStackOwner sse_decode_box_autoadd_phone_stack_owner(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneSummaryModel sse_decode_box_autoadd_phone_summary_model(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneTerminalScope sse_decode_box_autoadd_phone_terminal_scope(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneToolPresentation sse_decode_box_autoadd_phone_tool_presentation(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneToolRuleChange sse_decode_box_autoadd_phone_tool_rule_change(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneUsageLimit sse_decode_box_autoadd_phone_usage_limit(
     SseDeserializer deserializer,
   );
 
   @protected
   PhoneUsageQuery sse_decode_box_autoadd_phone_usage_query(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneWorkers sse_decode_box_autoadd_phone_workers(
     SseDeserializer deserializer,
   );
 
@@ -1673,12 +2287,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  SavedMemoryRow sse_decode_box_autoadd_saved_memory_row(
+  RememberedChatSummary sse_decode_box_autoadd_remembered_chat_summary(
     SseDeserializer deserializer,
   );
 
   @protected
-  SecretRow sse_decode_box_autoadd_secret_row(SseDeserializer deserializer);
+  ServingSettings sse_decode_box_autoadd_serving_settings(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ToolPolicySnapshot sse_decode_box_autoadd_tool_policy_snapshot(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ToolScript sse_decode_box_autoadd_tool_script(SseDeserializer deserializer);
@@ -1707,6 +2328,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  ChatEditSnapshot sse_decode_chat_edit_snapshot(SseDeserializer deserializer);
+
+  @protected
   ChatGoal sse_decode_chat_goal(SseDeserializer deserializer);
 
   @protected
@@ -1719,16 +2343,41 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ChatRuntime sse_decode_chat_runtime(SseDeserializer deserializer);
 
   @protected
+  ChatSendFailure sse_decode_chat_send_failure(SseDeserializer deserializer);
+
+  @protected
   ChatSidebar sse_decode_chat_sidebar(SseDeserializer deserializer);
 
   @protected
   ChatSummary sse_decode_chat_summary(SseDeserializer deserializer);
 
   @protected
+  ConnectorPairCodeView sse_decode_connector_pair_code_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ConnectorRow sse_decode_connector_row(SseDeserializer deserializer);
 
   @protected
   ContextUsage sse_decode_context_usage(SseDeserializer deserializer);
+
+  @protected
+  CreatedServingKeyRow sse_decode_created_serving_key_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DashboardAccount sse_decode_dashboard_account(SseDeserializer deserializer);
+
+  @protected
+  DashboardAccounts sse_decode_dashboard_accounts(SseDeserializer deserializer);
+
+  @protected
+  DashboardLimit sse_decode_dashboard_limit(SseDeserializer deserializer);
+
+  @protected
+  DashboardSpend sse_decode_dashboard_spend(SseDeserializer deserializer);
 
   @protected
   DevicePreferences sse_decode_device_preferences(SseDeserializer deserializer);
@@ -1760,6 +2409,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   EffortOption sse_decode_effort_option(SseDeserializer deserializer);
 
   @protected
+  EmbeddingModelRow sse_decode_embedding_model_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  EmbeddingSetupView sse_decode_embedding_setup_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -1775,21 +2434,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
-  InstructionsView sse_decode_instructions_view(SseDeserializer deserializer);
+  LatestWords sse_decode_latest_words(SseDeserializer deserializer);
 
   @protected
-  LatestWords sse_decode_latest_words(SseDeserializer deserializer);
+  LibraryPromptRow sse_decode_library_prompt_row(SseDeserializer deserializer);
 
   @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
   List<AccessOption> sse_decode_list_access_option(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<AccountChoice> sse_decode_list_account_choice(
     SseDeserializer deserializer,
   );
 
@@ -1826,7 +2480,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<BotScopeRow> sse_decode_list_bot_scope_row(SseDeserializer deserializer);
+  List<BotSecretGrant> sse_decode_list_bot_secret_grant(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<BotStartedChatRow> sse_decode_list_bot_started_chat_row(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<ChatRow> sse_decode_list_chat_row(SseDeserializer deserializer);
@@ -1836,6 +2497,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<ConnectorRow> sse_decode_list_connector_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DashboardAccount> sse_decode_list_dashboard_account(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DashboardLimit> sse_decode_list_dashboard_limit(
     SseDeserializer deserializer,
   );
 
@@ -1854,7 +2525,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<EmbeddingModelRow> sse_decode_list_embedding_model_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<LatestWords> sse_decode_list_latest_words(SseDeserializer deserializer);
+
+  @protected
+  List<LibraryPromptRow> sse_decode_list_library_prompt_row(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<List<PhoneTerminalCell>> sse_decode_list_list_phone_terminal_cell(
@@ -1877,7 +2558,35 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<MemoryAgentMatchRow> sse_decode_list_memory_agent_match_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<MemoryFact> sse_decode_list_memory_fact(SseDeserializer deserializer);
+
+  @protected
   List<ModelChoice> sse_decode_list_model_choice(SseDeserializer deserializer);
+
+  @protected
+  List<ModelPromptRow> sse_decode_list_model_prompt_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ModelRuleModel> sse_decode_list_model_rule_model(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ModelRuleProvider> sse_decode_list_model_rule_provider(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhoneBackgroundJob> sse_decode_list_phone_background_job(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<PhoneBarAgent> sse_decode_list_phone_bar_agent(
@@ -1896,6 +2605,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<PhoneConnectorActivity> sse_decode_list_phone_connector_activity(
     SseDeserializer deserializer,
   );
+
+  @protected
+  List<PhoneConnectorPairCandidate>
+  sse_decode_list_phone_connector_pair_candidate(SseDeserializer deserializer);
 
   @protected
   List<PhoneExtensionView> sse_decode_list_phone_extension_view(
@@ -1923,6 +2636,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PhonePromptBlock> sse_decode_list_phone_prompt_block(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhonePromptPart> sse_decode_list_phone_prompt_part(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhonePromptUse> sse_decode_list_phone_prompt_use(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhoneSavedReset> sse_decode_list_phone_saved_reset(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PhoneSenderGrant> sse_decode_list_phone_sender_grant(
     SseDeserializer deserializer,
   );
@@ -1934,6 +2667,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<PhoneTerminalCell> sse_decode_list_phone_terminal_cell(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhoneToolSource> sse_decode_list_phone_tool_source(
     SseDeserializer deserializer,
   );
 
@@ -1953,7 +2691,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<PhoneUsedReset> sse_decode_list_phone_used_reset(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PhoneWorker> sse_decode_list_phone_worker(SseDeserializer deserializer);
+
+  @protected
+  List<PhoneWorktree> sse_decode_list_phone_worktree(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PoolAliasRow> sse_decode_list_pool_alias_row(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<PoolRow> sse_decode_list_pool_row(SseDeserializer deserializer);
@@ -2030,6 +2783,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<RowAppend> sse_decode_list_row_append(SseDeserializer deserializer);
 
   @protected
+  List<RowTime> sse_decode_list_row_time(SseDeserializer deserializer);
+
+  @protected
+  List<RowWriter> sse_decode_list_row_writer(SseDeserializer deserializer);
+
+  @protected
   List<RunHistoryRow> sse_decode_list_run_history_row(
     SseDeserializer deserializer,
   );
@@ -2040,18 +2799,33 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  List<SavedMemoryRow> sse_decode_list_saved_memory_row(
+  List<ScheduleRow> sse_decode_list_schedule_row(SseDeserializer deserializer);
+
+  @protected
+  List<ScheduleRunRow> sse_decode_list_schedule_run_row(
     SseDeserializer deserializer,
   );
 
   @protected
-  List<ScheduleRow> sse_decode_list_schedule_row(SseDeserializer deserializer);
+  List<ScheduleWorkflowRow> sse_decode_list_schedule_workflow_row(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<ScriptCall> sse_decode_list_script_call(SseDeserializer deserializer);
 
   @protected
   List<SecretRow> sse_decode_list_secret_row(SseDeserializer deserializer);
+
+  @protected
+  List<ServedModelRow> sse_decode_list_served_model_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<ServingKeyRow> sse_decode_list_serving_key_row(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<SpeedChoice> sse_decode_list_speed_choice(SseDeserializer deserializer);
@@ -2106,6 +2880,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<UsedDay> sse_decode_list_used_day(SseDeserializer deserializer);
+
+  @protected
+  List<UsedPart> sse_decode_list_used_part(SseDeserializer deserializer);
+
+  @protected
   MachineDetails sse_decode_machine_details(SseDeserializer deserializer);
 
   @protected
@@ -2149,6 +2929,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   MediaVideoPeople sse_decode_media_video_people(SseDeserializer deserializer);
 
   @protected
+  MemoryAgentAnswerView sse_decode_memory_agent_answer_view(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MemoryAgentMatchRow sse_decode_memory_agent_match_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  MemoryFact sse_decode_memory_fact(SseDeserializer deserializer);
+
+  @protected
+  MemorySearchView sse_decode_memory_search_view(SseDeserializer deserializer);
+
+  @protected
   MemorySettingsView sse_decode_memory_settings_view(
     SseDeserializer deserializer,
   );
@@ -2157,34 +2953,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ModelChoice sse_decode_model_choice(SseDeserializer deserializer);
 
   @protected
-  ModelSettingsCapabilities sse_decode_model_settings_capabilities(
+  ModelMenu sse_decode_model_menu(SseDeserializer deserializer);
+
+  @protected
+  ModelPromptRow sse_decode_model_prompt_row(SseDeserializer deserializer);
+
+  @protected
+  ModelRuleModel sse_decode_model_rule_model(SseDeserializer deserializer);
+
+  @protected
+  ModelRuleProvider sse_decode_model_rule_provider(
     SseDeserializer deserializer,
   );
 
   @protected
-  ModelSettingsLimit sse_decode_model_settings_limit(
-    SseDeserializer deserializer,
-  );
+  ModelRuleScope sse_decode_model_rule_scope(SseDeserializer deserializer);
 
   @protected
-  ModelSettingsPage sse_decode_model_settings_page(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ModelSettingsSave sse_decode_model_settings_save(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ModelSettingsTarget sse_decode_model_settings_target(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  ModelSettingsValues sse_decode_model_settings_values(
-    SseDeserializer deserializer,
-  );
+  ModelRulesPage sse_decode_model_rules_page(SseDeserializer deserializer);
 
   @protected
   NoticeKind sse_decode_notice_kind(SseDeserializer deserializer);
@@ -2203,6 +2989,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  AskedProjectCall? sse_decode_opt_box_autoadd_asked_project_call(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   bool? sse_decode_opt_box_autoadd_bool(SseDeserializer deserializer);
 
   @protected
@@ -2212,6 +3003,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ContextUsage? sse_decode_opt_box_autoadd_context_usage(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DashboardSpend? sse_decode_opt_box_autoadd_dashboard_spend(
     SseDeserializer deserializer,
   );
 
@@ -2234,7 +3030,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
   PlatformInt64? sse_decode_opt_box_autoadd_i_64(SseDeserializer deserializer);
+
+  @protected
+  MachineSummary? sse_decode_opt_box_autoadd_machine_summary(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MediaImageOptions? sse_decode_opt_box_autoadd_media_image_options(
@@ -2263,17 +3067,42 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  ModelSettingsLimit? sse_decode_opt_box_autoadd_model_settings_limit(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   PhoneBranch? sse_decode_opt_box_autoadd_phone_branch(
     SseDeserializer deserializer,
   );
 
   @protected
+  PhoneBrowserWaiting? sse_decode_opt_box_autoadd_phone_browser_waiting(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneCheckoutIssue? sse_decode_opt_box_autoadd_phone_checkout_issue(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneCodeFont? sse_decode_opt_box_autoadd_phone_code_font(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneCodemode? sse_decode_opt_box_autoadd_phone_codemode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneCompaction? sse_decode_opt_box_autoadd_phone_compaction(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneFile? sse_decode_opt_box_autoadd_phone_file(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneLiveStats? sse_decode_opt_box_autoadd_phone_live_stats(
     SseDeserializer deserializer,
   );
 
@@ -2288,12 +3117,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  PhoneResetOperation? sse_decode_opt_box_autoadd_phone_reset_operation(
+  PhoneResetKind? sse_decode_opt_box_autoadd_phone_reset_kind(
     SseDeserializer deserializer,
   );
 
   @protected
   PhoneRowStatus? sse_decode_opt_box_autoadd_phone_row_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneSavedResets? sse_decode_opt_box_autoadd_phone_saved_resets(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneSummaryModel? sse_decode_opt_box_autoadd_phone_summary_model(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneToolPresentation? sse_decode_opt_box_autoadd_phone_tool_presentation(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneWorkers? sse_decode_opt_box_autoadd_phone_workers(
     SseDeserializer deserializer,
   );
 
@@ -2314,6 +3163,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProviderSignInTarget? sse_decode_opt_box_autoadd_provider_sign_in_target(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RememberedChatSummary? sse_decode_opt_box_autoadd_remembered_chat_summary(
     SseDeserializer deserializer,
   );
 
@@ -2353,6 +3207,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<String>? sse_decode_opt_list_String(SseDeserializer deserializer);
 
   @protected
+  List<ModelPromptRow>? sse_decode_opt_list_model_prompt_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<PhoneBranch>? sse_decode_opt_list_phone_branch(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<PhoneModelSelection>? sse_decode_opt_list_phone_model_selection(
     SseDeserializer deserializer,
   );
@@ -2369,7 +3233,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PairingOfferView sse_decode_pairing_offer_view(SseDeserializer deserializer);
 
   @protected
+  PhoneApproval sse_decode_phone_approval(SseDeserializer deserializer);
+
+  @protected
+  PhoneBackgroundJob sse_decode_phone_background_job(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneBarAgent sse_decode_phone_bar_agent(SseDeserializer deserializer);
+
+  @protected
+  PhoneBlockContent sse_decode_phone_block_content(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PhoneBranch sse_decode_phone_branch(SseDeserializer deserializer);
@@ -2391,6 +3268,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneBrowserView sse_decode_phone_browser_view(SseDeserializer deserializer);
 
   @protected
+  PhoneBrowserWaiting sse_decode_phone_browser_waiting(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneChangeDomain sse_decode_phone_change_domain(
     SseDeserializer deserializer,
   );
@@ -2402,12 +3284,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneCheckout sse_decode_phone_checkout(SseDeserializer deserializer);
 
   @protected
+  PhoneCheckoutIssue sse_decode_phone_checkout_issue(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneCodeFont sse_decode_phone_code_font(SseDeserializer deserializer);
+
+  @protected
+  PhoneCodemode sse_decode_phone_codemode(SseDeserializer deserializer);
 
   @protected
   PhoneCodemodeCallView sse_decode_phone_codemode_call_view(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PhoneCompaction sse_decode_phone_compaction(SseDeserializer deserializer);
 
   @protected
   PhoneConnectorActivity sse_decode_phone_connector_activity(
@@ -2435,6 +3328,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhoneConnectorPairCandidate sse_decode_phone_connector_pair_candidate(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneConnectorTest sse_decode_phone_connector_test(
     SseDeserializer deserializer,
   );
@@ -2443,6 +3341,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneDeliveryState sse_decode_phone_delivery_state(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PhoneDesktopAction sse_decode_phone_desktop_action(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneDesktopKey sse_decode_phone_desktop_key(SseDeserializer deserializer);
+
+  @protected
+  PhoneDesktopView sse_decode_phone_desktop_view(SseDeserializer deserializer);
 
   @protected
   PhoneDirectory sse_decode_phone_directory(SseDeserializer deserializer);
@@ -2474,6 +3383,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneFileEntry sse_decode_phone_file_entry(SseDeserializer deserializer);
 
   @protected
+  PhoneJobOutputUpdate sse_decode_phone_job_output_update(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneJobState sse_decode_phone_job_state(SseDeserializer deserializer);
+
+  @protected
+  PhoneLibrarySave sse_decode_phone_library_save(SseDeserializer deserializer);
+
+  @protected
+  PhoneLiveStats sse_decode_phone_live_stats(SseDeserializer deserializer);
+
+  @protected
   PhoneMcpDiscovery sse_decode_phone_mcp_discovery(
     SseDeserializer deserializer,
   );
@@ -2501,6 +3424,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhoneModelRule sse_decode_phone_model_rule(SseDeserializer deserializer);
+
+  @protected
+  PhoneModelRuleSave sse_decode_phone_model_rule_save(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneModelSelection sse_decode_phone_model_selection(
     SseDeserializer deserializer,
   );
@@ -2514,26 +3445,56 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhonePromptBlock sse_decode_phone_prompt_block(SseDeserializer deserializer);
+
+  @protected
+  PhonePromptLibrary sse_decode_phone_prompt_library(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhonePromptPart sse_decode_phone_prompt_part(SseDeserializer deserializer);
+
+  @protected
+  PhonePromptPreview sse_decode_phone_prompt_preview(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhonePromptStack sse_decode_phone_prompt_stack(SseDeserializer deserializer);
+
+  @protected
+  PhonePromptUse sse_decode_phone_prompt_use(SseDeserializer deserializer);
+
+  @protected
+  PhonePromptUseMode sse_decode_phone_prompt_use_mode(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneQuestionStatus sse_decode_phone_question_status(
     SseDeserializer deserializer,
   );
 
   @protected
-  PhoneResetOperation sse_decode_phone_reset_operation(
+  PhoneResetKind sse_decode_phone_reset_kind(SseDeserializer deserializer);
+
+  @protected
+  PhoneResetOutcome sse_decode_phone_reset_outcome(
     SseDeserializer deserializer,
   );
-
-  @protected
-  PhoneResetState sse_decode_phone_reset_state(SseDeserializer deserializer);
-
-  @protected
-  PhoneResetView sse_decode_phone_reset_view(SseDeserializer deserializer);
 
   @protected
   PhoneRowStatus sse_decode_phone_row_status(SseDeserializer deserializer);
 
   @protected
-  PhoneRule sse_decode_phone_rule(SseDeserializer deserializer);
+  PhoneRuleSave sse_decode_phone_rule_save(SseDeserializer deserializer);
+
+  @protected
+  PhoneSavedReset sse_decode_phone_saved_reset(SseDeserializer deserializer);
+
+  @protected
+  PhoneSavedResets sse_decode_phone_saved_resets(SseDeserializer deserializer);
 
   @protected
   PhoneSendShortcut sse_decode_phone_send_shortcut(
@@ -2571,6 +3532,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneSkillTarget sse_decode_phone_skill_target(SseDeserializer deserializer);
 
   @protected
+  PhoneStackOwner sse_decode_phone_stack_owner(SseDeserializer deserializer);
+
+  @protected
+  PhoneStackSave sse_decode_phone_stack_save(SseDeserializer deserializer);
+
+  @protected
   PhoneStartupDestination sse_decode_phone_startup_destination(
     SseDeserializer deserializer,
   );
@@ -2579,7 +3546,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneSubagentBar sse_decode_phone_subagent_bar(SseDeserializer deserializer);
 
   @protected
+  PhoneSummaryModel sse_decode_phone_summary_model(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PhoneTerminalCell sse_decode_phone_terminal_cell(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneTerminalError sse_decode_phone_terminal_error(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneTerminalScope sse_decode_phone_terminal_scope(
     SseDeserializer deserializer,
   );
 
@@ -2600,6 +3582,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PhoneToolCallView sse_decode_phone_tool_call_view(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PhoneToolLimit sse_decode_phone_tool_limit(SseDeserializer deserializer);
+
+  @protected
+  PhoneToolPresentation sse_decode_phone_tool_presentation(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneToolRuleChange sse_decode_phone_tool_rule_change(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneToolSource sse_decode_phone_tool_source(SseDeserializer deserializer);
 
   @protected
   PhoneUsageAccount sse_decode_phone_usage_account(
@@ -2634,7 +3632,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PhoneUsedReset sse_decode_phone_used_reset(SseDeserializer deserializer);
+
+  @protected
   PhoneWorker sse_decode_phone_worker(SseDeserializer deserializer);
+
+  @protected
+  PhoneWorkerStatus sse_decode_phone_worker_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PhoneWorkers sse_decode_phone_workers(SseDeserializer deserializer);
+
+  @protected
+  PhoneWorktree sse_decode_phone_worktree(SseDeserializer deserializer);
+
+  @protected
+  PoolAliasRow sse_decode_pool_alias_row(SseDeserializer deserializer);
+
+  @protected
+  PoolListPage sse_decode_pool_list_page(SseDeserializer deserializer);
 
   @protected
   PoolRow sse_decode_pool_row(SseDeserializer deserializer);
@@ -2647,6 +3665,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProjectName sse_decode_project_name(SseDeserializer deserializer);
+
+  @protected
+  ProjectToolCountsView sse_decode_project_tool_counts_view(
+    SseDeserializer deserializer,
+  );
 
   @protected
   PromptKind sse_decode_prompt_kind(SseDeserializer deserializer);
@@ -2718,7 +3741,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RememberedChat sse_decode_remembered_chat(SseDeserializer deserializer);
 
   @protected
+  RememberedChatSummary sse_decode_remembered_chat_summary(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RowAppend sse_decode_row_append(SseDeserializer deserializer);
+
+  @protected
+  RowTime sse_decode_row_time(SseDeserializer deserializer);
+
+  @protected
+  RowWriter sse_decode_row_writer(SseDeserializer deserializer);
 
   @protected
   RunHistoryKind sse_decode_run_history_kind(SseDeserializer deserializer);
@@ -2751,15 +3785,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SavedFileRow sse_decode_saved_file_row(SseDeserializer deserializer);
 
   @protected
-  SavedMemoriesPage sse_decode_saved_memories_page(
+  ScheduleHistoryPage sse_decode_schedule_history_page(
     SseDeserializer deserializer,
   );
 
   @protected
-  SavedMemoryRow sse_decode_saved_memory_row(SseDeserializer deserializer);
+  ScheduleListPage sse_decode_schedule_list_page(SseDeserializer deserializer);
 
   @protected
   ScheduleRow sse_decode_schedule_row(SseDeserializer deserializer);
+
+  @protected
+  ScheduleRunRow sse_decode_schedule_run_row(SseDeserializer deserializer);
+
+  @protected
+  ScheduleWorkflowRow sse_decode_schedule_workflow_row(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ScheduleZones sse_decode_schedule_zones(SseDeserializer deserializer);
 
   @protected
   ScriptCall sse_decode_script_call(SseDeserializer deserializer);
@@ -2774,7 +3819,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   SendOutcome sse_decode_send_outcome(SseDeserializer deserializer);
 
   @protected
+  ServedModelRow sse_decode_served_model_row(SseDeserializer deserializer);
+
+  @protected
+  ServingKeyRow sse_decode_serving_key_row(SseDeserializer deserializer);
+
+  @protected
+  ServingSettings sse_decode_serving_settings(SseDeserializer deserializer);
+
+  @protected
+  ServingView sse_decode_serving_view(SseDeserializer deserializer);
+
+  @protected
   SpeedChoice sse_decode_speed_choice(SseDeserializer deserializer);
+
+  @protected
+  ToolPolicySnapshot sse_decode_tool_policy_snapshot(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ToolRuleChoice sse_decode_tool_rule_choice(SseDeserializer deserializer);
@@ -2878,6 +3940,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   UsageTokens sse_decode_usage_tokens(SseDeserializer deserializer);
 
   @protected
+  UsedDay sse_decode_used_day(SseDeserializer deserializer);
+
+  @protected
+  UsedPart sse_decode_used_part(SseDeserializer deserializer);
+
+  @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
 
   @protected
@@ -2895,8 +3963,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    JobOutputWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
     MachineWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_Auto_Owned_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+    PhoneLive self,
     SseSerializer serializer,
   );
 
@@ -2916,8 +3998,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    JobOutputWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
     MachineWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_Auto_Ref_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+    PhoneLive self,
     SseSerializer serializer,
   );
 
@@ -2937,8 +4033,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    JobOutputWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
     MachineWatch self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void
+  sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+    PhoneLive self,
     SseSerializer serializer,
   );
 
@@ -2962,6 +4072,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_phone_job_output_update_Sse(
+    RustStreamSink<PhoneJobOutputUpdate> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_run_update_Sse(
     RustStreamSink<RunUpdate> self,
     SseSerializer serializer,
@@ -2975,9 +4091,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_access_option(AccessOption self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_account_choice(AccountChoice self, SseSerializer serializer);
 
   @protected
   void sse_encode_account_status(AccountStatus self, SseSerializer serializer);
@@ -2995,13 +4108,10 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_agent_editor(AgentEditor self, SseSerializer serializer);
 
   @protected
-  void sse_encode_agent_model_readiness(
-    AgentModelReadiness self,
-    SseSerializer serializer,
-  );
+  void sse_encode_agent_row(AgentRow self, SseSerializer serializer);
 
   @protected
-  void sse_encode_agent_row(AgentRow self, SseSerializer serializer);
+  void sse_encode_agent_saved(AgentSaved self, SseSerializer serializer);
 
   @protected
   void sse_encode_agent_tail_file(AgentTailFile self, SseSerializer serializer);
@@ -3009,6 +4119,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_appearance_options(
     AppearanceOptions self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_asked_chat_view(AskedChatView self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_asked_project_call(
+    AskedProjectCall self,
     SseSerializer serializer,
   );
 
@@ -3040,16 +4159,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_attention_row(AttentionRow self, SseSerializer serializer);
 
   @protected
+  void sse_encode_backup_import_outcome(
+    BackupImportOutcome self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_bot_belongings_view(
+    BotBelongingsView self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_bot_change_info(BotChangeInfo self, SseSerializer serializer);
 
   @protected
   void sse_encode_bot_engine(BotEngine self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_bot_engine_text(BotEngineText self, SseSerializer serializer);
 
   @protected
   void sse_encode_bot_grant(BotGrant self, SseSerializer serializer);
@@ -3064,7 +4192,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bot_projects(BotProjects self, SseSerializer serializer);
 
   @protected
-  void sse_encode_bot_scope_row(BotScopeRow self, SseSerializer serializer);
+  void sse_encode_bot_secret_grant(
+    BotSecretGrant self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_bot_started_chat_row(
+    BotStartedChatRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_bot_started_chats_page(
+    BotStartedChatsPage self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_bot_vm_image(BotVmImage self, SseSerializer serializer);
@@ -3088,6 +4231,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_asked_project_call(
+    AskedProjectCall self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_attention_account(
     AttentionAccount self,
     SseSerializer serializer,
@@ -3097,19 +4246,7 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_bool(bool self, SseSerializer serializer);
 
   @protected
-  void sse_encode_box_autoadd_bot_engine(
-    BotEngine self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_bot_info(BotInfo self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_box_autoadd_bot_projects(
-    BotProjects self,
-    SseSerializer serializer,
-  );
 
   @protected
   void sse_encode_box_autoadd_bot_vm_image(
@@ -3126,6 +4263,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_context_usage(
     ContextUsage self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_dashboard_spend(
+    DashboardSpend self,
     SseSerializer serializer,
   );
 
@@ -3157,8 +4300,23 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_i_64(
     PlatformInt64 self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_library_prompt_row(
+    LibraryPromptRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_machine_summary(
+    MachineSummary self,
     SseSerializer serializer,
   );
 
@@ -3205,14 +4363,8 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_model_settings_limit(
-    ModelSettingsLimit self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_model_settings_save(
-    ModelSettingsSave self,
+  void sse_encode_box_autoadd_model_rule_scope(
+    ModelRuleScope self,
     SseSerializer serializer,
   );
 
@@ -3229,14 +4381,44 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_phone_browser_waiting(
+    PhoneBrowserWaiting self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_checkout_issue(
+    PhoneCheckoutIssue self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_phone_code_font(
     PhoneCodeFont self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_box_autoadd_phone_codemode(
+    PhoneCodemode self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_compaction(
+    PhoneCompaction self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_phone_connector_test(
     PhoneConnectorTest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_desktop_action(
+    PhoneDesktopAction self,
     SseSerializer serializer,
   );
 
@@ -3253,8 +4435,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_phone_live_stats(
+    PhoneLiveStats self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_phone_mcp_ref(
     PhoneMcpRef self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_model_rule(
+    PhoneModelRule self,
     SseSerializer serializer,
   );
 
@@ -3271,14 +4465,32 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_phone_reset_operation(
-    PhoneResetOperation self,
+  void sse_encode_box_autoadd_phone_prompt_library(
+    PhonePromptLibrary self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_prompt_stack(
+    PhonePromptStack self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_reset_kind(
+    PhoneResetKind self,
     SseSerializer serializer,
   );
 
   @protected
   void sse_encode_box_autoadd_phone_row_status(
     PhoneRowStatus self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_saved_resets(
+    PhoneSavedResets self,
     SseSerializer serializer,
   );
 
@@ -3295,6 +4507,36 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_phone_stack_owner(
+    PhoneStackOwner self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_summary_model(
+    PhoneSummaryModel self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_terminal_scope(
+    PhoneTerminalScope self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_tool_presentation(
+    PhoneToolPresentation self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_tool_rule_change(
+    PhoneToolRuleChange self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_phone_usage_limit(
     PhoneUsageLimit self,
     SseSerializer serializer,
@@ -3303,6 +4545,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_phone_usage_query(
     PhoneUsageQuery self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_phone_workers(
+    PhoneWorkers self,
     SseSerializer serializer,
   );
 
@@ -3343,14 +4591,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_box_autoadd_saved_memory_row(
-    SavedMemoryRow self,
+  void sse_encode_box_autoadd_remembered_chat_summary(
+    RememberedChatSummary self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_box_autoadd_secret_row(
-    SecretRow self,
+  void sse_encode_box_autoadd_serving_settings(
+    ServingSettings self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_tool_policy_snapshot(
+    ToolPolicySnapshot self,
     SseSerializer serializer,
   );
 
@@ -3391,6 +4645,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_chat_edit_snapshot(
+    ChatEditSnapshot self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_chat_goal(ChatGoal self, SseSerializer serializer);
 
   @protected
@@ -3403,16 +4663,58 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_chat_runtime(ChatRuntime self, SseSerializer serializer);
 
   @protected
+  void sse_encode_chat_send_failure(
+    ChatSendFailure self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_chat_sidebar(ChatSidebar self, SseSerializer serializer);
 
   @protected
   void sse_encode_chat_summary(ChatSummary self, SseSerializer serializer);
 
   @protected
+  void sse_encode_connector_pair_code_view(
+    ConnectorPairCodeView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_connector_row(ConnectorRow self, SseSerializer serializer);
 
   @protected
   void sse_encode_context_usage(ContextUsage self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_created_serving_key_row(
+    CreatedServingKeyRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_dashboard_account(
+    DashboardAccount self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_dashboard_accounts(
+    DashboardAccounts self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_dashboard_limit(
+    DashboardLimit self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_dashboard_spend(
+    DashboardSpend self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_device_preferences(
@@ -3451,6 +4753,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_effort_option(EffortOption self, SseSerializer serializer);
 
   @protected
+  void sse_encode_embedding_model_row(
+    EmbeddingModelRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_embedding_setup_view(
+    EmbeddingSetupView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -3469,13 +4783,13 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
 
   @protected
-  void sse_encode_instructions_view(
-    InstructionsView self,
-    SseSerializer serializer,
-  );
+  void sse_encode_latest_words(LatestWords self, SseSerializer serializer);
 
   @protected
-  void sse_encode_latest_words(LatestWords self, SseSerializer serializer);
+  void sse_encode_library_prompt_row(
+    LibraryPromptRow self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
@@ -3483,12 +4797,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_access_option(
     List<AccessOption> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_account_choice(
-    List<AccountChoice> self,
     SseSerializer serializer,
   );
 
@@ -3532,8 +4840,14 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_bot_scope_row(
-    List<BotScopeRow> self,
+  void sse_encode_list_bot_secret_grant(
+    List<BotSecretGrant> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_bot_started_chat_row(
+    List<BotStartedChatRow> self,
     SseSerializer serializer,
   );
 
@@ -3549,6 +4863,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_connector_row(
     List<ConnectorRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_dashboard_account(
+    List<DashboardAccount> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_dashboard_limit(
+    List<DashboardLimit> self,
     SseSerializer serializer,
   );
 
@@ -3571,8 +4897,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_embedding_model_row(
+    List<EmbeddingModelRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_latest_words(
     List<LatestWords> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_library_prompt_row(
+    List<LibraryPromptRow> self,
     SseSerializer serializer,
   );
 
@@ -3601,8 +4939,44 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_memory_agent_match_row(
+    List<MemoryAgentMatchRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_memory_fact(
+    List<MemoryFact> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_model_choice(
     List<ModelChoice> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_model_prompt_row(
+    List<ModelPromptRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_model_rule_model(
+    List<ModelRuleModel> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_model_rule_provider(
+    List<ModelRuleProvider> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_background_job(
+    List<PhoneBackgroundJob> self,
     SseSerializer serializer,
   );
 
@@ -3627,6 +5001,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_phone_connector_activity(
     List<PhoneConnectorActivity> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_connector_pair_candidate(
+    List<PhoneConnectorPairCandidate> self,
     SseSerializer serializer,
   );
 
@@ -3661,6 +5041,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_phone_prompt_block(
+    List<PhonePromptBlock> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_prompt_part(
+    List<PhonePromptPart> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_prompt_use(
+    List<PhonePromptUse> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_saved_reset(
+    List<PhoneSavedReset> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_phone_sender_grant(
     List<PhoneSenderGrant> self,
     SseSerializer serializer,
@@ -3675,6 +5079,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_phone_terminal_cell(
     List<PhoneTerminalCell> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_tool_source(
+    List<PhoneToolSource> self,
     SseSerializer serializer,
   );
 
@@ -3697,8 +5107,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_phone_used_reset(
+    List<PhoneUsedReset> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_phone_worker(
     List<PhoneWorker> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_phone_worktree(
+    List<PhoneWorktree> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_pool_alias_row(
+    List<PoolAliasRow> self,
     SseSerializer serializer,
   );
 
@@ -3805,6 +5233,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_row_time(List<RowTime> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_row_writer(
+    List<RowWriter> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_run_history_row(
     List<RunHistoryRow> self,
     SseSerializer serializer,
@@ -3817,14 +5254,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_list_saved_memory_row(
-    List<SavedMemoryRow> self,
+  void sse_encode_list_schedule_row(
+    List<ScheduleRow> self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_list_schedule_row(
-    List<ScheduleRow> self,
+  void sse_encode_list_schedule_run_row(
+    List<ScheduleRunRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_schedule_workflow_row(
+    List<ScheduleWorkflowRow> self,
     SseSerializer serializer,
   );
 
@@ -3837,6 +5280,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_secret_row(
     List<SecretRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_served_model_row(
+    List<ServedModelRow> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_serving_key_row(
+    List<ServingKeyRow> self,
     SseSerializer serializer,
   );
 
@@ -3913,6 +5368,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_used_day(List<UsedDay> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_used_part(List<UsedPart> self, SseSerializer serializer);
+
+  @protected
   void sse_encode_machine_details(
     MachineDetails self,
     SseSerializer serializer,
@@ -3976,6 +5437,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_memory_agent_answer_view(
+    MemoryAgentAnswerView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_memory_agent_match_row(
+    MemoryAgentMatchRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_memory_fact(MemoryFact self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_memory_search_view(
+    MemorySearchView self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_memory_settings_view(
     MemorySettingsView self,
     SseSerializer serializer,
@@ -3985,38 +5467,35 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_model_choice(ModelChoice self, SseSerializer serializer);
 
   @protected
-  void sse_encode_model_settings_capabilities(
-    ModelSettingsCapabilities self,
+  void sse_encode_model_menu(ModelMenu self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_model_prompt_row(
+    ModelPromptRow self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_model_settings_limit(
-    ModelSettingsLimit self,
+  void sse_encode_model_rule_model(
+    ModelRuleModel self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_model_settings_page(
-    ModelSettingsPage self,
+  void sse_encode_model_rule_provider(
+    ModelRuleProvider self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_model_settings_save(
-    ModelSettingsSave self,
+  void sse_encode_model_rule_scope(
+    ModelRuleScope self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_model_settings_target(
-    ModelSettingsTarget self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_model_settings_values(
-    ModelSettingsValues self,
+  void sse_encode_model_rules_page(
+    ModelRulesPage self,
     SseSerializer serializer,
   );
 
@@ -4039,6 +5518,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_asked_project_call(
+    AskedProjectCall? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_bool(bool? self, SseSerializer serializer);
 
   @protected
@@ -4050,6 +5535,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_context_usage(
     ContextUsage? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_dashboard_spend(
+    DashboardSpend? self,
     SseSerializer serializer,
   );
 
@@ -4075,8 +5566,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_i_64(
     PlatformInt64? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_machine_summary(
+    MachineSummary? self,
     SseSerializer serializer,
   );
 
@@ -4111,20 +5611,50 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_model_settings_limit(
-    ModelSettingsLimit? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_phone_branch(
     PhoneBranch? self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_phone_browser_waiting(
+    PhoneBrowserWaiting? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_checkout_issue(
+    PhoneCheckoutIssue? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_phone_code_font(
     PhoneCodeFont? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_codemode(
+    PhoneCodemode? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_compaction(
+    PhoneCompaction? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_file(
+    PhoneFile? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_live_stats(
+    PhoneLiveStats? self,
     SseSerializer serializer,
   );
 
@@ -4141,14 +5671,38 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_phone_reset_operation(
-    PhoneResetOperation? self,
+  void sse_encode_opt_box_autoadd_phone_reset_kind(
+    PhoneResetKind? self,
     SseSerializer serializer,
   );
 
   @protected
   void sse_encode_opt_box_autoadd_phone_row_status(
     PhoneRowStatus? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_saved_resets(
+    PhoneSavedResets? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_summary_model(
+    PhoneSummaryModel? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_tool_presentation(
+    PhoneToolPresentation? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_phone_workers(
+    PhoneWorkers? self,
     SseSerializer serializer,
   );
 
@@ -4173,6 +5727,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_provider_sign_in_target(
     ProviderSignInTarget? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_remembered_chat_summary(
+    RememberedChatSummary? self,
     SseSerializer serializer,
   );
 
@@ -4216,6 +5776,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_list_String(List<String>? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_list_model_prompt_row(
+    List<ModelPromptRow>? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_list_phone_branch(
+    List<PhoneBranch>? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_list_phone_model_selection(
     List<PhoneModelSelection>? self,
     SseSerializer serializer,
@@ -4240,7 +5812,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_approval(PhoneApproval self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_background_job(
+    PhoneBackgroundJob self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_bar_agent(PhoneBarAgent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_block_content(
+    PhoneBlockContent self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_phone_branch(PhoneBranch self, SseSerializer serializer);
@@ -4270,6 +5857,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_browser_waiting(
+    PhoneBrowserWaiting self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_change_domain(
     PhoneChangeDomain self,
     SseSerializer serializer,
@@ -4285,11 +5878,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_phone_checkout(PhoneCheckout self, SseSerializer serializer);
 
   @protected
+  void sse_encode_phone_checkout_issue(
+    PhoneCheckoutIssue self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_code_font(PhoneCodeFont self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_codemode(PhoneCodemode self, SseSerializer serializer);
 
   @protected
   void sse_encode_phone_codemode_call_view(
     PhoneCodemodeCallView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_compaction(
+    PhoneCompaction self,
     SseSerializer serializer,
   );
 
@@ -4324,6 +5932,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_connector_pair_candidate(
+    PhoneConnectorPairCandidate self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_connector_test(
     PhoneConnectorTest self,
     SseSerializer serializer,
@@ -4332,6 +5946,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_phone_delivery_state(
     PhoneDeliveryState self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_desktop_action(
+    PhoneDesktopAction self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_desktop_key(
+    PhoneDesktopKey self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_desktop_view(
+    PhoneDesktopView self,
     SseSerializer serializer,
   );
 
@@ -4375,6 +6007,27 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_job_output_update(
+    PhoneJobOutputUpdate self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_job_state(PhoneJobState self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_library_save(
+    PhoneLibrarySave self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_live_stats(
+    PhoneLiveStats self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_mcp_discovery(
     PhoneMcpDiscovery self,
     SseSerializer serializer,
@@ -4408,6 +6061,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_model_rule(
+    PhoneModelRule self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_model_rule_save(
+    PhoneModelRuleSave self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_model_selection(
     PhoneModelSelection self,
     SseSerializer serializer,
@@ -4423,26 +6088,62 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_prompt_block(
+    PhonePromptBlock self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_library(
+    PhonePromptLibrary self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_part(
+    PhonePromptPart self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_preview(
+    PhonePromptPreview self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_stack(
+    PhonePromptStack self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_use(
+    PhonePromptUse self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_prompt_use_mode(
+    PhonePromptUseMode self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_question_status(
     PhoneQuestionStatus self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_phone_reset_operation(
-    PhoneResetOperation self,
+  void sse_encode_phone_reset_kind(
+    PhoneResetKind self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_phone_reset_state(
-    PhoneResetState self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_phone_reset_view(
-    PhoneResetView self,
+  void sse_encode_phone_reset_outcome(
+    PhoneResetOutcome self,
     SseSerializer serializer,
   );
 
@@ -4453,7 +6154,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_phone_rule(PhoneRule self, SseSerializer serializer);
+  void sse_encode_phone_rule_save(PhoneRuleSave self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_saved_reset(
+    PhoneSavedReset self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_saved_resets(
+    PhoneSavedResets self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_phone_send_shortcut(
@@ -4510,6 +6223,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_stack_owner(
+    PhoneStackOwner self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_stack_save(
+    PhoneStackSave self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_startup_destination(
     PhoneStartupDestination self,
     SseSerializer serializer,
@@ -4522,8 +6247,26 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_summary_model(
+    PhoneSummaryModel self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_terminal_cell(
     PhoneTerminalCell self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_terminal_error(
+    PhoneTerminalError self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_terminal_scope(
+    PhoneTerminalScope self,
     SseSerializer serializer,
   );
 
@@ -4545,6 +6288,30 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_phone_tool_call_view(
     PhoneToolCallView self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_tool_limit(
+    PhoneToolLimit self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_tool_presentation(
+    PhoneToolPresentation self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_tool_rule_change(
+    PhoneToolRuleChange self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_tool_source(
+    PhoneToolSource self,
     SseSerializer serializer,
   );
 
@@ -4597,7 +6364,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_phone_used_reset(
+    PhoneUsedReset self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_phone_worker(PhoneWorker self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_worker_status(
+    PhoneWorkerStatus self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_phone_workers(PhoneWorkers self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_phone_worktree(PhoneWorktree self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pool_alias_row(PoolAliasRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pool_list_page(PoolListPage self, SseSerializer serializer);
 
   @protected
   void sse_encode_pool_row(PoolRow self, SseSerializer serializer);
@@ -4610,6 +6401,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_project_name(ProjectName self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_project_tool_counts_view(
+    ProjectToolCountsView self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_prompt_kind(PromptKind self, SseSerializer serializer);
@@ -4708,7 +6505,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_remembered_chat_summary(
+    RememberedChatSummary self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_row_append(RowAppend self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_row_time(RowTime self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_row_writer(RowWriter self, SseSerializer serializer);
 
   @protected
   void sse_encode_run_history_kind(
@@ -4753,19 +6562,34 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_saved_file_row(SavedFileRow self, SseSerializer serializer);
 
   @protected
-  void sse_encode_saved_memories_page(
-    SavedMemoriesPage self,
+  void sse_encode_schedule_history_page(
+    ScheduleHistoryPage self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_saved_memory_row(
-    SavedMemoryRow self,
+  void sse_encode_schedule_list_page(
+    ScheduleListPage self,
     SseSerializer serializer,
   );
 
   @protected
   void sse_encode_schedule_row(ScheduleRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_schedule_run_row(
+    ScheduleRunRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_schedule_workflow_row(
+    ScheduleWorkflowRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_schedule_zones(ScheduleZones self, SseSerializer serializer);
 
   @protected
   void sse_encode_script_call(ScriptCall self, SseSerializer serializer);
@@ -4783,7 +6607,31 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_send_outcome(SendOutcome self, SseSerializer serializer);
 
   @protected
+  void sse_encode_served_model_row(
+    ServedModelRow self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_serving_key_row(ServingKeyRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_serving_settings(
+    ServingSettings self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_serving_view(ServingView self, SseSerializer serializer);
+
+  @protected
   void sse_encode_speed_choice(SpeedChoice self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_tool_policy_snapshot(
+    ToolPolicySnapshot self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_tool_rule_choice(
@@ -4921,6 +6769,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_usage_tokens(UsageTokens self, SseSerializer serializer);
 
   @protected
+  void sse_encode_used_day(UsedDay self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_used_part(UsedPart self, SseSerializer serializer);
+
+  @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);
 }
 
@@ -4973,6 +6827,40 @@ class RustLibWire implements BaseWire {
           .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
 
   void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatchPtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_kanto_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch',
+      );
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch =
+      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatchPtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatchPtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_kanto_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch',
+      );
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatch =
+      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerJobOutputWatchPtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
   rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch(
     ffi.Pointer<ffi.Void> ptr,
   ) {
@@ -5004,6 +6892,40 @@ class RustLibWire implements BaseWire {
       );
   late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatch =
       _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerMachineWatchPtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLivePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_kanto_rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive',
+      );
+  late final _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive =
+      _rust_arc_increment_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLivePtr
+          .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
+
+  void
+  rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+    ffi.Pointer<ffi.Void> ptr,
+  ) {
+    return _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive(
+      ptr,
+    );
+  }
+
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLivePtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Void>)>>(
+        'frbgen_kanto_rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive',
+      );
+  late final _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLive =
+      _rust_arc_decrement_strong_count_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerPhoneLivePtr
           .asFunction<void Function(ffi.Pointer<ffi.Void>)>();
 
   void

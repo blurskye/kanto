@@ -16,6 +16,9 @@ use tokio::{
 };
 
 pub const MAX_FRAME: usize = 1024 * 1024;
+// JSON can expand each document byte to six bytes; allow for its URI and
+// the rest of the notification envelope as well.
+const MAX_DOCUMENT_FRAME: usize = crate::projects::language::MAX_CONTENT * 6 + 32 * 1024;
 const MAX_HEADER: usize = 8192;
 /// How long a server must stay quiet, with no startup progress open, before it counts as ready.
 const QUIET: Duration = Duration::from_secs(1);
@@ -33,7 +36,7 @@ const SERVER_CANCELLED: i64 = -32802;
 pub(super) const STILL_ANALYZING: &str =
     "The language server is still analyzing this project. Try again in a moment.";
 
-/// A request the server answered as busy. The caller reports it as unavailable, not as a failure.
+/// A request the server answered as busy. The caller reports it as pending, not as a failure.
 #[derive(Debug)]
 pub(super) struct ServerBusy;
 impl std::fmt::Display for ServerBusy {
@@ -102,7 +105,16 @@ fn content_length(header: &str) -> Result<usize> {
 }
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
     let body = serde_json::to_vec(value)?;
-    ensure!(body.len() <= MAX_FRAME, "LSP outgoing frame exceeds 1 MiB.");
+    let limit = match value.get("method").and_then(Value::as_str) {
+        Some("textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave") => {
+            MAX_DOCUMENT_FRAME
+        }
+        _ => MAX_FRAME,
+    };
+    ensure!(
+        body.len() <= limit,
+        "LSP outgoing frame exceeds its byte limit."
+    );
     writer
         .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
         .await?;
@@ -157,7 +169,6 @@ impl Process {
             cfg!(target_os = "linux"),
             "Pinned LSP process cwd is currently Linux-only."
         );
-        super::validate_config(config)?;
         // Administrator-configured executable only; no inherited provider/auth
         // environment, project PATH resolution or shell interpolation. This is
         // NOT an execution sandbox: a trusted server has daemon OS rights.

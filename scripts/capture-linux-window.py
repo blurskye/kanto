@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import time
 
+from capture_inputs import action_arguments, read_actions, write_private_bus_config
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -45,10 +47,9 @@ def main():
         parser.error("--appearance-read-only requires an unprivileged runner")
     if len(args.app_arg) > 4 or any(not 0 < len(arg) <= 128 for arg in args.app_arg):
         parser.error("--app-arg accepts at most four nonempty arguments of at most 128 characters")
-    actions = json.loads(args.actions.read_text()) if args.actions else []
-    if not isinstance(actions, list) or len(actions) > 32:
-        parser.error("--actions must contain at most 32 actions")
-    for action in actions:
+    actions, _ = read_actions(parser, args.actions, 32) if args.actions else ([], b"")
+    arguments = {}
+    for index, action in enumerate(actions):
         if not isinstance(action, dict) or action.get("kind") not in ("click", "type", "key", "resize", "scroll", "expect-fixture"):
             parser.error("Unknown action; supported kinds are click, type, key, resize, scroll and expect-fixture")
         if action["kind"] in ("click", "scroll"):
@@ -67,8 +68,8 @@ def main():
                 for key, value in expected.items()
             )):
                 parser.error("expect-fixture requires bounded draft_length, message_count or viewport_width")
-        elif not isinstance(action.get("text"), str) or not 0 < len(action["text"]) <= 4096:
-            parser.error("Type/key actions require 1–4096 characters of text")
+        else:
+            arguments[index] = action_arguments(parser, action, 4096)
     if not 1 <= args.settle_seconds <= 120:
         parser.error("--settle-seconds must be between 1 and 120")
     if args.vulkan_icd is not None and not args.vulkan_icd.is_file():
@@ -117,11 +118,7 @@ def main():
         env["WGPU_BACKEND"] = "vulkan"
     # No service directories: never auto-activate the user's keyring or portals.
     config = out / "bus.conf"
-    config.write_text(
-        f'<busconfig><type>session</type><listen>unix:tmpdir={out}/run</listen>'
-        '<policy context="default"><allow send_destination="*"/>'
-        '<allow receive_sender="*"/><allow own="*"/></policy></busconfig>'
-    )
+    write_private_bus_config(config, out / "run")
     processes = []
     read_fd, write_fd = os.pipe()
     print(f"Capture artifacts: {out}", flush=True)
@@ -211,7 +208,7 @@ def main():
                            str(action["width"]), str(action["height"])]
             else:
                 command = ["xdotool", action["kind"], "--window", window,
-                           "--clearmodifiers", "--", action["text"]]
+                           "--clearmodifiers", "--", *arguments[index]]
             if command is not None:
                 subprocess.run(command, env=env, check=True, timeout=30)
             dispatched = time.time()

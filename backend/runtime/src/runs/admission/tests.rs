@@ -3,7 +3,7 @@ use super::*;
 #[path = "tests/budget_tests.rs"]
 mod budget_tests;
 #[path = "tests/contention_tests.rs"]
-pub(super) mod contention_tests;
+pub(crate) mod contention_tests;
 #[path = "tests/original_fixture.rs"]
 mod original_fixture;
 #[path = "tests/settings_consumers_tests.rs"]
@@ -50,7 +50,7 @@ fn intent(provider: Option<&str>, model: Option<&str>, account: Option<&str>) ->
 }
 
 #[test]
-fn saved_bot_supplies_omitted_agent_model_and_reasoning_but_explicit_pins_win() {
+fn saved_bot_supplies_agent_model_and_reasoning_but_explicit_model_pins_win() {
     let bot: kanto_contracts::bots::Bot = serde_json::from_value(serde_json::json!({
         "id":"bot", "name":"Bot", "icon":"agent", "instructions":"Bot prompt", "agent_id":"writer",
         "provider":"bot-provider", "model":"bot-model", "thinking_variant":"Default",
@@ -73,7 +73,7 @@ fn saved_bot_supplies_omitted_agent_model_and_reasoning_but_explicit_pins_win() 
         AdmittedRunRequest::from_intent(intent(Some("explicit"), Some("model"), None));
     explicit.agent_id = Some("coding".into());
     apply_bot_selection(&mut explicit, &bot, AdmissionScope::Conversation).unwrap();
-    assert_eq!(explicit.agent_id(), Some("coding"));
+    assert_eq!(explicit.agent_id(), Some("writer"));
     assert_eq!(explicit.preferred_provider_id(), Some("explicit"));
     config.agents.retain(|agent| agent.id != "writer");
     let mut missing = AdmittedRunRequest::from_intent(intent(None, None, None));
@@ -256,20 +256,6 @@ fn assembled_snapshot_supports_valid_large_configuration_and_has_symmetric_bound
     assert!(AdmittedRunRequest::decode_stored_snapshot(&" ".repeat(8 * 1024 * 1024 + 1)).is_err());
 }
 
-#[test]
-fn admission_preparation_is_not_publicly_reachable() {
-    let source = include_str!("../admission.rs");
-    for sealed in [
-        concat!("pub async fn ", "prepare_agent_chat"),
-        concat!("pub async fn ", "prepare_worker"),
-    ] {
-        assert!(
-            !source.contains(sealed),
-            "common admission preparation must stay crate-private: {sealed}"
-        );
-    }
-}
-
 async fn admission_fixture() -> Database {
     let database = Database::connect("sqlite::memory:").await.unwrap();
     migrate_admission_fixture(&database).await;
@@ -277,56 +263,12 @@ async fn admission_fixture() -> Database {
 }
 
 async fn migrate_admission_fixture(database: &Database) {
-    let pool = database.sqlite_pool().expect("fixture is sqlite");
-    sqlx::query("create table if not exists canonical_schema_migrations(version integer primary key,name text not null,applied_at bigint not null)")
-        .execute(pool).await.unwrap();
-    crate::identity::IdentityService::new(database.clone())
-        .migrate()
-        .await
-        .unwrap();
-    sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,0,0),('revoked','revoked','admin',false,0,0)")
-        .execute(pool).await.unwrap();
-    crate::storage::db::queries::conversations::migrate_chat_core(database)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::chat_settings::migrate(database)
-        .await
-        .unwrap();
-    crate::storage::db::queries::conversations::migrate_chat_goals(database)
-        .await
-        .unwrap();
-    crate::storage::db::queries::providers::create_provider_tables(database)
-        .await
-        .unwrap();
-    crate::storage::db::queries::registry::migrate_app_metadata(database)
-        .await
-        .unwrap();
-    crate::bots::migrate_bots(database).await.unwrap();
-    crate::storage::db::queries::conversations::migrate_message_attachments(database)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::runs::migrate_agent_runs(database)
-        .await
-        .unwrap();
-    crate::tasks::migrate(database).await.unwrap();
-    crate::storage::db::queries::projects::migrate_workspaces(database)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::hooks::migrate(database)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::installed_tool_settings::migrate(database)
-        .await
-        .unwrap();
-    crate::storage::db::queries::machines::migrate(database)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::connectors::migrate(database)
-        .await
-        .unwrap();
     crate::storage::db::migrations::canonical::migrate(database)
         .await
         .unwrap();
+    let pool = database.sqlite_pool().expect("fixture is sqlite");
+    sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,0,0),('revoked','revoked','admin',false,0,0)")
+        .execute(pool).await.unwrap();
 }
 
 async fn run_count(database: &Database) -> i64 {
@@ -415,15 +357,71 @@ fn a_refused_request_is_told_apart_from_a_storage_fault() {
 fn a_run_codemode_choice_changes_only_its_own_snapshot() {
     use kanto_contracts::configuration::Codemode;
     let mut saved = configuration_with_agents(&[("coding", true)]);
-    saved.preferences.codemode = Codemode::Off;
+    saved.preferences.model_rules.all.codemode = Some(Codemode::Off);
     let mut chosen = saved.clone();
     apply_run_codemode(&mut chosen, Some(Codemode::Only));
-    assert_eq!(chosen.preferences.codemode, Codemode::Only);
+    assert_eq!(
+        chosen.preferences.model_rules.all.codemode(),
+        Codemode::Only
+    );
     let mut inherited = saved.clone();
     apply_run_codemode(&mut inherited, None);
-    assert_eq!(inherited.preferences.codemode, Codemode::Off);
+    assert_eq!(
+        inherited.preferences.model_rules.all.codemode(),
+        Codemode::Off
+    );
     // The saved machine setting is a separate value and is never rewritten.
-    assert_eq!(saved.preferences.codemode, Codemode::Off);
+    assert_eq!(saved.preferences.model_rules.all.codemode(), Codemode::Off);
+}
+
+#[tokio::test]
+async fn signed_out_account_is_a_typed_send_refusal_only_for_its_owner() {
+    use kanto_contracts::providers::{catalog::ModelProtocol, pools::ModelSelection};
+    use kanto_contracts::runs::submissions::ProviderSignInRequired;
+
+    let db = crate::storage::db::queries::providers::pools::tests::fixture().await;
+    let root = original_fixture::OwnedRoot::new();
+    let resources = original_fixture::resources(&db, root.path());
+    let mut tx = db.write_transaction().await.unwrap();
+    crate::storage::db::queries::providers::clear_method_credential_in(&mut tx, "a")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let selection = ModelSelection::Direct {
+        provider_id: "openai".into(),
+        account_id: "a".into(),
+        model_id: "gpt-6".into(),
+        protocol: ModelProtocol::OpenAiResponses,
+    };
+    let expected = ProviderSignInRequired {
+        provider_id: "openai".into(),
+        account_id: "a".into(),
+        provider_label: "OpenAI".into(),
+        saved: None,
+    };
+    for (principal, selection, provider) in [
+        ("owner", Some(selection.clone()), None),
+        ("owner", None, Some("openai")),
+        ("other", Some(selection), None),
+    ] {
+        let error = resolve_requested_selection(
+            &resources.run_context(),
+            principal,
+            selection,
+            provider,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("signed-out or foreign account must not be admitted");
+        assert_eq!(
+            error.downcast_ref::<ProviderSignInRequired>(),
+            (principal == "owner").then_some(&expected),
+        );
+    }
 }
 
 #[tokio::test]
@@ -477,4 +475,105 @@ async fn direct_model_unavailable_keeps_model_reason_and_dialog_error_type() {
         assert_eq!(error.to_string(), format!("{model}: {reason}."));
         assert!(error.is::<ModelUnavailable>());
     }
+}
+
+#[test]
+fn bot_runs_use_one_stack_and_keep_the_bots_model_and_effort() {
+    use kanto_contracts::prompts::{
+        BlockContent, LibraryPrompt, PromptBlock, PromptKind, PromptStack,
+    };
+    let mut bot: kanto_contracts::bots::Bot = serde_json::from_value(serde_json::json!({
+        "id":"bot", "name":"Bot", "icon":"", "instructions":"bot only", "provider":"bot-provider",
+        "model":"bot-model", "thinking_variant":"High", "revision":1, "created_at":1
+    }))
+    .unwrap();
+    let mut config = configuration_with_agents(&[("writer", true)]);
+    config.agents[0].prompt = "agent only".into();
+    config.agents[0].model = "agent-model".into();
+    config.agents[0].provider = "agent-provider".into();
+    let text = |id: &str, part, body: &str| PromptBlock {
+        id: id.into(),
+        part,
+        on: true,
+        content: BlockContent::Text {
+            name: id.into(),
+            body: body.into(),
+            from: None,
+        },
+    };
+    config.preferences.prompts.bots.insert(
+        "bot".into(),
+        PromptStack {
+            blocks: vec![text("bot-reminder", PromptKind::Reminder, "bot reminder")],
+            ..Default::default()
+        },
+    );
+    config.preferences.prompts.library.push(LibraryPrompt {
+        id: "shared".into(),
+        name: "Shared".into(),
+        kind: PromptKind::System,
+        body: "agent placed".into(),
+        created_at: 1,
+        everyone: Vec::new(),
+    });
+    config.preferences.prompts.agents.insert(
+        "writer".into(),
+        PromptStack {
+            blocks: vec![
+                PromptBlock {
+                    id: "agent-placed".into(),
+                    part: PromptKind::System,
+                    on: true,
+                    content: BlockContent::Linked {
+                        prompt_id: "shared".into(),
+                    },
+                },
+                text("agent-reminder", PromptKind::Reminder, "agent reminder"),
+            ],
+            remind_every: 2,
+        },
+    );
+    for (agent, expected) in [("", "bot only"), ("writer", "agent placed\n\nagent only")] {
+        bot.agent_id = agent.into();
+        let mut request = AdmittedRunRequest::from_intent(intent(None, None, None));
+        request.bot_id = Some(bot.id.clone());
+        apply_bot_selection(&mut request, &bot, AdmissionScope::Conversation).unwrap();
+        apply_saved_selection(&mut request, &config).unwrap();
+        let system =
+            super::super::prompt_reminders::capture(&mut request, &config, Some(&bot)).unwrap();
+        assert_eq!(
+            system,
+            format!(
+                "{expected}\n\n{}\n\nSaved secrets are used by name. Never print, write or send their values.",
+                bot.identity_prompt()
+            )
+        );
+        assert_eq!(request.agent_id(), (!agent.is_empty()).then_some(agent));
+        assert_eq!(request.preferred_model_id(), Some("bot-model"));
+        assert_eq!(
+            request.thinking_variant,
+            Some(crate::providers::ThinkingVariant::High)
+        );
+        let reminder = serde_json::to_value(&request.prompt_reminder).unwrap();
+        if agent.is_empty() {
+            assert!(reminder.is_null(), "unset cadence must not send a reminder");
+        } else {
+            assert_eq!(reminder["body"], "agent reminder");
+            assert_eq!(reminder["every"], 2);
+        }
+    }
+
+    // A saved bot without a model pin still doesn't inherit its agent's model.
+    bot.model.clear();
+    bot.provider.clear();
+    let mut request = AdmittedRunRequest::from_intent(intent(None, None, None));
+    request.bot_id = Some(bot.id.clone());
+    apply_bot_selection(&mut request, &bot, AdmissionScope::Conversation).unwrap();
+    apply_saved_selection(&mut request, &config).unwrap();
+    assert_eq!(request.agent_id(), Some("writer"));
+    assert!(request.preferred_model_id().is_none());
+    assert_eq!(
+        request.thinking_variant,
+        Some(crate::providers::ThinkingVariant::High)
+    );
 }

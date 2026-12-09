@@ -8,118 +8,97 @@ use std::{
 #[test]
 fn inventory_has_distinct_titles_slugs_and_groups() {
     let tabs: Vec<_> = SettingsTab::all().collect();
-    assert_eq!(tabs.len(), 27);
-    assert_eq!(
-        tabs.iter()
-            .map(|t| t.title())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        27
-    );
-    assert_eq!(
-        tabs.iter()
-            .map(|t| t.slug())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        27
-    );
+    assert_eq!(tabs.len(), 31);
+    let titles: std::collections::BTreeSet<_> = tabs.iter().map(|t| t.title()).collect();
+    assert_eq!(titles.len(), 31);
+    let slugs: std::collections::BTreeSet<_> = tabs.iter().map(|t| t.slug()).collect();
+    assert_eq!(slugs.len(), 31);
     assert_eq!(
         GROUPS.iter().map(|g| g.title).collect::<Vec<_>>(),
-        [
-            "You",
-            "AI & usage",
-            "Tools & integrations",
-            "Machine & security",
-            "Data & maintenance"
-        ]
+        ["App", "AI", "Tools", "Machine", "Data & updates"]
     );
     assert_eq!(
         GROUPS
             .iter()
             .map(|g| g.destinations.len())
             .collect::<Vec<_>>(),
-        [4, 7, 8, 4, 4]
+        [4, 10, 7, 3, 3]
     );
     assert_eq!(
-        tabs.iter().map(|t| t.title()).collect::<Vec<_>>(),
+        tabs.iter()
+            .filter(|t| t.listed())
+            .map(|t| t.title())
+            .collect::<Vec<_>>(),
         [
             "General",
             "Appearance",
             "Notifications",
-            "Keyboard shortcuts",
-            "Quota & usage",
-            "Providers & accounts",
-            "Pools & models",
+            "Shortcuts",
+            "Providers",
+            "Models",
             "Model overrides",
+            "Model serving",
             "Agents",
-            "Context & memory",
+            "Bots",
+            "Prompts",
+            "Memory",
             "Media & voice",
+            "Usage",
             "Tools & permissions",
-            "Editor & terminal",
-            "Browser",
             "Extensions & MCP",
             "Skills",
             "Connectors",
             "Hooks",
-            "Schedules",
-            "Connected machines",
-            "Access & devices",
+            "Editor & terminal",
+            "Browser",
+            "Machines",
+            "Projects",
             "Secrets",
-            "Network & proxies",
-            "Storage & data",
+            "Storage",
             "Import & export",
-            "Diagnostics",
-            "About & updates",
+            "About",
         ]
     );
+    // Folded sections keep their links but sit on another page.
+    for tab in [
+        SettingsTab::Devices,
+        SettingsTab::NetworkProxies,
+        SettingsTab::Diagnostics,
+        SettingsTab::Schedules,
+    ] {
+        assert!(!tab.listed(), "{tab:?}");
+    }
 }
-fn nav_fixture((query, _platform): (String, AppPlatform)) -> Element {
-    rsx! { SettingsNavList { query, selected: Some(SettingsTab::Providers), on_select: |_| {} } }
+fn nav_fixture(query: String) -> Element {
+    rsx! { crate::components::mobile::settings::PhoneSettingsNav { query, on_select: |_| {} } }
 }
-fn render_nav(query: &str, platform: AppPlatform) -> String {
-    let mut dom = VirtualDom::new_with_props(nav_fixture, (query.to_owned(), platform));
+fn render_nav(query: &str) -> String {
+    let mut dom = VirtualDom::new_with_props(nav_fixture, query.to_owned());
     dom.rebuild_in_place();
     dioxus::ssr::render(&dom)
-}
-#[test]
-fn ssr_inventory_has_every_destination_once_without_logout() {
-    for platform in [AppPlatform::Web, AppPlatform::Desktop, AppPlatform::Mobile] {
-        let html = render_nav("", platform);
-        for tab in SettingsTab::all() {
-            assert_eq!(
-                html.matches(&format!("id=\"settings-destination-{}\"", tab.slug()))
-                    .count(),
-                1,
-                "{html}"
-            );
-        }
-        assert_eq!(html.matches("aria-current=\"page\"").count(), 1);
-        assert!(html.contains(">Skills<") && !html.contains("Log out"));
-        assert!(!html.contains("Dashboard") && !html.contains("Connections</span>"));
-    }
 }
 #[test]
 fn search_indexes_control_terms_all_words_and_real_destinations() {
     for (query, tab) in [
         ("quiet HOURS", SettingsTab::Notifications),
         ("expiry consumer", SettingsTab::Secrets),
-        ("alias routing", SettingsTab::PoolsModels),
+        ("pool failover", SettingsTab::PoolsModels),
         ("discord bot", SettingsTab::Connectors),
         ("filter timeout", SettingsTab::Hooks),
         ("first token", SettingsTab::QuotaUsage),
         ("custom instructions", SettingsTab::Agents),
         ("retention cleanup", SettingsTab::Storage),
     ] {
-        let html = render_nav(query, AppPlatform::Desktop);
+        let html = render_nav(query);
         assert!(
-            html.contains(&format!("id=\"settings-destination-{}\"", tab.slug())),
+            html.contains(&format!("id=\"phone-settings-destination-{}\"", tab.slug())),
             "{query}: {html}"
         );
         assert!(catalog::matches(query, tab.metadata()));
     }
-    let html = render_nav("unmatched-📄", AppPlatform::Mobile);
-    assert!(html.contains("No settings match"));
-    assert!(!html.contains("settings-release-nav-row"));
+    let html = render_nav("unmatched-📄");
+    assert!(html.contains("No settings found"));
+    assert!(!html.contains("phone-settings-link"));
     assert!(crate::features::settings_controls::settings_match(
         "日本語",
         "日本語 設定"
@@ -148,10 +127,39 @@ fn phone_sections_parse_their_slugs_and_old_names_are_gone() {
     assert!(unknown.unknown_route && unknown.visited.is_empty());
 }
 #[test]
-fn desktop_catalog_has_twenty_three_pages_in_four_groups_and_data() {
+fn desktop_catalog_has_twenty_four_pages_in_four_groups_and_data() {
     use catalog::{DesktopPage, DESKTOP_GROUPS};
     let pages: Vec<_> = DesktopPage::all().collect();
-    assert_eq!(pages.len(), 23);
+    assert_eq!(pages.len(), 24);
+    assert_eq!(
+        pages.iter().map(|p| p.title()).collect::<Vec<_>>(),
+        [
+            "General",
+            "Chat",
+            "Appearance",
+            "Notifications",
+            "Shortcuts",
+            "Providers",
+            "Models",
+            "Agents",
+            "Bots",
+            "Prompts",
+            "Memory",
+            "Media & voice",
+            "Usage",
+            "Tools & permissions",
+            "Extensions & MCP",
+            "Skills",
+            "Connectors",
+            "Hooks",
+            "Editor & terminal",
+            "Browser",
+            "Machines",
+            "Projects",
+            "Secrets",
+            "Data & updates",
+        ]
+    );
     assert_eq!(
         DESKTOP_GROUPS.iter().map(|g| g.label).collect::<Vec<_>>(),
         ["App", "AI", "Tools", "Machine", "Data & updates"]
@@ -168,19 +176,20 @@ fn desktop_catalog_has_twenty_three_pages_in_four_groups_and_data() {
             "models",
             "agents",
             "bots",
+            "prompts",
             "memory",
             "media",
             "usage",
             "tools",
             "extensions",
             "skills",
+            "connectors",
             "hooks",
             "editor-terminal",
             "browser",
             "machines",
             "projects",
             "secrets",
-            "network",
             "data",
         ]
     );
@@ -199,6 +208,28 @@ fn desktop_catalog_has_twenty_three_pages_in_four_groups_and_data() {
     assert_eq!(DesktopPage::parse(""), Some(DesktopPage::General));
     assert_eq!(DesktopPage::parse("quota-usage"), Some(DesktopPage::Usage));
     assert_eq!(DesktopPage::parse("schedules"), None);
+    // Network & proxies moved under Machines; there is no Network page.
+    assert_eq!(DesktopPage::parse("network"), None);
+    assert_eq!(
+        DesktopPage::parse("network-proxies"),
+        Some(DesktopPage::Machines)
+    );
+    assert_eq!(
+        DesktopPage::parse("connectors"),
+        Some(DesktopPage::Connectors)
+    );
+    // Bots, Projects and Model serving are phone sections too.
+    assert_eq!(SettingsTab::parse("bots"), Some(SettingsTab::Bots));
+    assert_eq!(SettingsTab::parse("projects"), Some(SettingsTab::Projects));
+    assert_eq!(DesktopPage::parse("serving"), Some(DesktopPage::Models));
+    assert_eq!(
+        DesktopPage::holding(SettingsTab::Bots),
+        Some(DesktopPage::Bots)
+    );
+    assert_eq!(
+        DesktopPage::holding(SettingsTab::Projects),
+        Some(DesktopPage::Projects)
+    );
     assert_eq!(DesktopPage::parse("interface"), None);
 }
 #[test]
@@ -207,7 +238,12 @@ fn desktop_search_finds_rows_by_the_title_shown() {
     for (query, title, page) in [
         ("your name", "Your name", DesktopPage::General),
         ("Send with", "Send with", DesktopPage::Chat),
-        ("composer motion", "Composer motion", DesktopPage::Chat),
+        ("thinking", "Show thinking", DesktopPage::Chat),
+        ("proxy", "Network & proxies", DesktopPage::Machines),
+        ("auto-review", "New chats start with", DesktopPage::General),
+        ("serve to other", "Serve to other apps", DesktopPage::Models),
+        ("api keys", "API keys", DesktopPage::Models),
+        ("new prompt", "New prompt", DesktopPage::Prompts),
     ] {
         let hits = row_hits(query);
         assert!(
@@ -217,6 +253,40 @@ fn desktop_search_finds_rows_by_the_title_shown() {
         );
     }
     assert!(row_hits("").is_empty() && row_hits("zz-no-such-row").is_empty());
+    // The model rule page's fields are searchable again.
+    for title in [
+        "Model prompts",
+        "Context limit",
+        "Summary model",
+        "Summary prompt",
+    ] {
+        assert!(
+            catalog::DESKTOP_ROWS
+                .iter()
+                .any(|row| row.title == title && row.page == catalog::DesktopPage::Models),
+            "{title}"
+        );
+    }
+    // Dropped rows (decisions 4 and 7) are gone from search.
+    for gone in [
+        "Accent color",
+        "Diff colors",
+        "Composer motion",
+        "Copy buttons",
+        "Developer mode",
+        "Filters",
+        "Use the microphone",
+        // No page shows these.
+        "Language tools",
+        "Cost by type",
+        "Run tests before git push",
+        "New bot",
+    ] {
+        assert!(
+            !catalog::DESKTOP_ROWS.iter().any(|row| row.title == gone),
+            "{gone}"
+        );
+    }
 }
 #[test]
 fn wide_routes_open_a_pool_as_its_own_page() {
@@ -257,6 +327,26 @@ fn wide_routes_open_a_provider_account_as_its_own_page() {
         }
         _ => panic!("/settings/providers/account-3 did not parse as a provider page"),
     }
+}
+
+#[test]
+fn phone_routes_open_bots_and_projects_items_and_back_closes_them() {
+    let mut nav = Navigation::new("", false);
+    nav.route("bots", true, true, Some("kanto".into()));
+    assert_eq!(nav.selected, SettingsTab::Bots);
+    assert_eq!(nav.item.as_deref(), Some("kanto"));
+    nav.route("bots", true, true, None);
+    assert_eq!(nav.item, None);
+    nav.route("projects", true, true, Some("dir-1".into()));
+    assert_eq!(nav.selected, SettingsTab::Projects);
+    assert_eq!(nav.item.as_deref(), Some("dir-1"));
+    // Sections that open no items on the phone drop the item.
+    nav.route("agents", true, true, Some("helper".into()));
+    assert_eq!(nav.selected, SettingsTab::Agents);
+    assert_eq!(nav.item, None);
+    nav.route("projects", true, true, Some("dir-1".into()));
+    nav.select(SettingsTab::Secrets);
+    assert_eq!(nav.item, None);
 }
 
 #[test]
@@ -319,49 +409,6 @@ fn scopes_distinguish_device_machine_and_project_without_platform_routing_change
         SettingsScope::Machine
     );
     assert_eq!(SettingsTab::Hooks.metadata().scope, SettingsScope::Project);
-    assert_eq!(SettingsScope::Device.label(AppPlatform::Web), "Kanto app");
-    assert_eq!(
-        SettingsScope::Device.label(AppPlatform::Mobile),
-        "Kanto app"
-    );
-}
-
-#[test]
-fn ssr_scope_header_names_only_the_actual_device_machine_or_project() {
-    fn scene(scope: SettingsScope) -> Element {
-        let app = use_signal(|| {
-            let mut state = AppState::default();
-            state.machine_name = "Remote Alpha".into();
-            state.projects.selected_id = Some("project-a".into());
-            state
-                .projects
-                .registered
-                .push(kanto_contracts::projects::ProjectDirectory {
-                    id: "project-a".into(),
-                    label: "Project 日本語".into(),
-                    path: "/not-read".into(),
-                    record_id: None,
-                });
-            state
-        });
-        rsx! { ScopeLabel { app, scope, platform: AppPlatform::Web } }
-    }
-    let render = |scope| {
-        let mut dom = VirtualDom::new_with_props(scene, scope);
-        dom.rebuild_in_place();
-        dioxus::ssr::render(&dom)
-    };
-    let device = render(SettingsScope::Device);
-    assert!(
-        device.contains("Kanto app")
-            && !device.contains("Remote Alpha")
-            && !device.contains("/not-read")
-    );
-    let machine = render(SettingsScope::Machine);
-    assert_eq!(machine.matches("Remote Alpha").count(), 1);
-    assert!(machine.contains("Not authenticated"));
-    let project = render(SettingsScope::Project);
-    assert!(project.contains("Project 日本語") && !project.contains("/not-read"));
 }
 
 #[derive(Clone)]
@@ -407,7 +454,10 @@ fn retained_fixture(control: Rc<RefCell<Option<Fixture>>>) -> Element {
         });
         app.chat.input = "原文\r\n🙂e\u{301}\n\r\n".into();
         app.chat.draft_activity.composition(true);
-        app.preferences.custom_instructions = "\r\nKeep  spaces  日本語\n".into();
+        app.preferences.prompts.set_personal_text(
+            kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+            "\r\nKeep  spaces  日本語\n".into(),
+        );
         app
     });
     use_hook(move || {
@@ -436,7 +486,7 @@ fn retained_fixture(control: Rc<RefCell<Option<Fixture>>>) -> Element {
     });
     let nav = navigation.read().clone();
     rsx! {
-        SettingsNavList { query: query(), selected: Some(nav.selected), on_select: |_| {} }
+        crate::components::mobile::settings::PhoneSettingsNav { query: query(), on_select: |_| {} }
         for tab in SettingsTab::all().filter(|t| nav.visited.contains(t)) {
         RetainedPanel { key: "{tab.slug()}", tab, app, compact: compact(), active: nav.panel_active(tab, active(), compact()), visible: !nav.unknown_route && tab == nav.selected, on_navigate: |_| {} }
     } }
@@ -479,9 +529,14 @@ fn mounted_feature_and_exact_unsaved_bytes_survive_search_route_compact_and_clos
             .app
             .peek()
             .preferences
-            .custom_instructions
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
             .as_bytes(),
-        before.preferences.custom_instructions.as_bytes()
+        before
+            .preferences
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
+            .as_bytes()
     );
     let html = dioxus::ssr::render(&dom);
     assert_eq!(
@@ -534,19 +589,48 @@ fn scope_change_retains_and_isolates_old_form_without_automatic_remount() {
 }
 
 #[test]
-fn missing_feature_assembly_is_truthful_not_fake_connected_success_or_zero() {
-    fn scene() -> Element {
-        let app = use_signal(AppState::default);
+fn default_assembly_keeps_bots_inert_without_an_authenticated_machine() {
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    enum FixtureRoute {
+        #[route("/")]
+        BotsFixture {},
+    }
+
+    #[component]
+    fn BotsFixture() -> Element {
+        let app = use_context::<Signal<AppState>>();
         rsx! { RetainedPanel { tab: SettingsTab::Connectors, app, compact: false, active: true, visible: true, on_navigate: |_| {} } }
     }
-    let mut dom = VirtualDom::new(scene);
+
+    fn scene(probe: Rc<Cell<Option<Signal<AppState>>>>) -> Element {
+        let app = use_signal(AppState::default);
+        use_context_provider(|| app);
+        probe.set(Some(app));
+        rsx! { Router::<FixtureRoute> {} }
+    }
+
+    let probe = Rc::new(Cell::new(None));
+    let mut dom = VirtualDom::new_with_props(scene, probe.clone());
     dom.rebuild_in_place();
+    for _ in 0..16 {
+        dom.render_immediate_to_vec();
+    }
+    let app = probe.get().unwrap();
+    assert!(!app.peek().bots.loaded && !app.peek().bots.loading);
     let html = dioxus::ssr::render(&dom);
+    // Bot defaults live on their own Bots page now; Connectors lists every
+    // bot's integrations and ends in its add row, as the mock.
+    assert!(html.contains("Add integration"), "{html}");
+    let body = html
+        .split("class=\"settings-release-body\"")
+        .nth(1)
+        .unwrap();
+    let (attributes, content) = body.split_once('>').unwrap();
     assert!(
-        html.contains("Unavailable")
-            && html.contains("Connector settings")
-            && html.contains("available here")
+        attributes.contains("hidden") && attributes.contains("inert"),
+        "{html}"
     );
+    assert!(content.contains("Add integration"));
     assert!(
         !html.contains("Connected</") && !html.contains("Success") && !html.contains("0 requests")
     );

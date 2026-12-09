@@ -138,7 +138,7 @@ fn Editor(
         draft.clone(),
         &snapshot,
     );
-    // Older WebViews ignore field-sizing. Keep recovered explicit lines visible
+    // Older browsers ignore field-sizing. Keep recovered explicit lines visible
     // there too; the existing maximum height bounds longer drafts.
     let rows = value.split('\n').take(8).count();
     let visible = authorized;
@@ -239,6 +239,7 @@ fn Editor(
                 spellcheck: "false",
                 id, "data-message-editor-owner": owner.to_string(),
                 class, placeholder, rows: rows.to_string(), aria_label: "Message Kanto Bot", value, readonly: sending,
+                "data-focus-region": "true", "data-focus-main": "true", "data-focus-span": ".kanto-workbench-conversation",
                 aria_controls: controls,
                 aria_activedescendant: selected,
                 tabindex: if enabled { "0" } else { "-1" },

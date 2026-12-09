@@ -3,17 +3,27 @@ mod output;
 use super::CommandResult;
 use crate::resources::{OwnedWork, RuntimeHandles};
 use crate::storage::db::{queries::background_jobs as queries, Database};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use kanto_contracts::tools::project::{BackgroundJob, CommandStatus, JobOutput, RunCommand};
+use output::LogDirectory;
 pub(crate) use output::Output;
 use std::{
     collections::HashMap,
+    fs::File,
     future::Future,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
+
+const STOP_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Jobs {
@@ -34,15 +44,44 @@ impl Jobs {
         })
     }
 }
-struct ActiveJob {
-    output: Arc<Output>,
+pub(super) struct ActiveJob {
+    pub(super) output: Arc<Output>,
     stop: watch::Sender<bool>,
     finished: watch::Sender<bool>,
+    process_settled: AtomicBool,
+}
+impl ActiveJob {
+    pub(super) fn confirm_process_settled(&self) {
+        self.process_settled.store(true, Ordering::Release);
+    }
+
+    async fn wait_until_finished(&self, stop_deadline: Option<Instant>) -> Result<()> {
+        let mut finished = self.finished.subscribe();
+        let wait = finished.wait_for(|finished| *finished);
+        if let Some(deadline) = stop_deadline {
+            match tokio::time::timeout_at(deadline, wait).await {
+                Ok(result) => {
+                    result?;
+                }
+                Err(_) if self.process_settled.load(Ordering::Acquire) => {
+                    anyhow::bail!("The command stopped, but its result could not yet be saved.");
+                }
+                Err(_) => {
+                    anyhow::bail!(
+                        "Command cleanup is not yet confirmed. Check again before retrying."
+                    );
+                }
+            }
+        } else {
+            wait.await?;
+        }
+        Ok(())
+    }
 }
 
-tokio::task_local! { static OUTPUT: Arc<Output>; }
-pub(super) fn current_output() -> Option<Arc<Output>> {
-    OUTPUT.try_with(Arc::clone).ok()
+tokio::task_local! { static ACTIVE_JOB: Arc<ActiveJob>; }
+pub(super) fn current_job() -> Option<Arc<ActiveJob>> {
+    ACTIVE_JOB.try_with(Arc::clone).ok()
 }
 
 pub(crate) async fn start<F, Fut>(
@@ -58,16 +97,9 @@ where
     F: FnOnce(watch::Receiver<bool>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<CommandResult>> + Send + 'static,
 {
-    ensure!(
-        !handles.lifecycle.is_stopping(),
-        "Runtime stopped; no new command started."
-    );
-    let id = format!("job-{:032x}", rand::random::<u128>());
-    let directory = handles.jobs.data_dir()?.join("background-jobs");
-    tokio::fs::create_dir_all(&directory).await?;
-    let path = directory.join(format!("{id}.log"));
+    let (database, handles) = (database.clone(), handles.clone());
     let job = BackgroundJob {
-        id: id.clone(),
+        id: format!("job-{:032x}", rand::random::<u128>()),
         chat_id: chat,
         started_by_run_id: run.into(),
         command: command.command.clone(),
@@ -78,93 +110,229 @@ where
         started_at: i64::try_from(crate::storage::unix_timestamp()?)?,
         ended_at: None,
     };
-    let output = Output::create(database.clone(), job.clone(), path.clone()).await?;
-    if let Err(error) = queries::insert(database, &job, &path.to_string_lossy(), principal).await {
-        let _ = tokio::fs::remove_file(path).await;
-        return Err(error);
-    }
+    let principal = principal.to_owned();
+    let lifecycle = handles.lifecycle.clone();
+    let clocks = crate::codemode::script_deadlines();
+    let (started, reply) = oneshot::channel();
+    lifecycle
+        .spawn(
+            OwnedWork::Effect,
+            None,
+            start_owned(database, handles, job, principal, clocks, execute, started),
+        )
+        .context("Runtime stopped; no new command started.")?;
+    reply
+        .await
+        .context("Background command owner stopped before confirming admission.")?
+}
+
+async fn insert_job(
+    database: Database,
+    handles: RuntimeHandles,
+    job: BackgroundJob,
+    principal: String,
+    clocks: &[crate::codemode::Deadline],
+) -> Result<Arc<ActiveJob>> {
+    ensure!(
+        !handles.lifecycle.is_stopping(),
+        "Runtime stopped; no new command started."
+    );
+    let id = job.id.clone();
+    let directory = LogDirectory::create(&handles.jobs.data_dir()?)?;
+    let output = Output::create(database.clone(), job.clone(), directory)?;
     let active = Arc::new(ActiveJob {
-        output: output.clone(),
+        output,
         stop: watch::channel(false).0,
         finished: watch::channel(false).0,
+        process_settled: Default::default(),
     });
-    handles
-        .jobs
-        .running
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Command registry unavailable"))?
-        .insert(id.clone(), active.clone());
-    let task_database = database.clone();
-    let log_path = path;
-    let jobs = handles.jobs.clone();
-    let owned_id = id.clone();
-    let task = handles.lifecycle.spawn(OwnedWork::Effect, None, async move {
-        let database = task_database;
-        let command = OUTPUT.scope(output.clone(), execute(active.stop.subscribe()));
-        tokio::pin!(command);
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
-        tick.tick().await;
-        let result = loop {
-            tokio::select! {
-                result = &mut command => break result,
-                _ = tick.tick() => {
-                    // Deleting the chat removes the job row; stop its process tree then.
-                    if !queries::exists(&database, job.chat_id, &owned_id).await.unwrap_or(true) { active.stop.send_replace(true); }
-                    if let Err(error) = output.report_lines(false).await { tracing::warn!(%error, "Command output report failed"); }
-                }
-            }
-        };
-        let (status, code) = match &result {
-            Ok(report) => (match report.outcome.status {
-                CommandStatus::Exited => "exited", CommandStatus::TimedOut => "timed_out",
-                CommandStatus::Cancelled => "stopped", _ => "interrupted",
-            }, report.outcome.exit_code.or_else(|| report.outcome.signal.map(|signal| 128 + signal))),
-            Err(_) => ("interrupted", None),
-        };
-        if let Err(error) = &result { let _ = output.append(format!("\nCommand failed: {error:#}\n").as_bytes()).await; }
-        let tail = output.tail().await.unwrap_or_else(|error| format!("Output unavailable: {error}"));
-        let report = end_report(&job, status, code, &tail);
-        let mut delay = Duration::from_millis(100);
-        loop {
-            if matches!(queries::exists(&database, job.chat_id, &owned_id).await, Ok(false)) {
-                break;
-            }
-            let saved = async {
-                output.report_lines(true).await?;
-                queries::finish(&database, &owned_id, status, code, &report).await
-            }.await;
-            match saved {
-                Ok(()) => break,
-                Err(error) => tracing::warn!(job=%owned_id, %error, "Could not save background command exit; retrying"),
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(5));
+    match handles.jobs.running.lock() {
+        Ok(mut running) => {
+            running.insert(id.clone(), active.clone());
         }
-        if matches!(queries::exists(&database, job.chat_id, &owned_id).await, Ok(false)) {
-            let _ = tokio::fs::remove_file(&log_path).await;
+        Err(_) => {
+            let _ = active.output.directory.remove(&id);
+            anyhow::bail!("Command registry unavailable");
         }
-        active.finished.send_replace(true);
-        output.changed.notify_waiters();
-        if let Ok(mut running) = jobs.running.lock() { running.remove(&owned_id); }
-    });
-    if task.is_none() {
-        handles
-            .jobs
-            .running
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Command registry unavailable"))?
-            .remove(&id);
-        queries::finish(
-            database,
-            &id,
+    }
+    let admission = async {
+        let mut tx = database.write_transaction().await?;
+        queries::insert_in(&mut tx, &job, &principal).await?;
+        ensure!(
+            !clocks.iter().any(|clock| clock.expired()),
+            "Script stopped; no new background command started."
+        );
+        tx.commit().await
+    }
+    .await;
+    if let Err(error) = admission {
+        if let Ok(mut running) = handles.jobs.running.lock() {
+            running.remove(&id);
+        }
+        let _ = active.output.directory.remove(&id);
+        return Err(error);
+    }
+    Ok(active)
+}
+
+async fn start_owned<F, Fut>(
+    database: Database,
+    handles: RuntimeHandles,
+    job: BackgroundJob,
+    principal: String,
+    clocks: Vec<crate::codemode::Deadline>,
+    execute: F,
+    started: oneshot::Sender<Result<String>>,
+) where
+    F: FnOnce(watch::Receiver<bool>) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<CommandResult>> + Send + 'static,
+{
+    // A caller abort drops only the reply receiver. Give log creation and
+    // insertion to a blocking effect so forced teardown cannot split them.
+    let inserted = async {
+        let executor = tokio::runtime::Handle::current();
+        let (database, handles, job) = (database.clone(), handles.clone(), job.clone());
+        let lifecycle = handles.lifecycle.clone();
+        let clocks = clocks.clone();
+        lifecycle
+            .spawn_blocking_effect(None, move || {
+                executor.block_on(insert_job(database, handles, job, principal, &clocks))
+            })
+            .context("Runtime stopped; no new command started.")?
+            .await?
+    }
+    .await;
+    let active = match inserted {
+        Ok(active) => active,
+        Err(error) => {
+            let _ = started.send(Err(error));
+            return;
+        }
+    };
+    if handles.lifecycle.is_stopping() || clocks.iter().any(|clock| clock.expired()) {
+        // No command was launched. Retry publication on this async owner, not
+        // the blocking worker. Final teardown can leave the row for recovery.
+        active.confirm_process_settled();
+        drop(execute);
+        let _ = started.send(Err(anyhow::anyhow!(
+            "Runtime or script stopped; no new command started."
+        )));
+        finish_job(
+            &database,
+            &handles.jobs,
+            &active,
+            &job,
             "interrupted",
             None,
-            "Background command interrupted by runtime shutdown before spawn.",
+            "Background command interrupted before spawn.",
         )
-        .await?;
-        anyhow::bail!("Runtime stopped; no new command started.");
+        .await;
+        return;
     }
-    Ok(id)
+    let _ = started.send(Ok(job.id.clone()));
+    let output = &active.output;
+    let command = ACTIVE_JOB.scope(active.clone(), execute(active.stop.subscribe()));
+    tokio::pin!(command);
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+    let result = loop {
+        tokio::select! {
+            result = &mut command => break result,
+            _ = tick.tick() => {
+                // Deleting the chat removes the job row; stop its process tree then.
+                if !queries::exists(&database, job.chat_id, &job.id).await.unwrap_or(true) {
+                    active.stop.send_replace(true);
+                }
+                if let Err(error) = output.report_lines(false).await {
+                    tracing::warn!(%error, "Command output report failed");
+                }
+            }
+        }
+    };
+    if result
+        .as_ref()
+        .is_ok_and(|report| report.outcome.cleanup_confirmed)
+    {
+        active.confirm_process_settled();
+    }
+    let (status, code) = match &result {
+        Ok(report) => (
+            match report.outcome.status {
+                CommandStatus::Exited => "exited",
+                CommandStatus::TimedOut => "timed_out",
+                CommandStatus::Cancelled => "stopped",
+                _ => "interrupted",
+            },
+            report
+                .outcome
+                .exit_code
+                .or_else(|| report.outcome.signal.map(|signal| 128 + signal)),
+        ),
+        Err(_) => ("interrupted", None),
+    };
+    if let Err(error) = &result {
+        let message = format!("\nCommand failed: {error:#}\n");
+        let previews = message
+            .lines()
+            .map(|line| line.chars().take(1024).collect())
+            .collect();
+        let _ = output.append(message.as_bytes(), previews).await;
+    }
+    let tail = output
+        .tail()
+        .await
+        .unwrap_or_else(|error| format!("Output unavailable: {error}"));
+    let report = end_report(&job, status, code, &tail);
+    finish_job(
+        &database,
+        &handles.jobs,
+        &active,
+        &job,
+        status,
+        code,
+        &report,
+    )
+    .await;
+}
+
+async fn finish_job(
+    database: &Database,
+    jobs: &Jobs,
+    active: &ActiveJob,
+    job: &BackgroundJob,
+    status: &str,
+    code: Option<i32>,
+    report: &str,
+) {
+    let id = &job.id;
+    let output = &active.output;
+    let mut delay = Duration::from_millis(100);
+    loop {
+        if matches!(queries::exists(database, job.chat_id, id).await, Ok(false)) {
+            break;
+        }
+        let saved = async {
+            output.report_lines(true).await?;
+            queries::finish(database, id, status, code, report).await
+        }
+        .await;
+        match saved {
+            Ok(()) => break,
+            Err(error) => {
+                tracing::warn!(job = %id, %error, "Could not save background command exit; retrying")
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(5));
+    }
+    if matches!(queries::exists(database, job.chat_id, id).await, Ok(false)) {
+        let _ = output.directory.remove(id);
+    }
+    active.finished.send_replace(true);
+    output.changed.notify_waiters();
+    if let Ok(mut running) = jobs.running.lock() {
+        running.remove(id);
+    }
 }
 
 fn end_report(job: &BackgroundJob, status: &str, code: Option<i32>, output: &str) -> String {
@@ -178,18 +346,33 @@ fn end_report(job: &BackgroundJob, status: &str, code: Option<i32>, output: &str
     )
 }
 
+fn startup_log_directory(data_dir: &Path) -> Option<LogDirectory> {
+    match LogDirectory::open(data_dir) {
+        Ok(directory) => Some(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            tracing::warn!(%error, "Skipping unavailable background command logs at startup");
+            None
+        }
+    }
+}
+
 /// Called once before startup admits work. Processes are never silently restarted.
-pub async fn recover(database: &Database) -> Result<()> {
-    for stored in queries::running(database).await? {
-        let tail = output::tail_file(Path::new(&stored.output_path))
-            .await
-            .unwrap_or_default();
+pub async fn recover(database: &Database, data_dir: &Path) -> Result<()> {
+    let directory = startup_log_directory(data_dir);
+    for job in queries::running(database).await? {
+        let tail = match &directory {
+            Some(directory) => output::tail_file(directory, &job.id)
+                .await
+                .unwrap_or_default(),
+            None => String::new(),
+        };
         queries::finish(
             database,
-            &stored.job.id,
+            &job.id,
             "interrupted",
             None,
-            &end_report(&stored.job, "interrupted", None, &tail),
+            &end_report(&job, "interrupted", None, &tail),
         )
         .await?;
     }
@@ -198,26 +381,25 @@ pub async fn recover(database: &Database) -> Result<()> {
 
 /// Startup only: remove logs whose chat/job rows were deleted before cleanup completed.
 pub async fn remove_orphan_logs(database: &Database, data_dir: &Path) -> Result<()> {
-    let retained: std::collections::HashSet<_> = queries::retained_output_paths(database)
-        .await?
-        .into_iter()
-        .collect();
-    let directory = data_dir.join("background-jobs");
-    let mut entries = match tokio::fs::read_dir(&directory).await {
-        Ok(entries) => entries,
+    let Some(directory) = startup_log_directory(data_dir) else {
+        return Ok(());
+    };
+    let retained = queries::retained_ids(database).await?.into_iter().collect();
+    directory.remove_orphans(&retained)
+}
+
+pub(crate) fn remove_logs(data_dir: &Path, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let directory = match LogDirectory::open(data_dir) {
+        Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("job-")
-            && name.ends_with(".log")
-            && !retained.contains(path.to_string_lossy().as_ref())
-            && entry.file_type().await?.is_file()
-        {
-            tokio::fs::remove_file(path).await?;
+    for id in ids {
+        if let Err(error) = directory.remove(id) {
+            tracing::warn!(%error, "Could not remove deleted chat's command log");
         }
     }
     Ok(())
@@ -227,23 +409,32 @@ pub async fn list(
     database: &Database,
     principal: &crate::identity::Principal,
     chat: i64,
+    before: Option<&str>,
 ) -> Result<Vec<BackgroundJob>> {
     authorize(database, principal, chat).await?;
-    queries::list(database, chat, principal.user_id()).await
+    queries::list(database, chat, principal.user_id(), before).await
 }
+
+#[derive(Debug)]
+pub struct JobForbidden;
+
+impl std::fmt::Display for JobForbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("You can't control this background command.")
+    }
+}
+
+impl std::error::Error for JobForbidden {}
 
 pub async fn authorize(
     database: &Database,
     principal: &crate::identity::Principal,
     chat: i64,
 ) -> Result<()> {
-    ensure!(
-        principal.is_admin(),
-        "Background commands are not authorized."
-    );
+    ensure!(principal.is_admin(), JobForbidden);
     let mut tx = database.transaction().await?;
     ensure!(crate::storage::db::queries::conversations::runtime_selections::access_preference_authorized(&mut tx, chat, principal.user_id()).await?,
-        "Background commands are not authorized for this chat.");
+        JobForbidden);
     tx.rollback().await?;
     Ok(())
 }
@@ -259,30 +450,44 @@ pub async fn authorize_job(
     authorize(database, principal, chat).await?;
     ensure!(
         queries::owned(database, chat, principal.user_id(), id).await?,
-        "Background command not found for this principal in this chat."
+        JobForbidden
     );
     Ok(())
 }
 
 pub async fn stop(
+    resources: &crate::resources::RuntimeResources,
+    caller: &crate::identity::caller::AuthenticatedCaller,
+    chat: i64,
+    id: &str,
+) -> Result<JobOutput> {
+    use crate::identity::caller::CallerRefusal;
+    ensure!(caller.runtime_matches(resources), JobForbidden);
+    let database = &resources.store.database;
+    let principal = caller.principal();
+    let verify = async {
+        caller.verify().await.map_err(|error| {
+            if CallerRefusal::is_invalid(&error) {
+                JobForbidden.into()
+            } else {
+                error
+            }
+        })
+    };
+    let result = stop_in_chat(database, &resources.handles, principal, chat, id, verify).await?;
+    authorize_job(database, principal, chat, id).await?;
+    Ok(result)
+}
+
+pub(crate) async fn stop_in_chat(
     database: &Database,
     handles: &RuntimeHandles,
     principal: &crate::identity::Principal,
     chat: i64,
     id: &str,
+    verify: impl std::future::Future<Output = Result<()>>,
 ) -> Result<JobOutput> {
     authorize_job(database, principal, chat, id).await?;
-    let result = stop_in_chat(database, handles, chat, id).await?;
-    authorize_job(database, principal, chat, id).await?;
-    Ok(result)
-}
-pub(crate) async fn stop_in_chat(
-    database: &Database,
-    handles: &RuntimeHandles,
-    chat: i64,
-    id: &str,
-) -> Result<JobOutput> {
-    let stored = queries::get(database, chat, id).await?;
     let active = handles
         .jobs
         .running
@@ -290,11 +495,14 @@ pub(crate) async fn stop_in_chat(
         .map_err(|_| anyhow::anyhow!("Command registry unavailable"))?
         .get(id)
         .cloned();
+    verify.await?;
     if let Some(active) = active {
-        let mut finished = active.finished.subscribe();
         active.stop.send_replace(true);
-        finished.wait_for(|finished| *finished).await?;
+        active
+            .wait_until_finished(Some(Instant::now() + STOP_WAIT))
+            .await?;
     } else {
+        let stored = queries::get(database, chat, id).await?;
         ensure!(
             stored.job.status != "running",
             "Background command owner is unavailable; restart recovery must interrupt this job."
@@ -313,6 +521,7 @@ pub(crate) async fn settle_subtree(
 ) -> Result<()> {
     let jobs = queries::subtree_jobs(database, run).await?;
     // Signal every owned command before awaiting any one of them.
+    let deadline = stop.then(|| Instant::now() + STOP_WAIT);
     let mut waiting = Vec::new();
     for (id, chat) in jobs {
         let active = handles
@@ -322,26 +531,40 @@ pub(crate) async fn settle_subtree(
             .map_err(|_| anyhow::anyhow!("Command registry unavailable"))?
             .get(&id)
             .cloned();
-        if let Some(active) = active {
-            if stop {
+        if stop {
+            if let Some(active) = &active {
                 active.stop.send_replace(true);
             }
-            waiting.push((id, chat, Some(active.finished.subscribe())));
-        } else {
-            waiting.push((id, chat, None));
         }
+        waiting.push((id, chat, active));
     }
-    for (id, chat, finished) in waiting {
-        if let Some(mut finished) = finished {
-            finished.wait_for(|finished| *finished).await
-                .map_err(|_| anyhow::anyhow!("Background command {id} lost its owner before settlement; inspect without replay."))?;
+    for (id, chat, active) in waiting {
+        if let Some(active) = active {
+            active.wait_until_finished(deadline).await?;
         }
         let stored = queries::get(database, chat, &id).await?;
-        ensure!(stored.job.status != "running",
-            "Background command {id} settlement is unconfirmed; its actual owner or restart recovery must settle it.");
+        ensure!(
+            stored.job.status != "running",
+            "Background command {id} settlement is unconfirmed; its actual owner or restart recovery must settle it."
+        );
     }
     Ok(())
 }
+/// Read a bounded output chunk without consuming or controlling the job.
+pub async fn read_owned(
+    resources: &crate::resources::RuntimeResources,
+    principal: &crate::identity::Principal,
+    chat: i64,
+    id: &str,
+    offset: Option<i64>,
+) -> Result<JobOutput> {
+    let database = &resources.store.database;
+    authorize_job(database, principal, chat, id).await?;
+    let output = read(database, &resources.handles, chat, id, 1, offset).await?;
+    authorize_job(database, principal, chat, id).await?;
+    Ok(output)
+}
+
 pub(crate) async fn read(
     database: &Database,
     handles: &RuntimeHandles,
@@ -376,7 +599,14 @@ pub(crate) async fn read(
             None => None,
         };
         let stored = queries::get(database, chat, id).await?;
-        let (bytes, end) = output::read_file(&stored, offset).await?;
+        let directory;
+        let logs = if let Some(active) = &active {
+            &active.output.directory
+        } else {
+            directory = LogDirectory::open(&handles.jobs.data_dir()?)?;
+            &directory
+        };
+        let (bytes, end) = output::read_file(logs, &stored, offset).await?;
         if !bytes.is_empty()
             || stored.job.status != "running"
             || tokio::time::Instant::now() >= deadline

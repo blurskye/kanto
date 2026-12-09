@@ -1,5 +1,5 @@
 //! Bounded loopback OAuth callbacks; browser preconnections do not consume a login.
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -13,14 +13,12 @@ pub(super) async fn receive(
     let mut requests = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if requests.len() < 32 => {
                 let (stream, _) = accepted.map_err(|error| error.to_string())?;
-                if requests.len() < 32 {
-                    let state = state.to_owned();
-                    requests.spawn(async move {
-                        tokio::time::timeout(Duration::from_secs(10), answer(stream, &state, path)).await.ok().flatten()
-                    });
-                }
+                let state = state.to_owned();
+                requests.spawn(async move {
+                    tokio::time::timeout(Duration::from_secs(10), answer(stream, &state, path)).await.ok().flatten()
+                });
             }
             Some(finished) = requests.join_next() => {
                 if let Ok(Some(result)) = finished { return result; }
@@ -51,20 +49,31 @@ async fn answer(mut stream: TcpStream, state: &str, path: &str) -> Option<Result
         .split_whitespace()
         .next()?;
     let url = url::Url::parse(&format!("http://localhost{target}")).ok()?;
-    let query = url.query_pairs().collect::<HashMap<_, _>>();
-    let result =
-        if url.path() == path && query.get("state").map(|value| value.as_ref()) == Some(state) {
-            if query.contains_key("error") {
-                Some(Err("Provider authorization was rejected.".into()))
-            } else {
-                query
-                    .get("code")
-                    .filter(|code| !code.is_empty())
-                    .map(|code| Ok(code.to_string()))
+    let result = (|| {
+        if url.path() != path {
+            return None;
+        }
+        let mut received_state = None;
+        let mut result = None;
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "state" if received_state.is_none() => received_state = Some(value),
+                "code" if result.is_none() && !value.is_empty() => {
+                    result = Some(Ok(value.into_owned()));
+                }
+                "error" if result.is_none() && !value.is_empty() => {
+                    result = Some(Err("Provider authorization was rejected.".into()));
+                }
+                "state" | "code" | "error" => return None,
+                _ => {}
             }
+        }
+        if received_state.as_deref() == Some(state) {
+            result
         } else {
             None
-        };
+        }
+    })();
     let (status, body) = match &result {
         Some(Ok(_)) => (
             "200 OK",
@@ -115,6 +124,10 @@ mod tests {
                 path,
                 &format!("{path}?state=wrong&code=bad"),
                 &format!("{path}?state=expected"),
+                &format!("{path}?state=wrong&state=expected&code=bad"),
+                &format!("{path}?state=expected&code=bad&code=other"),
+                &format!("{path}?state=expected&code=bad&error=access_denied"),
+                &format!("{path}?state=expected&error="),
             ] {
                 let mut socket = TcpStream::connect(address).await.unwrap();
                 socket

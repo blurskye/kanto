@@ -1,8 +1,22 @@
 use super::*;
 
-fn render(mode: SidebarMode, dashboard: bool) -> String {
+fn render(mode: SidebarMode, dashboard: bool, offline: bool) -> String {
+    render_with(mode, dashboard, offline, vec![])
+}
+
+fn render_with(
+    mode: SidebarMode,
+    dashboard: bool,
+    offline: bool,
+    projects: Vec<SidebarItem>,
+) -> String {
     #[component]
-    fn Fixture(mode: SidebarMode, dashboard: bool) -> Element {
+    fn Fixture(
+        mode: SidebarMode,
+        dashboard: bool,
+        offline: bool,
+        projects: Vec<SidebarItem>,
+    ) -> Element {
         let app = use_signal(|| {
             let mut app = AppState::default();
             app.auth.username = Some("alice".into());
@@ -12,24 +26,36 @@ fn render(mode: SidebarMode, dashboard: bool) -> String {
             app
         });
         use_context_provider(|| app);
+        let error = use_signal(|| offline.then(|| "Couldn't refresh".to_owned()));
+        use_context_provider(|| crate::features::bootstrap::notice::RefreshStatus {
+            error,
+            retry: None,
+        });
         crate::components::shared::sidebar::provide_account();
-        let open = use_signal(|| false);
         rsx! { Sidebar {
             app,
-            active_modal: None, projects: vec![],
+            active_modal: None, projects,
             selected_chat: 0, selected_project: String::new(), on_new_chat: |_| {},
             on_load_chat: |_| {}, on_open_modal: |_| {},
-            dashboard: dashboard.then_some(open),
+            dashboard,
         } }
     }
-    let mut dom = VirtualDom::new_with_props(Fixture, FixtureProps { mode, dashboard });
+    let mut dom = VirtualDom::new_with_props(
+        Fixture,
+        FixtureProps {
+            mode,
+            dashboard,
+            offline,
+            projects,
+        },
+    );
     dom.rebuild_in_place();
     dioxus::ssr::render(&dom)
 }
 
 #[test]
 fn sidebar_rows_and_labels_match_the_design() {
-    let html = render(SidebarMode::Bots, true);
+    let html = render(SidebarMode::Bots, true, false);
     for absent in [
         "Skills",
         "Tasks",
@@ -38,24 +64,22 @@ fn sidebar_rows_and_labels_match_the_design() {
         "Account: ",
         "account-settings",
         "account-avatar",
-        "Search chat",
+        "Find a project",
+        "Recent chats",
     ] {
         assert!(!html.contains(absent), "unexpected sidebar piece: {absent}");
     }
     for label in [
-        "New chat",
-        "Search",
-        "Scheduled",
-        "New bot",
-        "No bots yet.",
-        "New project",
-        "Find a project",
+        ">New chat</span>",
+        ">Search chats</span>",
+        ">Scheduled</span>",
+        ">New bot</span>",
+        "No bots yet",
+        ">New project</span>",
     ] {
         assert!(html.contains(label), "missing: {label}");
     }
-    assert!(html.contains("aria-label=\"Create bot\""));
-    assert!(html.contains("aria-label=\"Create project\""));
-    assert!(html.contains("aria-label=\"Search projects\""));
+    assert!(!html.contains("aria-label=\"Search projects\""));
     // The switcher: three text tabs, the open one raised and focusable.
     assert!(html.contains("class=\"sidebar-segments\""));
     assert!(html.contains("sidebar-tab-indicator"));
@@ -71,10 +95,18 @@ fn sidebar_rows_and_labels_match_the_design() {
         bots.contains("aria-selected=\"true\"") && bots.contains("tabindex=\"0\""),
         "{bots}"
     );
-    // Footer: the machine row, Dashboard and Settings.
-    assert!(html.contains("aria-label=\"Machine: studio\""));
-    assert!(html.contains("aria-label=\"Dashboard\""));
-    assert!(html.contains("aria-label=\"Settings\""));
+    let footer = html.split_once("class=\"sidebar-footer\"").unwrap().1;
+    let machine = footer.find("aria-label=\"Machine: studio\"").unwrap();
+    let dashboard = footer.find("aria-label=\"Dashboard\"").unwrap();
+    let usage = footer.find("aria-label=\"Usage\"").unwrap();
+    let settings = footer.find("aria-label=\"Settings\"").unwrap();
+    assert!(machine < dashboard && dashboard < usage && usage < settings);
+    let machine_control = footer[machine..].split_once("</button>").unwrap().0;
+    assert!(machine_control.contains(">studio</span>"));
+    assert_eq!(machine_control.matches("<svg").count(), 2);
+    assert!(!machine_control.contains("sidebar-machine-offline"));
+    assert!(!footer[dashboard..usage].contains(">Dashboard<"));
+    assert!(footer[usage..settings].contains("M18 20V10M12 20V4M6 20v-6"));
     assert!(
         !html.contains("need you"),
         "the count stays hidden until the list loads"
@@ -89,17 +121,62 @@ fn sidebar_rows_and_labels_match_the_design() {
         .lines()
         .filter(|line| line.contains('{'))
         .all(|line| line.starts_with(".kanto-app[data-phone=false] .desktop-navigation")
-            || line.starts_with("@media (prefers-reduced-motion: reduce) { .kanto-app[data-phone=false] .desktop-navigation ")));
+            || line.starts_with("@keyframes sidebar-")
+            || line.starts_with("@keyframes project-row-")
+            || line.starts_with("@container (max-width: 210px) { .kanto-app[data-phone=false] .desktop-navigation ")));
+}
+
+#[test]
+fn projects_fold_in_place_with_one_add_button() {
+    let project = |id: usize, title: &str| SidebarItem {
+        id,
+        title: title.into(),
+        location: Some(format!("/work/{title}")),
+        directory_id: Some(format!("dir-{id}")),
+        made_by: None,
+    };
+    let html = render_with(
+        SidebarMode::Projects,
+        true,
+        false,
+        vec![project(1, "kanto"), project(2, "site"), project(3, "notes")],
+    );
+    // The first two start open; the rest start folded. There is no separate project page.
+    assert_eq!(html.matches("class=\"project-branch-heading\"").count(), 3);
+    let open = html
+        .split("<button")
+        .filter_map(|tag| tag.split('>').next())
+        .filter(|tag| {
+            tag.contains("class=\"project-branch-heading\"") && tag.contains("aria-expanded=true")
+        })
+        .count();
+    assert_eq!(open, 2);
+    assert!(html.contains("title=\"/work/notes\""));
+    assert!(html.contains("aria-label=\"New chat in kanto\""));
+    assert!(!html.contains("Edit project"));
+    assert!(!html.contains("sidebar-crumb"));
+    assert!(!html.contains("All projects"));
+    assert!(html.contains("class=\"new-project-row\""));
+}
+
+#[test]
+fn the_machine_switcher_keeps_its_name_and_shows_offline() {
+    let html = render(SidebarMode::Chats, true, true);
+    let (_, rest) = html
+        .split_once("aria-label=\"Machine: studio (offline)\"")
+        .unwrap();
+    let machine = rest.split_once("</button>").unwrap().0;
+    assert!(machine.contains("class=\"sidebar-machine-offline\""));
+    assert!(machine.contains(">studio</span>"));
 }
 
 #[test]
 fn inactive_sidebar_panels_are_inert() {
-    let html = render(SidebarMode::Chats, false);
+    let html = render(SidebarMode::Chats, false, false);
     let panel = |name: &str| {
         html.split('>')
             .find(|tag| tag.contains(&format!("id=\"sidebar-{name}\"")))
-            .unwrap_or_default()
-            .to_owned()
+            .unwrap_or_else(|| panic!("missing {name} panel"))
     };
     assert!(panel("Bots").contains("inert"));
     assert!(panel("Projects").contains("inert"));
@@ -118,24 +195,16 @@ fn the_dashboard_count_shows_only_when_something_needs_you() {
         count: 0,
     };
     assert_eq!(
-        footer::needs_count(None, 2),
+        footer::needs_count(None),
         None,
         "unknown until the list loads"
     );
-    assert_eq!(footer::needs_count(Some(&empty), 0), None);
+    assert_eq!(footer::needs_count(Some(&empty)), None);
     assert_eq!(
-        footer::needs_count(Some(&empty), 2),
-        Some(2),
-        "bot copies count"
-    );
-    assert_eq!(
-        footer::needs_count(
-            Some(&AttentionFeed {
-                rows: vec![],
-                count: 3
-            }),
-            1
-        ),
-        Some(4)
+        footer::needs_count(Some(&AttentionFeed {
+            rows: vec![],
+            count: 3,
+        }),),
+        Some(3)
     );
 }

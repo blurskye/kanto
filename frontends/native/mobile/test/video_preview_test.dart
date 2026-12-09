@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -7,8 +8,28 @@ import 'package:kanto/src/chat/video_preview.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/theme.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
+import 'support/pump_until.dart';
+
+class _VideoBridge extends FakeBridge {
+  bool holdFirstChunk = false;
+  final chunkReply = Completer<void>();
+  int chunkRequests = 0;
+
+  @override
+  Future<api.AttachmentChunk> savedFileChunk(
+    String machineId,
+    String directoryId,
+    String id,
+    BigInt offset,
+  ) async {
+    chunkRequests++;
+    if (holdFirstChunk && offset == BigInt.zero) await chunkReply.future;
+    return super.savedFileChunk(machineId, directoryId, id, offset);
+  }
+}
 
 void main() {
   setUpAll(loadPhoneFonts);
@@ -42,12 +63,12 @@ void main() {
                   builder: (_) => VideoPreview(
                     bridge: bridge,
                     machineId: 'm',
-                    chatId: 1,
                     file: api.AttachmentInfo(
                       id: 'video',
                       name: 'clip.mp4',
                       contentType: 'video/mp4',
                       size: BigInt.from(4),
+                      sizeLabel: '1 KB',
                     ),
                   ),
                 ),
@@ -63,58 +84,84 @@ void main() {
   }
 
   testWidgets(
-    'video downloads chunks, plays the complete file and removes it',
+    'video plays the complete file and cleans up even when playback is closed',
     (tester) async {
       final bridge = FakeBridge();
-      String? playedPath;
+      final paths = <String>[];
+      Completer<void>? playReply;
+      var closeCalls = 0;
+      var releases = 0;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (call) async {
             if (call.method == 'cacheDir') return cache.path;
             if (call.method == 'playVideo') {
-              playedPath = (call.arguments as Map)['path'] as String;
-              expect(await File(playedPath!).readAsBytes(), bridge.videoBytes);
+              final path = (call.arguments as Map)['path'] as String;
+              expect(File(path).readAsBytesSync(), bridge.videoBytes);
               expect((call.arguments as Map)['name'], 'clip.mp4');
+              paths.add(path);
+              await playReply?.future;
+            } else if (call.method == 'closeVideo') {
+              closeCalls++;
+              playReply!.complete();
+            } else if (call.method == 'releaseCacheDir') {
+              releases++;
             }
             return null;
           });
       await open(tester, bridge);
-      for (var i = 0; i < 30; i++) {
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 10)),
-        );
-        await tester.pump();
-      }
+      await pumpUntil(tester, () => releases == 1);
       await tester.pumpAndSettle();
       expect(bridge.videoOffsets, [BigInt.zero, BigInt.two]);
-      expect(playedPath, isNotNull);
-      expect(await tester.runAsync(() => File(playedPath!).exists()), isFalse);
+      expect(File(paths.single).existsSync(), isFalse);
       expect(find.text('Open video'), findsOneWidget);
+      expect(closeCalls, 0);
+
+      playReply = Completer<void>();
+      await tester.tap(find.text('Open video'));
+      await tester.pump();
+      await pumpUntil(tester, () => paths.length == 2);
+      expect(File(paths.last).existsSync(), isTrue);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(closeCalls, 1);
+      await pumpUntil(tester, () => releases == 2);
+      expect(cache.listSync(), isEmpty);
+      expect(File(paths.last).existsSync(), isFalse);
+      expect(find.text('Open video'), findsOneWidget);
+      expect(bridge.videoOffsets, [
+        BigInt.zero,
+        BigInt.two,
+        BigInt.zero,
+        BigInt.two,
+      ]);
     },
   );
 
   testWidgets('video failure shows one safe toast and can be retried', (
     tester,
   ) async {
-    final bridge = FakeBridge()..videoBytes = [1];
+    final bridge = _VideoBridge()..videoBytes = [1];
     var played = false;
+    var releases = 0;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
           if (call.method == 'cacheDir') return cache.path;
           if (call.method == 'playVideo') played = true;
+          if (call.method == 'releaseCacheDir') releases++;
           return null;
         });
     await open(tester, bridge);
-    for (var i = 0; i < 30; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await tester.pump();
-    }
+    final retry = find.widgetWithText(TextButton, 'Retry');
+    await pumpUntil(
+      tester,
+      () => retry.evaluate().isNotEmpty && releases == 1,
+    );
     await tester.pumpAndSettle();
-    const message = "Couldn't play the video. Try again.";
+    const message = "Couldn't play the video.";
     expect(find.text(message), findsOneWidget);
     expect(find.textContaining('download was incomplete'), findsNothing);
-    expect(find.text('Loading video…'), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(tester.widget<TextButton>(retry).onPressed, isNotNull);
     if (const bool.fromEnvironment('captureFeedback')) {
       await expectLater(
         find.byType(Overlay).first,
@@ -122,20 +169,33 @@ void main() {
       );
     }
     expect(played, isFalse);
-    expect(await tester.runAsync(() => cache.list().isEmpty), isTrue);
+    expect(cache.listSync(), isEmpty);
 
+    await dismissBanner(tester);
     bridge.videoBytes = [1, 2, 3, 4];
-    await tester.tap(find.text('Retry'));
+    await tester.tap(retry);
     await tester.pump();
     expect(find.text(message), findsNothing);
-    for (var i = 0; i < 30; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 10)),
-      );
-      await tester.pump();
-    }
+    await pumpUntil(tester, () => played && releases == 2);
     await tester.pumpAndSettle();
-    expect(played, isTrue);
+    expect(cache.listSync(), isEmpty);
     expect(find.text('Open video'), findsOneWidget);
+
+    bridge.holdFirstChunk = true;
+    played = false;
+    final before = bridge.chunkRequests;
+    await tester.tap(find.text('Open video'));
+    await tester.pump();
+    await pumpUntil(tester, () => bridge.chunkRequests > before);
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(cache.listSync(), isNotEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('Open video'), findsOneWidget);
+    bridge.chunkReply.complete();
+    await pumpUntil(tester, () => releases == 3);
+    expect(cache.listSync(), isEmpty);
+    expect(bridge.chunkRequests, before + 1);
+    expect(played, isFalse);
   });
 }

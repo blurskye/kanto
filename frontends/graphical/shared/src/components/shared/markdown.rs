@@ -1,6 +1,7 @@
 //! Parsed Markdown nodes, including owned links, rather than opaque focusable HTML.
 use crate::primitives::controls::{Anchor, Button, Div, Input};
 use dioxus::prelude::*;
+use kanto_frontend_shared::editor::link::{bare_links, EditorLink};
 use pulldown_cmark::{
     Alignment, CodeBlockKind, Event as MarkdownEvent, HeadingLevel, Options, Parser, Tag,
 };
@@ -18,6 +19,7 @@ struct Frame<'a> {
     tag: Tag<'a>,
     nodes: Vec<Element>,
     alt: String,
+    linked_images: Vec<Element>,
     header: bool,
     align: Alignment,
 }
@@ -31,6 +33,7 @@ pub(crate) fn render(content: &str) -> Element {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
     for event in joined_text(Parser::new_ext(content, options)) {
+        let prose = matches!(&event, MarkdownEvent::Text(_));
         let node = match event {
             MarkdownEvent::Start(tag) => {
                 if matches!(tag, Tag::TableRow | Tag::TableHead) {
@@ -55,6 +58,7 @@ pub(crate) fn render(content: &str) -> Element {
                     tag,
                     nodes: Vec::new(),
                     alt: String::new(),
+                    linked_images: Vec::new(),
                     header,
                     align,
                 });
@@ -62,6 +66,24 @@ pub(crate) fn render(content: &str) -> Element {
             }
             MarkdownEvent::End(_) => {
                 let Some(frame) = stack.pop() else { continue };
+                // Pull images out of links even when wrapped in emphasis.
+                // A nested image inside another image is only part of its alt content.
+                if matches!(frame.tag, Tag::Image { .. }) {
+                    if let Some(link) = stack
+                        .iter_mut()
+                        .rev()
+                        .find(|parent| matches!(parent.tag, Tag::Link { .. } | Tag::Image { .. }))
+                    {
+                        if matches!(link.tag, Tag::Link { .. }) {
+                            link.linked_images.push(element(frame, &mut footnotes));
+                            continue;
+                        }
+                    }
+                } else if frame.nodes.is_empty()
+                    && matches!(frame.tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+                {
+                    continue;
+                }
                 element(frame, &mut footnotes)
             }
             MarkdownEvent::Text(text)
@@ -74,7 +96,14 @@ pub(crate) fn render(content: &str) -> Element {
                 {
                     image.alt.push_str(&text);
                 }
-                if stack.iter().any(|f| matches!(f.tag, Tag::Link { .. })) {
+                if !prose
+                    || stack.iter().any(|f| {
+                        matches!(
+                            f.tag,
+                            Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)
+                        )
+                    })
+                {
                     rsx! { "{text}" }
                 } else {
                     autolinked(&text)
@@ -119,8 +148,9 @@ pub(crate) fn render(content: &str) -> Element {
 }
 fn element(frame: Frame<'_>, footnotes: &mut HashMap<String, usize>) -> Element {
     // A tbody must exist in the VDOM too; browser HTML parsing inserts one,
-    // otherwise SSR/hydration and WebView trees disagree on table structure.
+    // otherwise SSR/hydration and client trees disagree on table structure.
     let table = matches!(frame.tag, Tag::Table(_)).then(|| frame.nodes.clone());
+    let has_nodes = !frame.nodes.is_empty();
     // Same positional identity as `render`: nodes are regenerated per parse.
     let nodes = rsx! {
         for (index, node) in frame.nodes.into_iter().enumerate() {
@@ -183,18 +213,37 @@ fn element(frame: Frame<'_>, footnotes: &mut HashMap<String, usize>) -> Element 
         Tag::Link {
             dest_url, title, ..
         } => {
+            // An image may contain its own consent button. Keep it outside
+            // the link and let the reader open the destination separately.
+            let outside = frame.linked_images;
+            let label = if !has_nodes && !outside.is_empty() {
+                let label = if title.is_empty() {
+                    "Open link"
+                } else {
+                    &title
+                };
+                rsx! { "{label}" }
+            } else {
+                nodes
+            };
             // An editor link opens an Editor tab in the chat strip; it never navigates.
+            let images = rsx! {
+                for (index, image) in outside.into_iter().enumerate() {
+                    Fragment { key: "{index}", {image} }
+                }
+            };
             if let (Some(link), Some(app)) = (
-                crate::features::projects::editor::parse_link(&dest_url),
+                EditorLink::parse(&dest_url),
                 try_consume_context::<Signal<crate::models::AppState>>(),
             ) {
                 return rsx! {
+                    {images}
                     Anchor { href: "#", title: title.to_string(),
                         onclick: move |event: MouseEvent| {
                             event.prevent_default();
                             crate::features::projects::editor::open_link(app, link.clone());
                         },
-                        {nodes}
+                        {label}
                     }
                 };
             }
@@ -203,7 +252,7 @@ fn element(frame: Frame<'_>, footnotes: &mut HashMap<String, usize>) -> Element 
             } else {
                 "#".to_owned()
             };
-            rsx! { Anchor { href, title: title.to_string(), {nodes} } }
+            rsx! { {images} Anchor { href, title: title.to_string(), {label} } }
         }
         Tag::Image {
             dest_url, title, ..
@@ -229,63 +278,34 @@ fn element(frame: Frame<'_>, footnotes: &mut HashMap<String, usize>) -> Element 
 /// The parser can split plain text at characters such as `&`. Adjacent text is one
 /// piece, so a bare editor link is found whole.
 fn joined_text<'a>(events: impl Iterator<Item = MarkdownEvent<'a>>) -> Vec<MarkdownEvent<'a>> {
-    let mut out: Vec<MarkdownEvent<'a>> = Vec::new();
-    for event in events {
-        if let MarkdownEvent::Text(text) = &event {
-            if let Some(MarkdownEvent::Text(previous)) = out.last_mut() {
-                let joined = format!("{previous}{text}");
-                *previous = joined.into();
-                continue;
+    let mut events = events.peekable();
+    let mut out = Vec::new();
+    while let Some(event) = events.next() {
+        match event {
+            MarkdownEvent::Text(text) if matches!(events.peek(), Some(MarkdownEvent::Text(_))) => {
+                let mut joined = text.into_string();
+                while let Some(MarkdownEvent::Text(next)) =
+                    events.next_if(|event| matches!(event, MarkdownEvent::Text(_)))
+                {
+                    joined.push_str(&next);
+                }
+                out.push(MarkdownEvent::Text(joined.into()));
             }
+            event => out.push(event),
         }
-        out.push(event);
     }
     out
 }
 
-/// Bare `kanto://editor?...` addresses in a reply are links, as the desktop app shows them.
-/// An address starts at a word boundary and ends at whitespace or a bracket; sentence
-/// punctuation after it stays outside the link.
-fn editor_link_pieces(
-    text: &str,
-) -> Vec<(
-    String,
-    Option<crate::features::projects::editor::EditorLink>,
-)> {
-    const START: &str = "kanto://editor?";
-    let lower = text.to_ascii_lowercase();
+fn editor_link_pieces(text: &str) -> Vec<(String, Option<EditorLink>)> {
     let mut pieces = Vec::new();
     let mut from = 0;
-    let mut search = 0;
-    while let Some(offset) = lower.get(search..).and_then(|rest| rest.find(START)) {
-        let start = search + offset;
-        search = start + START.len();
-        let starts_word = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        if !starts_word {
-            continue;
+    for (range, link) in bare_links(text) {
+        if range.start > from {
+            pieces.push((text[from..range.start].to_owned(), None));
         }
-        let end = text[start..]
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '<' | '>' | '"' | '\'' | '`' | '[' | ']' | '(' | ')' | '{' | '}'
-                    )
-            })
-            .map_or(text.len(), |i| start + i);
-        let candidate = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        let Some(link) = crate::features::projects::editor::parse_link(candidate) else {
-            continue;
-        };
-        if start > from {
-            pieces.push((text[from..start].to_owned(), None));
-        }
-        search = start + candidate.len();
-        from = search;
-        pieces.push((candidate.to_owned(), Some(link)));
+        from = range.end;
+        pieces.push((text[range].to_owned(), Some(link)));
     }
     if from < text.len() {
         pieces.push((text[from..].to_owned(), None));
@@ -369,7 +389,7 @@ mod autolink_tests {
         assert_eq!(pieces[0].0, "Open ");
         assert!(pieces[0].1.is_none());
         assert_eq!(pieces[1].0, "kanto://editor?project=p&path=a.rs");
-        assert_eq!(pieces[1].1.as_ref().unwrap().path, "a.rs");
+        assert_eq!(pieces[1].1.as_ref().unwrap().path.as_deref(), Some("a.rs"));
         assert_eq!(pieces[2].0, ", then.");
     }
 

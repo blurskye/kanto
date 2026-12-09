@@ -51,6 +51,7 @@ class DrawerTap extends StatelessWidget {
     this.radius = 7.2,
     this.pressed,
     this.label,
+    this.semanticValue,
     this.selected = false,
   });
 
@@ -62,17 +63,23 @@ class DrawerTap extends StatelessWidget {
   /// The colour while pressed; the hover token by default.
   final Color? pressed;
   final String? label;
+  final String? semanticValue;
   final bool selected;
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     return Semantics(
+      container: true,
       button: true,
       selected: selected,
       label: label,
-      excludeSemantics: label != null,
+      value: semanticValue,
+      enabled: onTap != null || onLongPress != null,
+      onTap: onTap,
+      onLongPress: onLongPress,
       child: InkWell(
+        excludeFromSemantics: true,
         onTap: onTap,
         onLongPress: onLongPress,
         borderRadius: BorderRadius.circular(radius),
@@ -81,14 +88,14 @@ class DrawerTap extends StatelessWidget {
         highlightColor: selected ? Colors.transparent : pressed ?? colors.hover,
         hoverColor: Colors.transparent,
         focusColor: colors.hover,
-        child: child,
+        child: label == null ? child : ExcludeSemantics(child: child),
       ),
     );
   }
 }
 
 /// A nav row: an icon and a label, 44 tall. New chat is brighter; the list
-/// actions (New bot, New project, Find a project) are muted.
+/// actions (New bot, New project) are muted.
 class DrawerNavRow extends StatelessWidget {
   const DrawerNavRow({
     super.key,
@@ -143,7 +150,8 @@ class DrawerNavRow extends StatelessWidget {
   }
 }
 
-/// A chat row: its title, and a spinner while it runs. Hold it for its sheet.
+/// A chat row: its title, then its one mark or when it last moved. Hold it
+/// for its sheet.
 class DrawerChatRow extends StatelessWidget {
   const DrawerChatRow({
     super.key,
@@ -152,23 +160,31 @@ class DrawerChatRow extends StatelessWidget {
     required this.status,
     required this.onTap,
     required this.onLongPress,
+    this.time = '',
     this.nested = false,
-    this.needsOk = false,
+    this.last = false,
   });
 
   final String title;
   final bool selected;
   final api.PhoneRowStatus status;
+
+  /// When it last moved, as the row shows it.
+  final String time;
+
+  /// Under a project: indented, with the tree's rail and an elbow into it.
   final bool nested;
-  final bool needsOk;
+
+  /// The project's last chat row, where the rail ends in its elbow.
+  final bool last;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: .9),
+    final row = Padding(
+      padding: EdgeInsets.only(bottom: .9, left: nested ? drawerTreeIndent : 0),
       child: Material(
         type: MaterialType.transparency,
         child: Ink(
@@ -181,11 +197,12 @@ class DrawerChatRow extends StatelessWidget {
             onLongPress: onLongPress,
             selected: selected,
             label: title,
+            semanticValue: _statusLabel(status) ?? time,
             child: SizedBox(
               height: drawerRow,
               child: Padding(
                 padding: EdgeInsets.only(
-                  left: nested ? 34.2 : drawerPad,
+                  left: nested ? 7.2 : drawerPad,
                   right: drawerPad,
                 ),
                 child: Row(
@@ -201,14 +218,8 @@ class DrawerChatRow extends StatelessWidget {
                         ),
                       ),
                     ),
-                    if (needsOk) ...[
-                      const SizedBox(width: 7.2),
-                      Icon(Icons.circle_outlined, size: 10, color: colors.warning,
-                          semanticLabel: 'Needs your OK'),
-                    ] else if (status != api.PhoneRowStatus.idle) ...[
-                      const SizedBox(width: 7.2),
-                      DrawerStatusMark(status),
-                    ],
+                    const SizedBox(width: 7.2),
+                    DrawerRowMark(status, time: time),
                   ],
                 ),
               ),
@@ -217,58 +228,234 @@ class DrawerChatRow extends StatelessWidget {
         ),
       ),
     );
-  }
-}
-
-class DrawerStatusMark extends StatelessWidget {
-  const DrawerStatusMark(this.status, {super.key});
-
-  final api.PhoneRowStatus status;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    final label = switch (status) {
-      api.PhoneRowStatus.ask => 'Needs your OK',
-      api.PhoneRowStatus.question => 'Needs an answer',
-      api.PhoneRowStatus.limited => 'Usage limit',
-      api.PhoneRowStatus.working => 'Working',
-      api.PhoneRowStatus.failed => 'Failed',
-      api.PhoneRowStatus.done => 'New',
-      api.PhoneRowStatus.idle => '',
-    };
-    if (label.isEmpty) return const SizedBox.shrink();
-    final dot = switch (status) {
-      api.PhoneRowStatus.ask => colors.warning,
-      api.PhoneRowStatus.failed => colors.danger,
-      _ => colors.textPrimary,
-    };
-    return Tooltip(
-      message: label,
-      child: SizedBox.square(
-        dimension: 14,
-        child: Center(
-          child: switch (status) {
-            api.PhoneRowStatus.working => const RunningSpinner(),
-            api.PhoneRowStatus.limited => Icon(Icons.schedule, size: 12, color: colors.textMuted),
-            _ => DecoratedBox(
-              decoration: BoxDecoration(
-                color: status == api.PhoneRowStatus.question ? null : dot,
-                borderRadius: BorderRadius.circular(status == api.PhoneRowStatus.failed ? 1.5 : 5),
-                border: status == api.PhoneRowStatus.question
-                    ? Border.all(color: Theme.of(context).colorScheme.tertiary, width: 1.2)
-                    : null,
-              ),
-              child: SizedBox.square(dimension: status == api.PhoneRowStatus.failed ? 7 : 9),
-            ),
-          },
-        ),
+    if (!nested) return row;
+    return CustomPaint(
+      painter: _TreeLines(
+        color: Color.lerp(colors.navigationCanvas, colors.textMuted, .38)!,
+        last: last,
       ),
+      child: row,
     );
   }
 }
 
-/// The 10px ring that turns while a chat runs.
+/// Where a project's chats start: past the rail (18) and its elbow.
+const double drawerTreeIndent = 30.6;
+
+/// The mock's project tree: a 1px rail under the folder icon, and a soft
+/// elbow from it into each chat. The last chat's elbow ends the rail.
+class _TreeLines extends CustomPainter {
+  const _TreeLines({required this.color, required this.last});
+
+  final Color color;
+  final bool last;
+
+  static const _rail = 18.5;
+  static const _elbow = 10.8;
+  static const _radius = 7.2;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const mid = drawerRow / 2;
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1
+      ..style = PaintingStyle.stroke;
+    final path = Path()
+      ..moveTo(_rail, 0)
+      ..lineTo(_rail, mid - _radius)
+      ..quadraticBezierTo(_rail, mid, _rail + _radius, mid)
+      ..lineTo(_rail + _elbow, mid);
+    if (!last) {
+      path
+        ..moveTo(_rail, mid - _radius)
+        ..lineTo(_rail, size.height);
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_TreeLines old) => old.color != color || old.last != last;
+}
+
+String? _statusLabel(api.PhoneRowStatus status) => switch (status) {
+  api.PhoneRowStatus.ask || api.PhoneRowStatus.question => 'Needs you',
+  api.PhoneRowStatus.limited => 'Usage limit',
+  api.PhoneRowStatus.working => 'Working',
+  api.PhoneRowStatus.failed => 'Failed',
+  api.PhoneRowStatus.done || api.PhoneRowStatus.idle => null,
+};
+
+bool _needsYou(api.PhoneRowStatus status) =>
+    status == api.PhoneRowStatus.ask || status == api.PhoneRowStatus.question;
+
+/// The size of a row's mark.
+const double _mark = 14;
+
+/// A chat row's one mark, as the mock's RowMark: needs you, working, failed or
+/// usage limit, else when it last moved. A chat that is fine shows only its
+/// time.
+class DrawerRowMark extends StatelessWidget {
+  const DrawerRowMark(this.status, {super.key, this.time = ''});
+
+  final api.PhoneRowStatus status;
+  final String time;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final when = Text(
+      time,
+      style: drawerStyle(colors.textMuted, size: 13).copyWith(
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    );
+    final label = _statusLabel(status);
+    Widget mark(Widget child) => Tooltip(
+      message: label!,
+      child: SizedBox.square(
+        dimension: _mark,
+        child: Center(child: child),
+      ),
+    );
+    return switch (status) {
+      api.PhoneRowStatus.ask ||
+      api.PhoneRowStatus.question => mark(const NeedsDot(size: _mark / 2)),
+      api.PhoneRowStatus.working => mark(const RunningSpinner()),
+      api.PhoneRowStatus.limited => mark(
+        CustomPaint(
+          size: const Size.square(_mark),
+          painter: _ClockPainter(colors.textMuted),
+        ),
+      ),
+      api.PhoneRowStatus.failed => Tooltip(
+        message: label!,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SidebarIcon(SidebarGlyph.error, size: 12, color: colors.danger),
+            if (time.isNotEmpty) ...[const SizedBox(width: 4), when],
+          ],
+        ),
+      ),
+      _ => time.isEmpty ? const SizedBox.shrink() : when,
+    };
+  }
+}
+
+/// The usage-limit mark: a clock ring.
+class _ClockPainter extends CustomPainter {
+  _ClockPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final unit = size.width / 14;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.4 * unit
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..color = color;
+    canvas.drawCircle(Offset(7 * unit, 7 * unit), 5.5 * unit, paint);
+    canvas.drawPath(
+      Path()
+        ..moveTo(7 * unit, 4 * unit)
+        ..lineTo(7 * unit, 7.2 * unit)
+        ..lineTo(9 * unit, 8.4 * unit),
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_ClockPainter old) => old.color != color;
+}
+
+/// The needs-you dot: the blue accent with a soft glow. [pulse] rings it out
+/// every 1.7 s, as on bot rows and the Dashboard button; reduced motion keeps
+/// it still. [ring] cuts it out of what it sits on.
+class NeedsDot extends StatefulWidget {
+  const NeedsDot({super.key, this.size = 8, this.pulse = false, this.ring});
+
+  final double size;
+  final bool pulse;
+  final Color? ring;
+
+  @override
+  State<NeedsDot> createState() => _NeedsDotState();
+}
+
+class _NeedsDotState extends State<NeedsDot>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1700),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _follow();
+  }
+
+  @override
+  void didUpdateWidget(NeedsDot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _follow();
+  }
+
+  void _follow() {
+    if (widget.pulse && !phoneReducedMotion(context)) {
+      if (!_pulse.isAnimating) _pulse.repeat();
+    } else {
+      _pulse
+        ..stop()
+        ..value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = KantoColors.of(context).accent;
+    final ring = widget.ring;
+    return AnimatedBuilder(
+      animation: _pulse,
+      builder: (context, _) {
+        final out = Curves.easeOut.transform(_pulse.value);
+        return Container(
+          width: widget.size,
+          height: widget.size,
+          decoration: BoxDecoration(
+            color: accent,
+            shape: BoxShape.circle,
+            boxShadow: [
+              if (ring != null) BoxShadow(color: ring, spreadRadius: 2),
+              BoxShadow(
+                color: accent.withValues(alpha: .55),
+                blurRadius: 6,
+              ),
+              if (_pulse.isAnimating)
+                BoxShadow(
+                  color: accent.withValues(alpha: .45 * (1 - out)),
+                  spreadRadius: 5 * out,
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// The ring that turns while a chat runs: a muted track with the accent
+/// head. Reduced motion shows a still accent ring.
 class RunningSpinner extends StatefulWidget {
   const RunningSpinner({super.key});
 
@@ -282,11 +469,13 @@ class _RunningSpinnerState extends State<RunningSpinner>
     vsync: this,
     duration: const Duration(milliseconds: 900),
   );
+  bool _still = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (phoneReducedMotion(context)) {
+    _still = phoneReducedMotion(context);
+    if (_still) {
       _turn.stop();
     } else if (!_turn.isAnimating) {
       _turn.repeat();
@@ -302,13 +491,14 @@ class _RunningSpinnerState extends State<RunningSpinner>
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final track = colors.textMuted.withValues(alpha: .4);
     return Semantics(
       label: 'Working',
       child: RotationTransition(
         turns: _turn,
         child: CustomPaint(
-          size: const Size.square(10),
-          painter: _RingPainter(colors.textMuted, colors.textPrimary),
+          size: const Size.square(_mark),
+          painter: _RingPainter(_still ? colors.accent : track, colors.accent),
         ),
       ),
     );
@@ -323,7 +513,7 @@ class _RingPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    const stroke = 1.5;
+    final stroke = size.width / 8;
     final rect = (Offset.zero & size).deflate(stroke / 2);
     final paint = Paint()
       ..style = PaintingStyle.stroke
@@ -344,6 +534,140 @@ class _RingPainter extends CustomPainter {
       old.track != track || old.head != head;
 }
 
+/// How a piece of work ended, for [WorkMark].
+enum WorkEnd { done, failed, stopped }
+
+/// How a subagent's run ended; null while it is still going.
+WorkEnd? workerEnd(api.PhoneWorkerStatus status) => switch (status) {
+  api.PhoneWorkerStatus.queued ||
+  api.PhoneWorkerStatus.running ||
+  api.PhoneWorkerStatus.stopping => null,
+  api.PhoneWorkerStatus.done => WorkEnd.done,
+  api.PhoneWorkerStatus.failed => WorkEnd.failed,
+  api.PhoneWorkerStatus.stopped ||
+  api.PhoneWorkerStatus.interrupted => WorkEnd.stopped,
+};
+
+/// The lead mark for an agent or command, as the mock's WorkMark: the
+/// spinner while it runs, then the same ring closed around how it ended — a
+/// check when done, a red cross when it failed, a slash when it was stopped.
+class WorkMark extends StatelessWidget {
+  const WorkMark({super.key, required this.end});
+
+  /// Null while the work runs.
+  final WorkEnd? end;
+
+  @override
+  Widget build(BuildContext context) {
+    final end = this.end;
+    if (end == null) return const RunningSpinner();
+    final colors = KantoColors.of(context);
+    return Semantics(
+      label: switch (end) {
+        WorkEnd.done => 'Done',
+        WorkEnd.failed => 'Failed',
+        WorkEnd.stopped => 'Stopped',
+      },
+      child: CustomPaint(
+        size: const Size.square(_mark),
+        painter: _EndPainter(
+          end,
+          end == WorkEnd.failed ? colors.danger : colors.textMuted,
+        ),
+      ),
+    );
+  }
+}
+
+class _EndPainter extends CustomPainter {
+  _EndPainter(this.end, this.color);
+
+  final WorkEnd end;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // The mock draws it on a 12-unit box: a 5.25 ring, 1.5 wide.
+    final unit = size.width / 12;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5 * unit
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round
+      ..color = color;
+    Offset at(double x, double y) => Offset(x * unit, y * unit);
+    canvas.drawCircle(at(6, 6), 5.25 * unit, paint);
+    final path = switch (end) {
+      WorkEnd.done => Path()
+        ..moveTo(3.8 * unit, 6.2 * unit)
+        ..lineTo(5.3 * unit, 7.6 * unit)
+        ..lineTo(8.2 * unit, 4.6 * unit),
+      WorkEnd.failed => Path()
+        ..moveTo(4.4 * unit, 4.4 * unit)
+        ..lineTo(7.6 * unit, 7.6 * unit)
+        ..moveTo(7.6 * unit, 4.4 * unit)
+        ..lineTo(4.4 * unit, 7.6 * unit),
+      WorkEnd.stopped => Path()
+        ..moveTo(3.2 * unit, 8.8 * unit)
+        ..lineTo(8.8 * unit, 3.2 * unit),
+    };
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(_EndPainter old) => old.end != end || old.color != color;
+}
+
+/// A muted row that opens a longer list: its label, then a chevron. Ends the
+/// Chats tab ("Show all") and a project's preview ("Show all 12").
+class DrawerEndRow extends StatelessWidget {
+  const DrawerEndRow({
+    super.key,
+    required this.label,
+    required this.onTap,
+    this.nested = false,
+  });
+
+  final String label;
+  final VoidCallback onTap;
+  final bool nested;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    return DrawerTap(
+      onTap: onTap,
+      label: label,
+      child: SizedBox(
+        height: drawerRow,
+        child: Padding(
+          padding: EdgeInsets.only(
+            left: nested ? drawerTreeIndent + 7.2 : drawerPad,
+            right: drawerPad,
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: drawerStyle(colors.textMuted),
+                ),
+              ),
+              SidebarIcon(
+                SidebarGlyph.right,
+                size: 15,
+                color: colors.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// A bot or group row: a face (or faces), the name, then the last words. Hold it for its sheet; a tap on it makes the faces
 /// look at you.
 class DrawerBotRow extends StatelessWidget {
@@ -357,12 +681,16 @@ class DrawerBotRow extends StatelessWidget {
     required this.selected,
     required this.onTap,
     required this.onLongPress,
+    this.unread = 0,
   });
 
   final Widget face;
   final String name;
   final String time;
   final String detail;
+
+  /// Replies you haven't read, as a count at the end of the second line.
+  final int unread;
   final api.PhoneRowStatus status;
   final bool selected;
   final VoidCallback onTap;
@@ -386,7 +714,8 @@ class DrawerBotRow extends StatelessWidget {
               onLongPress: onLongPress,
               radius: 9,
               selected: selected,
-              label: 'Open $name',
+              label: unread > 0 ? 'Open $name, $unread unread' : 'Open $name',
+              semanticValue: _statusLabel(status),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 64),
                 child: Padding(
@@ -405,21 +734,27 @@ class DrawerBotRow extends StatelessWidget {
                               textBaseline: TextBaseline.alphabetic,
                               children: [
                                 Expanded(
-                                  child: Text(
-                                    name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: drawerStyle(
-                                      colors.textPrimary,
-                                      weight: FontWeight.w500,
-                                      height: 19.8 / drawerText,
-                                    ),
+                                  child: Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: drawerStyle(
+                                            colors.textPrimary,
+                                            weight: FontWeight.w500,
+                                            height: 19.8 / drawerText,
+                                          ),
+                                        ),
+                                      ),
+                                      if (_needsYou(status)) ...[
+                                        const SizedBox(width: 6),
+                                        const NeedsDot(pulse: true),
+                                      ],
+                                    ],
                                   ),
                                 ),
-                                if (status != api.PhoneRowStatus.idle) ...[
-                                  const SizedBox(width: 8),
-                                  DrawerStatusMark(status),
-                                ],
                                 if (time.isNotEmpty) ...[
                                   const SizedBox(width: 8),
                                   Text(
@@ -438,15 +773,22 @@ class DrawerBotRow extends StatelessWidget {
                               ],
                             ),
                             const SizedBox(height: 2.7),
-                            Text(
-                              detail,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: drawerStyle(
-                                colors.textSecondary,
-                                size: 13.5,
-                                height: 18 / 13.5,
-                              ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    detail,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: drawerStyle(
+                                      colors.textSecondary,
+                                      size: 13.5,
+                                      height: 18 / 13.5,
+                                    ),
+                                  ),
+                                ),
+                                UnreadPill(count: unread),
+                              ],
                             ),
                           ],
                         ),
@@ -479,13 +821,9 @@ class DrawerSegments extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final track = dark
-        ? Color.lerp(colors.navigationCanvas, colors.textPrimary, .05)!
-        : colors.selected;
-    final active = dark
-        ? Color.lerp(colors.navigationCanvas, colors.textPrimary, .12)!
-        : colors.canvas;
+    // The mock's `.sidebar-segments`: the sidebar's own colour inside a
+    // hairline, and a raised pill on the picked view.
+    final active = colors.raised;
     final slide = phoneReducedMotion(context)
         ? Duration.zero
         : const Duration(milliseconds: 340);
@@ -494,8 +832,9 @@ class DrawerSegments extends StatelessWidget {
       margin: const EdgeInsets.fromLTRB(drawerGutter, 3.6, drawerGutter, 10.8),
       padding: const EdgeInsets.all(2.7),
       decoration: BoxDecoration(
-        color: track,
-        borderRadius: BorderRadius.circular(9),
+        color: colors.navigationCanvas,
+        border: Border.all(color: colors.border),
+        borderRadius: BorderRadius.circular(10.8),
       ),
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -527,28 +866,23 @@ class DrawerSegments extends StatelessWidget {
                 children: [
                   for (var i = 0; i < labels.length; i++)
                     Expanded(
-                      child: Semantics(
+                      child: DrawerTap(
                         selected: i == index,
-                        button: true,
                         label: labels[i],
-                        excludeSemantics: true,
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: () => onSelect(i),
-                          child: Center(
-                            child: AnimatedDefaultTextStyle(
-                              duration: const Duration(milliseconds: 220),
-                              style: DefaultTextStyle.of(context).style.merge(
-                                drawerStyle(
-                                  i == index
-                                      ? colors.textPrimary
-                                      : colors.textSecondary,
-                                  size: 14.4,
-                                  weight: FontWeight.w500,
-                                ),
+                        onTap: () => onSelect(i),
+                        child: Center(
+                          child: AnimatedDefaultTextStyle(
+                            duration: const Duration(milliseconds: 220),
+                            style: DefaultTextStyle.of(context).style.merge(
+                              drawerStyle(
+                                i == index
+                                    ? colors.textPrimary
+                                    : colors.textSecondary,
+                                size: 14.4,
+                                weight: FontWeight.w500,
                               ),
-                              child: Text(labels[i], maxLines: 1),
                             ),
+                            child: Text(labels[i], maxLines: 1),
                           ),
                         ),
                       ),
@@ -618,8 +952,8 @@ class DrawerTrack extends StatelessWidget {
   }
 }
 
-/// The drawer's footer, one row: the machine, then Dashboard with how many
-/// things need you, then Settings.
+/// The drawer's footer, one row: the machine, then Dashboard (with the
+/// needs-you dot while anything needs you, no count), Usage and Settings.
 class DrawerFooter extends StatelessWidget {
   const DrawerFooter({
     super.key,
@@ -627,15 +961,17 @@ class DrawerFooter extends StatelessWidget {
     required this.needs,
     required this.onMachine,
     required this.onDashboard,
+    required this.onUsage,
     required this.onSettings,
   });
 
   final String machine;
 
-  /// How many things need the person; the count shows only above zero.
+  /// How many things need the person; the dot shows above zero.
   final int needs;
   final VoidCallback onMachine;
   final VoidCallback onDashboard;
+  final VoidCallback onUsage;
   final VoidCallback onSettings;
 
   @override
@@ -661,9 +997,7 @@ class DrawerFooter extends StatelessWidget {
                   child: Row(
                     children: [
                       SidebarIcon(
-                        machine == 'desync'
-                            ? SidebarGlyph.laptop
-                            : SidebarGlyph.monitor,
+                        SidebarGlyph.machine,
                         color: colors.textMuted,
                       ),
                       const SizedBox(width: drawerPad),
@@ -690,10 +1024,14 @@ class DrawerFooter extends StatelessWidget {
           const SizedBox(width: 1.8),
           _Tool(
             glyph: SidebarGlyph.dashboard,
-            label: needs > 0 ? 'Dashboard, $needs need you' : 'Dashboard',
+            label: needs > 0 ? 'Dashboard, needs you' : 'Dashboard',
             onTap: onDashboard,
-            badge: needs > 0 ? NeedsCount(needs) : null,
+            badge: needs > 0
+                ? NeedsDot(pulse: true, ring: colors.navigationCanvas)
+                : null,
           ),
+          const SizedBox(width: 1.8),
+          _Tool(glyph: SidebarGlyph.usage, label: 'Usage', onTap: onUsage),
           const SizedBox(width: 1.8),
           _Tool(
             glyph: SidebarGlyph.settings,
@@ -731,7 +1069,7 @@ class _Tool extends StatelessWidget {
           clipBehavior: Clip.none,
           children: [
             Center(child: SidebarIcon(glyph, color: colors.textMuted)),
-            if (badge != null) Positioned(top: 2.7, right: .9, child: badge!),
+            if (badge != null) Positioned(top: 9, right: 9, child: badge!),
           ],
         ),
       ),
@@ -739,36 +1077,75 @@ class _Tool extends StatelessWidget {
   }
 }
 
-/// How many things need you, on the Dashboard button.
-class NeedsCount extends StatelessWidget {
-  const NeedsCount(this.count, {super.key});
+/// The unread count at the end of a bot row's second line. It pops in, its
+/// number rolls up when more arrive, and it shrinks away once read. Reduced
+/// motion shows and hides it plainly.
+class UnreadPill extends StatelessWidget {
+  const UnreadPill({super.key, required this.count});
 
   final int count;
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    final ground = colors.navigationCanvas;
-    return Container(
-      constraints: const BoxConstraints(minWidth: 17.1),
-      height: 17.1,
-      padding: const EdgeInsets.symmetric(horizontal: 4.5),
+    final label = count > 99 ? '99+' : '$count';
+    final pill = Container(
+      height: 18,
+      constraints: const BoxConstraints(minWidth: 18),
+      margin: const EdgeInsetsDirectional.only(start: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 5),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: Color.lerp(ground, colors.textPrimary, .16),
-        borderRadius: BorderRadius.circular(9),
-        boxShadow: [BoxShadow(color: ground, spreadRadius: 1.8)],
+        color: colors.accent,
+        borderRadius: BorderRadius.circular(999),
       ),
-      child: Text(
-        '$count',
-        style: TextStyle(
-          color: colors.textPrimary,
-          fontSize: 10.35,
-          fontWeight: FontWeight.w600,
-          height: 1,
-          fontFeatures: const [FontFeature.tabularFigures()],
+      clipBehavior: Clip.hardEdge,
+      child: AnimatedSwitcher(
+        duration: phoneMotionDuration(context, 260),
+        reverseDuration: phoneMotionDuration(context, 170),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, animation) {
+          final entering = child.key == ValueKey(label);
+          return FadeTransition(
+            opacity: animation,
+            child: SlideTransition(
+              position: Tween(
+                begin: Offset(0, entering ? .7 : -.7),
+                end: Offset.zero,
+              ).animate(animation),
+              child: child,
+            ),
+          );
+        },
+        child: Text(
+          label,
+          key: ValueKey(label),
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            height: 18 / 11,
+            fontWeight: FontWeight.w600,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
         ),
       ),
+    );
+    return AnimatedSwitcher(
+      duration: phoneMotionDuration(context, 220),
+      reverseDuration: phoneMotionDuration(context, 210),
+      switchInCurve: Curves.easeOutBack,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, animation) => FadeTransition(
+        opacity: animation,
+        child: ScaleTransition(
+          scale: Tween(begin: .5, end: 1.0).animate(animation),
+          child: child,
+        ),
+      ),
+      child: count > 0
+          ? KeyedSubtree(key: const ValueKey('unread'), child: pill)
+          : const SizedBox.shrink(key: ValueKey('read')),
     );
   }
 }

@@ -1,5 +1,4 @@
-.kanto-call-open{min-height:30px;border-radius:6px;padding:4px 10px;border:1px solid var(--kanto-border);background:var(--kanto-raised);color:var(--kanto-text-primary);font:inherit;cursor:pointer}
-.kanto-call-open:focus-visible,.kanto-call-card button:focus-visible{outline:2px solid var(--kanto-accent);outline-offset:2px}
+.kanto-call-card button:focus-visible{outline:2px solid var(--kanto-accent);outline-offset:2px}
 .kanto-call-sheet{position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.28)}
 .kanto-call-sheet--compact{align-items:flex-end}
 .kanto-call-card{width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:10px;border:1px solid var(--kanto-border);background:var(--kanto-canvas);color:var(--kanto-text-primary);font-size:13px}
@@ -12,7 +11,7 @@
 .kanto-call-hold{min-height:96px;border-radius:12px;font-size:15px;background:var(--kanto-raised);touch-action:none;user-select:none}
 .kanto-call-hold[aria-pressed="true"]{background:var(--kanto-selected)}
 .kanto-call-actions{display:flex;flex-wrap:wrap;gap:8px}
-.kanto-call-facts{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px;color:var(--kanto-muted)}
+.kanto-call-facts{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px;color:var(--kanto-text-muted)}
 .kanto-call-status,.kanto-call-notice{margin:0}
-.kanto-call-note{margin:0;font-size:12px;color:var(--kanto-muted)}
+.kanto-call-note{margin:0;font-size:12px;color:var(--kanto-text-muted)}
 .kanto-call-error{margin:0;color:#b42318}

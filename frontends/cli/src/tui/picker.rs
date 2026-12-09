@@ -2,6 +2,22 @@
 use super::*;
 use kanto_contracts::projects::ProjectTarget;
 
+const PROJECT_CHANGE_FAILED: &str = "Couldn't switch the project.";
+const PROJECT_CHANGE_UNCONFIRMED: &str = "Couldn't confirm the project change.";
+
+pub(super) enum ProjectReply {
+    Opened(ProjectSelection),
+    Refused,
+    // No trustworthy readback, or the current binding (which can be empty).
+    Unconfirmed(Option<Option<ProjectSelection>>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ProjectSurface {
+    Picker,
+    Folder,
+}
+
 pub(super) struct FolderForm {
     origin: RequestOwner,
     path: editor::Editor,
@@ -12,7 +28,6 @@ pub(super) struct FolderForm {
 
 impl Chat {
     pub(super) fn select_model(&mut self, provider: String, model: String, pin: Option<ModelPin>) {
-        self.transcript.settings.selection_changed();
         if self.context.provider.as_ref() != Some(&provider) {
             self.context.account = None;
         }
@@ -58,7 +73,7 @@ impl TuiApp {
 
         let chat = self.selected();
         let saved = chat.saved_runtime.as_ref();
-        let defaults = self.default_runtime.1.as_ref();
+        let defaults = self.default_runtime();
         let agent = chat
             .context
             .agent
@@ -137,7 +152,7 @@ impl TuiApp {
             agent: agent.map(str::to_owned),
             effort,
             navigation,
-            run_active: chat.transcript.running,
+            run_active: chat.can_stop_run(),
             available_commands: palette::mounted_shortcuts(),
             machine: self.paired_machine.clone(),
             unreachable: self.unreachable.clone(),
@@ -173,7 +188,6 @@ impl TuiApp {
         match pick.action {
             PaletteAction::Intent(intent) => self.dispatch_intent(intent)?,
             PaletteAction::Shortcut(action) => self.handle_shortcut(action)?,
-            PaletteAction::ModelSettings => self.open_model_settings()?,
             PaletteAction::SelectAccess(access) => chat.context.selected_access = access.requested,
             PaletteAction::SelectAgent(id) => chat.context.agent = Some(id),
             PaletteAction::SelectModel(pin) => {
@@ -217,7 +231,7 @@ impl TuiApp {
             }
             PaletteAction::SelectProject(target) => {
                 chat.transcript.focus = FocusTarget::Overlay;
-                // An unconfirmed effect keeps its custody even if its picker was closed.
+                // Closing the picker doesn't end a project change or its readback.
                 if chat.blockers(ResourceBlockers::default()).pending_effect {
                     return Ok(());
                 }
@@ -240,26 +254,7 @@ impl TuiApp {
                     .transcript
                     .palette
                     .begin_project_change(request.request_generation);
-                if let Some(runtime) = self.state.runtime.clone() {
-                    let sender = self.sender.clone();
-                    runtime.spawn(async move {
-                        let result = request
-                            .session
-                            .connection()
-                            .open_project(
-                                target,
-                                (request.source_chat > 0).then_some(request.source_chat),
-                            )
-                            .await;
-                        let _ = sender.send(Completion::Project(request, result));
-                    });
-                } else {
-                    self.selected_mut()
-                        .transcript
-                        .palette
-                        .finish_project_change(request.request_generation, false);
-                    let _ = self.sessions.finish_request(&request);
-                }
+                self.spawn_project_change(request, target, ProjectSurface::Picker);
             }
         }
         Ok(())
@@ -344,6 +339,7 @@ impl TuiApp {
                 chat.selection_generation(),
                 origin.request_generation,
             )
+            || chat.blockers(ResourceBlockers::default()).pending_effect
             || chat.workbench.pane.is_some()
             || chat.workbench.blockers().dirty
             || chat.workbench.blockers().pending_effect
@@ -354,70 +350,220 @@ impl TuiApp {
         {
             return Ok(true);
         }
-        let Some(runtime) = self.state.runtime.clone() else {
-            return Ok(true);
-        };
         let request = self
             .sessions
             .capture_request(origin.tab, RequestKind::Mutation)?;
         let form = self.selected_mut().transcript.folder.as_mut().unwrap();
         form.pending = Some(request.clone());
         form.error = "";
-        let sender = self.sender.clone();
-        runtime.spawn(async move {
-            let result = request
-                .session
-                .connection()
-                .open_project(
-                    ProjectTarget::Directory(path),
-                    (request.source_chat > 0).then_some(request.source_chat),
-                )
-                .await;
-            let _ = sender.send(Completion::Folder(request, result));
-        });
+        self.spawn_project_change(
+            request,
+            ProjectTarget::Directory(path),
+            ProjectSurface::Folder,
+        );
         Ok(true)
     }
 
-    pub(super) fn folder_completion(
+    fn spawn_project_change(
         &mut self,
         owner: RequestOwner,
-        result: Result<ProjectSelection, ClientError>,
+        target: ProjectTarget,
+        surface: ProjectSurface,
     ) {
-        self.sessions.with_request(&owner, |chat| {
-            let Some(form) = &mut chat.transcript.folder else {
-                return;
-            };
-            if form.pending.as_ref().is_none_or(|pending| {
-                pending.source_chat != owner.source_chat
-                    || !pending.is_current(
-                        owner.tab,
-                        &owner.session,
-                        owner.selection_generation,
-                        owner.request_generation,
+        let Some(runtime) = self.state.runtime.clone() else {
+            self.project_completion(owner, ProjectReply::Refused, surface);
+            return;
+        };
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let result = owner
+                .session
+                .connection()
+                .open_project(
+                    target.clone(),
+                    (owner.source_chat > 0).then_some(owner.source_chat),
+                )
+                .await;
+            let reply = match result {
+                Ok(project) => ProjectReply::Opened(project),
+                Err(error) if error.definitely_rejected() => ProjectReply::Refused,
+                Err(_) => {
+                    let binding = tokio::time::timeout(
+                        std::time::Duration::from_secs(8),
+                        read_project_binding(&owner),
                     )
-            }) {
-                return;
-            }
-            match result {
-                Ok(project)
-                    if project.directory.as_ref().is_some_and(|directory| {
-                        !directory.id.is_empty() && !directory.path.is_empty()
-                    }) =>
-                {
-                    chat.context.project =
-                        ContextPin::Pinned(project.directory.as_ref().unwrap().id.clone());
-                    chat.chat_project = Some(project);
-                    chat.transcript.folder = None;
-                    chat.transcript.focus = chat.transcript.restore_focus;
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    // The runtime setting isn't this draft's binding. Don't
+                    // adopt another tab's choice after an ambiguous write.
+                    .filter(|binding| {
+                        owner.source_chat > 0
+                            || binding
+                                .as_ref()
+                                .is_some_and(|binding| matches_draft_target(&target, binding))
+                    });
+                    ProjectReply::Unconfirmed(binding)
                 }
-                _ => {
-                    form.pending = None;
-                    form.error = "Couldn't save the project.";
-                }
-            }
+            };
+            let _ = sender.send(match surface {
+                ProjectSurface::Picker => Completion::Project(owner, reply),
+                ProjectSurface::Folder => Completion::Folder(owner, reply),
+            });
         });
-        let _ = self.sessions.finish_request(&owner);
     }
+
+    pub(super) fn project_completion(
+        &mut self,
+        owner: RequestOwner,
+        reply: ProjectReply,
+        surface: ProjectSurface,
+    ) {
+        let mut picker_owner = None;
+        let toast = self.sessions.with_request(&owner, |chat| {
+            if chat.chat_id() != owner.source_chat {
+                return None;
+            }
+            if matches!(surface, ProjectSurface::Folder)
+                && chat
+                    .transcript
+                    .folder
+                    .as_ref()
+                    .and_then(|form| form.pending.as_ref())
+                    .is_none_or(|pending| pending.request_generation != owner.request_generation)
+            {
+                return None;
+            }
+            let (binding, error) = match reply {
+                ProjectReply::Opened(project) => (Some(Some(project)), None),
+                ProjectReply::Refused => (None, Some(PROJECT_CHANGE_FAILED)),
+                ProjectReply::Unconfirmed(binding) => (binding, Some(PROJECT_CHANGE_UNCONFIRMED)),
+            };
+            if let Some(binding) = binding {
+                chat.context.project = binding
+                    .as_ref()
+                    .and_then(|project| project.directory.as_ref())
+                    .map_or(ContextPin::Auto, |directory| {
+                        ContextPin::Pinned(directory.id.clone())
+                    });
+                chat.chat_project = binding;
+            }
+            match surface {
+                ProjectSurface::Picker => {
+                    if chat
+                        .transcript
+                        .palette
+                        .finish_project_change(owner.request_generation, error)
+                    {
+                        if error.is_none() {
+                            chat.transcript.focus = chat.transcript.restore_focus;
+                            picker_owner = chat.transcript.picker_owner.take();
+                        }
+                        return None;
+                    }
+                }
+                ProjectSurface::Folder => {
+                    if let Some(error) = error {
+                        let form = chat
+                            .transcript
+                            .folder
+                            .as_mut()
+                            .expect("matched folder form");
+                        form.pending = None;
+                        form.error = error;
+                    } else {
+                        chat.transcript.folder = None;
+                        chat.transcript.focus = chat.transcript.restore_focus;
+                    }
+                    return None;
+                }
+            }
+            error
+        });
+        // A bounded readback can report what is saved now, not whether the
+        // original request committed. Don't replay it or keep the UI locked.
+        let _ = self.sessions.finish_request(&owner);
+        if let Some(picker_owner) = picker_owner {
+            let _ = self.sessions.finish_request(&picker_owner);
+        }
+        if let Some(message) = toast.flatten() {
+            terminal::action_toast(
+                self,
+                owner.tab,
+                message,
+                theme::RED,
+                std::time::Instant::now(),
+            );
+        }
+    }
+}
+
+fn matches_draft_target(target: &ProjectTarget, binding: &ProjectSelection) -> bool {
+    match target {
+        ProjectTarget::Default => binding.directory.is_none() && binding.record.is_none(),
+        ProjectTarget::Registered(id) => binding
+            .directory
+            .as_ref()
+            .is_some_and(|directory| &directory.id == id),
+        ProjectTarget::Saved(id) => binding
+            .record
+            .as_ref()
+            .is_some_and(|record| record.id == *id),
+        // The path belongs to the captured machine. Don't guess how it resolved
+        // a tilde or symlink when the original acknowledgement was lost.
+        ProjectTarget::Directory(path) => binding
+            .directory
+            .as_ref()
+            .is_some_and(|directory| &directory.path == path),
+        ProjectTarget::Create { .. } => false,
+    }
+}
+
+async fn read_project_binding(
+    owner: &RequestOwner,
+) -> Result<Option<ProjectSelection>, ClientError> {
+    let connection = owner.session.connection();
+    if owner.source_chat > 0 {
+        return connection
+            .transcript_page(TranscriptRequest {
+                chat_id: owner.source_chat,
+                before: None,
+                through: 0,
+                limit: 1,
+            })
+            .await
+            .map(|page| page.project);
+    }
+
+    // A draft has no saved chat binding. Its write changes the runtime's
+    // selected project, so read that setting on the captured session instead.
+    let Some(id) = connection.selected_project().await? else {
+        return Ok(Some(ProjectSelection {
+            record: None,
+            directory: None,
+        }));
+    };
+    let directory = connection
+        .projects()
+        .await?
+        .into_iter()
+        .find(|directory| directory.id == id)
+        .ok_or(ClientError::InvalidResponse)?;
+    let record = match directory.record_id {
+        Some(id) => Some(
+            connection
+                .list_projects()
+                .await?
+                .into_iter()
+                .find(|record| record.id == id)
+                .ok_or(ClientError::InvalidResponse)?,
+        ),
+        None => None,
+    };
+    Ok(Some(ProjectSelection {
+        record,
+        directory: Some(directory),
+    }))
 }
 
 pub(super) fn draw_folder(
@@ -512,7 +658,6 @@ mod tests {
     #[test]
     fn picker_projects_inherited_and_explicit_choices_on_their_own_machine() {
         let mut app = TuiApp::new(TuiState {
-            extension_count: 0,
             connection: Session::new(
                 HttpConnection::new("http://127.0.0.1:1", "fixture")
                     .unwrap()
@@ -528,7 +673,7 @@ mod tests {
             access: None,
             codemode: kanto_contracts::configuration::Codemode::Only,
         });
-        app.default_runtime.1 = Some(DefaultRuntimeSelection {
+        let default = DefaultRuntimeSelection {
             agent_id: "saved-agent".into(),
             provider_id: "provider".into(),
             model_id: "real".into(),
@@ -539,7 +684,15 @@ mod tests {
                 model_id: "real".into(),
                 protocol: ModelProtocol::OpenAiResponses,
             }),
-        });
+        };
+        app.editor_preferences.observe(
+            &app.state.connection,
+            kanto_contracts::configuration::Configuration {
+                revision: 1,
+                default_runtime: Some(default),
+                ..Default::default()
+            },
+        );
         let context = app.picker_context(false);
         assert_eq!(context.agent.as_deref(), Some("saved-agent"));
         assert_eq!(context.effort, Some(ThinkingVariant::Low));

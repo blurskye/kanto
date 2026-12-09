@@ -1,20 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
-import 'tool_style.dart' show codeFontFamily;
 import '../rust/api.dart' as api;
+import 'tool_style.dart';
 
-const terminalFont = TextStyle(
-  fontFamily: 'Phone Mono',
-  fontSize: 12,
-  height: 16 / 12,
-  letterSpacing: 0,
-);
-
-double terminalCellWidth(BuildContext context) {
+double terminalCellWidth(TextStyle style, TextScaler scaler) {
   final painter = TextPainter(
-    text: TextSpan(text: 'M', style: terminalFont.copyWith(fontFamily: codeFontFamily(context))),
-    textScaler: MediaQuery.textScalerOf(context),
+    text: TextSpan(text: 'M', style: style),
+    textScaler: scaler,
     textDirection: TextDirection.ltr,
   )..layout();
   final width = painter.width;
@@ -22,35 +15,64 @@ double terminalCellWidth(BuildContext context) {
   return width;
 }
 
-class TerminalScreen extends StatelessWidget {
-  const TerminalScreen({super.key, required this.view});
+class TerminalScreen extends StatefulWidget {
+  const TerminalScreen({
+    super.key,
+    required this.view,
+    required this.running,
+  });
   final api.PhoneTerminalView view;
+  final bool running;
+
+  @override
+  State<TerminalScreen> createState() => _TerminalScreenState();
+}
+
+class _TerminalScreenState extends State<TerminalScreen> {
+  late String _label = _screenText(widget.view);
+
+  static String _screenText(api.PhoneTerminalView view) => view.rows
+      .map(
+        (row) => row
+            .where((cell) => !cell.continuation)
+            .map((cell) => cell.text)
+            .join()
+            .trimRight(),
+      )
+      .join('\n')
+      .trimRight();
+
+  @override
+  void didUpdateWidget(TerminalScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.view != oldWidget.view &&
+        (widget.view.sessionId != oldWidget.view.sessionId ||
+            widget.view.revision != oldWidget.view.revision)) {
+      _label = _screenText(widget.view);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final style = workspaceCodeStyle(context);
+    final scaler = MediaQuery.textScalerOf(context);
     return Semantics(
-      label: view.rows
-          .map(
-            (row) => row
-                .where((cell) => !cell.continuation)
-                .map((cell) => cell.text)
-                .join()
-                .trimRight(),
-          )
-          .join('\n')
-          .trimRight(),
-      child: CustomPaint(
-        painter: _ScreenPainter(
-          view,
-          codeFontFamily(context),
-          terminalCellWidth(context),
-          16 * MediaQuery.textScalerOf(context).scale(12) / 12,
-          colors.textPrimary,
-          colors.canvas,
-          MediaQuery.textScalerOf(context),
+      label: _label,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          painter: _ScreenPainter(
+            widget.view,
+            widget.running,
+            style,
+            terminalCellWidth(style, scaler),
+            workspaceCodeLineHeight(style, scaler),
+            colors.textPrimary,
+            colors.canvas,
+            scaler,
+          ),
+          size: Size.infinite,
         ),
-        size: Size.infinite,
       ),
     );
   }
@@ -59,7 +81,8 @@ class TerminalScreen extends StatelessWidget {
 class _ScreenPainter extends CustomPainter {
   _ScreenPainter(
     this.view,
-    this.fontFamily,
+    this.running,
+    this.style,
     this.cellWidth,
     this.lineHeight,
     this.foreground,
@@ -67,7 +90,8 @@ class _ScreenPainter extends CustomPainter {
     this.scaler,
   );
   final api.PhoneTerminalView view;
-  final String fontFamily;
+  final bool running;
+  final TextStyle style;
   final double cellWidth;
   final double lineHeight;
   final Color foreground;
@@ -97,11 +121,13 @@ class _ScreenPainter extends CustomPainter {
             Paint()..color = bg,
           );
         }
+        if (!cell.underline && (cell.text.isEmpty || cell.text == ' ')) {
+          continue;
+        }
         final painter = TextPainter(
           text: TextSpan(
             text: cell.text,
-            style: terminalFont.copyWith(
-              fontFamily: fontFamily,
+            style: style.copyWith(
               color: cell.dim ? fg.withValues(alpha: .5) : fg,
               fontWeight: cell.bold ? FontWeight.w700 : FontWeight.w400,
               fontStyle: cell.italic ? FontStyle.italic : FontStyle.normal,
@@ -117,7 +143,7 @@ class _ScreenPainter extends CustomPainter {
         painter.dispose();
       }
     }
-    if (view.cursorVisible && view.running) {
+    if (view.cursorVisible && running) {
       canvas.drawRect(
         Rect.fromLTWH(
           view.cursorCol * cellWidth,
@@ -132,5 +158,14 @@ class _ScreenPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_ScreenPainter old) => true;
+  bool shouldRepaint(_ScreenPainter old) =>
+      old.view.sessionId != view.sessionId ||
+      old.view.revision != view.revision ||
+      old.running != running ||
+      old.style != style ||
+      old.cellWidth != cellWidth ||
+      old.lineHeight != lineHeight ||
+      old.foreground != foreground ||
+      old.background != background ||
+      old.scaler != scaler;
 }

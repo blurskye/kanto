@@ -1,9 +1,10 @@
-use super::*;
+use super::{capture::freeze, *};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(crate) struct Fixture {
     pub(crate) resources: RuntimeResources,
     pub(crate) principal: Principal,
+    pub(crate) caller: crate::identity::caller::AuthenticatedCaller,
     root: std::path::PathBuf,
     pub(crate) directory: String,
 }
@@ -30,9 +31,13 @@ impl Fixture {
             .unwrap()
             .id;
         let resources = RuntimeResources::from_store(store, &root.join("installation")).unwrap();
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
         Self {
             resources,
             principal,
+            caller,
             root,
             directory,
         }
@@ -46,30 +51,41 @@ impl Fixture {
     ) {
         let mut draft = crate::hooks::tests::draft(kind);
         draft.order = order;
+        // A hook for this project, so its command runs here on this computer.
+        draft.scope = HookScope::Project {
+            directory_id: self.directory.clone(),
+        };
+        self.save_draft(id, draft, installation).await;
+    }
+    /// Saves and turns on a hook that runs the fixture's command.
+    pub(crate) async fn save_draft(
+        &self,
+        id: &str,
+        mut draft: HookDraft,
+        installation: &HookInstallation,
+    ) {
         draft.action = HookAction::Command {
             command: HookCommand {
                 executable: "/fixture/not-executed".into(),
                 arguments: vec!["literal $() 日本\r\n".into()],
-                directory_id: self.directory.clone(),
                 cwd: ".".into(),
                 secrets: vec![],
             },
         };
         let value = crate::hooks::save(
-            &self.resources.store.database,
-            &self.principal,
+            &self.caller,
             HookSaveRequest {
                 id: id.into(),
                 expected_revision: 0,
                 mutation_id: format!("save-{id}"),
                 draft,
             },
+            &Default::default(),
         )
         .await
         .unwrap();
         crate::hooks::enable(
-            &self.resources.store.database,
-            &self.principal,
+            &self.caller,
             HookEnableRequest {
                 id: id.into(),
                 expected_revision: value.revision,
@@ -82,6 +98,16 @@ impl Fixture {
         .unwrap();
     }
     async fn context(&self, live: LiveAuthority, reserve: HookBudgetReservation) -> HookContext {
+        self.context_in(Some(self.directory.clone()), live, reserve)
+            .await
+    }
+    /// The hooks of a run in `directory`, or of a run without a project.
+    async fn context_in(
+        &self,
+        directory: Option<String>,
+        live: LiveAuthority,
+        reserve: HookBudgetReservation,
+    ) -> HookContext {
         let mut tx = self
             .resources
             .store
@@ -89,24 +115,37 @@ impl Fixture {
             .write_transaction()
             .await
             .unwrap();
-        let capture = q::capture(
-            &mut tx,
-            self.principal.user_id(),
-            "capture",
-            None,
-            Some(self.directory.clone()),
-            None,
-            vec![],
-        )
-        .await
-        .unwrap();
+        let capture = q::CaptureRecord {
+            id: "capture".into(),
+            principal_id: self.principal.user_id().into(),
+            run_id: None,
+            is_test: false,
+            directory_id: directory.clone(),
+            bot_id: None,
+            connectors: vec![],
+            hooks: q::applicable(
+                &mut tx,
+                self.principal.user_id(),
+                directory.as_deref(),
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        };
+        q::insert_capture(&mut tx, &capture).await.unwrap();
         tx.commit().await.unwrap();
         HookContext {
             background_job: false,
             checkout: None,
+            #[cfg(unix)]
+            project_copy: None,
+            #[cfg(unix)]
+            run_sandbox: None,
             resources: self.resources.clone(),
             principal: self.principal.clone(),
-            capture,
+            file_directory_id: capture.directory_id.clone(),
+            capture: Arc::new(capture),
             tool_policy_revision: 0,
             live,
             reserve,
@@ -186,7 +225,7 @@ async fn deterministic_order_denial_and_timeout_fail_closed_before_effect() {
     }
 }
 #[tokio::test]
-async fn dedup_hook_origin_suppression_unknown_recovery_and_changed_targets_never_replay() {
+async fn dedup_unknown_recovery_and_changed_targets_never_replay() {
     let fixture = Fixture::new().await;
     let calls = Arc::new(AtomicUsize::new(0));
     let installation = before_tool_installation(adapter(HookEffectResult::Unknown, calls.clone()));
@@ -216,14 +255,6 @@ async fn dedup_hook_origin_suppression_unknown_recovery_and_changed_targets_neve
     let mut changed = event.clone();
     changed.tool_kind = Some("command_run".into());
     assert!(dispatch(&context, changed, &installation).await.is_err());
-    let mut recursive = event.clone();
-    recursive.origin = HookOrigin::Hook;
-    assert!(dispatch(&context, recursive, &installation)
-        .await
-        .unwrap()
-        .invocations
-        .is_empty());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
     let mut crashed = first.invocations[0].clone();
     crashed.id = "crashed".into();
     crashed.event_id = "crashed-event".into();
@@ -236,15 +267,17 @@ async fn dedup_hook_origin_suppression_unknown_recovery_and_changed_targets_neve
     )
     .await
     .unwrap();
-    q::start(&fixture.resources.store.database, "crashed")
+    q::start(&fixture.resources.store.database, "crashed", None)
         .await
         .unwrap();
     assert!(events.try_recv().is_err());
-    assert!(
-        !q::settle(&fixture.resources.store.database, &first.invocations[0])
-            .await
-            .unwrap()
-    );
+    assert!(!q::settle(
+        &fixture.resources.store.database,
+        &first.invocations[0],
+        false
+    )
+    .await
+    .unwrap());
     assert!(events.try_recv().is_err());
     assert_eq!(recover(&fixture.resources.store.database).await.unwrap(), 1);
     assert_eq!(events.try_recv().unwrap(), notification);
@@ -262,9 +295,11 @@ async fn dedup_hook_origin_suppression_unknown_recovery_and_changed_targets_neve
     .await
     .unwrap();
     assert_eq!(page.invocations[0].state, HookInvocationState::Unknown);
-    assert!(!q::start(&fixture.resources.store.database, "crashed")
-        .await
-        .unwrap());
+    assert!(
+        !q::start(&fixture.resources.store.database, "crashed", None)
+            .await
+            .unwrap()
+    );
 }
 #[tokio::test]
 async fn revoked_live_authority_and_budget_denial_start_no_new_action() {
@@ -352,14 +387,14 @@ async fn explicit_test_needs_consent_runs_real_file_check_and_reuses_same_claim(
         },
     };
     crate::hooks::save(
-        &fixture.resources.store.database,
-        &fixture.principal,
+        &fixture.caller,
         HookSaveRequest {
             id: "test-hook".into(),
             expected_revision: 0,
             mutation_id: "test-save".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -410,7 +445,10 @@ async fn explicit_test_needs_consent_runs_real_file_check_and_reuses_same_claim(
     assert!(!missing.allowed);
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink("outside", fixture.root.join("source.rs")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("source.rs");
+        std::fs::write(&target, "a readable regular file").unwrap();
+        std::os::unix::fs::symlink(&target, fixture.root.join("source.rs")).unwrap();
         let linked = test(
             &fixture.resources,
             &fixture.principal,
@@ -491,6 +529,62 @@ async fn explicit_test_needs_consent_runs_real_file_check_and_reuses_same_claim(
     );
 }
 #[tokio::test]
+async fn invalid_saved_warning_does_not_block_admission() {
+    let fixture = Fixture::new().await;
+    let database = &fixture.resources.store.database;
+    let mut tx = database.write_transaction().await.unwrap();
+    let mut draft = crate::hooks::tests::draft(HookEventKind::BeforeTool);
+    draft.failure_policy = HookFailurePolicy::Warn;
+    draft.filter.file_globs = vec!["**/*.rs".into()];
+    draft.action = HookAction::Check {
+        check: HookCheck::FileExists {
+            directory_id: fixture.directory.clone(),
+            path: "source.rs".into(),
+        },
+    };
+    // Seed an enabled definition accepted before this filter was tightened.
+    let definition = HookDefinition {
+        id: "old-warning".into(),
+        revision: 1,
+        enabled: false,
+        draft,
+    };
+    assert!(q::save(&mut tx, "owner", &definition, 0).await.unwrap());
+    assert!(q::enable(&mut tx, "owner", &definition.id, 1, true)
+        .await
+        .unwrap());
+    freeze(
+        &mut tx,
+        &fixture.principal,
+        "capture",
+        "run".into(),
+        None,
+        None,
+        vec![],
+        &[HookEventKind::BeforeTool],
+    )
+    .await
+    .unwrap();
+    let capture = q::load_capture(&mut tx, "owner", "capture")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(capture.hooks.is_empty());
+    tx.commit().await.unwrap();
+    let preview = crate::hooks::preview_test(
+        database,
+        &fixture.principal,
+        definition.id,
+        2,
+        &HookInstallation::default(),
+    )
+    .await
+    .unwrap();
+    assert!(preview.definition.enabled);
+    assert!(!preview.support.available);
+    assert!(preview.support.reason.contains("file writes and patches"));
+}
+#[tokio::test]
 async fn required_hook_rejects_unobservable_engine_before_capture_commit() {
     let fixture = Fixture::new().await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -505,69 +599,77 @@ async fn required_hook_rejects_unobservable_engine_before_capture_commit() {
         .write_transaction()
         .await
         .unwrap();
-    assert!(freeze(
+    let intent = serde_json::from_value(serde_json::json!({
+        "prompt": "Run with a required hook",
+        "access_scope": "workspace_write",
+        "workspace_id": fixture.directory,
+    }))
+    .unwrap();
+    let mut request = crate::runs::context::AdmittedRunRequest::from_intent(intent);
+    request.execution_principal = Some(fixture.principal.user_id().into());
+    let error = freeze_prepared(
         &mut tx,
         &fixture.principal,
-        "capture",
-        "run".into(),
-        Some(fixture.directory.clone()),
-        None,
+        "run",
+        &request,
         vec![],
-        &[]
+        &[],
+        &installation,
     )
     .await
-    .is_err());
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Engine cannot enforce required hook hook"));
+    assert!(
+        q::load_capture(&mut tx, "owner", &super::super::run_capture_id("run"))
+            .await
+            .unwrap()
+            .is_none()
+    );
     tx.rollback().await.unwrap();
-    let mut tx = fixture
-        .resources
-        .store
-        .database
-        .transaction()
-        .await
-        .unwrap();
-    assert!(q::load_capture(&mut tx, "owner", "capture")
-        .await
-        .unwrap()
-        .is_none());
 }
+#[cfg(unix)]
 #[tokio::test]
 async fn actual_stale_disk_revision_is_not_overwritten_by_a_check() {
     let fixture = Fixture::new().await;
     std::fs::write(fixture.root.join("source.rs"), "日本\r\noriginal\n").unwrap();
     let projects = crate::projects::Projects::new(fixture.resources.store.database.clone());
-    let file = crate::projects::editor::open(
+    let file = crate::projects::editor::open_in_checkout(
         &projects,
         &fixture.principal,
         kanto_contracts::projects::editor::FileTarget {
             project_directory_id: fixture.directory.clone(),
             path: "source.rs".into(),
         },
+        None,
     )
     .await
     .unwrap();
-    let mut draft = crate::hooks::tests::draft(HookEventKind::AfterFileEdit);
+    let mut draft = crate::hooks::tests::draft(HookEventKind::AfterTool);
+    draft.filter.tool_kinds = vec!["file_patch".into()];
+    draft.filter.outcomes = vec![HookOriginalOutcome::Succeeded];
     draft.action = HookAction::Check {
         check: HookCheck::FileRevisionUnchanged,
     };
     let definition = crate::hooks::save(
-        &fixture.resources.store.database,
-        &fixture.principal,
+        &fixture.caller,
         HookSaveRequest {
             id: "revision-check".into(),
             expected_revision: 0,
             mutation_id: "revision-save".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     let installation = HookInstallation {
-        events: vec![HookEventKind::AfterFileEdit],
+        events: vec![HookEventKind::AfterTool, HookEventKind::AfterFileEdit],
         ..Default::default()
     };
     crate::hooks::enable(
-        &fixture.resources.store.database,
-        &fixture.principal,
+        &fixture.caller,
         HookEnableRequest {
             id: definition.id,
             expected_revision: 1,
@@ -580,6 +682,9 @@ async fn actual_stale_disk_revision_is_not_overwritten_by_a_check() {
     .unwrap();
     let context = fixture.context(live(), budget()).await;
     std::fs::write(fixture.root.join("source.rs"), "newer é\r\n\n").unwrap();
+    let targetless = crate::hooks::tests::event(HookEventKind::AfterTool);
+    let result = dispatch(&context, targetless, &installation).await.unwrap();
+    assert!(result.invocations.is_empty());
     let mut event = crate::hooks::tests::event(HookEventKind::AfterFileEdit);
     event.file = Some(file);
     let result = dispatch(&context, event, &installation).await.unwrap();
@@ -591,7 +696,7 @@ async fn actual_stale_disk_revision_is_not_overwritten_by_a_check() {
     );
 }
 #[test]
-fn formatter_conflict_never_becomes_passing_gate_and_output_is_withheld() {
+fn formatter_conflict_is_blocked_or_warned_and_unknown_stays_unknown() {
     assert_eq!(
         settlement(Ok(HookEffectResult::VersionConflict), true).0,
         HookInvocationState::Blocked
@@ -604,4 +709,100 @@ fn formatter_conflict_never_becomes_passing_gate_and_output_is_withheld() {
         settlement(Ok(HookEffectResult::Unknown), true).0,
         HookInvocationState::Unknown
     );
+}
+/// A hook for everywhere runs in the run's project. A run without one can't run it, so a
+/// required one refuses the run at admission with the fix, and admits it in a project.
+#[tokio::test]
+async fn required_everywhere_command_refuses_a_run_without_a_project() {
+    let fixture = Fixture::new().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let installation = before_tool_installation(adapter(HookEffectResult::Passed, calls.clone()));
+    let draft = crate::hooks::tests::draft(HookEventKind::BeforeTool);
+    assert_eq!(draft.scope, HookScope::Machine);
+    assert_eq!(draft.failure_policy, HookFailurePolicy::Required);
+    fixture.save_draft("hook", draft, &installation).await;
+    let request = |intent: serde_json::Value| {
+        let mut request = crate::runs::context::AdmittedRunRequest::from_intent(
+            serde_json::from_value(intent).unwrap(),
+        );
+        request.execution_principal = Some(fixture.principal.user_id().into());
+        request
+    };
+    let database = &fixture.resources.store.database;
+    let mut tx = database.write_transaction().await.unwrap();
+    let error = freeze_prepared(
+        &mut tx,
+        &fixture.principal,
+        "run",
+        &request(serde_json::json!({
+            "prompt": "Run without a project",
+            "access_scope": "workspace_write",
+        })),
+        vec![],
+        &[HookEventKind::BeforeTool],
+        &installation,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Required hook “Fixture hook” runs in the run's project, and this run has none: pick a project or make the hook optional."
+    );
+    assert!(crate::runs::admission::is_refusal(&error));
+    assert!(
+        q::load_capture(&mut tx, "owner", &super::super::run_capture_id("run"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.rollback().await.unwrap();
+    let mut tx = database.write_transaction().await.unwrap();
+    freeze_prepared(
+        &mut tx,
+        &fixture.principal,
+        "run",
+        &request(serde_json::json!({
+            "prompt": "Run in a project",
+            "access_scope": "workspace_write",
+            "workspace_id": fixture.directory,
+        })),
+        vec![],
+        &[HookEventKind::BeforeTool],
+        &installation,
+    )
+    .await
+    .expect("a run in a project admits the hook");
+    tx.rollback().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+#[tokio::test]
+async fn optional_everywhere_command_is_skipped_and_recorded_without_a_project() {
+    let fixture = Fixture::new().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let installation = before_tool_installation(adapter(HookEffectResult::Passed, calls.clone()));
+    let mut draft = crate::hooks::tests::draft(HookEventKind::BeforeTool);
+    draft.failure_policy = HookFailurePolicy::Warn;
+    fixture.save_draft("hook", draft, &installation).await;
+    let context = fixture.context_in(None, live(), budget()).await;
+    let result = dispatch(
+        &context,
+        crate::hooks::tests::event(HookEventKind::BeforeTool),
+        &installation,
+    )
+    .await
+    .unwrap();
+    assert!(result.allowed);
+    assert_eq!(result.invocations.len(), 1);
+    assert_eq!(result.invocations[0].state, HookInvocationState::Warned);
+    assert_eq!(
+        result.invocations[0].summary,
+        HookSetupError::NoProject.to_string()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing ran");
+    let state: String =
+        sqlx::query_scalar("select state from hook_invocations where hook_id='hook'")
+            .fetch_one(fixture.resources.store.database.sqlite_pool().unwrap())
+            .await
+            .unwrap();
+    assert_eq!(state, "warned");
 }

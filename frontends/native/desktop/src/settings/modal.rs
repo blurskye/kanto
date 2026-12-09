@@ -4,8 +4,9 @@
 
 use crate::theme::{px, Theme, RADIUS, RADIUS_PANEL, ROW};
 use gpui::{
-    anchored, deferred, div, point, prelude::*, AnchoredPositionMode, Animation, AnimationExt,
-    AnyElement, ClickEvent, Context, FontWeight, KeyDownEvent, MouseButton, Window,
+    anchored, deferred, div, point, prelude::*, AnchoredPositionMode, AnyElement, App, ClickEvent,
+    Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Stateful, Subscription,
+    Window,
 };
 
 /// The dialog width, and the larger one for dialogs with tables or long forms.
@@ -19,6 +20,7 @@ enum Motion {
 }
 
 /// A dialog with a body.
+#[track_caller]
 pub(crate) fn render<T: 'static>(
     title: &str,
     body: impl IntoElement,
@@ -42,6 +44,7 @@ pub(crate) fn render<T: 'static>(
 }
 
 /// A dialog whose controls are in the body, without a footer band.
+#[track_caller]
 pub(super) fn body_only<T: 'static>(
     title: &str,
     body: impl IntoElement,
@@ -63,7 +66,33 @@ pub(super) fn body_only<T: 'static>(
     )
 }
 
+/// A dialog whose controls are in the body, with a confirmation that can open over it. The
+/// overlay fills the backdrop and stops its own clicks.
+#[track_caller]
+pub(crate) fn with_overlay<T: 'static>(
+    title: &str,
+    body: impl IntoElement,
+    overlay: Option<AnyElement>,
+    theme: Theme,
+    window: &Window,
+    cx: &Context<T>,
+    close: fn(&mut T, &mut Context<T>),
+) -> AnyElement {
+    dialog(
+        title,
+        Some(body.into_any_element()),
+        None,
+        overlay,
+        Motion::Standard,
+        theme,
+        window,
+        cx,
+        close,
+    )
+}
+
 /// A confirmation: a title and its buttons, with no body band.
+#[track_caller]
 pub(crate) fn confirm<T: 'static>(
     title: &str,
     footer: impl IntoElement,
@@ -86,6 +115,7 @@ pub(crate) fn confirm<T: 'static>(
 }
 
 /// Shortcuts uses the kit's fade-only entrance, no exit animation, and no footer for built-ins.
+#[track_caller]
 pub(super) fn shortcut<T: 'static>(
     title: &str,
     body: Option<AnyElement>,
@@ -110,6 +140,7 @@ pub(super) fn shortcut<T: 'static>(
 }
 
 /// The provider picker shares one fading dialog across its steps.
+#[track_caller]
 pub(super) fn provider<T: 'static>(
     title: &str,
     body: impl IntoElement,
@@ -132,6 +163,10 @@ pub(super) fn provider<T: 'static>(
     )
 }
 
+/// The Add provider dialog's height with its full list, which places its fixed top edge.
+const PROVIDER_HEIGHT: f32 = 560.;
+
+#[track_caller]
 fn dialog<T: 'static>(
     title: &str,
     body: Option<AnyElement>,
@@ -150,6 +185,12 @@ fn dialog<T: 'static>(
         tallest
     } else {
         px(720.)
+    };
+    let provider_top = ((viewport.height - px(PROVIDER_HEIGHT)) / 2.).max(px(24.));
+    let tallest = if motion == Motion::Provider {
+        tallest.min(viewport.height - provider_top - px(24.))
+    } else {
+        tallest
     };
     let mut card = div()
         .id("settings-dialog-card")
@@ -194,6 +235,8 @@ fn dialog<T: 'static>(
                     s.child(
                         div()
                             .id("settings-dialog-close")
+                            // Start with the form or footer, not the close button.
+                            .tab_index(1)
                             .size(px(ROW))
                             .flex_none()
                             .flex()
@@ -202,6 +245,7 @@ fn dialog<T: 'static>(
                             .rounded(px(RADIUS))
                             .text_color(theme.muted)
                             .hover(move |s| s.bg(theme.hover))
+                            .focus(move |s| s.bg(theme.hover))
                             .when(motion == Motion::Provider, |s| {
                                 s.active(move |s| s.bg(theme.selected))
                             })
@@ -239,48 +283,35 @@ fn dialog<T: 'static>(
                 .child(footer),
         );
     }
-    let card = if motion != Motion::Standard {
-        if theme.motion {
-            card.with_animation(
-                if motion == Motion::Shortcut {
-                    "shortcut-dialog-enter"
-                } else {
-                    "provider-dialog-enter"
-                },
-                Animation::new(std::time::Duration::from_millis(140)).with_easing(css_ease_out),
-                |card, progress| card.opacity(progress),
-            )
-            .into_any_element()
-        } else {
-            card.into_any_element()
-        }
-    } else if theme.motion {
-        card.with_animation(
-            "settings-dialog-enter",
-            Animation::new(crate::motion::SLOW).with_easing(crate::motion::ease_out),
-            |card, progress| card.w(px(WIDTH * (0.98 + 0.02 * progress))),
-        )
-        .into_any_element()
+    // Every dialog pops in as the mock's overlay-in: 160ms, rising 4px, cubic-out.
+    let card = crate::motion::pop("settings-dialog-enter", crate::motion::POP_RISE, card);
+    // The Add provider dialog keeps its top edge still while its filtered list grows and shrinks:
+    // it sits where a dialog of its usual height would be centred, and only its bottom moves.
+    let content = if motion == Motion::Provider {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_start()
+            .pt(provider_top)
+            .child(card)
     } else {
-        card.into_any_element()
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
     };
-    let content = div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(card);
-    let content = if motion != Motion::Standard {
-        content.into_any_element()
-    } else {
-        crate::motion::fade("settings-dialog-fade", crate::motion::BASE, content)
-    };
+    let location = std::panic::Location::caller();
     deferred(
         anchored()
             .position_mode(AnchoredPositionMode::Window)
             .position(point(px(0.), px(0.)))
-            .child(
-                div()
+            .child(FocusScope {
+                key: (location.file(), location.line() as usize),
+                element: div()
                     .id("settings-dialog")
                     .w(viewport.width)
                     .h(viewport.height)
@@ -298,30 +329,115 @@ fn dialog<T: 'static>(
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| close(this, cx)))
                     .child(content)
                     .children(overlay),
-            ),
+            }),
     )
     .priority(5)
     .into_any_element()
 }
 
-// CSS ease-out is cubic-bezier(0, 0, .58, 1), not the shell's entrance curve.
-fn css_ease_out(progress: f32) -> f32 {
-    let (mut low, mut high) = (0_f32, 1_f32);
-    for _ in 0..20 {
-        let t = (low + high) * 0.5;
-        let x = 3. * (1. - t) * t * t * 0.58 + t * t * t;
-        if x < progress {
-            low = t;
-        } else {
-            high = t;
-        }
+#[derive(IntoElement)]
+struct FocusScope {
+    key: (&'static str, usize),
+    element: Stateful<Div>,
+}
+
+struct DialogFocus {
+    handle: FocusHandle,
+    _focus_out: Subscription,
+}
+
+impl RenderOnce for FocusScope {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state =
+            window.use_keyed_state(self.key, cx, |window, cx: &mut Context<DialogFocus>| {
+                let opener = window.focused(cx).map(|handle| handle.downgrade());
+                let handle = cx.focus_handle();
+                let mounted = cx.weak_entity();
+                let scope = handle.clone();
+                let focus_out = window.on_focus_out(&handle, cx, move |event, window, cx| {
+                    // A removed control's handle may already be gone. Don't steal focus
+                    // if it moved deliberately, including into another dialog.
+                    let blurred = event.blurred;
+                    if !window.is_window_active()
+                        || window
+                            .focused(cx)
+                            .is_some_and(|current| blurred.upgrade().as_ref() != Some(&current))
+                    {
+                        return;
+                    }
+                    let mounted = mounted.clone();
+                    let scope = scope.clone();
+                    let opener = opener.clone();
+                    // GPUI has already painted and installed the frame's input handler.
+                    window.on_next_frame(move |window, cx| {
+                        let previous = blurred.upgrade();
+                        if !window.is_window_active()
+                            || window
+                                .focused(cx)
+                                .is_some_and(|current| previous.as_ref() != Some(&current))
+                        {
+                            return;
+                        }
+                        if mounted.upgrade().is_some() {
+                            window.focus(&scope);
+                            tab_within(&scope, false, window, cx);
+                        } else if let Some(opener) = opener
+                            .and_then(|focus| focus.upgrade())
+                            .filter(|opener| previous.as_ref() != Some(opener))
+                        {
+                            window.focus(&opener);
+                        } else {
+                            window.blur();
+                        }
+                    });
+                });
+                let scope = handle.clone();
+                let mounted = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    if mounted.upgrade().is_some() && !scope.contains_focused(window, cx) {
+                        window.focus(&scope);
+                        tab_within(&scope, false, window, cx);
+                    }
+                });
+                DialogFocus {
+                    handle,
+                    _focus_out: focus_out,
+                }
+            });
+        let focus = state.read(cx).handle.clone();
+        self.element
+            .track_focus(&focus)
+            .tab_group()
+            .capture_key_down(move |event, window, cx| {
+                if event.keystroke.key == "tab" {
+                    tab_within(&focus, event.keystroke.modifiers.shift, window, cx);
+                    cx.stop_propagation();
+                }
+            })
     }
-    let t = (low + high) * 0.5;
-    if progress <= 0. {
-        0.
-    } else if progress >= 1. {
-        1.
-    } else {
-        3. * (1. - t) * t * t + t * t * t
+}
+
+fn tab_within(scope: &FocusHandle, backwards: bool, window: &mut Window, cx: &App) {
+    let mut first = None;
+    loop {
+        if backwards {
+            window.focus_prev();
+        } else {
+            window.focus_next();
+        }
+        let focused = window.focused(cx);
+        if focused
+            .as_ref()
+            .is_some_and(|focus| focus != scope && scope.contains(focus, window))
+        {
+            return;
+        }
+        if focused.is_none() || focused == first {
+            window.focus(scope);
+            return;
+        }
+        if first.is_none() {
+            first = focused;
+        }
     }
 }

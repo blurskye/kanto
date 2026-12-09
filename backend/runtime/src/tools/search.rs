@@ -1,28 +1,43 @@
-//! `tool_search`: lists the tools a chat has not loaded yet and loads the matches.
+//! `tool_search`: pages a tool catalog for exec or an MCP run, and loads a
+//! deferred tool a model calls by name.
 #[cfg(test)]
 mod tests;
 use crate::{credentials::CredentialCustody, resources::RuntimeHandles, storage::db::Database};
 use kanto_contracts::providers::wire::ToolDefinition;
+use serde::{Deserialize, Serialize};
 
 const MAX_MATCHES: usize = 25;
+const DEFINITION_PAGE_SIZE: usize = 8;
 tokio::task_local! {
-    static CAPTURED: std::sync::Arc<Vec<ToolDefinition>>;
+    static CAPTURED: (std::sync::Arc<Vec<ToolDefinition>>, usize);
 }
 /// The exact immutable catalog retained by an MCP run, never a fresh grant or
-/// provider history. Native tool_search keeps its existing deferred behavior.
+/// provider history.
 pub(crate) fn scope_captured<T>(
     catalog: std::sync::Arc<Vec<ToolDefinition>>,
+    text_limit: usize,
     future: impl std::future::Future<Output = T>,
 ) -> impl std::future::Future<Output = T> {
-    CAPTURED.scope(catalog, future)
+    CAPTURED.scope((catalog, text_limit), future)
 }
-fn query(arguments: &serde_json::Value) -> anyhow::Result<String> {
-    let query = arguments["query"].as_str().unwrap_or("");
-    anyhow::ensure!(
-        query.chars().count() <= 256,
-        "Tool-search query exceeds its bound."
-    );
-    Ok(query.to_lowercase())
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    query: String,
+    #[serde(default)]
+    offset: usize,
+}
+
+impl Search {
+    fn parse(arguments: &serde_json::Value) -> anyhow::Result<Self> {
+        let mut search = Self::deserialize(arguments)?;
+        anyhow::ensure!(
+            search.query.len() <= 256,
+            "Tool-search query exceeds its bound."
+        );
+        search.query = search.query.to_lowercase();
+        Ok(search)
+    }
 }
 fn words(text: &str) -> Vec<String> {
     text.to_lowercase()
@@ -86,7 +101,7 @@ fn ranked<'a>(
 ) -> Vec<&'a ToolDefinition> {
     let tools = tools
         .iter()
-        .filter(|tool| tool.name != "tool_search")
+        .filter(|tool| !matches!(tool.name.as_str(), "exec" | "tool_search"))
         .collect::<Vec<_>>();
     let documents = tools
         .iter()
@@ -123,115 +138,114 @@ fn ranked<'a>(
     });
     matches.into_iter().map(|(tool, _)| tool).collect()
 }
+pub(crate) fn captured_definition(
+    mode: kanto_contracts::configuration::Codemode,
+) -> ToolDefinition {
+    use kanto_contracts::configuration::Codemode;
+    let description = match mode {
+        Codemode::Off => "Find tools in this session's fixed list. Returns schemas (or schema_omitted for oversized definitions) and next_offset for more matches. All matches are already available.",
+        Codemode::On => "Find tools in this session's fixed catalog. Returns schemas (or schema_omitted for oversized definitions) and next_offset for more matches. Use exec for tools not listed directly.",
+        Codemode::Only => "Find tools available inside exec. Returns up to 25 matching call signatures and next_offset for more matches.",
+    };
+    super::registry::tool(
+        "tool_search",
+        description,
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "maxLength": 256},
+                "offset": {"type": "integer", "minimum": 0, "default": 0}
+            },
+            "required": ["query"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 fn search_captured(
     tools: &[ToolDefinition],
-    args: &serde_json::Value,
+    offset: usize,
     request: &crate::runs::context::AdmittedRunRequest,
     query: &str,
+    in_script: bool,
+    text_limit: usize,
 ) -> anyhow::Result<String> {
     use serde_json::json;
-    let offset = usize::try_from(args["offset"].as_u64().unwrap_or(0))?;
     let matching = ranked(tools, request, query);
-    if super::codemode::scripting(request) == kanto_contracts::configuration::Codemode::Only {
-        return Ok(matching
-            .into_iter()
-            .skip(offset)
-            .take(MAX_MATCHES)
-            .map(super::namespaces::call_line)
-            .collect::<Vec<_>>()
-            .join("\n"));
+    if in_script {
+        return catalog_page(matching, offset, MAX_MATCHES, super::namespaces::call_line);
     }
     let total = matching.len();
-    let page: Vec<_> = matching.into_iter().skip(offset).take(8).collect();
-    Ok(serde_json::to_string(
-        &json!({"tools":page,"total":total,"next_offset":(offset.saturating_add(8)<total).then_some(offset.saturating_add(8))}),
-    )?)
+    // The page is JSON inside an MCP text block, so count the second layer of
+    // escaping too. Reserve space for the page fields, counts, and text quotes.
+    const PAGE_OVERHEAD: usize = 128;
+    let entry_bytes = |entry: &serde_json::Value| -> serde_json::Result<usize> {
+        // Exclude the two string quotes and leave a byte for a comma.
+        Ok(serde_json::to_vec(&serde_json::to_string(entry)?)?.len() - 1)
+    };
+    let mut bytes = PAGE_OVERHEAD;
+    let mut page = Vec::new();
+    for tool in matching.into_iter().skip(offset).take(DEFINITION_PAGE_SIZE) {
+        let mut entry = serde_json::to_value(tool)?;
+        let mut size = entry_bytes(&entry)?;
+        if PAGE_OVERHEAD + size >= text_limit {
+            entry = json!({"name": tool.name, "schema_omitted": true});
+            size = entry_bytes(&entry)?;
+        }
+        if bytes + size >= text_limit {
+            break;
+        }
+        bytes += size;
+        page.push(entry);
+    }
+    let next = offset.saturating_add(page.len());
+    Ok(serde_json::to_string(&json!({
+        "tools": page,
+        "total": total,
+        "next_offset": (next < total).then_some(next),
+    }))?)
+}
+
+fn catalog_page<'a, T: Serialize>(
+    matching: Vec<&'a ToolDefinition>,
+    offset: usize,
+    size: usize,
+    render: impl FnMut(&'a ToolDefinition) -> T,
+) -> anyhow::Result<String> {
+    let total = matching.len();
+    let tools: Vec<_> = matching
+        .into_iter()
+        .skip(offset)
+        .take(size)
+        .map(render)
+        .collect();
+    let next = offset.saturating_add(tools.len());
+    Ok(serde_json::to_string(&serde_json::json!({
+        "tools": tools,
+        "total": total,
+        "next_offset": (next < total).then_some(next),
+    }))?)
 }
 
 pub(crate) async fn run(
-    database: &Database,
-    credentials: &CredentialCustody,
-    handles: &RuntimeHandles,
     request: &crate::runs::context::AdmittedRunRequest,
-    chat_id: i64,
     arguments: &serde_json::Value,
+    declared: &[ToolDefinition],
 ) -> anyhow::Result<String> {
-    let query = query(arguments)?;
-    if let Ok(catalog) = CAPTURED.try_with(std::sync::Arc::clone) {
-        return search_captured(&catalog, arguments, request, &query);
+    let Search { query, offset } = Search::parse(arguments)?;
+    let script = super::codemode::inner();
+    if let Ok((catalog, text_limit)) = CAPTURED.try_with(Clone::clone) {
+        return search_captured(&catalog, offset, request, &query, script, text_limit);
     }
-    let catalog = crate::tools::registry::declared_tools(
-        database,
-        credentials,
-        &handles.provider_operations,
-        request,
+    // A native chat's tool list is fixed, so there is no top-level search that
+    // loads tools. Nested dispatch receives the exact catalog exec can call.
+    anyhow::ensure!(script, "Tool was not declared for this run.");
+    catalog_page(
+        ranked(declared, request, &query),
+        offset,
+        MAX_MATCHES,
+        super::namespaces::call_line,
     )
-    .await?;
-    if super::codemode::scripting(request) == kanto_contracts::configuration::Codemode::Only {
-        let tools = catalog.all();
-        let lines = ranked(&tools, request, &query)
-            .into_iter()
-            .take(MAX_MATCHES)
-            .map(super::namespaces::call_line)
-            .collect::<Vec<_>>();
-        return Ok(if lines.is_empty() {
-            format!("No tool matches \"{query}\".")
-        } else {
-            lines.join("\n")
-        });
-    }
-    let deferred = catalog.deferred;
-    // Tools this chat already has are not listed again, so repeating a broad
-    // query moves on to the remaining matches.
-    let deferred = if chat_id > 0 {
-        let loaded =
-            crate::storage::db::queries::conversations::chat_tools::loaded_tools(database, chat_id)
-                .await?;
-        deferred
-            .into_iter()
-            .filter(|tool| !loaded.contains(&tool.name))
-            .collect()
-    } else {
-        deferred
-    };
-    let mut matches = ranked(&deferred, request, &query);
-    matches.truncate(MAX_MATCHES);
-    if matches.is_empty() {
-        return Ok(format!(
-            "No tool matches \"{query}\". {} tools are not loaded yet; try other words, or an empty query to list them.",
-            deferred.len()
-        ));
-    }
-    if chat_id > 0 {
-        let names = matches
-            .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<Vec<_>>();
-        crate::storage::db::queries::conversations::chat_tools::load_tools(
-            database, chat_id, &names,
-        )
-        .await?;
-    }
-    let lines = matches
-        .iter()
-        .map(|tool| {
-            let source = source(request, tool);
-            let summary = tool
-                .description
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(160)
-                .collect::<String>();
-            if source.is_empty() {
-                format!("- {}: {summary}", tool.name)
-            } else {
-                format!("- {} ({source}): {summary}", tool.name)
-            }
-        })
-        .collect::<Vec<_>>();
-    Ok(format!("{}\nThese tools are now loaded.", lines.join("\n")))
 }
 
 /// A model that calls a deferred tool by name, without searching first, gets
@@ -279,23 +293,36 @@ fn short_line(text: &str, limit: usize) -> String {
     result
 }
 
+pub(super) fn source_description_preview(text: &str) -> Option<String> {
+    let preview = short_line(text, 160);
+    (!preview.is_empty()).then_some(preview)
+}
+
 /// Describe only sources with tools deferred in this run, after policy filtering.
 pub(crate) fn source_list(
     request: &crate::runs::context::AdmittedRunRequest,
     deferred: &[ToolDefinition],
 ) -> String {
     let mut sources = std::collections::BTreeMap::<_, (String, Option<&str>, usize)>::new();
+    let source_descriptions: std::collections::BTreeMap<_, _> = request
+        .installed_tools
+        .iter()
+        .filter_map(|tool| {
+            let (key, _, description) = tool.discovery_source();
+            Some((key, description?))
+        })
+        .collect();
     for tool in deferred {
         let (key, name, description) = if let Some(installed) = request
             .installed_tools
             .iter()
             .find(|installed| installed.definition().name == tool.name)
         {
-            let ((kind, id), name, description) = installed.discovery_source();
+            let ((kind, id), name, _) = installed.discovery_source();
             (
                 (kind.to_owned(), id.to_owned()),
                 format!("{kind}: {name}"),
-                description,
+                source_descriptions.get(&(kind, id)).copied(),
             )
         } else {
             let group = match tool.name.as_str() {
@@ -330,8 +357,7 @@ pub(crate) fn source_list(
     let mut lines = vec!["\n\nYou have access to tools from the following sources:".to_owned()];
     for (name, description, count) in sources.values().take(MAX_SOURCES) {
         let summary = description
-            .map(|text| short_line(text, 160))
-            .filter(|text| !text.is_empty())
+            .and_then(source_description_preview)
             .unwrap_or_else(|| {
                 format!(
                     "{count} deferred tool{}",

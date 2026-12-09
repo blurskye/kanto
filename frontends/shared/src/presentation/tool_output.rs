@@ -5,7 +5,7 @@
 //! `N: line` rows. Both shapes come from the backend renderers; anything that
 //! does not match them exactly returns `None` so the caller keeps the raw text.
 
-use kanto_contracts::tools::project::CommandOutcome;
+use kanto_contracts::tools::project::{CommandOutcome, ReadFile};
 
 /// The note the supervisor writes when a command settled normally.
 pub const SETTLED_NOTE: &str = "Process tree settled. Project writes, if any, remain applied.";
@@ -42,28 +42,11 @@ impl CommandText {
 /// typed outcome the presentation carries.
 #[must_use]
 pub fn command_text(raw: &str, outcome: &CommandOutcome) -> Option<CommandText> {
-    let (header, rest) = raw.split_once('\n')?;
-    if serde_json::from_str::<CommandOutcome>(header).ok().as_ref() != Some(outcome) {
-        return None;
-    }
-    let (note, streams) = rest.split_once("\nstdout:\n")?;
-    let stdout_len = usize::try_from(outcome.stdout_bytes).ok();
-    // The retained byte count places the stderr marker exactly; output that
-    // was converted lossily falls back to the last marker.
-    let split = stdout_len
-        .filter(|len| {
-            streams.is_char_boundary(*len)
-                && streams
-                    .get(*len..)
-                    .is_some_and(|tail| tail.starts_with("\nstderr:\n"))
-        })
-        .or_else(|| streams.rfind("\nstderr:\n"))?;
-    let stdout = streams[..split].to_owned();
-    let stderr = streams[split + "\nstderr:\n".len()..].to_owned();
+    let (note, stdout, stderr) = outcome.rendered_streams(raw)?;
     let note = (note != SETTLED_NOTE && !note.trim().is_empty()).then(|| note.to_owned());
     Some(CommandText {
-        stdout,
-        stderr,
+        stdout: stdout.to_owned(),
+        stderr: stderr.to_owned(),
         note,
     })
 }
@@ -84,11 +67,11 @@ pub struct ReadPage {
 #[must_use]
 pub fn read_page(raw: &str) -> Option<ReadPage> {
     let rest = raw.strip_prefix("Read file, ")?;
-    if let Some(tail) = rest.strip_prefix("0 lines. ") {
-        return (!tail.contains('\n')).then(|| ReadPage {
+    if rest == "0 lines. EOF." {
+        return Some(ReadPage {
             first_line: 1,
             source: String::new(),
-            more: tail != "EOF.",
+            more: false,
         });
     }
     let (header, body) = rest.split_once('\n')?;
@@ -97,20 +80,40 @@ pub fn read_page(raw: &str) -> Option<ReadPage> {
     let (first, last) = range.split_once('-')?;
     let first: u64 = first.parse().ok()?;
     let last: u64 = last.parse().ok()?;
-    if last < first {
+    let after_last = last.checked_add(1)?;
+    let more = next != "EOF.";
+    if more {
+        let offset: u64 = next
+            .strip_prefix("More content: file_read with the same path and offset=")?
+            .strip_suffix('.')?
+            .parse()
+            .ok()?;
+        if offset != after_last {
+            return None;
+        }
+    }
+    let span = last.checked_sub(first)?;
+    if !(1..=ReadFile::MAX_OFFSET).contains(&first) || span >= u64::from(ReadFile::MAX_LINES) {
         return None;
     }
     let mut source = String::with_capacity(body.len());
     let mut number = first;
     for row in body.split_inclusive('\n') {
+        if number >= after_last {
+            return None;
+        }
         let prefix = format!("{number}: ");
-        source.push_str(row.strip_prefix(&prefix)?);
-        number += 1;
+        let line = row.strip_prefix(&prefix)?;
+        if line.is_empty() {
+            return None;
+        }
+        source.push_str(line);
+        number = number.checked_add(1)?;
     }
-    (number == last + 1).then(|| ReadPage {
+    (number == after_last).then_some(ReadPage {
         first_line: first,
         source,
-        more: next != "EOF.",
+        more,
     })
 }
 
@@ -152,7 +155,10 @@ mod tests {
     #[test]
     fn command_output_keeps_a_marker_printed_by_the_command() {
         let stdout = "before\nstderr:\nafter";
-        let facts = outcome(stdout);
+        let facts = CommandOutcome {
+            stderr_bytes: 4,
+            ..outcome(stdout)
+        };
         let text = command_text(
             &recorded(&facts, "Partial output retained.", stdout, "oops"),
             &facts,
@@ -162,6 +168,30 @@ mod tests {
         assert_eq!(text.stderr, "oops");
         assert_eq!(text.note.as_deref(), Some("Partial output retained."));
         assert_eq!(text.shown(), "before\nstderr:\nafter\noops");
+    }
+
+    #[test]
+    fn lossy_output_uses_both_rendered_lengths_or_stays_raw() {
+        let stdout = "old � stdout";
+        let stderr = "stderr:\nerr";
+        let facts = CommandOutcome {
+            output_lossy: true,
+            stderr_bytes: stderr.len() as u64,
+            ..outcome(stdout)
+        };
+        let raw = recorded(&facts, "Partial command output", stdout, stderr);
+        let text = command_text(&raw, &facts).unwrap();
+        assert_eq!(
+            (text.stdout.as_str(), text.stderr.as_str()),
+            (stdout, stderr)
+        );
+
+        let old = CommandOutcome {
+            stdout_bytes: facts.stdout_bytes - 2,
+            ..facts.clone()
+        };
+        assert!(command_text(&recorded(&old, SETTLED_NOTE, stdout, stderr), &old).is_none());
+        assert!(command_text(&recorded(&facts, SETTLED_NOTE, stdout, "err"), &facts).is_none());
     }
 
     #[test]
@@ -193,6 +223,10 @@ mod tests {
     fn read_page_rejects_rows_that_do_not_follow_the_numbers() {
         assert!(read_page("Read file, lines 1-2. EOF.\n1: a\n3: b").is_none());
         assert!(read_page("Read file, lines 1-3. EOF.\n1: a\n2: b").is_none());
+        assert!(read_page(
+            "Read file, lines 18446744073709551615-18446744073709551615. EOF.\n18446744073709551615: a",
+        ).is_none());
+        assert!(read_page("Read file, lines 0-0. EOF.\n0: a").is_none());
         assert!(read_page("Something else").is_none());
     }
 }

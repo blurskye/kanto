@@ -46,6 +46,7 @@ async fn account_snapshots_keep_order_usage_and_last_good_models() {
         payg: payg::Status::Unavailable,
         account_label: None,
         updated_credential: None,
+        codex_usage: None,
     };
     let snapshot = Observation::from_remote("openrouter", &remote, 7).unwrap();
     scoped::publish_account_observation(database, "owner", "openrouter", "first", &snapshot)
@@ -106,7 +107,10 @@ async fn account_snapshots_keep_order_usage_and_last_good_models() {
     assert!(Observation::from_remote("openrouter", &remote, 8).is_err());
     remote.models = vec![model.clone()];
     remote.models[0].id.clear();
-    assert!(Observation::from_remote("openrouter", &remote, 8).is_err());
+    assert!(Observation::from_remote("openrouter", &remote, 8)
+        .unwrap()
+        .models
+        .is_empty());
     remote.models[0] = model.clone();
     remote.models[0].endpoint.clear();
     assert!(Observation::from_remote("openrouter", &remote, 8).is_err());

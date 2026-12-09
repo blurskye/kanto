@@ -23,10 +23,16 @@ class DrawerShell extends StatefulWidget {
     required this.onSettled,
     required this.drawer,
     required this.card,
+    this.fullWidth = false,
+    this.onBack,
   });
 
   final bool open;
   final VoidCallback onClose;
+  final bool fullWidth;
+
+  /// Returns true if Back removed a drawer page instead of closing the drawer.
+  final bool Function()? onBack;
 
   /// Reports the open state a drag settled on, so the owner can keep it.
   final ValueChanged<bool> onSettled;
@@ -123,9 +129,28 @@ class _DrawerShellState extends State<DrawerShell>
   ]);
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => PopScope(
+    canPop: !widget.open,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop && widget.open && widget.onBack?.call() != true) {
+        widget.onClose();
+      }
+    },
+    child: TweenAnimationBuilder<double>(
+      tween: Tween(end: widget.fullWidth ? 1.0 : 0.0),
+      duration: phoneReducedMotion(context) ? Duration.zero : _settle,
+      curve: _curve,
+      builder: (context, full, _) {
+        final partial = _drawerWidth(context);
+        final width =
+            partial + (MediaQuery.sizeOf(context).width - partial) * full;
+        return _buildAtWidth(context, width);
+      },
+    ),
+  );
+
+  Widget _buildAtWidth(BuildContext context, double width) {
     final colors = KantoColors.of(context);
-    final width = _drawerWidth(context);
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onHorizontalDragStart: _dragStart,

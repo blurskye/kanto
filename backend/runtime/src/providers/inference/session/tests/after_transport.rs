@@ -17,11 +17,13 @@ impl HttpDispatchGuard for RevokeAfterCheck {
     ) -> futures_util::future::BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
             self.accepted.authorize_effect(effect).await?;
-            self.resources
-                .store
-                .identity()
-                .revoke_session(&self.token)
-                .await?;
+            if matches!(effect, HttpDispatchEffect::TransportProbe) {
+                self.resources
+                    .store
+                    .identity()
+                    .revoke_session(&self.token)
+                    .await?;
+            }
             Ok(())
         })
     }
@@ -38,8 +40,8 @@ async fn websocket_dispatch_rechecks_the_original_session_after_transport_valida
     let (accepted, _slot) = crate::providers::inference::admission::accept(
         &fixture.resources,
         &fixture.caller,
-        "revoked-after-check",
-        120,
+        crate::providers::inference::admission::IntentBounds::new("revoked-after-check", 120)
+            .unwrap(),
         &request,
     )
     .await
@@ -59,10 +61,29 @@ async fn websocket_dispatch_rechecks_the_original_session_after_transport_valida
         resources: fixture.resources.clone(),
         token: fixture.token.clone(),
     };
-    let result = websocket_dispatch(&network, &guard, HttpDispatchEffect::Generation).await;
+    let authenticated = super::request(&endpoint);
+    let (tx, _rx) = tokio::sync::mpsc::channel(16);
+    let result = super::super::exchange(
+        entry().session.clone(),
+        &authenticated,
+        crate::providers::adapters::find_adapter("openai", "").unwrap(),
+        &model(&endpoint),
+        &[],
+        &tx,
+        &mut VecDeque::new(),
+        wire_body(&authenticated.body).unwrap(),
+        &Default::default(),
+        &network,
+        Arc::new(guard),
+    )
+    .await;
+    assert!(result
+        .err()
+        .expect("the revoked session must refuse the socket")
+        .is::<crate::identity::caller::CallerRevoked>());
     assert!(
-        result.is_err(),
-        "revoked original session must refuse the socket effect"
+        fixture.caller.verify().await.is_err(),
+        "the upgrade claim reached revocation"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())

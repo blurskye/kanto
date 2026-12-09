@@ -13,7 +13,6 @@ pub static ADAPTER: ApiKeyProtocolAdapter =
             "anthropic",
         ))
         .with_capability_override(configure_reasoning)
-        .with_thinking_controls(thinking_controls)
         .with_cache_policy(cache_policy);
 
 fn manual_thinking(model: &crate::providers::Model) -> bool {
@@ -24,35 +23,32 @@ fn manual_thinking(model: &crate::providers::Model) -> bool {
         })
 }
 
-fn configure_reasoning(models: &mut [crate::providers::Model]) {
+pub(super) fn configure_reasoning(models: &mut [crate::providers::Model]) {
     use crate::providers::{CapabilityStatus, ThinkingVariant};
     for model in models {
-        let opus45 = model.id.to_ascii_lowercase().replace('.', "-").contains("opus-4-5");
+        let id = model.id.to_ascii_lowercase().replace('.', "-");
+        let opus45 = id.contains("opus-4-5");
         if opus45 {
-            crate::providers::discovery::set_reasoning_wire_format(&mut model.capabilities, ReasoningWireFormat::AnthropicManualEffort);
+            crate::providers::discovery::set_reasoning_wire_format(
+                model,
+                ReasoningWireFormat::AnthropicManualEffort,
+            );
         } else if manual_thinking(model) {
             if let CapabilityStatus::Available { value } = &mut model.capabilities.reasoning {
                 value.variants.clear();
                 value.wire_format = CapabilityStatus::Unavailable;
             }
             model.thinking_variants = vec![ThinkingVariant::Default];
-        } else {
-            let id = model.id.to_ascii_lowercase().replace('.', "-");
-            if ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"].iter().any(|family| id.contains(family)) {
-                crate::providers::discovery::set_reasoning_wire_format(&mut model.capabilities, ReasoningWireFormat::AnthropicAdaptiveEffort);
-            }
+        } else if ["opus-4-6", "opus-4-7", "opus-4-8", "sonnet-4-6"]
+            .iter()
+            .any(|family| id.contains(family))
+        {
+            crate::providers::discovery::set_reasoning_wire_format(
+                model,
+                ReasoningWireFormat::AnthropicAdaptiveEffort,
+            );
         }
     }
-}
-
-fn thinking_controls(model: &crate::providers::Model) -> crate::providers::model_settings::ThinkingControls {
-    use crate::providers::model_settings::{ThinkingControls, ThinkingToggle, ThinkingBudget};
-    if manual_thinking(model)
-        && model.capabilities.reasoning.value().is_some_and(|r| r.supported)
-        && model.capabilities.max_output_tokens.value().is_some_and(|cap| *cap > 1024)
-    {
-        ThinkingControls { toggle: Some(ThinkingToggle::Anthropic), budget: Some(ThinkingBudget::Anthropic), min_budget: 1024, max_budget: None }
-    } else { ThinkingControls::default() }
 }
 
 pub(super) fn cache_policy(request: &super::ChatRequest, body: &mut serde_json::Value) {
@@ -111,15 +107,8 @@ pub(super) fn cache_policy(request: &super::ChatRequest, body: &mut serde_json::
             }
         }
     }
-    if let Some(message) = body
-        .get_mut("messages")
-        .and_then(Value::as_array_mut)
-        .and_then(|messages| messages.last_mut())
-    {
-        if let Some(text) = message.get("content").and_then(Value::as_str) {
-            message["content"] = json!([{"type":"text", "text":text}]);
-        }
-        if let Some(part) = message
+    fn last_block(message: &mut Value) -> Option<&mut Value> {
+        message
             .get_mut("content")
             .and_then(Value::as_array_mut)
             .and_then(|parts| {
@@ -130,8 +119,29 @@ pub(super) fn cache_policy(request: &super::ChatRequest, body: &mut serde_json::
                     )
                 })
             })
-        {
-            mark(part);
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        // Text always goes as blocks, so a message has the same bytes whether
+        // or not it carries a mark in this request.
+        for message in messages.iter_mut() {
+            if let Some(text) = message.get("content").and_then(Value::as_str) {
+                message["content"] = json!([{"type":"text", "text":text}]);
+            }
+        }
+        // The newest block, then the end of the previous request: the message
+        // before the newest assistant turn. That one still hits when a turn adds
+        // more blocks than the provider looks back over.
+        let previous = messages
+            .iter()
+            .rposition(|message| {
+                message.get("role").and_then(Value::as_str) == Some("assistant")
+            })
+            .and_then(|index| index.checked_sub(1));
+        let newest = messages.len().checked_sub(1);
+        for index in [newest, previous].into_iter().flatten() {
+            if let Some(part) = last_block(&mut messages[index]) {
+                mark(part);
+            }
         }
     }
 }
@@ -166,5 +176,32 @@ mod tests {
         cache_policy(&request, &mut body);
         assert_eq!(body, prior);
         assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    // Append-only history: the previous request's end keeps a mark, and text
+    // goes as blocks everywhere, so earlier messages keep their bytes.
+    #[test]
+    fn cache_marks_the_newest_block_and_where_the_previous_request_ended() {
+        let mut request: super::super::ChatRequest = serde_json::from_value(
+            serde_json::json!({"provider_id":"claude","model_id":"fixture","messages":[]}),
+        )
+        .unwrap();
+        request.cache_key = Some("backend-scope".into());
+        let mut body = serde_json::json!({"tools":[{"name":"read"}],"system":"base","messages":[
+            {"role":"user","content":"first"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"a","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"one"},{"type":"tool_result","tool_use_id":"b","content":"two"}]}
+        ]});
+        cache_policy(&request, &mut body);
+        let ephemeral = serde_json::json!({"type":"ephemeral"});
+        assert_eq!(body["tools"][0]["cache_control"], ephemeral);
+        assert_eq!(body["system"][0]["cache_control"], ephemeral);
+        assert_eq!(body["messages"][2]["content"][1]["cache_control"], ephemeral);
+        assert_eq!(
+            body["messages"][0]["content"],
+            serde_json::json!([{"type":"text","text":"first","cache_control":ephemeral}])
+        );
+        assert!(body["messages"][1]["content"][0].get("cache_control").is_none());
+        assert!(body["messages"][2]["content"][0].get("cache_control").is_none());
     }
 }

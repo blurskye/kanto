@@ -15,22 +15,6 @@ fn cookie_theme(cookie: &str) -> Option<Theme> {
 }
 
 pub(crate) fn initial() -> DeviceAppearance {
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(feature = "server"),
-        any(feature = "webview", feature = "device-store")
-    ))]
-    {
-        return dioxus::prelude::use_hook(|| {
-            crate::platform::preferences::load_initial(
-                crate::platform::preferences::Preference::Appearance,
-            )
-            .ok()
-            .flatten()
-            .and_then(|raw| DeviceAppearance::parse(&raw).ok())
-            .unwrap_or_default()
-        });
-    }
     #[cfg(any(target_arch = "wasm32", feature = "server"))]
     {
         let theme: Option<String> = dioxus::prelude::use_server_cached(|| {
@@ -59,11 +43,7 @@ pub(crate) fn initial() -> DeviceAppearance {
             ..Default::default()
         };
     }
-    #[cfg(all(
-        not(target_arch = "wasm32"),
-        not(feature = "server"),
-        not(any(feature = "webview", feature = "device-store"))
-    ))]
+    #[cfg(all(not(target_arch = "wasm32"), not(feature = "server")))]
     DeviceAppearance::default()
 }
 
@@ -81,32 +61,7 @@ pub(crate) fn remember(theme: Theme) {
             ));
         }
     }
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    dioxus::prelude::spawn(async move {
-        let _ = crate::platform::android::call(move |env, activity| {
-            let theme = env.new_string(theme.as_str())?;
-            env.call_method(
-                activity,
-                "rememberTheme",
-                "(Ljava/lang/String;)V",
-                &[(&theme).into()],
-            )?;
-            Ok(())
-        })
-        .await;
-    });
-    #[cfg(not(any(
-        target_arch = "wasm32",
-        all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        )
-    )))]
+    #[cfg(not(target_arch = "wasm32"))]
     let _ = theme;
 }
 

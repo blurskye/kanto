@@ -11,7 +11,7 @@ fn result(answer: &str) -> SearchResult {
         sources: vec![ToolSource {
             title: "Example".into(),
             url: "https://example.com/".into(),
-            excerpt: None,
+            excerpt: Some("A useful excerpt.".into()),
         }],
         notes: Vec::new(),
     }
@@ -81,7 +81,8 @@ async fn single_queries_one_backend() {
         |_| async { panic!("single must not combine") },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .output;
     assert_eq!(*calls.lock().unwrap(), ["a"]);
     assert!(output.contains("Answer [1]"));
     assert!(output.contains("[1] Example — https://example.com/"));
@@ -95,14 +96,19 @@ async fn raw_groups_results_and_tolerates_failure() {
         "question",
         |provider| async move {
             if provider == "bad" {
-                anyhow::bail!("private upstream error")
+                return normalize(
+                    "test",
+                    crate::tools::presentation::failed("private upstream error"),
+                    Vec::new(),
+                );
             }
             Ok(result(&format!("Answer from {provider}")))
         },
         |_| async { panic!("raw must not combine") },
     )
     .await
-    .unwrap();
+    .unwrap()
+    .output;
     assert!(output.contains("## a"));
     assert!(output.contains("## b"));
     assert!(output.contains("bad: search failed"));
@@ -113,7 +119,7 @@ async fn raw_groups_results_and_tolerates_failure() {
         SearchMode::Raw,
         &["bad".into()],
         "question",
-        |_| async { anyhow::bail!("failed") },
+        |_| async { Err(SearchFailure::Failed) },
         |_| async { Ok(String::new()) }
     )
     .await
@@ -124,11 +130,24 @@ async fn raw_groups_results_and_tolerates_failure() {
 async fn combined_builds_one_utility_request_from_results() {
     let request: AdmittedRunRequest = serde_json::from_value(json!({"chat_id":1,"prompt":"test","preferred_provider_id":"chat","preferred_model_id":"current","preferred_account_id":"account"})).unwrap();
     let settings = SearchSettings::default();
-    let output = search(
+    let query = format!("the query{}", " ".repeat(QUERY_LIMIT - "the query".len()));
+    let combined = search(
         SearchMode::Combined,
-        &["a".into(), "b".into()],
-        "the query",
-        |provider| async move { Ok(result(&format!("Evidence from {provider}"))) },
+        &["a".into(), "b".into(), "long".into(), "slow".into()],
+        &query,
+        |provider| async move {
+            match provider.as_str() {
+                "slow" => Err(SearchFailure::Unknown),
+                "long" => {
+                    let mut long = result("");
+                    long.sources[0].title = "Uncited title".into();
+                    long.sources[0].excerpt = Some("Uncited evidence".into());
+                    long.sources[0].url.push_str(&"a".repeat(1000));
+                    Ok(long)
+                }
+                _ => Ok(result(&format!("Evidence from {provider}"))),
+            }
+        },
         |prompt| async {
             let utility = utility_request(&request, &settings, prompt).unwrap();
             assert_eq!(utility.provider_id, "chat");
@@ -140,14 +159,27 @@ async fn combined_builds_one_utility_request_from_results() {
             assert!(text.contains("Evidence from a"));
             assert!(text.contains("Evidence from b"));
             assert!(text.contains("[2] Example"));
+            assert!(text.contains("A useful excerpt."));
             assert!(text.contains("provided results only"));
+            assert!(text.contains("Uncited title"));
+            assert!(text.contains("Uncited evidence"));
+            assert!(!text.contains("[3]"));
             Ok("Short answer [1][2]".into())
         },
     )
     .await
     .unwrap();
+    assert_eq!(
+        crate::tools::presentation::outcome(&combined),
+        kanto_contracts::runs::ToolOutcome::Unknown
+    );
+    let output = combined.output;
     assert!(output.starts_with("Short answer [1][2]"));
+    assert!(output.contains("slow: outcome unknown"));
+    assert!(!output.contains("[3]"));
     assert!(output.contains("Sources:"));
+    assert!(output.contains("[2] Example"));
+    assert!(output.contains("A useful excerpt."));
     let settings = SearchSettings {
         combine_model: Some(SearchModel {
             provider_id: "different".into(),
@@ -174,6 +206,7 @@ fn unsupported_filters_produce_notes_and_codex_uses_days() {
     assert_eq!(mapped["allowed_domains"], json!(["example.com"]));
     assert_eq!(notes.len(), 1);
     let output = normalize(
+        &claude.definition.name,
         ProjectToolResult {
             ok: true,
             output: "Answer".into(),
@@ -183,7 +216,7 @@ fn unsupported_filters_produce_notes_and_codex_uses_days() {
         notes,
     )
     .unwrap();
-    assert!(render(&output, 1, 6000).contains("cannot apply the time filter"));
+    assert!(render(&output, 6000, &mut Vec::new()).contains("cannot apply the time filter"));
     let codex = crate::providers::adapters::find_adapter("openai", "codex_signin")
         .unwrap()
         .exported_tools()
@@ -205,15 +238,22 @@ fn unsupported_filters_produce_notes_and_codex_uses_days() {
     let (mapped, notes) = backend_arguments(&query, &xai.definition);
     assert_eq!(mapped["allowed_domains"].as_array().unwrap().len(), 5);
     assert!(notes[0].contains("first 5 domains"));
+
+    let mut unsupported = xai.definition;
+    unsupported.name = "zai__web_search".into();
+    unsupported.parameters = json!({
+        "properties": {"search_domain_filter": {"type": "string", "maxItems": 0}}
+    });
+    let (mapped, notes) = backend_arguments(&query, &unsupported);
+    assert!(mapped.get("search_domain_filter").is_none());
+    assert!(notes[0].contains("cannot apply the domain filter"));
 }
 
 #[test]
-fn mcp_sources_and_output_are_bounded() {
-    let sources = output_sources(
-        r#"{"content":[{"text":"{\"search_result\":[{\"title\":\"Example\",\"link\":\"https://example.com/\"}]}"}]}"#,
-    );
-    assert_eq!(sources.len(), 1);
+fn unicode_queries_and_output_are_bounded() {
+    assert!(decode_arguments(&json!({"query":"字".repeat(QUERY_LIMIT)})).is_ok());
+    assert!(decode_arguments(&json!({"query":"字".repeat(QUERY_LIMIT + 1)})).is_err());
     let mut large = result(&"字".repeat(10000));
     large.sources = vec![large.sources[0].clone(); 20];
-    assert!(render(&large, 1, 6000).chars().count() <= 6000);
+    assert!(render(&large, 6000, &mut Vec::new()).chars().count() <= 6000);
 }

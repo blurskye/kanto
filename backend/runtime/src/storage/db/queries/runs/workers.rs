@@ -4,6 +4,10 @@ use crate::storage::db::Database;
 /// Caller attempts share a conversation; siblings of a worker never enter its subtree.
 const DESCENDANTS: &str = "with recursive callers(id,previous_run_id,chat_id) as (select id,previous_run_id,chat_id from agent_runs where id=$1 union select r.id,r.previous_run_id,r.chat_id from agent_runs r join callers c on r.id=c.previous_run_id and r.chat_id=c.chat_id), descendants(id) as (select id from agent_runs where parent_run_id in (select id from callers) union select r.id from agent_runs r join descendants d on r.parent_run_id=d.id or r.previous_run_id=d.id)";
 
+const STARTED_AT: &str = "(select e.created_at from agent_run_events e where e.run_id=r.id
+    and case when json_valid(e.event_json) then json_extract(e.event_json,'$.type') end='run_started'
+    order by e.sequence limit 1)";
+
 pub async fn is_descendant(
     database: &Database,
     caller: &str,
@@ -22,7 +26,7 @@ pub async fn is_descendant(
 pub struct WorkerDetails {
     pub run_id: String,
     pub status: String,
-    pub started_at: String,
+    pub started_at: Option<String>,
     pub last_activity: String,
     pub summary: Option<String>,
     pub total: i64,
@@ -34,7 +38,7 @@ pub async fn descendants(
     limit: i64,
     offset: i64,
 ) -> anyhow::Result<Vec<WorkerDetails>> {
-    Ok(sqlx::QueryBuilder::new(DESCENDANTS).push(" select count(*) over() as total,r.id as run_id,r.lifecycle_status as status,r.created_at as started_at,coalesce((select created_at from agent_run_events where run_id=r.id order by sequence desc limit 1),r.updated_at) as last_activity,case when r.lifecycle_status in ('completed','failed','cancelled','interrupted') then substr(coalesce(r.error,(select content from worker_results where run_id=r.id),(select content from root_reports where child_run_id=r.id),(select content from messages where chat_id=r.chat_id and role='assistant' order by id desc limit 1)),1,240) end as summary from agent_runs r join descendants d on d.id=r.id order by case when r.lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,last_activity desc,r.rowid desc limit $2 offset $3").build_query_as()
+    Ok(sqlx::QueryBuilder::new(DESCENDANTS).push(format!(" select count(*) over() as total,r.id as run_id,r.lifecycle_status as status,{STARTED_AT} as started_at,coalesce((select created_at from agent_run_events where run_id=r.id order by sequence desc limit 1),r.updated_at) as last_activity,case when r.lifecycle_status in ('completed','failed','cancelled','interrupted') then substr(coalesce(r.error,(select content from worker_results where run_id=r.id),(select content from root_reports where child_run_id=r.id),(select content from messages where chat_id=r.chat_id and role='assistant' order by id desc limit 1)),1,240) end as summary from agent_runs r join descendants d on d.id=r.id order by case when r.lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,last_activity desc,r.rowid desc limit $2 offset $3")).build_query_as()
         .bind(caller).bind(limit).bind(offset).fetch_all(database.pool()).await?)
 }
 
@@ -183,7 +187,8 @@ mod tests {
                 .bind(i64::from(parent.is_some())).bind(state)
                 .execute(database.pool()).await.unwrap();
         }
-        let rows = worker_rows(database, "r2").await.unwrap();
+        let (rows, more) = worker_rows(database, "r2").await.unwrap();
+        assert!(!more);
         let ids = rows
             .iter()
             .map(|row| row.0.as_str())
@@ -203,28 +208,39 @@ mod tests {
     }
 }
 
-pub async fn worker_rows(database: &Database, root: &str) -> anyhow::Result<Vec<WorkerRow>> {
+pub async fn worker_rows(
+    database: &Database,
+    root: &str,
+) -> anyhow::Result<(Vec<WorkerRow>, bool)> {
     // Keep linked attempts and workers from other turns in the same chat,
     // even when a newer turn did not delegate. Within the bound, keep active
     // work and the newest completed work first.
     // Use lifecycle events, not creation or last activity, for execution times.
-    Ok(sqlx::QueryBuilder::new(DESCENDANTS)
-        .push(" select r.id,r.chat_id,r.parent_run_id,r.depth,r.request_json,r.lifecycle_status,r.phase,r.error,
+    let mut rows: Vec<WorkerRow> = sqlx::QueryBuilder::new(DESCENDANTS)
+        .push(format!(" , priority_page as (
+            select * from agent_runs where id in (select id from callers union select id from descendants)
+                or coalesce(root_run_id,id) in (select distinct coalesce(w.root_run_id,w.id) from agent_runs w
+                    join agent_runs root on root.id=coalesce(w.root_run_id,w.id)
+                    where root.chat_id=(select chat_id from agent_runs where id=$1) and w.parent_run_id is not null)
+            order by case when lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,created_at desc,id desc limit 257
+        ), ranked as (
+            select *, row_number() over (order by case when lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,created_at desc,id desc) as priority
+            from priority_page
+        )
+        select r.id,r.chat_id,r.parent_run_id,r.depth,r.request_json,r.lifecycle_status,r.phase,r.error,
             unixepoch(r.created_at),
-            (select unixepoch(e.created_at) from agent_run_events e where e.run_id=r.id
-                and case when json_valid(e.event_json) then json_extract(e.event_json,'$.type') end='run_started'
-                order by e.sequence limit 1),
+            unixepoch({STARTED_AT}),
             case when r.lifecycle_status in ('completed','failed','cancelled','interrupted') then
                 (select unixepoch(e.created_at) from agent_run_events e where e.run_id=r.id
                     and case when json_valid(e.event_json) then json_extract(e.event_json,'$.type') end=('run_'||r.lifecycle_status)
                     order by e.sequence desc limit 1)
             end,
             coalesce(r.root_run_id,r.id)
-            from (select * from agent_runs where id in (select id from callers union select id from descendants)
-                or coalesce(root_run_id,id) in (select distinct coalesce(w.root_run_id,w.id) from agent_runs w
-                    join agent_runs root on root.id=coalesce(w.root_run_id,w.id)
-                    where root.chat_id=(select chat_id from agent_runs where id=$1) and w.parent_run_id is not null)
-                order by case when lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,created_at desc,id desc limit 257) r
-            order by case when r.lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,r.depth,r.created_at,r.id")
-        .build_query_as().bind(root).fetch_all(database.pool()).await?)
+            from ranked r
+            order by (r.priority=257),case when r.lifecycle_status in ('queued','running','cancelling') then 0 else 1 end,r.depth,r.created_at,r.id"))
+        .build_query_as().bind(root).fetch_all(database.pool()).await?;
+    // The lookahead stays last regardless of the display order of the kept rows.
+    let more = rows.len() > 256;
+    rows.truncate(256);
+    Ok((rows, more))
 }

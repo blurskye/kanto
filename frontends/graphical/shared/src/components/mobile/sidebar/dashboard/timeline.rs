@@ -5,7 +5,7 @@ use super::Ctx;
 use crate::{
     components::{
         mobile::sheet::{use_sheet_gate, Sheet},
-        shared::avatar::{AvatarHost, BotAvatar},
+        shared::avatar::BotAvatar,
     },
     features::{
         attention::needs,
@@ -17,10 +17,11 @@ use crate::{
             },
             timeline::{
                 day_label, labelled_ghosts, pack_rows, run_end, run_start, Ghost, TimelineView,
-                Touches, DAY,
+                Touches,
             },
         },
     },
+    platform::frame,
     primitives::{
         controls::{Button, Div},
         motion::clock_ms,
@@ -31,14 +32,14 @@ use kanto_contracts::runs::{
     history::{RunKind, RunRecord},
     RunLifecycleState,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, rc::Rc};
 
 /// Row pitch and bar height, in px.
 const PITCH: f64 = 21.6;
 const BAR: f64 = 16.2;
 
-fn clock(at: f64, offset: i32) -> String {
-    needs::clock((at / 1000.0).floor() as i64, offset)
+fn clock(at: f64, view: &TimelineView) -> String {
+    needs::clock((at / 1000.0).floor() as i64, view.offset_at(at))
 }
 
 /// The machine's lane as drawn.
@@ -61,12 +62,10 @@ pub(super) fn lane(
 ) -> (Option<Lane>, Vec<Ghost>) {
     let now = v.now;
     let end_of = |run: &RunRecord| run_end(run).unwrap_or(now);
-    let offset = v.offset_minutes;
     // A ghost label's width: padding, avatar, then the clock and title.
     let room = |ghost: &Ghost| {
         10.8 + if ghost.bot.is_some() { 14.4 } else { 0.0 }
-            + 5.76
-                * (clock(ghost.at, offset).chars().count() + 1 + ghost.title.chars().count()) as f64
+            + 5.76 * (clock(ghost.at, v).chars().count() + 1 + ghost.title.chars().count()) as f64
     };
     let flip = |ghost: &Ghost| v.at(ghost.at) > 60.0;
     let lane = (!runs.is_empty() || !ghosts.is_empty()).then(|| {
@@ -84,10 +83,11 @@ pub(super) fn lane(
             .cloned()
             .collect();
         let day = v.day();
+        let day_end = v.day_end(day);
         let on_day: Vec<&RunRecord> = runs
             .iter()
             .filter(|run| {
-                run.parent_run_id.is_none() && end_of(run) >= day && run_start(run) < day + DAY
+                run.parent_run_id.is_none() && end_of(run) >= day && run_start(run) < day_end
             })
             .collect();
         let live = on_day.iter().filter(|run| run_end(run).is_none()).count();
@@ -141,24 +141,21 @@ pub(super) fn lane(
 
 /// Half the ticks carry a label on a phone; the one under the now tag stays quiet.
 pub(super) fn axis(v: &TimelineView, width: f64) -> Vec<(f64, bool, String)> {
-    let midnights = v.midnights();
-    let ticks = v.ticks();
+    let ticks = v.axis_ticks();
     let few = ticks.len() <= 6;
     ticks
         .iter()
         .enumerate()
-        .filter_map(|(index, tick)| {
-            let day = midnights.contains(tick);
+        .filter_map(|(index, &(tick, day))| {
             let near_now = v.shows_now()
-                && (v.at(*tick) - v.at(v.now)).abs() / 100.0 * width
-                    < if day { 64.0 } else { 42.0 };
+                && (v.at(tick) - v.at(v.now)).abs() / 100.0 * width < if day { 64.0 } else { 42.0 };
             ((day || index % 2 == 0 || few) && !near_now).then(|| {
                 let label = if day {
-                    day_label(v, *tick)
+                    day_label(v, tick)
                 } else {
-                    clock(*tick, v.offset_minutes)
+                    clock(tick, v)
                 };
-                (*tick, day, label)
+                (tick, day, label)
             })
         })
         .collect()
@@ -168,12 +165,11 @@ pub(super) fn axis(v: &TimelineView, width: f64) -> Vec<(f64, bool, String)> {
 pub(super) fn PhoneTimeline(
     view: Signal<TimelineView>,
     /// Every run read so far, today's and earlier days'.
-    runs: Vec<RunRecord>,
+    runs: Rc<Vec<RunRecord>>,
     /// Scheduled runs within a day, past now.
     ghosts: Vec<Ghost>,
     machine: String,
     groups: Groups,
-    offset: i32,
     #[props(default = true)] loaded: bool,
 ) -> Element {
     let ctx = use_context::<Ctx>();
@@ -182,6 +178,7 @@ pub(super) fn PhoneTimeline(
     let mut left = use_signal(|| 0.0_f64);
     let mut axis_node = use_signal(|| None::<std::rc::Rc<MountedData>>);
     let mut touches = use_signal(Touches::default);
+    let mut dragged_release = use_signal(|| None::<(f64, f64)>);
     // The bar whose sheet is open, by id; the sheet keeps the last copy if the run drops out.
     let mut peek = use_signal(|| None::<RunRecord>);
     // Live bars grow and the now line moves each second.
@@ -195,7 +192,6 @@ pub(super) fn PhoneTimeline(
     let v = view.read().clone();
     let now = v.now;
     let track = width();
-    let ghosts: Vec<Ghost> = ghosts.into_iter().filter(|ghost| ghost.at > now).collect();
     let (lane, later) = lane(&v, &runs, &ghosts, track);
     let end_of = |run: &RunRecord| run_end(run).unwrap_or(now);
     // A bar that began before the window is drawn from the edge, cut flat, with its title in the part you can see.
@@ -211,15 +207,9 @@ pub(super) fn PhoneTimeline(
     let titled = |run: &RunRecord| {
         shown_px(run) >= (18.0 + 5.85 * run.title.chars().count() as f64).min(64.8)
     };
-    let ticks: Vec<(f64, bool)> = {
-        let midnights = v.midnights();
-        v.ticks()
-            .into_iter()
-            .map(|tick| (tick, midnights.contains(&tick)))
-            .collect()
-    };
+    let ticks = v.axis_ticks();
     let axis_ticks = axis(&v, track);
-    let shows_now = v.shows_now();
+    let shows_now = v.is_today() && v.shows_now();
     let now_at = v.at(now) / 100.0;
 
     let x_of = move |event: &PointerEvent| event.client_coordinates().x - *left.peek();
@@ -229,6 +219,7 @@ pub(super) fn PhoneTimeline(
         {
             return;
         }
+        dragged_release.set(None);
         let first = !touches.peek().active();
         if first && view.peek().moving {
             view.with_mut(TimelineView::stop);
@@ -239,7 +230,7 @@ pub(super) fn PhoneTimeline(
                 event.pointer_id(),
                 x_of(&event),
                 y,
-                clock_ms(),
+                frame::now(),
                 *width.peek(),
                 &view.peek(),
             )
@@ -249,31 +240,71 @@ pub(super) fn PhoneTimeline(
         if !touches.peek().active() {
             return;
         }
+        if event.pointer_type() == "mouse"
+            && !event
+                .held_buttons()
+                .contains(dioxus::html::input_data::MouseButton::Primary)
+        {
+            touches.with_mut(|held| {
+                held.up(
+                    event.pointer_id(),
+                    clock_ms(),
+                    false,
+                    *width.peek(),
+                    &view.peek(),
+                );
+            });
+            return;
+        }
         let (x, y) = (x_of(&event), event.client_coordinates().y);
         let id = event.pointer_id();
         let track = *width.peek();
         let mut held = touches.peek().clone();
         let mut next = view.peek().clone();
-        held.moved_to(id, x, y, clock_ms(), track, &mut next);
+        held.moved_to(id, x, y, frame::now(), track, &mut next);
         if next != *view.peek() {
             view.set(next);
         }
         touches.set(held);
     };
-    let mut release = move |event: PointerEvent| {
-        let touch = event.pointer_type() != "mouse";
-        let speed = touches.with_mut(|held| {
-            held.up(
+    let mut release = move |event: PointerEvent, on_button: bool| {
+        let (speed, dragged) = touches.with_mut(|held| {
+            let dragged = on_button && held.moved_pointer(event.pointer_id());
+            let speed = held.up(
                 event.pointer_id(),
-                clock_ms(),
-                touch,
+                frame::now(),
+                event.pointer_type() == "touch",
                 *width.peek(),
                 &view.peek(),
-            )
+            );
+            if !held.active() {
+                held.take_moved();
+            }
+            (speed, dragged)
         });
+        if dragged {
+            let at = event.client_coordinates();
+            dragged_release.set(Some((at.x.floor(), at.y.floor())));
+        }
         if let Some(speed) = speed {
             fling(view, speed, reduced);
         }
+    };
+
+    let mut click_allowed = move |event: MouseEvent| {
+        let release = dragged_release.take();
+        // Browser clicks have a click count. The native bridge serializes
+        // coordinates but not that count; programmatic clicks have no position.
+        #[cfg(target_arch = "wasm32")]
+        if event
+            .downcast::<web_sys::MouseEvent>()
+            .is_some_and(|e| e.detail() == 0)
+        {
+            return true;
+        }
+        let at = event.client_coordinates();
+        let at = (at.x.floor(), at.y.floor());
+        at == (0.0, 0.0) || release != Some(at)
     };
 
     // The open sheet shows the run as last read, so a live bar's sheet keeps up.
@@ -301,20 +332,33 @@ pub(super) fn PhoneTimeline(
                     }
                 },
                 for (tick, day, label) in axis_ticks {
-                    small { key: "{tick}", class: match (day, v.at(tick) < 5.0) { (true, true) => "day edge", (true, false) => "day", (false, true) => "edge", _ => "" },
-                        style: "left:{v.at(tick)}%", "{label}" }
+                    small { key: "{tick}", class: if day { "day" } else { "" },
+                        style: "--tick:{v.at(tick)}%;--half-label:{label.chars().count() as f64 / 2.0}ch", "{label}" }
                 }
-                if shows_now { b { class: "pt-now-tag", i {} {clock(now, offset)} } }
+                if shows_now { b { class: "pt-now-tag", i {} {clock(now, &v)} } }
             }
             Div { class: "pt-body", role: "group", aria_label: "Timeline. Swipe to pan, pinch to zoom.", tabindex: "0",
                 onpointerdown: move |event| press(event),
                 onpointermove: move |event| moving(event),
-                onpointerup: move |event| release(event),
-                onpointercancel: move |_| touches.with_mut(Touches::cancel),
+                onpointerup: move |event| release(event, false),
+                onpointerleave: move |event: PointerEvent| {
+                    if event.pointer_type() == "mouse" {
+                        touches.with_mut(|held| {
+                            held.up(event.pointer_id(), clock_ms(), false, *width.peek(), &view.peek());
+                        });
+                        dragged_release.set(None);
+                    }
+                },
+                onpointercancel: move |_| {
+                    touches.with_mut(Touches::cancel);
+                    dragged_release.set(None);
+                },
+                onclick: move |_| { dragged_release.take(); },
                 onkeydown: move |event: KeyboardEvent| {
                     if event.is_composing() { return; }
                     let nudge = view.peek().span / 8.0;
                     match event.key() {
+                        Key::Enter => { dragged_release.set(None); return; }
                         Key::ArrowLeft => view.with_mut(|view| view.pan(-nudge)),
                         Key::ArrowRight => view.with_mut(|view| view.pan(nudge)),
                         Key::Home => { let target = view.with_mut(TimelineView::go_now); glide(view, target, reduced); }
@@ -324,6 +368,7 @@ pub(super) fn PhoneTimeline(
                             "+" | "=" => view.with_mut(|view| view.zoom(0.8, 0.5)),
                             "-" | "_" => view.with_mut(|view| view.zoom(1.25, 0.5)),
                             "0" => { let target = view.with_mut(TimelineView::go_now); glide(view, target, reduced); }
+                            " " => { dragged_release.set(None); return; }
                             _ => return,
                         },
                         _ => return,
@@ -357,12 +402,10 @@ pub(super) fn PhoneTimeline(
                                         rsx! {
                                             Button { key: "{run.run_id}", r#type: "button", class: "{classes}", "data-kind": today::kind(run.kind), style,
                                                     aria_label: "{label}", aria_haspopup: "dialog",
+                                                    onpointerup: move |event| release(event, true),
                                                     onclick: {
                                                         let run = run.clone();
-                                                        move |_| {
-                                                            if touches.with_mut(Touches::take_moved) { return; }
-                                                            peek.set(Some(run.clone()));
-                                                        }
+                                                        move |event| if click_allowed(event) { peek.set(Some(run.clone())); }
                                                     },
                                                     if let Some(bot) = run.bot_id.clone() { BotAvatar { id: bot, size: 11, working: live } }
                                                     if failed { Glyph { name: "error", size: 9 } }
@@ -375,12 +418,13 @@ pub(super) fn PhoneTimeline(
                             for ghost in lane.near.iter().cloned() {
                                 {
                                     let top = lane.height - 5.4 - PITCH + 2.7;
-                                    let text = format!("{} {}", clock(ghost.at, offset), ghost.title);
+                                    let text = format!("{} {}", clock(ghost.at, &v), ghost.title);
                                     if lane.labelled.contains(&ghost.id) {
                                         rsx! {
                                             Button { key: "{ghost.id}", r#type: "button", class: if v.at(ghost.at) > 60.0 { "pt-ghost flip" } else { "pt-ghost" },
                                                     style: "left:{v.at(ghost.at)}%;top:{top}px;height:{BAR}px",
-                                                    onclick: move |_| ctx.open_scheduled(),
+                                                    onpointerup: move |event| release(event, true),
+                                                    onclick: move |event| if click_allowed(event) { ctx.open_scheduled(); },
                                                     if let Some(bot) = ghost.bot.clone() { BotAvatar { id: bot, size: 11 } }
                                                     span { "{text}" }
                                             }
@@ -389,7 +433,8 @@ pub(super) fn PhoneTimeline(
                                         rsx! {
                                             Button { key: "{ghost.id}", r#type: "button", class: "pt-ghost-mark",
                                                 style: "left:{v.at(ghost.at)}%;top:{top}px;height:{BAR}px", aria_label: "{text}",
-                                                onclick: move |_| ctx.open_scheduled() }
+                                                onpointerup: move |event| release(event, true),
+                                                onclick: move |event| if click_allowed(event) { ctx.open_scheduled(); } }
                                         }
                                     }
                                 }
@@ -410,13 +455,13 @@ pub(super) fn PhoneTimeline(
                 p { class: "pt-later",
                     "Later · "
                     Button { r#type: "button", onclick: move |_| ctx.open_scheduled(),
-                        {format!("{} {}", clock(first.at, offset), first.title)} }
+                        {format!("{} {}", clock(first.at, &v), first.title)} }
                     if later.len() > 1 { " · +{later.len() - 1}" }
                 }
             }
         }
         if let Some(run) = peeked {
-            RunSheet { run, groups, now, offset, on_close: move |_| peek.set(None) }
+            RunSheet { run, groups, now, view: v.clone(), on_close: move |_| peek.set(None) }
         }
     }
 }
@@ -428,7 +473,7 @@ pub(super) fn RunSheet(
     run: RunRecord,
     groups: Groups,
     now: f64,
-    offset: i32,
+    view: TimelineView,
     on_close: EventHandler<()>,
 ) -> Element {
     let ctx = use_context::<Ctx>();
@@ -445,8 +490,8 @@ pub(super) fn RunSheet(
     let end = run_end(&run);
     let when = format!(
         "{}–{} · {}",
-        clock(start, offset),
-        end.map_or_else(|| "now".to_owned(), |end| clock(end, offset)),
+        clock(start, &view),
+        end.map_or_else(|| "now".to_owned(), |end| clock(end, &view)),
         needs::duration(((end.unwrap_or(now) - start) / 1000.0) as i64)
     );
     let outcome = match end {
@@ -460,7 +505,7 @@ pub(super) fn RunSheet(
     rsx! {
         Sheet { label: "{run.title}", gate, variant: "dashboard", on_close,
             header { class: "pd-sheet-heading pd-peek", "data-kind": today::kind(run.kind),
-                AvatarHost { class: "pd-peek-face", {face(&run, &groups, 25, live)} }
+                Div { class: "pd-peek-face", {face(&run, &groups, 25, live)} }
                 h2 { class: "pd-sheet-title", "{run.title}" }
             }
             dl { class: "pd-peek-facts",

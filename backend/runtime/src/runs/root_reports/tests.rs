@@ -9,6 +9,14 @@ use kanto_contracts::runs::RunLifecycleState;
 const SNAPSHOT: &str =
     r#"{"chat_id":1,"prompt":"fixture","execution_principal":"owner","agent_id":"worker"}"#;
 
+async fn apply(
+    database: &Database,
+    credentials: Option<&CredentialCustody>,
+    chat: i64,
+) -> anyhow::Result<Vec<ChatMessage>> {
+    apply_for_run(database, credentials, chat, None).await
+}
+
 async fn setup() -> Fixture {
     let fixture = Fixture::sqlite().await;
     test_support::seed_user(&fixture.database, "owner").await;
@@ -156,7 +164,7 @@ async fn dispatcher_starts_an_ordinary_root_after_initial_start_fails() {
             .unwrap(),
         Some(RunLifecycleState::Queued)
     );
-    crate::tasks::dispatch::tick(&fixture.context(), 0)
+    crate::tasks::dispatch::tick(&fixture.context(), 0, 0, &mut 0, &mut 0)
         .await
         .unwrap();
     crate::runs::admission::original_authority::tests::terminal(
@@ -503,18 +511,30 @@ async fn reports_only_wake_completed_roots_and_refusal_keeps_them_deliverable() 
 }
 
 #[tokio::test]
-async fn a_restart_settles_a_lost_worker_and_reports_it_exactly_once() {
+async fn lost_worker_reports_once_even_when_the_first_snapshot_is_unreadable() {
     let fixture = setup().await;
     let database = &fixture.database;
+    worker(database, "malformed", 4, "root", 1, Some(1)).await;
+    test_support::execute(
+        database,
+        "update agent_runs set request_json='not JSON' where id='malformed'",
+    )
+    .await
+    .unwrap();
     worker(database, "lost", 2, "root", 1, Some(1)).await;
     worker(database, "reported", 3, "root", 1, Some(1)).await;
     say(database, 3, "survives the restart").await;
     finish(database, "reported", TerminalStatus::Completed, None).await;
-    finish(database, "root", TerminalStatus::Completed, None).await;
     assert!(row(database, "lost").await.outcome.is_none());
+    let mut after = 0;
     for _ in 0..2 {
-        reconcile(&context(&fixture)).await;
+        reconcile(&context(&fixture), &mut after).await;
     }
+    assert_eq!(
+        lifecycle::status(database, "root").await.unwrap(),
+        Some(RunLifecycleState::Running)
+    );
+    assert!(row(database, "malformed").await.outcome.is_none());
     assert_eq!(
         lifecycle::status(database, "lost").await.unwrap(),
         Some(RunLifecycleState::Interrupted)
@@ -527,11 +547,12 @@ async fn a_restart_settles_a_lost_worker_and_reports_it_exactly_once() {
         .unwrap()
         .iter()
         .any(|(_, event)| matches!(event, kanto_contracts::runs::AgentEvent::RunStarted { .. })));
+    finish(database, "root", TerminalStatus::Completed, None).await;
     assert_eq!(apply(database, None, 1).await.unwrap().len(), 2);
     assert!(apply(database, None, 1).await.unwrap().is_empty());
     assert_eq!(
         count(database, "select count(*) from root_reports").await,
-        2
+        3
     );
 }
 
@@ -684,14 +705,9 @@ async fn job(database: &Database, id: &str, chat: i64, run: &str, output: &str) 
         started_at: 1,
         ended_at: None,
     };
-    crate::storage::db::queries::background_jobs::insert(
-        database,
-        &job,
-        "/unused-fixture-output",
-        "owner",
-    )
-    .await
-    .unwrap();
+    crate::storage::db::queries::background_jobs::insert(database, &job, "owner")
+        .await
+        .unwrap();
     crate::storage::db::queries::background_jobs::finish(database, id, "exited", Some(0), output)
         .await
         .unwrap();
@@ -753,9 +769,10 @@ async fn script_completion_and_late_job_reports_keep_nested_results_inside_scrip
     )
     .await;
     assert!(apply(database, None, 1).await.unwrap().is_empty());
-    let owned = report_queries::owned_reports(database, "script-worker")
+    let (owned, omitted) = report_queries::owned_reports(database, "script-worker", 64 * 1024)
         .await
         .unwrap();
+    assert!(!omitted);
     assert!(owned
         .iter()
         .any(|r| r.job_id.as_deref() == Some("late-script-job")));

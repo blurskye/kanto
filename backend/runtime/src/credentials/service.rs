@@ -1,4 +1,4 @@
-//! Provider credentials are serialized plaintext stored in the account's SQLite row.
+//! Provider credentials are encrypted in the account's SQLite row.
 //! Rotations commit independently of observation publication: a failed follow-up
 //! must never roll back a single-use refresh token the provider already replaced.
 use crate::credentials::store::CredentialStore;
@@ -18,14 +18,6 @@ pub async fn credential(
         .await?
         .filter(|value| !value.starts_with("bootstrap://") && !value.starts_with("keyring://")))
 }
-pub(crate) async fn credential_proven(
-    database: &Database,
-    store: &CredentialStore,
-    account_id: &str,
-    _proof: &dyn WriteProof,
-) -> anyhow::Result<Option<String>> {
-    credential(database, store, account_id).await
-}
 
 /// An unpublished credential, held only until the caller's SQLite transaction.
 /// Same-account rotations must call `keep_saved` before further network I/O.
@@ -42,13 +34,10 @@ impl SavedSecret {
         provider_queries::set_credential_in(tx, account_id, &self.plaintext, now).await
     }
 }
-pub(crate) fn save_credential(
-    _store: &CredentialStore,
-    plaintext: &str,
-) -> anyhow::Result<SavedSecret> {
-    Ok(SavedSecret {
+pub(crate) fn save_credential(plaintext: &str) -> SavedSecret {
+    SavedSecret {
         plaintext: plaintext.to_owned(),
-    })
+    }
 }
 pub(crate) async fn keep_saved(
     database: &Database,
@@ -105,15 +94,44 @@ async fn swap_saved(
     tx.commit().await?;
     Ok(())
 }
+/// A replacement credential could not be saved; the user must sign in again.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RotationPersistenceFailure;
+
+impl std::fmt::Display for RotationPersistenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sign in to this account again.")
+    }
+}
+impl std::error::Error for RotationPersistenceFailure {}
+
 pub(crate) async fn rotate_credential(
     database: &Database,
     store: &CredentialStore,
     account_id: &str,
     rotated: &str,
 ) -> anyhow::Result<()> {
-    let saved = save_credential(store, rotated)?;
-    keep_saved(database, store, account_id, &saved).await
+    let saved = save_credential(rotated);
+    // Keep the received token in this account operation. Only retry the write,
+    // never the provider request that replaced it.
+    for delay in [50, 200] {
+        match keep_saved(database, store, account_id, &saved).await {
+            Ok(()) => return Ok(()),
+            Err(error) if retryable_rotation_write(&error) => {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            Err(error) => return Err(error.context(RotationPersistenceFailure)),
+        }
+    }
+    keep_saved(database, store, account_id, &saved)
+        .await
+        .map_err(|error| error.context(RotationPersistenceFailure))
 }
+
+fn retryable_rotation_write(error: &anyhow::Error) -> bool {
+    error.is::<tokio::time::error::Elapsed>() || crate::storage::db::is_retryable_write(error)
+}
+
 pub(crate) fn rotation_callback(
     database: &Database,
     store: &CredentialStore,
@@ -127,8 +145,7 @@ pub(crate) fn rotation_callback(
     move |credential| {
         let (database, store, account_id) = (database.clone(), store.clone(), account_id.clone());
         Box::pin(async move {
-            let account_id =
-                account_id.ok_or_else(|| anyhow::anyhow!("Sign in to this account again."))?;
+            let account_id = account_id.ok_or(RotationPersistenceFailure)?;
             rotate_credential(&database, &store, &account_id, &credential).await
         })
     }

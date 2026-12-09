@@ -6,12 +6,15 @@ use kanto_client::{
     machines::MachinesConnection, machines_client,
 };
 use kanto_contracts::{data_maintenance::RuntimeMetadata, machines::PairedDevice};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 const DEFAULT_DEVICE_NAME: &str = "Android phone";
 
 pub(crate) fn init_app_files(path: String) -> Result<(), String> {
-    machines_client::set_verified_data_dir(PathBuf::from(path)).map_err(describe)
+    static DELIVERY: OnceLock<crate::runtime::AbortOnDrop> = OnceLock::new();
+    machines_client::set_verified_data_dir(PathBuf::from(path)).map_err(describe)?;
+    DELIVERY.get_or_init(|| crate::runtime::spawn_detached(machines_client::profile::maintain()));
+    Ok(())
 }
 
 pub(crate) fn paired() -> Result<Vec<MachineSummary>, String> {
@@ -26,18 +29,33 @@ pub(crate) fn paired() -> Result<Vec<MachineSummary>, String> {
         .collect())
 }
 
-pub(crate) async fn pair(ticket: String) -> Result<MachineSummary, String> {
-    let device_name = machines_client::profile::saved_name()
-        .map_err(describe)?
-        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned());
-    let profile = machines_client::pair_device(&ticket, device_name)
+pub(crate) fn is_pairing_ticket(ticket: &str) -> bool {
+    machines_client::parse_ticket(ticket).is_ok()
+}
+
+pub(crate) async fn pair(ticket: String) -> Result<Option<MachineSummary>, String> {
+    let (inspection, recovered) = machines_client::inspect_ticket_with_recovery(&ticket)
         .await
         .map_err(describe)?;
-    Ok(MachineSummary {
+    let profile = if let Some(profile) = recovered {
+        profile
+    } else if inspection.purpose == "bootstrap_owner" {
+        return Ok(None);
+    } else {
+        let device_name = tokio::task::spawn_blocking(machines_client::profile::saved_name)
+            .await
+            .map_err(describe)?
+            .map_err(describe)?
+            .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned());
+        machines_client::pair_device(&ticket, device_name)
+            .await
+            .map_err(describe)?
+    };
+    Ok(Some(MachineSummary {
         id: profile.id,
         label: profile.label,
         is_default: false,
-    })
+    }))
 }
 
 /// A connection to a saved machine. Dialing happens on the first request.
@@ -144,6 +162,7 @@ mod tests {
             endpoint_id: "device".into(),
             enabled: true,
             last_seen_at: 0,
+            paired_at: 0,
         };
         let revoked = PairedDevice {
             enabled: false,

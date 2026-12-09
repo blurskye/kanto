@@ -34,6 +34,10 @@ pub trait McpSettingsConnection {
         &self,
         request: SaveMcpServer,
     ) -> impl Future<Output = Result<McpServerView, ClientError>>;
+    fn import_mcp_settings(
+        &self,
+        request: ImportMcpServers,
+    ) -> impl Future<Output = Result<Vec<McpServerView>, ClientError>>;
     fn configure_mcp_settings(
         &self,
         request: ConfigureMcpServer,
@@ -46,10 +50,11 @@ pub trait McpSettingsConnection {
         &self,
         reference: McpRef,
     ) -> impl Future<Output = Result<(), ClientError>>;
+    /// Read the discovery operation, or return `None` if the daemon has no record of it.
     fn inspect_mcp_discovery(
         &self,
         operation_id: String,
-    ) -> impl Future<Output = Result<McpDiscoveryView, ClientError>>;
+    ) -> impl Future<Output = Result<Option<McpDiscoveryView>, ClientError>>;
 }
 #[cfg(any(
     feature = "native-client",
@@ -76,7 +81,7 @@ impl<T: crate::service::Transport> McpSettingsConnection for crate::service::Ser
         if page
             .next_after
             .as_deref()
-            .is_some_and(|n| n != last || page.items.len() != 100)
+            .is_some_and(|n| n != last || page.items.is_empty())
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -98,13 +103,44 @@ impl<T: crate::service::Transport> McpSettingsConnection for crate::service::Ser
                 .expected_revision
                 .map(|r| r.checked_add(1).ok_or(ClientError::InvalidRequest))
                 .transpose()?
-                .is_some_and(|r| v.reference.revision != r)
-            || v.enabled
-            || !v.granted_tools.is_empty()
+                .is_some_and(|r| {
+                    v.reference.revision != r
+                        && Some(v.reference.revision) != request.expected_revision
+                })
+            || (request.expected_revision.is_none() && (v.enabled || !v.allowed_tools.is_empty()))
         {
             return Err(ClientError::InvalidResponse);
         }
         Ok(v)
+    }
+    async fn import_mcp_settings(
+        &self,
+        request: ImportMcpServers,
+    ) -> Result<Vec<McpServerView>, ClientError> {
+        if request.json.expose_for_write().len() > MAX_MCP_IMPORT_BYTES {
+            return Err(ClientError::InvalidRequest);
+        }
+        let views: Vec<McpServerView> = self
+            .json(
+                "/api/settings/mcp/import",
+                serde_json::json!({"request":request}),
+            )
+            .await?;
+        if !(1..=100).contains(&views.len()) {
+            return Err(ClientError::InvalidResponse);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for view in &views {
+            validate(view)?;
+            if !ids.insert(&view.reference.id)
+                || view.enabled
+                || !view.tools.is_empty()
+                || view.discovery != DiscoveryState::Never
+            {
+                return Err(ClientError::InvalidResponse);
+            }
+        }
+        Ok(views)
     }
     async fn configure_mcp_settings(
         &self,
@@ -125,7 +161,8 @@ impl<T: crate::service::Transport> McpSettingsConnection for crate::service::Ser
                     .checked_add(1)
                     .ok_or(ClientError::InvalidRequest)?
             || v.enabled != request.enabled
-            || v.granted_tools != request.granted_tools
+            || !same_tools(&v.allowed_tools, &request.allowed_tools)
+            || !policy_ack(v.policy_revision, request.policy_revision)
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -144,14 +181,12 @@ impl<T: crate::service::Transport> McpSettingsConnection for crate::service::Ser
             )
             .await?;
         validate(&v)?;
-        // Discovery increments the revision only when tool metadata changes,
-        // which also clears all grants. It never acknowledges a later edit.
+        // Discovery can advance the server revision when tool metadata changes.
         let revision = request.reference.revision;
         if v.reference.id != request.reference.id
             || v.discovery != DiscoveryState::Confirmed
             || (v.reference.revision != revision
-                && (revision.checked_add(1) != Some(v.reference.revision)
-                    || !v.granted_tools.is_empty()))
+                && revision.checked_add(1) != Some(v.reference.revision))
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -167,29 +202,39 @@ impl<T: crate::service::Transport> McpSettingsConnection for crate::service::Ser
     async fn inspect_mcp_discovery(
         &self,
         operation_id: String,
-    ) -> Result<McpDiscoveryView, ClientError> {
-        let view: McpDiscoveryView = self
+    ) -> Result<Option<McpDiscoveryView>, ClientError> {
+        let view: Option<McpDiscoveryView> = self
             .json(
                 "/api/settings/mcp/discovery",
                 serde_json::json!({"operation_id":operation_id}),
             )
             .await?;
-        if view.operation_id != operation_id
-            || view.reference.revision <= 0
-            || view.state == DiscoveryState::Never
-        {
+        if view.as_ref().is_some_and(|view| {
+            view.operation_id != operation_id
+                || view.reference.revision <= 0
+                || view.state == DiscoveryState::Never
+        }) {
             return Err(ClientError::InvalidResponse);
         }
         Ok(view)
     }
 }
+pub(crate) fn same_tools(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().all(|item| right.contains(item))
+}
+
+pub(crate) fn policy_ack(got: i64, expected: i64) -> bool {
+    got == expected || expected.checked_add(1) == Some(got)
+}
+
 fn validate(v: &McpServerView) -> Result<(), ClientError> {
     if v.reference.id != v.definition.id
         || v.reference.id.is_empty()
         || v.reference.revision <= 0
+        || v.policy_revision < 0
         || v.tools.len() > 256
         || v.tools.iter().any(|t| t.server_id != v.reference.id)
-        || v.granted_tools
+        || v.allowed_tools
             .iter()
             .any(|t| !v.tools.iter().any(|known| known.name == *t))
     {
@@ -217,7 +262,8 @@ mod tests {
                 },
             },
             enabled: true,
-            granted_tools: vec!["hidden".into()],
+            policy_revision: 0,
+            allowed_tools: vec!["hidden".into()],
             tools: vec![],
             discovery: DiscoveryState::Confirmed,
         };

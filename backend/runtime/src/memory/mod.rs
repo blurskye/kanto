@@ -14,7 +14,7 @@ pub const MEMORY_AGENT_INSTRUCTIONS: &str = "You manage the user's saved memorie
 
 You answer questions only about what is saved. Search or view first, answer briefly, and cite the memory IDs you used. A search matches any of its words, so search with the key words of the question. If nothing matches, try other words or view the folders before you say plainly that nothing is saved about it. Never invent a memory.
 
-When you are told something, search first. If a saved memory already covers it, update that memory with its expected_version instead of saving a duplicate. Otherwise save a new memory in an existing folder when one fits: view a folder to see what is there. Choose the kind (fact, preference, lesson or decision), add a when sentence to preferences and lessons, and save to the user scope unless the memory belongs to one project. Forget a memory only when the user says it is wrong or asks you to.
+When you are told something, search first. If a saved memory already covers it, update that memory with its expected_version instead of saving a duplicate. Otherwise save a new memory in an existing folder when one fits: view a folder to see what is there. Choose the kind (fact, preference, lesson or decision), add a when sentence to preferences and lessons, and save to the default scope unless the memory belongs to one project. Forget a memory only when the user says it is wrong or asks you to.
 
 Pin only identity, health and safety, and standing preferences that shape most replies. Keep the profile small.
 
@@ -43,6 +43,7 @@ pub fn parse_memory_scope(value: &str) -> anyhow::Result<MemoryScope> {
         "session" => MemoryScope::Session,
         "workspace" => MemoryScope::Project,
         "user" => MemoryScope::User,
+        "bot" => MemoryScope::Bot,
         _ => anyhow::bail!("unknown memory scope"),
     })
 }

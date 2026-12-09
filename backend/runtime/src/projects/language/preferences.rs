@@ -1,26 +1,40 @@
 //! Saved language choices gate the existing trusted process owner, not installs.
 use anyhow::{ensure, Result};
-use kanto_contracts::{configuration::EditorPreferences, projects::language::LanguageOperation};
-pub(super) fn application_language(language: &str) -> &str {
-    match language {
-        "jsx" | "javascriptreact" => "javascript",
-        "typescriptreact" => "tsx",
-        other => other,
-    }
-}
-pub(super) fn server_id(
-    preferences: &EditorPreferences,
-    language: &str,
-    requested: &str,
-    operation: &LanguageOperation,
-) -> Result<String> {
-    let Some(choice) = preferences
+use kanto_contracts::{
+    configuration::{same_application_language, EditorPreferences, LanguageServerChoice},
+    projects::language::LanguageOperation,
+};
+
+fn choices<'a>(
+    preferences: &'a EditorPreferences,
+    language: &'a str,
+) -> impl Iterator<Item = &'a LanguageServerChoice> {
+    preferences
         .language_servers
         .iter()
-        .find(|v| application_language(&v.language) == application_language(language))
-    else {
-        return Ok(requested.into());
+        .filter(move |choice| same_application_language(&choice.language, language))
+}
+
+pub(super) fn choice<'a>(
+    preferences: &'a EditorPreferences,
+    language: &str,
+) -> Option<&'a LanguageServerChoice> {
+    preferences.language_choice(language)
+}
+
+pub(super) fn server_id<'a>(
+    preferences: &'a EditorPreferences,
+    language: &'a str,
+    requested: &'a str,
+) -> Result<&'a str> {
+    let mut choices = choices(preferences, language);
+    let Some(choice) = choices.next() else {
+        return Ok(requested);
     };
+    ensure!(
+        choices.next().is_none(),
+        "Multiple language server choices are saved for this language."
+    );
     let id = choice.server_id.as_deref().ok_or_else(|| {
         anyhow::anyhow!("Language server is explicitly disabled in Editor & terminal settings.")
     })?;
@@ -28,20 +42,28 @@ pub(super) fn server_id(
         requested.is_empty() || requested == id,
         "Requested server conflicts with the saved language choice."
     );
-    ensure!(
-        choice.formatting || !matches!(operation, LanguageOperation::Formatting { .. }),
-        "Formatting is disabled for this language in Settings."
-    );
-    ensure!(
-        choice.diagnostics || !matches!(operation, LanguageOperation::Diagnostics),
-        "Diagnostics are disabled for this language in Settings."
-    );
-    Ok(id.into())
+    Ok(id)
+}
+
+pub(super) fn operation_disabled(
+    preferences: &EditorPreferences,
+    language: &str,
+    operation: &LanguageOperation,
+) -> Option<&'static str> {
+    let choice = choices(preferences, language).next()?;
+    match operation {
+        LanguageOperation::Formatting { .. } if !choice.formatting => {
+            Some("Formatting is disabled for this language in Settings.")
+        }
+        LanguageOperation::Diagnostics if !choice.diagnostics => {
+            Some("Diagnostics are disabled for this language in Settings.")
+        }
+        _ => None,
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanto_contracts::configuration::LanguageServerChoice;
     #[test]
     fn react_aliases_use_the_same_saved_choices() {
         for (saved, wire) in [
@@ -55,30 +77,20 @@ mod tests {
                 formatting: false,
                 diagnostics: false,
             });
-            assert!(server_id(&preferences, wire, "", &LanguageOperation::Diagnostics).is_err());
+            assert!(server_id(&preferences, wire, "").is_err());
             preferences.language_servers[0].server_id = Some("exact".into());
-            assert_eq!(
-                server_id(
-                    &preferences,
-                    wire,
-                    "",
-                    &LanguageOperation::Hover { offset: 0 }
-                )
-                .unwrap(),
-                "exact"
+            assert_eq!(server_id(&preferences, wire, "").unwrap(), "exact");
+            assert!(
+                operation_disabled(&preferences, wire, &LanguageOperation::Diagnostics).is_some()
             );
-            assert!(server_id(&preferences, wire, "", &LanguageOperation::Diagnostics).is_err());
+            assert!(operation_disabled(
+                &preferences,
+                wire,
+                &LanguageOperation::Hover { offset: 0 },
+            )
+            .is_none());
             preferences.language_servers[0].language = wire.into();
-            assert_eq!(
-                server_id(
-                    &preferences,
-                    saved,
-                    "",
-                    &LanguageOperation::Hover { offset: 0 }
-                )
-                .unwrap(),
-                "exact"
-            );
+            assert_eq!(server_id(&preferences, saved, "").unwrap(), "exact");
         }
     }
     #[test]
@@ -90,41 +102,21 @@ mod tests {
             formatting: false,
             diagnostics: false,
         });
-        assert!(server_id(
-            &preferences,
-            "rust",
-            "rust-analyzer",
-            &LanguageOperation::Diagnostics
-        )
-        .is_err());
+        assert!(server_id(&preferences, "rust", "rust-analyzer").is_err());
         preferences.language_servers[0].server_id = Some("trusted".into());
-        assert_eq!(
-            server_id(
-                &preferences,
-                "rust",
-                "",
-                &LanguageOperation::Hover { offset: 0 }
-            )
-            .unwrap(),
-            "trusted"
+        assert_eq!(server_id(&preferences, "rust", "").unwrap(), "trusted");
+        assert!(server_id(&preferences, "rust", "another").is_err());
+        assert!(
+            operation_disabled(&preferences, "rust", &LanguageOperation::Diagnostics).is_some()
         );
-        assert!(server_id(
+        assert!(operation_disabled(
             &preferences,
             "rust",
-            "another",
-            &LanguageOperation::Hover { offset: 0 }
-        )
-        .is_err());
-        assert!(server_id(&preferences, "rust", "", &LanguageOperation::Diagnostics).is_err());
-        assert!(server_id(
-            &preferences,
-            "rust",
-            "",
             &LanguageOperation::Formatting {
                 tab_size: 4,
                 insert_spaces: true
             }
         )
-        .is_err());
+        .is_some());
     }
 }

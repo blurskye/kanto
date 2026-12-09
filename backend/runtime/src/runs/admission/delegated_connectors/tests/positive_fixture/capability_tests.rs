@@ -38,7 +38,7 @@ fn read_definition() -> ToolDefinition {
 }
 fn request(choice: ToolChoice) -> ChatRequest {
     ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -232,25 +232,30 @@ async fn actual_decoded_choice_lowers_and_fragmented_tool_frames_finish_in_recei
 // SAME accepted one-operation writer/caller/custody/lifecycle, not a bare
 // AuthenticatedCaller pretending to authorize typed Generation or a raw-client probe.
 async fn stream_original(
-    f: &Fixture,
+    f: Fixture,
     operation: &str,
     intent: ChatRequest,
-) -> (single::AcceptedOperation, Vec<ChatStreamEvent>) {
-    let (accepted, admission) = single::accept(&f.resources, &f.caller, operation, 60, &intent)
-        .await
-        .unwrap();
-    let events = stream_accepted(f, &accepted, admission, intent).await;
-    (accepted, events)
+) -> (Fixture, single::AcceptedOperation, Vec<ChatStreamEvent>) {
+    let (accepted, admission) = single::accept(
+        &f.resources,
+        &f.caller,
+        single::IntentBounds::new(operation, 60).unwrap(),
+        &intent,
+    )
+    .await
+    .unwrap();
+    let (f, events) = stream_accepted(f, &accepted, admission, intent).await;
+    (f, accepted, events)
 }
 async fn stream_accepted(
-    f: &Fixture,
+    f: Fixture,
     accepted: &single::AcceptedOperation,
     admission: crate::resources::Admission,
     intent: ChatRequest,
-) -> Vec<ChatStreamEvent> {
+) -> (Fixture, Vec<ChatStreamEvent>) {
     let resources = f.resources.clone();
     let original = accepted.clone();
-    let task = f
+    let mut task = f
         .resources
         .handles
         .lifecycle
@@ -280,8 +285,8 @@ async fn stream_accepted(
                     ),
                     async {
                         let mut events = Vec::new();
-                        while let Some(event) = rx.recv().await {
-                            original.record(&event).await.unwrap();
+                        while let Some(mut event) = rx.recv().await {
+                            original.record(&mut event).await.unwrap();
                             events.push(event);
                         }
                         events
@@ -292,10 +297,22 @@ async fn stream_accepted(
             },
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), task)
-        .await
-        .unwrap()
-        .unwrap()
+    let result = match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
+        Ok(result) => result,
+        Err(_) => {
+            task.abort();
+            let result = task.await;
+            f.close().await;
+            panic!("provider stream did not finish within the bound: {result:?}");
+        }
+    };
+    match result {
+        Ok(events) => (f, events),
+        Err(error) => {
+            f.close().await;
+            panic!("provider stream failed to join: {error}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -307,7 +324,7 @@ async fn an_original_stream_longer_than_the_reader_queue_is_read_while_it_stream
         ChatRole::User,
         format!("ORIGINAL_MANY_EVENTS {EVENTS}"),
     )];
-    let (accepted, events) = stream_original(&f, "original-many-events", intent).await;
+    let (f, accepted, events) = stream_original(f, "original-many-events", intent).await;
     let text = events
         .iter()
         .filter_map(|e| match e {
@@ -337,15 +354,13 @@ async fn concurrent_original_choice_acceptance_commits_one_identity_and_one_real
         single::accept(
             &f.resources,
             &f.caller,
-            "contended-original-choice",
-            60,
+            single::IntentBounds::new("contended-original-choice", 60).unwrap(),
             &intent
         ),
         single::accept(
             &f.resources,
             &f.caller,
-            "contended-original-choice",
-            60,
+            single::IntentBounds::new("contended-original-choice", 60).unwrap(),
             &intent
         ),
     );
@@ -356,7 +371,7 @@ async fn concurrent_original_choice_acceptance_commits_one_identity_and_one_real
         0,
         "acceptance itself never infers"
     );
-    let events = stream_accepted(&f, &accepted, admission, intent.clone()).await;
+    let (f, events) = stream_accepted(f, &accepted, admission, intent.clone()).await;
     let mut framing = StreamFraming::default();
     for event in &events {
         framing.observe(event);
@@ -380,8 +395,7 @@ async fn concurrent_original_choice_acceptance_commits_one_identity_and_one_real
     assert!(single::accept(
         &f.resources,
         &f.caller,
-        "contended-original-choice",
-        60,
+        single::IntentBounds::new("contended-original-choice", 60).unwrap(),
         &intent
     )
     .await
@@ -394,8 +408,8 @@ async fn concurrent_original_choice_acceptance_commits_one_identity_and_one_real
 async fn already_dispatched_original_choice_cannot_authorize_a_second_generation_from_its_debit() {
     use crate::configuration::network::{HttpDispatchEffect, HttpDispatchGuard};
     let f = fixture().await;
-    let (accepted, events) = stream_original(
-        &f,
+    let (f, accepted, events) = stream_original(
+        f,
         "nonreplayable-original-choice",
         request(ToolChoice::Required),
     )
@@ -427,7 +441,7 @@ async fn named_and_required_original_http_choices_produce_actual_calls_without_c
     for choice in [ToolChoice::Required, ToolChoice::Tool("file_read".into())] {
         let f = fixture().await;
         let intent = request(choice);
-        let (accepted, events) = stream_original(&f, "original-choice", intent.clone()).await;
+        let (f, accepted, events) = stream_original(f, "original-choice", intent.clone()).await;
         let mut framing = StreamFraming::default();
         for event in &events {
             framing.observe(event);
@@ -454,11 +468,14 @@ async fn named_and_required_original_http_choices_produce_actual_calls_without_c
         );
         assert_eq!(calls[0].arguments, json!({"path":"allowed.txt"}));
         accepted.settle(framing.successful()).await.unwrap();
-        assert!(
-            single::accept(&f.resources, &f.caller, "original-choice", 60, &intent)
-                .await
-                .is_err()
-        );
+        assert!(single::accept(
+            &f.resources,
+            &f.caller,
+            single::IntentBounds::new("original-choice", 60).unwrap(),
+            &intent
+        )
+        .await
+        .is_err());
         assert_eq!(f.calls.load(Ordering::SeqCst), 1);
         assert!(
             !f.root.join("allowed.txt").exists(),
@@ -483,7 +500,7 @@ async fn original_eof_remains_unknown_and_cannot_replay_or_readmit() {
     let f = fixture().await;
     let mut intent = request(ToolChoice::Auto);
     intent.messages = vec![ChatMessage::text(ChatRole::User, "ORIGINAL_CAPABILITY_EOF")];
-    let (accepted, events) = stream_original(&f, "original-eof", intent.clone()).await;
+    let (f, accepted, events) = stream_original(f, "original-eof", intent.clone()).await;
     let mut framing = StreamFraming::default();
     for event in &events {
         framing.observe(event);
@@ -496,11 +513,14 @@ async fn original_eof_remains_unknown_and_cannot_replay_or_readmit() {
         .iter()
         .any(|e| matches!(e, ChatStreamEvent::Done | ChatStreamEvent::ToolCall { .. })));
     accepted.settle(framing.successful()).await.unwrap();
-    assert!(
-        single::accept(&f.resources, &f.caller, "original-eof", 60, &intent)
-            .await
-            .is_err()
-    );
+    assert!(single::accept(
+        &f.resources,
+        &f.caller,
+        single::IntentBounds::new("original-eof", 60).unwrap(),
+        &intent
+    )
+    .await
+    .is_err());
     let mut tx = f.resources.store.database.transaction().await.unwrap();
     let pressure =
         queries::providers::pools::pressure(&mut tx, Some("original-account"), None, None)
@@ -515,10 +535,14 @@ async fn original_eof_remains_unknown_and_cannot_replay_or_readmit() {
     // account slot, so a different operation is admitted.
     {
         // Dropped before the fixture closes, so its slot is not owned work at shutdown.
-        let (other, _other_slot) =
-            single::accept(&f.resources, &f.caller, "not-a-retry-grant", 60, &intent)
-                .await
-                .unwrap();
+        let (other, _other_slot) = single::accept(
+            &f.resources,
+            &f.caller,
+            single::IntentBounds::new("not-a-retry-grant", 60).unwrap(),
+            &intent,
+        )
+        .await
+        .unwrap();
         other.settle(false).await.unwrap();
     }
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
@@ -537,9 +561,8 @@ async fn completed_original_native_turn_releases_capacity_before_distinct_positi
             .unwrap();
     assert_eq!(
         (pressure.active, pressure.attempts, pressure.tokens),
-        // The completed answer and its optional title both use the ordinary
-        // provider ledger, and both release their active capacity.
-        (0, 2, 202000)
+        // The answer uses the ordinary provider ledger and releases its active capacity.
+        (0, 1, 101000)
     );
     tx.rollback().await.unwrap();
     let accepted = admission::admit_agent_chat(

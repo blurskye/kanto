@@ -1,27 +1,9 @@
 use super::*;
-use kanto_contracts::providers::quota::SubjectSnapshot;
-
-fn quota_snapshot() -> SubjectSnapshot {
-    SubjectSnapshot {
-        provider_id: "p".into(),
-        account_id: "a".into(),
-        verified_subject: Some("upstream-one".into()),
-        revision: 1,
-        observed_at: 10,
-        fresh_until: 70,
-        source: "adapter".into(),
-        ordinary_usage_allowed: None,
-        windows: vec![],
-        benefits: None,
-        available_reset_count: None,
-    }
-}
 
 #[test]
 fn sdk_history_labels_session_turns_without_inventing_attempt_counts() {
     fn history() -> Element {
         use kanto_contracts::providers::usage::reporting::*;
-        let state = use_signal(State::default);
         let row: AttemptView = serde_json::from_value(serde_json::json!({
             "logical_id":"sdk:fixture:1", "attempt_id":"sdk:fixture:1", "revision":0,
             "logical_started_at":100, "started_at":100, "observed_at":100,
@@ -39,83 +21,30 @@ fn sdk_history_labels_session_turns_without_inventing_attempt_counts() {
             "costs":[]
         }))
         .unwrap();
-        let page = RequestPage {
-            requests: vec![LogicalRequest {
-                id: row.logical_id.clone(),
-                attempts: vec![row],
-            }],
-            next: None,
-            observed_at: 100,
+        let request = LogicalRequest {
+            id: row.logical_id.clone(),
+            attempts: vec![row],
         };
-        rsx! { views::Requests { state, page, pending: false } }
+        rsx! {
+            desktop::RequestRow { request: request.clone(), offset: 0, on_open: |_| {} }
+            desktop::RequestDetail { request, projects: vec![] }
+        }
     }
+
     let mut dom = VirtualDom::new(history);
     dom.rebuild_in_place();
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("SDK session turn"));
-    assert!(html.contains("cache write 40"));
-    assert!(!html.contains("1 attempts"));
+    assert_eq!(html.matches("SDK session turn").count(), 2, "{html}");
+    assert!(
+        html.contains("Cache write</span><span class=\"sk-note\">40</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("1 attempts") && !html.contains("1 tries"),
+        "{html}"
+    );
 }
 
-#[test]
-fn verified_subject_dedupe_does_not_merge_unknown_accounts_or_provider_units() {
-    let sample = quota_snapshot();
-    let mut other = sample.clone();
-    other.account_id = "b".into();
-    other.observed_at = 11;
-    let mut unknown = sample.clone();
-    unknown.verified_subject = None;
-    let mut unknown2 = unknown.clone();
-    unknown2.account_id = "b".into();
-    let mut provider = sample.clone();
-    provider.provider_id = "q".into();
-    let deduped = views::deduplicate_quota(vec![sample, other, unknown, unknown2, provider]);
-    assert_eq!(deduped.len(), 4);
-    assert!(deduped
-        .iter()
-        .any(|q| q.provider_id == "p" && q.account_id == "b" && q.verified_subject.is_some()));
-    assert_eq!(deduped[0].account_id, "b");
-    assert_eq!(deduped[0].observed_at, 11);
-}
-
-#[test]
-fn capacity_uses_newest_time_then_revision_for_subjects_and_unknown_accounts() {
-    for verified_subject in [Some("shared".to_owned()), None] {
-        let mut old = quota_snapshot();
-        old.verified_subject = verified_subject;
-        old.revision = 99;
-        let mut newer = old.clone();
-        newer.observed_at += 1;
-        newer.revision = 1;
-        let mut newest = newer.clone();
-        newest.revision = 2;
-        let deduped = views::deduplicate_quota(vec![newer, old, newest.clone()]);
-        assert_eq!(deduped, vec![newest]);
-    }
-}
-
-#[test]
-fn verified_subject_cannot_collide_with_an_unknown_account_key() {
-    let mut unknown = quota_snapshot();
-    unknown.verified_subject = None;
-    let mut verified = unknown.clone();
-    verified.account_id = "b".into();
-    verified.verified_subject = Some("unverified-account:a".into());
-    let deduped = views::deduplicate_quota(vec![unknown.clone(), verified.clone()]);
-    assert_eq!(deduped, vec![unknown, verified]);
-}
-
-#[test]
-fn request_identity_rejects_same_filter_a_b_a() {
-    let mut state = State::default();
-    state.query = Some(initial_query());
-    let a = state.generation.clone();
-    state.generation = Edit::default();
-    let b = state.generation.clone();
-    state.generation = Edit::default();
-    assert_ne!(a, state.generation);
-    assert_ne!(b, state.generation);
-}
 #[test]
 fn monitoring_state_never_normalizes_unicode_filter_bytes() {
     let mut query = initial_query();
@@ -124,41 +53,214 @@ fn monitoring_state_never_normalizes_unicode_filter_bytes() {
     query.account_id = Some("account".into());
     assert_eq!(query.search.as_bytes(), saved.search.as_bytes());
 }
-#[test]
-fn mounted_render_is_unknown_not_zero_and_retains_composer_bytes() {
-    fn app() -> Element {
+#[cfg(not(target_arch = "wasm32"))]
+mod mounted {
+    use super::*;
+    use crate::features::{authority_retirement, session::Connection};
+    use dioxus::core::current_scope_id;
+    use futures_channel::oneshot;
+    use kanto_client::{
+        connection::ClientError,
+        in_process::{InProcessBody, InProcessConnection},
+    };
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    const DRAFT: &str = "λ漢字\r\n\n";
+
+    #[derive(Default)]
+    struct Fixture {
+        app: Option<Signal<AppState>>,
+        active: Option<Signal<bool>>,
+        state: Option<Signal<State>>,
+        fail_accounts: bool,
+        replies: VecDeque<oneshot::Receiver<i64>>,
+        filtered_reads: Vec<String>,
+    }
+
+    fn provide(fixture: &Rc<RefCell<Fixture>>) -> (Signal<AppState>, Signal<bool>) {
         let app = use_signal(|| {
             let mut app = AppState::default();
-            app.chat.input = "λ漢字\r\n\n".into();
+            app.chat.input = DRAFT.into();
+            app.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+                runtime_id: "a".repeat(32),
+                principal_id: "owner".into(),
+                session_id: "b".repeat(64),
+            });
             app
         });
-        rsx! {QuotaUsagePanel{app,active:false}}
+        let active = use_signal(|| false);
+        use_hook(|| {
+            let mut fixture = fixture.borrow_mut();
+            fixture.app = Some(app);
+            fixture.active = Some(active);
+        });
+        use_context_provider(|| {
+            let fixture = fixture.clone();
+            Connection {
+                endpoint: Ok(InProcessConnection::from_dispatch(move |path, body, _| {
+                    let fixture = fixture.clone();
+                    let path = path.to_owned();
+                    Box::pin(async move {
+                        let value = match path.as_str() {
+                            "/api/provider/usage/accounts" => {
+                                if std::mem::take(&mut fixture.borrow_mut().fail_accounts) {
+                                    return Err(ClientError::Offline);
+                                }
+                                serde_json::json!([])
+                            }
+                            "/api/provider/usage/requests" => {
+                                serde_json::json!({"requests": [], "next": null, "partial": false, "observed_at": 1})
+                            }
+                            "/api/provider/usage/report" => {
+                                let query: UsageQuery =
+                                    serde_json::from_value(body["query"].clone()).unwrap();
+                                let observed_at = if let Some(account) = &query.account_id {
+                                    // Held reads answer when the test says. The
+                                    // period-before comparison a shown report asks
+                                    // for afterwards answers at once.
+                                    let reply = {
+                                        let mut fixture = fixture.borrow_mut();
+                                        let reply = fixture.replies.pop_front();
+                                        if reply.is_some() {
+                                            fixture.filtered_reads.push(account.clone());
+                                        }
+                                        reply
+                                    };
+                                    match reply {
+                                        Some(reply) => reply.await.unwrap(),
+                                        None => 0,
+                                    }
+                                } else {
+                                    1
+                                };
+                                serde_json::to_value(UsageReport {
+                                    query,
+                                    summary: Statistics::default(),
+                                    buckets: vec![],
+                                    breakdowns: vec![],
+                                    observed_at,
+                                    collection_started_at: None,
+                                    truncated: false,
+                                    scanned_attempts: 0,
+                                    source: "fixture".into(),
+                                })
+                                .unwrap()
+                            }
+                            _ => return Err(ClientError::InvalidRequest),
+                        };
+                        Ok(InProcessBody::from_bytes(
+                            serde_json::to_vec(&value).unwrap(),
+                        ))
+                    })
+                })),
+                owner: current_scope_id(),
+                run_observer: Default::default(),
+            }
+        });
+        authority_retirement::provide_test_root(app);
+        (app, active)
     }
-    let mut dom = VirtualDom::new(app);
-    dom.rebuild_in_place();
-    let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Quota and usage"));
-    assert!(html.contains("No usage"));
-    assert!(!html.contains("0 tokens"));
-}
-#[test]
-fn authority_epoch_rejects_a_b_a_without_touching_draft() {
-    let mut dom = VirtualDom::new(|| {
-        let mut app = use_signal(|| {
-            let mut app = AppState::default();
-            app.chat.input = "Unchanged\r\nλ\n".into();
-            app
-        });
-        use_hook(move || {
-            let source = run_view::capture(app);
-            assert!(source.runtime_current());
-            app.write().auth.selection_epoch = Edit::default();
-            assert!(!source.runtime_current());
-            app.write().auth.selection_epoch = Edit::default();
-            assert!(!source.runtime_current());
-            assert_eq!(app.peek().chat.input, "Unchanged\r\nλ\n");
-        });
-        rsx! {}
-    });
-    dom.rebuild_in_place();
+
+    fn pump(dom: &mut VirtualDom) {
+        for _ in 0..16 {
+            dom.render_immediate_to_vec();
+        }
+    }
+
+    #[test]
+    fn request_identity_rejects_same_filter_a_b_a() {
+        fn scene(fixture: Rc<RefCell<Fixture>>) -> Element {
+            let (app, _) = provide(&fixture);
+            let state = use_usage(app, true);
+            use_hook(|| fixture.borrow_mut().state = Some(state));
+            rsx! {}
+        }
+        let fixture = Rc::new(RefCell::new(Fixture::default()));
+        let (first, first_reply) = oneshot::channel();
+        let (middle, middle_reply) = oneshot::channel();
+        let (last, last_reply) = oneshot::channel();
+        fixture
+            .borrow_mut()
+            .replies
+            .extend([first_reply, middle_reply, last_reply]);
+        let mut dom = VirtualDom::new_with_props(scene, fixture.clone());
+        dom.rebuild_in_place();
+        pump(&mut dom);
+        let state = fixture.borrow().state.unwrap();
+        for account in ["A", "B", "A"] {
+            update_query(state, |query| query.account_id = Some(account.into()));
+            pump(&mut dom);
+        }
+        assert_eq!(fixture.borrow().filtered_reads.as_slice(), ["A", "B", "A"]);
+
+        let shown_at = || state.peek().loaded.as_ref().unwrap().report.observed_at;
+        middle.send(2).unwrap();
+        pump(&mut dom);
+        assert_eq!(shown_at(), 1);
+        last.send(3).unwrap();
+        pump(&mut dom);
+        assert_eq!(shown_at(), 3);
+        first.send(4).unwrap();
+        pump(&mut dom);
+        assert_eq!(shown_at(), 3);
+    }
+
+    #[test]
+    fn mounted_render_distinguishes_unknown_from_empty_and_retains_composer_bytes() {
+        fn scene(fixture: Rc<RefCell<Fixture>>) -> Element {
+            let (app, active) = provide(&fixture);
+            rsx! { QuotaUsagePanel { app, active: active() } }
+        }
+        let fixture = Rc::new(RefCell::new(Fixture {
+            fail_accounts: true,
+            ..Default::default()
+        }));
+        let mut dom = VirtualDom::new_with_props(scene, fixture.clone());
+        dom.rebuild_in_place();
+        let (app, mut active) = {
+            let fixture = fixture.borrow();
+            (fixture.app.unwrap(), fixture.active.unwrap())
+        };
+        let html = dioxus::ssr::render(&dom);
+        assert!(html.contains("aria-label=\"Quota and usage\""), "{html}");
+        assert!(html.contains("Usage not loaded"), "{html}");
+        assert!(!html.contains("0 tokens"), "{html}");
+        assert_eq!(app.peek().chat.input.as_bytes(), DRAFT.as_bytes());
+
+        active.set(true);
+        pump(&mut dom);
+        let failed = dioxus::ssr::render(&dom);
+        assert!(failed.contains("Usage not loaded"), "{failed}");
+        assert!(failed.contains("load usage"), "{failed}");
+        assert!(!failed.contains(">No usage yet<"), "{failed}");
+        assert_eq!(app.peek().chat.input.as_bytes(), DRAFT.as_bytes());
+
+        active.set(false);
+        pump(&mut dom);
+        active.set(true);
+        pump(&mut dom);
+        let loaded = dioxus::ssr::render(&dom);
+        assert!(loaded.contains(">No usage yet<"), "{loaded}");
+        assert!(!loaded.contains("Usage not loaded"), "{loaded}");
+        assert_eq!(app.peek().chat.input.as_bytes(), DRAFT.as_bytes());
+    }
+
+    #[test]
+    fn authority_epoch_rejects_a_b_a_without_touching_draft() {
+        fn scene(fixture: Rc<RefCell<Fixture>>) -> Element {
+            let (mut app, _) = provide(&fixture);
+            use_hook(move || {
+                let source = run_view::capture(app);
+                assert!(source.runtime_current());
+                app.write().auth.selection_epoch = Edit::default();
+                assert!(!source.runtime_current());
+                app.write().auth.selection_epoch = Edit::default();
+                assert!(!source.runtime_current());
+                assert_eq!(app.peek().chat.input.as_bytes(), DRAFT.as_bytes());
+            });
+            rsx! {}
+        }
+        let mut dom = VirtualDom::new_with_props(scene, Rc::new(RefCell::new(Fixture::default())));
+        dom.rebuild_in_place();
+    }
 }

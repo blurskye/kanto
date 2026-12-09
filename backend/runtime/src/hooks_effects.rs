@@ -10,7 +10,10 @@ mod notification;
 use crate::{
     credentials::named::NamedSecrets,
     execution::command::{self, TypedInvocation},
-    hooks::{effect_directory, HookCommandDispatch, HookEffectResult, HookInstallation},
+    hooks::{
+        dispatch::HookSetupError, effect_directory, HookCommandDispatch, HookEffectResult,
+        HookInstallation,
+    },
     projects::Projects,
     resources::RuntimeResources,
 };
@@ -68,7 +71,7 @@ pub async fn run_command(
     secrets: NamedSecrets,
     dispatch: HookCommandDispatch,
 ) -> Result<HookEffectResult> {
-    match run_process(resources, secrets, dispatch).await {
+    match run_process(resources, secrets, dispatch, None).await {
         Ok(result) => Ok(classify(&result)),
         Err(error) if error.downcast_ref::<tokio::task::JoinError>().is_some() => {
             Ok(HookEffectResult::Unknown)
@@ -77,28 +80,11 @@ pub async fn run_command(
     }
 }
 
-/// Process output is PRIVATE and discarded by command/check hooks. Managed
-/// formatter alone decodes its typed proposed-file response; no output, raw
-/// errors, credentials or captured content is published to activity/events.
-#[derive(Debug)]
-pub(crate) enum HookSetupError {
-    WorkingDirectory,
-    FormatterProtocol,
-}
-impl std::fmt::Display for HookSetupError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::WorkingDirectory => "Hook working directory is missing or unavailable; check the configured directory.",
-            Self::FormatterProtocol => "Formatter must return schema_version=1 and formatted_content JSON within the output limit. Process output is withheld; no edit published.",
-        })
-    }
-}
-impl std::error::Error for HookSetupError {}
-
 async fn run_process(
     resources: &RuntimeResources,
     secrets: NamedSecrets,
-    dispatch: HookCommandDispatch,
+    mut dispatch: HookCommandDispatch,
+    formatter_input: Option<(Arc<crate::projects::Directory>, String, String)>,
 ) -> Result<command::CommandResult> {
     ensure!(
         !dispatch.hook_id.is_empty() && dispatch.hook_id.len() <= 128,
@@ -108,10 +94,13 @@ async fn run_process(
         !resources.handles.lifecycle.is_stopping(),
         "Runtime stopped; no hook command started."
     );
+    if let Some(sandbox) = dispatch.sandbox.take() {
+        return run_in_copy(resources, dispatch, sandbox, formatter_input).await;
+    }
     (dispatch.authority)().await?;
     let principal = dispatch.principal;
     let checkout = dispatch.checkout;
-    let project = dispatch.command.directory_id.clone();
+    let project = dispatch.project.clone();
     let projects = Projects::new(resources.store.database.clone());
     projects.authorize(&principal, &project).await?;
     let directory = Arc::new(
@@ -129,8 +118,14 @@ async fn run_process(
     // Same physical lease, acquired before original effects take it. Never wait
     // recursively on a protected original effect and never create a second lock.
     let lease = directory.mutation_lease()?;
-    let invocation = TypedInvocation::new(
-        PathBuf::from(dispatch.command.executable),
+    let executable = PathBuf::from(dispatch.command.executable);
+    let build_invocation = if formatter_input.is_some() {
+        TypedInvocation::formatter
+    } else {
+        TypedInvocation::new
+    };
+    let invocation = build_invocation(
+        executable.clone(),
         dispatch.command.arguments,
         dispatch.command.cwd,
         dispatch.stdin_metadata,
@@ -173,6 +168,12 @@ async fn run_process(
                 directory.same_directory(&current)?,
                 "Hook command project changed during preparation; no spawn."
             );
+            ensure!(
+                std::fs::metadata(&executable).is_ok_and(|metadata| metadata.is_file())
+                    && rustix::fs::access(executable.as_path(), rustix::fs::Access::EXEC_OK)
+                        .is_ok(),
+                HookSetupError::Executable
+            );
             let environment = if bindings.is_empty() {
                 None
             } else {
@@ -186,7 +187,8 @@ async fn run_process(
                             &bindings,
                             crate::storage::unix_timestamp()? as i64,
                         )
-                        .await?,
+                        .await
+                        .map_err(|_| HookSetupError::NamedSecrets)?,
                 )
             };
             authority().await?;
@@ -194,6 +196,15 @@ async fn run_process(
                 !lifecycle.is_stopping(),
                 "Runtime stopped; no hook command started."
             );
+            if let Some((frozen, path, revision)) = formatter_input {
+                ensure!(
+                    frozen.same_directory(&directory)?,
+                    "Formatter directory changed before spawn."
+                );
+                if !formatter::matches_revision(&directory, &path, &revision)? {
+                    return Err(HookSetupError::FormatterStale.into());
+                }
+            }
             Ok(environment)
         }
     };
@@ -216,6 +227,79 @@ async fn run_process(
     )
     .await
 }
+/// A hook runs through the run's own engine, as the run's shell commands do: on a bot
+/// run's copy, or in the run's project for a hook not made for one project. The command
+/// is the configured executable and arguments, each quoted, and the hook input goes to
+/// stdin. The run's live authority already checks that the run still uses this folder.
+async fn run_in_copy(
+    resources: &RuntimeResources,
+    dispatch: HookCommandDispatch,
+    sandbox: crate::hooks::HookSandbox,
+    formatter_input: Option<(Arc<crate::projects::Directory>, String, String)>,
+) -> Result<command::CommandResult> {
+    // The engines take secrets only with a shell command that has no input.
+    ensure!(
+        dispatch.command.secrets.is_empty(),
+        HookSetupError::CopySecrets
+    );
+    let engine = sandbox.engine.ok_or(HookSetupError::CopyEngine)?;
+    engine.health().map_err(|_| HookSetupError::CopyEngine)?;
+    let authority = dispatch.authority;
+    authority().await?;
+    let directory = sandbox.directory;
+    directory
+        .check_directory(&dispatch.command.cwd)
+        .map_err(|_| HookSetupError::WorkingDirectory)?;
+    let lease = directory.mutation_lease()?;
+    // Checked under the lease, so the file cannot change before the formatter reads it.
+    if let Some((frozen, path, revision)) = &formatter_input {
+        ensure!(
+            frozen.same_directory(&directory)?,
+            "Formatter directory changed before spawn."
+        );
+        if !formatter::matches_revision(&directory, path, revision)? {
+            return Err(HookSetupError::FormatterStale.into());
+        }
+    }
+    let request = command::CheckedCommand::new(kanto_contracts::tools::project::RunCommand {
+        command: shell_line(&dispatch.command.executable, &dispatch.command.arguments),
+        cwd: dispatch.command.cwd,
+        timeout_seconds: Some(u64::from(dispatch.timeout_seconds).clamp(1, 1200)),
+        background: false,
+        notify: None,
+    })?;
+    let watched = authority.clone();
+    let lifecycle = resources.handles.lifecycle.clone();
+    let cancelled = async move {
+        loop {
+            tokio::select! { biased; _ = lifecycle.wait_for_stop() => return Ok(()), result = watched() => result?, }
+            tokio::select! { biased; _ = lifecycle.wait_for_stop() => return Ok(()),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}, }
+        }
+    };
+    command::run_authorized_with_input(
+        &resources.handles.lifecycle,
+        lease,
+        &request,
+        Some(dispatch.stdin_metadata),
+        authority,
+        engine,
+        cancelled,
+    )
+    .await
+}
+
+/// `exec` of the executable and its arguments, each one single-quoted for `sh`.
+fn shell_line(executable: &str, arguments: &[String]) -> String {
+    let mut line = String::from("exec");
+    for part in std::iter::once(executable).chain(arguments.iter().map(String::as_str)) {
+        line.push_str(" '");
+        line.push_str(&part.replace('\'', "'\\''"));
+        line.push('\'');
+    }
+    line
+}
+
 fn classify(result: &command::CommandResult) -> HookEffectResult {
     if !result.outcome.cleanup_confirmed {
         return HookEffectResult::Unknown;

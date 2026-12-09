@@ -138,14 +138,16 @@ fn text(state: &LanguageState, buffer: &Buffer) -> String {
 }
 fn enter(state: &mut LanguageState, buffer: &mut Buffer) {
     paint(state, buffer, 100, 18);
-    assert!(state.handle_input(&key(KeyCode::Enter), buffer));
+    assert!(state.handle_input(&key(KeyCode::Enter), buffer).0);
 }
-fn accept(state: &mut LanguageState, buffer: &mut Buffer) {
+fn accept(state: &mut LanguageState, buffer: &mut Buffer) -> Option<&'static str> {
     paint(state, buffer, 100, 18);
-    assert!(state.handle_input(&key(KeyCode::Char('a')), buffer));
+    let (handled, notice) = state.handle_input(&key(KeyCode::Char('a')), buffer);
+    assert!(handled);
+    notice
 }
 fn menu(state: &mut LanguageState, buffer: &mut Buffer, index: usize) {
-    assert!(state.handle_input(&key(KeyCode::F(9)), buffer));
+    assert!(state.handle_input(&key(KeyCode::F(9)), buffer).0);
     for _ in 0..index {
         state.handle_input(&key(KeyCode::Down), buffer);
     }
@@ -190,8 +192,8 @@ fn retry_and_retirement_close_the_acknowledged_document() {
     let retired = state.take_retired();
     assert_eq!(retired, vec![document]);
     for document in retired {
-        let reply = ready(execute(&backend, LanguageRequest::close(document)));
-        assert!(reply.closed().unwrap().1.is_ok());
+        let reply = ready(execute(&backend, LanguageRequest::close(document, 0)));
+        assert!(reply.closed().unwrap().2.is_ok());
     }
     assert_eq!(*backend.calls.borrow(), vec!["open", "syntax", "close"]);
     assert_eq!(buffer.source(), "unsaved");
@@ -305,9 +307,28 @@ fn backend_open_change_syntax_then_explicit_lsp_order() {
 }
 #[test]
 fn missing_ambiguous_and_backend_failures_are_visible_not_fake_results() {
-    for reason in [
-        "No trusted compatible server registered",
-        "Ambiguous trusted servers: select one in backend configuration",
+    for (reason, notice) in [
+        (
+            "No compatible trusted LSP server is registered for this document; \
+             configure an installed server on the backend.",
+            "No compatible language server is registered.",
+        ),
+        (
+            "Multiple compatible trusted LSP servers are registered; choose an explicit server ID.",
+            "Choose a language server in Settings.",
+        ),
+        (
+            "Requested trusted LSP server is not registered.",
+            "Choose a registered language server in Settings.",
+        ),
+        (
+            "Requested trusted LSP server is incompatible with the captured document language or extension.",
+            "Choose a compatible language server in Settings.",
+        ),
+        (
+            "Server does not advertise hoverProvider.",
+            "The language server doesn't support this action.",
+        ),
     ] {
         let (mut state, mut buffer, backend) = synced("x");
         menu(&mut state, &mut buffer, 0);
@@ -316,7 +337,7 @@ fn missing_ambiguous_and_backend_failures_are_visible_not_fake_results() {
         });
         tick(&mut state, &buffer, &backend);
         let shown = text(&state, &buffer);
-        assert!(shown.contains(panel::SUGGESTIONS_FAILED));
+        assert!(shown.contains(notice));
         assert!(!shown.contains(reason));
         assert!(!buffer.dirty());
     }
@@ -447,7 +468,10 @@ fn formatting_requires_painted_preview_backend_validation_and_new_press_then_one
         !buffer.dirty(),
         "held Enter must not become edit acceptance"
     );
-    accept(&mut state, &mut buffer);
+    assert_eq!(
+        accept(&mut state, &mut buffer),
+        Some("Edit applied · Undo reverts it")
+    );
     assert_eq!(buffer.source(), "è\r\n犬\r\n");
     assert!(!state.is_modal());
     assert!(buffer.undo(buffer.revision()).unwrap());
@@ -478,7 +502,7 @@ fn validation_response_mutation_and_later_typing_cannot_apply_preview() {
             proposals[0].edits[0].text = "forged".into();
         }
         state.apply(reply, &buffer).unwrap();
-        accept(&mut state, &mut buffer);
+        assert_eq!(accept(&mut state, &mut buffer), None);
         assert_eq!(buffer.source(), if stale { "typed abc" } else { "abc" });
     }
 }
@@ -670,19 +694,27 @@ fn typing_after_validated_preview_disarms_acceptance() {
 #[test]
 fn modal_input_tiny_geometry_no_color_and_terminal_text_are_safe() {
     let (mut state, mut buffer, backend) = synced("source");
-    assert!(!state.handle_input(&key(KeyCode::Char('y')), &mut buffer)); // ordinary Vim register remains external
+    assert!(!state.handle_input(&key(KeyCode::Char('y')), &mut buffer).0); // ordinary Vim register remains external
     menu(&mut state, &mut buffer, 0);
     *backend.result.borrow_mut() = Some(LanguageResult::Hover {
         contents: vec!["safe\u{1b}[31m\r\nsecond".into()],
         range: None,
     });
     tick(&mut state, &buffer, &backend);
-    assert!(state.handle_input(&Event::Paste("must not insert".into()), &mut buffer));
-    assert!(state.handle_input(&key(KeyCode::F(7)), &mut buffer));
-    assert!(!state.handle_input(
-        &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-        &mut buffer
-    ));
+    assert!(
+        state
+            .handle_input(&Event::Paste("must not insert".into()), &mut buffer)
+            .0
+    );
+    assert!(state.handle_input(&key(KeyCode::F(7)), &mut buffer).0);
+    assert!(
+        !state
+            .handle_input(
+                &Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                &mut buffer
+            )
+            .0
+    );
     let painted = paint(&state, &buffer, 60, 12);
     let shown: String = painted.content.iter().map(|c| c.symbol()).collect();
     assert!(!shown.contains('\u{1b}'));
@@ -722,7 +754,10 @@ fn completion_uses_captured_offset_not_later_caret_and_requires_validation() {
     enter(&mut state, &mut buffer);
     assert_eq!(buffer.source(), "é\r\n猫");
     tick(&mut state, &buffer, &backend);
-    accept(&mut state, &mut buffer);
+    assert_eq!(
+        accept(&mut state, &mut buffer),
+        Some("Edit applied · Undo reverts it")
+    );
     assert_eq!(buffer.source(), "é\r\n犬猫");
     assert!(buffer.undo(buffer.revision()).unwrap());
     assert_eq!(buffer.source(), "é\r\n猫");

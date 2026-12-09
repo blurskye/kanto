@@ -93,7 +93,20 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 /// Attach the editor's key actions to its root element.
-pub fn bind_actions(root: Stateful<Div>, cx: &mut Context<EditorTab>) -> Stateful<Div> {
+pub fn bind_actions(
+    root: Stateful<Div>,
+    reviewing_disk: bool,
+    cx: &mut Context<EditorTab>,
+) -> Stateful<Div> {
+    let root = root
+        .on_action(cx.listener(|this, _: &CancelPrompt, window, cx| this.escape(window, cx)))
+        .on_action(cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)))
+        .on_action(cx.listener(|this, _: &GoToFile, window, cx| this.open_quick(window, cx)))
+        .on_action(cx.listener(|this, _: &ToggleTree, _, cx| this.toggle_tree(cx)));
+    if reviewing_disk {
+        return root;
+    }
+
     root.on_action(
         cx.listener(|this, _: &MoveLeft, _, cx| this.move_caret(Motion::Left, false, cx)),
     )
@@ -135,15 +148,8 @@ pub fn bind_actions(root: Stateful<Div>, cx: &mut Context<EditorTab>) -> Statefu
     .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
     .on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
     .on_action(cx.listener(|this, _: &Save, _, cx| this.save_active(cx)))
-    .on_action(cx.listener(|this, _: &CancelPrompt, _, cx| this.escape(cx)))
     .on_action(cx.listener(|this, _: &GoToDefinition, _, cx| this.go_to_definition(cx)))
     .on_action(cx.listener(|this, _: &TriggerCompletion, _, cx| this.trigger_completion(cx)))
-    .on_action(cx.listener(|this, _: &TogglePanel, _, cx| this.toggle_panel(cx)))
-    .on_action(cx.listener(|this, _: &GoToFile, _, cx| this.open_quick(cx)))
-    .on_action(cx.listener(|this, _: &ToggleTree, _, cx| {
-        this.tree_open = !this.tree_open;
-        cx.notify();
-    }))
 }
 
 impl EditorTab {
@@ -154,6 +160,9 @@ impl EditorTab {
         change: impl FnOnce(&mut Buffer) -> Result<(), BufferError>,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.reviewing_disk() {
+            return false;
+        }
         let rows = self.rows();
         let columns = self.columns();
         let mut applied = false;
@@ -169,7 +178,7 @@ impl EditorTab {
                     reveal_column(buffer, columns);
                     applied = true;
                 }
-                Err(error) => self.notice = Some(error.to_string()),
+                Err(error) => crate::toast::show(error.to_string(), cx),
             }
         }
         if applied {
@@ -211,14 +220,16 @@ impl EditorTab {
         }
     }
 
-    /// Escape closes the close prompt when it is open, and otherwise the hover and completion.
-    fn escape(&mut self, cx: &mut Context<Self>) {
+    /// Escape closes the prompt, disk review, branch picker, or code-help popups.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_prompt.is_some() {
             self.cancel_close(cx);
-        } else if self.git.picker_open {
-            self.close_branch_picker(cx);
-        } else {
-            self.dismiss_popups(cx);
+        } else if !self.cancel_disk_review(window, cx) {
+            if self.git.picker_open {
+                self.close_branch_picker(cx);
+            } else {
+                self.dismiss_popups(cx);
+            }
         }
     }
 
@@ -263,9 +274,16 @@ impl EditorTab {
     }
 
     fn cut_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.selected_text() {
+        let mut cut = None;
+        self.apply(
+            |buffer| {
+                cut = buffer.cut_primary()?;
+                Ok(())
+            },
+            cx,
+        );
+        if let Some(text) = cut {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.delete(true, cx);
         }
     }
 
@@ -336,6 +354,7 @@ impl EditorTab {
             buffer.view.top_line = top.floor() as usize;
             buffer.view.top_fraction = top - top.floor();
         }
+        self.clear_hover(cx);
         self.drive(cx);
         cx.notify();
     }
@@ -350,7 +369,7 @@ impl EntityInputHandler for EditorTab {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.active_buffer()?.source();
+        let (text, _, _) = composed_text(self.active_buffer()?)?;
         let range = utf16_range_to_bytes(&text, &range_utf16);
         actual_range.replace(bytes_to_utf16(&text, range.start)..bytes_to_utf16(&text, range.end));
         Some(text.get(range)?.to_owned())
@@ -366,26 +385,35 @@ impl EntityInputHandler for EditorTab {
         let selection = *buffer.selections().first()?;
         let text = buffer.source();
         let range = selection.range();
+        if buffer.composing() {
+            let start = bytes_to_utf16(&text, range.start);
+            let selected = self.ime_selection.clone()?;
+            return Some(UTF16Selection {
+                range: start + selected.start..start + selected.end,
+                reversed: false,
+            });
+        }
         Some(UTF16Selection {
             range: bytes_to_utf16(&text, range.start)..bytes_to_utf16(&text, range.end),
             reversed: selection.head < selection.anchor,
         })
     }
 
-    /// The composed text is drawn at the caret but is not part of the document, so there is no
-    /// marked range in the document to report.
     fn marked_text_range(
         &self,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        None
+        let buffer = self.active_buffer()?;
+        if !buffer.composing() {
+            return None;
+        }
+        let start = bytes_to_utf16(&buffer.source(), buffer.selections().first()?.range().start);
+        Some(start..start + buffer.preedit().encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(buffer) = self.active_buffer_mut() {
-            buffer.cancel_composition();
-        }
+        self.cancel_preedit();
         cx.notify();
     }
 
@@ -396,41 +424,72 @@ impl EntityInputHandler for EditorTab {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // While composing, the text takes the place of the composed text, whatever range the input
-        // method names.
-        let composing = self.active_buffer().is_some_and(Buffer::composing);
-        if let Some(range) = range_utf16.filter(|_| !composing) {
-            if !self.select_utf16(range, cx) {
-                return;
-            }
-        }
-        self.insert(text, cx);
+        let Some(range) = range_utf16 else {
+            self.ime_selection = None;
+            self.insert(text, cx);
+            return;
+        };
+        let Some(edit) = self
+            .active_buffer()
+            .and_then(|buffer| ime_edit(buffer, Some(range), text, ImeEditKind::Commit))
+        else {
+            return;
+        };
+        let caret = edit.range.start + edit.inserted_at + text.len();
+        self.ime_selection = None;
+        self.apply(
+            |buffer| {
+                buffer.cancel_composition();
+                buffer.replace_range(edit.range, &edit.text)?;
+                buffer.select(vec![Selection::caret(caret)])
+            },
+            cx,
+        );
     }
 
     fn replace_and_mark_text_in_range(
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _new_selected_range: Option<Range<usize>>,
+        new_selected_range: Option<Range<usize>>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let composing = self.active_buffer().is_some_and(Buffer::composing);
-        if let Some(range) = range_utf16.filter(|_| !composing) {
-            if !self.select_utf16(range, cx) {
-                return;
-            }
-        }
-        self.apply(
+        let Some(edit) = self
+            .active_buffer()
+            .and_then(|buffer| ime_edit(buffer, range_utf16, text, ImeEditKind::Mark))
+        else {
+            return;
+        };
+        let offset = bytes_to_utf16(&edit.text, edit.inserted_at);
+        let end = text.encode_utf16().count();
+        let selected = new_selected_range.unwrap_or(end..end);
+        let start = selected.start.min(end);
+        let selected = start..selected.end.clamp(start, end);
+        let bytes = utf16_range_to_bytes(text, &selected);
+        let selected =
+            offset + bytes_to_utf16(text, bytes.start)..offset + bytes_to_utf16(text, bytes.end);
+        if self.apply(
             |buffer| {
-                if !buffer.composing() {
-                    buffer.start_composition();
+                if let Some((range, preedit)) = edit.settle {
+                    buffer.cancel_composition();
+                    buffer.replace_range(range, &preedit)?;
                 }
-                buffer.update_composition(text.to_owned());
+                if buffer.selections().first().map(|s| s.range()) != Some(edit.range.clone()) {
+                    buffer.cancel_composition();
+                    buffer.select(vec![Selection {
+                        anchor: edit.range.start,
+                        head: edit.range.end,
+                    }])?;
+                }
+                buffer.start_composition();
+                buffer.update_composition(edit.text);
                 Ok(())
             },
             cx,
-        );
+        ) {
+            self.ime_selection = Some(selected);
+        }
     }
 
     fn bounds_for_range(
@@ -454,24 +513,91 @@ impl EntityInputHandler for EditorTab {
 }
 
 impl EditorTab {
-    /// Select the text at a range of UTF-16 units, as the input method names it. Returns whether the
-    /// selection was made.
-    fn select_utf16(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> bool {
-        let Some(buffer) = self.active_buffer() else {
-            return false;
-        };
-        let text = buffer.source();
-        let bytes = utf16_range_to_bytes(&text, &range);
-        self.apply(
-            move |buffer| {
-                buffer.select(vec![Selection {
-                    anchor: bytes.start,
-                    head: bytes.end,
-                }])
-            },
-            cx,
-        )
+    pub(super) fn cancel_preedit(&mut self) {
+        self.ime_selection = None;
+        if let Some(buffer) = self.active_buffer_mut() {
+            buffer.cancel_composition();
+        }
     }
+}
+
+/// The source range to replace and that range's preview with the IME edit applied.
+struct ImeEdit {
+    range: Range<usize>,
+    text: String,
+    inserted_at: usize,
+    settle: Option<(Range<usize>, String)>,
+}
+
+enum ImeEditKind {
+    Commit,
+    Mark,
+}
+
+fn composed_text(buffer: &Buffer) -> Option<(String, Range<usize>, Range<usize>)> {
+    let mut text = buffer.source();
+    let source = buffer.selections().first()?.range();
+    let mut marked = source.clone();
+    if buffer.composing() {
+        text.replace_range(source.clone(), buffer.preedit());
+        marked.end = marked.start + buffer.preedit().len();
+    }
+    Some((text, source, marked))
+}
+
+fn ime_edit(
+    buffer: &Buffer,
+    range: Option<Range<usize>>,
+    replacement: &str,
+    kind: ImeEditKind,
+) -> Option<ImeEdit> {
+    let (mut text, source, marked) = composed_text(buffer)?;
+    let range = range
+        .map(|range| utf16_range_to_bytes(&text, &range))
+        .unwrap_or_else(|| marked.clone());
+    text.get(range.clone())?;
+    if !buffer.composing() {
+        return Some(ImeEdit {
+            range,
+            text: replacement.to_owned(),
+            inserted_at: 0,
+            settle: None,
+        });
+    }
+
+    let before_mark = range.start < marked.start && range.end <= marked.start;
+    let after_mark = range.start >= marked.end && range.end > marked.end;
+    if matches!(kind, ImeEditKind::Mark) && (before_mark || after_mark) {
+        // Commit the old preedit separately so the next commit cannot replace the gap.
+        let preedit = buffer.preedit();
+        let range = if preedit.is_empty() && after_mark {
+            // Cancelling an empty preedit restores its original selection's text.
+            source.end + (range.start - marked.end)..source.end + (range.end - marked.end)
+        } else {
+            range
+        };
+        return Some(ImeEdit {
+            range,
+            text: replacement.to_owned(),
+            inserted_at: 0,
+            settle: (!preedit.is_empty()).then(|| (source, preedit.to_owned())),
+        });
+    }
+
+    // Map the union of the old mark and the requested edit back to the source.
+    // The tentative replacement keeps any bytes in that union outside the edit.
+    let start = range.start.min(marked.start);
+    let end = marked.end.max(range.end);
+    let source_end = source.end + (end - marked.end);
+    let inserted_at = range.start - start;
+    let new_end = end - range.len() + replacement.len();
+    text.replace_range(range, replacement);
+    Some(ImeEdit {
+        range: start..source_end,
+        text: text.get(start..new_end)?.to_owned(),
+        inserted_at,
+        settle: None,
+    })
 }
 
 /// The byte at a UTF-16 offset. An offset past the end gives the end.

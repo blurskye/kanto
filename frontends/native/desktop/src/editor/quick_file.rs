@@ -9,14 +9,14 @@ use crate::{
 };
 use gpui::{
     div, prelude::*, ClickEvent, Context, Entity, EventEmitter, Focusable, IntoElement,
-    KeyDownEvent, Render, Task, Window,
+    KeyDownEvent, Render, ScrollHandle, Task, Window,
 };
 use kanto_client::project_files::ProjectFilesConnection;
 use kanto_contracts::projects::file_tree::{
     DirectoryListing, DirectoryTarget, EntryKind, ListDirectory, MAX_PAGE_ENTRIES, MAX_SCAN_ENTRIES,
 };
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub enum QuickFileEvent {
     Open(String),
@@ -25,7 +25,9 @@ pub enum QuickFileEvent {
 pub struct QuickFile {
     input: Entity<TextInput>,
     results: FileResults,
-    complete: bool,
+    complete: Option<bool>,
+    scroll: ScrollHandle,
+    reveal: bool,
     focus: bool,
     _scan: Task<()>,
 }
@@ -35,7 +37,8 @@ impl QuickFile {
         let input = cx.new(|cx| TextInput::new(cx, "Go to file…", false, false));
         cx.subscribe(&input, |this: &mut Self, _, event, cx| match event {
             InputEvent::Changed => {
-                this.results.cursor = 0;
+                this.results.search(this.input.read(cx).text());
+                this.reveal = true;
                 cx.notify();
             }
             InputEvent::Submit => this.pick(cx),
@@ -58,6 +61,9 @@ impl QuickFile {
                 };
                 let mut cursor = None;
                 let mut restarted = false;
+                let mut children = Vec::new();
+                let mut files = Vec::new();
+                let mut truncated = false;
                 loop {
                     let request = ListDirectory {
                         target: target.clone(),
@@ -69,22 +75,26 @@ impl QuickFile {
                             .await
                         {
                             Ok(DirectoryListing::Page(page)) => page,
-                            Ok(DirectoryListing::StaleCursor)
-                                if request.cursor.is_some() && !restarted =>
-                            {
-                                complete = false;
+                            Ok(DirectoryListing::StaleCursor) => {
+                                children.clear();
+                                files.clear();
+                                truncated = false;
+                                if request.cursor.is_none() || restarted {
+                                    complete = false;
+                                    break;
+                                }
                                 restarted = true;
                                 cursor = None;
                                 continue;
                             }
-                            _ => {
+                            Err(_) => {
                                 complete = false;
                                 break;
                             }
                         };
-                    complete &= !page.scan_truncated;
-                    let mut files = Vec::new();
-                    for entry in page.entries.into_iter().take(MAX_SCAN_ENTRIES - scanned) {
+                    let remaining = MAX_SCAN_ENTRIES - scanned;
+                    truncated |= page.scan_truncated || page.entries.len() > remaining;
+                    for entry in page.entries.into_iter().take(remaining) {
                         scanned += 1;
                         if entry.name == ".git" {
                             continue;
@@ -95,21 +105,28 @@ impl QuickFile {
                             format!("{dir}/{}", entry.name)
                         };
                         match entry.kind {
-                            EntryKind::Directory => directories.push(path),
+                            EntryKind::Directory => children.push(path),
                             EntryKind::File => files.push(path),
                             _ => {}
                         }
                     }
-                    if !files.is_empty() && sender.send(files).await.is_err() {
-                        return false;
-                    }
-                    if scanned == MAX_SCAN_ENTRIES {
-                        return false;
-                    }
                     cursor = page.next_cursor;
+                    if scanned == MAX_SCAN_ENTRIES {
+                        complete &= cursor.is_none();
+                        break;
+                    }
                     if cursor.is_none() {
                         break;
                     }
+                }
+                // Keep pages from the current revision even if a later read failed.
+                directories.extend(children);
+                if !files.is_empty() && sender.send(files).await.is_err() {
+                    return false;
+                }
+                complete &= !truncated;
+                if scanned == MAX_SCAN_ENTRIES {
+                    return complete && directories.is_empty();
                 }
             }
             complete
@@ -118,7 +135,9 @@ impl QuickFile {
             while let Some(files) = pages.recv().await {
                 if this
                     .update(cx, |this, cx| {
-                        this.results.add(files, this.input.read(cx).text());
+                        let cursor = this.results.cursor;
+                        this.results.add(files);
+                        this.reveal |= cursor != this.results.cursor;
                         cx.notify();
                     })
                     .is_err()
@@ -128,7 +147,7 @@ impl QuickFile {
             }
             let complete = scan.await;
             this.update(cx, |this, cx| {
-                this.complete = complete;
+                this.complete = Some(complete);
                 cx.notify();
             })
             .ok();
@@ -136,43 +155,54 @@ impl QuickFile {
         Self {
             input,
             results: FileResults::default(),
-            complete: false,
+            complete: None,
+            scroll: ScrollHandle::new(),
+            reveal: false,
             focus: true,
             _scan: scan,
         }
     }
-    fn matches(&self, cx: &Context<Self>) -> Vec<&String> {
-        self.results.matches(self.input.read(cx).text())
-    }
     fn pick(&self, cx: &mut Context<Self>) {
-        if let Some(path) = self.matches(cx).get(self.results.cursor) {
-            cx.emit(QuickFileEvent::Open((*path).clone()));
+        if let Some(path) = self.results.matches.get(self.results.cursor) {
+            cx.emit(QuickFileEvent::Open(path.clone()));
         }
     }
 }
 #[derive(Default)]
 struct FileResults {
-    paths: BTreeSet<String>,
+    paths: BTreeMap<String, String>,
+    query: String,
+    matches: Vec<String>,
     cursor: usize,
 }
 
 impl FileResults {
-    fn add(&mut self, paths: Vec<String>, query: &str) {
-        let selected = self.matches(query).get(self.cursor).map(|p| (*p).clone());
-        self.paths.extend(paths);
-        let matches = self.matches(query);
+    fn add(&mut self, paths: Vec<String>) {
+        let selected = self.matches.get(self.cursor).cloned();
+        for path in paths {
+            let folded = path.to_lowercase();
+            self.paths.insert(path, folded);
+        }
+        self.filter();
         self.cursor = selected
-            .and_then(|selected| matches.iter().position(|path| **path == selected))
-            .unwrap_or_else(|| self.cursor.min(matches.len().saturating_sub(1)));
+            .and_then(|selected| self.matches.iter().position(|path| *path == selected))
+            .unwrap_or_else(|| self.cursor.min(self.matches.len().saturating_sub(1)));
     }
 
-    fn matches(&self, query: &str) -> Vec<&String> {
-        let query = query.trim().to_lowercase();
-        self.paths
+    fn search(&mut self, query: &str) {
+        self.query = query.trim().to_lowercase();
+        self.filter();
+        self.cursor = 0;
+    }
+
+    fn filter(&mut self) {
+        self.matches = self
+            .paths
             .iter()
-            .filter(|path| path.to_lowercase().contains(&query))
+            .filter(|(_, folded)| folded.contains(&self.query))
             .take(80)
-            .collect()
+            .map(|(path, _)| path.clone())
+            .collect();
     }
 }
 impl Render for QuickFile {
@@ -182,16 +212,21 @@ impl Render for QuickFile {
             self.focus = false;
             window.focus(&self.input.focus_handle(cx));
         }
+        if std::mem::take(&mut self.reveal) && !self.results.matches.is_empty() {
+            self.scroll.scroll_to_item(self.results.cursor);
+        }
         let mut list = div()
             .id("quick-file-results")
             .max_h(px(320.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .py(px(4.));
-        for (index, path) in self.matches(cx).into_iter().enumerate() {
+        for (index, path) in self.results.matches.iter().enumerate() {
             let path = path.clone();
             list = list.child(
                 div()
                     .id(("quick-file", index))
+                    .flex_none()
                     .h(px(32.))
                     .px(px(10.))
                     .flex()
@@ -207,14 +242,13 @@ impl Render for QuickFile {
                     })),
             );
         }
-        if self.complete && self.matches(cx).is_empty() {
-            list = list.child(
-                div()
-                    .p(px(12.))
-                    .text_color(theme.muted)
-                    .child("No matching files."),
-            );
-        }
+        let searching = self.complete.is_none() && self.results.matches.is_empty();
+        let note = match self.complete {
+            None => None,
+            Some(false) => Some("Not all files were searched."),
+            Some(true) if self.results.matches.is_empty() => Some("No matching files."),
+            Some(true) => None,
+        };
         div()
             .id("quick-file")
             .w_full()
@@ -228,10 +262,14 @@ impl Render for QuickFile {
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => cx.emit(QuickFileEvent::Close),
-                    "up" => this.results.cursor = this.results.cursor.saturating_sub(1),
+                    "up" => {
+                        this.results.cursor = this.results.cursor.saturating_sub(1);
+                        this.reveal = true;
+                    }
                     "down" => {
-                        this.results.cursor =
-                            (this.results.cursor + 1).min(this.matches(cx).len().saturating_sub(1))
+                        this.results.cursor = (this.results.cursor + 1)
+                            .min(this.results.matches.len().saturating_sub(1));
+                        this.reveal = true;
                     }
                     _ => return,
                 }
@@ -249,6 +287,10 @@ impl Render for QuickFile {
                     .child(self.input.clone()),
             )
             .child(list)
+            .when(searching, |list| {
+                list.child(crate::motion::loading("Searching project files", theme))
+            })
+            .children(note.map(|note| div().p(px(12.)).text_color(theme.muted).child(note)))
     }
 }
 #[cfg(test)]
@@ -256,25 +298,29 @@ mod tests {
     use super::*;
     #[test]
     fn search_matches_the_path_case_insensitively() {
-        let results = FileResults {
-            paths: ["README.md", "src/main.rs", "tests/main.rs"]
+        let mut results = FileResults::default();
+        results.add(
+            ["README.md", "src/main.rs", "tests/main.rs"]
                 .map(String::from)
                 .into(),
-            ..Default::default()
-        };
-        assert_eq!(results.matches(" SRC/MAIN "), ["src/main.rs"]);
-        assert_eq!(results.matches("main"), ["src/main.rs", "tests/main.rs"]);
-        assert!(results.matches("missing").is_empty());
+        );
+        results.search(" SRC/MAIN ");
+        assert_eq!(results.matches, ["src/main.rs"]);
+        results.search("main");
+        assert_eq!(results.matches, ["src/main.rs", "tests/main.rs"]);
+        results.search("missing");
+        assert!(results.matches.is_empty());
     }
 
     #[test]
     fn later_file_results_preserve_the_selected_path() {
         let mut results = FileResults::default();
-        results.add(vec!["src/old.rs".into()], "src");
-        results.add(Vec::new(), "src");
-        assert_eq!(results.matches("src")[results.cursor], "src/old.rs");
-        results.add(vec!["src/new.rs".into()], "src");
-        assert_eq!(results.matches("src"), ["src/new.rs", "src/old.rs"]);
-        assert_eq!(results.matches("src")[results.cursor], "src/old.rs");
+        results.search("src");
+        results.add(vec!["src/old.rs".into()]);
+        results.add(Vec::new());
+        assert_eq!(results.matches[results.cursor], "src/old.rs");
+        results.add(vec!["src/new.rs".into()]);
+        assert_eq!(results.matches, ["src/new.rs", "src/old.rs"]);
+        assert_eq!(results.matches[results.cursor], "src/old.rs");
     }
 }

@@ -29,7 +29,7 @@ use dioxus::server::axum::{
     routing::{get, post},
     Json, Router,
 };
-use kanto_contracts::conversations::sessions::StoredMessage;
+
 use kanto_contracts::conversations::transcript::{
     ContentRequest, TranscriptRequest, CONTENT_CHARS,
 };
@@ -500,7 +500,8 @@ async fn check(scenario: Scenario) {
         kanto_runtime::configuration::service::load(&resources.store.database, caller.principal())
             .await
             .unwrap();
-    pinned.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+    pinned.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
     kanto_runtime::configuration::service::save_verified(&resources, &caller, pinned)
         .await
         .unwrap();
@@ -524,7 +525,7 @@ async fn check(scenario: Scenario) {
     .await
     .unwrap()[0]
         .catalog_revision;
-    kanto_runtime::bots::migrate_bots(&store.database)
+    kanto_runtime::storage::db::migrations::bots::migrate(&store.database)
         .await
         .unwrap();
     let request_value = |chat: i64, prompt: &str| -> Value {

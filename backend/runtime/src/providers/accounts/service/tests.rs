@@ -9,7 +9,7 @@ static BROWSER_SIGN_IN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 #[tokio::test]
 async fn catalog_push_tracks_model_revisions_and_coalesces_one_committed_outcome() {
     use kanto_contracts::events::{AppEvent, ChangeDomain};
-    let (resources, _, _) = super::late_authorization_tests::fixture().await;
+    let (_root, resources, _, _) = super::late_authorization_tests::fixture().await;
     let db = &resources.store.database;
     let account = replacement_metadata("catalog-push", "custom", "Fixture", "", None);
     provider_queries::reserve_account(db, "owner", &account, now())
@@ -60,7 +60,7 @@ async fn catalog_push_tracks_model_revisions_and_coalesces_one_committed_outcome
     provider_queries::advance_account_epoch_in(&mut tx, "owner", &account.id)
         .await
         .unwrap();
-    publish_observation_in(&mut tx, "owner", &account.id, &observation)
+    publish_observation_in(&mut tx, "owner", &account.id, &observation, false, None)
         .await
         .unwrap();
     assert!(events.try_recv().is_err());
@@ -82,12 +82,16 @@ async fn catalog_push_tracks_model_revisions_and_coalesces_one_committed_outcome
 
 #[tokio::test]
 async fn a_stalled_account_connection_times_out_and_releases_credential_operations() {
-    let (resources, caller, _) = super::late_authorization_tests::fixture().await;
+    let (_root, resources, caller, _) = super::late_authorization_tests::fixture().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (accepted, connected) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        use tokio::io::AsyncReadExt as _;
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        // Receiving request bytes means the exchange and its deadline have started.
+        stream.read_u8().await.unwrap();
         let _ = accepted.send(());
         std::future::pending::<()>().await;
         drop(stream);
@@ -125,7 +129,10 @@ async fn a_stalled_account_connection_times_out_and_releases_credential_operatio
         .credentials
         .try_lock_account("unrelated-account")
         .is_ok());
-    let error = tokio::time::timeout(Duration::from_secs(35), operation)
+    tokio::time::pause();
+    tokio::time::advance(ACCOUNT_REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let error = tokio::time::timeout(Duration::from_secs(5), operation)
         .await
         .unwrap()
         .unwrap()
@@ -149,7 +156,8 @@ async fn a_stalled_account_connection_times_out_and_releases_credential_operatio
     let _ = peer.await;
     // Shutdown also ends an in-flight exchange rather than waiting for its deadline.
     resources.handles.lifecycle.request_stop();
-    let error = bounded_remote::<()>(&caller, std::future::pending())
+    let deadline = tokio::time::Instant::now() + ACCOUNT_REQUEST_TIMEOUT;
+    let error = bounded_remote::<()>(&caller, deadline, std::future::pending())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("runtime stopped"));
@@ -158,7 +166,7 @@ async fn a_stalled_account_connection_times_out_and_releases_credential_operatio
 #[tokio::test]
 async fn invalid_credentials_and_stale_revisions_release_the_original() {
     use super::late_authorization_tests::{catalog_server, credential_edit, fixture};
-    let (resources, caller, _) = fixture().await;
+    let (_root, resources, caller, _) = fixture().await;
     let database = &resources.store.database;
     let mut invalid = credential_edit("http://127.0.0.1:1", "invalid-json", "x", "label", None);
     invalid.credential = "not JSON".into();
@@ -200,7 +208,7 @@ async fn invalid_credentials_and_stale_revisions_release_the_original() {
         "stale-edit",
         "correct-key",
         "label",
-        Some(connected.revision - 1),
+        Some(connected.revision.unwrap() - 1),
     );
     let error = connect_account(database, &resources.credentials, "owner", &stale, &caller)
         .await
@@ -218,9 +226,7 @@ async fn invalid_credentials_and_stale_revisions_release_the_original() {
         .lifecycle
         .shutdown(Duration::from_secs(1))
         .await;
-    let root = resources.data_dir.clone();
     drop((resources, caller));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -319,7 +325,7 @@ async fn wait_for_live_sign_ins(resources: &crate::resources::RuntimeResources, 
 #[tokio::test]
 async fn a_new_sign_in_replaces_an_abandoned_one_and_a_denied_one_can_be_retried() {
     let _browser = BROWSER_SIGN_IN.lock().await;
-    let (resources, caller, _) = super::late_authorization_tests::fixture().await;
+    let (_root, resources, caller, _) = super::late_authorization_tests::fixture().await;
     let database = &resources.store.database;
     let first = start_browser(&resources, &caller, "oauth-first")
         .await
@@ -372,7 +378,7 @@ async fn a_new_sign_in_replaces_an_abandoned_one_and_a_denied_one_can_be_retried
         .append_pair("state", "not-this-sign-in")
         .append_pair("error", "access_denied");
     for (url, status) in [
-        (favicon, 404),
+        (favicon, 400),
         (callback.clone(), 400),
         (mismatched, 400),
         (denied_elsewhere, 400),
@@ -404,15 +410,13 @@ async fn a_new_sign_in_replaces_an_abandoned_one_and_a_denied_one_can_be_retried
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop((resources, caller));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn an_expired_device_code_ends_the_attempt_and_a_new_sign_in_can_start() {
     let _browser = BROWSER_SIGN_IN.lock().await;
-    let (resources, caller, _) = super::late_authorization_tests::fixture().await;
+    let (_root, resources, caller, _) = super::late_authorization_tests::fixture().await;
     let database = &resources.store.database;
     // Codex's device-code endpoints are fixed https URLs, so the code is made to
     // run out by settling the way the owned task does when its wait ends.
@@ -488,14 +492,12 @@ async fn an_expired_device_code_ends_the_attempt_and_a_new_sign_in_can_start() {
         .shutdown(Duration::from_secs(1))
         .await
         .clean());
-    let root = resources.data_dir.clone();
     drop((resources, caller));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
 async fn sign_ins_left_open_by_the_last_run_end_when_the_runtime_starts() {
-    let (resources, caller, _) = super::late_authorization_tests::fixture().await;
+    let (_root, resources, caller, _) = super::late_authorization_tests::fixture().await;
     let database = &resources.store.database;
     let attempt = crate::providers::accounts::ConnectionAttempt {
         method: String::new(),
@@ -509,7 +511,7 @@ async fn sign_ins_left_open_by_the_last_run_end_when_the_runtime_starts() {
         expires_at: None,
         error: None,
     };
-    account_effects::accept(database, "owner", &attempt, now())
+    account_effects::accept_oauth(database, "owner", &attempt, now())
         .await
         .unwrap();
     assert_eq!(pending_ids(&resources).await, ["oauth-left-open"]);
@@ -531,9 +533,7 @@ async fn sign_ins_left_open_by_the_last_run_end_when_the_runtime_starts() {
     assert!(view.error.unwrap().contains("Start again"));
     assert!(pending_ids(&resources).await.is_empty());
     drop(caller);
-    let root = resources.data_dir.clone();
     drop(resources);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

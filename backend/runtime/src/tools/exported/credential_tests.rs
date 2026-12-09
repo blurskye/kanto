@@ -1,10 +1,9 @@
 //! Exported-tool credential concurrency and rotation through the real runtime.
+use crate::accepted_fixture;
 use crate::storage::db::test_support::Fixture;
 use kanto_contracts::providers::wire::ToolCall;
 use kanto_contracts::runs::access::AccessScope;
 use serde_json::json;
-#[path = "../project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 mod in_flight_export;
 #[path = "../project/effect_tests/original_fixture.rs"]
 mod original_fixture;
@@ -18,7 +17,6 @@ fn call(name: &str, arguments: serde_json::Value) -> ToolCall {
 
 static DIFFERENT_ACCOUNTS: in_flight_export::InFlightExport =
     in_flight_export::InFlightExport::new();
-static SAME_ACCOUNT: in_flight_export::InFlightExport = in_flight_export::InFlightExport::new();
 static ROTATING: in_flight_export::InFlightExport =
     in_flight_export::InFlightExport::rotating("rotated-");
 
@@ -138,7 +136,14 @@ async fn registry_offers_only_default_provider_web_tools_in_workspace_write() {
         .unwrap();
     }
     let pins = super::capture_accounts(database, "owner").await.unwrap();
-    let revision = pins["zai__web_search"].2;
+    let (revision, _) = crate::providers::accounts::observation::account_observation(
+        database,
+        "owner",
+        "zai",
+        &account.id,
+    )
+    .await
+    .unwrap();
     let key = serde_json::to_string(&(
         super::catalog_namespace(),
         "owner",
@@ -147,6 +152,66 @@ async fn registry_offers_only_default_provider_web_tools_in_workspace_write() {
         revision,
     ))
     .unwrap();
+    // Plan declaration skips exported discovery; the selected search backend
+    // must resolve its exact pinned schema even with a cold catalog.
+    let plan_run = "cold-plan-web";
+    let plan = accepted_fixture::queue(
+        resources,
+        &original.caller,
+        serde_json::from_value(json!({
+            "chat_id":1, "prompt":"Search the web",
+            "mode":kanto_contracts::runs::AgentRunMode::Plan,
+            "access_scope":AccessScope::WorkspaceWrite,
+            "preferred_provider_id":"custom", "preferred_model_id":"fixture",
+            "preferred_account_id":"fixture"
+        }))
+        .unwrap(),
+        plan_run,
+    )
+    .await;
+    assert!(crate::runs::lifecycle::mark_running(database, plan_run)
+        .await
+        .unwrap());
+    assert_eq!(plan.mode, kanto_contracts::runs::AgentRunMode::Plan);
+    let declared = crate::tools::registry::declared_tools(
+        database,
+        &resources.credentials,
+        &resources.handles.provider_operations,
+        &plan,
+    )
+    .await
+    .unwrap();
+    assert!(declared.direct.iter().any(|tool| tool.name == "web_search"));
+
+    let name = "zai__web_search";
+    let pin = &plan.tool_accounts[name];
+    assert!(super::cached_tool("owner", "zai", &account.id, revision, name).is_none());
+    static DISCOVERY: in_flight_export::InFlightExport =
+        in_flight_export::InFlightExport::zai_discovery();
+    let discovered = super::search_tool(
+        database,
+        &resources.credentials,
+        &resources.handles.provider_operations,
+        &DISCOVERY,
+        "owner",
+        plan_run,
+        1,
+        name,
+        pin,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(discovered.definition.name, name);
+    crate::runs::lifecycle::settle(
+        database,
+        plan_run,
+        crate::runs::lifecycle::TerminalStatus::Interrupted,
+        Some("Plan discovery fixture finished."),
+    )
+    .await
+    .unwrap();
+
     super::DYNAMIC_CATALOGS
         .get_or_init(Default::default)
         .lock()
@@ -271,45 +336,97 @@ async fn finish_exported_tools_fixture(fixture: Fixture, original: original_fixt
         .shutdown_owned_work(std::time::Duration::from_secs(5))
         .await
         .clean());
-    std::fs::remove_dir_all(&fixture.root).unwrap();
+    drop(original);
+    drop(fixture);
 }
 
 #[tokio::test]
 async fn catalog_skips_unrelated_accounts_and_static_tools_do_not_take_refresh_locks() {
+    use crate::providers::accounts::{observation::Observation, ProviderAccount};
+    use crate::storage::db::queries::providers;
+
     let (fixture, original) = exported_tools_fixture().await;
-    let lock = original.resources.credentials.lock_account("fixture").await;
+    let database = &fixture.database;
+    let credentials = &original.resources.credentials;
+    let operation = &original.resources.handles.provider_operations;
+    let account = ProviderAccount {
+        id: "google-fixture".into(),
+        provider_id: "google".into(),
+        method: "gemini_signin".into(),
+        region: String::new(),
+        label: "Google fixture".into(),
+        enabled: true,
+        credential_present: true,
+    };
+    crate::credentials::service::upsert_account(
+        database,
+        credentials,
+        &account,
+        Some("fixture-only"),
+        1,
+    )
+    .await
+    .unwrap();
+    providers::claim_account_scope(database, "owner", &account.id)
+        .await
+        .unwrap();
+    let observation = Observation {
+        model_revision: 0,
+        models: Vec::new(),
+        usage: kanto_contracts::providers::usage::ProviderUsage {
+            subscription_quota: kanto_contracts::providers::quota::Status::Unavailable,
+            payg: kanto_contracts::providers::payg::Status::Unavailable,
+        },
+        cached_at: 1,
+        account_label: None,
+    };
+    providers::publish_account_observation(
+        database,
+        "owner",
+        &account.id,
+        &serde_json::to_string(&observation).unwrap(),
+        0,
+        true,
+    )
+    .await
+    .unwrap();
     let pins = std::collections::BTreeMap::from([(
-        "gemini_subscription__web_search".into(),
-        ("google".into(), "unavailable".into(), 1),
+        "gemini__web_search".into(),
+        (account.provider_id.clone(), account.id.clone(), 1),
     )]);
+    let assert_search = |catalog: Vec<(
+        &'static dyn crate::providers::adapter::ProviderAdapter,
+        kanto_contracts::providers::metadata::ProviderExportedTool,
+        Vec<(String, Option<i64>)>,
+    )>| {
+        let (adapter, _, accounts) = catalog
+            .iter()
+            .find(|(_, tool, _)| tool.definition.name == "gemini__web_search")
+            .expect("the pinned account's search tool must be listed");
+        assert_eq!(adapter.spec().id, "google");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].0, account.id);
+    };
+    let lock = credentials.lock_account("fixture").await;
     let catalog = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        super::catalog_accounts_for(
-            &fixture.database,
-            &original.resources.credentials,
-            &original.resources.handles.provider_operations,
-            "owner",
-            Some(&pins),
-        ),
+        super::catalog_accounts_for(database, credentials, operation, "owner", Some(&pins)),
     )
     .await
     .expect("unrelated accounts must not delay pinned tool setup")
     .unwrap();
-    assert!(catalog
-        .iter()
-        .all(|(adapter, _, _)| adapter.spec().id == "google"));
-    tokio::time::timeout(
+    assert_search(catalog);
+    drop(lock);
+
+    let lock = credentials.lock_account(&account.id).await;
+    let catalog = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        super::catalog_accounts(
-            &fixture.database,
-            &original.resources.credentials,
-            &original.resources.handles.provider_operations,
-            "owner",
-        ),
+        super::catalog_accounts(database, credentials, operation, "owner"),
     )
     .await
     .expect("static account enumeration must not acquire its refresh lock")
     .unwrap();
+    assert_search(catalog);
     drop(lock);
     finish_exported_tools_fixture(fixture, original).await;
 }
@@ -360,25 +477,84 @@ async fn exported_tool_calls_for_different_accounts_run_concurrently() {
     finish_exported_tools_fixture(fixture, original).await;
 }
 
-// One account's credential is never refreshed twice at once: a second call for
-// the same account waits for the first instead of failing.
+// A second call must wait for the first and use its committed rotation.
 #[tokio::test]
 async fn a_second_exported_tool_call_for_the_same_account_waits_for_the_first() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
     let (fixture, original) = exported_tools_fixture().await;
-    let adapter: &'static in_flight_export::InFlightExport = &SAME_ACCOUNT;
+    let adapter = &ROTATING;
     let first = spawn_exported(&fixture, &original, adapter, "custom__probe_one");
     reaches_provider(adapter).await;
-    let mut second = spawn_exported(&fixture, &original, adapter, "custom__probe_one");
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let gate: crate::projects::effect::LiveAuthority = Arc::new({
+        let waiting = waiting.clone();
+        let checks = AtomicUsize::new(0);
+        move || {
+            // The first check runs before polling the existing refresh lock.
+            // A second check means that poll waited rather than acquiring it.
+            if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                waiting.notify_one();
+            }
+            Box::pin(async { Ok(()) })
+        }
+    });
+    let database = fixture.database.clone();
+    let credentials = original.resources.credentials.clone();
+    let operation = original.resources.handles.provider_operations.clone();
+    let mut second = tokio::spawn(crate::tools::dispatch::scope_effect(gate, async move {
+        super::execute_inner(
+            &database,
+            &credentials,
+            &operation,
+            adapter,
+            "run-exported",
+            1,
+            &call("custom__probe_one", json!({})),
+        )
+        .await
+    }));
     tokio::select! {
+        _ = waiting.notified() => {},
         _ = adapter.entered.acquire() => panic!("the second call must wait for the first"),
         early = &mut second => panic!("the second call must wait, not end: {early:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+        _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("second call did not reach the lock"),
     }
     adapter.release.add_permits(1);
     assert_eq!(first.await.unwrap().unwrap().output, "done");
     reaches_provider(adapter).await;
+    assert_eq!(adapter.seen.lock().unwrap()[1], "rotated-1");
     adapter.release.add_permits(1);
     assert_eq!(second.await.unwrap().unwrap().output, "done");
+
+    let saved = || {
+        crate::credentials::service::credential(
+            &fixture.database,
+            &original.resources.credentials,
+            "fixture",
+        )
+    };
+    assert_eq!(saved().await.unwrap().as_deref(), Some("rotated-2"));
+    crate::storage::db::test_support::execute(
+        &fixture.database,
+        "create trigger reject_rotation before update on provider_credentials when new.account_id='fixture' begin select raise(abort,'fixture rotation rejection'); end",
+    )
+    .await
+    .unwrap();
+    let third = spawn_exported(&fixture, &original, adapter, "custom__probe_one");
+    reaches_provider(adapter).await;
+    assert_eq!(adapter.seen.lock().unwrap()[2], "rotated-2");
+    adapter.release.add_permits(1);
+    let error = third.await.unwrap().unwrap_err();
+    assert!(error.is::<crate::credentials::service::RotationPersistenceFailure>());
+    assert!(
+        format!("{error:#}").contains("fixture rotation rejection"),
+        "unexpected rotation failure: {error:#}"
+    );
+    assert_eq!(saved().await.unwrap().as_deref(), Some("rotated-2"));
     finish_exported_tools_fixture(fixture, original).await;
 }
 
@@ -392,8 +568,3 @@ async fn reaches_provider(adapter: &in_flight_export::InFlightExport) {
     .unwrap()
     .forget();
 }
-
-// A tool that rotates the account's credential stores only that credential, and
-// no edit or deletion of the account lands while it runs. When storing the
-// rotation fails the account keeps the credential it had, and the secret the
-// failed store left in custody is removed by the next startup's sweep.

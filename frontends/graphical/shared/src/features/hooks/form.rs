@@ -1,5 +1,5 @@
 use crate::{
-    features::draft::Activity,
+    features::draft::{Activity, Edit},
     primitives::controls::{Button, Div, Input, Select, Textarea},
 };
 use dioxus::prelude::*;
@@ -12,6 +12,7 @@ pub(super) struct Editor {
     pub expected_revision: i64,
     pub baseline: HookDraft,
     pub activity: Activity,
+    pub saved_edit: Edit,
     pub name: String,
     pub event: HookEventKind,
     /// "machine", "project" or "bot", as the Where menu shows them.
@@ -19,7 +20,7 @@ pub(super) struct Editor {
     /// The project directory or bot that `scope` names.
     pub scope_id: String,
     pub action: String,
-    /// The project directory that a check or command runs in.
+    /// The project directory a file check reads. A command runs where the hook applies.
     pub directory: String,
     pub path: String,
     /// The program and its arguments, typed as one command line.
@@ -31,6 +32,8 @@ pub(super) struct Editor {
     pub tools: Vec<String>,
     /// File patterns, one per line.
     pub globs: String,
+    // The text representation cannot recover embedded newlines in saved patterns.
+    original_globs: Vec<String>,
     pub outcomes: Vec<HookOriginalOutcome>,
     /// Text as typed; it is checked when the hook is saved.
     pub timeout: String,
@@ -38,7 +41,8 @@ pub(super) struct Editor {
     pub order: i32,
     pub required: bool,
     pub pending: bool,
-    pub error: Option<String>,
+    /// The last save failed, so the saved version can be compared.
+    pub save_failed: bool,
     pub uncertain: Option<HookSaveRequest>,
 }
 impl Editor {
@@ -48,11 +52,13 @@ impl Editor {
             HookScope::Project { directory_id } => ("project", directory_id.clone()),
             HookScope::Bot { bot_id } => ("bot", bot_id.clone()),
         };
+        let activity = Activity::default();
         let mut editor = Self {
             id,
             expected_revision,
             baseline: draft.clone(),
-            activity: Activity::default(),
+            saved_edit: activity.edit.clone(),
+            activity,
             name: draft.name.clone(),
             event: draft.event,
             scope: scope.into(),
@@ -67,12 +73,13 @@ impl Editor {
             destination: String::new(),
             tools: draft.filter.tool_kinds.clone(),
             globs: draft.filter.file_globs.join("\n"),
+            original_globs: draft.filter.file_globs.clone(),
             outcomes: draft.filter.outcomes.clone(),
             timeout: draft.timeout_seconds.to_string(),
             order: draft.order,
             required: draft.failure_policy == HookFailurePolicy::Required,
             pending: false,
-            error: None,
+            save_failed: false,
             uncertain: None,
         };
         match &draft.action {
@@ -105,7 +112,6 @@ impl Editor {
                     _ => "check",
                 }
                 .into();
-                editor.directory = command.directory_id.clone();
                 editor.command = join_command(&command.executable, &command.arguments);
                 editor.cwd = command.cwd.clone();
                 editor.secrets = serde_json::to_string_pretty(&command.secrets).unwrap();
@@ -134,7 +140,6 @@ impl Editor {
             Ok(HookCommand {
                 executable,
                 arguments: words.collect(),
-                directory_id: self.directory.clone(),
                 cwd: self.cwd.clone(),
                 secrets: serde_json::from_str(&self.secrets)
                     .map_err(|_| parse("Secret references"))?,
@@ -175,9 +180,26 @@ impl Editor {
             event: self.event,
             scope,
             filter: HookFilter {
-                tool_kinds: self.tools.clone(),
-                file_globs: file_patterns(&self.globs),
-                outcomes: self.outcomes.clone(),
+                command_patterns: Vec::new(),
+                tool_kinds: if self.event.has_tool_filters() {
+                    self.tools.clone()
+                } else {
+                    vec![]
+                },
+                file_globs: if self.event.has_tool_filters() {
+                    if self.globs == self.original_globs.join("\n") {
+                        self.original_globs.clone()
+                    } else {
+                        file_patterns(&self.globs)
+                    }
+                } else {
+                    vec![]
+                },
+                outcomes: if self.event == HookEventKind::AfterTool {
+                    self.outcomes.clone()
+                } else {
+                    vec![]
+                },
             },
             action,
             timeout_seconds: self
@@ -196,8 +218,38 @@ impl Editor {
     pub fn dirty(&self) -> bool {
         self.value().is_ok_and(|value| value != self.baseline) || self.expected_revision == 0
     }
-    pub fn accepts(&self, submitted: &crate::features::draft::Edit) -> bool {
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.expected_revision == 0 || self.activity.edit != self.saved_edit
+    }
+    pub fn accepts(&self, submitted: &Edit) -> bool {
         self.activity.accepts(submitted)
+    }
+    /// A Needs you hook (no run is going, so no run's project) or one that uses secrets
+    /// runs in one project; the server refuses any other scope.
+    pub fn needs_project(&self) -> bool {
+        self.event == HookEventKind::NeedsYou
+            || serde_json::from_str::<Vec<serde_json::Value>>(&self.secrets)
+                .is_ok_and(|secrets| !secrets.is_empty())
+    }
+    /// Puts a hook that must be for one project on the first project when it applies
+    /// anywhere else; one already for a project keeps it.
+    pub fn keep_in_project(&mut self, projects: &[(String, String)]) {
+        if self.needs_project() && self.scope != "project" {
+            self.scope = "project".into();
+            self.scope_id = projects
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+        }
+    }
+}
+/// Where a command runs: a hook for one project runs there on this computer; any other in
+/// each run's project, with that run's access.
+pub(super) fn runs_where(scope: &str) -> &'static str {
+    if scope == "project" {
+        "Commands aren't sandboxed. Files an agent can edit can change what runs with the machine's permissions."
+    } else {
+        "Runs in each run's project, with that run's access. A run without a project skips it, or doesn't start if it's required."
     }
 }
 pub(super) fn initial(project: Option<String>) -> HookDraft {
@@ -333,10 +385,9 @@ pub(super) fn choices(
     options
 }
 
-/// One file pattern per line; blank lines are dropped.
+/// One literal pattern per line; only empty lines are dropped.
 fn file_patterns(text: &str) -> Vec<String> {
     text.lines()
-        .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
@@ -425,7 +476,11 @@ pub(super) fn HookForm(
     let disabled = !active || value.pending;
     let gate = value.event.is_gate();
     let runs_command = matches!(value.action.as_str(), "command" | "check" | "formatter");
-    let uses_project = runs_command || value.action == "exists";
+    let uses_project = value.action == "exists";
+    let runs_where = runs_where(&value.scope);
+    // Needs you hooks and hooks with secrets are for one project only.
+    let one_project = value.needs_project();
+    let event_projects = projects.clone();
     macro_rules! field { ($label:literal, $name:ident) => { rsx! { HookText { label: $label, value: value.$name.clone(), disabled,
         onchange: move |text| { let mut e = editor.write(); e.$name = text; e.activity.edited(); } } } }; }
     macro_rules! area { ($label:literal, $name:ident) => { rsx! { HookArea { label: $label, value: value.$name.clone(), disabled,
@@ -437,7 +492,6 @@ pub(super) fn HookForm(
     rsx! {
         Div { class: if compact { "space-y-3" } else { "settings-hook-form" }, oncompositionstart: move |_| editor.write().activity.composition(true), oncompositionend: move |_| editor.write().activity.composition(false),
             if compact { Div { class: "flex items-center gap-3", Button { disabled: disabled || value.activity.composing, onclick: move |_| on_back.call(()), "Back" }, h2 { class: "m-0 text-lg", "Edit hook" } } }
-            if let Some(error) = value.error { p { role: "alert", "{error}" } }
             {field!("Name", name)}
             label { class: "grid gap-1 text-sm", "When"
                 Select { class: "hooks-control", value: event_value.clone(), disabled, onchange: move |e: FormEvent| {
@@ -445,6 +499,7 @@ pub(super) fn HookForm(
                         let mut draft = editor.write();
                         draft.event = event;
                         if event.is_gate() { draft.outcomes.clear(); } else { draft.required = false; }
+                        draft.keep_in_project(&event_projects);
                         draft.activity.edited();
                     }
                 },
@@ -455,7 +510,7 @@ pub(super) fn HookForm(
             }
             label { class: "grid gap-1 text-sm", "Where"
                 Select { class: "hooks-control", value: value.scope.clone(), disabled, onchange: move |e: FormEvent| { let mut d = editor.write(); d.scope = e.value(); d.scope_id = String::new(); d.activity.edited(); },
-                    for (id, name) in [("machine", "Everywhere"), ("project", "One project"), ("bot", "One bot")] { option { value: id, selected: value.scope == id, "{name}" } }
+                    for (id, name) in [("machine", "Everywhere"), ("project", "One project"), ("bot", "One bot")].into_iter().filter(|(id, _)| !one_project || *id == "project" || *id == value.scope) { option { value: id, selected: value.scope == id, "{name}" } }
                 }
             }
             if value.scope == "project" { label { class: "grid gap-1 text-sm", "Project"
@@ -484,7 +539,10 @@ pub(super) fn HookForm(
             if runs_command {
                 {field!("Command", command)}
                 {field!("Working directory (in project)", cwd)}
-                p { class: "text-xs text-kanto-muted", "Commands aren't sandboxed. They run with the machine's permissions." }
+                p { class: "text-xs text-kanto-muted", "{runs_where}" }
+            }
+            if value.action == "formatter" {
+                p { class: "text-xs text-kanto-muted", "The first formatter that changes the file wins." }
             }
             if value.action == "notify" {
                 label { class: "grid gap-1 text-sm", "Send through bot"
@@ -499,19 +557,21 @@ pub(super) fn HookForm(
                     onchange: move |e: FormEvent| { let mut d = editor.write(); d.required = e.checked(); d.activity.edited(); } }, "Stop if this fails" }
             }
             details { summary { "More options" }
-                Div { class: "grid gap-2",
-                    span { class: "text-xs text-kanto-muted", "Tools (none = all)" }
-                    Div { class: "hooks-check-grid",
-                        for id in BUILTIN_TOOLS.iter().copied() {
-                            label { class: "flex min-h-11 items-center gap-2", Input { r#type: "checkbox", checked: value.tools.iter().any(|tool| tool.as_str() == id), disabled,
-                                onchange: move |e: FormEvent| { let mut d = editor.write(); d.tools.retain(|tool| tool.as_str() != id); if e.checked() { d.tools.push(id.to_owned()); } d.activity.edited(); } },
-                                "{tool_label(id)}" }
+                if value.event.has_tool_filters() {
+                    Div { class: "grid gap-2",
+                        span { class: "text-xs text-kanto-muted", "Tools (none = all)" }
+                        Div { class: "hooks-check-grid",
+                            for id in BUILTIN_TOOLS.iter().copied() {
+                                label { class: "flex min-h-11 items-center gap-2", Input { r#type: "checkbox", checked: value.tools.iter().any(|tool| tool.as_str() == id), disabled,
+                                    onchange: move |e: FormEvent| { let mut d = editor.write(); d.tools.retain(|tool| tool.as_str() != id); if e.checked() { d.tools.push(id.to_owned()); } d.activity.edited(); } },
+                                    "{tool_label(id)}" }
+                            }
                         }
                     }
+                    {area!("Files (optional, one pattern per line)", globs)}
                 }
-                {area!("Files (optional, one pattern per line)", globs)}
-                if runs_command { {area!("Secrets", secrets)} }
-                if !gate {
+                if runs_command { HookSecrets { editor, disabled, projects: projects.clone() } }
+                if value.event == HookEventKind::AfterTool {
                     Div { class: "grid gap-2",
                         span { class: "text-xs text-kanto-muted", "Run result (none = any)" }
                         Div { class: "hooks-check-grid",
@@ -528,7 +588,6 @@ pub(super) fn HookForm(
                         oninput: move |e: FormEvent| { let mut d = editor.write(); d.timeout = e.value(); d.activity.edited(); } }
                 }
             }
-            if value.uncertain.is_some() { p { role: "status", "Couldn't confirm the save. Check the saved hooks before changing anything." } }
         }
     }
 }
@@ -578,6 +637,32 @@ fn HookArea(
     onchange: EventHandler<String>,
 ) -> Element {
     rsx! { label { class: "grid gap-1 text-sm", "{label}", Textarea { class: "hooks-control min-h-20 font-mono", rows: "3", value, disabled, spellcheck: "false", oninput: move |e: FormEvent| onchange.call(e.value()) } } }
+}
+
+#[component]
+pub(super) fn HookSecrets(
+    mut editor: Signal<Editor>,
+    disabled: bool,
+    #[props(default = true)] compact: bool,
+    /// A hook with secrets moves to the first project when it applies anywhere else.
+    projects: Vec<(String, String)>,
+) -> Element {
+    let value = editor.read().secrets.clone();
+    let mut change = move |text: String| {
+        let mut draft = editor.write();
+        draft.secrets = text;
+        draft.keep_in_project(&projects);
+        draft.activity.edited();
+    };
+    if compact {
+        return rsx! { HookArea { label: "Secrets", value, disabled, onchange: change } };
+    }
+    rsx! {
+        label { class: "sk-field", span { "Secrets" }
+            Textarea { class: "sk-input mono", rows: "3", value, disabled, spellcheck: "false",
+                oninput: move |e: FormEvent| change(e.value()) }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -673,15 +758,19 @@ mod tests {
                 directory_id: "dir-1".into(),
             },
             filter: HookFilter {
+                command_patterns: Vec::new(),
                 tool_kinds: vec!["file_patch".into(), "command_run".into()],
-                file_globs: vec!["src/**/*.rs".into()],
+                file_globs: vec![
+                    " src/**/*.rs ".into(),
+                    "tail\r".into(),
+                    "line\nbreak".into(),
+                ],
                 outcomes: vec![HookOriginalOutcome::Succeeded, HookOriginalOutcome::Unknown],
             },
             action: HookAction::Command {
                 command: HookCommand {
                     executable: "cargo".into(),
                     arguments: vec!["fmt".into(), "two words".into(), String::new()],
-                    directory_id: "dir-1".into(),
                     cwd: ".".into(),
                     secrets: vec![HookSecretBinding {
                         secret_id: "token".into(),

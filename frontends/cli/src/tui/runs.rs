@@ -1,13 +1,19 @@
 //! Chat submission, cancellation, reconnect and observed run updates.
 use super::sessions::SessionError;
 use super::*;
+use crate::access::NextRunAccess;
+use crate::app::original::{submit_once, SubmitError};
+use kanto_contracts::runs::{AgentEvent, ToolOutcome};
 
 pub(super) const STOP_UNCONFIRMED: &str = "Couldn't confirm the stop. Press Stop to try again.";
 pub(super) const GOAL_UNCONFIRMED: &str =
     "Couldn't confirm the goal was saved. Use /goal to check.";
 
+pub(super) const GOAL_CREATE_UNCONFIRMED: &str =
+    "Couldn't confirm the goal was saved. Check Chats or use /goal --forget.";
 pub(super) const GOAL_PLAN_UNCONFIRMED: &str = "Goal saved, but planning couldn't start.";
-pub(super) const SEND_FAILED: &str = "Couldn't send the message. Try again.";
+pub(super) const SEND_FAILED: &str = "Couldn't send the message.";
+pub(super) const OBSERVATION_LOST: &str = "Lost the run's updates. Use /reconcile to reconnect.";
 
 pub(super) struct RunPipe {
     pub(super) owner: RequestOwner,
@@ -15,8 +21,6 @@ pub(super) struct RunPipe {
     pub(super) failure_reported: bool,
     // Shared budget across replacement readers, reset only by explicit reconnect.
     retry_attempt: u8,
-    // Unlike run.transport_error, this diagnostic never changes the tab mark.
-    _observation_error: Option<String>,
     // Dropping observation never cancels submission or backend execution.
     _observation: tokio::sync::oneshot::Sender<()>,
 }
@@ -27,12 +31,20 @@ impl TuiApp {
         if text.trim().is_empty() && self.selected().context.attachments.is_empty() {
             return Ok(false);
         }
-        let plan = kanto_frontend_shared::commands::plan::parse(&text);
+        let plan = kanto_contracts::plan_command::parse(&text).map(str::to_owned);
         if plan.is_none() && self.handle_command(text.trim())? {
             return Ok(false);
         }
         if self.selected().transcript.goal_pending {
-            self.status("Waiting for the goal change; use /goal to read the saved goal");
+            if self.selected().chat_id() == 0 && self.selected().transcript.unknown_goal.is_some() {
+                self.status(GOAL_CREATE_UNCONFIRMED);
+            } else {
+                self.status("Waiting for the goal change; use /goal to read the saved goal");
+            }
+            return Ok(false);
+        }
+        let chat = self.selected();
+        if chat.transcript.running || chat.pending().is_some() {
             return Ok(false);
         }
         let (prompt, mode) = match plan {
@@ -59,14 +71,14 @@ impl TuiApp {
         prompt: String,
         display: String,
         mode: AgentRunMode,
-        followup: Option<ComposerContext>,
+        followup: Option<(ComposerContext, Option<ModelPin>)>,
     ) -> anyhow::Result<bool> {
         let chat = self.sessions.get(id).unwrap();
         if chat.transcript.transcript.retry_pending() {
             return Ok(false);
         }
         if chat.transcript.transcript.limit_pending() {
-            self.read_usage_limit(id, true)?;
+            self.retry_usage_limit(id)?;
             return Ok(false);
         }
         if followup.is_none()
@@ -75,8 +87,22 @@ impl TuiApp {
             && chat.run().is_none()
             && chat.pending().is_none()
         {
-            self.load_initial_history(id)?;
-            self.sessions.get_mut(id).unwrap().transcript.status.clear();
+            if chat.transcript.snapshot_failed {
+                self.sessions.get_mut(id).unwrap().transcript.status = chat::SNAPSHOT_FAILED.into();
+            } else {
+                self.load_initial_history(id)?;
+                let chat = self.sessions.get_mut(id).unwrap();
+                // Keep a real notice during the wait, but no default status.
+                if chat.transcript.status == "idle" {
+                    chat.transcript.status.clear();
+                }
+            }
+            return Ok(false);
+        }
+        if followup.is_none()
+            && (chat.transcript.history_refresh_queued
+                || (chat.transcript.history_pending && !chat.transcript.history_paging))
+        {
             return Ok(false);
         }
         let Some(runtime) = self.state.runtime.clone() else {
@@ -89,9 +115,15 @@ impl TuiApp {
             self.sessions.get_mut(id).unwrap().transcript.status = message.into();
             return Ok(false);
         };
-        let begun = match followup {
-            Some(context) => self.sessions.begin_followup(id, display, context),
-            None => self.sessions.begin_submission(id, display),
+        let (begun, model_pin) = match followup {
+            Some((context, model_pin)) => (
+                self.sessions.begin_followup(id, display, context),
+                model_pin,
+            ),
+            None => {
+                let model_pin = chat.transcript.model_pin.clone();
+                (self.sessions.begin_submission(id, display), model_pin)
+            }
         };
         let owner = match begun {
             Ok(owner) => owner,
@@ -115,16 +147,15 @@ impl TuiApp {
             }
         };
         let preparation = self.sessions.capture_preparation(&owner)?;
-        let saved_runtime = self.sessions.get(id).unwrap().saved_runtime.clone();
-        let model_pin = self.sessions.get(id).unwrap().transcript.model_pin.clone();
-        let chat_project = self
-            .sessions
-            .get(id)
-            .unwrap()
-            .chat_project
-            .as_ref()
-            .and_then(|project| project.directory.as_ref())
-            .map(|directory| directory.id.clone());
+        let chat = self.sessions.get(id).unwrap();
+        let chat_project = match &chat.chat_project {
+            Some(project) => project
+                .directory
+                .as_ref()
+                .map(|directory| directory.id.clone()),
+            None if chat.chat_id() == 0 => chat.session().context().project_directory_id.clone(),
+            None => None,
+        };
         self.sessions.get_mut(id).unwrap().transcript.status = "starting agent".into();
         self.sessions.get_mut(id).unwrap().transcript.running = true;
         self.sessions
@@ -139,7 +170,6 @@ impl TuiApp {
             receiver,
             failure_reported: false,
             retry_attempt: 0,
-            _observation_error: None,
             _observation: observation,
         });
         let codemode = self.state.codemode;
@@ -147,8 +177,17 @@ impl TuiApp {
             let session = &preparation.owner().session;
             let pins = preparation.context();
             let result = async {
-                let access = preparation.access().prepare(session).await
-                    .map_err(send_preparation_failed)?;
+                let chat_id = preparation.owner().source_chat;
+                let saved_runtime = if chat_id > 0 {
+                    session
+                        .connection()
+                        .load_chat_runtime(chat_id)
+                        .await
+                        .map_err(send_preparation_failed)?
+                } else {
+                    None
+                };
+                let worktree = saved_runtime.as_ref().and_then(|saved| saved.worktree.clone());
                 let defaults = match saved_runtime {
                     Some(saved) => Some(
                         kanto_contracts::conversations::sessions::DefaultRuntimeSelection {
@@ -167,9 +206,7 @@ impl TuiApp {
                 };
                 let project = match &pins.project {
                     ContextPin::Pinned(id) => Some(id.clone()),
-                    ContextPin::Auto => {
-                        chat_project.or_else(|| session.context().project_directory_id.clone())
-                    }
+                    ContextPin::Auto => chat_project,
                 };
                 // Auto unresolved is backend intent, never prompt regex or CWD registration.
                 let model_selection = model_pin.map(|pin| {
@@ -183,10 +220,10 @@ impl TuiApp {
                 let mut intent = AgentChatIntent {
                     model_selection: None,
                     project_directory_id: project,
-                    chat_id: preparation.owner().source_chat,
+                    chat_id,
                     bot_id: pins.bot.clone(),
                     mode,
-                    access_scope: access,
+                    access_scope: preparation.access(),
                     prompt,
                     agent_id: pins.agent.clone(),
                     preferred_provider_id: pins.provider.clone(),
@@ -195,7 +232,7 @@ impl TuiApp {
                     thinking_variant: pins.thinking,
                     speed_variant: pins.speed,
                     attachment_ids: pins.attachments.clone(),
-                    worktree: None,
+                    worktree,
                     codemode: Some(codemode),
                 };
                 kanto_frontend_shared::commands::model_selection::bind(
@@ -206,6 +243,22 @@ impl TuiApp {
                     &mut intent,
                     defaults.as_ref(),
                 );
+                if preparation.owner().source_chat > 0 && pins.selected_access.is_none() {
+                    let current = NextRunAccess {
+                        chat_id: preparation.owner().source_chat,
+                        requested: None,
+                    }
+                    .prepare(session)
+                    .await
+                    .map_err(send_preparation_failed)?;
+                    if current != preparation.access() {
+                        let _ = sender.try_send(RuntimeEvent::SubmissionAccessChanged {
+                            generation: owner.request_generation,
+                            access: current,
+                        });
+                        return Ok(None);
+                    }
+                }
                 preparation
                     .freeze_intent(intent)
                     .map_err(send_preparation_failed)?;
@@ -215,17 +268,25 @@ impl TuiApp {
                         log::debug!("Prepared message missing");
                         (true, SEND_FAILED.to_owned())
                     })?;
-                // Once dispatched, a failed reply cannot prove the write was refused.
-                crate::app::original::submit_once(session, submitted).await
-                    .map_err(|error| {
-                        log::debug!("{error} (sending the message)");
-                        (false, "Check the chat before sending again.".to_owned())
+                submit_once(session, submitted)
+                    .await
+                    .map(Some)
+                    .map_err(|error| match error {
+                        SubmitError::Refused(error) => {
+                            log::debug!("{error} (sending the message)");
+                            (true, SEND_FAILED.to_owned())
+                        }
+                        SubmitError::Unconfirmed(error) => {
+                            log::debug!("{error} (sending the message)");
+                            (false, "Check the chat before sending again.".to_owned())
+                        }
                     })
             }
             .await;
             let generation = owner.request_generation;
             match result {
-                Ok(admission) => {
+                Ok(None) => {}
+                Ok(Some(admission)) => {
                     let ticket = RunTicket {
                         run_id: admission.receipt.run.run_id.clone(),
                         chat_id: admission.receipt.run.chat_id,
@@ -327,7 +388,6 @@ impl TuiApp {
             receiver,
             failure_reported: false,
             retry_attempt,
-            _observation_error: None,
             _observation: observation,
         });
         runtime.spawn(async move {
@@ -361,19 +421,30 @@ impl TuiApp {
         {
             return Ok(());
         }
-        let attempt = self
-            .pipes
-            .iter_mut()
-            .find(|pipe| {
-                pipe.owner.tab == owner.tab
-                    && pipe.owner.request_generation == owner.request_generation
-            })
-            .map(|pipe| {
-                pipe._observation_error = Some(error);
-                pipe.retry_attempt
-            });
-        if let Some(attempt) = attempt.filter(|attempt| *attempt < 3) {
+        let Some(attempt) = self.pipes.iter().find_map(|pipe| {
+            (pipe.owner.tab == owner.tab
+                && pipe.owner.request_generation == owner.request_generation)
+                .then_some(pipe.retry_attempt)
+        }) else {
+            return Ok(());
+        };
+        if attempt < 3 && self.state.runtime.is_some() {
             self.subscribe_attempt(owner.tab, attempt + 1)?;
+        } else {
+            let envelope = RuntimeEnvelope {
+                owner: owner.clone(),
+                payload: RuntimeEvent::Failed(owner.request_generation, error),
+            };
+            self.sessions
+                .reconcile(&envelope, &self.state.connection, |chat, _| {
+                    chat.transcript.running = false;
+                    chat.transcript.status = OBSERVATION_LOST.into();
+                    Ok(())
+                })?;
+            self.pipes.retain(|pipe| {
+                pipe.owner.tab != owner.tab
+                    || pipe.owner.request_generation != owner.request_generation
+            });
         }
         Ok(())
     }
@@ -392,7 +463,6 @@ impl TuiApp {
             receiver,
             failure_reported: false,
             retry_attempt: 0,
-            _observation_error: None,
             _observation: observation,
         });
         runtime.spawn(async move {
@@ -403,7 +473,7 @@ impl TuiApp {
             let run = match &status {
                 Ok(kanto_contracts::runs::submissions::ComposerSubmissionStatus::Accepted(
                     receipt,
-                )) if crate::app::original::receipt_matches(&submitted, receipt) => {
+                )) if kanto_client::runs::submissions::receipt_matches(&submitted, receipt) => {
                     Some(RunTicket {
                         run_id: receipt.run.run_id.clone(),
                         chat_id: receipt.run.chat_id,
@@ -481,7 +551,11 @@ impl TuiApp {
                         .with_request(&envelope.owner, |chat| chat.transcript.status = status);
                 }
             }
+            let accepted = result.is_ok();
             let _ = installed.send(result);
+            if accepted {
+                self.prefetch_content(envelope.owner.tab)?;
+            }
             return Ok(());
         }
         let owner = envelope.owner.clone();
@@ -548,15 +622,51 @@ impl TuiApp {
                         return Ok(());
                     }
                 };
+                if let Some(existing) = admission.existing_tab {
+                    self.pipes.retain(|pipe| {
+                        pipe.owner.tab != owner.tab
+                            || pipe.owner.request_generation != owner.request_generation
+                    });
+                    let chat = self.sessions.get_mut(owner.tab).unwrap();
+                    chat.transcript.running = false;
+                    chat.transcript.status = if chat.transcript.cancel_requested {
+                        "Message sent. Use Stop in the open chat."
+                    } else {
+                        "Message sent to the open chat."
+                    }
+                    .into();
+                    chat.transcript.cancel_requested = false;
+                    let existing = self.sessions.get(existing).unwrap();
+                    if owner.tab == self.selected_id()
+                        && existing
+                            .session()
+                            .reply(Ok(()))
+                            .into_current(&self.state.connection)
+                            .is_ok()
+                    {
+                        self.open_chat(*chat_id)?;
+                    } else if !existing.is_closed() {
+                        self.refresh_run_history(existing.id())?;
+                    }
+                    return Ok(());
+                }
                 let chat = self.sessions.get_mut(owner.tab).unwrap();
-                let title = admission
-                    .receipt
-                    .display
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .map(|line| line.graphemes(true).take(48).collect::<String>())
-                    .unwrap_or_else(|| format!("Chat {chat_id}"));
-                chat.set_title(title);
+                match &envelope.payload {
+                    RuntimeEvent::OriginalAccepted { receipt, .. } if owner.source_chat == 0 => {
+                        chat.set_title(receipt.run.title.clone());
+                    }
+                    RuntimeEvent::Started { .. } if owner.source_chat == 0 => {
+                        let title = admission
+                            .receipt
+                            .display
+                            .lines()
+                            .find(|line| !line.trim().is_empty())
+                            .map(|line| line.graphemes(true).take(48).collect::<String>())
+                            .unwrap_or_else(|| format!("Chat {chat_id}"));
+                        chat.set_title(title);
+                    }
+                    _ => {}
+                }
                 chat.transcript.running = true;
                 chat.transcript.status = if matches!(
                     &envelope.payload,
@@ -579,9 +689,7 @@ impl TuiApp {
                     message_id,
                     admission.receipt.display,
                 );
-                if let Some(scope) = admission.receipt.access.requested {
-                    chat.saved_next_access = Some(scope);
-                }
+                chat.saved_next_access = Some(admission.receipt.access);
                 let session = chat.session().clone();
                 chat.workbench.mount_subagents(&session, *chat_id)?;
                 let cancel = chat.transcript.cancel_requested;
@@ -591,6 +699,20 @@ impl TuiApp {
                 if cancel {
                     let run = run_id.clone();
                     self.spawn_cancel(owner.tab, run)?;
+                }
+            }
+            RuntimeEvent::SubmissionAccessChanged { generation, access } => {
+                let message = "Saved access changed. Review it before sending.";
+                if *generation == owner.request_generation
+                    && self
+                        .sessions
+                        .submission_failed(&owner, true, message.into())
+                        .is_ok()
+                {
+                    let chat = self.sessions.get_mut(owner.tab).unwrap();
+                    chat.saved_next_access = Some(*access);
+                    chat.transcript.running = false;
+                    chat.transcript.status = message.into();
                 }
             }
             RuntimeEvent::SubmissionFailed {
@@ -621,6 +743,9 @@ impl TuiApp {
                     if !already_uncertain {
                         chat.transcript.status = message.into();
                     }
+                    if *definite {
+                        self.flush_run_history_refresh(owner.tab)?;
+                    }
                 }
             }
             RuntimeEvent::Failed(generation, error) => {
@@ -632,6 +757,8 @@ impl TuiApp {
                 let mut acknowledged_effect = false;
                 let mut run_ended = false;
                 let mut goal_plan = None;
+                let mut plan_todos = None;
+                let mut action_notice = None;
                 let observation = matches!(&envelope.payload, RuntimeEvent::SequencedAgent(..));
                 let reconciled =
                     self.sessions
@@ -659,40 +786,57 @@ impl TuiApp {
                                         .map_err(|_| ClientError::InvalidResponse)?;
                                     match chat.transcript.transcript.apply(ticket, event) {
                                         ApplyResult::Applied => {
+                                            if event.sequence > ticket.accepted_sequence
+                                                && matches!(
+                                                    &event.event,
+                                                    AgentEvent::ToolResult {
+                                                        name,
+                                                        ok: true,
+                                                        outcome: None | Some(ToolOutcome::Success),
+                                                        ..
+                                                    } if name == "propose_plan"
+                                                )
+                                            {
+                                                plan_todos = Some((ticket.clone(), event.sequence));
+                                            }
                                             apply_run_metadata(chat);
-                                            run_ended |= chat.run().is_some_and(|run| {
-                                                run.ending.is_some_and(|e| e.is_durable())
-                                            });
+                                            run_ended = ending_from_event(&event.event)
+                                                .is_some_and(RunEnding::is_durable);
                                             refresh_inspector(&mut chat.transcript);
                                         }
                                         ApplyResult::Duplicate => {}
                                         ApplyResult::Gap { .. } => {
-                                            return Err(ClientError::InvalidResponse)
+                                            return Err(ClientError::InvalidResponse);
                                         }
                                         ApplyResult::WrongRun => {
-                                            return Err(ClientError::StaleContext)
+                                            return Err(ClientError::StaleContext);
                                         }
                                     }
                                 }
                                 RuntimeEvent::CancellationResult(generation, result) => {
                                     commands::command_finished(chat, *generation, result.is_ok());
-                                    match result {
+                                    acknowledged_effect = true;
+                                    let notice = match result {
                                         Ok(()) => {
-                                            acknowledged_effect = true;
-                                            if chat.run().is_none_or(|run| {
-                                                run.ending.is_none_or(|ending| !ending.is_durable())
-                                            }) {
-                                                chat.transcript.status =
-                                                    "Waiting for the run to stop…".into();
-                                            }
+                                            chat.run().is_none_or(|run| run.unresolved()).then_some(
+                                                ("Waiting for the run to stop…", theme::MUTED),
+                                            )
                                         }
                                         // The stop RPC finished, so its request is released and Stop can be
                                         // pressed again; the run's own ending still decides what happened.
                                         Err(error) => {
-                                            acknowledged_effect = true;
                                             chat.transcript.cancel_requested = false;
                                             log::debug!("{error} (stopping the run)");
-                                            chat.transcript.status = STOP_UNCONFIRMED.into();
+                                            Some((STOP_UNCONFIRMED, theme::ORANGE))
+                                        }
+                                    };
+                                    if let Some((message, tone)) = notice {
+                                        chat.transcript.status = message.into();
+                                        // The reconnect notice hides the run status in this case.
+                                        if chat.run().is_some_and(|run| {
+                                            run.unresolved() && run.transport_error.is_some()
+                                        }) {
+                                            action_notice = Some((message, tone));
                                         }
                                     }
                                 }
@@ -707,24 +851,41 @@ impl TuiApp {
                                         payload.generation(),
                                         result.is_ok(),
                                     );
+                                    let checking_write = !*write
+                                        && chat.transcript.unknown_goal.as_ref().is_some_and(
+                                            |unknown| {
+                                                unknown.request_generation
+                                                    == owner.request_generation
+                                            },
+                                        );
                                     match result {
                                         Ok(goal) => {
                                             acknowledged_effect = true;
-                                            chat.transcript.goal_pending = false;
-                                            chat.transcript.unknown_goal = None;
-                                            if !*write {
-                                                chat.transcript.goal_context = None;
+                                            if *write || checking_write {
+                                                chat.transcript.goal_pending = false;
+                                                chat.transcript.unknown_goal = None;
+                                                let context = chat.transcript.goal_context.take();
+                                                if *write {
+                                                    goal_plan = Some((
+                                                        goal.chat_id,
+                                                        plan_after.clone(),
+                                                        context,
+                                                    ));
+                                                }
                                             }
                                             if *write {
-                                                chat.transcript.goal_pending = false;
-                                                goal_plan = Some((
-                                                    goal.chat_id,
-                                                    plan_after.clone(),
-                                                    chat.transcript.goal_context.take(),
-                                                ));
+                                                chat.transcript.status = if goal.value.is_some() {
+                                                    "Goal saved.".into()
+                                                } else {
+                                                    "Goal cleared.".into()
+                                                };
+                                            } else {
+                                                show_read_surface(
+                                                    chat,
+                                                    &crate::commands::goal::render(goal),
+                                                );
+                                                chat.transcript.status = "Goal loaded.".into();
                                             }
-                                            chat.transcript.status =
-                                                crate::commands::goal::render(goal);
                                         }
                                         Err((refused, error)) if !*write || *refused => {
                                             // A read changed nothing, and a refused write never started.
@@ -732,13 +893,12 @@ impl TuiApp {
                                                 chat.transcript.goal_pending = false;
                                                 chat.transcript.goal_context = None;
                                             }
-                                            acknowledged_effect =
-                                                *write || !chat.transcript.goal_pending;
+                                            acknowledged_effect = !checking_write;
                                             log::debug!("{error} (reading or saving the goal)");
                                             chat.transcript.status = if *write {
-                                                "Couldn't save the goal. Try again."
+                                                "Couldn't save the goal."
                                             } else {
-                                                "Couldn't read the goal. Try again."
+                                                "Couldn't read the goal."
                                             }
                                             .into();
                                         }
@@ -747,7 +907,12 @@ impl TuiApp {
                                             chat.transcript.goal_pending = true;
                                             chat.transcript.unknown_goal = Some(owner.clone());
                                             log::debug!("{error} (saving the goal)");
-                                            chat.transcript.status = GOAL_UNCONFIRMED.into();
+                                            chat.transcript.status = if owner.source_chat == 0 {
+                                                GOAL_CREATE_UNCONFIRMED
+                                            } else {
+                                                GOAL_UNCONFIRMED
+                                            }
+                                            .into();
                                         }
                                     }
                                 }
@@ -755,7 +920,15 @@ impl TuiApp {
                                     commands::command_finished(chat, *generation, result.is_ok());
                                     match result {
                                         Ok(output) => show_read_surface(chat, output),
-                                        Err(error) => chat.transcript.status = error.clone(),
+                                        Err(error) => {
+                                            if error == commands::JOB_STOP_UNCONFIRMED {
+                                                action_notice = Some((
+                                                    commands::JOB_STOP_UNCONFIRMED,
+                                                    theme::ORANGE,
+                                                ));
+                                            }
+                                            chat.transcript.status = error.clone();
+                                        }
                                     }
                                     acknowledged_effect = true; // this is a completed read, including a read error
                                 }
@@ -772,7 +945,7 @@ impl TuiApp {
                             RuntimeEvent::CancellationResult(..) => Some(STOP_UNCONFIRMED),
                             RuntimeEvent::GoalResult { write: true, .. } => Some(GOAL_UNCONFIRMED),
                             RuntimeEvent::GoalResult { write: false, .. } => {
-                                Some("Couldn't read the goal. Try again.")
+                                Some("Couldn't read the goal.")
                             }
                             _ => None,
                         };
@@ -783,10 +956,15 @@ impl TuiApp {
                         }
                     }
                 }
+                if let Some((ticket, sequence)) = plan_todos {
+                    // A successful plan can leave unfinished todos untouched.
+                    self.refresh_run_todos(&owner, &ticket, sequence);
+                }
                 if let Some((chat_id, plan, context)) = goal_plan {
-                    match self.sessions.bind_goal(&owner, chat_id) {
+                    let binding = self.sessions.bind_goal(&owner, chat_id);
+                    let _ = self.sessions.finish_request(&owner);
+                    match binding {
                         Ok(()) => {
-                            let _ = self.sessions.finish_request(&owner);
                             if let Some(prompt) = plan {
                                 if let Some(context) = context {
                                     self.submit_to(
@@ -805,15 +983,33 @@ impl TuiApp {
                         Err(error) => {
                             log::debug!("{error} (opening the chat for planning)");
                             self.sessions.get_mut(owner.tab).unwrap().transcript.status =
-                                GOAL_PLAN_UNCONFIRMED.into();
+                                match error {
+                                    SessionError::ChatAlreadyRetained => {
+                                        "Goal saved. Find the chat in Chats."
+                                    }
+                                    _ => GOAL_PLAN_UNCONFIRMED,
+                                }
+                                .into();
                         }
                     }
                 } else if acknowledged_effect {
                     let _ = self.sessions.finish_request(&owner);
                 }
-                // A new chat is named as its first run ends; reload the visible list.
-                if run_ended && !self.sidebar.focused {
-                    self.refresh_sidebar()?;
+                if let Some((message, tone)) = action_notice {
+                    terminal::action_toast(
+                        self,
+                        owner.tab,
+                        message,
+                        tone,
+                        std::time::Instant::now(),
+                    );
+                }
+                if run_ended {
+                    self.flush_run_history_refresh(owner.tab)?;
+                    // A new chat is named as its first run ends; reload the visible list.
+                    if !self.sidebar.focused {
+                        self.refresh_sidebar()?;
+                    }
                 }
             }
         }
@@ -834,6 +1030,9 @@ pub(super) fn apply_run_metadata(chat: &mut Chat) {
     if let Some(ending) = run.ending {
         use kanto_frontend_shared::conversations::ending::RunEnding;
         chat.transcript.running = false;
+        if ending.is_durable() {
+            chat.transcript.cancel_requested = false;
+        }
         if ending == RunEnding::Completed {
             chat.transcript.status = "completed".into();
         } else {

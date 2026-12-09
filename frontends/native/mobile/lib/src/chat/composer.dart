@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -7,7 +8,6 @@ import 'package:flutter/services.dart';
 import '../color_tokens.dart';
 import '../icons.dart';
 import '../phone_motion.dart';
-import 'answer_quote.dart';
 import 'attached_files.dart';
 
 /// The phone composer (`components/desktop/composer`, phone branch): a 26px
@@ -25,7 +25,8 @@ class Composer extends StatefulWidget {
     required this.onSend,
     required this.onStop,
     required this.onOpenSheet,
-    required this.maxFieldHeight,
+    this.maxFieldHeight = 264,
+    this.submissionReady = true,
     this.sendOnEnter = false,
     this.accessLabel,
     this.onAccess,
@@ -34,16 +35,30 @@ class Composer extends StatefulWidget {
     this.pasteFiles = true,
     this.quoteChips,
     this.quoteNote,
-    this.maxDraftHeight = double.infinity,
+    this.onBackspaceQuote,
     this.hasAttachments = false,
     this.dictation,
     this.question,
+    this.answer,
     this.maxQuestionHeight = 460,
+    this.focusNode,
   });
 
-  /// The tallest the field grows before it scrolls. The chat screen sets it from
-  /// the room left above the keyboard, since a Scaffold body does not see that.
+  static const _minimumCardHeight = 96.0;
+  static const _outerPadding = EdgeInsets.fromLTRB(13, 8, 13, 7);
+  static const _cardPadding = EdgeInsets.fromLTRB(16, 12, 10, 6);
+  static const _toolbarHeight = 44.0;
+  static const _toolbarGap = 6.0;
+
+  /// Room for the toolbar and a short editor, including the bottom safe area.
+  static double minimumHeight(BuildContext context) =>
+      _minimumCardHeight +
+      _outerPadding.vertical +
+      MediaQuery.paddingOf(context).bottom;
+
+  /// The field also shrinks with the space left above the toolbar.
   final double maxFieldHeight;
+  final bool submissionReady;
 
   /// Whether the keyboard's Enter key sends the message. Otherwise it makes a new line.
   final bool sendOnEnter;
@@ -54,11 +69,18 @@ class Composer extends StatefulWidget {
   final bool pasteFiles;
   final Widget? quoteChips;
   final Widget? quoteNote;
-  final double maxDraftHeight;
+  final VoidCallback? onBackspaceQuote;
   final bool hasAttachments;
   final Widget? dictation;
   final Widget? question;
+
+  /// The open question's Answer, which the field and button use while
+  /// [question] shows.
+  final ComposerAnswer? answer;
   final double maxQuestionHeight;
+
+  /// Lets the chat put the cursor in the field, as an empty chat's starters do.
+  final FocusNode? focusNode;
 
   final TextEditingController text;
   final bool running;
@@ -75,20 +97,92 @@ class Composer extends StatefulWidget {
   State<Composer> createState() => _ComposerState();
 }
 
+/// What Answer does for the open question, and what the field's hint says.
+/// The question card keeps it current; a null [send] greys Answer out.
+class ComposerAnswer extends ChangeNotifier {
+  String _hint = 'Type your own answer';
+  VoidCallback? _send;
+
+  String get hint => _hint;
+  VoidCallback? get send => _send;
+
+  void update(String hint, VoidCallback? send) {
+    if (hint == _hint && send == _send) return;
+    _hint = hint;
+    _send = send;
+    notifyListeners();
+  }
+
+  /// Forget a closed card's answer. The composer rebuilds as the card goes.
+  void reset() {
+    _hint = 'Type your own answer';
+    _send = null;
+  }
+}
+
+// Only the text field sees this slot. Drafts and clipboard actions use
+// the body; real zero-width characters in it are ordinary text.
+const _quoteBoundary = '\u2060';
+
+TextEditingValue _withQuoteBoundary(TextEditingValue value) =>
+    _shiftQuoteEdit(value, '$_quoteBoundary${value.text}', 1);
+
+TextEditingValue _shiftQuoteEdit(
+  TextEditingValue value,
+  String text,
+  int delta,
+) {
+  int shift(int offset) => offset < 0 ? offset : offset + delta;
+  final selection = value.selection;
+  final composing = value.composing;
+  return value.copyWith(
+    text: text,
+    selection: selection.copyWith(
+      baseOffset: shift(selection.baseOffset),
+      extentOffset: shift(selection.extentOffset),
+    ),
+    composing: TextRange(
+      start: shift(composing.start),
+      end: shift(composing.end),
+    ),
+  );
+}
+
+class _QuoteEditor extends TextEditingController {
+  @override
+  set value(TextEditingValue next) {
+    final selection = next.selection;
+    if (selection.isValid && selection.start == 0) {
+      next = next.copyWith(
+        selection: selection.copyWith(
+          baseOffset: selection.baseOffset == 0 ? 1 : selection.baseOffset,
+          extentOffset: selection.extentOffset == 0 ? 1 : selection.extentOffset,
+        ),
+      );
+      if (next == value) {
+        // A selection-only IME update can move before the slot. Send the
+        // corrected value back even if the controller's selection stayed put.
+        notifyListeners();
+        return;
+      }
+    }
+    super.value = next;
+  }
+}
+
 class _ComposerState extends State<Composer> {
-  final _editorFocus = FocusNode();
+  late final FocusNode _editorFocus = widget.focusNode ?? FocusNode();
+  final _quoteEditor = _QuoteEditor();
   final _link = LayerLink();
   final _overlay = OverlayPortalController();
   bool _dismissed = false;
   bool _pasting = false;
   late String _draft;
 
-  String get _plainText => widget.quoteChips == null
-      ? widget.text.text
-      : withoutQuotePositions(widget.text.text);
+  bool get _editingQuotes => widget.onBackspaceQuote != null;
 
   bool get _completions {
-    final draft = _plainText.trimLeft().toLowerCase();
+    final draft = widget.text.text.trimLeft().toLowerCase();
     return widget.question == null &&
         !_dismissed &&
         draft.startsWith('/') &&
@@ -104,9 +198,14 @@ class _ComposerState extends State<Composer> {
   void initState() {
     super.initState();
     _draft = widget.text.text;
+    _syncQuoteEditor();
+    _quoteEditor.addListener(_quoteEditChanged);
     widget.text.addListener(_draftChanged);
+    widget.answer?.addListener(_answerChanged);
     _overlay.show();
   }
+
+  void _answerChanged() => setState(() {});
 
   @override
   void didUpdateWidget(Composer oldWidget) {
@@ -117,20 +216,55 @@ class _ComposerState extends State<Composer> {
       _draft = widget.text.text;
       _dismissed = false;
     }
+    if (oldWidget.answer != widget.answer) {
+      oldWidget.answer?.removeListener(_answerChanged);
+      widget.answer?.addListener(_answerChanged);
+    }
+    _syncQuoteEditor();
+  }
+
+  void _syncQuoteEditor() {
+    if (_editingQuotes) {
+      _quoteEditor.value = _withQuoteBoundary(widget.text.value);
+    }
+  }
+
+  void _quoteEditChanged() {
+    if (!_editingQuotes) return;
+    final value = _quoteEditor.value;
+    widget.text.value = _shiftQuoteEdit(value, value.text.substring(1), -1);
+  }
+
+  TextEditingValue _formatQuoteEdit(
+    TextEditingValue oldValue,
+    TextEditingValue newValue,
+  ) {
+    final before = oldValue.selection;
+    final after = newValue.selection;
+    final deletedToStart =
+        after.isCollapsed &&
+        after.extentOffset == 0 &&
+        before.start > 0 &&
+        newValue.text == oldValue.text.substring(before.end);
+    if (deletedToStart &&
+        before.isCollapsed &&
+        before.extentOffset == 1 &&
+        oldValue.composing.isCollapsed) {
+      widget.onBackspaceQuote?.call();
+      return oldValue;
+    }
+    // A keyboard can replace more than just the selected range. If its edit
+    // reached across the boundary, restore the slot without dropping any text.
+    if (!newValue.text.startsWith(_quoteBoundary) ||
+        deletedToStart ||
+        (!newValue.composing.isCollapsed && newValue.composing.start == 0)) {
+      return _withQuoteBoundary(newValue);
+    }
+    return newValue;
   }
 
   void _draftChanged() {
-    final controller = widget.text;
-    final selection = controller.selection;
-    if (widget.quoteChips != null &&
-        selection.isValid &&
-        selection.isCollapsed &&
-        !_composing) {
-      final count = controller.text.length - _plainText.length;
-      if (selection.extentOffset < count) {
-        controller.selection = TextSelection.collapsed(offset: count);
-      }
-    }
+    _syncQuoteEditor();
     setState(() {
       if (_draft != widget.text.text) _dismissed = false;
       _draft = widget.text.text;
@@ -139,11 +273,7 @@ class _ComposerState extends State<Composer> {
 
   void _complete() {
     if (_composing) return;
-    final prefix = widget.text.text.substring(
-      0,
-      widget.text.text.length - _plainText.length,
-    );
-    final text = '$prefix/plan ';
+    const text = '/plan ';
     widget.text.value = TextEditingValue(
       text: text,
       selection: TextSelection.collapsed(offset: text.length),
@@ -153,8 +283,12 @@ class _ComposerState extends State<Composer> {
   }
 
   void _send() {
+    if (widget.question != null) {
+      if (!_composing) widget.answer?.send?.call();
+      return;
+    }
     if (!_composing &&
-        widget.question == null &&
+        widget.submissionReady &&
         !widget.sending &&
         (widget.text.text.trim().isNotEmpty ||
             widget.hasAttachments ||
@@ -167,36 +301,55 @@ class _ComposerState extends State<Composer> {
       widget.pasteFiles && defaultTargetPlatform == TargetPlatform.android &&
       widget.onPasteFiles != null && widget.question == null;
 
-  void _paste(SelectionChangedCause cause, [EditableTextState? editable]) {
+  Future<void> _paste(
+    SelectionChangedCause cause, [
+    EditableTextState? editable,
+  ]) async {
     if (!_filePaste || _pasting || _composing) return;
     _pasting = true;
     final controller = widget.text;
     final value = controller.value;
     final acquisition = readClipboardFiles();
-    final upload = widget.onPasteFiles!(acquisition.then((clip) => clip?.files ?? const []));
-    unawaited(() async {
+    // Capture the draft before acquisition, and keep this paste active through upload.
+    final upload = widget.onPasteFiles!(
+      acquisition.then((clip) {
+        final error = clip?.fileError;
+        if (error != null) throw PlatformException(code: error);
+        return clip?.files ?? const [];
+      }),
+    );
+    bool current() =>
+        mounted && controller == widget.text && value == controller.value;
+    try {
+      final clip = await acquisition;
+      if (!current()) return;
+      if (clip == null && editable != null && editable.mounted) {
+        await editable.pasteText(cause);
+        return;
+      }
+      final text = clip == null
+          ? (await Clipboard.getData(Clipboard.kTextPlain))?.text
+          : clip.text;
+      if (!current() || text == null) return;
+      final selection = value.selection;
+      final start = selection.isValid ? selection.start : value.text.length;
+      final end = selection.isValid ? selection.end : start;
+      controller.value = TextEditingValue(
+        text: value.text.replaceRange(start, end, text),
+        selection: TextSelection.collapsed(offset: start + text.length),
+      );
+      widget.onChanged(controller.text);
+    } on PlatformException {
+      // A clipboard channel error is shown by the chat. Do not coerce a URI.
+    } on TimeoutException {
+      // The chat reports a failed paste even if the platform never replies.
+    } finally {
       try {
-        final clip = await acquisition;
-        if (!mounted || controller != widget.text || value != controller.value) return;
-        if (clip == null && editable != null && editable.mounted) {
-          await editable.pasteText(cause);
-        } else {
-          final text = clip == null ? (await Clipboard.getData(Clipboard.kTextPlain))?.text : clip.text;
-          if (!mounted || controller != widget.text || value != controller.value || text == null) return;
-          final selection = value.selection;
-          final start = selection.isValid ? selection.start : value.text.length;
-          final end = selection.isValid ? selection.end : start;
-          controller.value = TextEditingValue(
-            text: value.text.replaceRange(start, end, text),
-            selection: TextSelection.collapsed(offset: start + text.length),
-          );
-          widget.onChanged(controller.text);
-        }
-      } finally {
         await upload;
+      } finally {
         _pasting = false;
       }
-    }());
+    }
   }
 
   Widget _pasteMenu(BuildContext context, EditableTextState editable) {
@@ -242,7 +395,7 @@ class _ComposerState extends State<Composer> {
       if (key == LogicalKeyboardKey.tab ||
           key == LogicalKeyboardKey.enter &&
               !keyboard.isShiftPressed &&
-              _plainText.trim().toLowerCase() != '/plan') {
+              widget.text.text.trim().toLowerCase() != '/plan') {
         if (event is KeyDownEvent) _complete();
         return KeyEventResult.handled;
       }
@@ -262,7 +415,9 @@ class _ComposerState extends State<Composer> {
   @override
   void dispose() {
     widget.text.removeListener(_draftChanged);
-    _editorFocus.dispose();
+    widget.answer?.removeListener(_answerChanged);
+    _quoteEditor.dispose();
+    if (widget.focusNode == null) _editorFocus.dispose();
     super.dispose();
   }
 
@@ -369,28 +524,23 @@ class _ComposerState extends State<Composer> {
   Widget _quoteDraft(Widget field) {
     final chips = widget.quoteChips;
     if (chips == null) return field;
-    final inline = _plainText.isEmpty;
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxHeight: widget.maxDraftHeight),
-      child: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ?widget.quoteNote,
-            Flex(
-              direction: inline ? Axis.horizontal : Axis.vertical,
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: inline
-                  ? CrossAxisAlignment.center
-                  : CrossAxisAlignment.stretch,
-              children: [
-                Flexible(flex: 4, child: chips),
-                Flexible(child: field),
-              ],
-            ),
-          ],
-        ),
-      ),
+    final inline = widget.text.text.isEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ?widget.quoteNote,
+        if (inline)
+          Row(
+            children: [
+              Flexible(flex: 4, child: chips),
+              Flexible(child: field),
+            ],
+          )
+        else ...[
+          chips,
+          field,
+        ],
+      ],
     );
   }
 
@@ -405,217 +555,374 @@ class _ComposerState extends State<Composer> {
         );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => SafeArea(
+    top: false,
+    child: LayoutBuilder(builder: _buildCard),
+  );
+
+  Widget _buildCard(BuildContext context, BoxConstraints constraints) {
     final colors = KantoColors.of(context);
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(13, 8, 13, 7),
-        child: LayoutBuilder(
-          builder: (context, constraints) => OverlayPortal(
-            controller: _overlay,
-            overlayChildBuilder: (context) =>
-                _suggestion(context, constraints.maxWidth),
-            child: CompositedTransformTarget(
-              link: _link,
-              child: Focus(
-                onKeyEvent: _key,
-                child: _resize(
-                  context,
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 96),
-                    padding: const EdgeInsets.fromLTRB(16, 12, 10, 6),
-                    decoration: BoxDecoration(
-                      color: colors.content,
-                      border: Border.all(color: colors.border),
-                      borderRadius: BorderRadius.circular(24),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (widget.question case final question?)
-                          ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxHeight: widget.maxQuestionHeight,
-                            ),
-                            child: SingleChildScrollView(child: question),
-                          )
-                        else ...[
-                          ?widget.attachments,
-                          _quoteDraft(
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                minHeight: 22,
-                                maxHeight: widget.maxFieldHeight,
-                              ),
-                              child: TextField(
-                                key: const ValueKey('composer-field'),
-                                contextMenuBuilder: _filePaste
-                                    ? _pasteMenu
-                                    : (context, editable) => AdaptiveTextSelectionToolbar.editableText(editableTextState: editable),
-                                controller: widget.text,
-                                focusNode: _editorFocus,
-                                minLines: 1,
-                                maxLines: null,
-                                keyboardType: TextInputType.multiline,
-                                textInputAction: widget.sendOnEnter
-                                    ? TextInputAction.send
-                                    : TextInputAction.newline,
-                                // Keep IME ownership until submission has checked it.
-                                onEditingComplete: () {},
-                                onSubmitted: widget.sendOnEnter
-                                    ? (_) {
-                                        if (_completions &&
-                                            _plainText.trim().toLowerCase() !=
-                                                '/plan') {
-                                          _complete();
-                                        } else {
-                                          _send();
-                                        }
-                                      }
-                                    : null,
-                                textCapitalization:
-                                    TextCapitalization.sentences,
-                                onChanged: widget.onChanged,
-                                strutStyle: const StrutStyle(
-                                  fontSize: 13,
-                                  height: 22 / 13,
-                                  forceStrutHeight: true,
-                                ),
-                                style: TextStyle(
-                                  color: colors.textPrimary,
-                                  fontSize: 13,
-                                  height: 22 / 13,
-                                ),
-                                decoration: InputDecoration(
-                                  hintText: widget.quoteChips == null
-                                      ? (widget.running
-                                            ? 'Queue for after the run'
-                                            : 'Message')
-                                      : null,
-                                  hintStyle: TextStyle(
-                                    color: colors.textSecondary,
-                                    fontSize: 13,
-                                    height: 22 / 13,
-                                  ),
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  disabledBorder: InputBorder.none,
-                                  filled: false,
-                                  isDense: true,
-                                  isCollapsed: true,
-                                  contentPadding: EdgeInsets.zero,
-                                ),
-                              ),
-                            ),
+    const toolbar = Composer._toolbarHeight;
+    const borderHeight = 2.0;
+    const editorLine = 22.0;
+    // Keep the controls and a line of text ahead of decorative spacing.
+    final paddingRoom =
+        constraints.maxHeight - toolbar - borderHeight - editorLine;
+    final fullPadding =
+        Composer._outerPadding.vertical +
+        Composer._cardPadding.vertical +
+        Composer._toolbarGap;
+    final paddingScale = (paddingRoom / fullPadding).clamp(0.0, 1.0).toDouble();
+    EdgeInsets compact(EdgeInsets padding) => padding.copyWith(
+      top: padding.top * paddingScale,
+      bottom: padding.bottom * paddingScale,
+    );
+    final outerPadding = compact(Composer._outerPadding);
+    final cardPadding = compact(Composer._cardPadding);
+    final toolbarRoom =
+        constraints.maxHeight -
+        borderHeight -
+        outerPadding.vertical -
+        cardPadding.vertical;
+    final toolbarHeight = toolbarRoom.clamp(0.0, toolbar).toDouble();
+    return Padding(
+      padding: outerPadding,
+      child: OverlayPortal(
+        controller: _overlay,
+        overlayChildBuilder: (context) => _suggestion(
+          context,
+          math.max(0.0, constraints.maxWidth - outerPadding.horizontal),
+        ),
+        child: CompositedTransformTarget(
+          link: _link,
+          child: Focus(
+            onKeyEvent: _key,
+            child: _resize(
+              context,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // The card tucks behind the composer's top edge, inset
+                  // from its sides, as the mock's ask-card does.
+                  if (widget.question case final question?)
+                    Flexible(
+                      child: Transform.translate(
+                        offset: const Offset(0, 14),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 21),
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(maxHeight: widget.maxQuestionHeight),
+                            child: SingleChildScrollView(primary: false, child: question),
                           ),
-                        ],
-                        const SizedBox(height: 6),
-                        Row(
-                          children: [
-                            _CircleButton(
-                              key: const ValueKey('composer-sheet-button'),
-                              label: 'Message composer',
-                              fill: colors.raised,
-                              onPressed: widget.onOpenSheet,
-                              child: const WebIcon.plus(size: 16),
+                        ),
+                      ),
+                    ),
+                  Flexible(
+                    child: Container(
+                constraints: const BoxConstraints(
+                  minHeight: Composer._minimumCardHeight,
+                ),
+                padding: cardPadding,
+                decoration: BoxDecoration(
+                  color: colors.content,
+                  border: Border.all(color: colors.border),
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Flexible(
+                      child: LayoutBuilder(
+                        builder: (context, draftRoom) {
+                          // The editor scrolls independently once it fills
+                          // its share of the body above the pinned toolbar.
+                          final maxField = math.max(
+                            22.0,
+                            math.min(
+                              widget.maxFieldHeight,
+                              draftRoom.maxHeight * .7,
                             ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: widget.accessLabel == null
-                                  ? const SizedBox.shrink()
-                                  : InkWell(
-                                      onTap: widget.onAccess,
-                                      borderRadius: BorderRadius.circular(8),
-                                      child: Padding(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
+                          );
+                          return SingleChildScrollView(
+                            primary: false,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                ?widget.attachments,
+                                _quoteDraft(
+                                  ConstrainedBox(
+                                    constraints: BoxConstraints(
+                                      minHeight: 22,
+                                      maxHeight: maxField,
+                                    ),
+                                    child: TextField(
+                                      key: const ValueKey('composer-field'),
+                                      contextMenuBuilder: _filePaste
+                                          ? _pasteMenu
+                                          : (context, editable) =>
+                                              AdaptiveTextSelectionToolbar.editableText(
+                                                editableTextState: editable,
+                                              ),
+                                      controller: _editingQuotes
+                                          ? _quoteEditor
+                                          : widget.text,
+                                      inputFormatters: _editingQuotes
+                                          ? [
+                                              TextInputFormatter.withFunction(
+                                                _formatQuoteEdit,
+                                              ),
+                                            ]
+                                          : null,
+                                      focusNode: _editorFocus,
+                                      minLines: 1,
+                                      maxLines: null,
+                                      keyboardType: TextInputType.multiline,
+                                      textInputAction: widget.sendOnEnter
+                                          ? TextInputAction.send
+                                          : TextInputAction.newline,
+                                      // Keep IME ownership until submission has checked it.
+                                      onEditingComplete: () {},
+                                      onSubmitted: widget.sendOnEnter
+                                          ? (_) {
+                                              if (_completions &&
+                                                  widget.text.text.trim().toLowerCase() !=
+                                                      '/plan') {
+                                                _complete();
+                                              } else {
+                                                _send();
+                                              }
+                                            }
+                                          : null,
+                                      textCapitalization:
+                                          TextCapitalization.sentences,
+                                      onChanged: (_) =>
+                                          widget.onChanged(widget.text.text),
+                                      strutStyle: const StrutStyle(
+                                        fontSize: 13,
+                                        height: 22 / 13,
+                                        forceStrutHeight: true,
+                                      ),
+                                      style: TextStyle(
+                                        color: colors.textPrimary,
+                                        fontSize: 13,
+                                        height: 22 / 13,
+                                      ),
+                                      decoration: InputDecoration(
+                                        hintText: widget.question != null
+                                            ? widget.answer?.hint
+                                            : widget.quoteChips == null
+                                            ? (widget.running
+                                                  ? 'Queue for after the run'
+                                                  : 'Message')
+                                            : null,
+                                        hintMaxLines: 3,
+                                        hintStyle: TextStyle(
+                                          color: colors.textSecondary,
+                                          fontSize: 13,
+                                          height: 22 / 13,
                                         ),
-                                        child: SizedBox(
-                                          height: 44,
-                                          child: Row(
-                                            children: [
-                                              Flexible(
-                                                child: Text(
-                                                  widget.accessLabel!,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: TextStyle(
-                                                    color: colors.textSecondary,
-                                                    fontSize: 11,
-                                                  ),
+                                        border: InputBorder.none,
+                                        enabledBorder: InputBorder.none,
+                                        focusedBorder: InputBorder.none,
+                                        disabledBorder: InputBorder.none,
+                                        filled: false,
+                                        isDense: true,
+                                        isCollapsed: true,
+                                        contentPadding: EdgeInsets.zero,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                    SizedBox(height: Composer._toolbarGap * paddingScale),
+                    SizedBox(
+                      height: toolbarHeight,
+                      child: Row(
+                        children: [
+                          _CircleButton(
+                            key: const ValueKey('composer-sheet-button'),
+                            label: 'Message composer',
+                            fill: colors.raised,
+                            onPressed: widget.onOpenSheet,
+                            child: const WebIcon.plus(size: 16),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            // Until the chat's access is known there is no
+                            // label, and a lone chevron would say nothing.
+                            child: widget.accessLabel?.isNotEmpty != true
+                                ? const SizedBox.shrink()
+                                : InkWell(
+                                    onTap: widget.onAccess,
+                                    borderRadius: BorderRadius.circular(8),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                      ),
+                                      child: SizedBox(
+                                        height: 44,
+                                        child: Row(
+                                          children: [
+                                            Flexible(
+                                              child: Text(
+                                                widget.accessLabel!,
+                                                overflow:
+                                                    TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: colors.textSecondary,
+                                                  fontSize: 11,
                                                 ),
                                               ),
-                                              const SizedBox(width: 4),
-                                              Icon(
-                                                Icons.expand_more,
-                                                size: 12,
-                                                color: colors.textSecondary,
-                                              ),
-                                            ],
-                                          ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Icon(
+                                              Icons.expand_more,
+                                              size: 12,
+                                              color: colors.textSecondary,
+                                            ),
+                                          ],
                                         ),
                                       ),
                                     ),
-                            ),
-                            const SizedBox(width: 10),
-                            if (widget.question == null) ?widget.dictation,
-                            ValueListenableBuilder<TextEditingValue>(
-                              valueListenable: widget.text,
-                              builder: (context, value, _) {
-                                final hasDraft =
-                                    widget.question == null &&
-                                    (value.text.trim().isNotEmpty ||
-                                        widget.hasAttachments ||
-                                        widget.quoteChips != null);
-                                final canSend = hasDraft && !widget.sending;
-                                final stop = _CircleButton(
-                                  key: const ValueKey('stop-button'),
-                                  label: 'Stop generating',
-                                  fill: hasDraft
-                                      ? colors.raised
-                                      : colors.textPrimary,
-                                  iconColor: hasDraft
-                                      ? colors.textPrimary
-                                      : colors.textInverse,
-                                  onPressed: widget.stopping
-                                      ? null
-                                      : widget.onStop,
-                                  child: WebIcon.stop(size: hasDraft ? 16 : 18),
-                                );
-                                if (widget.running && !hasDraft) return stop;
+                                  ),
+                          ),
+                          const SizedBox(width: 10),
+                          if (widget.question == null) ?widget.dictation,
+                          ValueListenableBuilder<TextEditingValue>(
+                            valueListenable: widget.text,
+                            builder: (context, value, _) {
+                              if (widget.question != null) {
                                 return Row(
                                   mainAxisSize: MainAxisSize.min,
                                   spacing: 8,
                                   children: [
-                                    if (widget.running) stop,
-                                    _CircleButton(
-                                      key: const ValueKey('send-button'),
-                                      label: widget.running
-                                          ? 'Queue for after the run'
-                                          : 'Send message',
-                                      fill: canSend
-                                          ? colors.textPrimary
-                                          : colors.raised,
-                                      iconColor: canSend
-                                          ? colors.textInverse
-                                          : colors.textMuted,
-                                      onPressed: canSend ? widget.onSend : null,
-                                      child: const WebIcon.send(size: 16),
+                                    // A question waiting mid-run: Stop stays
+                                    // beside Answer.
+                                    if (widget.running)
+                                      _CircleButton(
+                                        key: const ValueKey('stop-button'),
+                                        label: 'Stop generating',
+                                        fill: colors.raised,
+                                        iconColor: colors.textPrimary,
+                                        onPressed: widget.stopping
+                                            ? null
+                                            : widget.onStop,
+                                        child: const WebIcon.stop(size: 16),
+                                      ),
+                                    _AnswerButton(
+                                      onPressed: _composing
+                                          ? null
+                                          : widget.answer?.send,
                                     ),
                                   ],
                                 );
-                              },
-                            ),
-                          ],
-                        ),
-                      ],
+                              }
+                              final hasDraft =
+                                  widget.question == null &&
+                                  (value.text.trim().isNotEmpty ||
+                                      widget.hasAttachments ||
+                                      widget.quoteChips != null);
+                              final canSend =
+                                  hasDraft &&
+                                  widget.submissionReady &&
+                                  !widget.sending &&
+                                  !_composing;
+                              final stop = _CircleButton(
+                                key: const ValueKey('stop-button'),
+                                label: 'Stop generating',
+                                fill: hasDraft
+                                    ? colors.raised
+                                    : colors.textPrimary,
+                                iconColor: hasDraft
+                                    ? colors.textPrimary
+                                    : colors.textInverse,
+                                onPressed: widget.stopping
+                                    ? null
+                                    : widget.onStop,
+                                child: WebIcon.stop(size: hasDraft ? 16 : 18),
+                              );
+                              if (widget.running && !hasDraft) return stop;
+                              return Row(
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 8,
+                                children: [
+                                  if (widget.running) stop,
+                                  _CircleButton(
+                                    key: const ValueKey('send-button'),
+                                    label: widget.running
+                                        ? 'Queue for after the run'
+                                        : 'Send message',
+                                    fill: canSend
+                                        ? colors.textPrimary
+                                        : colors.raised,
+                                    iconColor: canSend
+                                        ? colors.textInverse
+                                        : colors.textMuted,
+                                    onPressed: canSend ? _send : null,
+                                    child: const WebIcon.send(size: 16),
+                                  ),
+                                ],
+                              );
+                            },
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
+                  ],
                 ),
               ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The composer's Answer while a question is open: a blue pill, grey while
+/// there is nothing to send.
+class _AnswerButton extends StatelessWidget {
+  const _AnswerButton({required this.onPressed});
+
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final enabled = onPressed != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: 'Answer the question',
+      excludeSemantics: true,
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(22),
+        highlightColor: colors.hover,
+        child: Container(
+          height: 44,
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: enabled ? colors.accent : colors.raised,
+            borderRadius: BorderRadius.circular(22),
+          ),
+          child: Text(
+            'Answer',
+            style: TextStyle(
+              color: enabled ? Colors.white : colors.textMuted,
+              fontSize: 13.5,
+              fontWeight: FontWeight.w500,
             ),
           ),
         ),

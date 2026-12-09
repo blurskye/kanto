@@ -4,7 +4,9 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/grabber_sheet.dart';
 import 'package:kanto/src/settings/backup_import_page.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 
 import 'package:kanto/src/theme.dart';
 
@@ -21,6 +23,13 @@ Future<void> open(WidgetTester tester, FakeBridge bridge) async {
   );
   await tester.pumpAndSettle();
 }
+
+const _collisionKey = {
+  'preview_id': 'preview-one',
+  'revision': 7,
+  'kind': 'agent_profile',
+  'position': 0,
+};
 
 class _BackupBridge extends FakeBridge {
   int botReads = 0;
@@ -42,7 +51,11 @@ class _BackupBridge extends FakeBridge {
   Future<String> previewBackupImport(String machineId, String request) async {
     final preview = await super.previewBackupImport(machineId, request);
     if (rejectPreview) throw StateError('private preview failure');
-    return preview;
+    final result = jsonDecode(preview) as Map<String, dynamic>;
+    result['collisions'] = [
+      {'key': _collisionKey, 'name': 'Main', 'copy_name': 'Main (copy)'},
+    ];
+    return jsonEncode(result);
   }
 }
 
@@ -91,7 +104,9 @@ void main() {
       await open(tester, bridge);
       expect(find.text('Import & export'), findsOneWidget);
       expect(find.text('Agent profiles'), findsOneWidget);
-      expect(find.textContaining("This isn't a full restore."), findsOneWidget);
+      expect(find.text('Export file'), findsOneWidget);
+      expect(find.text('From a Kanto export file'), findsOneWidget);
+      expect(find.textContaining("This isn't a full restore."), findsNothing);
       expect(bridge.backupExports, isEmpty);
       expect(bridge.backupImports, isEmpty);
       await tester.tap(find.text('Agent profiles'));
@@ -120,23 +135,14 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Bot chats').last);
     await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Export'))
-          .onPressed,
-      isNull,
-    );
+    Finder exportRow() => find.widgetWithText(PhoneAddRow, 'Export file');
+    expect(tester.widget<PhoneAddRow>(exportRow()).onTap, isNull);
     await tester.tap(find.text('Choose a bot'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('My bot').last);
     await tester.pumpAndSettle();
-    expect(
-      tester
-          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Export'))
-          .onPressed,
-      isNotNull,
-    );
-    await tester.tap(find.widgetWithText(FilledButton, 'Export'));
+    expect(tester.widget<PhoneAddRow>(exportRow()).onTap, isNotNull);
+    await tester.tap(exportRow());
     await tester.pumpAndSettle();
     expect(find.text("Couldn't create the export."), findsOneWidget);
     expect(find.textContaining('private export failure'), findsNothing);
@@ -157,21 +163,27 @@ void main() {
   ) async {
     final bridge = FakeBridge();
     await open(tester, bridge);
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Import'));
+    await tester.tap(find.text('From a Kanto export file'));
     await tester.pumpAndSettle();
-    expect(find.text('Import file'), findsOneWidget);
+    expect(find.byType(PhoneSheetTitle), findsOneWidget);
+    expect(find.text('File'), findsOneWidget);
     expect(find.text('Choose file'), findsOneWidget);
+    expect(find.text('No file chosen'), findsOneWidget);
     expect(
       tester
-          .widget<FilledButton>(find.widgetWithText(FilledButton, 'Preview'))
+          .widget<PhoneSheetAction>(
+            find.widgetWithText(PhoneSheetAction, 'Preview'),
+          )
           .onPressed,
       isNull,
     );
     expect(bridge.backupPreviews, isEmpty);
     expect(bridge.backupImports, isEmpty);
-    await tester.tap(find.text('Cancel'));
+    // A tap outside closes the sheet; it has no Cancel or close button.
+    expect(find.text('Cancel'), findsNothing);
+    await tester.tapAt(const Offset(10, 10));
     await tester.pumpAndSettle();
-    expect(find.text('Import file'), findsNothing);
+    expect(find.byType(PhoneSheetTitle), findsNothing);
     expect(find.text('Import finished.'), findsNothing);
   });
 
@@ -192,7 +204,7 @@ void main() {
         addTearDown(tester.view.resetDevicePixelRatio);
       }
       await open(tester, bridge);
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Import'));
+      await tester.tap(find.text('From a Kanto export file'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Choose file'));
       await tester.pumpAndSettle();
@@ -216,7 +228,11 @@ void main() {
       await tester.tap(find.text('Preview'));
       await tester.pumpAndSettle();
       expect(find.text('Existing drafts are kept.'), findsNothing);
-      await tester.tap(find.widgetWithText(FilledButton, 'Import'));
+      await tester.tap(find.byKey(const ValueKey('import-preview-one-0')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Skip').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Import'));
       await tester.pumpAndSettle();
       expect(find.text("Couldn't confirm the import."), findsOneWidget);
       if (autoUpdateGoldenFiles) {
@@ -226,14 +242,25 @@ void main() {
         );
       }
       expect(find.textContaining('Connection lost.'), findsNothing);
-      expect(find.widgetWithText(FilledButton, 'Import'), findsNothing);
+      expect(find.widgetWithText(PhoneSheetAction, 'Import'), findsNothing);
       expect(find.text('backup.json'), findsOneWidget);
-      expect(jsonDecode(bridge.backupImports.single), {
+      const originalRequest = {
         'preview_id': 'preview-one',
         'expected_revision': 7,
-        'decisions': [],
+        'decisions': [
+          {'key': _collisionKey, 'choice': 'skip'},
+        ],
         'observe_only': false,
-      });
+      };
+      expect(jsonDecode(bridge.backupImports.single), originalRequest);
+      bridge.backupImportFails = false;
+      await tester.tap(find.widgetWithText(PhoneSheetAction, 'Check status'));
+      await tester.pumpAndSettle();
+      expect(bridge.backupImports.map(jsonDecode), [
+        originalRequest,
+        {...originalRequest, 'observe_only': true},
+      ]);
+      expect(find.text('Import finished.'), findsOneWidget);
     },
   );
 }

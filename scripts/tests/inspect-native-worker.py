@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
 """Inspect stopped, owned native GUI worker evidence; never open production data."""
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 
-root = Path(sys.argv[1]).resolve(strict=True)
-assert root.is_relative_to('/tmp') and root.name.startswith('kanto-linux-gallery-')
-assert (root / 'data').resolve(strict=True).is_relative_to(root)
-assert json.loads((root / 'stopped.json').read_text())['owned_processes_stopped']
-closed = json.loads((root / 'closed-view-worker.json').read_text())
+
+def private_directory(path):
+    info = path.lstat()
+    assert stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+    assert stat.S_IMODE(info.st_mode) == 0o700
+
+
+def owned_file(path):
+    info = path.lstat()
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+    return path
+
+
+root = Path(sys.argv[1]).absolute()
+assert root == root.resolve(strict=True) and root.name.startswith('kanto-linux-gallery-')
+private_directory(root)
+private_directory(root / 'data')
+assert json.loads(owned_file(root / 'stopped.json').read_text())['owned_processes_stopped']
+closed = json.loads(owned_file(root / 'closed-view-worker.json').read_text())
 assert closed['passed'] and closed['lifecycle_status'] == 'running'
-setup = json.loads((root / 'native-model-ready.json').read_text())
-model = json.loads((root / 'native-model.json').read_text())
+setup = json.loads(owned_file(root / 'native-model-ready.json').read_text())
+model = json.loads(owned_file(root / 'native-model.json').read_text())
 assert model['errors'] == [] and model['paidInference'] is False
 assert len(model['requests']) == 10, 'Seven successful-flow calls plus three cancellation-flow calls'
 for request in model['requests']:
@@ -26,17 +42,26 @@ for request in model['requests']:
         if setup.get('botId'):
             assert 'PARENT_ONLY_BOT_IDENTITY' in context
 project = Path(setup['project'])
-assert project.parent == Path('/tmp') and project.name.startswith('kanto-native-project-')
-# The launcher's private /tmp is backed by root.parent on the host.
-project = root.parent / project.name
-assert project.resolve(strict=True).is_relative_to(root.parent)
-assert (project / 'proof.txt').read_bytes() == (project / 'input.txt').read_bytes() == b'verified browser worker marker\n'
-with sqlite3.connect(f'file:{root}/data/kanto.sqlite3?mode=ro', uri=True) as db:
+assert project.parent == root and project.name.startswith('kanto-native-project-')
+private_directory(project)
+assert owned_file(project / 'proof.txt').read_bytes() == owned_file(project / 'input.txt').read_bytes() == b'verified browser worker marker\n'
+database = owned_file(root / 'data/kanto.sqlite3')
+for suffix in ('-wal', '-shm'):
+    try:
+        owned_file(database.with_name(database.name + suffix))
+    except FileNotFoundError:
+        pass
+with sqlite3.connect(database.as_uri() + '?mode=ro', uri=True) as db:
     chat = setup['chat']
     if setup.get('botId'):
-        chats = db.execute('select id from chats where bot_id=?', (setup['botId'],)).fetchall()
-        assert len(chats) == 1
-        chat = chats[0][0]
+        # Setup creates a project anchor, not the bot conversation used by the UI.
+        members = db.execute(
+            'select chat_id, position from chat_bots where bot_id=?', (setup['botId'],)
+        ).fetchall()
+        assert len(members) == 1
+        bot_chat, position = members[0]
+        assert bot_chat != chat and position == 0
+        chat = bot_chat
     parents = db.execute('select id,lifecycle_status from agent_runs where chat_id=? and parent_run_id is null', (chat,)).fetchall()
     assert len(parents) == 2 and all(status == 'completed' for _, status in parents)
     for _, raw in db.execute('select id,request_json from agent_runs where chat_id=? and parent_run_id is null', (chat,)):
@@ -62,5 +87,10 @@ with sqlite3.connect(f'file:{root}/data/kanto.sqlite3?mode=ro', uri=True) as db:
 result = {'passed': True, 'nativeGuiSubmission': True, 'calls': len(model['requests']), 'paidInference': False,
           'independentHistory': True, 'workerIdentityIsolation': True, 'viewClosePreservesRun': True, 'readWriteReadCommand': True, 'subtreeCancellation': True,
           'command': command, 'parents': parents, 'children': children, 'botId': setup.get('botId'), 'frozenBotProvenance': True}
-(root / 'native-result.json').write_text(json.dumps(result, indent=2) + '\n')
+output = root / 'native-result.json'
+try:
+    owned_file(output)
+except FileNotFoundError:
+    pass
+output.write_text(json.dumps(result, indent=2) + '\n')
 print(json.dumps(result, indent=2))

@@ -6,10 +6,20 @@ use kanto_client::media_settings::MediaSettingsConnection;
 use kanto_contracts::media_settings::*;
 use kanto_contracts::providers::pools::ModelSelection;
 
-pub(crate) async fn load(machine_id: String) -> Result<MediaPreferences, String> {
+pub(crate) async fn load(
+    machine_id: String,
+    include_choices: bool,
+) -> Result<MediaPreferences, String> {
     let connection = machines::connection(&machine_id)?;
     let view = connection.load_media_settings().await.map_err(describe)?;
-    let choices = connection.media_choices().await.map_err(describe)?;
+    let choices = if include_choices {
+        connection.media_choices().await.map_err(describe)?
+    } else {
+        MediaChoices {
+            choices: vec![],
+            partial: false,
+        }
+    };
     preferences(view, choices)
 }
 
@@ -58,18 +68,100 @@ fn preferences(view: MediaSettingsView, choices: MediaChoices) -> Result<MediaPr
     })
 }
 
-/// Uses the composer's saved transcription route, never a chat model fallback.
+const TRANSCRIPTION_NOT_STARTED: &str = "transcription_not_started";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecordingAttachment {
+    machine_id: String,
+    chat_id: i64,
+    directory_id: String,
+    input: MediaInput,
+}
+
+fn media_operation_id(operation_id: &str) -> Result<String, String> {
+    if operation_id.len() != 32 || !operation_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(TRANSCRIPTION_NOT_STARTED.into());
+    }
+    Ok(format!("media-{operation_id}"))
+}
+
+/// Starts a recording, or checks its original operation before any retry.
 pub(crate) async fn transcribe(
     machine_id: String,
     chat_id: i64,
-    bytes: Vec<u8>,
+    operation_id: String,
+    attachment: String,
+    resume: bool,
 ) -> Result<String, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use kanto_client::{attachments::AttachmentConnection, projects::ProjectConnection};
-    use kanto_contracts::{
-        attachments::UploadAttachment, media_settings::*, projects::PrepareChatWorkspace,
+    let operation_id = media_operation_id(&operation_id)?;
+    let attachment: RecordingAttachment = serde_json::from_str(&attachment).map_err(describe)?;
+    if attachment.machine_id != machine_id || (chat_id != 0 && chat_id != attachment.chat_id) {
+        return Err("The recording belongs to another chat.".into());
+    }
+    let connection = machines::connection(&machine_id).map_err(|error| {
+        if resume {
+            error
+        } else {
+            TRANSCRIPTION_NOT_STARTED.to_owned()
+        }
+    })?;
+    let request = MediaOperationRequest {
+        operation_id: operation_id.clone(),
     };
-    let connection = machines::connection(&machine_id)?;
+    let existing = if resume {
+        connection
+            .inspect_media_operation(request.clone())
+            .await
+            .map_err(describe)?
+    } else {
+        None
+    };
+    let view = match existing {
+        Some(view) => view,
+        None => {
+            // An earlier start could still be in flight. Retry the same ID:
+            // only one request can admit it, and a conflict keeps it pending.
+            let (saved, selection) = transcription_settings(&connection).await?;
+            connection
+                .start_media_operation(MediaIntent {
+                    operation_id,
+                    project_id: Some(attachment.directory_id),
+                    chat_id: Some(attachment.chat_id),
+                    settings_revision: saved.revision,
+                    selection: Some(selection),
+                    body: MediaBody::Transcription {
+                        input: attachment.input,
+                        options: saved.settings.transcription,
+                    },
+                })
+                .await
+                .map_err(|error| {
+                    if !resume && (error == ClientError::Conflict || error.definitely_rejected()) {
+                        TRANSCRIPTION_NOT_STARTED.to_owned()
+                    } else {
+                        describe(error)
+                    }
+                })?
+        }
+    };
+    match view.state {
+        MediaState::Completed => Ok(connection
+            .media_transcript(request)
+            .await
+            .map_err(describe)?
+            .text),
+        MediaState::CancelledBeforeDispatch | MediaState::FailedBeforeDispatch => {
+            Err(TRANSCRIPTION_NOT_STARTED.into())
+        }
+        _ => Err(view
+            .explanation
+            .unwrap_or_else(|| "Transcription isn't available yet.".into())),
+    }
+}
+
+async fn transcription_settings(
+    connection: &impl MediaSettingsConnection,
+) -> Result<(MediaSettingsView, ModelSelection), String> {
     let saved = connection.load_media_settings().await.map_err(describe)?;
     if !saved.settings.privacy.allow_microphone || !saved.settings.privacy.allow_provider_upload {
         return Err("Enable microphone and provider upload in Media & voice first.".into());
@@ -80,20 +172,35 @@ pub(crate) async fn transcribe(
         .transcription
         .clone()
         .ok_or("Choose a transcription model in Media & voice first.")?;
+    Ok((saved, selection))
+}
+
+/// Saves the clip separately so a failed transcription call can reuse it.
+pub(crate) async fn upload_recording(
+    machine_id: String,
+    chat_id: i64,
+    operation_id: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use kanto_client::attachments::AttachmentConnection;
+    use kanto_contracts::attachments::UploadAttachment;
+
+    let operation_id = media_operation_id(&operation_id)?;
     if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
         return Err("The recording is empty or exceeds 25 MB.".into());
     }
-    let operation_id = crate::attachments::operation_id();
-    let workspace = connection
-        .prepare_chat_workspace(PrepareChatWorkspace {
-            operation_id: format!("dictation-{operation_id}"),
-            chat_id,
-        })
-        .await
-        .map_err(describe)?;
+    let connection = machines::connection(&machine_id)?;
+    transcription_settings(&connection).await?;
+    let (chat_id, directory_id) = crate::attachments::upload_destination(
+        &connection,
+        chat_id,
+        format!("dictation-{operation_id}"),
+    )
+    .await?;
     let attachment = connection
         .upload_attachment(UploadAttachment {
-            project_directory_id: workspace.directory_id.clone(),
+            project_directory_id: directory_id.clone(),
             chat_id: Some(chat_id),
             name: "dictation.m4a".into(),
             content_type: "audio/mp4".into(),
@@ -101,35 +208,16 @@ pub(crate) async fn transcribe(
         })
         .await
         .map_err(describe)?;
-    let view = connection
-        .start_media_operation(MediaIntent {
-            operation_id: format!("media-{operation_id}"),
-            project_id: Some(workspace.directory_id),
-            chat_id: Some(chat_id),
-            settings_revision: saved.revision,
-            selection: Some(selection),
-            body: MediaBody::Transcription {
-                input: MediaInput {
-                    attachment_id: attachment.file.id,
-                    sha256: attachment.sha256,
-                },
-                options: saved.settings.transcription,
-            },
-        })
-        .await
-        .map_err(describe)?;
-    if view.state != MediaState::Completed {
-        return Err(view.explanation.unwrap_or_else(|| {
-            "Transcription did not complete. The recording remains in Saved files.".into()
-        }));
-    }
-    Ok(connection
-        .media_transcript(MediaOperationRequest {
-            operation_id: view.operation_id,
-        })
-        .await
-        .map_err(describe)?
-        .text)
+    serde_json::to_string(&RecordingAttachment {
+        machine_id,
+        chat_id,
+        directory_id,
+        input: MediaInput {
+            attachment_id: attachment.file.id,
+            sha256: attachment.sha256,
+        },
+    })
+    .map_err(describe)
 }
 
 pub(crate) async fn save(machine_id: String, request: MediaPreferences) -> Result<i64, String> {
@@ -154,8 +242,7 @@ async fn save_on(
         })
 }
 
-const SETTINGS_CHANGED: &str =
-    "These settings changed. Reopen Media & voice to review the saved version.";
+const SETTINGS_CHANGED: &str = "media_settings_conflict";
 
 fn edit(view: MediaSettingsView, request: MediaPreferences) -> Result<SaveMediaSettings, String> {
     if view.revision != request.revision {
@@ -198,7 +285,7 @@ fn edit(view: MediaSettingsView, request: MediaPreferences) -> Result<SaveMediaS
             Some(ModelSelection::Direct { provider_id, model_id, .. })
                 if !transcription_timestamps_supported(provider_id, model_id))
     {
-        return Err("Turn off timestamps or choose Whisper.".into());
+        return Err("media_timestamps_unsupported".into());
     }
     settings.privacy.allow_provider_upload = request.allow_provider_upload;
     settings.privacy.allow_microphone = request.allow_microphone;

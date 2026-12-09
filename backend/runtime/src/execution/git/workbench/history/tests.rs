@@ -109,14 +109,17 @@ fn incomplete_extra_missing_wrong_type_size_and_lossy_records_fail_closed() {
 #[test]
 fn byte_budgets_validation_and_unborn_detached_revision_arguments_are_explicit() {
     let ids = vec!["b".repeat(40), "c".repeat(40)];
-    assert!(parse_batch_check(
-        &format!(
-            "{} commit {FILE_LIMIT}\n{} commit {FILE_LIMIT}\n",
-            ids[0], ids[1]
-        ),
-        &ids
-    )
-    .is_err());
+    assert_eq!(
+        parse_batch_check(
+            &format!(
+                "{} commit {FILE_LIMIT}\n{} commit {FILE_LIMIT}\n",
+                ids[0], ids[1]
+            ),
+            &ids,
+        )
+        .unwrap(),
+        [FILE_LIMIT],
+    );
     assert!(batch_input(&vec![ids[0].clone(); 101]).is_err());
     for id in ["HEAD", "--all", "HEAD:path", "a\nrefs/heads/main"] {
         assert!(batch_input(&[id.into()]).is_err());
@@ -559,10 +562,9 @@ async fn missing_oversized_non_utf8_and_replacement_objects_never_become_fabrica
     for id in ["f".repeat(40), oversized, non_utf8, tree] {
         assert!(bench.commits(&[id]).await.is_err());
     }
-    assert!(
-        bench.commits(&[large_a, large_b]).await.is_err(),
-        "aggregate sizes must be bounded before contents are requested"
-    );
+    let commits = bench.commits(&[large_a.clone(), large_b]).await.unwrap();
+    assert_eq!(commits.len(), 1, "only the bounded prefix is loaded");
+    assert_eq!(commits[0].object_id, large_a);
     drop(bench);
     let request = GitQueryRequest {
         scope: scope.clone(),

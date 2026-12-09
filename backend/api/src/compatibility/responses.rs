@@ -9,26 +9,34 @@ pub(super) async fn compat_responses(
     Json(raw): Json<Value>,
 ) -> Result<Response, ApiError> {
     let model = required_model(&raw)?;
-    let (provider_id, model_id) = resolve_compat_model(&state, principal.user_id(), &model).await?;
+    let stream = wants_stream(&raw)?;
     let lowered = lower_responses(&raw)?;
+    let bounds = provider_intent_headers(&headers)?;
+    let (provider_id, model_id) = resolve_compat_model(
+        &state,
+        principal.user_id(),
+        &model,
+        lowered.account_id.as_deref(),
+    )
+    .await?;
     let request = chat_request(&provider_id, &model_id, lowered);
     let result = dispatch_compat(
         &resources,
         &caller,
-        &headers,
+        bounds,
         &provider_id,
         &model_id,
         request,
     )
     .await?;
-    if wants_stream(&raw) {
+    if stream {
         return sse_response(responses_stream(&model, &result));
     }
     json_response(responses_body(&model, &result))
 }
 
 pub(super) fn lower_responses(raw: &Value) -> Result<Lowered, ApiError> {
-    let (tool_choice, offer_tools) = openai_tool_choice(raw.get("tool_choice"))?;
+    let (tool_choice, offer_tools) = openai_tool_choice(raw.get("tool_choice"), false)?;
     let mut messages = Vec::new();
     if let Some(instructions) = raw.get("instructions").filter(|value| !value.is_null()) {
         messages.push(ChatMessage::text(
@@ -37,31 +45,24 @@ pub(super) fn lower_responses(raw: &Value) -> Result<Lowered, ApiError> {
         ));
     }
     lower_response_input(raw.get("input"), &mut messages)?;
-    let mut fields = Map::new();
-    put(
-        &mut fields,
-        "max_output_tokens",
-        raw.get("max_output_tokens"),
-    );
-    put(&mut fields, "temperature", raw.get("temperature"));
-    put(&mut fields, "top_p", raw.get("top_p"));
-    put(&mut fields, "verbosity", raw.pointer("/text/verbosity"));
-    let format = raw
-        .pointer("/text/format")
-        .map(responses_format)
-        .transpose()?;
-    put(&mut fields, "format", format.as_ref());
+    let tools = array_field(raw, "tools")?
+        .unwrap_or_default()
+        .iter()
+        .map(|tool| {
+            if tool.get("type").and_then(Value::as_str) != Some("function") {
+                return Err(bad_request("only function tools are supported"));
+            }
+            // The Responses API permits null for description and parameters.
+            function_definition(tool, "parameters", true)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let effort = object_field(raw, "reasoning")?.and_then(|reasoning| reasoning.get("effort"));
     Ok(Lowered {
-        account_id: account_id(raw),
+        account_id: account_id(raw)?,
         messages,
-        tools: if offer_tools {
-            normalize_tools(items(raw.get("tools")))
-        } else {
-            Vec::new()
-        },
+        tools: offered_tools(tools, &tool_choice, offer_tools)?,
         tool_choice,
-        thinking_variant: thinking(raw.pointer("/reasoning/effort")),
-        settings: settings_from(fields)?,
+        thinking_variant: thinking(effort)?,
     })
 }
 

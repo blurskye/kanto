@@ -22,6 +22,9 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// A tool result's explicit failure flag, if the client supplied one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_result_is_error: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeReplay>,
 }
@@ -55,6 +58,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             tool_name: None,
+            tool_result_is_error: None,
             native: None,
         }
     }
@@ -105,8 +109,9 @@ impl ChatRole {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatRequest {
-    #[serde(default)]
-    pub model_settings: super::model_settings::ModelSettings,
+    /// Server-owned accounting bound; clients cannot set this on the wire.
+    #[serde(skip)]
+    pub operation_output_budget: Option<u64>,
     /// Backend-only routing hint; never accepted from provider-chat ingress.
     #[serde(skip)]
     pub cache_key: Option<String>,
@@ -162,10 +167,7 @@ pub struct ChatResponse {
 
 impl ChatResponse {
     pub fn completed(&self) -> bool {
-        matches!(
-            self.finish_reason,
-            Some(FinishReason::Stop | FinishReason::ToolCalls)
-        )
+        completes_turn(self.finish_reason.as_ref(), self.tool_calls.len())
     }
 }
 
@@ -185,7 +187,16 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     Error,
-    Other(String),
+    Unknown,
+}
+
+/// A tool-call finish is complete only if at least one call was decoded.
+pub fn completes_turn(reason: Option<&FinishReason>, tool_calls: usize) -> bool {
+    match reason {
+        Some(FinishReason::Stop) => true,
+        Some(FinishReason::ToolCalls) => tool_calls > 0,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -274,6 +285,7 @@ mod tests {
             }],
             tool_call_id: Some("call-1".into()),
             tool_name: Some("read".into()),
+            tool_result_is_error: None,
             native: Some(NativeReplay {
                 checkpoint: Some(vec![CompactionPart::Text {
                     role: "user".into(),
@@ -329,8 +341,8 @@ mod tests {
             json!("tool_calls")
         );
         assert_eq!(
-            serde_json::to_value(FinishReason::Other("provider_stop".into())).unwrap(),
-            json!({"other":"provider_stop"})
+            serde_json::to_value(FinishReason::Unknown).unwrap(),
+            json!("unknown")
         );
         assert!(serde_json::from_value::<FinishReason>(json!("unknown_tag")).is_err());
     }
@@ -377,7 +389,7 @@ mod tests {
     #[test]
     fn request_shapes_never_serialize_the_backend_cache_key() {
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: Some("backend-only".into()),
             realtime_call: Some("call".into()),
             realtime_text_only: true,

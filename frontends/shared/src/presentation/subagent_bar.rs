@@ -18,13 +18,17 @@ pub fn bar_agents(tree: &WorkerTree) -> Vec<BarAgent> {
         .filter(|worker| worker.status.is_active())
         .map(|worker| worker.root_run_id.as_str())
         .collect();
+    let mut seen = HashSet::new();
     workers
         .clone()
         .filter(|worker| worker.status.is_active())
-        .chain(workers.filter(|worker| {
-            worker.status == RunLifecycleState::Completed
-                && live_roots.contains(worker.root_run_id.as_str())
-        }))
+        .chain(workers.filter(|worker| !worker.status.is_active()))
+        .filter(|worker| seen.insert(worker.chat_id))
+        .filter(|worker| {
+            worker.status.is_active()
+                || (worker.status == RunLifecycleState::Completed
+                    && live_roots.contains(worker.root_run_id.as_str()))
+        })
         .map(|worker| BarAgent {
             run_id: worker.run_id.clone(),
             chat_id: worker.chat_id,
@@ -115,6 +119,10 @@ mod tests {
             workers: vec![
                 worker(1, "older", 1, Completed),
                 worker(2, "root", 1, Completed),
+                Worker {
+                    run_id: "old-3".into(),
+                    ..worker(3, "root", 1, Completed)
+                },
                 worker(3, "root", 1, Running),
                 worker(4, "root", 1, Queued),
                 worker(5, "root", 2, Running),
@@ -128,6 +136,9 @@ mod tests {
             .map(|a| (a.chat_id, a.live))
             .collect::<Vec<_>>();
         assert_eq!(order, [(4, true), (3, true), (2, false)]);
+        assert_eq!(agents[1].run_id, "3");
+        assert_eq!(next_agent(&agents, Some(3), AgentMove::Next), Some(2));
+        assert_eq!(next_agent(&agents, Some(2), AgentMove::Next), None);
         assert_eq!(bar_label(&agents, None), "3 subagents · 1 done");
         assert_eq!(bar_label(&agents[..2], None), "2 subagents");
         assert_eq!(

@@ -24,30 +24,25 @@ async fn no_create(socket: &mut WebSocketStream<tokio::net::TcpStream>) {
     }
 }
 async fn assert_original_unknown(entry: &TestSession) {
+    use crate::storage::db::queries::providers::inference::tests as evidence;
+
     let fixture = entry.fixture.get().unwrap();
-    let mut tx = fixture
-        .resources
-        .store
-        .database
-        .transaction()
-        .await
-        .unwrap();
-    let pressure = crate::storage::db::queries::providers::inference::additional_pressure(
-        &mut tx,
-        Some("session-account"),
-        None,
-    )
-    .await
-    .unwrap();
+    let db = &fixture.resources.store.database;
+    let operations = evidence::direct_operation_ids(db, "session-account").await;
+    assert_eq!(operations.len(), 2);
+    let first = evidence::evidence(db, &operations[0]).await;
+    let original = evidence::evidence(db, &operations[1]).await;
+    assert_eq!(first.state, "completed");
+    assert_eq!(original.state, "unknown");
     assert_eq!(
-        pressure.active, 0,
-        "original Unknown outcome no longer holds a slot"
+        original.active, 0,
+        "the Unknown outcome no longer holds a slot"
     );
+    assert_eq!(original.attempts, 2, "each operation was accepted once");
     assert_eq!(
-        pressure.attempts, 2,
-        "the two original operations were accepted once each"
+        original.tokens, 202_000,
+        "both attempts keep their token debit"
     );
-    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -225,7 +220,7 @@ async fn review_websocket_failures_keep_retry_advice_without_replay() {
     let failure = SessionFailure(error);
     let typed = failure.0.downcast_ref::<ProviderHttpError>().unwrap();
     assert_eq!(typed.retry_after, Some(Duration::from_secs(4)));
-    assert_eq!(typed.message, "Try later: [redacted]");
+    assert_eq!(typed.message, "Try later: [REDACTED]");
     assert!(!super::super::super::provider_error_retryable(
         &failure.into()
     ));

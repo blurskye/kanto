@@ -43,8 +43,8 @@ pub enum ThinkingView {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodemodeCallView {
-    #[default]
     Tools,
+    #[default]
     Script,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,24 +125,12 @@ fn on() -> bool {
     true
 }
 
-/// Upgrade just the notification choice in a stored device settings document.
-pub fn upgrade_saved_notifications(value: &mut serde_json::Value) {
-    if let Some(notifications) = value
-        .get_mut("notifications")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        if let Some(approval) = notifications.remove("approval") {
-            notifications.entry("bot_ask").or_insert(approval);
-        }
-    }
-}
-
 impl NotificationPreferences {
     pub fn enabled(self, kind: NotificationKind) -> bool {
         match kind {
             NotificationKind::Completion => self.completion,
             NotificationKind::BotAsk => self.bot_ask,
-            NotificationKind::Question => self.question,
+            NotificationKind::Question | NotificationKind::SignIn => self.question,
             NotificationKind::Failure => self.failure,
             NotificationKind::Schedule => self.schedule,
             NotificationKind::LowQuota | NotificationKind::ExhaustedQuota => self.quota,
@@ -156,6 +144,7 @@ pub enum NotificationKind {
     Completion,
     BotAsk,
     Question,
+    SignIn,
     Failure,
     Schedule,
     LowQuota,
@@ -163,12 +152,17 @@ pub enum NotificationKind {
     ResetExpiry,
 }
 impl NotificationKind {
+    pub const fn needs_you(self) -> bool {
+        matches!(self, Self::BotAsk | Self::Question | Self::SignIn)
+    }
+
     /// No prompt, transcript, credential, external payload or provider-private body.
     pub fn message(self) -> &'static str {
         match self {
             Self::Completion => "A run finished.",
             Self::BotAsk => "A bot needs your OK",
             Self::Question => "Agent has a question",
+            Self::SignIn => "An account needs you to sign in.",
             Self::Failure => "A run failed.",
             Self::Schedule => "A scheduled prompt has a new result.",
             Self::LowQuota => "A provider reported low quota.",
@@ -186,6 +180,12 @@ pub struct CommittedNotification {
     pub cursor: u64,
     pub kind: NotificationKind,
 }
+
+impl CommittedNotification {
+    pub fn enabled(&self, prefs: NotificationPreferences) -> bool {
+        prefs.enabled(self.kind)
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevicePreferences {
@@ -195,12 +195,6 @@ pub struct DevicePreferences {
     pub notifications: NotificationPreferences,
 }
 impl DevicePreferences {
-    pub fn from_saved_json(raw: &str) -> serde_json::Result<Self> {
-        let mut saved = serde_json::from_str(raw)?;
-        upgrade_saved_notifications(&mut saved);
-        serde_json::from_value(saved)
-    }
-
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.notifications.quiet_hours.is_some_and(|q| !q.valid()) {
             return Err("Choose distinct quiet-hour times within one day.");
@@ -254,10 +248,10 @@ mod tests {
         assert!(serde_json::from_str::<DevicePreferences>(r#"{"principal_id":"owner"}"#).is_err());
     }
     #[test]
-    fn old_approval_choice_round_trips_as_bot_ask() {
+    fn bot_ask_choice_round_trips() {
         for enabled in [true, false] {
-            let old = serde_json::json!({"notifications":{"approval":enabled,"question":true}});
-            let loaded = DevicePreferences::from_saved_json(&old.to_string()).unwrap();
+            let raw = format!(r#"{{"notifications":{{"bot_ask":{enabled},"question":true}}}}"#);
+            let loaded: DevicePreferences = serde_json::from_str(&raw).unwrap();
             assert_eq!(
                 loaded.notifications.enabled(NotificationKind::BotAsk),
                 enabled
@@ -265,9 +259,8 @@ mod tests {
             assert!(loaded.notifications.enabled(NotificationKind::Question));
             let saved = serde_json::to_value(&loaded).unwrap();
             assert_eq!(saved["notifications"]["bot_ask"], enabled);
-            assert!(saved["notifications"].get("approval").is_none());
             assert_eq!(
-                DevicePreferences::from_saved_json(&saved.to_string()).unwrap(),
+                serde_json::from_value::<DevicePreferences>(saved).unwrap(),
                 loaded
             );
         }
@@ -278,14 +271,14 @@ mod tests {
         let value: DevicePreferences = serde_json::from_str("{}").unwrap();
         assert_eq!(value.chat.tool_calls, ToolCallView::Minimal);
         assert_eq!(value.chat.thinking, ThinkingView::Full);
-        assert_eq!(value.chat.codemode_calls, CodemodeCallView::Tools);
+        assert_eq!(value.chat.codemode_calls, CodemodeCallView::Script);
         let saved: DevicePreferences = serde_json::from_str(
-            r#"{"chat":{"tool_calls":"compressed","thinking":"compact","codemode_calls":"script"}}"#,
+            r#"{"chat":{"tool_calls":"compressed","thinking":"compact","codemode_calls":"tools"}}"#,
         )
         .unwrap();
         assert_eq!(saved.chat.tool_calls, ToolCallView::Compressed);
         assert_eq!(saved.chat.thinking, ThinkingView::Compact);
-        assert_eq!(saved.chat.codemode_calls, CodemodeCallView::Script);
+        assert_eq!(saved.chat.codemode_calls, CodemodeCallView::Tools);
         assert!(saved.chat.send_shortcut == SendShortcut::Enter && saved.chat.clipboard_copy);
     }
     #[test]

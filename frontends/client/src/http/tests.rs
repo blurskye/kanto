@@ -1,6 +1,6 @@
 use super::*;
 use crate::connection::{GoalConnection, RunEvents};
-use crate::service::{frame_size, Deadline, FramedEvents};
+use crate::service::{frame_size_bounded, Deadline, FramedEvents, MAX_RESPONSE};
 use kanto_contracts::runs::SequencedAgentEvent;
 use serde_json::json;
 
@@ -39,9 +39,12 @@ fn framing_matches_pinned_dioxus_and_checks_lengths_before_bodies() {
             },
         };
         let encoded = encode_stream_frame::<_, JsonEncoding>(&event).unwrap();
-        let (header, length) = frame_size(&encoded).unwrap().unwrap();
+        let (header, length) = frame_size_bounded(&encoded, MAX_RESPONSE).unwrap().unwrap();
         for cut in 0..header {
-            assert_eq!(frame_size(&encoded[..cut]).unwrap(), None);
+            assert_eq!(
+                frame_size_bounded(&encoded[..cut], MAX_RESPONSE).unwrap(),
+                None
+            );
         }
         assert_eq!(encoded.len(), header + length);
         assert_eq!(
@@ -50,10 +53,16 @@ fn framing_matches_pinned_dioxus_and_checks_lengths_before_bodies() {
         );
     }
     assert_eq!(
-        frame_size(&[0x82, 127, 255, 255, 255, 255, 255, 255, 255, 255]),
+        frame_size_bounded(
+            &[0x82, 127, 255, 255, 255, 255, 255, 255, 255, 255],
+            MAX_RESPONSE
+        ),
         Err(ClientError::ResponseTooLarge)
     );
-    assert_eq!(frame_size(&[0x82, 128]), Err(ClientError::InvalidResponse));
+    assert_eq!(
+        frame_size_bounded(&[0x82, 128], MAX_RESPONSE),
+        Err(ClientError::InvalidResponse)
+    );
 }
 
 #[cfg(feature = "native-client")]
@@ -131,7 +140,7 @@ async fn fragmented_stream_and_transport_failures_are_not_successful_events() {
         .post("/fragmented", json!({}), Deadline::Stream)
         .await
         .unwrap();
-    let mut stream = FramedEvents::new(response);
+    let mut stream = FramedEvents::new(response, 0);
     assert_eq!(stream.next().await.unwrap(), Some(event));
     assert!(stream.next().await.unwrap().is_none());
     let response = connection
@@ -139,7 +148,7 @@ async fn fragmented_stream_and_transport_failures_are_not_successful_events() {
         .post("/truncated", json!({}), Deadline::Stream)
         .await
         .unwrap();
-    let mut stream = FramedEvents::new(response);
+    let mut stream = FramedEvents::new(response, 0);
     assert_eq!(stream.next().await, Err(ClientError::InvalidResponse));
     assert!(stream.next().await.unwrap().is_none());
     assert!(matches!(
@@ -170,8 +179,9 @@ async fn a_quiet_stream_stays_open_past_the_old_read_timeout() {
     use dioxus::server::axum::{
         body::Body, response::Response as AxumResponse, routing::post, Router,
     };
-    use futures_util::StreamExt;
+    use futures_util::{poll, StreamExt};
     use kanto_contracts::runs::AgentEvent;
+    use tokio::{sync::Notify, time};
     let event = |sequence| SequencedAgentEvent {
         sequence,
         event: AgentEvent::AssistantDelta {
@@ -180,15 +190,18 @@ async fn a_quiet_stream_stays_open_past_the_old_read_timeout() {
     };
     let first = encode_stream_frame::<_, JsonEncoding>(&event(1)).unwrap();
     let second = encode_stream_frame::<_, JsonEncoding>(&event(2)).unwrap();
+    let release = std::sync::Arc::new(Notify::new());
+    let server_release = release.clone();
     let router = Router::new().route(
         "/quiet",
         post(move || {
             let (first, second) = (first.clone(), second.clone());
+            let release = server_release.clone();
             async move {
                 let frames =
                     futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
                         .chain(futures_util::stream::once(async move {
-                            tokio::time::sleep(std::time::Duration::from_secs(31)).await;
+                            release.notified().await;
                             Ok(second)
                         }));
                 AxumResponse::builder()
@@ -204,14 +217,34 @@ async fn a_quiet_stream_stays_open_past_the_old_read_timeout() {
         dioxus::server::axum::serve(listener, router).await.unwrap();
     });
     let connection = HttpConnection::new(&origin, "synthetic-fixture").unwrap();
-    let response = connection
-        .0
-        .post("/quiet", json!({}), Deadline::Stream)
-        .await
-        .unwrap();
-    let mut stream = FramedEvents::new(response);
-    assert_eq!(stream.next().await.unwrap(), Some(event(1)));
-    assert_eq!(stream.next().await.unwrap(), Some(event(2)));
+    let watchdog = Duration::from_secs(5);
+    let response = time::timeout(
+        watchdog,
+        connection.0.post("/quiet", json!({}), Deadline::Stream),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut stream = FramedEvents::new(response, 0);
+    assert_eq!(
+        time::timeout(watchdog, stream.next())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(event(1))
+    );
+    time::pause();
+    let mut next = std::pin::pin!(stream.next());
+    assert!(poll!(next.as_mut()).is_pending());
+    time::advance(Duration::from_secs(31)).await;
+    time::sleep(Duration::from_millis(1)).await;
+    assert!(poll!(next.as_mut()).is_pending());
+    time::resume();
+    release.notify_one();
+    assert_eq!(
+        time::timeout(watchdog, next).await.unwrap().unwrap(),
+        Some(event(2))
+    );
     task.abort();
     let _ = task.await;
 }
@@ -219,13 +252,31 @@ async fn a_quiet_stream_stays_open_past_the_old_read_timeout() {
 #[cfg(feature = "native-client")]
 #[tokio::test]
 async fn unary_calls_honor_their_own_deadline() {
-    use crate::service::MAX_RESPONSE;
-    use dioxus::server::axum::{routing::post, Json, Router};
+    use dioxus::server::axum::{
+        body::Body as AxumBody, extract::Path, response::Response, routing::post, Router,
+    };
+    use futures_util::poll;
+    use tokio::{sync::Notify, time};
+
+    let release = std::sync::Arc::new(Notify::new());
+    let server_release = release.clone();
     let router = Router::new().route(
-        "/slow",
-        post(|| async {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            Json(json!({}))
+        "/slow/{length}",
+        post(move |Path(length): Path<String>| {
+            let release = server_release.clone();
+            async move {
+                let body = futures_util::stream::once(async move {
+                    if length == "short" {
+                        std::future::pending::<()>().await;
+                    }
+                    release.notified().await;
+                    Ok::<_, std::io::Error>(b"{}".as_slice())
+                });
+                Response::builder()
+                    .header("content-type", "application/json")
+                    .body(AxumBody::from_stream(body))
+                    .unwrap()
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,24 +285,46 @@ async fn unary_calls_honor_their_own_deadline() {
         dioxus::server::axum::serve(listener, router).await.unwrap();
     });
     let connection = HttpConnection::new(&origin, "synthetic-fixture").unwrap();
-    let short = connection
-        .json_with::<Value>(
-            "/slow",
-            json!({}),
-            Deadline::Unary(std::time::Duration::from_millis(200)),
-            MAX_RESPONSE,
+    let open = |path: &'static str, seconds| {
+        time::timeout(
+            Duration::from_secs(5),
+            connection.0.post(
+                path,
+                json!({}),
+                Deadline::Unary(Duration::from_secs(seconds)),
+            ),
         )
-        .await;
-    assert_eq!(short, Err(ClientError::Offline));
-    let long = connection
-        .json_with::<Value>(
-            "/slow",
-            json!({}),
-            Deadline::Unary(std::time::Duration::from_secs(10)),
-            MAX_RESPONSE,
-        )
-        .await;
-    assert_eq!(long, Ok(json!({})));
+    };
+    // Opening both bodies proves the headers arrived before either deadline.
+    let mut short = open("/slow/short", 10).await.unwrap().unwrap();
+    let mut long = open("/slow/long", 60).await.unwrap().unwrap();
+    time::pause();
+    let mut short_read = std::pin::pin!(short.chunk());
+    let mut long_read = std::pin::pin!(async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = long.chunk().await? {
+            bytes.extend(chunk);
+        }
+        serde_json::from_slice::<Value>(&bytes).map_err(|_| ClientError::InvalidResponse)
+    });
+    assert!(poll!(short_read.as_mut()).is_pending());
+    assert!(poll!(long_read.as_mut()).is_pending());
+    time::advance(Duration::from_secs(11)).await;
+    assert_eq!(
+        time::timeout(Duration::from_secs(1), short_read)
+            .await
+            .unwrap(),
+        Err(ClientError::Offline)
+    );
+    assert!(poll!(long_read.as_mut()).is_pending());
+    time::resume();
+    release.notify_one();
+    assert_eq!(
+        time::timeout(Duration::from_secs(5), long_read)
+            .await
+            .unwrap(),
+        Ok(json!({}))
+    );
     task.abort();
     let _ = task.await;
 }

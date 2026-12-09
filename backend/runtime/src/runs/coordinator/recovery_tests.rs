@@ -165,6 +165,119 @@ async fn dispatcher_recovers_ordinary_running_and_initial_queued_chats() {
     assert!(dispatcher.stop(std::time::Duration::from_secs(3)).await);
 }
 
+#[tokio::test]
+async fn restart_after_upgrade_replays_only_paired_tool_calls() {
+    use kanto_contracts::providers::{
+        catalog::ModelProtocol,
+        wire::{ChatMessage, ChatRole, NativeReplay, ToolCall},
+    };
+
+    let fixture = Fixture::sqlite().await;
+    let original = original_fixture::at(&fixture).await;
+    let database = &fixture.database;
+    let run = "legacy-running";
+    repo::submissions::fixture::insert_agent_run(database, run, 1, SNAPSHOT)
+        .await
+        .unwrap();
+    lifecycle::mark_running(database, run).await.unwrap();
+    sqlx::raw_sql(
+        "insert into messages(chat_id,role,content) values(1,'user','Read the files');
+         update agent_runs set user_turn_message_id=last_insert_rowid() where id='legacy-running';",
+    )
+    .execute(database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+
+    // The assistant committed both calls, but restart happened before the
+    // second tool started and before any result was written.
+    let mut assistant = ChatMessage::text(ChatRole::Assistant, "I will read the files.");
+    assistant.tool_calls = ["started", "never-started"]
+        .into_iter()
+        .map(|id| ToolCall {
+            id: id.into(),
+            name: "file_read".into(),
+            arguments: serde_json::json!({}),
+        })
+        .collect();
+    assistant.native = Some(NativeReplay {
+        checkpoint: None,
+        scope: "fixture".into(),
+        model_id: "fixture".into(),
+        endpoint: "fixture".into(),
+        protocol: ModelProtocol::AnthropicMessages,
+        items: ["started", "never-started"]
+            .into_iter()
+            .map(|id| serde_json::json!({"type":"tool_use","id":id,"name":"file_read","input":{}}))
+            .collect(),
+    });
+    repo::reasoning::persist_answer_segment(
+        database,
+        run,
+        &assistant.content,
+        Some(&serde_json::to_string(&assistant).unwrap()),
+    )
+    .await
+    .unwrap();
+    crate::runs::events::append_event(
+        database,
+        run,
+        &AgentEvent::ToolStarted {
+            call_id: "started".into(),
+            name: "file_read".into(),
+            target: None,
+            presentation_json: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::raw_sql(
+        "delete from canonical_schema_migrations where name='message_run_attribution';
+         drop index messages_run_id_idx;
+         alter table messages drop column run_id;",
+    )
+    .execute(database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+
+    crate::storage::db::migrations::canonical::migrate(database)
+        .await
+        .unwrap();
+    ensure_run_started(&original.context(), run).await.unwrap();
+    assert_eq!(
+        lifecycle::status(database, run).await.unwrap(),
+        Some(RunLifecycleState::Interrupted)
+    );
+
+    let request = serde_json::from_value(serde_json::json!({
+        "chat_id": 1,
+        "prompt": "Continue",
+        "instructions": "Fixture instructions"
+    }))
+    .unwrap();
+    let messages = crate::runs::context::preview(
+        database,
+        &original.resources.data_dir,
+        &original.resources.handles.blobs,
+        &request,
+    )
+    .await
+    .unwrap();
+    let pair = messages
+        .windows(2)
+        .find(|pair| pair[0].content == assistant.content)
+        .unwrap();
+    assert_eq!(pair[0].tool_calls.as_slice(), &assistant.tool_calls[..1]);
+    let native = pair[0].native.as_ref().unwrap();
+    assert_eq!(
+        native.items.as_slice(),
+        &assistant.native.unwrap().items[..1]
+    );
+    assert_eq!(pair[1].role, ChatRole::Tool);
+    assert_eq!(pair[1].tool_call_id.as_deref(), Some("started"));
+    assert!(pair[1].content.starts_with("Interrupted:"));
+    original.close().await;
+}
+
 async fn restart_recovery_scenarios(fixture: &Fixture) {
     let original = original_fixture::at(fixture).await;
     let database = &original.resources.store.database;
@@ -576,12 +689,17 @@ async fn restart_recovery_scenarios(fixture: &Fixture) {
 
     // A bot whose ownership moved away from the stored principal denies new
     // effects instead of resuming the thread under a foreign identity.
-    crate::bots::migrate_bots(database).await.unwrap();
+    crate::storage::db::migrations::bots::migrate(database)
+        .await
+        .unwrap();
     let bot = crate::bots::create(
         database,
         fresh.principal(),
         &kanto_contracts::bots::NewBot {
+            id: None,
+            memory: None,
             secrets: Vec::new(),
+
             name: "denied bot".into(),
             icon: String::new(),
             avatar_seed: String::new(),
@@ -594,6 +712,8 @@ async fn restart_recovery_scenarios(fixture: &Fixture) {
             engine: Default::default(),
             projects: Default::default(),
             ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            tag: None,
+            browser: false,
         },
     )
     .await
@@ -970,7 +1090,8 @@ async fn subtree_cancellation_precedence_scenarios(fixture: &Fixture) {
     assert!(
         transcript.iter().any(|message| message.role == "tool"
             && message.tool_name.as_deref() == Some("file_read")
-            && message.content.starts_with("Cancelled:")),
+            && message.content.starts_with("Cancelled:")
+            && message.tool_success.is_none()),
         "a cancelled child's unfinished tool reports cancellation, not interruption: {transcript:?}"
     );
 }

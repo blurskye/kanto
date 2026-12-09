@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict';
 import {readFile, writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
-const [modulePath, executablePath, origin, out] = process.argv.slice(2);
+const [modulePath, endpoint, origin, out] = process.argv.slice(2);
 const {chromium} = createRequire(import.meta.url)(modulePath);
-const browser = await chromium.launch({executablePath, headless: true});
+const browser = await chromium.connectOverCDP(endpoint);
 const requests = [], errors = [];
 let page;
 try {
@@ -35,7 +35,7 @@ try {
   await passwords.last().fill(password);
   await page.getByRole('button', {name: 'Create administrator', exact: true}).click();
   await page.getByRole('heading', {name: 'Enter your setup code', exact: true}).waitFor();
-  const setupFailure = page.getByRole('alert').filter({hasText: "That setup code didn't work. Try again."});
+  const setupFailure = page.getByRole('alert').filter({hasText: "That setup code didn't work."});
   await setupFailure.waitFor();
   assert.equal(await setupFailure.count(), 1);
   assert.equal(await code.inputValue(), 'incorrect fixture code');
@@ -45,11 +45,17 @@ try {
   assert.equal(await username.inputValue(), 'fixture');
   assert.equal(await passwords.first().inputValue(), password);
   assert.equal(await passwords.last().inputValue(), password);
-  const setup = await context.request.post(`${origin}/api/provider/setup/complete`, {
-    headers: {origin}, data: {request: {initialization_token: token, username: 'fixture', password}},
-  });
-  assert.equal(setup.status(), 200, 'fixture owner creation');
-  const binding = await setup.json();
+  const setupResponse = page.waitForResponse(r => r.url() === `${origin}/api/provider/setup/complete`);
+  await page.getByRole('button', {name: 'Create administrator', exact: true}).click();
+  assert.equal((await setupResponse).status(), 200, 'fixture owner creation');
+  await page.getByRole('button', {name: 'Skip for now', exact: true}).click();
+  await continueSetup.click();
+  await page.getByRole('button', {name: 'Start using Kanto Bot', exact: true}).click();
+  await page.getByRole('button', {name: 'Settings', exact: true}).waitFor();
+  const status = await context.request.post(`${origin}/api/auth/status`, {headers: {origin}, data: {}});
+  assert.equal(status.status(), 200);
+  const {authenticated, username: owner, binding} = await status.json();
+  assert(authenticated && owner === 'fixture' && binding);
   const logout = await context.request.post(`${origin}/api/auth/logout`, {
     headers: {origin, 'x-kanto-runtime': binding.runtime_id,
       'x-kanto-principal': binding.principal_id, 'x-kanto-session': binding.session_id},
@@ -88,7 +94,7 @@ try {
   const signOutFailure = page.locator('.account-signout [role="alert"]');
   await signOutFailure.waitFor();
   assert.equal(await signOutFailure.count(), 1);
-  assert.equal(await signOutFailure.textContent(), "Couldn't sign out. Try again.");
+  assert.equal(await signOutFailure.textContent(), "Couldn't sign out.");
   await page.screenshot({path: `${out}/sign-out-rejected.png`});
   await checkClearsOnAttempt('**/api/auth/logout', signOut, signOutFailure);
   const welcome = page.getByRole('heading', {name: 'Welcome back', exact: true});
@@ -199,9 +205,21 @@ try {
   }
   console.log('PASS: real browser loads JS/Wasm/CSS, hydrates setup, rejects bad login and signs in. No live provider calls.');
 } catch (error) {
-  if (page) await page.screenshot({path: `${out}/failure.png`}).catch(() => {});
+  if (page) await page.screenshot({path: `${out}/failure.png`, timeout: 5000}).catch(() => {});
   throw error;
 } finally {
-  await writeFile(`${out}/browser-evidence.json`, JSON.stringify({requests, errors}, null, 2));
-  await browser.close();
+  try {
+    await writeFile(`${out}/browser-evidence.json`, JSON.stringify({requests, errors}, null, 2));
+  } catch (error) {
+    console.error('Could not write browser diagnostics:', error);
+  }
+  try {
+    // Closing a CDP connection alone does not shut down the owned browser.
+    const session = await browser.newBrowserCDPSession();
+    await session.send('Browser.close');
+  } catch {
+    // Chromium may disconnect while shutting down; the runner verifies exit.
+  } finally {
+    await browser.close();
+  }
 }

@@ -13,6 +13,8 @@ api.QuestionPrompt _prompt(
   kind: options.isEmpty ? api.PromptKind.text : api.PromptKind.choice,
   options: options,
   multiSelect: false,
+  optionDescriptions: List.filled(options.length, ''),
+  answerLimit: options.isEmpty ? 500 : 16384,
   allowOther: true,
 );
 
@@ -41,25 +43,29 @@ const _failed = api.AttentionKind.failedRun(
   settledAt: 50,
 );
 
-api.BotChangeInfo _change({
+api.AttentionRow _change({
   required String bot,
   required String project,
   required bool worktree,
   String? branch,
   required int files,
   int? chat,
-}) => api.BotChangeInfo(
+}) => api.AttentionRow(
+  eventId: 'changes:rev',
+  kind: api.AttentionKind.changes(
+    botId: bot,
+    projectId: project,
+    revision: 'rev',
+    branch: branch,
+    files: files,
+    added: 18,
+    removed: 7,
+  ),
   botId: bot,
   projectId: project,
-  path: '/copy',
-  worktree: worktree,
-  branch: branch,
-  files: files,
-  added: 18,
-  removed: 7,
-  paths: const [],
   chatId: chat,
-  updatedAt: 10,
+  since: 10,
+  seen: false,
 );
 
 api.RunHistoryRow _run(
@@ -87,6 +93,37 @@ api.RunHistoryRow _run(
 );
 
 void main() {
+  test('review requires complete previews for commands and file changes', () {
+    BotAskAct ask(String? command, {bool truncated = false}) => BotAskAct(
+      'ask', 'Bot', 'run a command', command, 'commands',
+      commandTruncated: truncated,
+    );
+    expect(ask(null).canAllow, isFalse);
+    expect(ask('  ').canAllow, isFalse);
+    expect(ask('first\nsecond').canAllow, isTrue);
+    final cap = List.filled(4096, '𐐀').join();
+    expect(ask(cap).canAllow, isTrue);
+    expect(ask(cap, truncated: true).canAllow, isFalse);
+    expect(
+      const BotAskAct('ask', 'Bot', 'post a message', null, 'messages').canAllow,
+      isTrue,
+    );
+    BotAskAct files(String? preview, {bool truncated = false}) => BotAskAct(
+      'ask', 'Bot', 'change project files', preview, 'project:work',
+      commandTruncated: truncated,
+    );
+    expect(files(null).canAllow, isFalse);
+    expect(files('Write "README.md"').canAllow, isTrue);
+    expect(files('Write "README.md"', truncated: true).canAllow, isFalse);
+    expect(
+      const BotAskAct('ask', 'Bot', 'run a command', null, 'project:*').canAllow,
+      isFalse,
+    );
+    final redacted = ask('echo [secret KEY]');
+    expect(redacted.hasRedactions, isTrue);
+    expect(redacted.canAllow, isTrue);
+  });
+
   test('rows sort by band, then the longest wait', () {
     final feed = api.AttentionFeed(
       rows: [
@@ -107,22 +144,23 @@ void main() {
             botName: 'Sisyphus',
             action: 'run a command',
             command: 'git push origin harness/compaction',
+            commandTruncated: false,
             scope: 'commands',
           ),
           80,
         ),
+        _change(
+          bot: 'kanto',
+          project: 'dir-1',
+          worktree: true,
+          branch: 'bot/kanto/fix',
+          files: 1,
+          chat: 9,
+        ),
       ],
-      count: 3,
+      count: 4,
     );
-    final change = _change(
-      bot: 'kanto',
-      project: 'dir-1',
-      worktree: true,
-      branch: 'bot/kanto/fix',
-      files: 1,
-      chat: 9,
-    );
-    final rows = needs('m1', feed, [change], _names());
+    final rows = needs('m1', feed, _names());
     expect(rows.map((row) => row.id), [
       'bot-ask:q1',
       'question:q2',
@@ -152,11 +190,16 @@ void main() {
       since: 1,
       seen: true,
     );
-    final rows = needs('m1', api.AttentionFeed(rows: [seen], count: 1), [
-      _change(bot: 'b', project: 'p', worktree: false, files: 6),
-    ], const Names(now: 0));
+    final rows = needs(
+      'm1',
+      api.AttentionFeed(
+        rows: [seen, _change(bot: 'b', project: 'p', worktree: false, files: 6)],
+        count: 2,
+      ),
+      const Names(now: 0),
+    );
     expect(rows, hasLength(1));
-    expect(rows[0].detail, '6 files in its copy');
+    expect(rows[0].detail, '6 files differ from the project');
     expect((rows[0].act as ChangesAct).merge, isFalse);
   });
 
@@ -179,7 +222,7 @@ void main() {
       ],
       count: 1,
     );
-    final rows = needs('m1', feed, [], _names());
+    final rows = needs('m1', feed, _names());
     final choice = rows[0].act as ChoiceAct;
     expect(choice.questionId, 'q3');
     expect(choice.options, ['2025', '2026']);
@@ -191,7 +234,7 @@ void main() {
       },
     );
     expect(
-      needs('m1', feed, [], group)[0].actor,
+      needs('m1', feed, group)[0].actor,
       const GroupActor(['a', 'b']),
       reason: 'a group chat shows its bots together',
     );
@@ -234,7 +277,6 @@ void main() {
         ],
         count: 2,
       ),
-      [],
       _names(),
     );
     expect(rows[0].headline, 'Kanto · Telegram');
@@ -265,6 +307,7 @@ void main() {
             'schedule-blocked:s1',
             const api.AttentionKind.scheduleBlocked(
               scheduleId: 's1',
+              revision: 7,
               title: 'Backup',
               reason: 'Private schedule detail',
             ),
@@ -273,7 +316,6 @@ void main() {
         ],
         count: 3,
       ),
-      [],
       _names(),
     );
     expect(rows.map((row) => row.id), [
@@ -289,7 +331,9 @@ void main() {
     expect(rows[0].chatId, 4);
     expect((rows[0].act as FailedAct).eventId, 'run-failed:r');
     expect((rows[1].act as ConnectorAct).connectionId, 'c1');
-    expect((rows[2].act as BlockedAct).scheduleId, 's1');
+    final blocked = rows[2].act as BlockedAct;
+    expect(blocked.scheduleId, 's1');
+    expect(blocked.revision, 7);
   });
 
   test('the fold hides only more than one row', () {
@@ -345,16 +389,17 @@ void main() {
       ['b', 'a'],
       reason: 'workers fold under their run',
     );
-    final done = finished(runs, day, of);
+    final done = finished(runs, day, 2 * day, of);
     expect(done.map((run) => run.runId), ['stop', 'done', 'bot']);
-    expect(failed(runs, day, of), 1);
+    expect(failed(runs, day, 2 * day, of), 1);
     expect(report(done[0]), 'Stopped after 54m 00s');
     expect(report(done[1]), 'Lint is clean.');
     final grouped = groups(
       done,
       of,
+      (_) => 'machine',
       (run) => run.projectId == '7' ? 'Kanto' : null,
-      (id) => 'bot $id',
+      (_, id) => 'bot $id',
     );
     expect(grouped[0].name, 'Kanto');
     expect(groupCounts(grouped[0]), '1 done · 1 stopped');
@@ -363,7 +408,7 @@ void main() {
     expect(summary(0, 3, 0, 0), '3 done');
   });
 
-  test("a running run's meta names agent, time and workers", () {
+  test("a running run's meta names agent, step and subagents", () {
     final live = _run('a', api.RunHistoryState.running, 0, null);
     final two = api.RunHistoryRow(
       runId: live.runId,
@@ -376,9 +421,12 @@ void main() {
       workerCount: 2,
     );
     expect(
-      runMeta(two, 'Sisyphus', 38 * 60 + 5),
-      'Sisyphus · 38m 05s · +2 workers',
+      runMeta(two, 'Sisyphus'),
+      'Sisyphus · 2 subagents',
     );
+    expect(shortElapsed(38 * 60 + 5), '38m');
+    expect(shortElapsed(4), '4s');
+    expect(shortElapsed(2 * 3600 + 1), '2h');
     final flow = api.RunHistoryRow(
       runId: 'w',
       chatId: 1,
@@ -389,6 +437,33 @@ void main() {
       state: api.RunHistoryState.running,
       workerCount: 1,
     );
-    expect(runMeta(flow, '', 4), 'Workflow · 4s · +1 worker');
+    expect(runMeta(flow, ''), 'Workflow · 1 subagent');
+  });
+
+  test('a browser takeover waits on you and opens its page', () {
+    final feed = api.AttentionFeed(
+      rows: [
+        _row(
+          'browser-takeover:1',
+          api.AttentionKind.browserTakeover(
+            profile: 'default',
+            session: BigInt.one,
+            tab: 2,
+            url: 'https://scholar.google.com/',
+            reason: 'Pass a CAPTCHA on scholar.google.com',
+          ),
+          70,
+        ),
+        _row('run-failed:r', _failed, 50),
+      ],
+      count: 2,
+    );
+    final rows = needs('m1', feed, _names());
+    expect(rows.map((row) => row.id), ['browser-takeover:1', 'run-failed:r']);
+    expect(rows[0].band, Band.waiting);
+    expect(rows[0].headline, 'Sisyphus');
+    expect(rows[0].detail, 'Pass a CAPTCHA on scholar.google.com');
+    expect(rows[0].chatId, 4);
+    expect(rows[0].act, isA<TakeoverAct>());
   });
 }

@@ -8,8 +8,8 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::conversations::calls::{
-    CallEndReason, CallPress, CallRef, CallStart, CallStreamEvent, CallView, StartCall,
-    VoiceTurnReceipt, VoiceTurnUpload,
+    valid_call_id, CallEndReason, CallPress, CallRef, CallStart, CallStreamEvent, CallView,
+    StartCall, VoiceTurnReceipt, VoiceTurnUpload,
 };
 use serde_json::json;
 use std::{future::Future, time::Duration};
@@ -23,7 +23,6 @@ pub const TURN_BYTES_PER_SECOND: usize = 24_000 * 2;
 const MAX_TURN_BYTES: usize = MAX_TURN_SECONDS as usize * TURN_BYTES_PER_SECOND;
 /// One decoded audio event is about five seconds at most. Larger events are refused.
 const MAX_AUDIO_EVENT_BYTES: usize = 256 * 1024;
-const MAX_ID_BYTES: usize = 64;
 const MAX_TEXT_BYTES: usize = 256;
 /// An upload carries its clip as base64, so it gets longer than an ordinary call.
 const TURN_DEADLINE: Duration = Duration::from_secs(60);
@@ -124,7 +123,10 @@ impl<T: Transport> CallConnection for ServiceConnection<T> {
         pcm16: Vec<u8>,
     ) -> Result<VoiceTurnReceipt, ClientError> {
         check_call_id(&call_id)?;
-        if pcm16.len() < MIN_TURN_BYTES || pcm16.len() > MAX_TURN_BYTES || pcm16.len() % 2 != 0 {
+        if pcm16.len() < MIN_TURN_BYTES
+            || pcm16.len() > MAX_TURN_BYTES
+            || !pcm16.len().is_multiple_of(2)
+        {
             return Err(ClientError::InvalidRequest);
         }
         let request = VoiceTurnUpload {
@@ -237,7 +239,10 @@ fn decode_event(event: CallStreamEvent) -> Result<CallEvent, ClientError> {
             let pcm16 = STANDARD
                 .decode(pcm16_b64)
                 .map_err(|_| ClientError::InvalidResponse)?;
-            if pcm16.is_empty() || pcm16.len() > MAX_AUDIO_EVENT_BYTES || pcm16.len() % 2 != 0 {
+            if pcm16.is_empty()
+                || pcm16.len() > MAX_AUDIO_EVENT_BYTES
+                || !pcm16.len().is_multiple_of(2)
+            {
                 return Err(ClientError::InvalidResponse);
             }
             CallEvent::Audio {
@@ -300,13 +305,8 @@ fn bounded_view(view: CallView) -> Result<CallView, ClientError> {
     }
 }
 
-/// Caller-retained identities: 1 to 64 ASCII letters, digits, `-` or `_`.
 fn check_call_id(id: &str) -> Result<(), ClientError> {
-    let plain = (1..=MAX_ID_BYTES).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
-    if plain {
+    if valid_call_id(id) {
         Ok(())
     } else {
         Err(ClientError::InvalidRequest)
@@ -352,9 +352,9 @@ mod tests {
     #[test]
     fn call_identities_are_bounded_plain_ids() {
         assert!(check_call_id("call-1a2b-3").is_ok());
-        assert!(check_call_id(&"a".repeat(64)).is_ok());
+        assert!(check_call_id(&"a".repeat(128)).is_ok());
         assert!(check_call_id("").is_err());
-        assert!(check_call_id(&"a".repeat(65)).is_err());
+        assert!(check_call_id(&"a".repeat(129)).is_err());
         assert!(check_call_id("call id").is_err());
         assert!(check_call_id("call/1").is_err());
     }

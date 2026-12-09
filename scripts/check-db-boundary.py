@@ -160,47 +160,129 @@ def is_db_corner(path: Path) -> bool:
     return True
 
 
-def production_lines(path: Path):
-    """Yield (line_number, text) outside ``#[cfg(test)]``-attributed items.
+# Match only the start of a comment or literal. A lifetime such as 'a is not
+# a character literal; a character literal must include its closing quote.
+RUST_TOKEN = re.compile(
+    r"""//|/\*|\b(?:br|cr|r)(?P<hashes>\#*)"|"|"""
+    r"""'(?:[^'\\\n]|\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|[^\n]))'"""
+)
+BLOCK_COMMENT = re.compile(r"/\*|\*/")
+STRING_END = re.compile(r'\\.|"', re.DOTALL)
+TEST_ITEM = re.compile(
+    r"(?:(?:pub(?:\([^)]*\))?|async|unsafe|const(?=\s+fn))\s+)*"
+    r"(?P<kind>fn|mod|impl|use|struct|enum|trait|type|const|static)\b"
+    r"|(?P<macro>macro_rules)\b"
+)
+MACRO_HEADER = re.compile(r"\s*macro_rules\s*!\s*(?:r#)?[^\W\d]\w*")
 
-    Handles both one-line attributed items (``#[cfg(test)] use ...;``) and
-    braced items by skipping the attributed item's body, so a test module does
-    not hide later production code and a test import does not hide the rest of
-    the file.
-    """
-    lines = path.read_text().splitlines()
+
+def rust_syntax_lines(source: str) -> list[str] | None:
+    """Mask comments and literals without changing line or column numbers."""
+    pieces = []
+    index = 0
+    while match := RUST_TOKEN.search(source, index):
+        start, end = match.span()
+        token = match[0]
+        pieces.append(source[index:start])
+        replacement = " "
+        if token == "//":
+            end = source.find("\n", end)
+            if end == -1:
+                end = len(source)
+        elif token == "/*":
+            depth = 1
+            for delimiter in BLOCK_COMMENT.finditer(source, end):
+                depth += 1 if delimiter[0] == "/*" else -1
+                if depth == 0:
+                    end = delimiter.end()
+                    break
+            else:
+                return None
+        else:
+            # A literal is not whitespace: it can't be discarded after a
+            # closing delimiter when deciding whether to skip a whole line.
+            replacement = "_"
+            if match["hashes"] is not None:
+                closing = '"' + match["hashes"]
+                end = source.find(closing, end)
+                if end == -1:
+                    return None
+                end += len(closing)
+            elif token == '"':
+                for delimiter in STRING_END.finditer(source, end):
+                    if delimiter[0] == '"':
+                        end = delimiter.end()
+                        break
+                else:
+                    return None
+        pieces.append(re.sub(r"[^\n]", replacement, source[start:end]))
+        index = end
+    pieces.append(source[index:])
+    return "".join(pieces).removesuffix("\n").split("\n")
+
+
+def production_lines(path: Path):
+    """Yield (line_number, text) outside provably test-only items."""
+    source = path.read_text()
+    lines = source.removesuffix("\n").split("\n")
     if is_file_level_inner_test_cfg(lines):
         return
+    syntax = rust_syntax_lines(source)
     index = 0
     while index < len(lines):
-        line = lines[index]
-        if line.lstrip().startswith("#[") and is_test_only_cfg(line):
-            # Skip the whole attributed item.
-            index = skip_attributed_item(lines, index)
-            continue
-        yield index + 1, line
+        if syntax is not None and syntax[index].lstrip().startswith("#[") and is_test_only_cfg(lines[index]):
+            end = skip_attributed_item(syntax, index)
+            if end is not None:
+                index = end
+                continue
+        yield index + 1, lines[index]
         index += 1
 
 
-def skip_attributed_item(lines: list[str], index: int) -> int:
-    """Return the index after the item carrying the attribute at ``index``."""
-    # Skip any additional attributes on the same item.
-    while index < len(lines) and lines[index].lstrip().startswith("#["):
-        index += 1
-    if index >= len(lines):
-        return index
-    depth = 0
-    seen_brace = False
+def skip_attributed_item(lines: list[str], index: int) -> int | None:
+    """Return the next line only if the attributed item's end is recognizable."""
+    if not re.fullmatch(r"#\[[^\[\]]*\]", lines[index].strip()):
+        return None
     while index < len(lines):
-        line = lines[index]
-        if not seen_brace and ";" in line and "{" not in line:
-            return index + 1
-        depth += line.count("{") - line.count("}")
-        seen_brace = seen_brace or "{" in line
-        if seen_brace and depth <= 0:
-            return index + 1
+        line = lines[index].strip()
+        if line and not re.fullmatch(r"#\[[^\[\]]*\]", line):
+            break
         index += 1
-    return index
+    if index == len(lines) or not (item := TEST_ITEM.match(lines[index].lstrip())):
+        return None
+    macro = item["macro"] is not None
+    body_start = 0
+    if macro:
+        header = "\n".join(lines[index:])
+        if not (name := MACRO_HEADER.match(header)):
+            return None
+        prefix = header[:name.end()]
+        index += prefix.count("\n")
+        body_start = len(prefix.rsplit("\n", 1)[-1])
+    braced = item["kind"] not in {"use", "type", "const", "static"}
+    stack = []
+    pairs = {")": "(", "]": "[", "}": "{"}
+    for row in range(index, len(lines)):
+        line = lines[row][body_start:] if row == index else lines[row]
+        for column, char in enumerate(line):
+            if char in "([{":
+                stack.append(char)
+            elif char in pairs:
+                if not stack or stack.pop() != pairs[char]:
+                    return None
+                if not stack and char == "}" and braced:
+                    return row + 1 if not line[column + 1:].strip() else None
+                if not stack and macro:
+                    tail = line[column + 1:].strip()
+                    while not tail and row + 1 < len(lines):
+                        row += 1
+                        tail = lines[row].strip()
+                    return row + 1 if tail == ";" else None
+            elif macro and not stack and not char.isspace():
+                return None
+            elif char == ";" and not stack:
+                return row + 1 if not line[column + 1:].strip() else None
+    return None
 
 
 def check_sources(errors: list[str]) -> int:
@@ -255,6 +337,15 @@ def workspace_manifests() -> list[Path]:
     return [path for path in manifests if "target" not in path.relative_to(ROOT).parts]
 
 
+def dependency_entries(manifest: dict, *, production_only: bool = False):
+    sections = ("dependencies", "build-dependencies") if production_only else (
+        "dependencies", "dev-dependencies", "build-dependencies"
+    )
+    for owner in (manifest, *manifest.get("target", {}).values()):
+        for section in sections:
+            yield from owner.get(section, {}).items()
+
+
 def check_test_support_feature(errors: list[str]) -> None:
     runtime = tomllib.loads(RUNTIME_MANIFEST.read_text())
     if "test-support" not in runtime.get("features", {}):
@@ -267,23 +358,33 @@ def check_test_support_feature(errors: list[str]) -> None:
         errors.append(
             "backend/runtime/Cargo.toml: `test-support` must never be a default feature"
         )
+    workspace_path = ROOT / "Cargo.toml"
+    workspace = tomllib.loads(workspace_path.read_text()) if workspace_path.exists() else {}
+    inherited = workspace.get("workspace", {}).get("dependencies", {})
     for manifest_path in workspace_manifests():
         if manifest_path == RUNTIME_MANIFEST:
             continue
         manifest = tomllib.loads(manifest_path.read_text())
-        for dependency in manifest.get("dependencies", {}).values():
-            if not isinstance(dependency, dict):
+        runtime_names = set()
+        for name, dependency in dependency_entries(manifest, production_only=True):
+            local = dependency if isinstance(dependency, dict) else {}
+            shared = inherited.get(name, {}) if local.get("workspace") else {}
+            shared = shared if isinstance(shared, dict) else {}
+            if local.get("package", shared.get("package", name)) != "kanto-runtime":
                 continue
-            features = dependency.get("features", [])
-            if "test-support" in features:
+            runtime_names.add(name)
+            if any("test-support" in spec.get("features", []) for spec in (local, shared)):
                 errors.append(
                     f"{manifest_path.relative_to(ROOT)}: a production dependency enables "
                     "kanto-runtime/test-support"
                 )
+        runtime_features = {
+            f"{name}{optional}/test-support"
+            for name in runtime_names
+            for optional in ("", "?")
+        }
         for feature, entries in manifest.get("features", {}).items():
-            if not isinstance(entries, list):
-                continue
-            if any("test-support" in entry for entry in entries):
+            if isinstance(entries, list) and any(entry in runtime_features for entry in entries):
                 errors.append(
                     f"{manifest_path.relative_to(ROOT)}: feature {feature!r} forwards "
                     "test-support into a production build"
@@ -293,10 +394,12 @@ def check_test_support_feature(errors: list[str]) -> None:
 def check_api_manifest(errors: list[str]) -> None:
     manifest_path = ROOT / "backend/api/Cargo.toml"
     manifest = tomllib.loads(manifest_path.read_text())
-    dependencies = manifest.get("dependencies", {})
-    if "sqlx" in dependencies:
+    if any(
+        (value.get("package", name) if isinstance(value, dict) else name) == "sqlx"
+        for name, value in dependency_entries(manifest, production_only=True)
+    ):
         errors.append(
-            "backend/api/Cargo.toml: sqlx must live under [dev-dependencies], not [dependencies]"
+            "backend/api/Cargo.toml: sqlx must live under [dev-dependencies], not a production dependency table"
         )
     server = manifest.get("features", {}).get("server", [])
     if any(entry.endswith("dep:sqlx") for entry in server):

@@ -1,98 +1,49 @@
 /* Desktop chrome only. The phone rail and composer keep their own geometry. */
-.desktop-command-palette { width:468px; border-radius:18px; }
-.desktop-command-palette .kanto-search-input-row { padding:7px 11px; }
-.desktop-command-palette .kanto-search-input { height:29px; font-size:12.6px; }
-.desktop-command-palette .kanto-search-results { max-height:min(432px,calc(100dvh - 108px)); padding:0 4px 9px; scrollbar-gutter:stable; }
-.desktop-command-palette .kanto-search-heading { font-size:10.8px; line-height:18px; }
-.desktop-command-palette .kanto-search-row { min-height:27.9px; padding:4.5px 4px; font-size:12.6px; line-height:18.9px; }
-.desktop-command-palette .kanto-search-shortcut { font-size:9.9px; line-height:15px; }
+/* The mock's palette (search.css) at natural px. */
+.desktop-command-palette { width:520px; border-radius:20px; }
+.desktop-command-palette .kanto-search-input-row { padding:8px 12px; }
+.desktop-command-palette .kanto-search-input { height:32px; font-size:14px; }
+.desktop-command-palette .kanto-search-results { max-height:min(480px,calc(100dvh - 120px)); padding:0 4px 10px; scrollbar-gutter:stable; }
+.desktop-command-palette .kanto-search-heading { margin:10px 8px 4px; font-size:12px; line-height:20px; font-weight:400; }
+.desktop-command-palette .kanto-search-heading:first-child { margin-top:0; }
+.desktop-command-palette .kanto-search-row { min-height:31px; gap:8px; padding:5px 8px; border-radius:10px; font-size:14px; line-height:21px; }
+.desktop-command-palette .kanto-search-shortcut { font-size:12px; line-height:20px; }
 .desktop-command-palette .kanto-search-close { display:none; }
 .desktop-command-palette .kanto-search-results { scrollbar-width:thin; scrollbar-color:var(--kanto-text-muted) transparent; }
 .desktop-command-palette .kanto-search-results::-webkit-scrollbar { display:block; width:9px; }
 .desktop-command-palette .kanto-search-results::-webkit-scrollbar-thumb { border:2px solid var(--kanto-raised); border-radius:9px; background:var(--kanto-text-muted); }
 .desktop-command-palette:focus-within { border-color:var(--kanto-border); }
-.desktop-command-palette { box-shadow:0 14.4px 36px rgb(0 0 0 / .18); }
+.desktop-command-palette { box-shadow:0 16px 40px rgb(0 0 0 / .18); }
 .desktop-sidebar-tool { display:grid; place-items:center; flex:none; width:30px; height:30px; border:0; border-radius:8px; background:transparent; color:var(--kanto-text-muted); }
 .desktop-sidebar-tool:hover { background:var(--kanto-hover); color:var(--kanto-text-primary); }
 .desktop-scheduled-view { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
 .desktop-scheduled-view[hidden], .desktop-chat-view[hidden] { display:none; }
 .composer-stage .composer-checkout { display:flex; flex-wrap:wrap; align-items:center; gap:6px; min-height:30px; margin-top:4px; padding:0 10px; }
-.composer-stage .composer-checkout .composer-project-slot { flex:0 0 auto; min-width:0; max-width:100%; }
-.composer-stage .composer-checkout .composer-picker-project { width:max-content; max-width:100%; }
-/* Project on the left, stats in the middle, the worktree on the right. */
+/* The worktree on the right. */
 .composer-stage .composer-checkout .composer-checkout-end { display:flex; align-items:center; flex:0 0 auto; gap:4px; margin-left:auto; }
 .composer-stage .composer-checkout .composer-picker-worktree { width:max-content; max-width:100%; }
 .composer-stage .composer-checkout .composer-picker-label { white-space:normal; overflow-wrap:anywhere; max-height:none; }
 .composer-stage .composer-checkout .composer-runtime-menu { max-width:min(360px,calc(100vw - 48px)); }
 /* Stats take the middle of the project row at full width; the row wraps before anything is cut. */
 .composer-checkout .request-stats { flex:1 0 auto; padding:0 8px; text-align:center; color:var(--kanto-text-muted); font-size:11px; line-height:1.6; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.desktop-scheduled-header { display:flex; align-items:center; gap:11px; height:47px; flex:none; padding:0 22px 0 14px; border-bottom:1px solid var(--kanto-border); font-size:13px; }
-.desktop-scheduled-header h1 { flex:1; font-size:13px; font-weight:600; }
-.desktop-scheduled-header .kanto-button { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:29px; padding:5px 11px; border:0; border-radius:8px; background:var(--kanto-text-primary); color:var(--kanto-canvas); font-size:11.7px; white-space:nowrap; }
-.desktop-scheduled-header .kanto-button svg { width:13px; height:13px; }
 .desktop-scheduled-scroll { flex:1; min-height:0; overflow:auto; }
-.desktop-scheduled-inner { width:100%; max-width:860px; margin:0 auto; padding:18px 24px 36px; }
-.desktop-scheduled-list { overflow:hidden; border:1px solid var(--kanto-border); border-radius:11px; background:var(--kanto-panel); }
-.desktop-scheduled-list:empty { display:none; }
-.desktop-scheduled-row { display:grid; grid-template-columns:minmax(0,1fr) auto; grid-template-areas:'open end' 'by end'; align-items:center; column-gap:12px; padding:10px 12px; }
-.desktop-scheduled-row + .desktop-scheduled-row { border-top:1px solid var(--kanto-border); }
-.desktop-scheduled-open { grid-area:open; display:flex; flex-direction:column; gap:2px; min-width:0; text-align:left; border:0; background:transparent; }
-.desktop-scheduled-open:hover > :first-child { text-decoration:underline; text-underline-offset:2px; }
-.desktop-scheduled-meta, .desktop-scheduled-by { color:var(--kanto-text-muted); font-size:11px; overflow-wrap:anywhere; }
-.desktop-scheduled-by { grid-area:by; margin-top:4px; }
-.desktop-scheduled-end { grid-area:end; display:flex; align-items:center; gap:10px; color:var(--kanto-text-secondary); font-size:12px; }
-.desktop-scheduled-end time { font-variant-numeric:tabular-nums; }
-.desktop-scheduled-end input:checked { background:var(--kanto-text-primary); }
-.desktop-scheduled-end input:checked::before { background:var(--kanto-canvas); }
-.desktop-scheduled-empty { margin:40px 0; text-align:center; color:var(--kanto-text-muted); }
-.desktop-scheduled-status { margin-bottom:12px; font-size:12px; color:var(--kanto-text-secondary); }
-.desktop-scheduled-status button { text-decoration:underline; }
-.desktop-schedule-overlay { position:fixed; inset:0; z-index:4500; display:grid; place-items:center; padding:24px; }
-.desktop-schedule-overlay[hidden] { display:none; }
-.desktop-schedule-scrim { position:absolute; inset:0; border:0; background:rgb(0 0 0 / .5); }
-.desktop-schedule-editor { position:relative; display:flex; flex-direction:column; width:min(820px,calc(100vw - 48px)); min-height:min(420px,85dvh); max-height:min(720px,calc(100dvh - 48px)); overflow:hidden; border:1px solid var(--kanto-border); border-radius:14px; background:var(--kanto-panel); color:var(--kanto-text-primary); }
-.desktop-schedule-head { display:flex; align-items:center; gap:12px; flex:none; padding:14px 14px 10px 18px; }
-.desktop-schedule-head h2 { flex:1; min-width:0; margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:15px; font-weight:600; }
-.desktop-schedule-tabs { display:flex; flex:none; gap:2px; padding:0 14px; border-bottom:1px solid var(--kanto-border); }
-.desktop-schedule-tabs button { min-height:34px; padding:0 10px; border:0; border-bottom:2px solid transparent; background:transparent; color:var(--kanto-text-muted); font-size:13px; }
-.desktop-schedule-tabs button[aria-selected=true] { border-bottom-color:var(--kanto-text-primary); color:var(--kanto-text-primary); }
-.desktop-schedule-content { display:flex; flex:1; flex-direction:column; min-height:0; overflow:hidden; }
-.desktop-schedule-body { flex:1; min-height:0; padding:16px 18px; overflow-y:auto; }
-.desktop-schedule-fields { display:grid; gap:16px; }
-.desktop-schedule-fields[hidden], .desktop-schedule-editor [role=tabpanel][hidden] { display:none; }
-.desktop-schedule-fields > label { display:grid; gap:6px; color:var(--kanto-text-secondary); font-size:12px; }
-.desktop-schedule-fields .kanto-field { min-height:34px; margin:0; padding:6px 10px; border-radius:8px; background:transparent; font-size:13px; color:var(--kanto-text-primary); }
-.desktop-schedule-fields textarea { min-height:144px; line-height:1.5; }
-.desktop-schedule-foot { display:flex; flex:none; align-items:center; gap:8px; padding:12px 18px; border-top:1px solid var(--kanto-border); }
-.desktop-schedule-foot .kanto-button { min-height:34px; padding:6px 12px; border-radius:8px; font-size:12px; }
-.desktop-schedule-remove { order:0; }
-.desktop-schedule-run { order:1; }
-.desktop-schedule-cancel { order:2; margin-left:auto; }
-.desktop-schedule-save { order:3; background:var(--kanto-text-primary); color:var(--kanto-canvas); }
-.desktop-schedule-editor :is(button,input,textarea,select):focus-visible { outline:2px solid var(--kanto-text-muted); outline-offset:1px; }
-@media(max-width:900px) { .desktop-scheduled-row { grid-template-columns:minmax(0,1fr); grid-template-areas:'open' 'by' 'end'; } .desktop-scheduled-end { margin-top:8px; } }
+.desktop-scheduled-inner { width:100%; max-width:1240px; margin:0 auto; padding:24px 32px 40px; }
 /* Desktop calibration is local: saved UI scale and phone hit targets are unchanged. */
 .desktop-sidebar-tool svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; }
 .responsive-web-shell[data-phone="false"], .desktop-sidebar-motion:not([data-compact="true"]) + .kanto-main-pane { --kanto-canvas:var(--kanto-desktop-canvas); }
-.kanto-main-pane .composer-stage { width:min(var(--desktop-chat-width,756px),calc(100% - 36px)); }
-.responsive-web-shell[data-phone="false"] .responsive-transcript .chat-message-column { width:min(var(--desktop-chat-width,756px),calc(100% - 36px)); }
+.kanto-main-pane .composer-stage { width:min(var(--desktop-chat-width,840px),calc(100% - 40px)); }
+.responsive-web-shell[data-phone="false"] .responsive-transcript .chat-message-column { width:min(var(--desktop-chat-width,840px),calc(100% - 40px)); }
 .kanto-main-pane .composer-surface { border-radius:23.4px; min-height:83px; padding:11px 13px 8px; }
 .kanto-main-pane .composer-text-input { font-size:14.4px; line-height:21.6px; }
 .kanto-main-pane .composer-toolbar { font-size:10.8px; min-height:32px; margin-top:7px; }
 .kanto-main-pane .composer-text-input { min-height:27px; }
 .kanto-main-pane .composer-add { width:32px; height:32px; }
 .kanto-main-pane .composer-files-slot { width:32px; }
-.kanto-main-pane .composer-access-trigger { min-height:29px; font-size:10.8px; }
-.kanto-main-pane .runtime-summary-agent { flex-shrink:0; max-width:none; }
-.kanto-main-pane .composer-toolbar[data-stacked=true] { grid-template-columns:32px minmax(0,1fr) auto; }
-.kanto-main-pane .composer-intro h1 { font-size:24.3px; }
-.kanto-main-pane .composer-intro p { font-size:11.7px; }
+.kanto-main-pane .runtime-split > .runtime-agent { flex-shrink:0; max-width:none; }
+.kanto-main-pane .composer-greeting h1 { font-size:24.3px; }
 .kanto-main-pane .composer-checkout { min-height:27px; font-size:10.8px; }
 .kanto-main-pane .composer-checkout .composer-picker-project, .kanto-main-pane .composer-checkout .composer-picker-worktree { font-size:11.7px; }
-.kanto-main-pane .runtime-summary { font-size:10.8px; }
-.kanto-main-pane .runtime-control-menu { border-radius:14.4px; padding:3.6px; }
-.kanto-main-pane .runtime-category { min-height:28.8px; padding:5.4px 7.2px; gap:7.2px; border-radius:8.1px; font-size:11.7px; line-height:18px; }
-.kanto-main-pane .runtime-category .composer-picker-label { font-size:10.8px; }
+.kanto-main-pane .runtime-trigger { font-size:10.8px; }
 .kanto-main-pane .composer-send { width:32px; height:32px; }
 /* The narrow native window's header row. */
 .kanto-main-pane .kanto-top-bar { height:47px; min-height:47px; gap:7px; padding:0 11px; background:var(--kanto-content); }
@@ -100,8 +51,15 @@
 .kanto-main-pane .kanto-top-bar svg { width:14.4px; height:14.4px; }
 /* The wide window: the chrome title row and sidebar around one inset content panel. */
 .desktop-window { display:contents; }
-.kanto-app[data-phone=false] :is(.desktop-window[data-compact=false], .responsive-web-shell > .mobile-shell > .mobile-composer-stage) { display:grid; flex:1; grid-template-columns:auto minmax(0,1fr); grid-template-rows:40px minmax(0,1fr); min-width:0; height:100%; background:var(--chrome); }
+.kanto-app[data-phone=false] :is(.desktop-window[data-compact=false], .responsive-web-shell > .mobile-shell > .mobile-composer-stage) { display:grid; flex:1; grid-template-columns:auto minmax(0,1fr); grid-template-rows:47px minmax(0,1fr); min-width:0; height:100%; background:var(--chrome); }
 .kanto-app[data-phone=false] .desktop-sidebar-motion, .kanto-app[data-phone=false] .desktop-sidebar-motion > aside { transition-duration:340ms; transition-timing-function:cubic-bezier(.22,1,.36,1); }
 .kanto-app[data-phone=false] .desktop-navigation { border-right:0; background:var(--chrome); }
-.kanto-app[data-phone=false] .kanto-main-pane { margin:0 8px 8px 0; border:1px solid var(--line); border-radius:var(--radius-panel); background:var(--bg); transition:margin-left 340ms cubic-bezier(.22,1,.36,1); }
+.kanto-app[data-phone=false] .kanto-main-pane { margin:0 8px 8px 0; border:1px solid var(--panel-edge); border-radius:var(--radius-panel); background:var(--bg); transition:margin-left 340ms cubic-bezier(.22,1,.36,1); }
 .kanto-app[data-phone=false] .desktop-sidebar-motion[data-collapsed=true] + .kanto-main-pane { margin-left:8px; }
+
+/* Which pane has the keyboard, once the keyboard is what moved it there (mock
+   LeaderMenu). Isolated so the editor's layers can't paint over the line. */
+.kanto-app[data-phone=false][data-focus-rings=on] [data-focus-region]:not(.kanto-browser-address, textarea):focus-within { outline:1px solid var(--kanto-accent); outline-offset:-1px; isolation:isolate; }
+/* The composer's pane is its text box; the ring goes on the card around it. */
+.kanto-app[data-phone=false][data-focus-rings=on] .request-composer:has(textarea[data-focus-region]:focus) { outline:1px solid var(--kanto-accent); outline-offset:-1px; }
+

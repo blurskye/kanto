@@ -2,7 +2,7 @@
 //! Uses the supplied runtime's real admission, owner and tool scopes; it does
 //! not launch an engine, publish observations or settle the accepted attempt.
 
-use super::{Lease, PluginEngine, ToolLease};
+use super::{Lease, ToolLease};
 use crate::{
     identity::caller::AuthenticatedCaller,
     resources::RuntimeResources,
@@ -80,7 +80,6 @@ impl RegisteredMcp {
                 &accepted.run_id,
                 &request,
                 owner,
-                PluginEngine::ProviderSession,
                 "native-http-fixture",
             )
             .await?;

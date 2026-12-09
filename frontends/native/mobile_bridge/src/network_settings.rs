@@ -1,10 +1,13 @@
 //! Revisioned proxy configuration for the selected machine.
 use crate::machines::{self, describe};
 use kanto_client::{
-    mcp_settings::McpSettingsConnection, network_settings::NetworkSettingsConnection,
-    providers::ProviderAccountsConnection,
+    connection::ClientError, connectors::ConnectorConnection, mcp_settings::McpSettingsConnection,
+    network_settings::NetworkSettingsConnection, providers::ProviderAccountsConnection,
 };
-use kanto_contracts::network_settings::SaveNetworkSettingsRequest;
+use kanto_contracts::{
+    connectors::ConnectorStatus,
+    network_settings::{NetworkScope, SaveNetworkSettingsRequest},
+};
 
 pub(crate) async fn load(machine_id: String) -> Result<String, String> {
     let connection = machines::connection(&machine_id)?;
@@ -58,6 +61,16 @@ pub(crate) async fn targets(machine_id: String) -> Result<String, String> {
             break;
         }
     }
+    for connector in connection.connectors().await.map_err(describe)? {
+        if connector.status != ConnectorStatus::Retired {
+            let draft = connector.definition.draft;
+            targets.push(serde_json::json!({
+                "scope": NetworkScope::Connector(connector.definition.id),
+                "label": format!("{} · {}", draft.service.label(), draft.label),
+                "unavailable": serde_json::Value::Null,
+            }));
+        }
+    }
     serde_json::to_string(&targets).map_err(|e| e.to_string())
 }
 
@@ -77,7 +90,10 @@ pub(crate) async fn save(machine_id: String, request: String) -> Result<String, 
     let view = connection
         .save_network_settings(request)
         .await
-        .map_err(describe)?;
+        .map_err(|error| match error {
+            ClientError::Conflict => "network_settings_conflict".into(),
+            other => describe(other),
+        })?;
     serde_json::to_string(&view).map_err(|e| e.to_string())
 }
 

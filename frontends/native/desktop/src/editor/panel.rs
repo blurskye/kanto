@@ -1,20 +1,25 @@
 //! The editor's bottom panel: the Problems list and the Terminal, shown or hidden with Ctrl+J. Its top
 //! edge drags to change its height, and the terminal's grid follows that height.
 
-use super::EditorTab;
+use super::{status::STATUS_HEIGHT, EditorTab};
 use crate::{
     icons,
     theme::{px, Theme},
 };
 use gpui::{
-    div, prelude::*, AnyElement, ClickEvent, Context, CursorStyle, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent,
+    canvas, div, prelude::*, AnyElement, Bounds, ClickEvent, Context, CursorStyle, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Window,
 };
+
+use std::{cell::Cell, rc::Rc};
 
 /// The panel's height when it first opens, and the range its edge may drag it to.
 pub const DEFAULT_HEIGHT: f32 = 240.;
 const MIN_HEIGHT: f32 = 120.;
 const MAX_HEIGHT: f32 = 600.;
+const EDGE_HEIGHT: f32 = 4.;
+const HEADER_HEIGHT: f32 = 28.;
+const MIN_CODE_HEIGHT: f32 = 48.;
 
 /// Which tab of the panel is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,22 +34,71 @@ pub struct Panel {
     pub tab: PanelTab,
     /// The height in pixels.
     pub height: f32,
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub available_height: Rc<Cell<Pixels>>,
     /// A drag of the top edge: the mouse y and the height when it began.
     pub drag: Option<(f32, f32)>,
 }
 
+fn controls_height() -> Pixels {
+    px(EDGE_HEIGHT) + px(HEADER_HEIGHT) + gpui::px(1.)
+}
+
+impl Panel {
+    pub(super) fn controls_fit(&self) -> bool {
+        self.available_height.get() >= controls_height()
+    }
+
+    pub(super) fn visible_height(&self) -> Option<Pixels> {
+        if !self.open || !self.controls_fit() {
+            return None;
+        }
+        // Give up the body before taking space from code or clipping the controls.
+        let available = self.available_height.get();
+        let cap = (available * 0.6).min(available - px(MIN_CODE_HEIGHT));
+        Some(px(self.height).min(cap.max(controls_height())))
+    }
+}
+
 impl EditorTab {
     /// Shows the panel when it is hidden, and hides it when it is shown.
-    pub(super) fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.open && self.panel.tab == PanelTab::Terminal {
+            self.restore_terminal_focus(window, cx);
+        }
         self.panel.open = !self.panel.open;
         cx.notify();
     }
 
+    /// The terminal under the code, or hides it when it shows (leader then J).
+    pub(super) fn toggle_terminal_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.open && self.panel.tab == PanelTab::Terminal {
+            self.toggle_panel(window, cx);
+        } else {
+            self.show_panel(PanelTab::Terminal, window, cx);
+            self.terminal.read(cx).focus(window);
+        }
+    }
+
     /// Shows the panel on `tab`.
-    pub(super) fn show_panel(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+    pub(super) fn show_panel(
+        &mut self,
+        tab: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panel.open && self.panel.tab == PanelTab::Terminal && tab != PanelTab::Terminal {
+            self.restore_terminal_focus(window, cx);
+        }
         self.panel.open = true;
         self.panel.tab = tab;
         cx.notify();
+    }
+
+    fn restore_terminal_focus(&self, window: &mut Window, cx: &Context<Self>) {
+        if self.terminal.read(cx).is_focused(window) {
+            self.focus(window);
+        }
     }
 
     /// Stops the terminal. The window calls this when the editor's tab closes, so no shell with full
@@ -54,7 +108,11 @@ impl EditorTab {
     }
 
     pub(super) fn start_panel_drag(&mut self, event: &MouseDownEvent) {
-        self.panel.drag = Some((f32::from(event.position.y), self.panel.height));
+        let scale = crate::settings::prefs::scale_factor();
+        let height = self.panel.bounds.get().map_or(self.panel.height, |bounds| {
+            f32::from(bounds.size.height) / scale
+        });
+        self.panel.drag = Some((f32::from(event.position.y), height));
     }
 
     /// Moves the panel's top edge with the mouse. Returns whether a panel drag is in progress.
@@ -63,7 +121,7 @@ impl EditorTab {
             return false;
         };
         // The panel grows as its top edge moves up.
-        let moved = f32::from(event.position.y) - start;
+        let moved = (f32::from(event.position.y) - start) / crate::settings::prefs::scale_factor();
         self.panel.height = (height - moved).clamp(MIN_HEIGHT, MAX_HEIGHT);
         cx.notify();
         true
@@ -73,9 +131,43 @@ impl EditorTab {
         self.panel.drag = None;
     }
 
+    /// Measure what's left for code and the panel after the tabs, notice and status bar.
+    pub(super) fn measure_panel_space(&self, cx: &Context<Self>) -> impl IntoElement {
+        let available = self.panel.available_height.clone();
+        let editor = cx.entity().downgrade();
+        let open = self.panel.open;
+        canvas(
+            move |bounds, window, _| {
+                let height = (bounds.size.height - px(STATUS_HEIGHT)).max(px(0.));
+                let previous = available.replace(height);
+                let controls_moved = (previous < controls_height()) != (height < controls_height());
+                if (open && previous != height) || controls_moved {
+                    let editor = editor.clone();
+                    window.on_next_frame(move |window, cx| {
+                        let _ = editor.update(cx, |tab, cx| {
+                            if tab.panel.open && !tab.panel.controls_fit() {
+                                tab.restore_terminal_focus(window, cx);
+                                tab.end_panel_drag();
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+
     /// The panel under the code: its top edge, its two tabs, a close control, and the shown tab.
-    pub(super) fn panel_view(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem_count = self.problems().len();
+    pub(super) fn panel_view(
+        &self,
+        height: Pixels,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let problem_count = self.problem_count();
         let problems_label = if problem_count == 0 {
             "PROBLEMS".to_owned()
         } else {
@@ -85,7 +177,7 @@ impl EditorTab {
             .id("editor-panel-resize")
             .flex_none()
             .w_full()
-            .h(px(4.))
+            .h(px(EDGE_HEIGHT))
             .cursor(CursorStyle::ResizeUpDown)
             .hover(move |style| style.bg(theme.line))
             .on_mouse_down(
@@ -104,11 +196,11 @@ impl EditorTab {
             .rounded(px(4.))
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_panel(cx)))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_panel(window, cx)))
             .child(icons::icon(icons::CLOSE, px(12.), theme.secondary));
         let header = div()
             .flex_none()
-            .h(px(28.))
+            .h(px(HEADER_HEIGHT))
             .flex()
             .flex_row()
             .items_center()
@@ -124,22 +216,41 @@ impl EditorTab {
             .child(close);
         let body: AnyElement = match self.panel.tab {
             PanelTab::Problems => self.problems_view(theme, cx),
-            PanelTab::Terminal => div()
-                .size_full()
-                .child(self.terminal.clone())
-                .into_any_element(),
+            PanelTab::Terminal => {
+                let (holds, entry) = (self.terminal.downgrade(), self.terminal.downgrade());
+                crate::panes::view_region(
+                    move |window, cx| {
+                        holds
+                            .upgrade()
+                            .is_some_and(|terminal| terminal.read(cx).is_focused(window))
+                    },
+                    move |window, cx| {
+                        if let Some(terminal) = entry.upgrade() {
+                            terminal.read(cx).focus(window);
+                        }
+                    },
+                    crate::panes::Kind::Plain,
+                    theme.accent,
+                    div().size_full().child(self.terminal.clone()),
+                )
+                .into_any_element()
+            }
         };
         div()
-            .flex_none()
-            .h(px(self.panel.height))
+            .relative()
+            .flex_shrink()
+            .min_h_0()
+            .h(height)
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(theme.bg)
             .border_t_1()
             .border_color(theme.line)
+            .child(crate::dropdown::measure(self.panel.bounds.clone()))
             .child(edge)
             .child(header)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
     }
 
     /// One tab label of the panel. The shown tab has an underline.
@@ -167,7 +278,9 @@ impl EditorTab {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| this.show_panel(tab, cx)),
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    this.show_panel(tab, window, cx)
+                }),
             )
             .child(label)
             .into_any_element()

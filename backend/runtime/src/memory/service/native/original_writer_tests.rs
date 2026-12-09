@@ -6,25 +6,26 @@ use crate::{
         admission::original_authority::tests::{fixture, Fixture},
         lifecycle,
     },
-    storage::db::queries::{
-        conversations, runs::original_authority, settings_context_memory as settings,
+    storage::db::{
+        queries::{conversations, runs::original_authority, settings_context_memory as settings},
+        test_support as db_fixture,
     },
 };
 use kanto_contracts::{
     memory::MemorySettingsSnapshot,
-    memory::{operations::*, MemoryMode},
+    memory::{operations::*, MemoryLayers},
 };
 use std::{sync::atomic::Ordering, time::Duration};
 const EXACT: &str = "original 雪 e\u{301} 日本語 ▎\r\nline\rfinal\n";
 
 async fn enabled(f: &Fixture) -> MemorySettingsSnapshot {
-    enabled_mode(f, MemoryMode::Direct).await
+    enabled_mode(f, MemoryLayers::LEARNER).await
 }
-async fn enabled_mode(f: &Fixture, mode: MemoryMode) -> MemorySettingsSnapshot {
+async fn enabled_mode(f: &Fixture, mode: MemoryLayers) -> MemorySettingsSnapshot {
     let mut value = settings::settings(&f.resources.store.database, "owner")
         .await
         .unwrap();
-    value.settings.mode = mode;
+    value.settings.layers = mode;
     value.settings.embedding_descriptor = None;
     let intent = MemoryOperationIntent::Settings(SaveMemorySettings {
         operation_id: "native-memory-original-enable".into(),
@@ -62,7 +63,7 @@ async fn running(f: &Fixture, label: &str) -> (String, crate::runs::context::Adm
             .1;
     (accepted.run_id, request)
 }
-fn capture(chat: i64) -> kanto_contracts::conversations::sessions::StoredMessage {
+fn capture(chat: i64) -> crate::conversations::StoredMessage {
     crate::conversations::inspection::capture_message(
         chat,
         "Original memory source/version evidence",
@@ -76,7 +77,7 @@ fn capture(chat: i64) -> kanto_contracts::conversations::sessions::StoredMessage
 #[tokio::test]
 async fn admitted_file_tools_save_update_forget_and_refuse_bad_matches() {
     let f = fixture().await;
-    let policy = enabled_mode(&f, MemoryMode::File).await;
+    let policy = enabled_mode(&f, MemoryLayers::FOLDER).await;
     let (run, request) = running(&f, "file-memory").await;
     let path = crate::memory::file::path(&f.resources.data_dir, "owner").unwrap();
     for (arguments, expected) in [
@@ -167,20 +168,16 @@ async fn admitted_file_tools_save_update_forget_and_refuse_bad_matches() {
 async fn memory_writer_rejects_a_tool_policy_changed_while_waiting() {
     let f = fixture().await;
     let policy = enabled(&f).await;
-    let (run, request) = running(&f, "memory-policy-wait").await;
-    let mut writer = f
-        .resources
-        .store
-        .database
-        .write_transaction()
-        .await
-        .unwrap();
+    let (run, mut request) = running(&f, "memory-policy-wait").await;
+    request.memory_worker = true;
+    let database = &f.resources.store.database;
+    let mut writer = db_fixture::hold_writer(database).await;
     let resources = f.resources.clone();
     let chat = request.chat_id;
     let task = tokio::spawn(async move {
         service::execute_for_run(&resources.store.database, &resources.data_dir, &resources.credential_store, &resources.credentials, &resources.handles.lifecycle, &request, &run, "policy-wait", &serde_json::json!({"operation":"save","scope":"session","title":"blocked","folder":"","kind":"decision","content":"must not save"}), Some(&policy)).await
     });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    db_fixture::wait_for_writer(database).await;
     let current = crate::storage::db::queries::tool_policy_settings::load(&mut writer, "owner")
         .await
         .unwrap();
@@ -189,9 +186,8 @@ async fn memory_writer_rejects_a_tool_policy_changed_while_waiting() {
         .rules
         .push(kanto_contracts::tools::policy::ToolRule {
             tool: "memory".into(),
-            enabled: false,
-            granted: false,
-            rule: kanto_contracts::tools::policy::RuleChoice::Block,
+            approval: kanto_contracts::tools::policy::ToolApproval::Off,
+            previous_approval: None,
             projects: None,
             paths: None,
             programs: None,
@@ -208,7 +204,10 @@ async fn memory_writer_rejects_a_tool_policy_changed_while_waiting() {
     .await
     .unwrap();
     writer.commit().await.unwrap();
-    assert!(task.await.unwrap().is_err());
+    assert_eq!(
+        task.await.unwrap().unwrap_err().to_string(),
+        "Tool permissions changed before memory write."
+    );
     assert!(
         settings::inspect(&f.resources.store.database, "owner", chat, "", None, 100)
             .await
@@ -229,7 +228,8 @@ async fn actual_native_memory_tool_and_provenance_use_original_run_writer_and_ex
     let f = fixture().await;
     f.positive().await;
     let policy = enabled(&f).await;
-    let (run, request) = running(&f, "memory-original-native").await;
+    let (run, mut request) = running(&f, "memory-original-native").await;
+    request.memory_worker = true;
     let database = &f.resources.store.database;
     let arguments = serde_json::json!({"operation":"save", "scope":"session", "title":"original 雪", "folder":"", "kind":"decision", "content":EXACT});
     let result = service::execute_for_run(
@@ -291,7 +291,8 @@ async fn provenance_writer_wait_rechecks_original_session_and_fresh_login_cannot
     let f = fixture().await;
     f.positive().await;
     let policy = enabled(&f).await;
-    let (run, request) = running(&f, "memory-original-proof-wait").await;
+    let (run, mut request) = running(&f, "memory-original-proof-wait").await;
+    request.memory_worker = true;
     let database = f.resources.store.database.clone();
     let captured = capture(request.chat_id);
     settings::record_profile_for_run(
@@ -307,16 +308,13 @@ async fn provenance_writer_wait_rechecks_original_session_and_fresh_login_cannot
     let before = conversations::load_chat(&database, request.chat_id)
         .await
         .unwrap();
-    let mut writer = database.write_transaction().await.unwrap();
+    let mut writer = db_fixture::hold_writer(&database).await;
     let db = database.clone();
     let lifecycle = f.resources.handles.lifecycle.clone();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
     let original = tokio::spawn(async move {
-        let _ = entered.send(());
         settings::record_profile_for_run(&db, "owner", &captured, &policy, &run, &lifecycle).await
     });
-    waiting.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    db_fixture::wait_for_writer(&database).await;
     original_authority::fixture_revoke_session_in(&mut writer, &f.token).await;
     writer.commit().await.unwrap();
     let fresh = f.fresh().await;
@@ -342,7 +340,8 @@ async fn cancelled_original_run_or_replacement_policy_cannot_publish_memory_prov
     let f = fixture().await;
     f.positive().await;
     let policy = enabled(&f).await;
-    let (run, request) = running(&f, "memory-original-cancelled").await;
+    let (run, mut request) = running(&f, "memory-original-cancelled").await;
+    request.memory_worker = true;
     let database = &f.resources.store.database;
     let captured = capture(request.chat_id);
     settings::record_profile_for_run(
@@ -359,7 +358,7 @@ async fn cancelled_original_run_or_replacement_policy_cannot_publish_memory_prov
         .await
         .unwrap();
     let mut replacement = policy.clone();
-    replacement.settings.context_budget_tokens += 1;
+    replacement.settings.layers.file = !replacement.settings.layers.file;
     assert!(settings::record_profile_for_run(
         database,
         "owner",

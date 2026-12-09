@@ -73,6 +73,7 @@ pub(super) async fn admit(
             generation_ms: None,
             tokens: Tokens::default(),
             costs: vec![],
+            cost_parts: None,
             failover_reason: None,
         },
     };
@@ -83,10 +84,11 @@ pub(super) async fn settle(
     tx: &mut Transaction<'_>,
     principal: &str,
     view: &MediaOperationView,
+    provider_state: MediaState,
 ) -> anyhow::Result<()> {
-    let outcome = match view.state {
+    let outcome = match provider_state {
         MediaState::Completed => Outcome::Succeeded,
-        MediaState::Failed => Outcome::Failed,
+        MediaState::Failed | MediaState::FailedBeforeDispatch => Outcome::Failed,
         MediaState::CancelledBeforeDispatch => Outcome::Cancelled,
         MediaState::OutcomeUnknown => Outcome::Unknown,
         _ => return Ok(()),

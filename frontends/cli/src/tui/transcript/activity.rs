@@ -1,13 +1,12 @@
 //! One activity fold per turn. Individual tool/thought views still apply inside it.
 use super::*;
 use kanto_contracts::tools::ToolPresentationKind;
+use kanto_frontend_shared::conversations::activity::{self, Step};
 
 pub(super) struct ActivityFold {
     start: usize,
     end: usize,
-    steps: usize,
-    live: bool,
-    duration_ms: u64,
+    fold: activity::Fold,
 }
 
 impl ActivityFold {
@@ -34,7 +33,7 @@ impl ActivityFold {
             return true;
         }
         match block.kind {
-            Kind::Reasoning => self.live && block.streaming && t.reasoning_shown(block),
+            Kind::Reasoning => self.fold.live && block.streaming && t.reasoning_shown(block),
             Kind::Tool => {
                 matches!(
                     block.fold,
@@ -42,14 +41,14 @@ impl ActivityFold {
                 ) || block
                     .tool
                     .as_ref()
-                    .is_some_and(|tool| pinned_tool(tool, self.live))
+                    .is_some_and(|tool| pinned_tool(tool, self.fold.live))
             }
             _ => true,
         }
     }
 
     pub(super) fn live(&self) -> bool {
-        self.live
+        self.fold.live
     }
 
     fn current_step(&self, t: &Transcript) -> String {
@@ -100,22 +99,15 @@ impl ActivityFold {
     }
 
     pub(super) fn row(&self, t: &Transcript, spinner: &str) -> SourceLine {
-        let steps = if self.steps == 1 {
-            "1 step".into()
-        } else {
-            format!("{} steps", self.steps)
-        };
         let marker = if self.open(t) { "▾" } else { "▸" };
-        let label = if self.live {
+        let label = if self.fold.live {
             if let Some(retry) = &t.retry_activity {
                 format!("↻ {retry}")
             } else {
                 format!("{spinner} {}", self.current_step(t))
             }
-        } else if self.duration_ms > 0 {
-            format!("Worked for {} · {steps}", duration(self.duration_ms))
         } else {
-            format!("Worked · {steps}")
+            activity::fold_summary(&self.fold)
         };
         let id = self.target(t);
         let color = if t.focused_activity == Some(id) {
@@ -148,76 +140,58 @@ pub(super) fn pinned_tool(tool: &ToolDisplay, live: bool) -> bool {
         || (!live && tool.state == ToolState::Running)
 }
 
-fn duration(ms: u64) -> String {
-    let seconds = (ms.saturating_add(500) / 1_000).max(1);
-    match seconds {
-        1..=59 => format!("{seconds}s"),
-        60..=3599 if seconds % 60 == 0 => format!("{}m", seconds / 60),
-        60..=3599 => format!("{}m {}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {}m", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
 impl Transcript {
     pub(super) fn activity_folds(&self, running: bool) -> impl Iterator<Item = ActivityFold> + '_ {
         let mut start = 0;
         std::iter::from_fn(move || {
             while start < self.blocks.len() {
                 let mut run = None;
-                let mut next = start;
-                let mut first = None;
-                let mut last = start;
-                let mut steps = 0;
-                let mut tools = 0;
-                let mut duration_ms = 0u64;
-                for (i, block) in self.blocks.iter().enumerate().skip(start) {
-                    next = i + 1;
+                let mut end = start;
+                while let Some(block) = self.blocks.get(end) {
                     if matches!(block.kind, Kind::User | Kind::Error) {
                         break;
                     }
                     if let Some(id) = block.run_id.as_deref() {
                         if run.is_some_and(|old| old != id) {
-                            next = i;
                             break;
                         }
                         run = Some(id);
                     }
-                    if !matches!(block.kind, Kind::Reasoning | Kind::Tool) {
-                        continue;
-                    }
-                    first.get_or_insert(i);
-                    last = i;
-                    if let Some(tool) = &block.tool {
-                        if tool.name != "exec" {
-                            tools += 1;
-                            steps += 1;
-                            duration_ms =
-                                duration_ms.saturating_add(tool.duration_ms().unwrap_or(0));
-                        }
-                    } else if !block.source().trim().is_empty() {
-                        steps += 1;
-                        duration_ms = duration_ms.saturating_add(
-                            block
-                                .thought_duration
-                                .map_or(0, |d| d.as_millis().try_into().unwrap_or(u64::MAX)),
-                        );
-                    }
+                    end += 1;
                 }
-                start = next;
+                let turn_start = start;
+                let boundary = self
+                    .blocks
+                    .get(end)
+                    .is_some_and(|block| matches!(block.kind, Kind::User | Kind::Error));
+                start = end + boundary as usize;
                 let live = running
-                    && next == self.blocks.len()
-                    && !matches!(self.blocks[next - 1].kind, Kind::User | Kind::Error)
+                    && end == self.blocks.len()
                     && run.is_some_and(|id| {
                         self.run.as_ref().is_some_and(|ticket| ticket.run_id == id)
                     });
-                if let Some(start) = first.filter(|_| tools > 0 || live) {
-                    return Some(ActivityFold {
-                        start,
-                        end: last + 1,
-                        steps,
-                        live,
-                        duration_ms,
-                    });
+                let rows = self.blocks[turn_start..end].iter().map(|block| {
+                    if let Some(tool) = &block.tool {
+                        Step::Tool {
+                            id: &tool.call_id,
+                            script: tool.name == "exec",
+                            calls: 1,
+                            tool_ms: tool.duration_ms(),
+                        }
+                    } else if block.kind == Kind::Reasoning {
+                        Step::Thinking(!block.source().trim().is_empty())
+                    } else {
+                        Step::Other
+                    }
+                });
+                if let Some(fold) = activity::turn_fold(rows, live) {
+                    if !fold.members.is_empty() {
+                        return Some(ActivityFold {
+                            start: turn_start + fold.members.start,
+                            end: turn_start + fold.members.end,
+                            fold,
+                        });
+                    }
                 }
             }
             None

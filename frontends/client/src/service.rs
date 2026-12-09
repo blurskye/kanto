@@ -10,11 +10,11 @@ use std::future::Future;
 use std::time::Duration;
 
 /// Request/response framing ceiling shared by every frontend transport.
-pub const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+pub const MAX_RESPONSE: usize = kanto_contracts::MAX_JSON_RESPONSE_BYTES;
 /// Ordinary calls must finish, body included, within this time.
 pub const UNARY_DEADLINE: Duration = Duration::from_secs(15);
-pub trait Body {
-    fn chunk(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>, ClientError>>;
+pub trait Body<Chunk = Vec<u8>> {
+    fn chunk(&mut self) -> impl Future<Output = Result<Option<Chunk>, ClientError>>;
 }
 /// How long one request may take. A unary call must finish, body included,
 /// within its deadline. An event stream is bounded only until its response
@@ -27,6 +27,20 @@ pub enum Deadline {
 }
 pub trait Transport {
     type Body: Body;
+
+    /// The principal captured with the credential, not a label from a feature reply.
+    fn expected_principal(&self) -> Option<&str> {
+        None
+    }
+
+    /// Bind an existing credential when the transport has no captured principal yet.
+    fn bind_principal(&self) -> impl Future<Output = Result<Self, ClientError>>
+    where
+        Self: Sized,
+    {
+        async { Err(ClientError::StaleContext) }
+    }
+
     fn post(
         &self,
         path: &str,
@@ -139,12 +153,16 @@ impl<T: Transport> RuntimeConnection for ServiceConnection<T> {
     async fn background_jobs(
         &self,
         chat_id: i64,
+        before: Option<&str>,
     ) -> Result<Vec<kanto_contracts::tools::project::BackgroundJob>, ClientError> {
-        if chat_id <= 0 {
+        if chat_id <= 0 || before.is_some_and(|id| id.is_empty() || id.len() > 128) {
             return Err(ClientError::InvalidRequest);
         }
         let jobs: Vec<kanto_contracts::tools::project::BackgroundJob> = self
-            .json("/api/conversations/jobs", json!({"chat_id":chat_id}))
+            .json(
+                "/api/conversations/jobs",
+                json!({"chat_id":chat_id,"before":before}),
+            )
             .await?;
         if jobs.iter().any(|job| job.chat_id != chat_id) {
             return Err(ClientError::InvalidResponse);
@@ -180,7 +198,8 @@ impl<T: Transport> RuntimeConnection for ServiceConnection<T> {
         let tree: kanto_contracts::runs::workers::WorkerTree = self
             .json("/api/agent/workers", json!({"chat_id":chat_id}))
             .await?;
-        if tree.workers.len() > 256
+        if tree.root_chat_id.is_some_and(|id| id <= 0)
+            || tree.workers.len() > 256
             || tree
                 .workers
                 .iter()
@@ -195,7 +214,12 @@ impl<T: Transport> RuntimeConnection for ServiceConnection<T> {
         let run: Option<AgentRunInspection> = self
             .json("/api/agent/run/inspect", json!({"run_id":run_id}))
             .await?;
-        if run.as_ref().is_some_and(|run| run.run_id != run_id) {
+        if run.as_ref().is_some_and(|run| {
+            run.run_id != run_id
+                || run
+                    .settled_through
+                    .is_some_and(|id| id <= 0 || run.status.is_active())
+        }) {
             return Err(ClientError::InvalidResponse);
         }
         Ok(run)
@@ -215,13 +239,7 @@ impl<T: Transport> RuntimeConnection for ServiceConnection<T> {
                 ClientError::Rejected(404) => ClientError::Incompatible,
                 other => other,
             })?;
-        if snapshot.run_id != run_id
-            || snapshot.chat_id <= 0
-            || snapshot.snapshot_sequence < 0
-            || snapshot.transcript_message_id < 0
-            || snapshot.replay_after < 0
-            || snapshot.replay_after > snapshot.snapshot_sequence
-        {
+        if snapshot.run_id != run_id || !snapshot.has_valid_bounds() {
             return Err(ClientError::InvalidResponse);
         }
         Ok(snapshot)
@@ -252,20 +270,20 @@ impl<T: Transport> RuntimeConnection for ServiceConnection<T> {
                     ClientError::Rejected(404) => ClientError::Incompatible,
                     other => other,
                 })?,
+            after_sequence,
         ))
     }
 }
+
 fn valid_run_id(id: &str) -> Result<(), ClientError> {
-    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
-        Err(ClientError::InvalidRequest)
-    } else {
-        Ok(())
-    }
+    kanto_contracts::runs::valid_run_id(id)
+        .then_some(())
+        .ok_or(ClientError::InvalidRequest)
 }
 /// Shared wire contract: map an HTTP-shaped response into a typed client error
 /// before any operation decodes its body. The in-process SSR bridge and real
 /// HTTP transports both use this so authorization/conflict semantics agree.
-pub fn check_response(
+fn check_response(
     status: u16,
     content_type: Option<&str>,
     streaming: bool,
@@ -280,28 +298,31 @@ pub fn check_response(
         405 | 426 => return Err(ClientError::Incompatible),
         status => return Err(ClientError::Rejected(status)),
     }
-    let expected = if streaming {
-        "application/stream+json"
+    // A 204 reply has no body, so it has no type to check.
+    if status == 204 && !streaming {
+        return Ok(());
+    }
+    let valid_type = if streaming {
+        content_type.is_some_and(kanto_contracts::daemon::observation::is_json_stream)
     } else {
-        "application/json"
+        content_type
+            .and_then(|v| v.split(';').next())
+            .map(str::trim)
+            == Some("application/json")
     };
-    if content_type
-        .and_then(|v| v.split(';').next())
-        .map(str::trim)
-        != Some(expected)
-    {
+    if !valid_type {
         return Err(ClientError::InvalidResponse);
     }
     Ok(())
 }
 
-/// The most of a refused request's body that is read for its message. A runtime's refusal is one
-/// sentence, so a larger body is not what it sent.
+/// The most of a refusal body retained for parsing its message. A transport
+/// may deliver a larger final chunk.
 const REFUSAL_LIMIT: usize = 8 * 1024;
 
-/// Checks a response head. A refused input (400 or 422) takes the sentence its body names, so the
-/// caller can show it. Only those statuses read the body.
-pub async fn check_response_body<B: Body>(
+/// Checks a response head. An input refusal (400 or 422) or size limit (413)
+/// can carry a short runtime message the caller can show.
+pub async fn check_response_body<C: AsRef<[u8]>, B: Body<C>>(
     status: u16,
     content_type: Option<&str>,
     streaming: bool,
@@ -309,27 +330,46 @@ pub async fn check_response_body<B: Body>(
 ) -> Result<(), ClientError> {
     match check_response(status, content_type, streaming) {
         Err(ClientError::InvalidRequest) => Err(refusal(status, body).await),
+        Err(ClientError::Rejected(413)) => match refusal(status, body).await {
+            ClientError::InvalidRequest => Err(ClientError::Rejected(413)),
+            error => Err(error),
+        },
         checked => checked,
     }
 }
 
 /// The error for a refused input: the sentence the runtime wrote for it, when its body has one.
 pub fn refusal_from_bytes(status: u16, body: &[u8]) -> ClientError {
+    if body.len() > REFUSAL_LIMIT {
+        return ClientError::InvalidRequest;
+    }
+    use kanto_contracts::runs::submissions::ComposerRefusal;
+    if status == 422 {
+        if let Ok(ComposerRefusal::ProviderSignInRequired(refusal)) = serde_json::from_slice(body) {
+            return ClientError::ProviderSignInRequired(refusal);
+        }
+    }
     match refusal_message(body) {
         Some(message) => ClientError::Refused { status, message },
         None => ClientError::InvalidRequest,
     }
 }
 
-async fn refusal<B: Body>(status: u16, body: &mut B) -> ClientError {
+async fn refusal<C: AsRef<[u8]>, B: Body<C>>(status: u16, body: &mut B) -> ClientError {
     let mut bytes = Vec::new();
-    while bytes.len() < REFUSAL_LIMIT {
+    loop {
         match body.chunk().await {
-            Ok(Some(chunk)) => bytes.extend(chunk),
-            Ok(None) | Err(_) => break,
+            Ok(Some(chunk)) => {
+                let chunk = chunk.as_ref();
+                if chunk.len() > REFUSAL_LIMIT - bytes.len() {
+                    return ClientError::InvalidRequest;
+                }
+                bytes.extend_from_slice(chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return ClientError::InvalidRequest,
         }
     }
-    bytes.truncate(REFUSAL_LIMIT);
     refusal_from_bytes(status, &bytes)
 }
 
@@ -351,7 +391,19 @@ pub struct FramedJson<B, R> {
     limit: usize,
     item: std::marker::PhantomData<R>,
 }
-pub type FramedEvents<B> = FramedJson<B, SequencedAgentEvent>;
+pub struct FramedEvents<B> {
+    frames: FramedJson<B, SequencedAgentEvent>,
+    after_sequence: i64,
+}
+
+impl<B: Body> FramedEvents<B> {
+    pub fn new(body: B, after_sequence: i64) -> Self {
+        Self {
+            frames: FramedJson::new(body),
+            after_sequence,
+        }
+    }
+}
 impl<B: Body, R: DeserializeOwned> FramedJson<B, R> {
     pub(crate) fn new(body: B) -> Self {
         Self::bounded(body, MAX_RESPONSE)
@@ -423,16 +475,25 @@ impl<B: Body, R: DeserializeOwned> FramedJson<B, R> {
         }
     }
 }
+
 impl<B: Body> RunEvents for FramedEvents<B> {
     async fn next(&mut self) -> Result<Option<SequencedAgentEvent>, ClientError> {
-        self.next_item().await
+        let Some(event) = self.frames.next_item().await? else {
+            return Ok(None);
+        };
+        if self.after_sequence.checked_add(1) != Some(event.sequence) {
+            self.frames.close();
+            return Err(ClientError::InvalidResponse);
+        }
+        self.after_sequence = event.sequence;
+        Ok(Some(event))
     }
 }
 /// Pinned Dioxus 0.7.10 FIN/binary, unmasked WebSocket framing (not JSONL/SSE).
-pub(crate) fn frame_size(bytes: &[u8]) -> Result<Option<(usize, usize)>, ClientError> {
-    frame_size_bounded(bytes, MAX_RESPONSE)
-}
-fn frame_size_bounded(bytes: &[u8], limit: usize) -> Result<Option<(usize, usize)>, ClientError> {
+pub(crate) fn frame_size_bounded(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<Option<(usize, usize)>, ClientError> {
     if bytes.len() < 2 {
         return Ok(None);
     }

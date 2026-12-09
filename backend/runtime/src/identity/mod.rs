@@ -63,6 +63,7 @@ pub struct Session {
 #[derive(Debug)]
 pub enum AuthError {
     InvalidCredentials,
+    InvalidNewPassword,
     RateLimited,
     Unavailable(anyhow::Error),
 }
@@ -71,6 +72,7 @@ impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidCredentials => "Username or password is incorrect.",
+            Self::InvalidNewPassword => kanto_contracts::identity::PASSWORD_LENGTH_MESSAGE,
             Self::RateLimited => "Too many sign-in attempts. Try again later.",
             Self::Unavailable(_) => "Identity service is unavailable.",
         })
@@ -80,6 +82,17 @@ impl std::error::Error for AuthError {}
 impl From<anyhow::Error> for AuthError {
     fn from(error: anyhow::Error) -> Self {
         Self::Unavailable(error)
+    }
+}
+
+struct NewPassword<'a>(&'a str);
+
+impl<'a> NewPassword<'a> {
+    fn new(password: &'a str) -> Result<Self, AuthError> {
+        if !kanto_contracts::identity::valid_password_length(password) {
+            return Err(AuthError::InvalidNewPassword);
+        }
+        Ok(Self(password))
     }
 }
 
@@ -180,12 +193,7 @@ impl IdentityService {
     }
 
     pub async fn authenticate(&self, token: &str, now: i64) -> anyhow::Result<Option<Principal>> {
-        if token.len() != 43
-            || !token
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || now < 0
-        {
+        if !valid_session_token(token) || now < 0 {
             return Ok(None);
         }
         self.session_principal(&token_hash(token), now).await
@@ -196,16 +204,16 @@ impl IdentityService {
     }
 
     pub async fn hash_password(&self, password: &str) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            (10..=1024).contains(&password.len()),
-            "Password must contain 10–1024 bytes."
-        );
+        self.hash_new_password(NewPassword::new(password)?).await
+    }
+
+    async fn hash_new_password(&self, password: NewPassword<'_>) -> anyhow::Result<String> {
         let permit = self
             .password_workers
             .clone()
             .try_acquire_owned()
             .map_err(|_| anyhow::anyhow!("Password service is busy. Try again."))?;
-        let password = password.to_owned();
+        let password = password.0.to_owned();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             Argon2::default()
@@ -256,23 +264,6 @@ impl IdentityService {
         username: &str,
     ) -> anyhow::Result<Option<(String, String)>> {
         identity_queries::password_credential(&self.database, username).await
-    }
-
-    pub(super) async fn create_auth_session(
-        &self,
-        token_hash: &str,
-        user_id: &str,
-        expires_at: i64,
-        created_at: i64,
-    ) -> anyhow::Result<()> {
-        identity_queries::create_session(
-            &self.database,
-            token_hash,
-            user_id,
-            expires_at,
-            created_at,
-        )
-        .await
     }
 
     /// Display metadata for an already authenticated principal, never identity proof.
@@ -341,30 +332,25 @@ impl IdentityService {
 
     /// Consumes a link and issues the ordinary session it stands for. Unknown,
     /// already used and expired links all return `None`.
-    pub async fn redeem_web_link(&self, token: &str, now: i64) -> anyhow::Result<Option<Session>> {
+    pub async fn redeem_web_link(&self, token: &str) -> anyhow::Result<Option<Session>> {
         if token.len() != 43
             || !token
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-            || now < 0
         {
             return Ok(None);
         }
         let mut bytes = [0; 32];
         SysRng.try_fill_bytes(&mut bytes)?;
         let session_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let expires_at = now
-            .checked_add(SESSION_SECONDS)
-            .ok_or_else(|| anyhow::anyhow!("Invalid session time."))?;
         Ok(identity_queries::claim_web_link(
             &self.database,
             &token_hash(token),
-            now,
             &token_hash(&session_token),
-            expires_at,
+            SESSION_SECONDS,
         )
         .await?
-        .map(|principal_id| Session {
+        .map(|(principal_id, expires_at)| Session {
             principal_id,
             token: session_token,
             expires_at,
@@ -380,7 +366,7 @@ impl IdentityService {
     /// Sets or replaces an owner's password for remote sign-in. Once a password
     /// exists, `current` must match the stored hash, and the replacement applies
     /// only while that same hash is still stored, so two concurrent changes cannot
-    /// both succeed. Checks share the sign-in budget for the account.
+    /// both succeed. Current-password checks have their own per-account budget.
     pub async fn change_password(
         &self,
         caller: &crate::identity::caller::AuthenticatedCaller,
@@ -388,17 +374,18 @@ impl IdentityService {
         password: &str,
         now: i64,
     ) -> Result<(), AuthError> {
+        let password = NewPassword::new(password)?;
+        if current.is_some_and(|value| value.is_empty() || value.len() > 1024) {
+            return Err(AuthError::InvalidCredentials);
+        }
         let user_id = caller.principal().user_id();
         caller.require_resources(&self.database, user_id, &caller.custody())?;
         caller.verify().await?;
-        let username = identity_queries::username(&self.database, user_id)
-            .await?
-            .ok_or_else(|| AuthError::Unavailable(anyhow::anyhow!("User is not enabled.")))?;
         let stored = identity_queries::password_hash(&self.database, user_id).await?;
         if let Some(stored) = &stored {
             let current = current.ok_or(AuthError::InvalidCredentials)?;
             if !self
-                .claim_attempt(&format!("login:{}", token_hash(&username)), now, 900, 10)
+                .claim_attempt(&format!("change-password:{user_id}"), now, 900, 10)
                 .await?
             {
                 return Err(AuthError::RateLimited);
@@ -407,7 +394,19 @@ impl IdentityService {
                 return Err(AuthError::InvalidCredentials);
             }
         }
-        let hash = self.hash_password(password).await?;
+        let hash = self.hash_new_password(password).await?;
+        self.store_changed_password(caller, stored.as_deref(), &hash, now)
+            .await
+    }
+
+    async fn store_changed_password(
+        &self,
+        caller: &crate::identity::caller::AuthenticatedCaller,
+        stored: Option<&str>,
+        hash: &str,
+        now: i64,
+    ) -> Result<(), AuthError> {
+        let user_id = caller.principal().user_id();
         let mut tx = self.database.write_transaction().await?;
         let origin = caller.capture_original_in(&mut tx).await?;
         let keep_hash = match origin.origin() {
@@ -418,12 +417,12 @@ impl IdentityService {
         };
         let changed = match stored {
             None => {
-                identity_queries::insert_password_hash(&mut tx, user_id, &hash, now, keep_hash)
+                identity_queries::insert_password_hash(&mut tx, user_id, hash, now, keep_hash)
                     .await?
             }
             Some(stored) => {
                 identity_queries::replace_password_hash(
-                    &mut tx, user_id, &stored, &hash, now, keep_hash,
+                    &mut tx, user_id, stored, hash, now, keep_hash,
                 )
                 .await?
             }
@@ -515,7 +514,7 @@ mod persistence_tests {
         create_initial_admin(&database, "owner-id", "owner", "hash", 1)
             .await
             .unwrap();
-        create_session(&database, "token-hash", "owner-id", 10, 1)
+        create_verified_session(&database, "token-hash", "owner-id", 10, 1, None)
             .await
             .unwrap();
         assert!(session_principal(&database, "token-hash", 9)
@@ -548,28 +547,28 @@ mod persistence_tests {
             identity.login("owner", "any password", 2).await,
             Err(AuthError::InvalidCredentials)
         ));
-        let link = identity.create_web_link("owner-id", 10).await.unwrap();
+        let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
+        let link = identity.create_web_link("owner-id", now).await.unwrap();
         let session = identity
-            .redeem_web_link(&link, 11)
+            .redeem_web_link(&link)
             .await
             .unwrap()
             .expect("the first use of a live link signs in");
         assert_eq!(session.principal_id, "owner-id");
         assert!(
-            identity.redeem_web_link(&link, 11).await.unwrap().is_none(),
+            identity.redeem_web_link(&link).await.unwrap().is_none(),
             "a link is single use"
         );
-        let expired = identity.create_web_link("owner-id", 10).await.unwrap();
+        let expired = identity
+            .create_web_link("owner-id", now - WEB_LINK_SECONDS)
+            .await
+            .unwrap();
         assert!(
-            identity
-                .redeem_web_link(&expired, 10 + WEB_LINK_SECONDS)
-                .await
-                .unwrap()
-                .is_none(),
+            identity.redeem_web_link(&expired).await.unwrap().is_none(),
             "an expired link never signs in"
         );
         assert!(identity
-            .redeem_web_link("not-a-minted-link-token-of-the-right-length", 11)
+            .redeem_web_link("not-a-minted-link-token-of-the-right-length")
             .await
             .unwrap()
             .is_none());
@@ -583,6 +582,22 @@ pub fn session_binding(token: &str) -> String {
     hash.update(b"kanto/session-expectation/1\0");
     hash.update(token.as_bytes());
     data_encoding::HEXLOWER.encode(&hash.finalize())
+}
+
+fn valid_session_token(token: &str) -> bool {
+    token.len() == 43
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+pub(crate) fn setup_username(value: &str) -> anyhow::Result<&str> {
+    let value = value.trim();
+    anyhow::ensure!(
+        (2..=64).contains(&value.len()),
+        "Username must contain 2–64 bytes."
+    );
+    Ok(value)
 }
 
 pub fn token_hash(token: &str) -> String {

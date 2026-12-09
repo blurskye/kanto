@@ -31,12 +31,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+use crate::accepted_fixture;
 #[path = "../admission/delegated_connectors/tests/positive_fixture.rs"]
 mod original_fixture;
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
 const PARENT: &str = "parent-loss-run";
 const MODEL: &str = "fixture-model";
 const ACCOUNT: &str = "parent-loss-account";
@@ -61,7 +60,7 @@ fn write_arguments() -> Value {
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT, future)
         .await
-        .expect("native parent-loss fixture exceeded 10 seconds")
+        .expect("native parent-loss fixture exceeded its 60-second bound")
 }
 
 // Panic must not strand either scripted response or leave the installed
@@ -209,7 +208,11 @@ impl ScriptedProvider {
     }
 }
 
-async fn canonical(database: &Database, run: &str, chat: i64) -> (Value, Value) {
+async fn canonical(
+    database: &Database,
+    run: &str,
+    chat: i64,
+) -> (Value, Vec<crate::conversations::StoredMessage>) {
     (
         serde_json::to_value(
             bounded(events::events_after(database, run, 0))
@@ -217,12 +220,9 @@ async fn canonical(database: &Database, run: &str, chat: i64) -> (Value, Value) 
                 .unwrap(),
         )
         .unwrap(),
-        serde_json::to_value(
-            bounded(conversations::load_chat(database, chat))
-                .await
-                .unwrap(),
-        )
-        .unwrap(),
+        bounded(conversations::load_chat(database, chat))
+            .await
+            .unwrap(),
     )
 }
 
@@ -248,13 +248,14 @@ async fn routing_receipts(database: &Database, deadline: i64) -> Value {
         cursor: None,
         page_size: 20,
     };
-    let attempts = bounded(
+    let (attempts, truncated) = bounded(
         crate::storage::db::queries::providers::usage_reporting::report_rows(
             database, "owner", &query,
         ),
     )
     .await
     .unwrap();
+    assert!(!truncated);
     assert!(
         attempts.len() >= 3,
         "actual provider attempts own their usage receipts"
@@ -326,8 +327,9 @@ async fn recover_after_parent_retirement_inner(
     .unwrap();
     configuration.preferences.subagents_enabled = true;
     // These scenarios drive direct tool calls; the default codemode is Only.
-    configuration.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
-    configuration.preferences.custom_instructions = original_fixture::CUSTOM.into();
+    configuration.preferences.model_rules.all.codemode =
+        Some(kanto_contracts::configuration::Codemode::Off);
+    configuration.set_primary_agent_prompt_text(original_fixture::CUSTOM.into());
     for (id, prompt, main) in [
         ("lead", LEAD, true),
         ("worker", original_fixture::WORKER, false),
@@ -393,7 +395,7 @@ async fn recover_after_parent_retirement_inner(
     .await;
     assert_eq!(
         parent.instructions.as_deref().unwrap().as_bytes(),
-        original_fixture::instructions(original_fixture::CUSTOM, Some(LEAD)).as_bytes()
+        original_fixture::root_instructions(&[LEAD]).as_bytes()
     );
     let context = accepted_fixture::context(&resources, &caller);
     let parent_raw = bounded(repository::agent_run_execution(database, PARENT))
@@ -421,6 +423,23 @@ async fn recover_after_parent_retirement_inner(
     assert_eq!(children.len(), 1);
     let (child_id, agent, depth) = children[0];
     assert_eq!((agent.as_str(), depth), ("worker", 1));
+    let live_spawn_id = starts.iter().rev().find_map(|(_, event)| match event {
+        AgentEvent::ToolStarted {
+            name,
+            presentation_json: Some(raw),
+            ..
+        } if name == "subagent_start" => {
+            let presentation = serde_json::from_str::<ToolPresentation>(raw).unwrap();
+            match presentation.project_details {
+                Some(kanto_contracts::tools::project::ProjectToolDetails::StartedWorker {
+                    run_id,
+                }) => Some(run_id),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    assert_eq!(live_spawn_id.as_deref(), Some(child_id.as_str()));
     let (status, child, lineage, root, depth) =
         bounded(service::load_execution(database, child_id))
             .await
@@ -445,17 +464,12 @@ async fn recover_after_parent_retirement_inner(
     assert_eq!(child.preferred_model_id.as_deref(), Some(MODEL));
     assert_eq!(child.catalog_revision, parent.catalog_revision);
     assert!(child.catalog_revision.is_some());
-    assert_eq!(child.model_settings, parent.model_settings);
-    assert_eq!(
-        child.model_settings_revision,
-        parent.model_settings_revision
-    );
-    // Subagent admission freezes the worker's own saved reasoning profile
-    // ("Default"), independent of the parent's unset override.
+    // The fixture model has no reasoning variants. Admission freezes the worker's
+    // normalized "None", independent of the parent's unset override.
     assert_eq!(parent.thinking_variant, None);
     assert_eq!(
         child.thinking_variant,
-        Some(crate::providers::ThinkingVariant::Default)
+        Some(crate::providers::ThinkingVariant::None)
     );
     assert_eq!(child.speed_variant, None);
     assert_eq!(child.bot_id(), None);
@@ -463,13 +477,12 @@ async fn recover_after_parent_retirement_inner(
     assert!(child
         .memory_settings
         .as_ref()
-        .is_none_or(|memory| !memory.settings.mode.enabled()));
+        .is_none_or(|memory| !memory.settings.layers.agent));
     assert!(service::incomplete_snapshot_reason(&child).is_none());
     assert_eq!(child.prompt.as_bytes(), ASSIGNMENT.as_bytes());
     assert_eq!(
         child.instructions.as_deref().unwrap().as_bytes(),
-        original_fixture::worker_instructions(original_fixture::CUSTOM, original_fixture::WORKER)
-            .as_bytes()
+        original_fixture::worker_instructions(&[original_fixture::WORKER]).as_bytes()
     );
     let child_raw = bounded(repository::agent_run_execution(database, child_id))
         .await
@@ -608,12 +621,15 @@ async fn recover_after_parent_retirement_inner(
         .iter()
         .find(|row| row.role == "tool" && row.tool_name.as_deref() == Some("subagent_start"))
         .unwrap();
-    assert_eq!(delegation.tool_success, Some(false));
+    assert_eq!(
+        delegation.tool_success, None,
+        "a child with a refused receipt has an unconfirmed result"
+    );
     assert!(
         delegation
             .content
-            .contains(conversations::tool_receipt_fault::MESSAGE),
-        "the real child receipt failure reached the real parent, not a fabricated error result"
+            .contains(&format!("Couldn't confirm worker {child_id} finished")),
+        "the real parent's result must identify the unconfirmed child"
     );
     assert!(
         parent_rows

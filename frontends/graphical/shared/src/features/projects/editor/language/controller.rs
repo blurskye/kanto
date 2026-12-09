@@ -22,8 +22,25 @@ use std::time::Duration;
 const OUT_OF_DATE: &str = "The language server's reply is out of date. Nothing was changed.";
 /// The buffer must stay still this long before its change is sent.
 const CHANGE_DEBOUNCE: Duration = Duration::from_millis(250);
-/// A failed call, or a server still analyzing, is asked again after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+fn temporary_failure(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Offline
+            | ClientError::Rejected(408 | 429 | 500 | 502..=504)
+            | ClientError::Refused {
+                status: 408 | 429 | 500 | 502..=504,
+                ..
+            }
+    )
+}
+
+async fn wait_to_retry(delay: &mut Duration) {
+    futures_timer::Delay::new(*delay).await;
+    *delay = (*delay * 2).min(MAX_RETRY_DELAY);
+}
 
 /// What a document call answered.
 enum SyncReply {
@@ -41,6 +58,7 @@ pub(in crate::features::projects::editor) fn synchronize(
     scope: EditorScope,
     index: usize,
     active: bool,
+    visible: (u64, ByteRange),
 ) {
     let retired = {
         let Ok(mut state) = store.try_write() else {
@@ -64,7 +82,7 @@ pub(in crate::features::projects::editor) fn synchronize(
         return;
     }
     load_gate(app, store, scope.clone(), index, false);
-    sync(app, store, &scope, index);
+    sync_with(app, store, &scope, index, Some(visible), false);
 }
 
 /// Sends the document call the buffer needs now, if none is out. A change waits until the buffer has
@@ -75,7 +93,7 @@ pub(in crate::features::projects::editor) fn sync(
     scope: &EditorScope,
     index: usize,
 ) {
-    sync_with(app, store, scope, index, false);
+    sync_with(app, store, scope, index, None, false);
 }
 
 fn sync_with(
@@ -83,11 +101,13 @@ fn sync_with(
     mut store: Signal<EditorStore>,
     scope: &EditorScope,
     index: usize,
+    visible: Option<(u64, ByteRange)>,
     settled: bool,
 ) {
     if !scope.current(&app.peek()) {
         return;
     }
+    let ticket = Edit::default();
     let (request, debounce) = {
         let Ok(mut state) = store.try_write() else {
             return;
@@ -103,7 +123,9 @@ fn sync_with(
         if !d.language.registered(&d.buffer.target.path) {
             return;
         }
-        let range = syntax_window(&d.buffer);
+        let range = visible
+            .filter(|(revision, _)| *revision == d.buffer.revision())
+            .map_or_else(|| syntax_window(&d.buffer), |(_, range)| range);
         match d.language.plan(&d.buffer, range) {
             None => return,
             Some(SyncRequest::Change(request, text)) if !settled => {
@@ -114,7 +136,7 @@ fn sync_with(
                 )
             }
             Some(request) => {
-                d.language.syncing = true;
+                d.language.sync_pending = Some(ticket.clone());
                 (request, None)
             }
         }
@@ -127,69 +149,142 @@ fn sync_with(
                 s.accepts(&scope, index) && s.documents[index].language.debounce == serial
             });
             if latest {
-                sync_with(app, store, &scope, index, true);
+                sync_with(app, store, &scope, index, None, true);
             }
         });
         return;
     }
-    send(app, store, scope.clone(), index, request);
+    send(app, store, scope.clone(), index, request, ticket);
 }
 
 /// Sends one document call. The answer is applied by `finish`.
 fn send(
     app: Signal<AppState>,
-    store: Signal<EditorStore>,
+    mut store: Signal<EditorStore>,
     scope: EditorScope,
     index: usize,
     request: SyncRequest,
+    ticket: Edit,
 ) {
     let source = run_view::capture(app);
     source.clone().spawn(async move {
-        let result = async {
-            source.revalidate().await?;
-            let endpoint = source.endpoint()?;
-            let reply = match &request {
-                SyncRequest::Open(r) => {
-                    SyncReply::Opened(endpoint.open_language_document(r.clone()).await?)
+        let mut sent_change = false;
+        let mut verified = source.revalidate().await;
+        let result = if verified.is_ok() {
+            let result = async {
+                if !scope.current(&app.peek())
+                    || !store.try_peek().is_ok_and(|state| {
+                        state.accepts(&scope, index)
+                            && state.documents[index].language.sync_pending.as_ref()
+                                == Some(&ticket)
+                    })
+                {
+                    return Err(ClientError::StaleContext);
                 }
-                SyncRequest::Change(r, _) => {
-                    SyncReply::Changed(endpoint.change_language_document(r.clone()).await?)
-                }
-                SyncRequest::Syntax(r) => {
-                    SyncReply::Syntax(endpoint.project_syntax(r.clone()).await?)
-                }
-            };
-            Ok::<_, ClientError>((reply, endpoint.clone()))
-        }
-        .await;
-        let current = source.revalidate().await.is_ok()
-            && scope.current(&app.peek())
-            && store.try_peek().is_ok_and(|state| {
-                state.accepts(&scope, index)
-                    && state.documents[index].language.scope.as_ref() == Some(&scope)
-            });
-        if !current {
-            if let Ok((reply, endpoint)) = result {
-                let version = match reply {
-                    SyncReply::Opened(reply) => Some(reply.document),
-                    SyncReply::Changed(version) => Some(version),
+                let endpoint = source.endpoint()?;
+                let reply = match &request {
+                    SyncRequest::Open(r) => {
+                        SyncReply::Opened(endpoint.open_language_document(r.clone()).await?)
+                    }
+                    SyncRequest::Change(r, _) => {
+                        sent_change = true;
+                        SyncReply::Changed(endpoint.change_language_document(r.clone()).await?)
+                    }
+                    SyncRequest::Syntax(r) => {
+                        SyncReply::Syntax(endpoint.project_syntax(r.clone()).await?)
+                    }
+                };
+                Ok((reply, endpoint))
+            }
+            .await;
+            verified = source.revalidate().await;
+            Some(result)
+        } else {
+            None
+        };
+        let current = source.current() && scope.current(&app.peek());
+        let retry = current && verified.as_ref().is_err_and(temporary_failure);
+        let current = release_sync(store, &scope, index, &ticket, retry) && current;
+        match (current, verified, result) {
+            (true, Ok(()), Some(result)) => {
+                finish(
+                    app,
+                    store,
+                    scope,
+                    index,
+                    request,
+                    result.map(|(reply, _)| reply),
+                );
+            }
+            (_, _, result) => {
+                // A close or scope change can beat a root-owned call. Clean up
+                // only the matching document, on the endpoint that issued it.
+                let retire = match result {
+                    Some(Ok((reply, endpoint))) => {
+                        let version = match (&request, reply) {
+                            (SyncRequest::Open(r), SyncReply::Opened(reply))
+                                if reply.document.scope == r.scope
+                                    && reply.document.revision == r.revision
+                                    && !reply.document.document_id.is_empty() =>
+                            {
+                                Some(reply.document)
+                            }
+                            (SyncRequest::Change(r, _), SyncReply::Changed(version))
+                                if version
+                                    == (DocumentVersion {
+                                        revision: r.next_revision,
+                                        ..r.document.clone()
+                                    }) =>
+                            {
+                                Some(version)
+                            }
+                            _ => None,
+                        };
+                        version.map(|version| (endpoint, version))
+                    }
                     _ => None,
                 };
-                if let Some(version) = version {
+                if current && sent_change {
+                    // A change may have advanced the copy without a verified
+                    // reply. Reopen from the retained text, not the old revision.
+                    if let SyncRequest::Change(r, _) = &request {
+                        if let Ok(mut state) = store.try_write() {
+                            state.documents[index].language.expire_document(&r.document);
+                        }
+                    }
+                }
+                if let Some((endpoint, version)) = retire {
                     let _ = endpoint.close_language_document(version).await;
                 }
+                if current && retry {
+                    recover_sync(app, store, &scope, index, &source, &ticket).await;
+                }
             }
-            return;
         }
-        finish(
-            app,
-            store,
-            scope,
-            index,
-            request,
-            result.map(|(reply, _)| reply),
-        );
     });
+}
+
+fn release_sync(
+    mut store: Signal<EditorStore>,
+    scope: &EditorScope,
+    index: usize,
+    ticket: &Edit,
+    retry: bool,
+) -> bool {
+    let Ok(mut state) = store.try_write() else {
+        return false;
+    };
+    if !state.accepts(scope, index) {
+        return false;
+    }
+    let d = &mut state.documents[index];
+    if d.language.scope.as_ref() != Some(scope) || d.language.sync_pending.as_ref() != Some(ticket)
+    {
+        return false;
+    }
+    d.language.sync_pending = None;
+    d.language.sync_retry = (retry && !d.closed).then(|| ticket.clone());
+    !d.closed
 }
 
 /// Applies a document call's answer. A failure starts the copy again from the text after a second.
@@ -213,8 +308,7 @@ fn finish(
             return;
         }
         let d = &mut state.documents[index];
-        d.language.syncing = false;
-        if d.language.scope.as_ref() != Some(&scope) {
+        if d.closed || d.language.scope.as_ref() != Some(&scope) {
             // The answer belongs to a scope this file has left.
             return;
         }
@@ -244,8 +338,8 @@ fn finish(
                     retry = true;
                 }
             }
-            (SyncRequest::Syntax(_), Err(ClientError::Rejected(404 | 410))) => {
-                d.language.acknowledged = None;
+            (SyncRequest::Syntax(r), Err(ClientError::Rejected(404 | 410))) => {
+                d.language.expire_document(&r.document);
                 retry = true;
             }
             (SyncRequest::Syntax(_), Err(_)) => retry = true,
@@ -292,6 +386,59 @@ fn retry_sync_later(
     });
 }
 
+/// Wait for the same session to answer again without spending the file's syntax retry budget.
+async fn recover_sync(
+    app: Signal<AppState>,
+    mut store: Signal<EditorStore>,
+    scope: &EditorScope,
+    index: usize,
+    source: &run_view::Source,
+    ticket: &Edit,
+) {
+    let still_waiting = || {
+        source.current()
+            && scope.current(&app.peek())
+            && store.try_peek().is_ok_and(|state| {
+                state.selected(scope) == Some(index)
+                    && state.accepts(scope, index)
+                    && state.documents[index].language.scope.as_ref() == Some(scope)
+                    && state.documents[index].language.sync_retry.as_ref() == Some(ticket)
+            })
+    };
+    let mut delay = RETRY_AFTER;
+    let mut ready = false;
+    while still_waiting() {
+        wait_to_retry(&mut delay).await;
+        if !still_waiting() {
+            break;
+        }
+        match source.revalidate().await {
+            Ok(()) => {
+                ready = still_waiting();
+                break;
+            }
+            Err(error) if temporary_failure(&error) => {}
+            Err(_) => break,
+        }
+    }
+    {
+        let Ok(mut state) = store.try_write() else {
+            return;
+        };
+        if !state.accepts(scope, index) {
+            return;
+        }
+        let language = &mut state.documents[index].language;
+        if language.scope.as_ref() != Some(scope) || language.sync_retry.as_ref() != Some(ticket) {
+            return;
+        }
+        language.sync_retry = None;
+    }
+    if ready {
+        sync(app, store, scope, index);
+    }
+}
+
 /// Closes the server's copy of a file. Best effort: the server drops its copy with the session.
 pub(in crate::features::projects::editor) fn close_server_copy(
     app: Signal<AppState>,
@@ -325,8 +472,8 @@ fn cleanup_cancel(source: run_view::Source, request: LanguageRequest) {
     });
 }
 
-/// Ends what this surface started. Its tasks end with it, so their flags are cleared here, and the
-/// next surface starts them again.
+/// Ends the surface's interactive requests. Document sync is owned by the connection
+/// and keeps its pending slot until it answers or the document closes.
 pub(in crate::features::projects::editor) fn cancel(
     app: Signal<AppState>,
     mut store: Signal<EditorStore>,
@@ -350,8 +497,9 @@ pub(in crate::features::projects::editor) fn cancel(
             return;
         }
         language.queued = None;
-        language.syncing = false;
+        language.sync_retry = None;
         language.registry_pending = None;
+        language.registry_waiting = false;
         language.registry_loaded = false;
         language.lsp.take()
     };
@@ -578,6 +726,7 @@ pub(in crate::features::projects::editor) fn ask(
         cleanup_cancel(run_view::capture(app), request);
     }
     pump(app, store, scope, index);
+    sync(app, store, scope, index);
 }
 
 /// Why no request can go out for the file: the server Settings chose is not registered.
@@ -593,28 +742,7 @@ fn gate_notice(language: &super::state::LanguageState, path: &str) -> String {
     }
 }
 
-/// Asks for the diagnostics again shortly. A server that is still starting or analyzing answers
-/// unavailable, and its answers improve as it works through the project.
-fn retry_diagnostics_later(
-    app: Signal<AppState>,
-    mut store: Signal<EditorStore>,
-    scope: EditorScope,
-    index: usize,
-) {
-    spawn(async move {
-        futures_timer::Delay::new(RETRY_AFTER).await;
-        if let Ok(mut state) = store.try_write() {
-            if state.accepts(&scope, index) {
-                state.documents[index].language.diagnostics_due = true;
-            }
-        }
-        pump(app, store, &scope, index);
-    });
-}
-
-/// Sends the file's next language request if the server is free: the queued hover, completion or
-/// definition for the current text, else diagnostics once the server's copy has changed.
-/// The file was saved, and the server checked it again. Ask for its report once it is ready.
+/// Ask for a fresh diagnostics report after a save.
 pub(in crate::features::projects::editor) fn request_diagnostics(
     app: Signal<AppState>,
     mut store: Signal<EditorStore>,
@@ -628,11 +756,48 @@ pub(in crate::features::projects::editor) fn request_diagnostics(
         if !state.accepts(scope, index) {
             return;
         }
-        state.documents[index].language.diagnostics_due = true;
+        state.documents[index].language.refresh_diagnostics();
     }
     pump(app, store, scope, index);
 }
 
+async fn retry_diagnostics(
+    app: Signal<AppState>,
+    mut store: Signal<EditorStore>,
+    scope: &EditorScope,
+    index: usize,
+    source: &run_view::Source,
+    document: &DocumentVersion,
+    ticket: &Edit,
+) {
+    futures_timer::Delay::new(RETRY_AFTER).await;
+    {
+        let Ok(mut state) = store.try_write() else {
+            return;
+        };
+        if !state.accepts(scope, index) {
+            return;
+        }
+        let d = &mut state.documents[index];
+        if d.language.scope.as_ref() != Some(scope)
+            || d.language.diagnostics_retry.as_ref() != Some(ticket)
+        {
+            return;
+        }
+        d.language.diagnostics_retry = None;
+        if d.closed
+            || !source.current()
+            || !scope.current(&app.peek())
+            || d.language.current_document(&d.buffer).as_ref() != Some(document)
+        {
+            return;
+        }
+        d.language.diagnostics_due = true;
+    }
+    pump(app, store, scope, index);
+}
+
+/// Sends the queued hover, completion or definition, or requests diagnostics when due.
 pub(in crate::features::projects::editor) fn pump(
     app: Signal<AppState>,
     mut store: Signal<EditorStore>,
@@ -701,6 +866,7 @@ pub(in crate::features::projects::editor) fn pump(
     let source = run_view::capture(app);
     let scope = scope.clone();
     source.clone().spawn(async move {
+        let mut expired = false;
         let result = async {
             source.revalidate().await?;
             let endpoint = source.endpoint()?;
@@ -711,9 +877,7 @@ pub(in crate::features::projects::editor) fn pump(
                 || configuration
                     .preferences
                     .editor
-                    .language_servers
-                    .iter()
-                    .find(|p| p.language == language_id(&path))
+                    .language_choice(language_id(&path))
                     != preference.as_ref()
                 || !scope.current(&app.peek())
             {
@@ -733,9 +897,10 @@ pub(in crate::features::projects::editor) fn pump(
             }) {
                 return Err(ClientError::StaleContext);
             }
-            let reply = endpoint.project_language_operation(request.clone()).await?;
+            let reply = endpoint.project_language_operation(request.clone()).await;
             source.revalidate().await?;
-            Ok(reply)
+            expired = matches!(reply, Err(ClientError::Rejected(404 | 410)));
+            reply
         }
         .await;
         let user = !matches!(
@@ -758,30 +923,51 @@ pub(in crate::features::projects::editor) fn pump(
             // Superseded: the newer request owns the server now.
             return;
         }
+        if !source.current() || !scope.current(&app.peek()) {
+            d.language.lsp = None;
+            return;
+        }
         let mut definition = None;
         let mut reload = false;
-        let mut retry_diagnostics = false;
+        let mut reopen = false;
+        let mut diagnostics_retry = None;
         match result {
             Ok(reply) => {
-                if let LanguageResult::Places(places) = &reply.result {
-                    definition = Some(places.clone());
-                }
-                if matches!(reply.result, LanguageResult::Unavailable { .. })
-                    && matches!(request.operation, LanguageOperation::Diagnostics)
-                {
-                    retry_diagnostics = true;
-                }
-                if !d.language.accept_lsp(&request, reply, &d.buffer) {
+                let places = match &reply.result {
+                    LanguageResult::Places(places) => Some(places.clone()),
+                    _ => None,
+                };
+                let not_ready = matches!(reply.result, LanguageResult::Pending { .. })
+                    && matches!(request.operation, LanguageOperation::Diagnostics);
+                if d.language.accept_lsp(&request, reply, &d.buffer) {
+                    definition = places;
+                    if not_ready
+                        && !d.language.diagnostics_due
+                        && d.language.diagnostics_retries_left > 0
+                    {
+                        d.language.diagnostics_retries_left -= 1;
+                        let ticket = Edit::default();
+                        d.language.diagnostics_retry = Some(ticket.clone());
+                        diagnostics_retry = Some(ticket);
+                    }
+                } else {
                     d.language.lsp = None;
                     if user {
                         d.language.notice = Some(OUT_OF_DATE.into());
                     }
                 }
             }
+            Err(_) if expired => {
+                d.language.lsp = None;
+                reopen = d.language.expire_document(&request.document);
+                if user {
+                    d.language.notice = Some("The language server closed the file.".into());
+                }
+            }
             Err(ClientError::StaleContext) => {
                 // Settings changed while the file was open. Read them again.
                 d.language.lsp = None;
-                d.language.notice = Some("Editor settings changed. Try again.".into());
+                d.language.notice = Some("Editor settings changed.".into());
                 reload = true;
             }
             Err(error) => {
@@ -795,13 +981,25 @@ pub(in crate::features::projects::editor) fn pump(
         if let Some(places) = definition {
             go_to(app, store, &scope, index, places);
         }
+        if reopen {
+            sync(app, store, &scope, index);
+        }
         if reload {
             load_gate(app, store, scope.clone(), index, true);
         }
-        if retry_diagnostics {
-            retry_diagnostics_later(app, store, scope.clone(), index);
-        }
         pump(app, store, &scope, index);
+        if let Some(ticket) = diagnostics_retry {
+            retry_diagnostics(
+                app,
+                store,
+                &scope,
+                index,
+                &source,
+                &request.document,
+                &ticket,
+            )
+            .await;
+        }
     });
 }
 
@@ -825,28 +1023,79 @@ pub(in crate::features::projects::editor) fn load_gate(
         if !state.accepts(&scope, index) {
             return;
         }
-        let language = &mut state.documents[index].language;
-        if language.registry_pending.is_some() || (language.registry_loaded && !force) {
+        let d = &mut state.documents[index];
+        let language = &mut d.language;
+        if d.closed
+            || language.scope.as_ref() != Some(&scope)
+            || language.registry_pending.is_some()
+            || (language.registry_loaded && !force)
+        {
             return;
         }
         language.registry_pending = Some(ticket.clone());
-        language.registry_loaded = true;
     }
     let source = run_view::capture(app);
     source.clone().spawn(async move {
-        let result = async {
-            source.revalidate().await?;
-            let endpoint = source.endpoint()?;
-            let configuration = endpoint.load_configuration().await?;
-            source.revalidate().await?;
-            if configuration.revision < 1 || !configuration.preferences.editor.valid() {
-                return Err(ClientError::InvalidResponse);
+        let current = || {
+            source.current()
+                && scope.current(&app.peek())
+                && store.try_peek().is_ok_and(|state| {
+                    if !state.accepts(&scope, index) {
+                        return false;
+                    }
+                    let d = &state.documents[index];
+                    !d.closed
+                        && d.language.scope.as_ref() == Some(&scope)
+                        && d.language.registry_pending.as_ref() == Some(&ticket)
+                })
+        };
+        let set_waiting = |waiting| {
+            let mut store = store;
+            if !current() {
+                return false;
             }
-            let servers = endpoint.trusted_language_servers().await?;
-            source.revalidate().await?;
-            Ok((servers, configuration))
-        }
-        .await;
+            let Ok(mut state) = store.try_write() else {
+                return false;
+            };
+            state.documents[index].language.registry_waiting = waiting;
+            true
+        };
+        let mut delay = RETRY_AFTER;
+        let result = loop {
+            if !current() {
+                break Err(ClientError::StaleContext);
+            }
+            let result = async {
+                source.revalidate().await?;
+                if !current() {
+                    return Err(ClientError::StaleContext);
+                }
+                let endpoint = source.endpoint()?;
+                let configuration = endpoint.load_configuration().await?;
+                source.revalidate().await?;
+                if configuration.revision < 1 || !configuration.preferences.editor.valid() {
+                    return Err(ClientError::InvalidResponse);
+                }
+                if !current() {
+                    return Err(ClientError::StaleContext);
+                }
+                let servers = endpoint.trusted_language_servers().await?;
+                source.revalidate().await?;
+                Ok((servers, configuration))
+            }
+            .await;
+            if !result.as_ref().is_err_and(temporary_failure) {
+                break result;
+            }
+            // Keep one retry without keeping the machine selected while it waits.
+            if !set_waiting(true) {
+                break Err(ClientError::StaleContext);
+            }
+            wait_to_retry(&mut delay).await;
+            if !set_waiting(false) {
+                break Err(ClientError::StaleContext);
+            }
+        };
         let Ok(mut state) = store.try_write() else {
             return;
         };
@@ -858,42 +1107,57 @@ pub(in crate::features::projects::editor) fn load_gate(
             return;
         }
         language.registry_pending = None;
-        if language.scope.as_ref() != Some(&scope) {
+        language.registry_waiting = false;
+        if language.scope.as_ref() != Some(&scope)
+            || !source.current()
+            || !scope.current(&app.peek())
+        {
             return;
         }
+        let asked_by_user = language
+            .queued
+            .as_ref()
+            .is_some_and(|(operation, _)| !matches!(operation, LanguageOperation::Hover { .. }));
         let loaded = match result {
             Ok((mut servers, configuration)) if servers.len() <= 128 => {
                 let path = language.path.clone().unwrap_or_default();
-                language.preference = configuration
+                let preference = configuration
                     .preferences
                     .editor
-                    .language_servers
-                    .into_iter()
-                    .find(|p| p.language == language_id(&path));
+                    .language_choice(language_id(&path))
+                    .cloned();
                 language.preference_revision = Some(configuration.revision);
-                language.selected_server = None;
-                if let Some(choice) = &language.preference {
+                language.selected_server = preference.as_ref().and_then(|p| p.server_id.clone());
+                if let Some(choice) = &preference {
                     servers.retain(|server| {
                         server.language_id != choice.language
                             || choice.server_id.as_ref() == Some(&server.id)
                     });
-                    language.selected_server = choice.server_id.clone();
                     if !choice.diagnostics {
                         language.diagnostics.clear();
                     }
                 }
+                if language.preference != preference || language.servers != servers {
+                    language.refresh_diagnostics();
+                }
+                language.preference = preference;
                 language.servers = servers;
                 true
             }
             Ok(_) => {
-                language.notice = Some("Too many language servers to show.".into());
+                if asked_by_user {
+                    language.notice = Some("Too many language servers to show.".into());
+                }
                 false
             }
             Err(error) => {
-                language.notice = Some(format!("Couldn't load language servers: {error}"));
+                if asked_by_user {
+                    language.notice = Some(format!("Couldn't load language servers: {error}"));
+                }
                 false
             }
         };
+        language.registry_loaded = loaded;
         if loaded {
             let path = language.path.clone().unwrap_or_default();
             if !language.registered(&path) {

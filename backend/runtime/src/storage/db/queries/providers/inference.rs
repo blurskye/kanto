@@ -2,6 +2,7 @@
 //! No provider HTTP, credential decoding, principal minting or retry policy.
 use super::pools;
 use crate::storage::db::{Database, Transaction};
+use futures_util::TryStreamExt;
 
 pub(crate) struct AcceptedIntent<'a> {
     pub principal: &'a str,
@@ -29,22 +30,35 @@ pub(crate) async fn existing(
         .bind(principal).bind(operation).fetch_optional(&mut **tx.transaction_mut()).await?)
 }
 
-/// Contributes to the EXISTING account/subject router's shared pressure. Parent
-/// calls this from pools::pressure in the same writer; no second capacity owner.
-/// Only accepted and dispatching operations hold a slot; unknown ones keep their
-/// attempt and tokens for usage and budget.
+/// Inspect lifetime direct accounting in tests. Live checks use pools::active_slots.
+#[cfg(test)]
 pub(crate) async fn additional_pressure(
     tx: &mut Transaction<'_>,
     account: Option<&str>,
     subject: Option<&str>,
 ) -> anyhow::Result<pools::Pressure> {
-    let row: (i64, i64, i64) = sqlx::query_as("select coalesce(sum(case when state in ('accepted','dispatching') then 1 else 0 end),0),count(*),coalesce(sum(case when state='not_sent' then 0 else input_ceiling+output_ceiling end),0) from accepted_single_provider_operations where ($1 is not null and account_id=$1) or ($2 is not null and subject_key=$2)")
-        .bind(account).bind(subject).fetch_one(&mut **tx.transaction_mut()).await?;
-    Ok(pools::Pressure {
-        active: u64::try_from(row.0)?,
-        attempts: u64::try_from(row.1)?,
-        tokens: u64::try_from(row.2)?,
-    })
+    use futures_util::TryStreamExt;
+
+    sqlx::query_as::<_, (String, i64)>(
+        "select state, input_ceiling+output_ceiling
+         from accepted_single_provider_operations where account_id=$1 or subject_key=$2",
+    )
+    .bind(account)
+    .bind(subject)
+    .fetch(&mut **tx.transaction_mut())
+    .err_into::<anyhow::Error>()
+    .try_fold(
+        pools::Pressure::default(),
+        |mut pressure, (state, tokens)| async move {
+            pressure.attempts += 1;
+            pressure.active += u64::from(matches!(state.as_str(), "accepted" | "dispatching"));
+            if state != "not_sent" {
+                pressure.tokens = pressure.tokens.saturating_add(u64::try_from(tokens)?);
+            }
+            Ok(pressure)
+        },
+    )
+    .await
 }
 
 pub(crate) async fn accept(
@@ -179,9 +193,11 @@ pub(crate) async fn end_abandoned_in(tx: &mut Transaction<'_>, now: i64) -> anyh
                 } else {
                     Outcome::Unknown
                 };
-                let events: Vec<String> = sqlx::query_scalar("select event_json from single_provider_received_events where principal_id=$1 and operation_id=$2 order by sequence")
-                    .bind(&principal).bind(&operation).fetch_all(&mut **tx.transaction_mut()).await?;
-                for event in events {
+                // Older operations can have several usage samples. Read only
+                // usage and merge it without loading their transcripts.
+                let mut events = sqlx::query_scalar::<_, String>("select event_json from single_provider_received_events where principal_id=$1 and operation_id=$2 and case when json_valid(event_json) then json_extract(event_json,'$.type') end='usage' order by sequence")
+                    .bind(&principal).bind(&operation).fetch(&mut **tx.transaction_mut());
+                while let Some(event) = events.try_next().await? {
                     if let Ok(kanto_contracts::providers::wire::ChatStreamEvent::Usage {
                         input_tokens,
                         output_tokens,
@@ -189,13 +205,15 @@ pub(crate) async fn end_abandoned_in(tx: &mut Transaction<'_>, now: i64) -> anyh
                         cache_write_tokens,
                     }) = serde_json::from_str(&event)
                     {
-                        usage.tokens.input = input_tokens.or(usage.tokens.input);
-                        usage.tokens.output = output_tokens.or(usage.tokens.output);
-                        usage.tokens.cached_input = cache_read_tokens.or(usage.tokens.cached_input);
-                        usage.tokens.cache_write = cache_write_tokens.or(usage.tokens.cache_write);
+                        use crate::providers::usage_reporting::observe_token_count;
+                        observe_token_count(&mut usage.tokens.input, input_tokens);
+                        observe_token_count(&mut usage.tokens.output, output_tokens);
+                        observe_token_count(&mut usage.tokens.cached_input, cache_read_tokens);
+                        observe_token_count(&mut usage.tokens.cache_write, cache_write_tokens);
                         usage.tokens.source = "Provider stream; cache/reasoning subset semantics and billed total unavailable".into();
                     }
                 }
+                drop(events);
                 anyhow::ensure!(
                     super::usage_reporting::revise_attempt_in(tx, &principal, &usage, expected)
                         .await?,
@@ -228,21 +246,21 @@ pub(crate) async fn cancel(
     Ok(())
 }
 
-pub(crate) async fn receive(
+pub(crate) async fn receive_usage(
     database: &Database,
     principal: &str,
     operation: &str,
-    event: &str,
+    usage: &str,
 ) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        event.len() <= 8 * 1024 * 1024,
-        "Provider received event exceeds the supported bound."
-    );
-    // Ordered durable facts precede the subscriber ACK; cancellation does not
-    // discard bytes already received, nor permit private replay in this table.
-    sqlx::query("insert into single_provider_received_events(principal_id,operation_id,event_json) values($1,$2,$3)")
-        .bind(principal).bind(operation).bind(event).execute(database.pool()).await?;
-    Ok(())
+    let mut tx = database.write_transaction().await?;
+    // Update the latest cumulative sample rather than keeping a frame history.
+    let changed = sqlx::query("update single_provider_received_events set event_json=$3 where sequence=(select max(sequence) from single_provider_received_events where principal_id=$1 and operation_id=$2 and case when json_valid(event_json) then json_extract(event_json,'$.type') end='usage')")
+        .bind(principal).bind(operation).bind(usage).execute(&mut **tx.transaction_mut()).await?.rows_affected();
+    if changed == 0 {
+        sqlx::query("insert into single_provider_received_events(principal_id,operation_id,event_json) values($1,$2,$3)")
+            .bind(principal).bind(operation).bind(usage).execute(&mut **tx.transaction_mut()).await?;
+    }
+    tx.commit().await
 }
 
 /// Same accepted counter owner as tasks/hooks/connectors. No debit here: the

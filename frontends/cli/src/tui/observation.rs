@@ -10,32 +10,63 @@ use kanto_contracts::{
 pub(crate) struct RunSnapshot {
     pub ticket: RunTicket,
     /// Captured retained projection cursor, not a newly observed event count.
-    pub applied_cursor: i64,
+    applied_cursor: i64,
     pub run: ActiveAgentRun,
     pub history: TranscriptPage,
-    pub todos: Vec<kanto_contracts::todos::Todo>,
 }
 impl RunSnapshot {
-    pub(crate) fn request(&self) -> TranscriptRequest {
-        TranscriptRequest {
-            chat_id: self.ticket.chat_id,
+    pub(super) fn transcript_request(
+        ticket: &RunTicket,
+        applied_cursor: i64,
+        run: &ActiveAgentRun,
+    ) -> anyhow::Result<TranscriptRequest> {
+        anyhow::ensure!(
+            !ticket.run_id.is_empty()
+                && ticket.chat_id > 0
+                && ticket.accepted_sequence >= 0
+                && applied_cursor >= ticket.accepted_sequence
+                && run.run_id == ticket.run_id
+                && run.chat_id == ticket.chat_id
+                && run.snapshot_sequence >= applied_cursor
+                && run.transcript_message_id >= 0
+                && (0..=run.snapshot_sequence).contains(&run.replay_after),
+            "Couldn't load the run. Nothing was sent again."
+        );
+        Ok(TranscriptRequest {
+            chat_id: ticket.chat_id,
             before: None,
-            through: self.run.transcript_message_id,
+            through: run.transcript_message_id,
             limit: PAGE_SIZE,
-        }
+        })
     }
-    pub(crate) fn valid(&self) -> bool {
-        !self.ticket.run_id.is_empty()
-            && self.ticket.chat_id > 0
-            && self.ticket.accepted_sequence >= 0
-            && self.applied_cursor >= self.ticket.accepted_sequence
-            && self.run.run_id == self.ticket.run_id
-            && self.run.chat_id == self.ticket.chat_id
-            && self.run.snapshot_sequence >= self.applied_cursor
-            && self.run.transcript_message_id >= 0
-            && self.run.replay_after >= 0
-            && self.run.replay_after <= self.run.snapshot_sequence
-            && super::sessions::valid_transcript_page(&self.request(), &self.history)
+
+    pub(super) fn validate(&self) -> anyhow::Result<()> {
+        let request = Self::transcript_request(&self.ticket, self.applied_cursor, &self.run)?;
+        anyhow::ensure!(
+            super::sessions::valid_transcript_page(&request, &self.history),
+            "Couldn't load the run. Nothing was sent again."
+        );
+        Ok(())
+    }
+
+    pub(super) fn new(
+        ticket: RunTicket,
+        applied_cursor: i64,
+        run: ActiveAgentRun,
+        history: TranscriptPage,
+    ) -> anyhow::Result<Self> {
+        let snapshot = Self {
+            ticket,
+            applied_cursor,
+            run,
+            history,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    pub(super) fn applied_cursor(&self) -> i64 {
+        self.applied_cursor
     }
 }
 
@@ -46,12 +77,12 @@ pub(crate) struct RunResume {
     pub replay_through: i64,
 }
 impl RunResume {
-    pub(crate) fn valid_for(&self, snapshot: &RunSnapshot) -> bool {
-        self.ticket.run_id == snapshot.ticket.run_id
-            && self.ticket.chat_id == snapshot.ticket.chat_id
-            && self.ticket.accepted_sequence == snapshot.run.snapshot_sequence
-            && self.after_sequence == snapshot.run.replay_after
-            && self.replay_through == snapshot.run.snapshot_sequence
+    pub(crate) fn valid_for(&self, run: &ActiveAgentRun) -> bool {
+        self.ticket.run_id == run.run_id
+            && self.ticket.chat_id == run.chat_id
+            && self.ticket.accepted_sequence == run.snapshot_sequence
+            && self.after_sequence == run.replay_after
+            && self.replay_through == run.snapshot_sequence
     }
 }
 
@@ -61,19 +92,13 @@ impl super::TuiApp {
         owner: &super::events::RequestOwner,
         snapshot: RunSnapshot,
     ) -> anyhow::Result<RunResume> {
-        anyhow::ensure!(
-            snapshot.valid(),
-            "Couldn't load the run. Nothing was sent again."
-        );
+        snapshot.validate()?;
         let resume = self.sessions.install_run_observation(
             owner,
             &snapshot.ticket,
             snapshot.applied_cursor,
             |chat| {
-                let resume = chat.transcript.transcript.install_observation(&snapshot)?;
-                chat.transcript
-                    .transcript
-                    .load_todos(snapshot.todos.clone());
+                let (resume, limit) = chat.transcript.transcript.install_observation(&snapshot)?;
                 chat.transcript.through = snapshot.run.transcript_message_id;
                 // Re-traverse from the new tail to cover any intervening pages;
                 // known canonical IDs upsert in place. Keeping the older cursor
@@ -83,6 +108,11 @@ impl super::TuiApp {
                 for entry in &snapshot.history.entries {
                     let id = chat.transcript.transcript.upsert_entry(entry.clone())?;
                     chat.transcript.content.insert(entry.message.id, id);
+                }
+                if let Some((message, notice)) = limit {
+                    if let Some(&id) = chat.transcript.content.get(&message) {
+                        chat.transcript.transcript.usage_limits.insert(id, notice);
+                    }
                 }
                 chat.chat_project = snapshot.history.project.clone();
                 super::refresh_inspector(&mut chat.transcript);
@@ -104,6 +134,49 @@ impl super::TuiApp {
                 Ok(resume)
             },
         )?;
+        self.refresh_run_todos(owner, &resume.ticket, resume.ticket.accepted_sequence);
         Ok(resume)
+    }
+
+    pub(super) fn refresh_run_todos(
+        &self,
+        owner: &super::events::RequestOwner,
+        ticket: &RunTicket,
+        through: i64,
+    ) {
+        if let Some(runtime) = &self.state.runtime {
+            use kanto_client::conversations::ConversationConnection;
+            let owner = owner.clone();
+            let ticket = ticket.clone();
+            let sender = self.sender.clone();
+            runtime.spawn(async move {
+                match owner.session.connection().load_todos(ticket.chat_id).await {
+                    Ok(todos) => {
+                        let _ = sender.send(super::Completion::RunTodos {
+                            owner,
+                            ticket,
+                            through,
+                            todos,
+                        });
+                    }
+                    Err(error) => log::debug!("{error} (reading the run's todos)"),
+                }
+            });
+        }
+    }
+
+    pub(super) fn run_todos_reply(
+        &mut self,
+        owner: &super::events::RequestOwner,
+        ticket: &RunTicket,
+        through: i64,
+        todos: Vec<kanto_contracts::todos::Todo>,
+    ) {
+        self.sessions.with_request(owner, |chat| {
+            // A later live update may already have changed the list.
+            if chat.run().is_some_and(|run| &run.ticket == ticket) {
+                chat.transcript.transcript.load_run_todos(through, todos);
+            }
+        });
     }
 }

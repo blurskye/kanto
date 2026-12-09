@@ -2,11 +2,13 @@
 //! ingress command API and not a second runner. Parent supplies the callback
 //! implemented by execution::command's OWNED authorize-before-spawn path.
 use crate::{
-    execution::{command::CommandResult, engine::Engine},
+    execution::{
+        command::{CheckedCommand, CommandResult},
+        engine::Engine,
+    },
     projects::effect::LiveAuthority,
     resources::RuntimeLifecycle,
 };
-use kanto_contracts::tools::project::RunCommand;
 use std::{fs::File, future::Future, pin::Pin, sync::Arc};
 pub type NativeCommandFuture = Pin<Box<dyn Future<Output = anyhow::Result<CommandResult>> + Send>>;
 pub type NativeCommandAdapter =
@@ -14,7 +16,7 @@ pub type NativeCommandAdapter =
 pub struct NativeCommandDispatch {
     pub owner: Arc<RuntimeLifecycle>,
     pub lease: File,
-    pub command: RunCommand,
+    pub command: CheckedCommand,
     /// The run's engine. An adapter must run the command through it, never on the host by default.
     pub engine: Arc<dyn Engine>,
     /// Physical runner polls this AFTER supervisor preflight and immediately

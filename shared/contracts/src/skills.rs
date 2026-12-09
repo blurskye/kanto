@@ -50,6 +50,9 @@ pub struct SkillListingEntry {
     pub description: String,
     pub enabled: bool,
     pub updatable: bool,
+    /// Personal copy shadowed by this project entry in an All Projects listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal_copy: Option<SkillCopy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,7 +83,7 @@ impl SkillListingPage {
                     name: entry.target.name,
                     description: entry.description,
                     enabled: entry.enabled,
-                    copies: vec![copy],
+                    copies: std::iter::once(copy).chain(entry.personal_copy).collect(),
                 });
             }
         }
@@ -139,6 +142,8 @@ pub struct SkillFilePreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillPreview {
     pub name: String,
+    /// Commit of the Git checkout used for this preview; absent for a local folder.
+    pub git_commit: Option<String>,
     pub description: String,
     pub files: Vec<SkillFilePreview>,
     /// The start of `SKILL.md`, so the person can read what the agent will be told.
@@ -152,6 +157,8 @@ pub struct SkillPreview {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallSkill {
     pub source: String,
+    /// Git installs must match the checkout the user previewed.
+    pub git_commit: Option<String>,
     /// The skill's name, as listed by the preview.
     pub name: String,
     pub scope: SkillScope,

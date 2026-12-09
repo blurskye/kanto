@@ -8,6 +8,20 @@ use serde::{Deserialize, Serialize};
 /// Room for timestamp normalization of a bounded 1 MiB provider response.
 pub const MAX_TRANSCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
+pub const IMAGE_SIZES: [&str; 4] = ["auto", "1024x1024", "1536x1024", "1024x1536"];
+pub const IMAGE_QUALITIES: [&str; 4] = ["auto", "low", "medium", "high"];
+pub const IMAGE_FORMATS: [&str; 3] = ["png", "jpeg", "webp"];
+pub const IMAGE_BACKGROUNDS: [&str; 3] = ["auto", "opaque", "transparent"];
+pub const VIDEO_SIZES: [&str; 2] = ["1280x720", "720x1280"];
+pub const VIDEO_SECONDS: [u8; 3] = [4, 6, 8];
+pub const SPEECH_VOICES: [&str; 6] = ["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
+pub const SPEECH_FORMATS: [&str; 6] = ["wav", "mp3", "opus", "aac", "flac", "pcm"];
+pub const CALL_VOICES: [&str; 10] = [
+    "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar",
+];
+pub const SPEECH_SPEED_PERCENT: std::ops::RangeInclusive<u16> = 25..=400;
+pub const CAPTURE_LIMIT_SECONDS: std::ops::RangeInclusive<u16> = 1..=300;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -293,6 +307,8 @@ pub enum MediaState {
     Importing,
     Completed,
     Failed,
+    /// The operation ended without sending a provider request.
+    FailedBeforeDispatch,
     CancelledBeforeDispatch,
     OutcomeUnknown,
 }
@@ -347,6 +363,30 @@ pub struct TranscriptSegment {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+}
+/// The largest dictation clip, before base64.
+pub const DICTATION_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// A short recording from the composer's microphone, turned into text with the saved
+/// transcription model. No chat is needed and the clip is not kept. No Debug: it is
+/// the user's voice.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dictation {
+    /// A new `media-` id. `cancel_media_operation` stops it like any other operation.
+    pub operation_id: String,
+    /// The media settings revision the app shows, as for `MediaIntent`.
+    pub settings_revision: i64,
+    /// The recording's type, such as `audio/webm` or `audio/wav`.
+    pub content_type: String,
+    pub audio_base64: String,
+    pub language: Option<String>,
+}
+/// The settled operation and, when it completed, the words. No Debug.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DictationResult {
+    pub operation: MediaOperationView,
+    pub text: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

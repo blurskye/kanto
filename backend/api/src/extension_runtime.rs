@@ -3,7 +3,7 @@
 //! It does not offer arbitrary WebAssembly invocation; extension settings use
 //! `extension_settings` and tool execution follows runtime policy.
 use dioxus::prelude::*;
-pub use kanto_contracts::extensions::{InstalledExtensionSummary, WasmInvocationResult};
+use kanto_contracts::extensions::InstalledExtensionSummary;
 fn retired() -> ServerFnError {
     ServerFnError::ServerError {
         code: 503,

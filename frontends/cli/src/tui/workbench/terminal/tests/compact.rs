@@ -80,6 +80,7 @@ fn make_unavailable(terminals: &mut Terminals) {
                 message: "The terminal session is gone.".into(),
                 definite: false,
                 missing: true,
+                not_running: false,
             }),
         })
         .unwrap();
@@ -416,13 +417,27 @@ fn resize_event_or_rehosting_flushes_prefix_without_retargeting_unknown_input() 
         if use_event {
             terminals.handle_input(&Event::Resize(80, 24), "owner");
         } else {
-            assert!(terminals.poll(Rect::new(4, 9, 8, 4)).is_none());
+            let read = terminals.poll(Rect::new(4, 9, 8, 4)).unwrap();
+            assert!(matches!(&read.call, Call::Read(_)));
+            // The sequence has not settled, so the original request is still held.
+            accept(&mut terminals, read);
         }
         assert!(!terminals.tabs[0].prefix);
         assert_eq!(terminals.tabs[0].session.queued_items(), 1);
         let retry = press(&mut terminals, KeyCode::F(3)).unwrap();
         assert!(matches!(&retry.call, Call::Command(command) if command == &original));
-        accept(&mut terminals, retry);
+        let mut acknowledgement = terminals.tabs[0].session.snapshot().unwrap().clone();
+        acknowledgement.next_sequence = 2;
+        acknowledgement.screen = None;
+        terminals
+            .apply(TerminalReply {
+                request: retry,
+                result: Ok(acknowledgement),
+            })
+            .unwrap();
+        let read = poll(&mut terminals).unwrap();
+        assert!(matches!(&read.call, Call::Read(_)));
+        accept(&mut terminals, read);
         let prefix = poll(&mut terminals).unwrap();
         assert_eq!(input(&prefix), ("\x1c", false));
         assert!(

@@ -1,14 +1,18 @@
 //! A shell may only pass its fixed startup gate after its systemd scope and
 //! cgroup-v2 limits are observed. No fallback to a bare child/process group.
-use super::super::command::{home_and_path, settle_scope, supervisor, system_tool, SAFE_PATH};
+use super::super::command::{home_and_path, settle_scope, supervisor, system_tool};
+use crate::resources::RuntimeLifecycle;
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::projects::terminal::TerminalSize;
-use portable_pty::{CommandBuilder, PtySize};
+use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize};
+use rustix::process::{kill_process, Pid, Signal};
 use std::{
     fs::File,
     io::{Read, Write},
     os::fd::{AsRawFd, BorrowedFd},
     path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -16,7 +20,8 @@ pub(super) struct Pty {
     pub master: Box<dyn portable_pty::MasterPty + Send>,
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
-    pub child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    lifecycle: Arc<RuntimeLifecycle>,
     pub unit: String,
     pub systemctl: PathBuf,
     pub cleanup: bool,
@@ -36,12 +41,12 @@ impl Pty {
         directory: File,
         dimensions: TerminalSize,
         shell: Option<kanto_contracts::configuration::EditorCommand>,
+        lifecycle: Arc<RuntimeLifecycle>,
     ) -> Result<Self> {
         let shell = shell.unwrap_or(kanto_contracts::configuration::EditorCommand {
             executable: "/bin/sh".into(),
             arguments: vec!["-i".into()],
         });
-        ensure!(shell.valid(), "Saved shell executable/argv is invalid");
         ensure!(
             rustix::process::getuid().as_raw() != 0
                 && rustix::process::getuid() == rustix::process::geteuid(),
@@ -112,7 +117,8 @@ impl Pty {
             master: pair.master,
             reader,
             writer,
-            child,
+            child: Some(child),
+            lifecycle,
             unit,
             systemctl,
             cleanup: false,
@@ -168,7 +174,17 @@ impl Pty {
         ensure!(processes.len() <= 8192, "Scope process list exceeded bound");
         for pid in processes.lines() {
             let pid: u32 = pid.parse()?;
-            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+            let status = match std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                Ok(status) => status,
+                // The cgroup's PID snapshot can include an already reaped process.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ESRCH) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             if status.lines().any(|line| line.starts_with("State:\tT")) {
                 return Ok(true);
             }
@@ -186,54 +202,68 @@ impl Pty {
         ensure!(output.success(), "Shell gate could not be released");
         Ok(())
     }
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        self.child.as_mut().expect("PTY owns its child").try_wait()
+    }
     pub async fn settle(&mut self) -> bool {
         let empty = settle_scope(&self.systemctl, &self.unit).await;
-        if empty && matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        let child = self.child.as_mut().expect("PTY owns its child");
+        if empty {
+            kill_unreaped(child.as_mut());
         }
-        let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+        let reaped = matches!(child.try_wait(), Ok(Some(_)));
         self.cleanup = empty && reaped;
         self.cleanup
     }
 }
+
+fn kill_unreaped(child: &mut dyn Child) {
+    // No other owner can reap this child between try_wait and the signal.
+    if matches!(child.try_wait(), Ok(None)) {
+        if let Some(pid) = child.process_id().and_then(|id| Pid::from_raw(id as i32)) {
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
         if self.cleanup {
             return;
         }
-        // Forced lifecycle abort cannot strand a stopped gate or running shell.
-        // Best-effort, bounded physical stop; it NEVER sets cleanup_confirmed.
-        // Normal explicit-close/shutdown path awaits authoritative settle above.
-        let uid = rustix::process::getuid().as_raw();
-        if let Ok(mut cleanup) = std::process::Command::new(&self.systemctl)
-            .env_clear()
-            .env("PATH", SAFE_PATH)
-            .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"))
-            .env(
-                "DBUS_SESSION_BUS_ADDRESS",
-                format!("unix:path=/run/user/{uid}/bus"),
-            )
-            .args([
-                "--user",
-                "kill",
-                "--kill-whom=all",
-                "--signal=KILL",
-                &self.unit,
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            let deadline = std::time::Instant::now() + Duration::from_secs(1);
-            while matches!(cleanup.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let _ = cleanup.kill();
-            let _ = cleanup.wait();
-        }
-        let _ = self.child.kill();
-        // Child::kill only signals/HUPs on portable-pty; do not claim a join.
-        let _ = self.child.try_wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        kill_unreaped(child.as_mut());
+        let systemctl = std::mem::take(&mut self.systemctl);
+        let unit = std::mem::take(&mut self.unit);
+        // Run the best-effort scope stop outside the blocking pool so it can
+        // finish during the lifecycle's abort-join window even under load.
+        self.lifecycle.spawn_terminal_cleanup(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            let stop_scope = async {
+                if let Ok(mut stop) = supervisor(&systemctl)
+                    .args(["--user", "kill", "--kill-whom=all", "--signal=KILL", &unit])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, stop.wait()).await,
+                        Ok(Ok(_))
+                    ) {
+                        let _ = stop.start_kill();
+                        let _ = stop.wait().await;
+                    }
+                }
+            };
+            let reap_child = async {
+                while matches!(child.try_wait(), Ok(None)) && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let _ = tokio::join!(stop_scope, reap_child);
+        });
     }
 }

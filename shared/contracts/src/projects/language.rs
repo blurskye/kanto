@@ -2,22 +2,56 @@
 #[cfg(test)]
 mod tests;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
-/// Backend language id for a project path. `.jsx` is sent as `javascript` (the
-/// JavaScript grammar parses JSX and the backend derives javascriptreact from
-/// the extension); `.tsx` keeps `tsx` because the TypeScript grammar does not.
+fn extension(path: &str) -> Option<&str> {
+    Path::new(path).extension()?.to_str()
+}
+
+/// A language named unambiguously by the path's extension.
+pub fn extension_language(path: &str) -> Option<&'static str> {
+    match extension(path)? {
+        "rs" => Some("rust"),
+        "js" | "mjs" | "cjs" => Some("javascript"),
+        "jsx" => Some("javascriptreact"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("typescriptreact"),
+        "json" => Some("json"),
+        "py" | "pyi" => Some("python"),
+        "go" => Some("go"),
+        "c" => Some("c"),
+        "C" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => Some("cpp"),
+        // .h can be C or C++.
+        _ => None,
+    }
+}
+
+/// Editor grammar ID. JavaScript parses JSX, but TypeScript needs the TSX grammar.
 pub fn language_id(path: &str) -> &'static str {
-    match path.rsplit('.').next().unwrap_or("") {
-        "rs" => "rust",
-        "js" | "mjs" | "cjs" | "jsx" => "javascript",
-        "ts" | "mts" | "cts" => "typescript",
-        "tsx" => "tsx",
-        "json" => "json",
-        "py" | "pyi" => "python",
-        "go" => "go",
-        "c" | "h" => "c",
-        "C" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "cpp",
-        _ => "plaintext",
+    match extension_language(path) {
+        Some("javascriptreact") => "javascript",
+        Some("typescriptreact") => "tsx",
+        Some(language) => language,
+        None if extension(path) == Some("h") => "c",
+        None => "plaintext",
+    }
+}
+
+fn canonical(language: &str) -> &str {
+    match language {
+        "jsx" => "javascriptreact",
+        "tsx" => "typescriptreact",
+        "c++" => "cpp",
+        other => other,
+    }
+}
+
+/// LSP language ID for the editor's captured grammar and path.
+pub fn lsp_language<'a>(language: &'a str, path: &str) -> &'a str {
+    match (canonical(language), extension(path)) {
+        ("javascript", Some("jsx")) => "javascriptreact",
+        ("typescript", Some("tsx")) => "typescriptreact",
+        (language, _) => language,
     }
 }
 
@@ -29,16 +63,8 @@ pub fn server_compatible(
     language: &str,
     path: &str,
 ) -> bool {
-    fn canonical(language: &str) -> &str {
-        match language {
-            "jsx" => "javascriptreact",
-            "tsx" => "typescriptreact",
-            "c++" => "cpp",
-            other => other,
-        }
-    }
     fn family(language: &str) -> &str {
-        match canonical(language) {
+        match language {
             "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => {
                 "typescript/javascript"
             }
@@ -46,15 +72,8 @@ pub fn server_compatible(
             other => other,
         }
     }
-    let extension = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str());
-    let language = match (canonical(language), extension) {
-        ("javascript", Some("jsx")) => "javascriptreact",
-        ("typescript", Some("tsx")) => "typescriptreact",
-        (language, _) => language,
-    };
-    let listed = extension.is_some_and(|ext| extensions.iter().any(|item| item == ext));
+    let language = lsp_language(language, path);
+    let listed = extension(path).is_some_and(|ext| extensions.iter().any(|item| item == ext));
     (canonical(server_language) == language
         || (listed && family(server_language) == family(language)))
         && (extensions.is_empty() || listed)
@@ -69,7 +88,6 @@ pub struct TrustedServerView {
     pub file_extensions: Vec<String>,
     pub configured_arguments: bool,
     pub configured_environment: bool,
-    pub configured_working_directory: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,7 +187,7 @@ pub enum LanguageOperation {
         target: LocateTarget,
         offset: u32,
     },
-    /// The edits that rename the symbol everywhere. Nothing is written.
+    /// Rename edits for the synchronized document only. Nothing is written.
     Rename {
         offset: u32,
         new_name: String,
@@ -259,6 +277,10 @@ pub enum LanguageResult {
     Places(Vec<Place>),
     /// Each file's current text and the text after the rename.
     Rename(Vec<crate::tools::project::FileChange>),
+    /// The server is still starting or analyzing; a later read may succeed.
+    Pending {
+        reason: String,
+    },
     Unavailable {
         reason: String,
     },

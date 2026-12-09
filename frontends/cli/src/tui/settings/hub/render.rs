@@ -2,7 +2,10 @@
 //! embedded screen on the right, and a status and hint line at the bottom.
 use super::rows::{Control, Row};
 use super::*;
-use crate::tui::{theme, views::shell::fit_text, widgets};
+use crate::tui::{
+    theme,
+    widgets::{self, fit_text},
+};
 use ratatui::{
     layout::{Alignment, Margin, Rect},
     style::Style,
@@ -10,6 +13,7 @@ use ratatui::{
     widgets::{Block, Clear, Paragraph},
     Frame,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 /// Where each part of the window sits, shared by drawing and hit testing.
@@ -92,7 +96,6 @@ pub(in crate::tui::settings) fn draw(
     };
     draw_search(frame, geometry.search, owner, count, no_color);
     draw_sections(frame, &geometry, owner, no_color);
-    let saved = owner.section.embedded().then_some(false);
     let pane = page_body(geometry.pane, owner.section);
     if pane.y != geometry.pane.y {
         let pages = owner
@@ -120,7 +123,7 @@ pub(in crate::tui::settings) fn draw(
         );
     }
     let embedded = owner.section.embedded() && owner.pane == Pane::Rows && !owner.filtering;
-    let footer = draw_footer(frame, geometry.footer, owner, saved, no_color);
+    let footer = draw_footer(frame, geometry.footer, owner, no_color);
     if owner.section.embedded() {
         draw_embedded(
             frame,
@@ -140,7 +143,16 @@ pub(in crate::tui::settings) fn draw(
                 ..
             }
         ) && owner.leader_pending;
-        draw_modal(frame, geometry.pane, modal, locked.then_some(""), no_color);
+        let hint = if locked {
+            Some("")
+        } else if owner.config_writing()
+            && matches!(modal, Modal::List { id, .. } if search::auto_save(id))
+        {
+            Some("Saving… · Esc done")
+        } else {
+            None
+        };
+        draw_modal(frame, geometry.pane, modal, hint, no_color);
     }
 }
 
@@ -457,7 +469,10 @@ fn row_control(
     } else {
         content / 2
     };
-    let action_glyph = matches!(row.id, Id::BrowserAdd | Id::ImportApply | Id::ImportFile);
+    let action_glyph = matches!(
+        row.id,
+        Id::BrowserAdd | Id::BrowserReload | Id::ImportApply | Id::ImportFile | Id::ImportDiscard
+    );
     if limit == 0 || (row.value.is_empty() && row.control != Control::Text && !action_glyph) {
         return Line::default();
     }
@@ -527,13 +542,7 @@ fn row_control(
     Line::from(trailing)
 }
 
-fn draw_footer(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    owner: &Owner,
-    embedded_saved: Option<bool>,
-    no_color: bool,
-) -> Rect {
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, owner: &Owner, no_color: bool) -> Rect {
     let hints: &[(&str, u8)] = if owner.filtering {
         &[("Type to filter", 2), ("Enter done", 0), ("Esc clear", 0)]
     } else if owner.section.embedded() {
@@ -564,9 +573,10 @@ fn draw_footer(
         ]
     };
     let status = clip(
-        match embedded_saved {
-            Some(_) => "",
-            None => owner.status(),
+        if owner.section.embedded() {
+            ""
+        } else {
+            owner.status()
         },
         usize::from(area.width),
     );
@@ -612,24 +622,42 @@ pub(in crate::tui::settings) fn wrap_chars(line: &str, width: usize) -> Vec<Stri
 
 /// Keep the caret visible without ever exposing a secret, even during paste.
 fn input_text(editor: &Editor, secret: bool, active: bool, width: usize) -> String {
-    use unicode_width::UnicodeWidthStr;
-    let typed = editor.text();
-    let (before, after) = typed.split_at(editor.cursor_byte().min(typed.len()));
-    let (mut before, after) = if secret {
-        (
-            "•".repeat(before.chars().count()),
-            "•".repeat(after.chars().count()),
-        )
-    } else {
-        (before.to_owned(), after.to_owned())
-    };
-    while before.width() + usize::from(active) > width && !before.is_empty() {
-        before.remove(0);
+    if width == 0 {
+        return String::new();
     }
-    clip(
-        &format!("{before}{}{after}", if active { "▏" } else { "" }),
-        width,
-    )
+    let (before, after) = editor.text().split_at(editor.cursor_byte());
+    let caret = if active { "▏" } else { "" };
+    let mut room = width.saturating_sub(caret.width());
+    if secret {
+        let count = before.chars().rev().take(room).count();
+        room -= count;
+        let following = after.chars().take(room).count();
+        return format!("{}{caret}{}", "•".repeat(count), "•".repeat(following));
+    }
+    let mut start = before.len();
+    for (index, grapheme) in before.grapheme_indices(true).rev() {
+        let cells = crate::render::display_text(grapheme).width();
+        if cells > room {
+            break;
+        }
+        room -= cells;
+        start = index;
+    }
+    let mut visible = crate::render::display_text(&before[start..]);
+    visible.push_str(caret);
+    for grapheme in after.graphemes(true) {
+        if room == 0 {
+            break;
+        }
+        let displayed = crate::render::display_text(grapheme);
+        let cells = displayed.width();
+        if cells > room {
+            break;
+        }
+        room -= cells;
+        visible.push_str(&displayed);
+    }
+    visible
 }
 
 /// The lines a modal shows, its title and its key hint.
@@ -698,7 +726,34 @@ fn modal_parts(modal: &Modal, rect: Rect) -> (String, Vec<String>, &'static str)
                 "Tab field · Enter save · Esc cancel",
             )
         }
+        Modal::SearchCombine {
+            fields,
+            cursor,
+            error,
+        } => {
+            let mut lines = Vec::new();
+            for (index, label) in ["Provider", "Model"].into_iter().enumerate() {
+                let selected = index == *cursor;
+                let text = input_text(
+                    &fields[index],
+                    false,
+                    selected,
+                    rect.width.saturating_sub(12) as usize,
+                );
+                let marker = if selected { "›" } else { " " };
+                lines.push(format!("{marker} {label:<8} {text}"));
+            }
+            if let Some(error) = error {
+                lines.extend(wrap_chars(error, rect.width.saturating_sub(2) as usize));
+            }
+            (
+                "Combine model".into(),
+                lines,
+                "Tab field · Enter save · Esc cancel",
+            )
+        }
         Modal::List {
+            id,
             title,
             items,
             cursor,
@@ -706,46 +761,86 @@ fn modal_parts(modal: &Modal, rect: Rect) -> (String, Vec<String>, &'static str)
             error,
             ..
         } => {
+            let body = usize::from(rect.height.saturating_sub(3));
+            let mut errors = error
+                .as_ref()
+                .map(|error| wrap_chars(error, rect.width.saturating_sub(2) as usize))
+                .unwrap_or_default();
+            // Keep space for the editor and, when there is room, the selected item.
+            let editor_rows = usize::from(adding.is_some());
+            let item_rows = usize::from(!items.is_empty() && body > editor_rows + 1);
+            errors.truncate(body.saturating_sub(editor_rows + item_rows));
+            let room = body.saturating_sub(errors.len() + editor_rows);
             let mut lines: Vec<String> = items
                 .iter()
                 .enumerate()
+                .skip(scroll(*cursor, room))
+                .take(room)
                 .map(|(index, item)| format!("{} {item}", if index == *cursor { "›" } else { " " }))
                 .collect();
-            if items.is_empty() && adding.is_none() {
+            if room > 0 && items.is_empty() && adding.is_none() {
                 lines.push("No items yet. Press a to add one.".to_owned());
             }
             if let Some(editor) = adding {
-                lines.push(format!("+ {}▏", editor.text()));
+                lines.push(format!(
+                    "+ {}",
+                    input_text(editor, false, true, rect.width.saturating_sub(4) as usize)
+                ));
             }
-            if let Some(error) = error {
-                lines.push(error.clone());
-            }
+            lines.extend(errors);
             (
                 title.clone(),
                 lines,
-                "a add · x remove · Ctrl+↑↓ move · Esc done",
+                if *id == Id::Search(SearchRow::Overrides) {
+                    if adding.is_some() {
+                        r#"["model", "provider"] · Enter add · Esc cancel"#
+                    } else {
+                        "a add · x remove · Esc done"
+                    }
+                } else {
+                    "a add · x remove · Ctrl+↑↓ move · Esc done"
+                },
             )
         }
-        Modal::Info { title, lines } => {
-            let width = rect.width.saturating_sub(2).max(8) as usize;
+        Modal::Info { title, lines, .. } => {
+            let width = rect.width.saturating_sub(2) as usize;
             let wrapped = lines
                 .iter()
                 .flat_map(|line| wrap_chars(line, width))
                 .collect();
-            (title.clone(), wrapped, "Enter close")
+            (title.clone(), wrapped, "↑↓ scroll · Enter close")
         }
-        Modal::Confirm { question, .. } => {
-            ("Confirm".to_owned(), vec![question.clone()], "y yes · n no")
-        }
+        Modal::Confirm { question, .. } => (
+            "Confirm".to_owned(),
+            wrap_chars(question, rect.width.saturating_sub(2) as usize),
+            "y confirm · Esc cancel · ↑↓ scroll",
+        ),
     }
 }
 
 pub(super) fn modal_scroll_max(modal: &Modal, pane: Rect) -> usize {
-    let width = pane.width.min(64).max(pane.width.min(24));
-    let (_, lines, _) = modal_parts(modal, Rect::new(0, 0, width, pane.height));
-    lines
-        .len()
-        .saturating_sub(pane.height.saturating_sub(3) as usize)
+    let width = pane.width.min(64).saturating_sub(2) as usize;
+    let line_count = match modal {
+        Modal::Text { id, error, .. } => {
+            1 + usize::from(*id == Id::BrowserAdd)
+                + error
+                    .as_ref()
+                    .map_or(0, |error| wrap_chars(error, width).len())
+        }
+        Modal::Custom { error, .. } => {
+            3 + error
+                .as_ref()
+                .map_or(0, |error| wrap_chars(error, width).len())
+        }
+        Modal::Info { lines, .. } => lines.iter().map(|line| wrap_chars(line, width).len()).sum(),
+        Modal::Confirm {
+            id: Id::ConfirmConnection { .. } | Id::ConfirmOAuth { .. },
+            question,
+            ..
+        } => wrap_chars(question, width).len(),
+        _ => 0,
+    };
+    line_count.saturating_sub(pane.height.saturating_sub(3) as usize)
 }
 
 pub(in crate::tui::settings) fn popup_rect(pane: Rect, width: u16, height: u16) -> Rect {
@@ -766,27 +861,29 @@ pub(in crate::tui::settings) fn draw_modal(
     action_hint: Option<&str>,
     no_color: bool,
 ) {
-    let width = pane.width.min(64).max(pane.width.min(24));
-    if let Modal::Confirm { id, question } = modal {
-        let delete = matches!(id, Id::PoolDelete | Id::AgentField(_, AgentField::Delete));
-        let (title, action) = if delete {
-            (question.as_str(), "Delete")
-        } else {
-            ("Confirm", "Confirm")
-        };
-        crate::tui::widgets::confirmation(
-            frame,
-            popup_rect(pane, width, if delete { 3 } else { 5 }),
-            title,
-            (!delete).then_some(question.as_str()),
-            (action, "  y "),
-            "Esc ",
-            delete,
-            no_color,
-        );
-        return;
+    let width = pane.width.min(64);
+    if let Modal::Confirm { id, question, .. } = modal {
+        if !matches!(id, Id::ConfirmConnection { .. } | Id::ConfirmOAuth { .. }) {
+            let delete = matches!(id, Id::PoolDelete | Id::AgentField(_, AgentField::Delete));
+            let (title, action) = if delete {
+                (question.as_str(), "Delete")
+            } else {
+                ("Confirm", "Confirm")
+            };
+            crate::tui::widgets::confirmation(
+                frame,
+                popup_rect(pane, width, if delete { 3 } else { 5 }),
+                title,
+                (!delete).then_some(question.as_str()),
+                (action, "  y "),
+                "Esc ",
+                delete,
+                no_color,
+            );
+            return;
+        }
     }
-    let (_, lines, _) = modal_parts(modal, Rect::new(0, 0, width, pane.height));
+    let (title, lines, hint) = modal_parts(modal, Rect::new(0, 0, width, pane.height));
     let rows = match modal {
         Modal::Choice { options, .. } => options
             .iter()
@@ -797,7 +894,6 @@ pub(in crate::tui::settings) fn draw_modal(
     let wanted = rows.saturating_add(3).min(usize::from(pane.height)) as u16;
     let height = wanted.min(pane.height).max(pane.height.min(4));
     let rect = popup_rect(pane, width, height);
-    let (title, lines, hint) = modal_parts(modal, rect);
     let hint = action_hint.unwrap_or(hint);
     let base = theme::style(no_color, theme::TEXT, theme::BG);
     frame.render_widget(Clear, rect);
@@ -824,12 +920,13 @@ pub(in crate::tui::settings) fn draw_modal(
         inner.width,
         inner.height.saturating_sub(1),
     );
-    let offset = match modal {
-        Modal::Text { error_scroll, .. } | Modal::Custom { error_scroll, .. } => {
-            (*error_scroll).min(lines.len().saturating_sub(body.height as usize))
-        }
+    let body_height = usize::from(body.height);
+    let scroll = match modal {
+        Modal::Text { error_scroll, .. } | Modal::Custom { error_scroll, .. } => *error_scroll,
+        Modal::Info { scroll, .. } | Modal::Confirm { scroll, .. } => *scroll,
         _ => 0,
     };
+    let first = scroll.min(lines.len().saturating_sub(body_height));
     if let Modal::Choice {
         options, cursor, ..
     } = modal
@@ -865,13 +962,15 @@ pub(in crate::tui::settings) fn draw_modal(
                 id, error: Some(_), ..
             } => 1 + usize::from(*id == Id::BrowserAdd),
             Modal::Custom { error: Some(_), .. } => 3,
+            Modal::List { error: Some(_), .. } => lines.len().saturating_sub(1),
+            Modal::SearchCombine { error: Some(_), .. } => 2,
             _ => usize::MAX,
         };
         let body_lines: Vec<Line<'static>> = lines
             .into_iter()
             .enumerate()
-            .skip(offset)
-            .take(body.height as usize)
+            .skip(first)
+            .take(body_height)
             .map(|(index, mut line)| {
                 if action_hint == Some("") {
                     line = line.replace('▏', "");
@@ -891,12 +990,27 @@ pub(in crate::tui::settings) fn draw_modal(
             .collect();
         frame.render_widget(Paragraph::new(body_lines).style(base), body);
     }
+    let footer = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
+    if let Modal::List {
+        adding: Some(_),
+        error: Some(error),
+        ..
+    } = modal
+    {
+        if body.height <= 1 {
+            frame.render_widget(
+                Span::styled(
+                    clip(error, inner.width as usize),
+                    base.fg(theme::color(no_color, theme::RED)).bold(),
+                ),
+                footer,
+            );
+            return;
+        }
+    }
     let hints: Vec<_> = hint
         .split(" · ")
         .map(|part| (part, u8::from(part.starts_with("PgUp"))))
         .collect();
-    frame.render_widget(
-        widgets::hint_footer(&hints, inner.width, no_color),
-        Rect::new(inner.x, inner.bottom() - 1, inner.width, 1),
-    );
+    frame.render_widget(widgets::hint_footer(&hints, inner.width, no_color), footer);
 }

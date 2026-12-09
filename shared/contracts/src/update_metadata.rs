@@ -1,5 +1,11 @@
 //! Installed artifact metadata and bounded installation-owner operations.
 use serde::{Deserialize, Serialize};
+
+/// Candidate, preview and operation IDs share the same wire bounds.
+pub fn valid_update_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledBuild {

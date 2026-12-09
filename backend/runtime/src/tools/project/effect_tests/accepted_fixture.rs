@@ -1,5 +1,5 @@
 //! Shared disposable acceptance setup, not a second budget policy or executor.
-//! Included only by the effect/lifecycle test owners.
+//! Shared by the effect and lifecycle tests.
 use crate::{
     identity::caller::AuthenticatedCaller,
     resources::RuntimeResources,
@@ -69,7 +69,7 @@ pub(super) async fn queue(
     assert!(request
         .memory_settings
         .as_ref()
-        .is_none_or(|memory| !memory.settings.mode.enabled()));
+        .is_none_or(|memory| !memory.settings.layers.agent));
     request
 }
 

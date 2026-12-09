@@ -127,6 +127,18 @@ pub(crate) async fn change_bot_owner(database: &Database, owner: &str) {
 async fn receipt_schema_install_is_append_only_idempotent_and_does_not_backfill_legacy_runs() {
     let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
     crate::storage::db::test_support::seed_user(&fixture.database, "owner").await;
+    sqlx::raw_sql(
+        "drop table composer_submission_receipts;
+        delete from canonical_schema_migrations where name='composer_submission_receipts';",
+    )
+    .execute(fixture.database.pool())
+    .await
+    .unwrap();
+    sqlx::query("insert into messages(chat_id,role,content) values(1,'user',$1)")
+        .bind("Legacy 雪\r\n")
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
     let legacy = "{\"chat_id\":1,\"prompt\":\"Legacy 雪\\r\\n\",\"execution_principal\":\"owner\"}";
     crate::storage::db::queries::runs::submissions::fixture::insert_agent_run(
         &fixture.database,
@@ -140,21 +152,24 @@ async fn receipt_schema_install_is_append_only_idempotent_and_does_not_backfill_
         .fetch_one(fixture.database.pool())
         .await
         .unwrap();
-    install(&fixture.database).await;
-    install(&fixture.database).await;
-    let after: i64 = sqlx::query_scalar("select count(*) from agent_runs")
+    for _ in 0..2 {
+        crate::storage::db::migrations::canonical::migrate(&fixture.database)
+            .await
+            .unwrap();
+        let after: i64 = sqlx::query_scalar("select count(*) from agent_runs")
+            .fetch_one(fixture.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(before, after);
+        let retained: String = sqlx::query_scalar(
+            "select request_json from agent_runs where id='historical-absent-original'",
+        )
         .fetch_one(fixture.database.pool())
         .await
         .unwrap();
-    assert_eq!(before, after);
-    let retained: String = sqlx::query_scalar(
-        "select request_json from agent_runs where id='historical-absent-original'",
-    )
-    .fetch_one(fixture.database.pool())
-    .await
-    .unwrap();
-    assert_eq!(retained.as_bytes(), legacy.as_bytes());
-    assert_eq!(counts(&fixture.database).await.receipts, 0);
+        assert_eq!(retained.as_bytes(), legacy.as_bytes());
+        assert_eq!(counts(&fixture.database).await.receipts, 0);
+    }
     let _ = std::fs::remove_dir_all(fixture.root);
 }
 
@@ -210,7 +225,6 @@ async fn receipt_migration_foreign_owner_and_failed_ledger_write_leave_no_partia
     .await
     .unwrap();
     assert_eq!(schema_count, 0);
-    let _ = std::fs::remove_dir_all(fixture.root);
 }
 
 #[tokio::test]
@@ -249,5 +263,4 @@ async fn receipt_storage_rejects_unbound_acceptance_without_partial_identity() {
     .is_err());
     tx.rollback().await.unwrap();
     assert_eq!(counts(&fixture.database).await.receipts, 0);
-    let _ = std::fs::remove_dir_all(fixture.root);
 }

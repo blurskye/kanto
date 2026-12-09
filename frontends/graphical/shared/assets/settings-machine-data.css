@@ -1,3 +1,14 @@
+/* Mask the value at any width, including desktop settings in a narrow window. */
+#secret-value[data-masked="true"] { -webkit-text-security: disc; }
+@supports not (-webkit-text-security: disc) {
+  #secret-value[data-masked="true"] {
+    color: transparent;
+    caret-color: var(--text);
+    forced-color-adjust: none;
+  }
+  #secret-value[data-masked="true"]::selection { color: transparent; }
+}
+
 /* Settings › Machines, Projects, Secrets, Network and Data & updates on the wide layout,
    from the crisp mock (settings/MachinePanel, SecretsPanel, NetworkPanel, StoragePanel,
    BackupPanel, DiagnosticsPanel, AboutPanel, desktop/ProjectsPanel, ProjectDetail,
@@ -11,8 +22,7 @@
   .sk-secret-eye { position: absolute; right: 2px; display: grid; place-items: center; width: 24px; height: 24px; min-height: 0; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--muted); }
   .sk-secret-eye:hover:enabled { background: var(--hover); color: var(--text); }
   .sk-secret-eye button { width: 24px; height: 24px; min-height: 0; border-radius: 4px; }
-  /* A secret value: one line that grows, hidden until the eye is pressed. */
-  .secret-value.masked { -webkit-text-security: disc; }
+  /* Keep the value field usable for multiline credentials. */
   textarea.sk-input.secret-line { height: auto; min-height: 28px; max-height: 120px; padding: 5px 32px 5px 10px; line-height: 16px; field-sizing: content; resize: none; }
 
   /* A section title the page header already says: hidden, its actions stay right. */

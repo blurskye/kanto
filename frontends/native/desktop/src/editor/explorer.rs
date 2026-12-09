@@ -10,23 +10,27 @@ use crate::{
 };
 use gpui::{
     div, prelude::*, AnyElement, ClickEvent, Context, EventEmitter, FocusHandle, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, Render, SharedString, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Window,
 };
-use kanto_client::project_files::ProjectFilesConnection;
+use kanto_client::{connection::ClientError, project_files::ProjectFilesConnection};
 use kanto_contracts::projects::file_tree::{
     DirectoryListing, EntryKind, ListDirectory, MAX_SCAN_ENTRIES,
 };
 use std::{future::Future, time::Duration};
 
-/// Retry only an unsuccessful read, never a healthy one.
-pub(super) async fn retry_read<T, E, F: Future<Output = Result<T, E>>>(
+/// Retry a read only after a transient transport or service failure.
+pub(super) async fn retry_read<T, F: Future<Output = Result<T, ClientError>>>(
     mut read: impl FnMut() -> F,
-) -> Result<T, E> {
+) -> Result<T, ClientError> {
     for delay in [250, 1000] {
-        if let Ok(value) = read().await {
-            return Ok(value);
+        match read().await {
+            Err(
+                ClientError::Offline | ClientError::Rejected(408 | 429 | 500 | 502 | 503 | 504),
+            ) => {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            result => return result,
         }
-        tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     read().await
 }
@@ -49,6 +53,7 @@ pub struct Explorer {
     active: Option<String>,
     focus: FocusHandle,
     cursor: usize,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<ExplorerEvent> for Explorer {}
@@ -59,11 +64,20 @@ impl Explorer {
             session,
             tree: Tree::new(project),
             active: None,
-            focus: cx.focus_handle(),
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
             cursor: 0,
+            scroll: ScrollHandle::new(),
         };
         explorer.load_directory("", cx);
         explorer
+    }
+
+    pub fn focus_handle(&self) -> gpui::FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn focus(&self, window: &mut Window) {
+        window.focus(&self.focus);
     }
 
     pub fn collapse(&mut self, cx: &mut Context<Self>) {
@@ -73,42 +87,60 @@ impl Explorer {
     }
 
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let entries: Vec<_> = self
-            .tree
-            .rows()
-            .into_iter()
-            .filter_map(|row| match row {
-                Row::Entry {
-                    path, kind, open, ..
-                } => Some((path, kind, open)),
-                _ => None,
-            })
+        let rows = self.tree.rows();
+        let actions: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| actionable(row))
             .collect();
-        if entries.is_empty() {
+        if actions.is_empty() {
             return;
         }
-        self.cursor = self.cursor.min(entries.len() - 1);
+        self.cursor = self.cursor.min(actions.len() - 1);
         match event.keystroke.key.as_str() {
             "up" => self.cursor = self.cursor.saturating_sub(1),
-            "down" => self.cursor = (self.cursor + 1).min(entries.len() - 1),
+            "down" => self.cursor = (self.cursor + 1).min(actions.len() - 1),
             "home" => self.cursor = 0,
-            "end" => self.cursor = entries.len() - 1,
-            "enter" | "space" => {
-                let (path, kind, _) = &entries[self.cursor];
-                if *kind == EntryKind::Directory {
-                    self.toggle_directory(path.clone(), cx);
-                } else if *kind == EntryKind::File {
-                    self.open_file(path.clone(), cx);
-                }
-            }
+            "end" => self.cursor = actions.len() - 1,
+            "enter" | "space" => match actions[self.cursor].1 {
+                Row::Entry {
+                    path,
+                    kind: EntryKind::Directory,
+                    ..
+                } => self.toggle_directory(path.clone(), cx),
+                Row::Entry {
+                    path,
+                    kind: EntryKind::File,
+                    ..
+                } => self.open_file(path.clone(), cx),
+                Row::Note { dir, .. } => self.load_directory(dir, cx),
+                _ => {}
+            },
             "right" | "left" => {
-                let (path, kind, open) = &entries[self.cursor];
-                if *kind == EntryKind::Directory && *open == (event.keystroke.key == "left") {
-                    self.toggle_directory(path.clone(), cx);
+                if let Row::Entry {
+                    path,
+                    kind: EntryKind::Directory,
+                    open,
+                    ..
+                } = actions[self.cursor].1
+                {
+                    if *open == (event.keystroke.key == "left") {
+                        self.toggle_directory(path.clone(), cx);
+                    }
                 }
             }
             _ => return,
         }
+        let top = px(2. + actions[self.cursor].0 as f32 * ROW_HEIGHT);
+        let bottom = top + px(ROW_HEIGHT);
+        let viewport = self.scroll.bounds().size.height;
+        let mut offset = self.scroll.offset();
+        if top < -offset.y {
+            offset.y = -top;
+        } else if bottom > -offset.y + viewport {
+            offset.y = viewport - bottom;
+        }
+        self.scroll.set_offset(offset);
         cx.stop_propagation();
         cx.notify();
     }
@@ -123,7 +155,7 @@ impl Explorer {
 
     /// Lists the folders above a file, so its row shows in the tree.
     pub fn reveal(&mut self, path: &str, cx: &mut Context<Self>) {
-        for folder in self.tree.reveal_file(path) {
+        if let Some(folder) = self.tree.reveal_file(path) {
             self.load_directory(&folder, cx);
         }
         cx.notify();
@@ -139,7 +171,6 @@ impl Explorer {
 
     fn fetch_directory(&mut self, dir: String, request: ListDirectory, cx: &mut Context<Self>) {
         let connection = self.session.connection.clone();
-        let can_restart = request.cursor.is_some();
         net::run(
             cx,
             async move {
@@ -147,31 +178,31 @@ impl Explorer {
                     .await
                     .map_err(|err| err.to_string())
             },
-            move |explorer, result, cx| explorer.directory_loaded(dir, can_restart, result, cx),
+            move |explorer, result, cx| explorer.directory_loaded(dir, result, cx),
         );
     }
 
     fn directory_loaded(
         &mut self,
         dir: String,
-        can_restart: bool,
         result: Result<DirectoryListing, String>,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(DirectoryListing::Page(page)) => {
                 self.tree.apply(&dir, page);
-                if self.tree.wants_more(&dir) {
-                    self.load_directory(&dir, cx);
+                if let Some(folder) = self.tree.continue_reveal(false) {
+                    self.load_directory(&folder, cx);
                     return;
                 }
             }
-            Ok(DirectoryListing::StaleCursor) if can_restart => {
-                let request = self.tree.restart(&dir);
-                self.fetch_directory(dir, request, cx);
-                return;
+            Ok(DirectoryListing::StaleCursor) => {
+                if let Some(request) = self.tree.restart(&dir) {
+                    self.fetch_directory(dir, request, cx);
+                    return;
+                }
             }
-            _ => self.tree.fail(&dir),
+            Err(_) => self.tree.fail(&dir),
         }
         cx.notify();
     }
@@ -188,11 +219,25 @@ impl Explorer {
     }
 }
 
+fn actionable(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Entry {
+            kind: EntryKind::Directory | EntryKind::File,
+            ..
+        } | Row::Note {
+            note: Note::More | Note::Retry,
+            ..
+        }
+    )
+}
+
 impl Render for Explorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
         let mut list = div()
             .id("editor-tree")
+            .track_scroll(&self.scroll)
             .size_full()
             .track_focus(&self.focus)
             .on_mouse_down(
@@ -205,10 +250,9 @@ impl Render for Explorer {
             .py(px(2.));
         let mut entry_index = 0;
         for (index, row) in self.tree.rows().into_iter().enumerate() {
-            let keyboard = matches!(row, Row::Entry { .. })
-                && entry_index == self.cursor
-                && self.focus.is_focused(window);
-            if matches!(row, Row::Entry { .. }) {
+            let is_action = actionable(&row);
+            let keyboard = is_action && entry_index == self.cursor && self.focus.is_focused(window);
+            if is_action {
                 entry_index += 1;
             }
             list = list.child(div().when(keyboard, |s| s.bg(theme.hover)).child(tree_row(
@@ -225,7 +269,7 @@ impl Render for Explorer {
 
 pub(super) fn file_icon(path: &str) -> &'static str {
     match kanto_frontend_shared::editor::language_id(path) {
-        "python" | "rust" | "javascript" | "typescript" | "json" | "html" | "css" => icons::CODE,
+        "python" | "rust" | "javascript" | "typescript" | "json" => icons::CODE,
         _ => icons::FILE,
     }
 }
@@ -233,8 +277,7 @@ pub(super) fn file_icon(path: &str) -> &'static str {
 pub(super) fn file_color(path: &str, theme: Theme) -> gpui::Hsla {
     match kanto_frontend_shared::editor::language_id(path) {
         "python" | "typescript" | "json" => gpui::rgb(0x70a8df).into(),
-        "markdown" => gpui::rgb(0xb89bc6).into(),
-        "yaml" | "toml" | "javascript" => gpui::rgb(0xe7bb72).into(),
+        "javascript" => gpui::rgb(0xe7bb72).into(),
         _ => theme.muted,
     }
 }
@@ -251,6 +294,7 @@ mod tests {
     fn a_recovered_directory_read_replaces_rows_without_a_notice(cx: &mut gpui::TestAppContext) {
         let view = cx.new(|cx| Explorer {
             session: Session {
+                machine: None,
                 runtime_id: "r".into(),
                 connection: HttpConnection::new("http://localhost:9", "test-token")
                     .unwrap()
@@ -260,6 +304,7 @@ mod tests {
             active: None,
             focus: cx.focus_handle(),
             cursor: 0,
+            scroll: ScrollHandle::new(),
         });
         view.update(cx, |view, cx| {
             let page = |name: &str| {
@@ -279,10 +324,19 @@ mod tests {
                     skipped_unsafe_names: 0,
                 }))
             };
-            view.directory_loaded("".into(), false, page("old"), cx);
-            view.tree.restart("");
-            view.directory_loaded("".into(), false, Err("read interrupted".into()), cx);
-            view.directory_loaded("".into(), false, page("new"), cx);
+            view.directory_loaded("".into(), page("old"), cx);
+            assert!(view.tree.restart("").is_some());
+            view.directory_loaded("".into(), Err("read interrupted".into()), cx);
+            assert_eq!(
+                view.tree.rows().last(),
+                Some(&Row::Note {
+                    depth: 0,
+                    dir: String::new(),
+                    note: Note::Retry,
+                })
+            );
+            assert!(view.tree.request("").is_some());
+            view.directory_loaded("".into(), page("new"), cx);
             assert!(
                 matches!(view.tree.rows().as_slice(), [Row::Entry { name, .. }] if name == "new")
             );
@@ -385,16 +439,23 @@ fn tree_row(
                 .text_size(px(12.))
                 .text_color(theme.muted);
             match note {
+                Note::Loading => line
+                    .child(crate::motion::loading_mark("Loading folder", theme))
+                    .into_any_element(),
                 Note::Truncated => line
                     .child(format!(
                         "Only the first {MAX_SCAN_ENTRIES} entries are shown."
                     ))
                     .into_any_element(),
-                Note::More => {
+                Note::More | Note::Retry => {
                     line.cursor_pointer()
                         .hover(move |style| style.text_color(theme.text))
                         .active(move |style| style.text_color(theme.text))
-                        .child("Show more")
+                        .child(if note == Note::More {
+                            "Show more"
+                        } else {
+                            "Retry folder"
+                        })
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.load_directory(&dir, cx)
                         }))

@@ -25,13 +25,20 @@ pub struct Entry {
 pub struct AdapterClient {
     capture: Option<crate::configuration::network::CapturedHttpClient>,
     request_timeout: std::time::Duration,
+    operation_deadline: Option<tokio::time::Instant>,
     guard: Option<std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>>,
     token_received: Option<std::sync::Arc<TokenReceived>>,
+    tool_request_started: std::sync::atomic::AtomicBool,
     refresh_lock: std::sync::Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
+    runtime_data_dir: Option<std::path::PathBuf>,
     pub data: AdapterData,
 }
 
 impl AdapterClient {
+    pub(crate) fn credential_database(&self) -> &Database {
+        &self.data.database
+    }
+
     /// Construct a storage-only client; HTTP requires an authorized capture.
     pub fn new(
         database: Database,
@@ -44,9 +51,12 @@ impl AdapterClient {
     pub fn for_provider(database: Database, provider_id: &'static str) -> Self {
         Self {
             capture: None,
+            runtime_data_dir: None,
             request_timeout: std::time::Duration::from_secs(15),
+            operation_deadline: None,
             guard: None,
             token_received: None,
+            tool_request_started: std::sync::atomic::AtomicBool::new(false),
             refresh_lock: std::sync::Mutex::new(None),
             data: AdapterData {
                 database,
@@ -94,9 +104,12 @@ impl AdapterClient {
     ) -> Self {
         Self {
             capture: Some(capture),
+            runtime_data_dir: None,
             request_timeout: std::time::Duration::from_secs(15),
+            operation_deadline: None,
             guard: None,
             token_received: None,
+            tool_request_started: std::sync::atomic::AtomicBool::new(false),
             refresh_lock: std::sync::Mutex::new(None),
             data: AdapterData {
                 database,
@@ -104,10 +117,31 @@ impl AdapterClient {
             },
         }
     }
+    pub(crate) fn with_runtime_data_dir(mut self, path: &std::path::Path) -> Self {
+        self.runtime_data_dir = Some(path.to_owned());
+        self
+    }
+
+    pub(crate) fn runtime_data_dir(&self) -> anyhow::Result<&std::path::Path> {
+        self.runtime_data_dir
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Provider runtime data directory is unavailable."))
+    }
+
     pub(crate) fn with_request_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
+
+    pub(crate) fn set_operation_deadline(&mut self, deadline: tokio::time::Instant) {
+        self.operation_deadline = Some(deadline);
+    }
+
+    /// The caller's deadline for the full exchange, not the per-request timeout.
+    pub(crate) fn operation_deadline(&self) -> Option<tokio::time::Instant> {
+        self.operation_deadline
+    }
+
     pub(crate) fn with_refresh_lock(self, lock: tokio::sync::OwnedMutexGuard<()>) -> Self {
         *self
             .refresh_lock
@@ -208,6 +242,30 @@ impl AdapterClient {
     pub fn post(&self, url: impl reqwest::IntoUrl) -> AdapterRequest {
         self.request(reqwest::Method::POST, url)
     }
+
+    pub(crate) fn tool_request_started(&self) -> bool {
+        self.tool_request_started
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record possible execution only after setup and final dispatch checks.
+    pub(crate) async fn send_tool(
+        &self,
+        request: AdapterRequest,
+    ) -> anyhow::Result<reqwest::Response> {
+        use crate::integrations::mcp::DispatchGuard;
+
+        request
+            .captured()?
+            .send_with_final_guard(
+                || async { Ok(()) },
+                || async {
+                    self.mark_tool_request_started();
+                    Ok(())
+                },
+            )
+            .await
+    }
 }
 
 impl crate::integrations::mcp::DispatchGuard for AdapterClient {
@@ -215,6 +273,17 @@ impl crate::integrations::mcp::DispatchGuard for AdapterClient {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
         Box::pin(self.authorize_dispatch())
+    }
+
+    fn mark_tool_request_started(&self) {
+        self.tool_request_started
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn http_dispatch_guard(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::configuration::network::HttpDispatchGuard>> {
+        self.guard.clone()
     }
 }
 
@@ -257,14 +326,32 @@ impl AdapterRequest {
         self.0 = self.0.map(|r| r.timeout(value));
         self
     }
+    fn captured(self) -> anyhow::Result<crate::configuration::network::CapturedRequest> {
+        self.0.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Adapter HTTP requires an authorized captured transport; no request was sent."
+            )
+        })
+    }
+
     pub async fn send(self) -> anyhow::Result<reqwest::Response> {
-        self.0
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Adapter HTTP requires an authorized captured transport; no request was sent."
-                )
-            })?
-            .send()
+        self.captured()?.send().await
+    }
+
+    /// Bound the start of dispatch, not the time spent waiting for the response.
+    pub(crate) async fn send_before(
+        self,
+        deadline: tokio::time::Instant,
+        expired: &str,
+    ) -> anyhow::Result<reqwest::Response> {
+        self.captured()?
+            .send_with_final_guard(
+                || async { Ok(()) },
+                || async move {
+                    anyhow::ensure!(tokio::time::Instant::now() < deadline, "{expired}");
+                    Ok(())
+                },
+            )
             .await
     }
 }

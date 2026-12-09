@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import '../bridge.dart';
+import '../loading_spinner.dart';
 import 'phone_settings_detail.dart';
 import 'settings_widgets.dart';
 import 'settings_icon.dart';
@@ -81,7 +82,7 @@ class _StorageDataPageState extends State<StorageDataPage> {
 
   @override
   Widget build(BuildContext context) => PhoneSettingsDetail(
-    title: 'Storage & data',
+    title: 'Storage',
     referenceStyle: true,
     topPadding: 22,
     surfaceColor: focusSettingsBackground(context),
@@ -101,9 +102,7 @@ class _StorageDataPageState extends State<StorageDataPage> {
           }
           final data = _read.value;
           if (data == null) {
-            return const Center(
-              child: CircularProgressIndicator(strokeWidth: 2),
-            );
+            return const LoadingSpinner('Loading');
           }
           final usage = data['usage'] as Map<String, dynamic>;
           final infrastructure = data['infrastructure'] as Map<String, dynamic>;
@@ -133,6 +132,8 @@ class _StorageDataPageState extends State<StorageDataPage> {
                       ),
                       PhoneSettingsTile(
                         title: 'Attachments',
+                        subtitle:
+                            '${usage['attachment_count']} · ${_bytes(usage['attachment_stored_bytes'] as num)}',
                         iconWidget: const WebIcon.folder(size: 16),
                         referenceStyle: true,
                         padding: const EdgeInsets.symmetric(
@@ -177,7 +178,7 @@ class _StorageDataPageState extends State<StorageDataPage> {
                 ),
               ),
               Text(
-                'Provider usage is kept for ${usage['retention']['usage_cache_days']} days and cleaned up automatically.',
+                'Manual cleanup can remove usage snapshots and provider response events older than ${usage['retention']['usage_cache_days']} days.',
                 style: TextStyle(
                   fontSize: 11,
                   height: 1.5,

@@ -13,7 +13,7 @@ use kanto_contracts::configuration::{
     Configuration, EditorCommand, EditorPreferences, LanguageServerChoice,
 };
 use kanto_contracts::lsp::{KnownLspServer, LspServerConfig};
-use kanto_contracts::projects::language::TrustedServerView;
+use kanto_contracts::projects::language::{server_compatible, TrustedServerView};
 use std::collections::BTreeMap;
 
 #[derive(Clone)]
@@ -143,6 +143,11 @@ pub(crate) fn EditorSettingsPanel(
     let page_source = source.clone();
     let on_save =
         use_callback(move |vim: Option<bool>| save(app, draft, error, page_source.clone(), vim));
+    let servers = use_servers(source.clone());
+    let setup_source = source.clone();
+    let on_setup = use_callback(move |server: KnownLspServer| {
+        set_up(app, draft, error, setup_source.clone(), servers, server);
+    });
     let Some(value) = draft() else {
         return rsx! { if let Some(message) = error() { p { role: "alert", "{message}" } Button { onclick: move |_| retry += 1, "Retry" } } };
     };
@@ -164,7 +169,7 @@ pub(crate) fn EditorSettingsPanel(
                     source.endpoint()?.load_configuration().await }.await;
                     if source.revalidate().await.is_err() || !source.current() || review_generation() != review || !draft.peek().as_ref().is_some_and(|d| d.matches(capture)) { return; }
                     match result { Ok(saved) if saved.revision >= capture.revision && app.peek().configuration.as_ref().is_none_or(|known| known.revision <= saved.revision) => reviewed.set(Some(Reviewed { saved, capture })),
-                        Ok(_) => error.set(Some("Older saved settings were returned. Your edits were kept.".into())), Err(_) => error.set(Some("Could not read the current saved settings.".into())) }
+                        Ok(_) => save_failed(app, error, "Older saved settings were returned. Your edits were kept."), Err(_) => save_failed(app, error, "Could not read the current saved settings.") }
                 });
             }, "Review saved version" }
         }
@@ -185,167 +190,303 @@ pub(crate) fn EditorSettingsPanel(
         }
     };
     if compact {
-        return rsx! { phone::PhoneEditorSettings { app, draft, error, current,
+        return rsx! { phone::PhoneEditorSettings { draft, error, current, servers, on_setup,
             on_vim: move |_| save(app, draft, error, switch_source.clone(), Some(!vim)),
             {actions}
         } };
     }
     let show_actions = dirty || value.pending || error().is_some() || reviewed().is_some();
-    rsx! { desktop::EditorPage { app, draft, error, current, on_save, actions, show_actions } }
+    rsx! { desktop::EditorPage { draft, current, servers, on_setup, on_save, actions, show_actions } }
 }
-/// Signals the language servers block reads and writes. Each one is a handle, so they travel together.
-#[derive(Clone, Copy)]
-struct TrustSignals {
-    app: Signal<AppState>,
-    draft: Signal<Option<Draft>>,
-    error: Signal<Option<String>>,
-    trusted: Signal<Vec<TrustedServerView>>,
-    status: Signal<Option<String>>,
-    busy: Signal<bool>,
+#[derive(Clone, Copy, PartialEq)]
+struct Servers {
+    found: Signal<Option<Vec<KnownLspServer>>>,
+    registered: Signal<BTreeMap<String, RegisteredFiles>>,
+    error: Signal<Option<&'static str>>,
+    retry: Signal<()>,
 }
 
-/// The language servers on this computer. The daemon lists the servers it knows and the path each is
-/// installed at on its own machine, so this block never searches its own PATH. A server found there
-/// gets one button, as in the desktop app: it is registered at that path, its language row uses it
-/// with errors on, and the settings are saved.
-#[component]
-fn LanguageServerTrust(
-    app: Signal<AppState>,
-    draft: Signal<Option<Draft>>,
-    error: Signal<Option<String>>,
-) -> Element {
-    let source =
-        use_hook(move || super::settings_services::RequestOwner::runtime(run_view::capture(app)));
-    let trusted = use_signal(Vec::<TrustedServerView>::new);
-    let mut found = use_signal(Vec::<KnownLspServer>::new);
-    let status = use_signal(|| None::<String>);
-    let busy = use_signal(|| false);
-    let signals = TrustSignals {
-        app,
-        draft,
-        error,
-        trusted,
-        status,
-        busy,
+struct RegisteredFiles {
+    language_id: String,
+    extensions: Vec<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Registration {
+    Missing,
+    Compatible,
+    Incompatible,
+}
+
+fn use_servers(source: super::settings_services::RequestOwner) -> Servers {
+    let mut servers = Servers {
+        found: use_signal(|| None),
+        registered: use_signal(Default::default),
+        error: use_signal(|| None),
+        retry: use_signal(|| ()),
     };
-    let load_source = source.clone();
     use_effect(move || {
-        let source = load_source.clone();
+        let _ = (servers.retry)();
+        if !source.current() {
+            return;
+        }
+        servers.error.set(None);
+        servers.found.set(None);
+        let source = source.clone();
         spawn(async move {
             let listed = async {
                 source.revalidate().await?;
                 let endpoint = source.endpoint()?;
-                let servers = endpoint.trusted_language_servers().await?;
-                let known = endpoint.known_language_servers().await?;
-                Ok::<_, kanto_client::connection::ClientError>((servers, known))
+                let registered = endpoint.trusted_language_servers().await?;
+                let found = endpoint.known_language_servers().await?;
+                Ok::<_, kanto_client::connection::ClientError>((registered, found))
             }
             .await;
-            if let Ok((servers, known)) = listed {
-                let mut trusted = signals.trusted;
-                trusted.set(servers);
-                found.set(known);
+            if !source.current() {
+                return;
+            }
+            match listed {
+                Ok((registered, found)) => {
+                    servers.set_registered(registered);
+                    servers.found.set(Some(found));
+                }
+                Err(_) => servers.error.set(Some("Couldn't find language servers.")),
             }
         });
     });
-    let current = source.current();
-    let servers: Vec<(KnownLspServer, bool, String)> = found()
-        .into_iter()
-        .map(|server| {
-            let registered = trusted().iter().any(|view| view.id == server.id);
-            let label = language_label(&server.language_id);
-            (server, registered, label)
-        })
-        .collect();
-    rsx! {
-        h3 { "Language servers" }
-        p { class: "settings-release-help", "Kanto runs a language server only after you set it up here. A server must be installed on the computer Kanto runs on." }
-        if let Some(message) = status() { p { role: "status", "{message}" } }
-        if servers.is_empty() { p { class: "settings-release-help", "No language servers were found on this computer." } }
-        for (server, registered, label) in servers {
-            Div { key: "{server.id}", class: "grid gap-2",
-                if registered {
-                    p { "{server.id} is set up for {label}." }
-                } else if server.path.is_some() {
-                    p { "{server.id} found" }
-                    Button { class: "kanto-button", r#type: "button", disabled: !current || busy(),
-                        onclick: { let source = source.clone(); let server = server.clone(); move |_| set_up(signals, source.clone(), server.clone()) },
-                        "Use for {label}" }
-                } else {
-                    p { class: "settings-release-help", "{server.command} isn't installed where Kanto runs." }
-                }
-            }
+    servers
+}
+
+impl Servers {
+    fn set_registered(mut self, servers: Vec<TrustedServerView>) {
+        self.registered.set(
+            servers
+                .into_iter()
+                .map(|server| {
+                    (
+                        server.id,
+                        RegisteredFiles {
+                            language_id: server.language_id,
+                            extensions: server.file_extensions,
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    fn registration(self, server: &KnownLspServer) -> Registration {
+        let registered = self.registered.read();
+        let Some(files) = registered.get(&server.id) else {
+            return Registration::Missing;
+        };
+        if server.file_extensions.iter().all(|extension| {
+            server_compatible(
+                &files.language_id,
+                &files.extensions,
+                &server.language_id,
+                &format!("file.{extension}"),
+            )
+        }) {
+            Registration::Compatible
+        } else {
+            Registration::Incompatible
         }
     }
 }
 
-/// Registers a found server at the path the daemon found it at. Then its language row uses it with
-/// errors on, and the settings are saved.
-fn set_up(
-    signals: TrustSignals,
-    source: super::settings_services::RequestOwner,
-    server: KnownLspServer,
-) {
-    let Some(path) = server.path.clone() else {
-        return;
-    };
-    let config = LspServerConfig {
-        id: server.id.clone(),
-        language_id: server.language_id.clone(),
-        command: path,
-        args: server.args.clone(),
-        env: BTreeMap::new(),
-        file_extensions: server.file_extensions.clone(),
-        working_dir: None,
-    };
-    let TrustSignals {
-        app,
-        mut draft,
-        error,
-        mut trusted,
-        mut status,
-        mut busy,
-    } = signals;
-    busy.set(true);
-    status.set(None);
-    let save_source = source.clone();
-    spawn(async move {
-        let result = async {
-            source.revalidate().await?;
-            let endpoint = source.endpoint()?;
-            endpoint.register_language_server(config).await?;
-            endpoint.trusted_language_servers().await
+#[component]
+fn ServerDiscoveryError(servers: Servers) -> Element {
+    let mut retry = servers.retry;
+    rsx! {
+        if let Some(message) = (servers.error)() {
+            p { role: "status", "{message}" }
+            Button { class: "kanto-button", r#type: "button",
+                onclick: move |_| retry.set(()), "Retry" }
         }
-        .await;
-        busy.set(false);
-        let name = server.id.clone();
-        match result {
-            Ok(servers) => {
-                trusted.set(servers);
-                let adopted = draft.with_mut(|d| adopt_server(d, &server.language_id, &server.id));
-                if adopted {
-                    save(app, draft, error, save_source, None);
-                    status.set(Some(format!(
-                        "{name} is set up. Open a file in its language to use it."
-                    )));
-                } else {
-                    status.set(Some(format!(
-                        "{name} is set up. Add a language row to use it."
-                    )));
+    }
+}
+
+#[component]
+fn ArgumentFields(args: Vec<String>, on_change: EventHandler<Vec<String>>) -> Element {
+    rsx! {
+        Div { class: "grid gap-2", role: "group", aria_label: "Arguments",
+            span { "Arguments" }
+            for (index, argument) in args.iter().enumerate() {
+                Div { class: "flex gap-2",
+                    Textarea { class: "kanto-field", rows: 1, aria_label: format!("Argument {}", index + 1),
+                        value: argument.to_owned(), oninput: {
+                            let args = args.clone();
+                            move |event: FormEvent| {
+                                let mut next = args.clone();
+                                next[index] = event.value();
+                                on_change.call(next);
+                            }
+                        }
+                    }
+                    Button { class: "kanto-button", r#type: "button", aria_label: format!("Remove argument {}", index + 1),
+                        onclick: {
+                            let args = args.clone();
+                            move |_| {
+                                let mut next = args.clone();
+                                next.remove(index);
+                                on_change.call(next);
+                            }
+                        }, "Remove" }
                 }
             }
-            Err(_) => status.set(Some(format!(
-                "Couldn't set up {name}. Check that it is installed, then try again."
-            ))),
+            Button { class: "kanto-button", r#type: "button", disabled: args.len() >= 32,
+                onclick: move |_| {
+                    let mut next = args.clone();
+                    next.push(String::new());
+                    on_change.call(next);
+                }, "Add argument" }
+        }
+    }
+}
+
+fn saved_server(draft: &Draft, server: &KnownLspServer) -> bool {
+    draft
+        .base
+        .preferences
+        .editor
+        .language_servers
+        .iter()
+        .any(|row| {
+            row.language == server.language_id
+                && row.server_id.as_deref() == Some(server.id.as_str())
+        })
+}
+
+fn setup_request(draft: &Draft, server: &KnownLspServer) -> Option<Draft> {
+    if draft.pending || draft.composing {
+        return None;
+    }
+    let mut next = draft.clone();
+    if !adopt_server(&mut next, &server.language_id, &server.id) {
+        return None;
+    }
+    next.value.valid().then_some(next)
+}
+
+fn set_up(
+    app: Signal<AppState>,
+    mut draft: Signal<Option<Draft>>,
+    mut error: Signal<Option<String>>,
+    source: super::settings_services::RequestOwner,
+    mut servers: Servers,
+    server: KnownLspServer,
+) {
+    if !source.current() {
+        return;
+    }
+    let set_up_missing = servers.registration(&server) == Registration::Missing;
+    let Some((capture, mut next)) = draft.with_mut(|draft| {
+        let draft = draft.as_mut()?;
+        let next = setup_request(draft, &server)?;
+        draft.advance();
+        draft.pending = true;
+        Some((draft.capture(), next))
+    }) else {
+        return;
+    };
+    error.set(None);
+    spawn(async move {
+        let unchanged = || {
+            draft
+                .peek()
+                .as_ref()
+                .is_some_and(|d| d.pending && d.matches(capture))
+        };
+        let result = async {
+            source.revalidate().await?;
+            if !unchanged() {
+                return Err(kanto_client::connection::ClientError::StaleContext);
+            }
+            let endpoint = source.endpoint()?;
+            let registered = endpoint.trusted_language_servers().await?;
+            if !source.current() || !unchanged() {
+                return Err(kanto_client::connection::ClientError::StaleContext);
+            }
+            servers.set_registered(registered);
+            match servers.registration(&server) {
+                Registration::Compatible => Ok(false),
+                Registration::Missing if set_up_missing => {
+                    let path = server
+                        .path
+                        .clone()
+                        .ok_or(kanto_client::connection::ClientError::StaleContext)?;
+                    endpoint
+                        .register_language_server_if_absent(LspServerConfig {
+                            id: server.id.clone(),
+                            language_id: server.language_id.clone(),
+                            command: path,
+                            args: server.args.clone(),
+                            env: BTreeMap::new(),
+                            file_extensions: server.file_extensions.clone(),
+                        })
+                        .await?;
+                    Ok(true)
+                }
+                _ => Err(kanto_client::connection::ClientError::Conflict),
+            }
+        }
+        .await;
+        let can_save = unchanged();
+        let current = source.current();
+        draft.with_mut(|d| {
+            if let Some(d) = d {
+                if d.pending && d.operation == capture.operation {
+                    d.pending = false;
+                }
+            }
+        });
+        if !current {
+            return;
+        }
+        let Ok(registered) = result else {
+            if can_save {
+                save_failed(app, error, "Couldn't set up the language server.");
+            }
+            return;
+        };
+        if registered {
+            servers.registered.write().insert(
+                server.id,
+                RegisteredFiles {
+                    language_id: server.language_id,
+                    extensions: server.file_extensions,
+                },
+            );
+        }
+        if !can_save {
+            if registered {
+                save_failed(app, error, "Server registered. Try again to enable it.");
+            }
+            return;
+        }
+        if next.request().is_some() {
+            next.operation = capture.operation;
+            draft.set(Some(next));
+            save(app, draft, error, source, None);
         }
     });
 }
 
+/// The notice says what went wrong; the review of the saved version stays offered.
+fn save_failed(
+    app: Signal<AppState>,
+    mut error: Signal<Option<String>>,
+    message: impl Into<String>,
+) {
+    let message = message.into();
+    error.set(Some(message.clone()));
+    crate::features::notice::show(app, message);
+}
+
 /// Sets the row for `language` to use `server_id` with errors on. The row is added when there is none.
-/// False when the settings are not loaded or the form already holds as many rows as it allows.
-fn adopt_server(draft: &mut Option<Draft>, language: &str, server_id: &str) -> bool {
-    let Some(draft) = draft.as_mut() else {
-        return false;
-    };
+/// False when the form already holds as many rows as it allows.
+fn adopt_server(draft: &mut Draft, language: &str, server_id: &str) -> bool {
     let index = match draft
         .value
         .language_servers
@@ -371,15 +512,6 @@ fn adopt_server(draft: &mut Option<Draft>, language: &str, server_id: &str) -> b
     row.diagnostics = true;
     draft.edited();
     true
-}
-
-/// The name a language is shown with, such as Rust for rust.
-fn language_label(language_id: &str) -> String {
-    let mut chars = language_id.chars();
-    chars
-        .next()
-        .map(|first| first.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
 }
 
 fn save(
@@ -424,15 +556,31 @@ fn save(
                 .as_ref()
                 .is_some_and(|d| d.pending && d.matches(capture))
         };
-        if source.revalidate().await.is_err() || !source.current() || !unchanged() {
+        let preflight = source.revalidate().await;
+        let current = source.current();
+        if preflight.is_err() || !current || !unchanged() {
             // Nothing was sent: release this save even if edits followed it.
-            draft.with_mut(|d| {
+            let released = draft.with_mut(|d| {
                 if let Some(d) = d {
                     if d.pending && d.operation == capture.operation {
                         d.pending = false;
+                        return true;
                     }
                 }
+                false
             });
+            if let Err(failure) = preflight {
+                if current && released {
+                    save_failed(
+                        app,
+                        error,
+                        crate::features::errors::client_message(
+                            &failure,
+                            "Couldn't connect to save editor settings.",
+                        ),
+                    );
+                }
+            }
             return;
         }
         let result = match source.endpoint() {
@@ -451,7 +599,7 @@ fn save(
                         .as_ref()
                         .is_some_and(|c| c.revision > saved.revision)
                 {
-                    error.set(Some("The settings changed. Your edits were kept; check them before saving again.".into()));
+                    save_failed(app, error, "The settings changed. Your edits were kept; check them before saving again.");
                     return;
                 }
                 {
@@ -479,27 +627,16 @@ fn save(
                         }
                     });
                 }
-                error.set(Some(
-                    "Couldn't confirm the save. Review the saved settings before saving again."
-                        .into(),
-                ));
+                save_failed(
+                    app,
+                    error,
+                    "Couldn't confirm the save. Review the saved settings before saving again.",
+                );
             }
         }
     });
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests {
@@ -539,7 +676,7 @@ mod tests {
             revision: 1,
             ..Default::default()
         };
-        base.preferences.custom_instructions = " exact\r\n".into();
+        base.set_primary_agent_prompt_text(" exact\r\n".into());
         let mut draft = Draft::new(base.clone());
         assert!(!draft.value.vim_mode);
         draft.value.external_editor = Some(EditorCommand {
@@ -577,6 +714,6 @@ mod tests {
                 .unwrap(),
             "newer"
         );
-        assert_eq!(draft.base.preferences.custom_instructions, " exact\r\n");
+        assert_eq!(draft.base.primary_agent_prompt_text(), " exact\r\n");
     }
 }

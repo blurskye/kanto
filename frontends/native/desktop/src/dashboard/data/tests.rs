@@ -1,58 +1,33 @@
 use super::*;
-use kanto_client::http::HttpConnection;
+use kanto_client::{connection::RuntimeConnection, http::HttpConnection};
 use kanto_contracts::configuration::Configuration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn machine(name: &str) -> (Session, tokio::task::JoinHandle<()>) {
+async fn machine(name: &str, partial: bool) -> (Session, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let name = name.to_owned();
-    let runtime_id = name.clone();
+    let runtime_id = "same-installation".to_owned();
     let server = tokio::spawn(async move {
         let configuration = Configuration {
             revision: 1,
             machine_name: Some(name.clone()),
             ..Default::default()
         };
-        let replies: Vec<(&str, Value)> = vec![
-            (
-                "/api/app/configuration/load",
-                serde_json::to_value(configuration).unwrap(),
-            ),
-            ("/api/bots/list", json!([])),
-            (
-                "/api/conversations/page",
-                json!({"chats":[{"id":1,"title":format!("{name} chat"),"updated_at":"2026-11-03","project_id":1}],"next":null,"revision":1}),
-            ),
-            (
-                "/api/app/projects",
-                json!([{"id":1,"title":format!("{name} project"),"location":"workspace"}]),
-            ),
-            (
-                "/api/agent/workers",
-                json!({"root_run_id":"same-run","more":false,"workers":[{
-                    "run_id":"same-run","root_run_id":"same-run","chat_id":1,"parent_run_id":null,"depth":0,"agent_id":null,"name":"Sisyphus",
-                    "bot_id":null,"provider_id":null,"model_id":null,"status":"running","phase":"tool","assignment":"Work","error":null
-                }, {
-                    "run_id":"finished-run","root_run_id":"finished-run","chat_id":1,"parent_run_id":null,"depth":0,"agent_id":null,"name":"Sisyphus",
-                    "bot_id":null,"provider_id":null,"model_id":null,"status":"completed","phase":"tool","assignment":"Finished work","error":null
-                }]}),
-            ),
-            ("/api/agent/run/active", json!(null)),
-            (
-                "/api/settings/schedules/list",
-                json!({"schedules":[],"next_after":null}),
-            ),
-            (
-                "/api/runs/list",
-                json!({"runs":[{"run_id":"history-run","chat_id":1,"parent_run_id":null,"kind":"chat","title":"History","agent_id":null,"model":null,"project_id":"1","bot_id":null,"origin":{"type":"session"},"created_at":500,"settled_at":700,"status":"completed","worker_count":0,"step":null,"report":null}],"next_before":500}),
-            ),
-            ("/api/runs/list", json!({"runs":[],"next_before":null})),
-            ("/api/agent/run/cancel", json!(null)),
-        ];
+        let config = serde_json::to_value(configuration).unwrap();
+        let run = |id: &str, title: &str, created_at: i64, settled_at: Option<i64>| {
+            json!({
+                "run_id": id, "chat_id": 1, "parent_run_id": null, "kind": "chat",
+                "title": title, "agent_id": null, "model": null, "project_id": "1",
+                "bot_id": null, "origin": {"type": "session"}, "created_at": created_at,
+                "settled_at": settled_at,
+                "status": if settled_at.is_some() { "completed" } else { "running" },
+                "worker_count": 0, "step": null, "report": null
+            })
+        };
         let mut history_pages = 0;
-        for (path, value) in replies {
+        loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             let header_end = loop {
@@ -65,10 +40,7 @@ async fn machine(name: &str) -> (Session, tokio::task::JoinHandle<()>) {
                 }
             };
             let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
-            assert!(
-                headers.starts_with(&format!("POST {path} HTTP/1.1\r\n")),
-                "{headers}"
-            );
+            let path = headers.split_whitespace().nth(1).unwrap();
             let length: usize = headers
                 .lines()
                 .find_map(|line| {
@@ -83,25 +55,76 @@ async fn machine(name: &str) -> (Session, tokio::task::JoinHandle<()>) {
                 assert!(n > 0);
                 request.extend_from_slice(&bytes[..n]);
             }
-            if path == "/api/runs/list" {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&request[header_end..]).unwrap(),
-                    json!({"request":{"from":100,"to":1000,"before":if history_pages == 0 { None } else { Some(500) },"limit":200}})
-                );
-                history_pages += 1;
-            }
-            if path == "/api/agent/run/cancel" {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&request[header_end..]).unwrap(),
-                    json!({"run_id":"same-run"})
-                );
-            }
+            let request: Value = if length == 0 {
+                Value::Null
+            } else {
+                serde_json::from_slice(&request[header_end..]).unwrap()
+            };
+            let value = match path {
+                "/api/app/configuration/load" | "/api/app/projects" if partial => {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                "/api/app/configuration/load" => config.clone(),
+                "/api/bots/list" => json!({"bots":[], "next":null}),
+                "/api/app/projects" => json!([
+                    {"id":1,"title":format!("{name} project"),"location":"workspace"}
+                ]),
+                "/api/workspaces/list" => {
+                    json!([{"id":"directory-id","label":"Workspace","path":"workspace","record_id":1}])
+                }
+                "/api/settings/schedules/list" => json!({"schedules":[],"next_after":null}),
+                "/api/runs/list" if request["request"]["active_only"] == true => {
+                    assert_eq!(
+                        request,
+                        json!({"request":{"from":0,"to":1000,"before":null,"limit":200,"active_only":true}})
+                    );
+                    json!({
+                        "runs":[run("same-run", &format!("{name} chat"), 600, None)],
+                        "next_before":null
+                    })
+                }
+                "/api/runs/list" => {
+                    let first = history_pages == 0;
+                    assert_eq!(
+                        request,
+                        json!({"request":{"from":100,"to":1000,"before":if first { None } else { Some(600) },"limit":200}})
+                    );
+                    history_pages += 1;
+                    if first {
+                        json!({
+                            "runs":[run("same-run", &format!("{name} chat"), 600, None)],
+                            "next_before":600
+                        })
+                    } else if partial {
+                        stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await
+                            .unwrap();
+                        continue;
+                    } else {
+                        json!({
+                            "runs":[run("finished-run", "History", 500, Some(700))],
+                            "next_before":null
+                        })
+                    }
+                }
+                "/api/agent/run/cancel" => {
+                    assert_eq!(request, json!({"run_id":"same-run"}));
+                    json!(null)
+                }
+                _ => panic!("unexpected dashboard read: {path}"),
+            };
             let body = value.to_string();
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         }
     });
     (
         Session {
+            machine: None,
             connection: HttpConnection::new(&origin, "test-token").unwrap().into(),
             runtime_id,
         },
@@ -109,108 +132,192 @@ async fn machine(name: &str) -> (Session, tokio::task::JoinHandle<()>) {
     )
 }
 
+async fn pair(listing: &mut Listing, local: Session, remote: Result<Session, String>) {
+    let (send, mut updates) = tokio::sync::mpsc::channel(4);
+    let load = load_sources(
+        local,
+        Some(vec![("paired".into(), "Remote".into())]),
+        |id| {
+            assert_eq!(id, "paired");
+            std::future::ready(remote.clone())
+        },
+        (100, 1000),
+        Instant::now() + LOAD_TIME,
+        None,
+        send,
+    );
+    let apply = async {
+        while let Some(update) = updates.recv().await {
+            listing.apply(update);
+        }
+    };
+    tokio::join!(load, apply);
+}
+
 #[tokio::test]
 async fn failed_machine_refresh_keeps_its_rows_while_another_updates() {
-    let (local, local_server) = machine("Local").await;
-    let (remote, remote_server) = machine("Remote").await;
-    let remote_session = remote.clone();
-    let (_, mut previous) = load_machine(local, "local", "Local", 100, 1000)
-        .await
-        .unwrap();
-    let (_, remote) = load_machine(remote, "paired", "Remote", 100, 1000)
-        .await
-        .unwrap();
-    previous.merge_previous(remote);
-    local_server.abort();
+    let (local, local_server) = machine("Local", false).await;
+    let (remote, remote_server) = machine("Remote", false).await;
+    let mut listing = Listing::default();
+    pair(&mut listing, local, Ok(remote.clone())).await;
+    assert!(listing.history_ready);
+    assert_eq!(listing.machines[0].id, LOCAL);
     remote_server.abort();
     assert!(remote_server.await.unwrap_err().is_cancelled());
-    assert!(load_machine(remote_session, "paired", "Remote", 100, 1000)
-        .await
-        .is_err());
-    let (updated, updated_server) = machine("Updated").await;
-    let (_, mut refreshed) = load_machine(updated, "local", "Local", 100, 1000)
-        .await
-        .unwrap();
-    updated_server.abort();
-    refreshed.failed.insert("paired".into());
-    refreshed.machines_known = true;
-    refreshed.merge_previous(previous);
+    let (updated, updated_server) = machine("Updated", false).await;
+    pair(&mut listing, updated, Ok(remote)).await;
+    let titles: HashMap<_, _> = listing
+        .runs
+        .iter()
+        .map(|row| (row.machine.as_str(), row.record.title.as_str()))
+        .collect();
     assert_eq!(
-        refreshed
-            .runs
-            .iter()
-            .map(|r| (r.machine.as_str(), r.title.as_str()))
-            .collect::<Vec<_>>(),
-        [("local", "Updated chat"), ("paired", "Remote chat")]
+        titles,
+        HashMap::from([("local", "Updated chat"), ("paired", "Remote chat")])
     );
-    assert_eq!(refreshed.finished.len(), 2);
-    assert_eq!(refreshed.finished[1].session.runtime_id, "Remote");
-    assert_eq!(refreshed.history.len(), 2);
-    assert_eq!(refreshed.history[1].session.runtime_id, "Remote");
-    assert_eq!(refreshed.projects, ["Remote project", "Updated project"]);
-    assert!(!refreshed.history_ready);
+    assert_eq!(listing.finished.len(), 2);
+    assert!(listing.finished.iter().any(|row| row.machine == "paired"));
+    assert_eq!(listing.history.len(), 4);
+    assert!(listing.history.iter().any(|row| row.machine == "paired"));
+    let mut projects: Vec<_> = listing
+        .projects_by_machine
+        .values()
+        .flatten()
+        .map(|project| project.title.as_str())
+        .collect();
+    projects.sort();
+    assert_eq!(projects, ["Remote project", "Updated project"]);
+    assert!(!listing.history_ready);
+    assert_eq!(listing.machines[0].id, LOCAL);
+    assert!(listing.bots.contains_key("paired"));
+    assert!(listing.agents.contains_key("paired"));
+
+    let (latest, latest_server) = machine("Latest", false).await;
+    let (partial, partial_server) = machine("Partial", true).await;
+    pair(&mut listing, latest, Ok(partial)).await;
+    assert!(listing.incomplete());
+    let remote = listing
+        .runs
+        .iter()
+        .find(|row| row.machine == "paired")
+        .unwrap();
+    assert_eq!(remote.machine_name, "Remote");
+    assert_eq!(remote.record.title, "Partial chat");
+    assert!(listing.finished.iter().any(|row| row.machine == "paired"));
+    listing.apply(Update::Done(Some(HashSet::from([LOCAL.into()]))));
+    assert!(!listing.bots.contains_key("paired"));
+    assert!(!listing.agents.contains_key("paired"));
+    local_server.abort();
+    updated_server.abort();
+    latest_server.abort();
+    partial_server.abort();
 }
 
 #[tokio::test]
 async fn rows_keep_their_machine_when_chat_project_and_run_ids_overlap() {
-    let (local, local_server) = machine("desync").await;
-    let (remote, remote_server) = machine("Research VPS").await;
-    let (local, remote) = tokio::join!(
-        load_machine(local, "local", "This computer", 100, 1000),
-        load_machine(remote, "paired", "Remote", 100, 1000)
+    let (local, local_server) = machine("workshop", false).await;
+    let (remote, remote_server) = machine("Research VPS", false).await;
+    let (local_read, remote_read) = tokio::join!(
+        load_machine(
+            local,
+            "This computer".into(),
+            100,
+            1000,
+            Instant::now() + LOAD_TIME
+        ),
+        load_machine(
+            remote,
+            "Remote".into(),
+            100,
+            1000,
+            Instant::now() + LOAD_TIME
+        )
     );
-    let (_, local) = local.unwrap();
-    let (_, remote) = remote.unwrap();
-    assert_eq!(local.machines[0].name, "desync");
+    let mut local = Listing::default();
+    let mut remote = Listing::default();
+    local.apply(Update::Machine(LOCAL.into(), Some(Box::new(local_read))));
+    remote.apply(Update::Machine(
+        "paired".into(),
+        Some(Box::new(remote_read)),
+    ));
+    assert_eq!(local.machines[0].name, "workshop");
     assert_eq!(remote.machines[0].name, "Research VPS");
-    assert!(remote.history_ready);
-    assert_eq!(remote.history.len(), 1);
-    assert_eq!(remote.history[0].session.runtime_id, "Research VPS");
-    assert_eq!(
-        remote.history[0].project.as_deref(),
-        Some("Research VPS project")
-    );
+    assert!(!remote.incomplete.contains("paired"));
+    assert_eq!(remote.history.len(), 2);
+    assert_eq!(remote.history[0].session.runtime_id, "same-installation");
     assert_eq!(local.runs.len(), 1);
     assert_eq!(remote.runs.len(), 1);
     assert_eq!(local.finished.len(), 1);
     assert_eq!(remote.finished.len(), 1);
-    assert_eq!(remote.finished[0].worker.run_id, "finished-run");
+    assert_eq!(remote.finished[0].record.run_id, "finished-run");
     assert_eq!(remote.finished[0].machine, "paired");
-    assert_eq!(remote.finished[0].session.runtime_id, "Research VPS");
-    assert!(!remote.finished[0].worker.status.is_active());
+    assert_eq!(remote.finished[0].session.runtime_id, "same-installation");
+    assert!(!remote.finished[0].record.status.is_active());
     let local = &local.runs[0];
     let remote = &remote.runs[0];
-    assert_eq!(local.worker.run_id, remote.worker.run_id);
-    assert_eq!(local.worker.chat_id, remote.worker.chat_id);
-    assert_eq!(local.project.as_deref(), Some("desync project"));
-    assert_eq!(remote.project.as_deref(), Some("Research VPS project"));
+    assert_eq!(local.record.run_id, remote.record.run_id);
+    assert_eq!(local.record.chat_id, remote.record.chat_id);
     assert_eq!(local.machine, "local");
     assert_eq!(remote.machine, "paired");
-    assert_eq!(remote.chat_title, "Research VPS chat");
-    assert!(super::super::machine_matches(
-        Some("paired"),
-        &remote.machine
-    ));
-    assert!(!super::super::machine_matches(
-        Some("paired"),
-        &local.machine
-    ));
-    assert!(super::super::project_matches(
-        &Some(Some("Research VPS project".into())),
-        remote.project.as_deref()
-    ));
+    assert_eq!(remote.record.title, "Research VPS chat");
     remote
         .session
         .connection
-        .cancel_run(&remote.worker.run_id)
+        .cancel_run(&remote.record.run_id)
         .await
         .unwrap();
     local
         .session
         .connection
-        .cancel_run(&local.worker.run_id)
+        .cancel_run(&local.record.run_id)
         .await
         .unwrap();
-    remote_server.await.unwrap();
-    local_server.await.unwrap();
+    remote_server.abort();
+    local_server.abort();
+}
+
+#[test]
+fn usage_keeps_the_last_read_and_ignores_machines_it_never_listed() {
+    let session = Session {
+        machine: None,
+        connection: HttpConnection::new("http://127.0.0.1:9", "test-token")
+            .unwrap()
+            .into(),
+        runtime_id: "local".into(),
+    };
+    let costs = |observed_at| DailyProviderCosts {
+        query: DailyProviderCostQuery {
+            from: 0,
+            until: 86_400,
+            utc_offset_minutes: 0,
+        },
+        rows: Vec::new(),
+        observed_at,
+        collection_started_at: None,
+        truncated: false,
+    };
+    let mut listing = Listing::default();
+    listing.set_usage("gone", Some(Vec::new()), Some(costs(1)));
+    assert!(listing.usage.is_empty());
+    listing.sessions.insert(LOCAL.into(), session);
+    listing.set_usage(LOCAL, Some(Vec::new()), Some(costs(1)));
+    // A failed read of either half keeps what the page showed.
+    listing.set_usage(LOCAL, None, None);
+    assert_eq!(
+        listing.usage[LOCAL]
+            .costs
+            .as_ref()
+            .map(|costs| costs.observed_at),
+        Some(1)
+    );
+    listing.set_usage(LOCAL, None, Some(costs(2)));
+    assert_eq!(
+        listing.usage[LOCAL]
+            .costs
+            .as_ref()
+            .map(|costs| costs.observed_at),
+        Some(2)
+    );
+    listing.retain_machines(|id| id != LOCAL);
+    assert!(listing.usage.is_empty() && listing.sessions.is_empty());
 }

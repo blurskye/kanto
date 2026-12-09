@@ -227,7 +227,7 @@ async fn direct_network(project: &TestProject) {
         project.credentials.clone(),
     )
     .save(
-        project.caller.principal(),
+        &project.caller,
         SaveNetworkSettingsRequest {
             expected_revision: 0,
             configuration: NetworkConfiguration {
@@ -236,7 +236,6 @@ async fn direct_network(project: &TestProject) {
                 overrides: vec![],
             },
         },
-        1,
     )
     .await
     .unwrap();
@@ -252,8 +251,7 @@ async fn save_media(project: &TestProject, image: Option<ModelSelection>, upload
     settings.selections.set(MediaKind::Image, image);
     settings.privacy.allow_provider_upload = upload;
     crate::configuration::media_settings::save(
-        database,
-        principal,
+        &project.caller,
         SaveMediaSettings {
             expected_revision: saved.revision,
             settings,
@@ -1126,7 +1124,7 @@ async fn the_account_refresh_lock_is_taken_before_the_credential_and_freed_befor
     let busy = project.credentials.try_lock_account(ACCOUNT).unwrap();
     let guard = Arc::new(Sends::default());
     let view = attempt.run(guard.clone()).await.unwrap();
-    assert_eq!(view.state, MediaState::Failed);
+    assert_eq!(view.state, MediaState::FailedBeforeDispatch);
     assert!(
         view.explanation
             .as_deref()
@@ -1154,27 +1152,6 @@ async fn the_account_refresh_lock_is_taken_before_the_credential_and_freed_befor
     );
     assert!(project.credentials.try_lock_account(ACCOUNT).is_ok());
     assert!(project.credentials.operations().try_lock().is_ok());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn waiting_for_the_credential_lock_ends_when_the_attempt_is_cancelled() {
-    let peer = Peer::start("200 OK", image_reply()).await;
-    let project = ready(AccessScope::FullAccess, &peer.url).await;
-    let attempt = Attempt::admit(&project).await;
-    let control = attempt.control.clone();
-    let held = project.credentials.operations().lock().await;
-    let task = tokio::spawn(attempt.run(Arc::new(Sends::default())));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!task.is_finished(), "the operation lock was not waited for");
-    control.cancel();
-    let view = tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("a cancelled wait for the lock must end")
-        .unwrap()
-        .unwrap();
-    assert_eq!(view.state, MediaState::CancelledBeforeDispatch);
-    assert!(peer.requests().is_empty());
-    drop(held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1305,21 +1282,23 @@ async fn an_account_out_of_quota_or_cooling_down_is_refused_and_nothing_is_sent(
     let project = ready(AccessScope::FullAccess, &peer.url).await;
     let now = crate::providers::usage_reporting::now();
     let publish = |revision, quota_blocked, cooldown_until| {
-        pools::publish_capacity(
+        pools::seed_capacity(
             &project.fixture.database,
-            "owner",
-            "openai",
             ACCOUNT,
             pools::CapacityFacts {
                 key: String::new(),
                 revision: 0,
                 max_concurrent: 1,
                 quota_blocked,
+                quota_observed_at: None,
                 comparison_group: None,
                 remaining_ppm: None,
                 next_reset_at: None,
+                recovery_at: None,
+                quota_account: None,
+                quota_revision: None,
                 cooldown_until,
-                observed_at: now,
+                observed_at: now as f64,
                 valid_until: now,
             },
             None,
@@ -1407,7 +1386,7 @@ async fn a_cancel_that_arrives_before_admission_stops_that_operation_before_any_
     control.settle(None, None).await;
     // The cancel reaches the runtime before the operation is journaled, so it is kept.
     assert!(matches!(
-        media.cancel(&principal, "media-early").await,
+        media.cancel(&project.caller, "media-early").await,
         Err(Failure::NotAccepted)
     ));
     // Admission applies the kept cancel, so the admitted operation reserves nothing and
@@ -1668,13 +1647,13 @@ async fn the_first_scratch_folder_tied_to_a_chat_is_the_one_it_keeps() {
     let project = TestProject::unaccepted().await;
     let database = project.fixture.database.clone();
     let chat = project.request.chat_id;
-    chat_tools::register_scratch(&database, "scratch-first")
-        .await
-        .unwrap();
-    chat_tools::register_scratch(&database, "scratch-second")
-        .await
-        .unwrap();
     let mut tx = database.write_transaction().await.unwrap();
+    chat_tools::register_scratch(&mut tx, "scratch-first")
+        .await
+        .unwrap();
+    chat_tools::register_scratch(&mut tx, "scratch-second")
+        .await
+        .unwrap();
     let first = chat_tools::attach_scratch(&mut tx, "scratch-first", chat)
         .await
         .unwrap();

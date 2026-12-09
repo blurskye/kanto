@@ -4,14 +4,13 @@ use crate::features::{
     draft::Edit,
     run_view::Source,
     session::operations::{Invocation, Owner},
-    settings_services::RequestOwner,
 };
 use dioxus::prelude::*;
 use kanto_client::{
     configuration::operations::{reference, ConfigurationOperationsConnection},
     connection::ClientError,
 };
-use kanto_contracts::configuration::{operations::*, Configuration};
+use kanto_contracts::configuration::{operations::*, Configuration, StoredAgent};
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -19,17 +18,22 @@ pub(super) struct Flight(Rc<Original>);
 struct Original {
     submitted: SubmitConfigurationOperation,
     source: Source,
-    request_owner: RequestOwner,
     lifetime: Owner,
     invocation: Invocation,
     edit: Edit,
     default_edit: Edit,
     default_change: bool,
-    name_change: bool,
+    name_change: Option<NameChange>,
+    agent_base: Option<Vec<StoredAgent>>,
     /// Exact original native draft is retained even where the established
     /// machine-name writer deliberately canonicalizes surrounding whitespace.
     machine_draft: String,
     instruction_move: Option<instructions::InstructionMove>,
+}
+impl Original {
+    fn scope_current(&self) -> bool {
+        self.invocation.current() && machine_current(&self.source)
+    }
 }
 impl PartialEq for Flight {
     fn eq(&self, other: &Self) -> bool {
@@ -60,7 +64,6 @@ struct Review(Rc<ReviewCapture>);
 struct ReviewCapture {
     saved: Configuration,
     source: Source,
-    owner: RequestOwner,
     edit: Edit,
     known_revision: i64,
 }
@@ -69,6 +72,16 @@ impl PartialEq for Review {
         Rc::ptr_eq(&self.0, &other.0)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NameChange {
+    Machine,
+    Display,
+}
+
+fn machine_current(source: &Source) -> bool {
+    source.root_current() && source.authority_current()
+}
+
 impl State {
     pub(crate) fn blocked(&self) -> bool {
         self.flight.is_some()
@@ -77,22 +90,26 @@ impl State {
                 Outcome::Preparing | Outcome::Dispatched | Outcome::Unknown
             )
     }
+    pub(crate) fn needs_check(&self) -> bool {
+        self.blocked() && self.outcome == Outcome::Unknown
+    }
     pub(super) fn read_current(&self) -> bool {
         self.flight
             .as_ref()
-            .is_some_and(|flight| flight.0.lifetime.alive() && flight.0.source.runtime_current())
+            .is_some_and(|flight| flight.0.lifetime.alive() && machine_current(&flight.0.source))
     }
-    pub(super) fn name_conflict(&self) -> bool {
-        self.flight
-            .as_ref()
-            .is_some_and(|flight| flight.0.name_change)
-            && matches!(
-                &self.outcome,
-                Outcome::Settled(ConfigurationOperationStatus::Rejected {
-                    reason: ConfigurationOperationRejection::Conflict,
-                    ..
-                })
-            )
+    pub(super) fn name_conflict(&self) -> Option<NameChange> {
+        if matches!(
+            self.outcome,
+            Outcome::Settled(ConfigurationOperationStatus::Rejected {
+                reason: ConfigurationOperationRejection::Conflict,
+                ..
+            })
+        ) {
+            self.flight.as_ref().and_then(|flight| flight.0.name_change)
+        } else {
+            None
+        }
     }
     fn owns(&self, flight: &Flight) -> bool {
         self.flight.as_ref() == Some(flight)
@@ -109,7 +126,8 @@ pub(super) fn retain(
     edit: Edit,
     default_edit: Edit,
     default_change: bool,
-    name_change: bool,
+    name_change: Option<NameChange>,
+    agent_base: Option<Vec<StoredAgent>>,
     instruction_move: Option<instructions::InstructionMove>,
 ) -> Result<Flight, ClientError> {
     if app.peek().settings.original.blocked() || app.peek().configuration_pending {
@@ -120,7 +138,7 @@ pub(super) fn retain(
         .ok_or(ClientError::StaleContext)?
         .capture()
         .map_err(|_| ClientError::StaleContext)?;
-    if !source.runtime_current() || !lifetime.alive() {
+    if !machine_current(&source) || !lifetime.alive() {
         return Err(ClientError::StaleContext);
     }
     let runtime = source
@@ -141,7 +159,6 @@ pub(super) fn retain(
             reference,
             configuration,
         },
-        request_owner: RequestOwner::runtime(source.clone()),
         source,
         lifetime,
         invocation,
@@ -149,6 +166,7 @@ pub(super) fn retain(
         default_edit,
         default_change,
         name_change,
+        agent_base,
         machine_draft: app.peek().machine_name.clone(),
         instruction_move,
     }));
@@ -177,7 +195,7 @@ fn owns(app: Signal<AppState>, flight: &Flight) -> bool {
 fn effect_current(app: Signal<AppState>, flight: &Flight) -> bool {
     owns(app, flight)
         && flight.0.invocation.current()
-        && flight.0.source.runtime_current()
+        && machine_current(&flight.0.source)
         && app.try_peek().is_ok_and(|state| {
             state.configuration_pending
                 && state.configuration_edit.accepts(&flight.0.edit)
@@ -197,9 +215,17 @@ fn before_dispatch(mut app: Signal<AppState>, flight: &Flight, error: ClientErro
             }
             state.settings.original.outcome = Outcome::Refused;
             state.configuration_pending = false;
-            state.configuration_status = "Not saved. Your edits were kept.".into();
+            state.configuration_status = if flight.0.agent_base.is_some() {
+                "Couldn't save agent"
+            } else {
+                "Couldn't save settings"
+            }
+            .into();
             state.settings.error = Some(state.configuration_status.clone());
         });
+        if flight.0.agent_base.is_some() {
+            crate::features::notice::show(app, "Couldn't save agent");
+        }
     }
     let _ = error;
 }
@@ -229,7 +255,7 @@ pub(super) fn dispatch(
 ) {
     let source = flight.0.source.clone();
     source.spawn(async move {
-        if let Err(error) = flight.0.request_owner.revalidate().await {
+        if let Err(error) = flight.0.source.revalidate_retained().await {
             before_dispatch(app, &flight, error.clone());
             let _ = send.send(Err(error));
             return;
@@ -239,7 +265,7 @@ pub(super) fn dispatch(
             let _ = send.send(Err(ClientError::StaleContext));
             return;
         }
-        let endpoint = match flight.0.request_owner.endpoint().cloned() {
+        let endpoint = match flight.0.source.owner_endpoint().cloned() {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 before_dispatch(app, &flight, error.clone());
@@ -315,12 +341,22 @@ fn settle(
         unknown(app, flight);
         return false;
     }
-    let projection = flight.0.invocation.current() && flight.0.source.runtime_current();
+    let default_current = flight.0.default_change
+        && flight.0.source.authority_current()
+        && flight.0.source.root_current();
+    let projection = flight.0.scope_current();
     let chat_current = flight.0.source.current();
-    app.with_mut(|state| {
-        if !state.settings.original.owns(flight) { return false; }
-        if let Outcome::Settled(previous) = &state.settings.original.outcome { return previous == &status; }
-        if state.settings.original.outcome == Outcome::Refused { return false; }
+    let mut toast = false;
+    let settled = app.with_mut(|state| {
+        if !state.settings.original.owns(flight) {
+            return false;
+        }
+        if let Outcome::Settled(previous) = &state.settings.original.outcome {
+            return previous == &status;
+        }
+        if state.settings.original.outcome == Outcome::Refused {
+            return false;
+        }
         state.settings.original.outcome = Outcome::Settled(status.clone());
         state.configuration_pending = false;
         state.settings.original.checking = false;
@@ -328,21 +364,31 @@ fn settle(
             ConfigurationOperationStatus::Accepted(receipt) => {
                 let untouched = state.configuration_edit.accepts(&flight.0.edit);
                 let revision_current = state.configuration.as_ref().is_some_and(|known| known.revision == receipt.expected_revision);
-                if projection && revision_current {
+                let default_current = default_current && state.default_runtime_edit == flight.0.default_edit;
+                if revision_current && (projection || default_current) {
                     state.configuration = Some(receipt.configuration.clone());
-                    if flight.0.default_change && state.default_runtime_edit == flight.0.default_edit {
+                    if default_current {
                         state.empty_runtime = receipt.configuration.default_runtime.clone();
                     }
+                }
+                if projection && revision_current {
                     if untouched {
-                        if flight.0.name_change { state.machine_name = receipt.configuration.machine_name.clone().unwrap_or_default(); }
-                        if let Some(proposal) = &flight.0.instruction_move { proposal.accept(state); }
+                        if flight.0.name_change == Some(NameChange::Machine) {
+                            state.machine_name =
+                                receipt.configuration.machine_name.clone().unwrap_or_default();
+                        }
+                        if let Some(proposal) = &flight.0.instruction_move {
+                            proposal.accept(state);
+                        }
                         if chat_current {
-                            state.chat.composer_motion = receipt.configuration.preferences.composer_motion;
-                            state.chat.composer_stick_to_bottom = receipt.configuration.preferences.composer_stick_to_bottom;
+                            state.chat.composer_motion =
+                                receipt.configuration.preferences.composer_motion;
+                            state.chat.composer_stick_to_bottom =
+                                receipt.configuration.preferences.composer_stick_to_bottom;
                         }
                     }
                 }
-                state.configuration_status = if projection && revision_current && untouched { "" }
+                state.configuration_status = if (projection || default_current) && revision_current && untouched { "" }
                     else { "Saved. Edits made since then were kept." }.into();
                 state.settings.error = None;
             }
@@ -351,12 +397,29 @@ fn settle(
                     ConfigurationOperationRejection::Conflict => "The settings changed. Your edits were kept; check them before saving again.",
                     ConfigurationOperationRejection::Invalid => "Some values aren't valid. Fix them and save again.",
                 }.into();
+                if projection && flight.0.agent_base.is_some() {
+                    state.configuration_status = "Couldn't save agent".into();
+                    toast = true;
+                }
                 state.settings.error = Some(state.configuration_status.clone());
+                if projection && *reason == ConfigurationOperationRejection::Conflict {
+                    if let Some(base) = &flight.0.agent_base {
+                        state.agents.save_conflict =
+                            Some(crate::features::agents::saving::SavedConflict::new(base.clone()));
+                        state.configuration_status =
+                            "Agent profiles changed. Your edits were kept.".into();
+                        state.settings.error = None;
+                    }
+                }
             }
             ConfigurationOperationStatus::NotObserved { .. } => return false,
         }
         true
-    })
+    });
+    if toast {
+        crate::features::notice::show(app, "Couldn't save agent");
+    }
+    settled
 }
 
 /// Check the retained request and retry it unchanged if the writer has no record.
@@ -376,50 +439,33 @@ pub(crate) fn check(mut app: Signal<AppState>) {
     app.write().settings.original.checking = true;
     let source = flight.0.source.clone();
     source.spawn(async move {
+        let source = &flight.0.source;
         let result = async {
             if !owns(app, &flight) {
                 return Err(ClientError::StaleContext);
             }
-            flight.0.source.revalidate_retained().await?;
+            source.revalidate_retained().await?;
             if !owns(app, &flight) {
                 return Err(ClientError::StaleContext);
             }
-            let endpoint = flight.0.source.retained_endpoint()?.clone();
-            let mut result = endpoint
+            let endpoint = source.retained_endpoint()?.clone();
+            let status = endpoint
                 .configuration_operation_status(flight.0.submitted.reference.clone())
-                .await;
-            if matches!(&result, Ok(status @ ConfigurationOperationStatus::NotObserved { .. }) if status.matches(&flight.0.submitted))
-            {
-                flight.0.source.revalidate_retained().await?;
-                if !owns(app, &flight)
-                    || !flight.0.invocation.current()
-                    || !flight.0.source.runtime_current()
-                {
-                    return Err(ClientError::StaleContext);
-                }
-                result = endpoint
-                    .submit_configuration_operation(flight.0.submitted.clone())
-                    .await;
-            }
-            let verified = flight.0.source.revalidate_retained().await;
-            if verified.is_err() || !owns(app, &flight) {
+                .await?;
+            source.revalidate_retained().await?;
+            if !owns(app, &flight) || !status.matches(&flight.0.submitted) {
                 return Err(ClientError::StaleContext);
             }
-            if matches!(
-                &result,
-                Ok(ConfigurationOperationStatus::NotObserved { .. })
-            ) && flight.0.invocation.current()
-                && flight.0.source.runtime_current()
-            {
-                let retried = endpoint
-                    .submit_configuration_operation(flight.0.submitted.clone())
-                    .await;
-                flight.0.source.revalidate_retained().await?;
-                if !owns(app, &flight) {
-                    return Err(ClientError::StaleContext);
-                }
-                return retried;
+            if !matches!(&status, ConfigurationOperationStatus::NotObserved { .. }) {
+                return Ok(status);
             }
+            if !flight.0.invocation.current() || !machine_current(source) {
+                return Err(ClientError::StaleContext);
+            }
+            let result = endpoint
+                .submit_configuration_operation(flight.0.submitted.clone())
+                .await;
+            source.revalidate_retained().await?;
             result
         }
         .await;
@@ -440,17 +486,15 @@ pub(super) fn reviewed(
     known_revision: i64,
     saved: Configuration,
 ) {
-    let owner = RequestOwner::runtime(source.clone());
     app.write().settings.original.review = Some(Review(Rc::new(ReviewCapture {
         saved,
         source,
-        owner,
         edit,
         known_revision,
     })));
 }
 fn review_current(app: Signal<AppState>, review: &Review) -> bool {
-    review.0.source.runtime_current()
+    machine_current(&review.0.source)
         && app.try_peek().is_ok_and(|state| {
             !state.configuration_pending
                 && !state.settings.original.blocked()
@@ -468,36 +512,45 @@ fn rebase(mut app: Signal<AppState>, review: Review) {
     }
     let source = review.0.source.clone();
     source.spawn(async move {
-        if review.0.owner.revalidate().await.is_err() || !review_current(app, &review) {
+        if review.0.source.revalidate_retained().await.is_err() || !review_current(app, &review) {
             return;
         }
         app.with_mut(|state| {
             // Explicit local review only: newest saved unrelated fields become
-            // the next CAS base, while ALL current drafts/selectors stay exact.
+            // the next CAS base, while current drafts/selectors stay exact.
+            super::adopt_display_name(state, &review.0.saved);
             state.configuration = Some(review.0.saved.clone());
             state.settings.original.review = None;
             state.configuration_edit.edited();
-            state.configuration_status =
-                "Saved version loaded. Your machine name edit was kept; press Save to apply it."
-                    .into();
+            state.configuration_status = "Saved version loaded. Your name edit was kept.".into();
         });
     });
 }
 #[component]
 pub(super) fn ReviewedChanges(app: Signal<AppState>, agents: bool) -> Element {
-    let review = app
-        .read()
-        .settings
-        .original
+    let state = app.read();
+    let original = &state.settings.original;
+    let display_name = super::display_name_dirty(&state);
+    let machine_name = !display_name
+        || original.name_conflict() == Some(NameChange::Machine)
+        || state.configuration.as_ref().is_some_and(|saved| {
+            state.machine_name != saved.machine_name.as_deref().unwrap_or_default()
+        });
+    let review = original
         .review
         .clone()
-        .filter(|review| review.0.source.runtime_current());
+        .filter(|review| machine_current(&review.0.source));
     rsx! {
         if let Some(review) = review {
             div { class: "text-xs text-kanto-secondary",
                 p { "Saved version {review.0.saved.revision}. Your current edits were not replaced." }
                 if !agents {
-                    p { "Saved machine name: {review.0.saved.machine_name.clone().unwrap_or_default()}" }
+                    if display_name {
+                        p { "Saved name: {review.0.saved.preferences.display_name}" }
+                    }
+                    if machine_name {
+                        p { "Saved machine name: {review.0.saved.machine_name.clone().unwrap_or_default()}" }
+                    }
                     crate::primitives::controls::Button { r#type: "button", class: "min-h-11 px-3 text-xs", disabled: !review_current(app, &review),
                         onclick: move |_| rebase(app, review.clone()), "Keep my name edit on this version" }
                 } else {
@@ -528,7 +581,7 @@ fn review_original(mut app: Signal<AppState>, flight: Flight) {
 pub(super) fn Reconciliation(app: Signal<AppState>) -> Element {
     let original = app.read().settings.original.clone();
     rsx! {
-        if original.blocked() && original.outcome == Outcome::Unknown {
+        if original.needs_check() {
             crate::primitives::controls::Button { r#type: "button", class: "min-h-11 px-3 text-xs", disabled: original.checking,
                 onclick: move |_| check(app), "Check or retry save" }
             p { class: "text-xs text-kanto-secondary", role: "status", "If it wasn't received, retry the original save." }
@@ -541,7 +594,7 @@ pub(super) fn Reconciliation(app: Signal<AppState>) -> Element {
                         p { "Machine name as sent" }
                         pre { class: "whitespace-pre-wrap break-words", "{flight.0.machine_draft}" }
                         details { summary { "Common instructions as sent" }
-                            pre { class: "whitespace-pre-wrap break-words", "{flight.0.submitted.configuration.preferences.custom_instructions}" }
+                            pre { class: "whitespace-pre-wrap break-words", "{flight.0.submitted.configuration.primary_agent_prompt_text()}" }
                         }
                         for agent in &flight.0.submitted.configuration.agents {
                             details { key: "{agent.id}", summary { "Profile as sent: {agent.name}" }
@@ -555,10 +608,5 @@ pub(super) fn Reconciliation(app: Signal<AppState>) -> Element {
     }
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 pub(super) mod tests;

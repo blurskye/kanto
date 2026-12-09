@@ -24,8 +24,19 @@ pub struct Problem {
 }
 
 impl EditorTab {
+    pub(super) fn problem_count(&self) -> usize {
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, state))| matches!(state, FileState::Ready(_)))
+            .filter_map(|(index, _)| self.files.number(index))
+            .filter_map(|number| self.languages.get(&number))
+            .map(|language| language.diagnostics.len())
+            .sum()
+    }
+
     /// Every diagnostic of the open files, in path order and then by position.
-    pub(super) fn problems(&self) -> Vec<Problem> {
+    fn problems(&self) -> Vec<Problem> {
         let mut problems = Vec::new();
         for (index, (key, state)) in self.files.iter().enumerate() {
             let FileState::Ready(buffer) = state else {
@@ -123,11 +134,6 @@ impl EditorTab {
             return;
         };
         self.activate_file(index, cx);
-        if let Some(FileState::Ready(buffer)) = self.files.get_mut(index) {
-            if buffer.select(vec![Selection::caret(start)]).is_ok() {
-                buffer.reveal_primary();
-            }
-        }
-        cx.notify();
+        self.apply(|buffer| buffer.select(vec![Selection::caret(start)]), cx);
     }
 }

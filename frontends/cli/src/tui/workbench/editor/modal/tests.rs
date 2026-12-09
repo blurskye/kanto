@@ -139,6 +139,14 @@ fn linewise_selection_yank_delete_paste_and_undo_keep_exact_delimiters() {
     assert_eq!(buffer.source(), "one\r\ntwo");
     keys(&mut modal, &mut buffer, "uGyy2P");
     assert_eq!(buffer.source(), "one\r\ntwo\r\nthree\r\nthree\r\nthree");
+    keys(&mut modal, &mut buffer, "uGyyggVp");
+    assert_eq!(buffer.source(), "three\r\ntwo\r\nthree");
+    keys(&mut modal, &mut buffer, "u");
+    assert_eq!(buffer.source(), "one\r\ntwo\r\nthree");
+    keys(&mut modal, &mut buffer, "ggyyGVp");
+    assert_eq!(buffer.source(), "one\r\ntwo\r\none\r\n");
+    keys(&mut modal, &mut buffer, "u");
+    assert_eq!(buffer.source(), "one\r\ntwo\r\nthree");
 }
 #[test]
 fn final_terminated_line_delete_does_not_remove_previous_line_ending() {

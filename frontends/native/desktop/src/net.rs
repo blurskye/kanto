@@ -2,7 +2,8 @@
 //! results on its own executor, so typing and painting never wait on I/O.
 
 use gpui::{App, Global, Task};
-use std::future::Future;
+use kanto_client::connection::ClientError;
+use std::{future::Future, time::Duration};
 
 /// Handle to the tokio runtime that drives kanto-client's HTTP futures.
 pub struct Runtime(pub tokio::runtime::Handle);
@@ -14,6 +15,32 @@ impl<T> Drop for OwnedTask<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
+}
+
+/// Retry a transient read once. A refusal or malformed response is final.
+pub async fn retry_read<T, F>(mut read: impl FnMut() -> F) -> Result<T, ClientError>
+where
+    F: Future<Output = Result<T, ClientError>>,
+{
+    match read().await {
+        Err(error) if is_transient(&error) => {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            read().await
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn is_transient(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Offline
+            | ClientError::Rejected(408 | 425 | 429 | 500..=599)
+            | ClientError::Refused {
+                status: 408 | 425 | 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 /// Run view-owned work on Tokio. Dropping the GPUI task drops its network work.
@@ -60,16 +87,25 @@ mod tests {
     }
 }
 
-/// Run `work` on the tokio runtime, then apply its result to the view that started it.
+/// Run network work that should finish even if the originating view closes.
 pub fn run<V: 'static, T: Send + 'static>(
     cx: &mut gpui::Context<V>,
     work: impl Future<Output = Result<T, String>> + Send + 'static,
     done: impl FnOnce(&mut V, Result<T, String>, &mut gpui::Context<V>) + 'static,
 ) {
+    run_owned(cx, work, done).detach();
+}
+
+/// Apply the result to the view that started the request. Retain the task in that view
+/// to cancel the network work when it closes or starts a replacement read.
+pub fn run_owned<V: 'static, T: Send + 'static, E: Send + 'static>(
+    cx: &mut gpui::Context<V>,
+    work: impl Future<Output = Result<T, E>> + Send + 'static,
+    done: impl FnOnce(&mut V, Result<T, E>, &mut gpui::Context<V>) + 'static,
+) -> Task<()> {
     let pending = spawn(cx, work);
     cx.spawn(async move |this, cx| {
         let result = pending.await;
         this.update(cx, |page, cx| done(page, result, cx)).ok();
     })
-    .detach();
 }

@@ -3,14 +3,20 @@ use super::*;
 
 impl TuiApp {
     pub(crate) fn feedback(&mut self, feedback: RenderFeedback) {
+        self.agent_numbers = feedback.agent_numbers;
         let chat = self.selected_mut();
+        chat.transcript
+            .transcript
+            .question_painted(feedback.question_view);
         chat.transcript.editor_width = feedback.editor_width.max(1);
         if let Some((_, reading)) = &mut chat.transcript.read_surface {
             *reading = feedback.reading;
             chat.transcript.painted = Default::default();
+            chat.transcript.painted_copy.clear();
         } else if let Some((_, _, _, reading)) = &mut chat.transcript.inspector {
             *reading = feedback.reading;
             chat.transcript.painted = Default::default();
+            chat.transcript.painted_copy.clear();
         } else {
             chat.reading = feedback.reading;
             chat.transcript.transcript.set_reading(feedback.reading);
@@ -18,6 +24,7 @@ impl TuiApp {
                 .transcript
                 .bot_ask_answer_painted(&feedback.blocks);
             chat.transcript.painted = (feedback.geometry.transcript, feedback.blocks);
+            chat.transcript.painted_copy = feedback.copy_hits;
         }
         chat.transcript.scroll_rows = 0;
         chat.transcript
@@ -61,13 +68,13 @@ pub(in crate::tui) fn render_at(
     now: std::time::Instant,
 ) -> RenderFeedback {
     let chat = app.selected();
-    let reduced_motion = chat.transcript.settings.reduced_motion();
+    let reduced_motion = app.terminal_motion.reduced();
     let tabs = app
         .sessions
         .tabs(&app.state.connection, settings::resources);
     let view = &chat.transcript;
     let saved = chat.saved_runtime.as_ref();
-    let default = app.default_runtime.1.as_ref();
+    let default = app.default_runtime();
     let effort = chat
         .context
         .thinking
@@ -134,12 +141,7 @@ pub(in crate::tui) fn render_at(
                 .model_label(chat.session(), provider, account, id)
         });
     // The access a send would use: an explicit pick, else the chat's saved access, else the default.
-    let access = match (crate::access::NextRunAccess {
-        chat_id: chat.chat_id(),
-        requested: chat.context.selected_access,
-    })
-    .resolve(chat.saved_next_access)
-    {
+    let access = match chat.next_run_access() {
         kanto_contracts::runs::access::AccessScope::ReadOnly => "Read only",
         kanto_contracts::runs::access::AccessScope::WorkspaceWrite => "Workspace write",
         kanto_contracts::runs::access::AccessScope::AutoReview => "Auto-review",
@@ -238,25 +240,14 @@ pub(in crate::tui) fn render_at(
     } else if let Some((_, _, lines, _)) = &view.inspector {
         lines.as_slice()
     } else {
-        let name = nonempty(saved.map(|value| value.agent_id.as_str()))
-            .or_else(|| nonempty(default.map(|value| value.agent_id.as_str())))
-            .map(|id| agent_label(&app.agents, id))
-            .or_else(|| {
-                app.agents
-                    .iter()
-                    .find(|agent| agent.is_main_agent)
-                    .map(|agent| agent.name.as_str())
-            })
-            .or(Some("Assistant"));
-        let model = nonempty(saved.map(|value| value.model_id.as_str()))
-            .or_else(|| nonempty(default.map(|value| value.model_id.as_str())));
         transcript_rows = view.transcript.display_rows(
-            name,
-            model,
             spinner,
             app.clipboard_copy,
             view.running,
-            !view.running && !view.history_pending && chat.pending().is_none(),
+            app.usage_limit_has_focus()
+                && !view.running
+                && !view.history_pending
+                && chat.pending().is_none(),
         );
         transcript_rows.as_slice()
     };
@@ -284,7 +275,10 @@ pub(in crate::tui) fn render_at(
     };
     let pinned = view.transcript.todos();
     let question = view.transcript.question_band(now);
-    let activity = if view.running && question.is_none() {
+    let disconnected = chat
+        .run()
+        .is_some_and(|run| run.unresolved() && run.transport_error.is_some());
+    let activity = if view.running && !disconnected && question.is_none() {
         let elapsed = view
             .running_since
             .map_or(std::time::Duration::ZERO, |since| {
@@ -313,7 +307,9 @@ pub(in crate::tui) fn render_at(
         .into_iter()
         .map(|(block, age)| (block, age.as_millis() < 600))
         .collect::<Vec<_>>();
-    let status = if view.status.starts_with("failed:") || question.is_some() {
+    let status = if disconnected {
+        runs::OBSERVATION_LOST
+    } else if view.status.starts_with("failed:") || question.is_some() {
         // The band replaces the run notice while a question is pending or briefly held after answering.
         ""
     } else {
@@ -451,7 +447,16 @@ pub(in crate::tui) fn render_at(
     };
     let mut feedback = views::shell::draw_body(frame, shell, &p);
     if let Some(bar) = &bar {
-        views::subagent_bar::draw(frame, bar_area, bar, p.no_color);
+        let bar_spinner = if reduced_motion {
+            "•"
+        } else {
+            let clock = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            SPINNER[(clock.as_millis() / 80) as usize % SPINNER.len()]
+        };
+        feedback.agent_numbers =
+            views::subagent_bar::draw(frame, bar_area, bar, bar_spinner, p.no_color);
     }
     feedback.geometry.overlay = overlay_area;
     feedback.overlay_rows = overlay_rows;
@@ -547,28 +552,27 @@ pub(in crate::tui) fn render_at(
         );
     }
     if app.close_confirmation.is_none() {
-        let pin = settings::current_pin(view, &chat.context);
-        let access = crate::access::NextRunAccess {
-            chat_id: chat.chat_id(),
-            requested: chat.context.selected_access,
-        }
-        .resolve(chat.saved_next_access);
-        settings::draw(
-            frame,
-            area,
-            &view.settings,
-            access,
-            pin.as_ref(),
-            chat.chat_id(),
-            app.state.no_color,
-        );
+        let access = chat.next_run_access();
+        settings::draw(frame, area, &view.settings, access, app.state.no_color);
     }
     if let Some(form) = &view.folder {
         picker::draw_folder(frame, feedback.geometry.overlay, form, app.state.no_color);
     }
     let composer = feedback.geometry.composer;
-    if !view.settings.visible() && app.close_confirmation.is_none() && view.folder.is_none() {
-        let bottom = if overlay.is_some()
+    let toasts = app
+        .toasts
+        .iter()
+        .rev()
+        .filter(|toast| toast.tab == chat.id() && now < toast.expires);
+    let painted = if app.close_confirmation.is_none() && view.folder.is_none() {
+        let toast_area = if view.settings.visible() {
+            area
+        } else {
+            chat_area
+        };
+        let bottom = if view.settings.visible() {
+            area.bottom().saturating_sub(1)
+        } else if overlay.is_some()
             && feedback.geometry.overlay.right() >= chat_area.right().saturating_sub(4)
         {
             feedback.geometry.overlay.y
@@ -578,18 +582,44 @@ pub(in crate::tui) fn render_at(
         widgets::toast_stack(
             frame,
             Rect::new(
-                chat_area.x,
-                chat_area.y,
-                chat_area.width,
-                bottom.saturating_sub(chat_area.y),
+                toast_area.x,
+                toast_area.y,
+                toast_area.width,
+                bottom.saturating_sub(toast_area.y),
             ),
-            app.toasts
-                .iter()
-                .rev()
-                .filter(|toast| toast.tab == chat.id() && now < toast.expires)
-                .map(|toast| (toast.message, toast.tone)),
+            toasts.clone().map(|toast| (toast.message, toast.tone)),
             p.no_color,
-        );
+        )
+    } else {
+        0
+    };
+    if let Some((_, toast)) = toasts
+        .enumerate()
+        .find(|(_, toast)| {
+            matches!(
+                toast.message,
+                input::QUIT_UNFINISHED | input::QUIT_OTHER_MACHINE
+            )
+        })
+        .filter(|(index, _)| *index >= painted)
+    {
+        use ratatui::widgets::{Clear, Paragraph};
+        let line = if navigation.status.is_empty() {
+            shell.notice
+        } else {
+            navigation.status
+        };
+        if !line.is_empty() {
+            frame.render_widget(Clear, line);
+            frame.render_widget(
+                Paragraph::new(toast.message).style(theme::style(
+                    p.no_color,
+                    toast.tone,
+                    theme::TAB_STRIP,
+                )),
+                line,
+            );
+        }
     }
     feedback
 }

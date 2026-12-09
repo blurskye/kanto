@@ -1,20 +1,42 @@
 //! Authorized branch creation. The fork spans the chat, message, selection,
-//! goal, context-usage and todo owners, so this module owns the single
-//! transaction and calls each owner's query step with it.
+//! goal and todo owners. This module runs their query steps in one transaction.
 
-use crate::storage::db::{queries::conversations as conversation_queries, Database};
+use crate::{
+    identity::caller::AuthenticatedCaller,
+    storage::db::queries::{bots, conversations as conversation_queries},
+};
 use kanto_contracts::conversations::sessions::StoredChatSummary;
+
+#[derive(Debug)]
+pub struct ChatUnavailable;
+
+impl std::fmt::Display for ChatUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Chat is unavailable.")
+    }
+}
+impl std::error::Error for ChatUnavailable {}
 
 /// Fork a chat through a message.
 pub async fn fork_chat(
-    database: &Database,
+    caller: &AuthenticatedCaller,
     chat_id: i64,
     through_message_id: i64,
 ) -> anyhow::Result<StoredChatSummary> {
-    // Writer admission first: a deferred read cannot be upgraded under contention.
+    let database = &caller.resources().store.database;
+    // Writer admission first: credential and ownership checks must see changes
+    // committed while this fork was waiting.
     let mut tx = database.write_transaction().await?;
-    let original = conversation_queries::fork_source(&mut tx, chat_id).await?;
-    let (title, project_id) = original.ok_or_else(|| anyhow::anyhow!("chat does not exist"))?;
+    caller.verify_in_transaction(&mut tx).await?;
+    let principal = caller.principal().user_id();
+    let original = conversation_queries::fork_source(&mut tx, chat_id, principal).await?;
+    let (title, project_id) = original.ok_or(ChatUnavailable)?;
+    let task_owners =
+        crate::storage::db::queries::tasks::views::task_chat_owners_in(&mut tx, chat_id).await?;
+    anyhow::ensure!(
+        task_owners.iter().all(|owner| owner.as_str() == principal),
+        ChatUnavailable
+    );
     anyhow::ensure!(
         !conversation_queries::fork_has_active_run(&mut tx, chat_id).await?,
         "Wait for this chat's current response to finish before forking it."
@@ -35,20 +57,16 @@ pub async fn fork_chat(
         conversation_queries::copy_fork_messages(&mut tx, fork_id, chat_id, through_message_id)
             .await?;
     conversation_queries::copy_fork_selection(&mut tx, fork_id, chat_id).await?;
-    crate::storage::db::queries::runs::context_usage::copy_context_usage(&mut tx, fork_id, chat_id)
-        .await?;
     conversation_queries::copy_fork_goal(&mut tx, fork_id, chat_id).await?;
     crate::storage::db::queries::todos::rebuild_todos(&mut tx, fork_id).await?;
-    tx.commit().await?;
-    let bot_ids = crate::storage::db::queries::bots::bot_ids_for(database, &[fork_id])
-        .await?
-        .remove(&fork_id)
-        .unwrap_or_default();
-    Ok(conversation_queries::fork_summary(
+    let bot_ids = bots::chat_bot_ids_in(&mut tx, fork_id).await?;
+    let summary = conversation_queries::fork_summary(
         fork_id,
         fork_title,
         project_id,
         bot_ids,
         last_message_id,
-    ))
+    );
+    tx.commit().await?;
+    Ok(summary)
 }

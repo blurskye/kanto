@@ -1,11 +1,3 @@
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "webview",
-    not(feature = "server")
-))]
-mod native_mount_tests;
-
 pub(super) mod run_notice;
 use run_notice::{LimitNotice, Retry, RetryLabel};
 
@@ -15,7 +7,7 @@ use std::collections::HashMap;
 use dioxus::prelude::*;
 
 use crate::features::conversations::plan::{
-    classify_plan_documents, plan_tool_content, PlanDocument,
+    classify_plan_documents, plan_tool_content, DeferredPlan, PlanDocument,
 };
 use crate::features::conversations::state::{
     ChatMessage, MessageRole, ToolCallDisplay, ToolStatus,
@@ -78,18 +70,18 @@ pub(crate) fn message_pages_renders_add() {
 
 #[component]
 pub(crate) fn TranscriptParityStyle() -> Element {
-    #[cfg(all(target_os = "android", feature = "remote-client"))]
-    {
-        // Match the existing Android app stylesheet bridge. Application CSS is
-        // static text; no runtime scripts or document evaluation are involved.
-        return rsx! { style { dangerous_inner_html: include_str!("../../../assets/transcript-parity.css") } };
-    }
-    #[cfg(not(all(target_os = "android", feature = "remote-client")))]
     rsx! { document::Stylesheet { href: asset!("/assets/transcript-parity.css") } }
 }
 
 #[derive(Clone, Copy)]
 struct ReasoningMemory(Signal<HashMap<(bool, usize), (ThinkingView, bool)>>);
+
+#[derive(Clone, Copy)]
+pub(crate) struct TranscriptDiffLayout(pub ReadSignal<bool>);
+
+impl TranscriptDiffLayout {
+    pub(crate) const SPLIT_BREAKPOINT: f64 = 900.0;
+}
 
 fn reading_scope(state: &AppState) -> String {
     // Binding is a public scope expectation, not a bearer credential. Include
@@ -135,55 +127,14 @@ fn TranscriptBody(
     );
     let mut activity_choices = use_signal(HashMap::<(bool, usize), (u64, bool)>::new);
     let wide = crate::routes::use_wide_layout();
+    let mut split_diff = use_signal(|| false);
+    use_context_provider(|| TranscriptDiffLayout(split_diff.into()));
     let mut scroll = crate::features::conversations::transcript::use_transcript_scroll(
         reading_scope,
         app.read().chat.selected_chat,
         on_scroll_edge,
     );
-    #[cfg(all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ))]
-    let port = use_context::<crate::platform::scroll::webview::Port>();
-    #[cfg(all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ))]
-    let (mount_port, scroll_port, resize_port, content_port, gesture_port) =
-        (port.clone(), port.clone(), port.clone(), port.clone(), port);
-    // The browser owns its DOM observers; both native WebViews use typed events.
-    #[cfg(all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ))]
-    let (resize_handler, content_handler) = (
-        Some(EventHandler::new(move |_: ResizeEvent| {
-            resize_port.request(false)
-        })),
-        Some(EventHandler::new(move |_: ResizeEvent| {
-            content_port.request(false)
-        })),
-    );
-    #[cfg(not(all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    )))]
-    let (resize_handler, content_handler) = (
-        None::<EventHandler<ResizeEvent>>,
-        None::<EventHandler<ResizeEvent>>,
-    );
+    let content_handler = None::<EventHandler<ResizeEvent>>;
     let scroll_id = scroll.id.clone();
     let revision = scroll.revision;
     let show_latest = scroll.show_latest;
@@ -200,11 +151,11 @@ fn TranscriptBody(
     // Empty assistant turns carry provider tool calls, not visible chat messages.
     let mut messages = visible_messages(messages);
     #[cfg(target_arch = "wasm32")]
-    let mut new_at = unread::use_opening(app, &messages);
+    let (mut new_at, older_unread) = unread::use_opening(app, &messages);
     #[cfg(not(target_arch = "wasm32"))]
-    let mut new_at = None::<usize>;
-    if let Some(pending) = crate::features::chat_sessions::pending_send::pending_message(&snapshot)
-    {
+    let (mut new_at, older_unread) = (None::<usize>, false);
+    let pending = crate::features::chat_sessions::pending_send::pending_message(&snapshot);
+    if let Some(pending) = pending {
         messages.push(pending);
     }
 
@@ -214,13 +165,20 @@ fn TranscriptBody(
             .last()
             .is_none_or(|message| message.role != MessageRole::Assistant);
     let (plan_documents, actionable_plan) = classify_plan_documents(&messages);
+    let last_user = if run_active {
+        messages
+            .iter()
+            .rposition(|message| message.role == MessageRole::User)
+    } else {
+        None
+    };
     let action_visibility = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
             (
                 message.id,
-                show_assistant_actions(&messages, index, run_active),
+                show_assistant_actions(&messages, index, run_active, last_user),
             )
         })
         .collect::<HashMap<_, _>>();
@@ -243,28 +201,37 @@ fn TranscriptBody(
     let tool_view = snapshot.chat.tool_calls;
     let (rendered_messages, scripts) =
         codemode::arrange(rendered_messages, snapshot.chat.codemode_calls);
-    let rows: Vec<_> =
-        rendered_messages
-            .iter()
-            .map(|(message, _)| match message.role {
-                MessageRole::User => activity::Row::User,
-                MessageRole::Error => activity::Row::Notice,
-                _ if stopped_note(message) => activity::Row::Notice,
-                MessageRole::Thinking => activity::Row::Thinking { has_text: true },
-                MessageRole::Tool if question_row(message) => activity::Row::Answer,
-                MessageRole::Tool => message.tool.as_ref().map_or(activity::Row::Answer, |call| {
-                    activity::Row::Tool {
+    let rows: Vec<_> = rendered_messages
+        .iter()
+        .map(|(message, _)| match message.role {
+            MessageRole::User => activity::Row::User,
+            MessageRole::Error
+            | MessageRole::Reminder
+            | MessageRole::Stopped
+            | MessageRole::Unsupported => activity::Row::Notice,
+            MessageRole::Thinking => activity::Row::Thinking { has_text: true },
+            MessageRole::Tool if question_row(message) || super::botchat::asked::row(message) => {
+                activity::Row::Answer
+            }
+            MessageRole::Tool => {
+                message
+                    .tool
+                    .as_ref()
+                    .map_or(activity::Row::Answer, |call| activity::Row::Tool {
                         call,
                         children: scripts.get(&message.id).map_or(&[], Vec::as_slice),
-                    }
-                }),
-                _ => activity::Row::Answer,
-            })
-            .collect();
+                    })
+            }
+            _ => activity::Row::Answer,
+        })
+        .collect();
     let pinned: std::collections::HashSet<_> = rendered_messages
         .iter()
         .zip(&rows)
-        .filter(|((message, _), row)| message.role == MessageRole::Tool && row.pinned())
+        .filter(|((message, _), row)| {
+            message.role == MessageRole::Tool
+                && (row.pinned() || super::botchat::asked::row(message))
+        })
         .map(|((message, _), _)| message.id)
         .collect();
     let mut tool_runs = HashMap::new();
@@ -308,10 +275,14 @@ fn TranscriptBody(
         .activity_retry
         .filter(|(chat, _)| *chat == snapshot.chat.selected_chat as i64)
         .map(|(_, retry)| retry);
+    let usage_limits = &snapshot.chat.history.usage_limits;
     let latest_limit = rendered_messages
         .iter()
         .rev()
-        .find(|(message, _)| run_notice::is_limit(message))
+        .take_while(|(message, _)| message.role != MessageRole::User)
+        .find(|(message, _)| {
+            run_notice::is_live_limit(message) || usage_limits.contains_key(&message.id)
+        })
         .map(|(message, _)| message.id);
     let activity_start = snapshot
         .chat
@@ -322,11 +293,19 @@ fn TranscriptBody(
                 .then_some(*start)
                 .flatten()
         });
+    // Finished work folds into the mock's work line: what it used, and how long
+    // past ten seconds. Only a bot chat hides quick work.
+    let bot_chat = super::botchat::of(&snapshot);
     for fold in activity::activity_folds(&rows, run_active) {
-        let label = if fold.live {
-            activity::current_step(&rows[fold.members.clone()], live_thinking)
+        let (label, time, quiet) = if fold.live {
+            (
+                activity::current_step(&rows[fold.members.clone()], live_thinking),
+                None,
+                false,
+            )
         } else {
-            activity::fold_summary(&fold)
+            let work = activity::work_summary(&rows, &fold);
+            (work.label, work.time, bot_chat.is_some() && work.quick)
         };
         if fold.members.is_empty() {
             if !waiting_for_answer {
@@ -366,7 +345,12 @@ fn TranscriptBody(
                 .count()
                 == 1;
         show_thought |= fold.live && open;
-        activity_heads.insert(anchor, (key, open, fold.live, label));
+        // Quick finished work says nothing worth a line: its steps fold away with no line,
+        // all but a card that has to stay (a failure, a question).
+        if !quiet {
+            activity_heads.insert(anchor, (key, open, fold.live, label, time));
+        }
+        let open = open && !quiet;
         for (message, _) in &rendered_messages[fold.members] {
             if matches!(message.role, MessageRole::Tool | MessageRole::Thinking)
                 && !question_row(message)
@@ -383,6 +367,97 @@ fn TranscriptBody(
         }
     }
     drop(choices);
+
+    // A bot chat reads as messaging: each row's run and bubble corners.
+    let (bubbles, tail) = match bot_chat.as_ref() {
+        Some(chat) => {
+            use super::botchat::{layout, Kind, Line, Tail};
+            let senders = &snapshot.chat.history.senders;
+            let times = &snapshot.chat.history.times;
+            let now = crate::platform::clock::now_seconds();
+            let lines: Vec<_> = rendered_messages
+                .iter()
+                .map(|(message, _)| Line {
+                    kind: match message.role {
+                        MessageRole::User => Kind::Said,
+                        MessageRole::Assistant
+                            if !assistant_message_is_error(message)
+                                && !plan_documents.contains(&message.id) =>
+                        {
+                            Kind::Said
+                        }
+                        MessageRole::Thinking => Kind::Work,
+                        MessageRole::Tool
+                            if !question_row(message)
+                                && !super::botchat::asked::row(message)
+                                && !plan_documents.contains(&message.id) =>
+                        {
+                            Kind::Work
+                        }
+                        _ => Kind::Card,
+                    },
+                    yours: message.role == MessageRole::User,
+                    bot: senders
+                        .get(&message.id)
+                        .filter(|_| page_state[&message.id].0.is_some())
+                        .map(String::as_str),
+                    // A saved row has its time; one just sent or received is now.
+                    at: if page_state[&message.id].0.is_some() {
+                        times.get(&message.id).copied()
+                    } else {
+                        Some(now)
+                    },
+                })
+                .collect();
+            let new_index = new_at.and_then(|id| {
+                rendered_messages
+                    .iter()
+                    .position(|(message, _)| message.id == id)
+            });
+            let placed = layout(
+                &lines,
+                chat.speaker(),
+                new_index,
+                !chat.multi(),
+                crate::platform::clock::utc_offset_minutes,
+            );
+            let last = placed.last();
+            let head = last.is_none_or(|bubble| bubble.bot.as_deref() != Some(chat.speaker()));
+            // The bot is on it and no reply text is coming in yet.
+            let typing = run_active
+                && !waiting_for_answer
+                && rendered_messages
+                    .iter()
+                    .rev()
+                    .find(|(message, _)| {
+                        message.role == MessageRole::User
+                            || (message.role == MessageRole::Assistant
+                                && !message.content.trim().is_empty())
+                    })
+                    .is_some_and(|(message, _)| message.role == MessageRole::User);
+            let tail = Tail {
+                bot: chat.speaker().to_owned(),
+                head,
+                up: !head && lines.last().is_some_and(|line| line.kind == Kind::Said),
+                typing,
+            };
+            let bubbles: HashMap<usize, super::botchat::Bubble> = rendered_messages
+                .iter()
+                .map(|(message, _)| message.id)
+                .zip(placed)
+                .collect();
+            (bubbles, Some(tail))
+        }
+        None => (HashMap::new(), None),
+    };
+    let multi = bot_chat
+        .as_ref()
+        .is_some_and(super::botchat::BotChat::multi);
+    let flow_class = match (bot_chat.is_some(), wide) {
+        (false, _) => "",
+        (true, true) => " bc-flow",
+        (true, false) => " bc-flow phone",
+    };
 
     let retry_run = retry::failed_run_id(&snapshot).map(str::to_owned);
     let retry_row = retry_run.as_ref().and_then(|_| {
@@ -404,10 +479,11 @@ fn TranscriptBody(
     let selected_chat = snapshot.chat.selected_chat as i64;
     let fork_pending = snapshot.chat.conversation_pending;
     let thinking = snapshot.chat.thinking;
+    let streaming_thought = snapshot.chat.streaming_thought;
     rsx! {
         TranscriptParityStyle {}
+        if bot_chat.is_some() { style { dangerous_inner_html: super::botchat::STYLE } }
         Div { class: "chat-transcript relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-            crate::features::appearance::background::ChatBackdrop {}
             {
                 #[cfg(target_arch = "wasm32")]
                 let quote = rsx! { crate::features::shortcuts::selection::DomSelection { app, source: crate::features::shortcuts::selection::Source::Answer, phone: !wide } };
@@ -421,53 +497,29 @@ fn TranscriptBody(
                 role: "region",
                 aria_label: "Conversation",
                 tabindex: "0",
+                "data-focus-region": "true",
+                "data-focus-stack": "true",
                 style: "overflow-anchor:none;{style.scroll_style}",
                 "data-scroll-revision": "{revision}",
-                onmounted: move |event: MountedEvent| {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] mount_port.mount(event);
-                    #[cfg(not(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server"))))] let _ = event;
-                },
-                onwheel: {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] let port = gesture_port.clone();
-                    move |_| { #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] port.interrupt(); }
-                },
-                onpointerdown: {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] let port = gesture_port.clone();
-                    move |_| { #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] port.interrupt(); }
-                },
-                ontouchstart: {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] let port = gesture_port.clone();
-                    move |_| { #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] port.touch(true); }
-                },
-                ontouchend: {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] let port = gesture_port.clone();
-                    move |_| { #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] port.touch(false); }
-                },
-                ontouchcancel: {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] let port = gesture_port.clone();
-                    move |_| { #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] port.touch(false); }
-                },
-                onkeydown: move |event: KeyboardEvent| {
-                    if !event.modifiers().intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META)
-                        && (matches!(event.key(), Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown | Key::Home | Key::End)
-                            || event.key() == Key::Character(" ".into()))
-                    {
-                        #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] gesture_port.interrupt();
-                    }
-                },
                 onscroll: move |event: ScrollEvent| {
-                    #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] scroll_port.scrolled(event.scroll_top());
                     if let Some(on_edge) = on_scroll_edge {
                         let remaining = f64::from(event.scroll_height() - event.client_height()) - event.scroll_top();
                         on_edge.call(remaining <= 2.0);
                     }
                 },
-                onresize: resize_handler,
+                onresize: move |event: ResizeEvent| {
+                    if let Ok(size) = event.data().get_border_box_size() {
+                        let split = size.width > TranscriptDiffLayout::SPLIT_BREAKPOINT;
+                        if *split_diff.peek() != split {
+                            split_diff.set(split);
+                        }
+                    }
+                },
                 // A static clip keeps compositor translation out of scrollHeight.
                 Div { style: "overflow:clip;",
-                Div { class: "chat-message-column {column_class}",
+                Div { class: "chat-message-column {column_class}{flow_class}",
                     onresize: content_handler,
-                    crate::features::conversations::history::OlderMessages { app }
+                    crate::features::conversations::history::OlderMessages { app, manual: older_unread }
                     crate::features::developer::ContextControls { app }
                     for item in timeline {
                         {
@@ -481,6 +533,13 @@ fn TranscriptBody(
                                 }
                                 crate::features::developer::Item::Context(_, _) => (None, 0),
                             };
+                            let thinking_streaming = matches!(
+                                &item,
+                                crate::features::developer::Item::Message(message, _)
+                                    if message.role == MessageRole::Thinking
+                                        && page.is_none()
+                                        && streaming_thought == Some(message.id)
+                            );
                             let row_key = match &item {
                                 crate::features::developer::Item::Message(_, _) => format!("{}-{}", if page.is_some() { "canonical" } else { "received" }, item.key()),
                                 _ => item.key(),
@@ -490,10 +549,19 @@ fn TranscriptBody(
                                     (activity_heads.remove(&message.id), activity_members.get(&message.id).copied()),
                                 _ => (None, None),
                             };
+                            let (plan_document, plan_actionable) = match &item {
+                                crate::features::developer::Item::Message(message, _) =>
+                                    (plan_documents.contains(&message.id), actionable_plan == Some(message.id)),
+                                _ => (false, false),
+                            };
                             let new_here = match &item {
                                 crate::features::developer::Item::Message(message, _) => Some(message.id) == new_at,
-                                crate::features::developer::Item::Context(event, false) => Some(event.id as usize) == new_at,
+                                crate::features::developer::Item::Context(event, crate::features::developer::Position::Placed) => Some(event.id as usize) == new_at,
                                 _ => false,
+                            };
+                            let usage_limit = match &item {
+                                crate::features::developer::Item::Message(message, _) if page.is_some() => usage_limits.get(&message.id).cloned(),
+                                _ => None,
                             };
                             let hide_stop_note = matches!(&item, crate::features::developer::Item::Message(message, _) if stop_notes_with_question.contains(&message.id));
                             let replaced_by_retry = match &item {
@@ -501,15 +569,28 @@ fn TranscriptBody(
                                     Some(message.id) == retry_row,
                                 _ => false,
                             };
+                            let bubble = match &item {
+                                crate::features::developer::Item::Message(message, _) => bubbles.get(&message.id).cloned(),
+                                _ => None,
+                            };
+                            let run_head = bubble.as_ref().filter(|bubble| bubble.head).and_then(|bubble| bubble.bot.clone());
+                            let day = bubble.as_ref().and_then(|bubble| bubble.day);
+                            let run_at = bubble.as_ref().and_then(|bubble| bubble.at).filter(|_| page.is_some());
                             rsx! {
+                                if let Some(at) = day {
+                                    super::botchat::DayLine { key: "day-{row_key}", at }
+                                }
                                 if new_here {
                                     div { class: "new-divider", role: "separator", aria_label: "New messages",
                                         "data-scroll-anchor": unread::ANCHOR,
                                         span { "New" }
                                     }
                                 }
-                                if let Some((choice, open, live, label)) = activity_head {
-                                    ActivityLine { key: "activity-{row_key}", label, live, open,
+                                if let Some(bot) = run_head {
+                                    super::botchat::RunHead { key: "head-{row_key}", app, bot, multi, phone: !wide, at: run_at }
+                                }
+                                if let Some((choice, open, live, label, time)) = activity_head {
+                                    ActivityLine { key: "activity-{row_key}", label, live, open, time, work: bot_chat.is_some(),
                                         started_at: if live { activity_start } else { None },
                                         retry: if live { retry } else { None },
                                         toggle: Some(EventHandler::new(move |_| { activity_choices.write().insert(choice, (tool_epoch, !open)); }))
@@ -524,28 +605,40 @@ fn TranscriptBody(
                                     script_calls,
                                     activity_member,
                                     latest_limit,
+                                    usage_limit,
                                     hide_stop_note,
-                                    plan_documents: plan_documents.iter().copied().collect::<Vec<_>>(),
-                                    actionable_plan,
+                                    plan_document,
+                                    plan_actionable,
                                     history_epoch,
                                     selected_chat,
                                     fork_pending,
                                     thinking,
+                                    thinking_streaming,
                                     run_active,
                                     page,
                                     page_offset,
+                                    bubble,
                                 }
                                 }
                             }
                         }
                     }
+                    if let Some(tail) = tail.as_ref().filter(|tail| run_active && tail.head) {
+                        super::botchat::RunHead { app, bot: tail.bot.clone(), multi, phone: !wide }
+                    }
                     if let Some(label) = trailing_activity {
-                        ActivityLine { label, live: true, started_at: activity_start, retry }
+                        ActivityLine { label, live: true, started_at: activity_start, retry, work: bot_chat.is_some() }
                     }
                     if has_live_tail {
-                        LiveTail { app, show_thought }
+                        LiveTail { app, show_thought, bot: tail.clone() }
                     }
-                    // The card owns its retry attempt. Do not remount it when the
+                    if bot_chat.is_some() && selected_chat != 0 {
+                        super::botchat::Approvals { app, chat_id: selected_chat }
+                    } else if selected_chat != 0 {
+                        // Your own chat: the request is the mock's one-line approval notice.
+                        super::botchat::Approvals { app, chat_id: selected_chat, line: true }
+                    }
+                    // The inline action owns its retry attempt. Do not remount it when the
                     // same failure transitions from a live row to saved history.
                     if let Some(run_id) = retry_run.as_ref() {
                         retry::RetryTurn { key: "{run_id}", app, id: run_id.clone() }
@@ -579,16 +672,23 @@ fn TimelineRow(
     script_calls: Option<Vec<ToolCallDisplay>>,
     #[props(default)] activity_member: Option<(bool, bool)>,
     #[props(default)] latest_limit: Option<usize>,
+    #[props(default)] usage_limit: Option<
+        kanto_contracts::conversations::transcript::UsageLimitNotice,
+    >,
     #[props(default)] hide_stop_note: bool,
-    plan_documents: Vec<usize>,
-    actionable_plan: Option<usize>,
+    plan_document: bool,
+    plan_actionable: bool,
     history_epoch: u64,
     selected_chat: i64,
     fork_pending: bool,
     thinking: ThinkingView,
+    thinking_streaming: bool,
     run_active: bool,
     page: Option<(u64, bool)>,
     page_offset: u32,
+    /// Its place in a bot chat's flow.
+    #[props(default)]
+    bubble: Option<super::botchat::Bubble>,
 ) -> Element {
     // A folding run header keeps its last summary while it collapses away.
     let header_memory = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
@@ -598,11 +698,9 @@ fn TimelineRow(
             if (stopped_note(&message) && hide_stop_note) || waiting_for_answer(&message) {
                 return VNode::empty();
             }
-            if run_notice::is_limit(&message) {
-                return rsx! { LimitNotice { app, chat_id: selected_chat, latest: latest_limit == Some(message.id) } };
+            if usage_limit.is_some() || run_notice::is_live_limit(&message) {
+                return rsx! { LimitNotice { app, chat_id: selected_chat, latest: latest_limit == Some(message.id), saved: usage_limit } };
             }
-            let plan_document = plan_documents.contains(&message.id);
-            let plan_actionable = actionable_plan == Some(message.id);
             let (header, hidden) = match &tool_run {
                 Some(ToolRun::Head {
                     summary,
@@ -626,11 +724,19 @@ fn TimelineRow(
                 _ => tool_class,
             };
             // New rows of this session rise in once; settled and history rows never do.
+            // A message the runtime kept because its account is signed out.
+            let message_id = message.id;
+            let signed_out = (message.role == MessageRole::User && message.persisted)
+                .then(|| app.read().chat.history.signed_out.get(&message_id).cloned())
+                .flatten();
             let arriving = !message.persisted
                 && (message.id == usize::MAX || message.role == MessageRole::Tool);
-            if message.role != MessageRole::Tool {
+            if message.role != MessageRole::Tool || super::botchat::asked::row(&message) {
                 let row = rsx! {
-                    Message { app, message, show_actions, plan_document, plan_actionable, history_epoch, selected_chat, fork_pending, thinking, run_active, page, page_offset, arriving }
+                    Message { app, message, show_actions, plan_document, plan_actionable, history_epoch, selected_chat, fork_pending, thinking, thinking_streaming, run_active, page, page_offset, arriving, bubble }
+                    if let Some(notice) = signed_out {
+                        run_notice::SignedOutNotice { app, id: message_id, notice }
+                    }
                 };
                 return if activity_member.is_some() {
                     let class = if in_fold {
@@ -655,12 +761,12 @@ fn TimelineRow(
                     }
                 }
                 crate::primitives::motion::Collapse { open: shown && !hidden, class: member,
-                    Message { app, message, show_actions, plan_document, plan_actionable, history_epoch, selected_chat, fork_pending, thinking, run_active, page, page_offset, arriving, script_calls }
+                    Message { app, message, show_actions, plan_document, plan_actionable, history_epoch, selected_chat, fork_pending, thinking, run_active, page, page_offset, arriving, script_calls, bubble }
                 }
             }
         }
-        crate::features::developer::Item::Context(entry, position_pending) => {
-            rsx! { crate::features::developer::InjectionRow { app, entry, position_pending } }
+        crate::features::developer::Item::Context(entry, position) => {
+            rsx! { crate::features::developer::InjectionRow { app, entry, position } }
         }
     }
 }
@@ -877,31 +983,27 @@ fn visible_messages(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
     messages
         .into_iter()
         .filter(|message| {
-            !(matches!(message.role, MessageRole::Assistant | MessageRole::Error)
-                && !message.persisted
-                && message.content.starts_with("Could not load chat:"))
-                && (!matches!(message.role, MessageRole::Assistant | MessageRole::Thinking)
-                    || !message.content.trim().is_empty())
+            !matches!(message.role, MessageRole::Assistant | MessageRole::Thinking)
+                || !message.content.trim().is_empty()
         })
         .collect()
 }
 
-/// A plan is a tool call, not assistant prose: `propose_plan` carries the body.
-
-/// The note a run leaves when the user stops it. A stop is not a failure.
+// A cancelled question already displays "Stopped", but not the run's details.
 fn stopped_note(message: &ChatMessage) -> bool {
-    matches!(message.role, MessageRole::Error | MessageRole::Assistant)
-        && message.content.trim() == "Run cancelled."
+    message.role == MessageRole::Stopped && stop_detail(&message.content).is_empty()
+}
+
+fn stop_detail(message: &str) -> &str {
+    let message = message.trim();
+    message
+        .strip_prefix("Run cancelled.")
+        .unwrap_or(message)
+        .trim()
 }
 
 fn assistant_message_is_error(message: &ChatMessage) -> bool {
-    (message.role == MessageRole::Error && !stopped_note(message))
-        || (message.role == MessageRole::Assistant
-            && !message.persisted
-            && (message.content
-                == kanto_frontend_shared::conversations::run_projection::RUN_FAILED_TEXT
-                || message.content.starts_with("Agent request failed:")
-                || message.content.starts_with("Could not load chat:")))
+    message.role == MessageRole::Error
 }
 
 #[cfg(test)]
@@ -926,6 +1028,7 @@ fn Message(
     selected_chat: i64,
     fork_pending: bool,
     thinking: ThinkingView,
+    #[props(default)] thinking_streaming: bool,
     run_active: bool,
     page: Option<(u64, bool)>,
     page_offset: u32,
@@ -935,41 +1038,27 @@ fn Message(
     /// An exec row in Script view: drawn as its script with these calls listed.
     #[props(default)]
     script_calls: Option<Vec<ToolCallDisplay>>,
+    /// Its place in a bot chat's flow: what was said draws as a bubble.
+    #[props(default)]
+    bubble: Option<super::botchat::Bubble>,
 ) -> Element {
     // Only a thought draws differently by width. Every other row keeps its
     // render across a resize; its tool card follows the width on its own.
     let wide = crate::routes::use_wide_layout_when(message.role == MessageRole::Thinking);
-    #[cfg(all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ))]
-    let anchor_port = {
-        let port = use_context::<crate::platform::scroll::webview::Port>();
-        let cleanup = port.clone();
-        let key = format!(
-            "{}-{}",
-            if page.is_some() {
-                "canonical"
-            } else {
-                "received"
-            },
-            message.id
-        );
-        use_drop(move || cleanup.remove(&key));
-        port
-    };
     #[cfg(test)]
     MESSAGE_RENDERS.with(|count| count.set(count.get() + 1));
     let class = match message.role {
-        MessageRole::Assistant | MessageRole::Compaction | MessageRole::Error => "flex w-full",
+        MessageRole::Assistant
+        | MessageRole::Compaction
+        | MessageRole::Error
+        | MessageRole::Stopped
+        | MessageRole::Unsupported => "flex w-full",
         MessageRole::Thinking if wide => "thought-row flex w-full",
         MessageRole::Thinking => "-my-1.5 flex w-full text-kanto-secondary",
         // Its run's collapse wrapper owns the tight tool-row margins.
         MessageRole::Tool => "flex w-full justify-start",
         MessageRole::User => "flex w-full items-end",
+        MessageRole::Reminder => "flex w-full justify-end",
     };
     let anchor_key = format!(
         "{}-{}",
@@ -986,22 +1075,30 @@ fn Message(
         MessageRole::Compaction => "compaction",
         MessageRole::Assistant => "assistant",
         MessageRole::Error => "error",
+        MessageRole::Stopped => "stopped",
+        MessageRole::Reminder => "reminder",
+        MessageRole::Unsupported => "unsupported",
         MessageRole::Thinking => "thinking",
         MessageRole::Tool => "tool",
         MessageRole::User => "user",
     };
     // The pager's shown range must match the body actually in the DOM.
     let body_chars = message.content.chars().count() as u64;
+    let mut reminder_open = use_signal(|| false);
     let actions_visible = show_actions
         && message.role == MessageRole::Assistant
         && message.persisted
         && !message.content.trim().is_empty();
     let assistant_error = assistant_message_is_error(&message);
-    let stopped = stopped_note(&message);
     let assistant_class = "w-full py-0.5 text-sm leading-[1.62] text-kanto-primary max-[768px]:text-base max-[768px]:leading-[1.6]";
     let copy_content = message.content.clone();
     let fork_message_id = message.id;
-    let streaming = !message.persisted && run_active;
+    let streaming = run_active
+        && if message.role == MessageRole::Thinking {
+            thinking_streaming
+        } else {
+            !message.persisted
+        };
     let mut disclosure = use_signal(|| (thinking, None::<bool>));
     let memory = try_consume_context::<ReasoningMemory>();
     // Canonical and received IDs are separate namespaces. A live block can keep
@@ -1018,7 +1115,7 @@ fn Message(
     let thinking_shown = crate::primitives::motion::use_presence(thinking_open).mounted();
     let display = crate::features::stream::use_reveal(
         if assistant_error {
-            "Couldn't finish.".into()
+            String::new()
         } else {
             message.content.clone()
         },
@@ -1032,19 +1129,34 @@ fn Message(
     rsx! {
         Div { class: "{class} flex-col", "data-scroll-anchor": anchor_key.clone(), "data-message-role": role_attr,
             "data-arriving": arriving.then_some("true"),
+            "data-bc": bubble.as_ref().map(super::botchat::Bubble::side),
+            "data-bc-start": bubble.as_ref().filter(|bubble| bubble.head && bubble.bot.is_none()).map(|_| "true"),
             onmounted: move |event: MountedEvent| {
-                #[cfg(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server")))] anchor_port.anchor(anchor_key.clone(), event);
-                #[cfg(not(all(any(feature = "webview", all(target_os = "android", feature = "remote-client")), not(feature = "server"))))] let _ = event;
+                 let _ = event;
             },
             match message.role {
                 MessageRole::Compaction => rsx! {
                     crate::features::developer::CompactionMarker {app, id:message.id as i64, label:message.content.clone()}
                 },
                 MessageRole::Tool => rsx! {
-                    if let (Some(calls), Some(tool)) = (script_calls.clone(), message.tool.clone()) {
-                        codemode::CodemodeCall { tool, calls, row_id: Some(message.id) }
+                    if let Some(tool) = message.tool.clone().filter(|tool| tool.name == super::botchat::asked::TOOL) {
+                        Div { class: "bc-row card",
+                            super::botchat::asked::AskedCard { app, tool, bot: bubble.as_ref().and_then(|bubble| bubble.bot.clone()) }
+                        }
+                    } else if let (Some(calls), Some(tool)) = (script_calls.clone(), message.tool.clone()) {
+                        codemode::CodemodeCall {
+                            key: "{selected_chat}-{history_epoch}-{message.id}",
+                            tool, calls, row_id: Some(message.id), page, history_epoch, page_offset,
+                        }
                     } else if plan_document {
-                        if let Some(plan) = plan_tool_content(&message) {
+                        if let Some(tool) = message.tool.clone().filter(|_| page.is_some_and(|(_, deferred)| deferred)) {
+                            DeferredPlan {
+                                key: "{selected_chat}-{history_epoch}-{message.id}",
+                                app, message_id: message.id, history_epoch,
+                                actionable: plan_actionable && message.persisted && !run_active,
+                                fallback: rsx! { ToolMessage { tool, message_id: Some(message.id), row_id: Some(message.id), history_epoch, page, page_offset } },
+                            }
+                        } else if let Some(plan) = plan_tool_content(&message) {
                             PlanDocument {
                                 app,
                                 content: plan.clone(),
@@ -1058,6 +1170,9 @@ fn Message(
                     } else if let Some(tool) = message.tool.clone() {
                         ToolMessage { tool, message_id: message.persisted.then_some(message.id), row_id: Some(message.id), history_epoch, page, page_offset }
                     }
+                    if let Some(asks) = message.tool.as_ref().map(super::botchat::call_asks).filter(|asks| !asks.is_empty()) {
+                        super::botchat::SavedAsks { app, asks }
+                    }
                 },
                 MessageRole::Thinking if wide => rsx! {
                     // A marker, and when shown the text, quieter than the answer. No box, rule or actions.
@@ -1070,7 +1185,7 @@ fn Message(
                         }
                         crate::primitives::motion::Collapse { open: thinking_open && !copy_content.trim().is_empty(),
                             div { class: "thought-text",
-                                Markdown { content: reasoning_paragraphs(&display), class: "transcript-markdown select-text" }
+                                Markdown { content: display, class: "transcript-markdown select-text" }
                                 if message.persisted {
                                     if let Some((total, _)) = page {
                                         crate::features::conversations::history::ContinueMessage { key: "{selected_chat}-{history_epoch}-reasoning", app, message_id: message.id, total, loaded: body_chars, epoch: history_epoch }
@@ -1098,7 +1213,7 @@ fn Message(
                         }
                         // Grows open and folds closed; the details element waits for it.
                         crate::primitives::motion::Collapse { open: thinking_open,
-                        Markdown { content: reasoning_paragraphs(&display), class: "transcript-thinking-body ml-[15px] mt-2 max-h-none select-text overflow-visible border-l border-kanto-border pl-3 text-kanto-secondary [&_p]:text-[13px] [&_p]:leading-[1.55] [&_p]:text-inherit" }
+                        Markdown { content: display, class: "transcript-thinking-body ml-[15px] mt-2 max-h-none select-text overflow-visible border-l border-kanto-border pl-3 text-kanto-secondary [&_p]:text-[13px] [&_p]:leading-[1.55] [&_p]:text-inherit" }
                         if message.persisted {
                             if let Some((total, _)) = page {
                                 crate::features::conversations::history::ContinueMessage { key: "{selected_chat}-{history_epoch}-reasoning", app, message_id: message.id, total, loaded: body_chars, epoch: history_epoch }
@@ -1115,19 +1230,50 @@ fn Message(
                         }
                     }
                 },
-                MessageRole::Assistant | MessageRole::Error => rsx! {
-                    if stopped {
-                        p { class: "m-0 text-[13px] text-kanto-muted", "Stopped." }
-                    } else if assistant_error {
-                        div { class: "activity-line text-kanto-primary", role: "alert",
-                            span { class: "text-kanto-danger", aria_hidden: "true",
-                                svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, view_box: "0 0 24 24", class: "size-3",
-                                    circle { cx: "12", cy: "12", r: "9" }
-                                    path { d: "M12 8v4m0 4h.01" }
+                MessageRole::Stopped => rsx! {
+                    p { class: "m-0 text-[13px] text-kanto-muted", "Stopped." }
+                    if !stop_detail(&message.content).is_empty() {
+                        p { class: "m-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] text-kanto-muted",
+                            {stop_detail(&message.content)}
+                        }
+                    }
+                },
+                MessageRole::Unsupported => rsx! {
+                    p { class: "m-0 text-[13px] text-kanto-muted", "{message.content}" }
+                },
+                MessageRole::Reminder => rsx! {
+                    // A quiet line under your message that opens to the text the reminder sent.
+                    div { class: "reminder-line",
+                        if let Some(text) = reminder_text(&message.content) {
+                            Button { class: "reminder-toggle", r#type: "button", aria_expanded: reminder_open(),
+                                onclick: move |_| reminder_open.toggle(),
+                                IconRepeat {}
+                                span { class: "reminder-label", {reminded(&message.reminder_names)} }
+                                span { class: if reminder_open() { "reminder-chevron open" } else { "reminder-chevron" },
+                                    crate::components::shared::icons::IconChevronDown {}
                                 }
                             }
-                            "{display}"
+                            crate::primitives::motion::Collapse { open: reminder_open(),
+                                div { class: "reminder-text",
+                                    p { "{text}" }
+                                    if message.persisted {
+                                        if let Some((total, _)) = page {
+                                            crate::features::conversations::history::ContinueMessage { key: "{selected_chat}-{history_epoch}-reminder", app, message_id: message.id, total, loaded: body_chars, epoch: history_epoch }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            p { class: "reminder-toggle",
+                                IconRepeat {}
+                                span { class: "reminder-label", {reminded(&message.reminder_names)} }
+                            }
                         }
+                    }
+                },
+                MessageRole::Assistant | MessageRole::Error => rsx! {
+                    if assistant_error {
+                        retry::FailedLabel { run_id: app.peek().chat.history.failed_runs.get(&message.id).map(|notice| notice.run_id.clone()) }
                     } else if plan_document {
                         PlanDocument {
                             app,
@@ -1136,6 +1282,9 @@ fn Message(
                             drafting: streaming,
                             actionable: plan_actionable && message.persisted && !run_active,
                         }
+                    } else if let Some(bubble) = bubble.clone() {
+                        super::botchat::Reply { app, bubble, message_id: message.id, display: display.clone(), content: copy_content.clone(),
+                            page, epoch: history_epoch, offset: page_offset, selected_chat, fork_pending, actions: actions_visible }
                     } else {
                     Div { class: "min-h-8 {assistant_class}", "data-answer-text": (!assistant_error).then_some("true"), role: if assistant_error { "alert" } else { "article" },
                         Markdown { content: display, class: if assistant_error { "transcript-markdown text-kanto-danger" } else { "transcript-markdown text-kanto-primary" } }
@@ -1163,7 +1312,22 @@ fn Message(
                         crate::features::attachments::MessageAttachments { app, message_id: message.id, attachments: message.attachments.clone() }
                     }
                     if !message.content.is_empty() {
-                        UserText { content: message.content, plan_request: message.plan_request }
+                        if let Some(bubble) = bubble.as_ref() {
+                            Div { class: "bc-row",
+                                Div { class: bubble.class(),
+                                    UserText { content: message.content.clone(), plan_request: message.plan_request }
+                                }
+                                if let Some(said) = bubble.at.filter(|_| page.is_some()).map(super::botchat::clock_at) {
+                                    span { class: "bc-side", time { "{said}" } }
+                                }
+                            }
+                            // Phone: your run ends with its time under it.
+                            if let Some(said) = bubble.at.filter(|_| page.is_some() && !bubble.down).map(super::botchat::clock_at) {
+                                time { class: "bc-foot", "{said}" }
+                            }
+                        } else {
+                            UserText { content: message.content, plan_request: message.plan_request }
+                        }
                     }
                 },
             }
@@ -1180,21 +1344,15 @@ const USER_BUBBLE: &str = "user-bubble max-w-[76%] whitespace-pre-wrap [overflow
 
 #[component]
 fn UserText(content: String, plan_request: bool) -> Element {
-    use crate::models::AppPlatform;
-
-    let web = matches!(
-        try_consume_context::<AppPlatform>(),
-        None | Some(AppPlatform::Web)
-    );
-    let parsed = web.then(|| chips::parse(&content));
-    let Some(draft) = parsed.filter(|draft| !draft.chips.is_empty()) else {
+    let parsed = chips::parse_with_spans(&content);
+    let Some((draft, spans)) = Some(parsed).filter(|(draft, _)| !draft.chips.is_empty()) else {
         return rsx! { Div { class: USER_BUBBLE, if plan_request { "/plan " } "{content}" } };
     };
 
     let mut context = Vec::new();
     let mut parts = Vec::new();
     let mut at = 0;
-    for (range, chip) in chips::spans(&draft.text, &draft.chips) {
+    for (range, chip) in spans.into_iter().zip(&draft.chips) {
         let before = &draft.text[at..range.start];
         let before = if parts.is_empty() && !plan_request {
             before.trim_start()
@@ -1219,7 +1377,7 @@ fn UserText(content: String, plan_request: bool) -> Element {
                     at += rest.len() - trimmed.len() + punctuation.len();
                 }
                 parts.push(rsx! {
-                    span { class: "sent-inline-token",
+                    span { class: "sent-inline-token", "data-punctuation": !punctuation.is_empty(),
                         mark { class: "sent-mark", title: path.clone(),
                             {face}
                             span { "{label}" }
@@ -1285,27 +1443,22 @@ fn UserText(content: String, plan_request: bool) -> Element {
     }
 }
 
-fn sent_chip_face(kind: &ChipKind) -> Element {
+/// A sent chip's icon; an agent is its name only.
+fn sent_chip_face(kind: &ChipKind) -> Option<Element> {
     let path = match kind {
         ChipKind::File { .. } | ChipKind::Editor { .. } => "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2Z M14 2v6h6 M10 13l-2 2 2 2m4-4 2 2-2 2",
         ChipKind::Paste { .. } => "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2Z M14 2v6h6 M8 13h8m-8 4h8",
         ChipKind::Terminal { .. } => "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z M7 8l4 4-4 4m6 0h4",
         ChipKind::Browser { .. } => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20Z",
         ChipKind::Quote { .. } => "M3 21c3 0 7-2 7-9V5c0-1-.6-2-2-2H4C3 3 2 4 2 5v5c0 1 1 2 2 2h1c0 3-1 5-3 6v2c0 1 0 1 1 1Zm12 0c3 0 7-2 7-9V5c0-1-.6-2-2-2h-4c-1 0-2 1-2 2v5c0 1 1 2 2 2h1c0 3-1 5-3 6v2c0 1 0 1 1 1Z",
-        ChipKind::Agent { name } => {
-            let hues = ["#6aa5ff", "#5fd0a4", "#e0a458", "#b994f7", "#d98ad6", "#58c4dc", "#c7c76a"];
-            let hash = name.chars().fold(7usize, |hash, ch| (hash * 31 + ch as usize) % hues.len());
-            let hue = hues[hash];
-            let initial = name.trim().chars().next().unwrap_or('?').to_uppercase().to_string();
-            return rsx! { span { class: "sent-agent", style: "--hue:{hue}", aria_hidden: "true", "{initial}" } };
-        }
+        ChipKind::Agent { .. } => return None,
     };
-    rsx! {
+    Some(rsx! {
         svg { width: "12", height: "12", view_box: "0 0 24 24", "aria-hidden": "true",
             fill: "none", stroke: "currentColor", stroke_width: "1.9", stroke_linecap: "round", stroke_linejoin: "round",
             path { d: path }
         }
-    }
+    })
 }
 
 // Manual disclosure belongs to this keyed block, not every reasoning row.
@@ -1321,12 +1474,6 @@ fn reasoning_open(local: (ThinkingView, Option<bool>), global: ThinkingView, act
     } else {
         local.1.unwrap_or(by_view)
     }
-}
-
-/// Reasoning saved before summary parts were split on arrival reads as
-/// `**One****Two**`; show each part as its own paragraph.
-fn reasoning_paragraphs(text: &str) -> String {
-    text.replace("****", "**\n\n**")
 }
 
 #[component]
@@ -1361,11 +1508,43 @@ fn ActivityLine(
     label: String,
     live: bool,
     #[props(default)] open: bool,
+    /// A finished bot run's time, past ten seconds.
+    #[props(default)]
+    time: Option<String>,
+    /// A bot chat's work line (mock botchat/WorkLine.svelte).
+    #[props(default)]
+    work: bool,
     #[props(default)] started_at: Option<(u64, f64)>,
     #[props(default)] retry: Option<Retry>,
     #[props(default)] toggle: Option<EventHandler<MouseEvent>>,
 ) -> Element {
     let title = if open { "Hide steps" } else { "Show steps" };
+    if work {
+        let contents = rsx! {
+            if live {
+                span { class: "bc-work-spin", codemode::LoaderIcon { size: 13 } }
+            }
+            if let Some(retry) = retry {
+                RetryLabel { key: "{retry.deadline}-{retry.attempt}", retry }
+            } else {
+                span { class: if live { "bc-work-label live" } else { "bc-work-label" }, aria_live: live.then_some("polite"), "{label}" }
+                if let Some(started_at) = started_at { ActivityTime { started_at } }
+                else if let Some(time) = time { span { class: "bc-work-time", "{time}" } }
+            }
+            if toggle.is_some() {
+                span { class: "bc-work-chevron", codemode::ChevronIcon { open } }
+            }
+        };
+        return rsx! {
+            div { class: if open { "activity bc-work open" } else { "activity bc-work" },
+                if let Some(toggle) = toggle {
+                    Button { class: "bc-work-line", title, aria_expanded: open, onclick: toggle, {contents} }
+                } else {
+                    div { class: "bc-work-line", {contents} }
+                }
+            }
+        };
+    }
     let contents = rsx! {
         if live {
             span { class: "activity-icon", codemode::LoaderIcon { size: 14 } }
@@ -1410,11 +1589,22 @@ fn ActivityTime(started_at: (u64, f64)) -> Element {
 /// The in-flight row is the only subscriber to `LiveRun`: a token delta
 /// re-renders this component and the growing message, never the transcript.
 #[component]
-fn LiveTail(app: Signal<AppState>, show_thought: bool) -> Element {
+fn LiveTail(
+    app: Signal<AppState>,
+    show_thought: bool,
+    /// In a bot chat: the reply draws as a bubble, and dots show until it starts.
+    #[props(default)]
+    bot: Option<super::botchat::Tail>,
+) -> Element {
     let Some(live) = try_consume_context::<Signal<crate::features::live_run::LiveRun>>() else {
         return rsx! {};
     };
     let current = live.read();
+    let replying = current.is_streaming() && current.role == MessageRole::Assistant;
+    let typing = bot
+        .as_ref()
+        .filter(|tail| tail.typing && !replying)
+        .map(|tail| rsx! { super::botchat::Typing { up: tail.up } });
     if current.is_streaming() {
         let (history_epoch, selected_chat, fork_pending, thinking, run_active) = {
             let state = app.peek();
@@ -1438,14 +1628,24 @@ fn LiveTail(app: Signal<AppState>, show_thought: bool) -> Element {
                 content: current.content.clone(),
                 tool: None,
                 persisted: false,
+                reminder_names: Vec::new(),
             };
+            let bubble = bot.filter(|_| replying).map(|tail| super::botchat::Bubble {
+                bot: Some(tail.bot),
+                head: tail.head,
+                up: tail.up,
+                down: false,
+                at: None,
+                day: None,
+            });
             return rsx! {
-                Message { key: "live-{message.id}", app, message, show_actions: false, plan_document: false, plan_actionable: false, history_epoch, selected_chat, fork_pending, thinking, run_active, page: None, page_offset: 0, arriving: true }
+                Message { key: "live-{message.id}", app, message, show_actions: false, plan_document: false, plan_actionable: false, history_epoch, selected_chat, fork_pending, thinking, thinking_streaming: true, run_active, page: None, page_offset: 0, arriving: true, bubble }
+                {typing}
             };
         }
-        return rsx! {};
+        return rsx! { {typing} };
     }
-    rsx! {}
+    rsx! { {typing} }
 }
 
 const MARKDOWN_TW: &str = "w-full max-w-none whitespace-normal [overflow-wrap:anywhere] \
@@ -1537,18 +1737,61 @@ fn IconFork() -> Element {
     }
 }
 
-fn show_assistant_actions(messages: &[ChatMessage], index: usize, run_active: bool) -> bool {
+fn show_assistant_actions(
+    messages: &[ChatMessage],
+    index: usize,
+    run_active: bool,
+    last_user: Option<usize>,
+) -> bool {
     messages.get(index).is_some_and(|message| {
         message.role == MessageRole::Assistant
             // A new run must not remove every historical action row (and
             // collapse hundreds of pixels of the reader's transcript).
-            && (!run_active || (message.persisted && messages[index + 1..].iter().any(|next| next.role == MessageRole::User)))
+            && (!run_active || (message.persisted && last_user.is_some_and(|last| index < last)))
             && messages.get(index + 1).is_none_or(|next| next.role != MessageRole::Tool)
     })
 }
 
 #[cfg(test)]
 mod fixture_context;
+
+/// The text a reminder sent. Rows saved before reminders kept their text hold
+/// only the old label, and have nothing to open.
+/// "Reminded: Stay in budget, Cite sources", or "Reminded" when the names
+/// weren't kept.
+pub(crate) fn reminded(names: &[String]) -> String {
+    if names.is_empty() {
+        "Reminded".to_owned()
+    } else {
+        format!("Reminded: {}", names.join(", "))
+    }
+}
+
+fn reminder_text(content: &str) -> Option<&str> {
+    let text = content.trim();
+    (!text.is_empty() && text != "Prompt reminder").then_some(text)
+}
+
+#[test]
+fn a_reminder_opens_to_its_text_but_an_old_label_row_has_none() {
+    assert_eq!(
+        reminder_text("  Stay in budget.\n"),
+        Some("Stay in budget.")
+    );
+    assert_eq!(reminder_text("Prompt reminder"), None);
+    assert_eq!(reminder_text(" "), None);
+}
+
+/// The mark of a prompt reminder's line.
+#[component]
+fn IconRepeat() -> Element {
+    rsx! {
+        svg { width: "13", height: "13", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, view_box: "0 0 24 24", "aria-hidden": "true",
+            path { d: "m17 2 4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3" }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -1567,6 +1810,7 @@ fn application_failure_is_safe_but_assistant_prose_and_fork_stay_intact() {
                 attachments: Vec::new(),
                 tool: None,
                 persisted: true,
+                reminder_names: Vec::new(),
             },
             ChatMessage {
                 id: 2,
@@ -1576,6 +1820,7 @@ fn application_failure_is_safe_but_assistant_prose_and_fork_stay_intact() {
                 attachments: Vec::new(),
                 tool: None,
                 persisted: true,
+                reminder_names: Vec::new(),
             },
             ChatMessage {
                 id: 3,
@@ -1585,6 +1830,7 @@ fn application_failure_is_safe_but_assistant_prose_and_fork_stay_intact() {
                 attachments: Vec::new(),
                 tool: None,
                 persisted: false,
+                reminder_names: Vec::new(),
             },
         ];
         rsx! {
@@ -1597,9 +1843,10 @@ fn application_failure_is_safe_but_assistant_prose_and_fork_stay_intact() {
     });
     dom.rebuild_in_place();
     let html = dioxus::ssr::render(&dom);
-    let text = html.replace("&#39;", "'").replace("&#x27;", "'");
-    assert!(text.contains("Couldn't finish."), "{html}");
-    assert!(!html.contains("RAW_FAILURE_SENTINEL") && !html.contains("PRIVATE_LOAD_SENTINEL"));
+    assert!(html.contains(r#"data-type="failed""#), "{html}");
+    assert!(html.contains("Failed"), "{html}");
+    assert!(!html.contains("RAW_FAILURE_SENTINEL"));
+    assert!(html.contains("Could not load chat: PRIVATE_LOAD_SENTINEL"));
     assert!(html.contains("An ordinary error in the calculation"));
     assert!(html.contains("title=\"Fork\""));
     assert!(!html.contains("Canonical history is syncing"));

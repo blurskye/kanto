@@ -14,8 +14,6 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
     if width == 0 {
         return Vec::new();
     }
-    let mut plain = source.clone();
-    plain.layout = SourceLayout::Plain;
     let colored =
         source.line.style.fg.is_some() || source.line.spans.iter().any(|s| s.style.fg.is_some());
     let muted = tone(colored, MUTED);
@@ -27,16 +25,18 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
             gap,
             inset,
         } => {
-            {
-                let available = if *inset { inner } else { width };
-                plain.line = crate::tui::widgets::trailing_line(
-                    plain.line,
+            let available = if *inset { inner } else { width };
+            let plain = SourceLine {
+                anchor: source.anchor,
+                line: crate::tui::widgets::trailing_line(
+                    source.line.clone(),
                     trailing,
                     available.into(),
                     *gap,
                     " ",
-                );
-            }
+                ),
+                layout: SourceLayout::Plain,
+            };
             if !*inset {
                 return wrap_source_lines(&[plain], width);
             }
@@ -54,7 +54,7 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
         SourceLayout::CodeHeader => {
             let mut rows = vec![blank(source.anchor, width, colored)];
             rows.extend(decorate(
-                body_rows(&plain, inner, "", panel, muted),
+                body_rows(source, inner, "", panel, muted),
                 width,
                 margin,
                 padding,
@@ -68,7 +68,7 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
             let digits = *digits;
             let gutter = format!("{number:>digits$}  ");
             decorate(
-                body_rows(&plain, inner, &gutter, panel, muted),
+                body_rows(source, inner, &gutter, panel, muted),
                 width,
                 margin,
                 padding,
@@ -76,7 +76,7 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
             )
         }
         SourceLayout::ToolBody { gutter } => decorate(
-            body_rows(&plain, inner, gutter, panel, muted),
+            body_rows(source, inner, gutter, panel, muted),
             width,
             margin,
             padding,
@@ -88,7 +88,7 @@ pub(super) fn wrap(source: &SourceLine, width: u16) -> Vec<VisualRow> {
             digits,
         } => diff_rows(source, before, after, *digits, width, colored),
         SourceLayout::CardBottom => Vec::new(),
-        SourceLayout::Plain => wrap_source_lines(&[plain], width),
+        SourceLayout::Plain => wrap_source_lines(std::slice::from_ref(source), width),
         SourceLayout::UserText { .. }
         | SourceLayout::UserHeader { .. }
         | SourceLayout::CardTop { .. } => wrap_source_lines(std::slice::from_ref(source), width),
@@ -168,6 +168,17 @@ fn body_rows(
         return rows;
     }
     let content_width = width.saturating_sub(gutter_width as u16).max(1);
+    let plain;
+    let source = if matches!(source.layout, SourceLayout::Plain) {
+        source
+    } else {
+        plain = SourceLine {
+            anchor: source.anchor,
+            line: source.line.clone(),
+            layout: SourceLayout::Plain,
+        };
+        &plain
+    };
     let mut rows = wrap_source_lines(std::slice::from_ref(source), content_width);
     for (index, row) in rows.iter_mut().enumerate() {
         let mut spans = vec![Span::styled(
@@ -315,6 +326,7 @@ fn diff_rows(
                     aliases,
                     padding: false,
                     user_inset: false,
+                    copy_columns: None,
                     line: Line::from(spans),
                 });
             }

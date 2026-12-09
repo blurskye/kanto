@@ -6,18 +6,16 @@ const STATES = [
   ['Limited', 'limited'], ['Working', 'working'], ['Failed', 'failed'],
   ['New', 'done'], ['Idle', null], ['Question', 'question'], ['Bot ask', 'ask'],
 ];
-const LABEL = {
-  ask: 'Needs your OK', question: 'Needs an answer', limited: 'Usage limit',
-  working: 'Working', failed: 'Failed', done: 'New',
+// Rows mark exceptions only: needs you, usage limit, working and failed. A
+// finished unseen chat ("done") and an idle one show just their time.
+const MARK = {
+  ask: ['.row-mark[data-mark="needs"]', 'Needs you'],
+  question: ['.row-mark[data-mark="needs"]', 'Needs you'],
+  limited: ['.row-mark[data-mark="limit"]', 'Usage limit'],
+  working: ['.k-spinner', 'Working'],
+  failed: ['.row-failed', /^Failed\b/],
 };
-
-function frame(event) {
-  const payload = Buffer.from(JSON.stringify(event));
-  if (payload.length < 126) return Buffer.concat([Buffer.from([0x82, payload.length]), payload]);
-  const header = Buffer.from([0x82, 126, 0, 0]);
-  header.writeUInt16BE(payload.length, 2);
-  return Buffer.concat([header, payload]);
-}
+const ANY_MARK = '.row-mark, .k-spinner, .row-failed';
 
 export async function seedSidebarMatrix(page, ok, main, withBots) {
   const rows = [];
@@ -43,15 +41,9 @@ export async function seedSidebarMatrix(page, ok, main, withBots) {
     if (row.glyph === 'done') return {...chat, seen_through: 0, last_message_id: 1};
     return chat;
   }
-  await page.route('**/api/app/chats', async route => {
-    const response = await route.fetch();
-    assert.equal(response.status(), 200);
-    const chats = (await response.json()).filter(chat => byId.has(chat.id)).map(decorate);
-    await route.fulfill({response, json: chats});
-  });
   await page.route('**/api/conversations/page', async route => {
     const request = route.request().postDataJSON().request;
-    if (request.group !== 'All' || request.query) return route.continue();
+    if (!['All', 'Unassigned'].includes(request.group) || request.query) return route.continue();
     const response = await route.fetch();
     assert.equal(response.status(), 200);
     const result = await response.json();
@@ -62,10 +54,13 @@ export async function seedSidebarMatrix(page, ok, main, withBots) {
     await page.route('**/api/bots/list', async route => {
       const response = await route.fetch();
       assert.equal(response.status(), 200);
-      const bots = (await response.json()).filter(bot => byBot.has(bot.id));
-      // Input order intentionally puts both waiting bots last.
+      const result = await response.json();
+      // Input order intentionally puts both waiting bots last. The fixture
+      // creates its entire roster above; it fits on this one server page.
+      assert.equal(result.next, null);
+      const bots = result.bots.filter(bot => byBot.has(bot.id));
       bots.sort((a, b) => rows.indexOf(byBot.get(a.id)) - rows.indexOf(byBot.get(b.id)));
-      await route.fulfill({response, json: bots});
+      await route.fulfill({response, json: {bots, next: null}});
     });
   }
   const feed = rows.flatMap(({id, title, glyph, bot}) => {
@@ -85,25 +80,41 @@ export async function seedSidebarMatrix(page, ok, main, withBots) {
     return kind ? [{event_id: eventId, kind, bot_id: bot?.id ?? null,
       project_id: null, chat_id: id, since: now, seen: false}] : [];
   });
-  await page.route('**/api/attention/list', route => route.fulfill({json: {count: feed.length, rows: feed}}));
-  const working = rows.find(row => row.glyph === 'working');
-  await page.route('**/api/events', route => route.fulfill({
-    contentType: 'application/stream+json',
-    body: Buffer.concat([
-      frame({kind: 'attention_changed', count: feed.length}),
-      frame({kind: 'run_changed', run_id: 'capture-working', chat_id: working.id, status: 'running', step: 'provider'}),
-    ]),
-  }));
+  await page.route('**/api/attention/list', route => route.fulfill({json: {count: feed.length, copy_count: 0, rows: feed}}));
   return rows;
 }
 
 export async function verifyStatus(row, glyph, idleLabel = 'Idle') {
   await row.waitFor({state: 'visible'});
-  const marks = row.locator('.row-status-glyph');
-  if (glyph) {
-    await marks.and(row.getByRole('img', {name: LABEL[glyph], exact: true})).waitFor({state: 'visible'});
-    assert.equal(await marks.getAttribute('data-state'), glyph);
+  const marks = row.locator(ANY_MARK);
+  const mark = MARK[glyph];
+  if (mark) {
+    const [selector, name] = mark;
+    await row.locator(selector).and(row.getByRole('img', {name, exact: typeof name === 'string'})).waitFor({state: 'visible'});
+    assert.equal(await marks.count(), 1, `${glyph} shows one mark`);
   } else {
-    assert.equal(await marks.count(), 0, `${idleLabel} has no status glyph`);
+    assert.equal(await marks.count(), 0, `${idleLabel} has no mark`);
   }
+}
+
+// A Bots row says only two things, as the mock's sidebar does: the glowing dot
+// after the name while it needs you, and "Running · <chat>" in place of its last
+// words while it works. Rows draw no typing badge (the face has badge off).
+export async function verifyBotStatus(row, glyph) {
+  await row.waitFor({state: 'visible'});
+  const needs = glyph === 'ask' || glyph === 'question';
+  await row.locator(':is(.sidebar-bot-needs, .phone-bot-needs)').first().waitFor({state: needs ? 'visible' : 'detached'});
+  const running = row.locator(':is(.sidebar-bot-detail, .phone-bot-detail)').filter({hasText: /^Running · /});
+  await running.first().waitFor({state: glyph === 'working' ? 'visible' : 'detached'});
+  assert.equal(await row.locator('.bot-avatar-working').count(), 0, 'a Bots row has no typing badge');
+  assert.equal(await row.locator(ANY_MARK).count(), 0, 'a Bots row has no chat-row marks');
+}
+
+// What a row showed, without the face art, for the failure log.
+export async function describeRow(row) {
+  return await row.evaluate(el => {
+    const copy = el.cloneNode(true);
+    for (const art of copy.querySelectorAll('svg')) art.replaceWith('[svg]');
+    return copy.outerHTML.replace(/\s+/g, ' ').replace(/ data-dioxus-id="\d+"/g, '').slice(0, 1600);
+  }).catch(() => 'row not found');
 }

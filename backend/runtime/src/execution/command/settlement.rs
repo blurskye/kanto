@@ -68,13 +68,13 @@ fn empty_cgroup(text: &str) -> bool {
 /// Each read-only subprocess is explicitly killed/reaped on read failure or
 /// deadline, including the show probe. Timing out a future alone must not lose
 /// its actual Child owner. No populated effect environment is used here.
-async fn observe(
+pub(crate) async fn observe(
     command: &mut Command,
     deadline: tokio::time::Instant,
-    capture: bool,
+    byte_limit: Option<usize>,
 ) -> Result<(bool, Vec<u8>)> {
     command
-        .stdout(if capture {
+        .stdout(if byte_limit.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -85,16 +85,16 @@ async fn observe(
         .context("Scope observation could not start")?;
     let result = tokio::time::timeout_at(deadline, async {
         let mut bytes = Vec::new();
-        if capture {
+        if let Some(limit) = byte_limit {
             child
                 .stdout
                 .as_mut()
                 .context("Scope observation pipe unavailable")?
-                .take(STATUS_LIMIT as u64 + 1)
+                .take(limit as u64 + 1)
                 .read_to_end(&mut bytes)
                 .await?;
             ensure!(
-                bytes.len() <= STATUS_LIMIT,
+                bytes.len() <= limit,
                 "Scope observation exceeded its byte bound"
             );
         }
@@ -122,7 +122,7 @@ pub(crate) async fn settle_scope(systemctl: &Path, unit: &str) -> bool {
         ] {
             // A collected unit may reject kill/stop; only the subsequent full
             // manager observation and cgroup population can confirm cleanup.
-            observe(supervisor(systemctl).args(args), deadline, false).await?;
+            observe(supervisor(systemctl).args(args), deadline, None).await?;
         }
         let (success, bytes) = observe(
             supervisor(systemctl).args([
@@ -135,7 +135,7 @@ pub(crate) async fn settle_scope(systemctl: &Path, unit: &str) -> bool {
                 unit,
             ]),
             deadline,
-            true,
+            Some(STATUS_LIMIT),
         )
         .await?;
         let Some(observation) = ScopeObservation::parse(&bytes, success) else {

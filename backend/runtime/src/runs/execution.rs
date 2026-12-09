@@ -1,17 +1,21 @@
 //! Turn execution: one provider attempt per turn, streaming events, usage and
 //! runtime announcement. The loop that drives turns lives in `coordinator`.
+use crate::credentials::scrub::Scrubber;
+use crate::credentials::service::RotationPersistenceFailure;
 use crate::providers::accounts::ProviderAccount;
 use crate::providers::inference::attempt::{AttemptCancelled, AttemptControl};
 use crate::providers::inference::client::{RetryRecording, STREAM_QUEUE};
-use crate::providers::inference::framing::completes_turn;
+use crate::providers::inference::ProviderTimeout;
 use crate::runs::cancellation::RunCancelled;
 use crate::runs::coordinator::{cache_identity, AgentTurn, RunContext, RuntimeCandidate};
 use crate::runs::execution::stream::ProviderStream;
 use futures_util::FutureExt as _;
 use kanto_contracts::providers::wire::{
-    ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ToolDefinition,
+    completes_turn, ChatMessage, ChatRequest, ChatResponse, ChatStreamEvent, ToolCall,
+    ToolDefinition,
 };
 use kanto_contracts::runs::AgentEvent;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 mod capture;
@@ -28,6 +32,7 @@ pub async fn send_turn(
     run_id: &str,
     chat_id: i64,
     turn: usize,
+    accepted_call_ids: &HashSet<String>,
     parent_progress: Option<(&str, &str)>,
 ) -> anyhow::Result<AgentTurn> {
     let (runtime, model_id, account) = runtimes
@@ -89,6 +94,7 @@ pub async fn send_turn(
         chat_id,
         TurnPurpose::Answer,
         Some(turn),
+        Some(accepted_call_ids),
     )
     .await
 }
@@ -97,7 +103,6 @@ pub async fn send_turn(
 pub enum TurnPurpose {
     Answer,
     Compaction,
-    Title,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,6 +119,7 @@ pub async fn send_runtime_attempt(
     chat_id: i64,
     purpose: TurnPurpose,
     answer_turn: Option<usize>,
+    accepted_call_ids: Option<&HashSet<String>>,
 ) -> anyhow::Result<AgentTurn> {
     let logical = stream::operation::LogicalOperation::load(
         context,
@@ -188,11 +194,22 @@ pub async fn send_runtime_attempt(
             chat_id,
             purpose,
             answer_turn,
+            accepted_call_ids,
             Arc::clone(&receipt),
         )
         .await;
-        if result.is_err() {
-            receipt.close_unsent(context.database).await?;
+        if let Err(error) = &result {
+            let closed = receipt.close_unsent(context.database).await;
+            if error.is::<RotationPersistenceFailure>() {
+                if closed.is_err() {
+                    tracing::warn!(
+                        %run_id,
+                        "Unsent provider attempt could not be closed after credential rotation failed"
+                    );
+                }
+                return result;
+            }
+            closed?;
         }
         // The account's model list or quota was refreshed between choosing the
         // route and sending, and nothing was sent: choose the route again.
@@ -203,7 +220,7 @@ pub async fn send_runtime_attempt(
             )
         }) && !receipt.dispatched();
         match result {
-            Err(_) if purpose != TurnPurpose::Title && receipt.retry_allowed() => continue,
+            Err(_) if receipt.retry_allowed() => continue,
             Err(_) if changed && changed_before_send < 3 => {
                 changed_before_send += 1;
                 continue;
@@ -236,7 +253,11 @@ async fn usage_limit_for_error(
     account: &ProviderAccount,
     model: &str,
 ) -> Option<kanto_contracts::runs::RunStop> {
-    let failure = error.downcast_ref::<crate::providers::inference::ProviderHttpError>()?;
+    use crate::providers::inference::{session::SessionFailure, ProviderHttpError};
+
+    let failure = error
+        .downcast_ref::<ProviderHttpError>()
+        .or_else(|| error.downcast_ref::<SessionFailure>()?.0.downcast_ref())?;
     if failure.reason != kanto_contracts::providers::ProviderFailureReason::QuotaExceeded {
         return None;
     }
@@ -256,7 +277,8 @@ async fn usage_limit_for_error(
         .await
         .ok()
         .flatten()
-        .and_then(|quota| quota.next_reset_at.filter(|reset| *reset >= now)),
+        .and_then(|quota| quota.recovery_at_after_rejection)
+        .filter(|reset| *reset >= now),
     };
     Some(kanto_contracts::runs::RunStop::UsageLimit {
         provider: provider.into(),
@@ -282,24 +304,39 @@ async fn send_concrete_attempt(
     chat_id: i64,
     purpose: TurnPurpose,
     answer_turn: Option<usize>,
+    accepted_call_ids: Option<&HashSet<String>>,
     receipt: Arc<stream::operation::Receipt>,
 ) -> anyhow::Result<AgentTurn> {
     // Effect-time revocation gate: a principal disabled or demoted, or a task,
     // project or bot grant moved since admission, must not reach the provider.
     crate::runs::service::require_current_authority(context.database, run_id).await?;
     dispatch::reserve_model(context, run_id).await?;
-    let model_settings = if purpose == TurnPurpose::Answer || receipt.selected.is_pool() {
-        crate::configuration::model_settings::frozen_for_run(context.database, run_id).await?
-    } else {
-        Default::default()
-    };
     let execution = crate::runs::service::load_execution(context.database, run_id).await?;
     let worker = execution
         .as_ref()
         .is_some_and(|(_, _, parent, _, _)| parent.is_some());
-    let voice_call = execution.and_then(|(_, request, _, _, _)| request.voice_call);
+    // Fail closed before dispatch if the saved-secret check cannot run.
+    let secrets = match Scrubber::load(context.database).await {
+        Ok(scrub) => scrub,
+        Err(error) => {
+            receipt.not_sent(context.database).await?;
+            return Err(error);
+        }
+    };
+    let mut messages = messages.to_vec();
+    let voice_call = execution.and_then(|(_, admitted, _, _, _)| {
+        if purpose == TurnPurpose::Answer {
+            messages.extend(crate::extensions::bindings::instruction_message(
+                &admitted.instruction_bundles,
+            ));
+        }
+        admitted.voice_call
+    });
     let request = ChatRequest {
-        model_settings,
+        operation_output_budget: {
+            let tokens = receipt.selected.requirements().output_tokens;
+            (tokens > 0).then_some(tokens)
+        },
         cache_key: Some(cache_key.clone()),
         realtime_text_only: purpose != TurnPurpose::Answer || worker,
         realtime_call: voice_call,
@@ -307,27 +344,12 @@ async fn send_concrete_attempt(
         model_id: model_id.to_owned(),
         account_id: Some(account.id.clone()),
         api_key: String::new(),
-        messages: messages.to_vec(),
+        messages,
         thinking_variant,
         speed_variant,
         tools: tools.to_vec(),
         tool_choice: Default::default(),
     };
-    let selected_model = runtime
-        .models
-        .iter()
-        .find(|model| model.id == model_id)
-        .ok_or_else(|| anyhow::anyhow!("Reserved model unavailable."))?;
-    if let Err(error) = crate::providers::model_settings::validate_selection(
-        &runtime.provider_id,
-        &account.method,
-        selected_model,
-        &request.model_settings,
-        thinking_variant,
-    ) {
-        receipt.not_sent(context.database).await?;
-        return Err(error);
-    }
     if let Err(error) = crate::runs::cancellation::ensure_not_cancelled(
         context.database,
         run_id,
@@ -365,28 +387,16 @@ async fn send_concrete_attempt(
         model_id,
         &cache_key,
         request_started,
+        accepted_call_ids,
         &mut stream,
+        &secrets,
         &mut state,
-    );
-    // A title deadline may cancel provider IO only once the owned pump has
-    // custody of its reservation. Preparation above is awaited to completion,
-    // so a timer cannot strand an unsent account slot between commit/handoff.
-    let drive = if purpose == TurnPurpose::Title {
-        match tokio::time::timeout(std::time::Duration::from_secs(30), drive).await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "Chat title request reached its elapsed bound."
-            )),
-        }
-    } else {
-        drive.await
-    };
+    )
+    .await;
     // One cleanup boundary: stop new local provider work, record everything
     // the producer already delivered, and join the producer task before this
     // attempt settles or returns.
-    let cleanup = stream
-        .quiesce(context, run_id, &purpose, &mut state.thinking)
-        .await;
+    let cleanup = stream.quiesce(&purpose, &mut state.thinking).await;
     if let Err(error) = cleanup.and(drive) {
         persist_partial_reasoning(context, run_id, &purpose).await;
         return Err(error);
@@ -409,7 +419,6 @@ async fn send_concrete_attempt(
         purpose: match purpose {
             TurnPurpose::Answer => "answer",
             TurnPurpose::Compaction => "compaction",
-            TurnPurpose::Title => "title",
         }
         .into(),
         ttft_ms: state.first_output.map(milliseconds),
@@ -429,9 +438,7 @@ async fn send_concrete_attempt(
     {
         tracing::warn!("Request metrics could not be recorded");
     }
-    // A short title is independently accounted, but it is not the active
-    // conversation window and must not replace that window's usage projection.
-    if let Some(input_tokens) = state.input_tokens.filter(|_| purpose != TurnPurpose::Title) {
+    if let Some(input_tokens) = state.input_tokens {
         let usage = crate::runs::usage::persist_context_usage(
             context.database,
             run_id,
@@ -482,18 +489,17 @@ async fn send_concrete_attempt(
         persist_partial_reasoning(context, run_id, &purpose).await;
         return Err(error);
     }
-    if purpose != TurnPurpose::Title {
-        announce_runtime(
-            context,
-            run_id,
-            runtime,
-            model_id,
-            &mut state.selected_announced,
-        )
-        .await?;
-    }
+    announce_runtime(
+        context,
+        run_id,
+        runtime,
+        model_id,
+        &mut state.selected_announced,
+    )
+    .await?;
     Ok(AgentTurn {
         replay: state.native_replay,
+        public_tool_calls: (!state.public_tool_calls.is_empty()).then_some(state.public_tool_calls),
         context_tokens: state
             .input_tokens
             .map(|input| input.saturating_add(state.output_tokens.unwrap_or(0))),
@@ -517,7 +523,8 @@ struct AttemptStreamState {
     text: String,
     thinking: String,
     native_replay: Option<crate::providers::NativeReplay>,
-    tool_calls: Vec<kanto_contracts::providers::wire::ToolCall>,
+    tool_calls: Vec<ToolCall>,
+    public_tool_calls: Vec<ToolCall>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
@@ -543,7 +550,9 @@ async fn drive_attempt(
     model_id: &str,
     cache_key: &str,
     request_started: std::time::Instant,
+    accepted_call_ids: Option<&HashSet<String>>,
     stream: &mut ProviderStream,
+    secrets: &Scrubber,
     state: &mut AttemptStreamState,
 ) -> anyhow::Result<()> {
     let control = Arc::clone(&stream.control);
@@ -561,6 +570,20 @@ async fn drive_attempt(
             }
         };
         let Some(event) = event else { break };
+        // Reject a reused ID before any start or argument delta can reopen a
+        // settled invocation for failure cleanup. Final calls can arrive alone.
+        if let Some(accepted) = accepted_call_ids {
+            let duplicate = match &event {
+                ChatStreamEvent::ToolCallStart { id, .. }
+                | ChatStreamEvent::ToolCallArgumentsDelta { id, .. } => accepted.contains(id),
+                ChatStreamEvent::ToolCall { call } => {
+                    accepted.contains(&call.id)
+                        || state.tool_calls.iter().any(|earlier| earlier.id == call.id)
+                }
+                _ => false,
+            };
+            anyhow::ensure!(!duplicate, "Provider reused a tool call ID.");
+        }
         let model_output = match &event {
             ChatStreamEvent::Delta { text } | ChatStreamEvent::ThinkingDelta { text } => {
                 !text.is_empty()
@@ -587,10 +610,6 @@ async fn drive_attempt(
                 }
                 ChatStreamEvent::ToolCallStart { .. }
                 | ChatStreamEvent::ToolCallArgumentsDelta { .. } => continue,
-                ChatStreamEvent::ToolCall { call } if *purpose == TurnPurpose::Title => {
-                    state.tool_calls.push(call.clone());
-                    continue;
-                }
                 _ => {}
             }
         }
@@ -645,10 +664,11 @@ async fn drive_attempt(
                 cache_read_tokens,
                 cache_write_tokens,
             } => {
-                state.input_tokens = input_tokens.or(state.input_tokens);
-                state.output_tokens = output_tokens.or(state.output_tokens);
-                state.cache_read_tokens = cache_read_tokens.or(state.cache_read_tokens);
-                state.cache_write_tokens = cache_write_tokens.or(state.cache_write_tokens);
+                use crate::providers::usage_reporting::observe_token_count;
+                observe_token_count(&mut state.input_tokens, input_tokens);
+                observe_token_count(&mut state.output_tokens, output_tokens);
+                observe_token_count(&mut state.cache_read_tokens, cache_read_tokens);
+                observe_token_count(&mut state.cache_write_tokens, cache_write_tokens);
             }
             ChatStreamEvent::ToolCallStart { id, name } => {
                 announce_runtime(
@@ -680,10 +700,10 @@ async fn drive_attempt(
                     &mut state.selected_announced,
                 )
                 .await?;
-                // Received public input is a canonical fact, not a preview.
-                // Bound presentation/paging later; never discard its tail before
-                // the original source event can be durably recorded.
-                if !delta.is_empty() {
+                // With saved secrets, only publish a complete, decoded and
+                // redacted argument value. A secret may span multiple deltas
+                // or be written using JSON escapes.
+                if secrets.is_empty() && !delta.is_empty() {
                     crate::runs::events::append_event(
                         context.database,
                         run_id,
@@ -701,6 +721,24 @@ async fn drive_attempt(
                     &mut state.selected_announced,
                 )
                 .await?;
+                if *purpose == TurnPurpose::Answer {
+                    let mut public = call.clone();
+                    let current = Scrubber::load(context.database).await?;
+                    let scrub = secrets.combined(&current);
+                    if !scrub.is_empty() {
+                        scrub.redact_named_json(&mut public.arguments)?;
+                        crate::runs::events::append_event(
+                            context.database,
+                            run_id,
+                            &AgentEvent::ToolArgumentsDelta {
+                                call_id: public.id.clone(),
+                                delta: serde_json::to_string(&public.arguments)?,
+                            },
+                        )
+                        .await?;
+                    }
+                    state.public_tool_calls.push(public);
+                }
                 state.tool_calls.push(call);
             }
             ChatStreamEvent::Finish { reason } => state.finish_reason = Some(reason),
@@ -756,13 +794,6 @@ fn validate_completed_answer(
     ended: bool,
 ) -> anyhow::Result<()> {
     use kanto_contracts::providers::wire::FinishReason;
-    if *purpose == TurnPurpose::Title {
-        anyhow::ensure!(
-            matches!(finish_reason, Some(FinishReason::Stop)) && tool_calls == 0,
-            "Title response did not complete without tools; the original title was retained."
-        );
-        return Ok(());
-    }
     if *purpose != TurnPurpose::Answer || completes_turn(finish_reason.as_ref(), tool_calls) {
         return Ok(());
     }
@@ -780,8 +811,8 @@ fn validate_completed_answer(
         Some(FinishReason::Error) => {
             anyhow::anyhow!("Provider reported an error finish; no completion was accepted.")
         }
-        Some(FinishReason::Other(reason)) => anyhow::anyhow!(
-            "Provider reported an unknown finish state {reason:?}; no completion was accepted."
+        Some(FinishReason::Unknown) => anyhow::anyhow!(
+            "Provider reported an unknown finish state; no completion was accepted."
         ),
         None if ended => anyhow::anyhow!(
             "Provider terminal frame carried no finish reason; no completion was accepted."
@@ -967,12 +998,19 @@ fn provider_stream_owned(
                     output_error = pump_capture.publish(&database, &pump_run_id, event, &public_tx).await.err();
                 }
             }
+            let rotation_failure = failure
+                .as_ref()
+                .and_then(|error| error.downcast_ref::<RotationPersistenceFailure>())
+                .copied();
             if let Some(error) = failure.as_ref() {
                 let retryable = crate::providers::inference::provider_error_retryable(error);
-                let message = if error.downcast_ref::<AttemptCancelled>().is_some()
+                let message = if let Some(failure) = rotation_failure {
+                    failure.to_string()
+                } else if error.downcast_ref::<AttemptCancelled>().is_some()
                     || error
                         .downcast_ref::<crate::providers::inference::session::SessionFailure>()
                         .is_some()
+                    || error.is::<ProviderTimeout>()
                     || error
                         .downcast_ref::<crate::providers::protocols::IncompatibleWindow>()
                         .is_some()
@@ -992,6 +1030,16 @@ fn provider_stream_owned(
             }
             let settlement = pump_capture.settle_operation(&database, failure.as_ref().or(output_error.as_ref())).await;
             let finished = pump_capture.finish(&database, &pump_run_id, &public_tx).await;
+            if let Some(failure) = rotation_failure {
+                if output_error.is_some() || settlement.is_err() || finished.is_err() {
+                    tracing::warn!(
+                        run_id = %pump_run_id,
+                        "Provider attempt output or cleanup failed after credential rotation failed"
+                    );
+                }
+                // Keep the re-sign-in instruction without exposing the write error.
+                return Err(failure.into());
+            }
             if let Some(error) = output_error {
                 return Err(error);
             }
@@ -1000,6 +1048,7 @@ fn provider_stream_owned(
             if let Some(error) = failure.filter(|e| e.downcast_ref::<AttemptCancelled>().is_none()) {
                 if error.downcast_ref::<crate::providers::inference::session::SessionFailure>().is_some()
                     || error.downcast_ref::<crate::providers::inference::ProviderHttpError>().is_some()
+                    || error.is::<ProviderTimeout>()
                 {
                     return Err(error);
                 }

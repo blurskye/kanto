@@ -5,11 +5,11 @@ use super::{
 };
 use crate::tui::{Completion, RequestKind, TuiApp};
 use kanto_contracts::data_maintenance::*;
-use std::io::Read;
 
-const PREVIEW_ERROR: &str = "Couldn't preview the import. Try again.";
-const IMPORT_ERROR: &str = "Couldn't import. Try again.";
-const CHECK_ERROR: &str = "Couldn't check the import. Try again.";
+const PREVIEW_ERROR: &str = "Couldn't preview the import.";
+const IMPORT_ERROR: &str = "Couldn't import.";
+const CHECK_ERROR: &str = "Couldn't check the import.";
+const DISCARD_ERROR: &str = "Couldn't discard the import.";
 const CHECK: &str = "See what was imported";
 
 #[derive(Default)]
@@ -19,6 +19,7 @@ pub(super) struct State {
     decisions: Vec<ImportDecision>,
     pending: bool,
     unknown: Option<ApplyImportRequest>,
+    checked_unapplied: bool,
     result: Option<ImportResult>,
 }
 impl State {
@@ -47,6 +48,9 @@ impl State {
                 format!("{} items · {} messages", plan.items, plan.messages),
                 "",
             ));
+            if let Some(reason) = &plan.blocked_reason {
+                rows.push(Row::note(reason.clone(), ""));
+            }
             for collision in &plan.collisions {
                 let value = self.decisions.iter().find(|d| d.key == collision.key);
                 let row = Row::new(
@@ -55,6 +59,7 @@ impl State {
                     match value.map(|d| d.choice) {
                         Some(ImportChoice::Skip) => "Skip",
                         Some(ImportChoice::KeepBoth) => "Keep both",
+                        Some(ImportChoice::Replace) => "Replace",
                         None => "Choose",
                     },
                     Control::Choice,
@@ -68,7 +73,7 @@ impl State {
             }
             let apply = Row::new(
                 Id::ImportApply,
-                if self.unknown.is_some() {
+                if self.unknown.is_some() && !self.checked_unapplied {
                     CHECK
                 } else {
                     "Import"
@@ -81,6 +86,16 @@ impl State {
             } else {
                 lock(apply)
             });
+        }
+        if (self.unknown.is_none() || self.checked_unapplied)
+            && (self.staged.is_some() || self.preview.is_some())
+        {
+            rows.push(lock(Row::new(
+                Id::ImportDiscard,
+                "Discard import",
+                "",
+                Control::Action,
+            )));
         }
         if let Some(result) = &self.result {
             if let Some(text) =
@@ -101,7 +116,19 @@ impl State {
                 .flat_map(|(_, bots)| bots)
                 .map(|(id, name)| option(id, name))
                 .collect(),
-            Id::ImportCollision(_) => vec![option("skip", "Skip"), option("keep", "Keep both")],
+            Id::ImportCollision(position) => {
+                let replace = self.preview.as_ref().is_some_and(|plan| {
+                    plan.collisions
+                        .iter()
+                        .any(|c| c.key.position == *position && c.can_replace)
+                });
+                let mut options = vec![option("skip", "Skip")];
+                if replace {
+                    options.push(option("replace", "Replace"));
+                }
+                options.push(option("keep", "Keep both"));
+                options
+            }
             _ => Vec::new(),
         }
     }
@@ -129,7 +156,7 @@ impl State {
         }
         if let Some(req) = &self.unknown {
             return Some(ApplyImportRequest {
-                observe_only: true,
+                observe_only: !self.checked_unapplied,
                 ..req.clone()
             });
         }
@@ -166,11 +193,16 @@ enum Job {
     File(String),
     Preview(ImportPreviewRequest),
     Apply(ApplyImportRequest),
+    Cancel(ApplyImportRequest),
 }
 pub(in crate::tui) enum Reply {
     Staged(PortableBackup, Vec<(String, String)>),
     Preview(Result<ImportPreview, ClientError>),
-    Apply(ApplyImportRequest, Result<ImportResult, ClientError>),
+    Apply(
+        ApplyImportRequest,
+        Result<Option<ImportResult>, ClientError>,
+    ),
+    Cancel(Result<ImportResult, ClientError>),
 }
 
 async fn execute(owner: &RequestOwner, job: Job) -> Reply {
@@ -178,17 +210,9 @@ async fn execute(owner: &RequestOwner, job: Job) -> Reply {
     match job {
         Job::File(path) => {
             let backup = tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::open(path).ok()?;
-                if !file.metadata().ok()?.is_file() {
-                    return None;
-                }
-                let mut bytes = Vec::new();
-                file.take(MAX_BACKUP_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() > MAX_BACKUP_BYTES {
-                    return None;
-                }
+                let bytes =
+                    kanto_platform::selected_file::read_bounded(path.as_ref(), MAX_BACKUP_BYTES)
+                        .ok()?;
                 serde_json::from_slice::<PortableBackup>(&bytes).ok()
             })
             .await
@@ -216,7 +240,15 @@ async fn execute(owner: &RequestOwner, job: Job) -> Reply {
             }
         }
         Job::Preview(request) => Reply::Preview(client.preview_import(request).await),
-        Job::Apply(request) => Reply::Apply(request.clone(), client.apply_import(request).await),
+        Job::Apply(request) => {
+            let result = if request.observe_only {
+                client.observe_import(request.clone()).await
+            } else {
+                client.apply_import_outcome(request.clone()).await
+            };
+            Reply::Apply(request, result)
+        }
+        Job::Cancel(request) => Reply::Cancel(client.cancel_import(request).await),
     }
 }
 
@@ -237,6 +269,7 @@ impl TuiApp {
         } else {
             let reply = match job {
                 Job::Apply(request) => Reply::Apply(request, Err(ClientError::Offline)),
+                Job::Cancel(_) => Reply::Cancel(Err(ClientError::Offline)),
                 _ => Reply::Preview(Err(ClientError::Offline)),
             };
             self.backup_reply(owner, reply);
@@ -254,6 +287,18 @@ impl TuiApp {
                 hub.open_text(id, "Import file path", "", false)
             }
             Id::ImportBot => hub.open_choice(id, "Add chats to", None),
+            Id::ImportDiscard => {
+                if let Some(request) = &hub.backup.unknown {
+                    if hub.backup.checked_unapplied {
+                        let request = request.clone();
+                        return self.backup_job(Job::Cancel(request));
+                    }
+                } else {
+                    hub.backup = State::default();
+                    hub.clear_error(&Id::ImportFile);
+                    hub.clear_error(&Id::ImportApply);
+                }
+            }
             Id::ImportCollision(position) if hub.backup.unknown.is_none() => {
                 if let Some(collision) =
                     hub.backup.preview.as_ref().and_then(|plan| {
@@ -284,8 +329,7 @@ impl TuiApp {
             return Ok(());
         }
         hub.set_modal(None);
-        hub.backup = State::default();
-        self.backup_job(Job::File(path.trim().into()))
+        self.backup_job(Job::File(path))
     }
 
     pub(super) fn backup_choose(&mut self, id: Id, value: String) -> anyhow::Result<()> {
@@ -294,6 +338,7 @@ impl TuiApp {
             Id::ImportCollision(position) => match value.as_str() {
                 "skip" => hub.backup.choose(position, ImportChoice::Skip),
                 "keep" => hub.backup.choose(position, ImportChoice::KeepBoth),
+                "replace" => hub.backup.choose(position, ImportChoice::Replace),
                 _ => {}
             },
             Id::ImportBot if !hub.backup.blocks_close() => {
@@ -316,6 +361,7 @@ impl TuiApp {
     }
 
     pub(in crate::tui) fn backup_reply(&mut self, owner: RequestOwner, reply: Reply) {
+        let selected = self.selected_id() == owner.tab;
         self.sessions.with_request(&owner, |chat| {
             let hub = &mut chat.transcript.settings.hub;
             if !hub.backup.pending {
@@ -325,22 +371,45 @@ impl TuiApp {
             match reply {
                 Reply::Staged(backup, bots) => {
                     hub.clear_error(&Id::ImportFile);
-                    hub.backup.staged = Some((backup, bots));
-                    hub.open_choice(Id::ImportBot, "Add chats to", None);
+                    hub.backup = State {
+                        staged: Some((backup, bots)),
+                        ..State::default()
+                    };
+                    if selected
+                        && hub.visible
+                        && hub.section() == Section::Backup
+                        && hub.modal().is_none()
+                    {
+                        hub.open_choice(Id::ImportBot, "Add chats to", None);
+                    }
                 }
                 Reply::Preview(Ok(preview)) => {
                     hub.clear_error(&Id::ImportFile);
-                    hub.backup.staged = None;
-                    hub.backup.preview = Some(preview);
-                }
-                Reply::Preview(Err(_)) => hub.set_error(Id::ImportFile, PREVIEW_ERROR.into()),
-                Reply::Apply(_, Ok(result)) => {
-                    hub.clear_error(&Id::ImportApply);
                     hub.backup = State {
-                        result: Some(result),
+                        preview: Some(preview),
                         ..State::default()
                     };
                 }
+                Reply::Preview(Err(_)) => hub.set_error(Id::ImportFile, PREVIEW_ERROR.into()),
+                Reply::Apply(_, Ok(Some(result))) | Reply::Cancel(Ok(result)) => {
+                    hub.clear_error(&Id::ImportApply);
+                    hub.backup = State {
+                        result: (result.outcome == MaintenanceOutcome::Applied).then_some(result),
+                        ..State::default()
+                    };
+                }
+                Reply::Apply(request, Ok(None)) => {
+                    hub.backup.unknown = Some(ApplyImportRequest {
+                        observe_only: false,
+                        ..request
+                    });
+                    hub.backup.checked_unapplied = true;
+                    hub.set_error(
+                        Id::ImportApply,
+                        "No import result yet. Retry or discard the import.".into(),
+                    );
+                }
+                Reply::Cancel(Err(_)) => hub.set_error(Id::ImportApply, DISCARD_ERROR.into()),
                 Reply::Apply(request, Err(error)) => {
                     let message = if request.observe_only {
                         CHECK_ERROR
@@ -348,9 +417,10 @@ impl TuiApp {
                         IMPORT_ERROR
                     };
                     if request.observe_only
-                        || (!error.definitely_rejected() && error != ClientError::Conflict)
+                        || !kanto_client::data_maintenance::import_apply_refused(&error)
                     {
                         hub.backup.unknown = Some(request);
+                        hub.backup.checked_unapplied = false;
                     }
                     hub.set_error(Id::ImportApply, message.into());
                 }
@@ -376,6 +446,7 @@ mod tests {
             items: 2,
             messages: 0,
             can_apply: true,
+            blocked_reason: None,
             preservation: vec![],
             collisions: ["Research", "Review"]
                 .into_iter()
@@ -389,9 +460,61 @@ mod tests {
                     },
                     name: name.into(),
                     copy_name: format!("{name} (2)"),
+                    can_replace: false,
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn an_observed_unapplied_import_can_be_retried_but_discard_waits_for_cancellation() {
+        let mut app = app();
+        let tab = app.selected_id();
+        let backup = &mut app.selected_mut().transcript.settings.hub.backup;
+        backup.preview = Some(plan());
+        backup.choose(0, ImportChoice::Skip);
+        backup.choose(1, ImportChoice::KeepBoth);
+        let request = backup.apply().unwrap();
+        backup.unknown = Some(request.clone());
+        let check = backup.apply().unwrap();
+        assert!(check.observe_only);
+        backup.pending = true;
+        let owner = app
+            .sessions
+            .capture_request(tab, RequestKind::Mutation)
+            .unwrap();
+        app.backup_reply(owner, Reply::Apply(check, Ok(None)));
+
+        let backup = &app.selected().transcript.settings.hub.backup;
+        assert!(backup.blocks_close());
+        assert_eq!(backup.apply(), Some(request.clone()));
+        assert!(backup
+            .rows()
+            .iter()
+            .any(|row| row.id == Id::ImportDiscard && row.enabled));
+        app.backup_activate(Id::ImportDiscard).unwrap();
+        let backup = &mut app.selected_mut().transcript.settings.hub.backup;
+        assert!(backup.blocks_close());
+        backup.pending = true;
+        let owner = app
+            .sessions
+            .capture_request(tab, RequestKind::Mutation)
+            .unwrap();
+        app.backup_reply(
+            owner,
+            Reply::Cancel(Ok(ImportResult {
+                preview_id: request.preview_id,
+                expected_revision: request.expected_revision,
+                decisions: request.decisions,
+                outcome: MaintenanceOutcome::Cancelled,
+                new_chat_ids: vec![],
+                imported_agent_ids: vec![],
+                verified: true,
+            })),
+        );
+        let backup = &app.selected().transcript.settings.hub.backup;
+        assert!(!backup.blocks_close());
+        assert!(backup.apply().is_none());
     }
 
     #[test]
@@ -511,7 +634,7 @@ mod tests {
             owner,
             Reply::Apply(
                 check.clone(),
-                Ok(ImportResult {
+                Ok(Some(ImportResult {
                     preview_id: check.preview_id.clone(),
                     expected_revision: check.expected_revision,
                     decisions: check.decisions.clone(),
@@ -519,7 +642,7 @@ mod tests {
                     new_chat_ids: vec![],
                     imported_agent_ids: vec!["profile-copy".into()],
                     verified: true,
-                }),
+                })),
             ),
         );
         assert!(screen(&mut app, 80, 24).contains("Imported 1 agent"));

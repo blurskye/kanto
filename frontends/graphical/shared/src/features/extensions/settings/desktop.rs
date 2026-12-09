@@ -1,11 +1,13 @@
-//! Wide Extensions section: installed extensions as rows, an "Add" menu that also
-//! opens the MCP dialogs, and a dialog per extension with its tools and versions.
+//! Wide Extensions section: installed extensions as rows ending in "Add
+//! extension", and a dialog per extension with its tools and versions.
 use super::*;
 use crate::features::mcp_settings::tool_label;
 use crate::features::settings::kit::{
     MenuButton, MenuItem, MoreMenu, SkCard, SkRow, SkSection, SkSwitch,
 };
 use crate::features::settings_controls::SettingsModal;
+
+pub(super) const MORE_BUTTON_ID: &str = "extension-config-more";
 
 pub(super) struct Page {
     pub app: Signal<AppState>,
@@ -24,7 +26,6 @@ pub(super) struct Page {
     pub blocked: bool,
     pub retained: bool,
     pub stale: bool,
-    pub mcp_intent: Option<Signal<Option<bool>>>,
     pub begin: EventHandler<bool>,
     pub save_package: EventHandler<()>,
     pub save_config: EventHandler<()>,
@@ -33,18 +34,23 @@ pub(super) struct Page {
     pub removal_dialog: Element,
 }
 
-/// The row's second line: how many tools are allowed, then the version.
-pub(super) fn row_meta(view: &ExtensionView) -> String {
+/// The row's second line: how many tools are on, then the version
+/// ("Version 1" on the phone, as the mock).
+pub(super) fn row_meta(view: &ExtensionView, compact: bool) -> String {
     let what = if view.kind == ExtensionKind::Instructions {
         "Instructions".to_owned()
     } else {
         format!(
-            "{} of {} tools allowed",
-            view.granted_tools.len(),
+            "{} of {} tools on",
+            view.allowed_tools.len(),
             view.available_tools.len()
         )
     };
-    format!("{what} · {}", view.version)
+    if compact {
+        format!("{what} · Version {}", view.version)
+    } else {
+        format!("{what} · {}", view.version)
+    }
 }
 
 pub(super) fn page(page: Page) -> Element {
@@ -60,12 +66,11 @@ pub(super) fn page(page: Page) -> Element {
         mut pending,
         mut refresh,
         mut flight,
-        loads,
-        removal,
+        mut loads,
+        mut removal,
         blocked,
         retained,
         stale,
-        mcp_intent,
         begin,
         save_package,
         save_config,
@@ -76,67 +81,69 @@ pub(super) fn page(page: Page) -> Element {
     let busy = pending();
     let query = search().to_lowercase();
     let listed = items();
-    let mut add_items = vec![MenuItem {
-        value: "file".into(),
-        label: "Extension from file…".into(),
-        icon: None,
-    }];
-    if mcp_intent.is_some() {
-        add_items.push(MenuItem {
-            value: "server".into(),
-            label: "MCP server…".into(),
-            icon: None,
-        });
-        add_items.push(MenuItem {
-            value: "json".into(),
-            label: "Import JSON…".into(),
-            icon: None,
-        });
-    }
     let open_package = editor_open().then(|| package()).flatten();
     let open_config = (editor_open() && open_package.is_none())
         .then(|| config())
         .flatten();
     let mut package = package;
-    let mut discard_package = move |_: ()| {
+    let discard = EventHandler::new(move |()| {
         flight.set(Default::default());
+        loads.set(Default::default());
         pending.set(false);
         package.set(None);
+        config.set(None);
+        removal.set(None);
         editor_open.set(false);
         error.set(None);
         refresh += 1;
-    };
-    let discard_config = move |_: ()| {
-        flight.set(Default::default());
-        pending.set(false);
-        config.set(None);
+    });
+    let locked = move || *pending.peek() && !stale;
+    let dismiss_package = move |()| {
+        if *pending.peek()
+            || package
+                .peek()
+                .as_ref()
+                .is_some_and(|d| d.activity.composing)
+        {
+            return;
+        }
+        if package
+            .peek()
+            .as_ref()
+            .is_some_and(|d| d.from_file && d.expected.is_none() && d.file.is_none())
+        {
+            package.set(None);
+            error.set(None);
+        }
         editor_open.set(false);
-        refresh += 1;
+    };
+    let dismiss_config = move |()| {
+        if *pending.peek() || config.peek().as_ref().is_some_and(|d| d.activity.composing) {
+            return;
+        }
+        if config.peek().as_ref().is_some_and(ConfigDraft::dirty) {
+            editor_open.set(false);
+        } else {
+            discard.call(());
+        }
     };
     rsx! {
         style { dangerous_inner_html: crate::features::permissions_settings::TOOLS_CSS }
         section { class: "sk-page", inert: (!active).then_some(""),
-            oncompositionstart: move |_| { package.with_mut(|d| if let Some(d) = d { d.activity.composition(true) }); config.with_mut(|d| if let Some(d) = d { d.activity.composition(true) }) },
-            oncompositionend: move |_| { package.with_mut(|d| if let Some(d) = d { d.activity.composition(false) }); config.with_mut(|d| if let Some(d) = d { d.activity.composition(false) }) },
             SkSection { title: "Extensions",
-                actions: rsx! {
-                    MenuButton { label: "Add", items: add_items, disabled: blocked || retained,
-                        on_pick: move |value: String| match value.as_str() {
-                            "file" => begin.call(true),
-                            "json" => if let Some(mut intent) = mcp_intent { intent.set(Some(true)) },
-                            _ => if let Some(mut intent) = mcp_intent { intent.set(Some(false)) },
-                        } }
-                },
                 if stale {
                     div { class: "sk-toolbar",
                         p { role: "alert", class: "sk-alert", "The machine changed. Discard your edits to continue." }
-                        Button { r#type: "button", class: "sk-btn", onclick: move |_| { package.set(None); config.set(None); editor_open.set(false); refresh += 1; }, "Reload" }
+                        Button { r#type: "button", class: "sk-btn", onclick: move |_| discard.call(()), "Reload" }
                     }
                 } else if let Some(message) = error().filter(|_| open_package.is_none() && open_config.is_none()) {
                     div { class: "sk-toolbar",
                         p { role: "alert", class: "sk-alert", "{message}" }
                         Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: move |_| refresh += 1, "Retry" }
                     }
+                }
+                if retained && !editor_open() && !stale {
+                    Button { r#type: "button", class: "sk-btn", onclick: move |_| editor_open.set(true), "Continue editing" }
                 }
                 if let Some(listed) = listed {
                     if listed.items.len() > 4 || !query.is_empty() {
@@ -145,15 +152,18 @@ pub(super) fn page(page: Page) -> Element {
                     }
                     SkCard {
                         for v in listed.items.iter().filter(|v| format!("{} {} {}", v.name, v.reference.id, v.version).to_lowercase().contains(&query)).cloned() {
-                            SkRow { key: "{v.reference.id}", title: v.name.clone(), icon: "puzzle", meta: row_meta(&v),
+                            SkRow { key: "{v.reference.id}", title: v.name.clone(), icon: "puzzle", meta: row_meta(&v, false),
                                 onclick: (!blocked && !retained).then(|| { let v = v.clone(); EventHandler::new(move |()| {
                                     editor_open.set(true);
-                                    config.set(Some(ConfigDraft { source: run_view::capture(app), activity: Default::default(), enabled: v.enabled, grants: v.granted_tools.clone(), instructions: v.instructions_granted, versions_more: v.versions.len() == 32, view: v.clone() }));
+                                    config.set(Some(ConfigDraft { source: run_view::capture(app), activity: Default::default(), enabled: v.enabled, grants: v.allowed_tools.clone(), instructions: v.instructions_granted, versions_more: v.versions.len() == 32, view: v.clone() }));
                                 }) }),
                                 end: rsx! { if !v.enabled { span { class: "sk-chip", "Off" } } },
                             }
                         }
-                        if listed.items.is_empty() { div { class: "sk-empty", "No extensions" } }
+                        if listed.items.is_empty() { p { class: "sk-empty-line", "No extensions yet" } }
+                        MenuButton { label: "Add extension", row: true, disabled: blocked || retained, pick_moves_focus: true,
+                            items: vec![MenuItem::new("bundle", "Instruction bundle").icon("file"), MenuItem::new("file", "Extension file").icon("download")],
+                            on_pick: move |value: String| begin.call(value == "file") }
                     }
                     if let Some(after) = listed.next_after {
                         Button { r#type: "button", class: "sk-btn ghost sk-more", disabled: busy,
@@ -163,14 +173,15 @@ pub(super) fn page(page: Page) -> Element {
                                 let generation = loads.peek().clone();
                                 let mut items = items;
                                 spawn(async move {
-                                    let r = match source.endpoint() { Ok(e) => e.list_extensions(Some(after)).await, Err(e) => Err(e) };
-                                    if !source.current() || *loads.peek() != generation { return; }
+                                    let r = match endpoint(&source) { Ok(e) => e.list_extensions(Some(after)).await, Err(e) => Err(e) };
+                                    if !source.runtime_current() || *loads.peek() != generation { return; }
                                     match r {
                                         Ok(next) => items.with_mut(|p| if let Some(p) = p {
                                             for row in next.items { if !p.items.iter().any(|v| v.reference.id == row.reference.id) { p.items.push(row) } }
                                             p.next_after = next.next_after
                                         }),
-                                        Err(e) => error.set(Some(e.to_string())),
+                                        Err(e) => crate::features::notice::show(app, e.to_string()),
+
                                     }
                                 });
                             },
@@ -178,23 +189,27 @@ pub(super) fn page(page: Page) -> Element {
                         }
                     }
                 } else if error().is_none() {
-                    p { role: "status", class: "sk-note", "Loading installed extensions…" }
+                    crate::components::shared::loading::Loading { label: "Loading installed extensions" }
                 }
             }
         }
         if let Some(d) = open_package {
             SettingsModal {
-                title: if d.expected.is_some() { "Update extension" } else if d.wasm { "Extension from file" } else { "Add extension" },
-                large: true, open: true, on_close: move |_| if !busy || stale { discard_package(()) },
+                title: if d.expected.is_some() { "Update extension" } else if d.from_file { "Extension from file" } else { "Add extension" },
+                large: true, open: true, on_close: dismiss_package,
+                close_disabled: busy || d.activity.composing,
                 footer: rsx! {
                     span { class: "settings-modal-grow" }
-                    Button { r#type: "button", class: "sk-btn", disabled: busy && !stale, onclick: move |_| discard_package(()), "Cancel" }
-                    Button { r#type: "button", class: "sk-btn primary", disabled: blocked || d.activity.composing || (d.wasm && d.json.trim().is_empty()),
+                    Button { r#type: "button", class: "sk-btn", disabled: (busy && !stale) || d.activity.composing,
+                        onclick: move |_| if !locked() && !package.peek().as_ref().is_some_and(|d| d.activity.composing) { discard.call(()) }, "Discard" }
+                    Button { r#type: "button", class: "sk-btn primary", disabled: blocked || d.activity.composing || (d.from_file && d.file.is_none()),
                         onclick: move |_| save_package.call(()), if d.expected.is_some() { "Save" } else { "Add" } }
                 },
                 div { class: "sk-form",
-                    if d.wasm {
-                        ExtensionFileInput { package, error, disabled: blocked, desktop: true }
+                    oncompositionstart: move |_| package.with_mut(|d| if let Some(d) = d { d.activity.composition(true) }),
+                    oncompositionend: move |_| package.with_mut(|d| if let Some(d) = d { d.activity.composition(false) }),
+                    if d.from_file {
+                        ExtensionFileInput { package, disabled: blocked, desktop: true }
                     } else {
                         div { class: "sk-grid",
                             label { class: "sk-field", span { "Name" }
@@ -210,13 +225,19 @@ pub(super) fn page(page: Page) -> Element {
                             Textarea { class: "sk-input", rows: "9", value: d.text.clone(), disabled: blocked || d.text.contains('\r'),
                                 oninput: move |e: FormEvent| package.with_mut(|d| if let Some(d) = d { d.text = e.value(); d.activity.edited() }) }
                         }
+                        if d.text.contains('\r') {
+                            Button { r#type: "button", class: "sk-btn", disabled: blocked,
+                                onclick: move |_| package.with_mut(|d| if let Some(d) = d {
+                                    d.text = d.text.replace("\r\n", "\n").replace('\r', "\n");
+                                    d.activity.edited();
+                                }), "Convert line endings to edit" }
+                        }
                     }
-                    if let Some(message) = error() { p { role: "alert", class: "sk-alert", "{message}" } }
                 }
             }
         }
         if let Some(d) = open_config {
-            {config_modal(app, d, config, removal, error, blocked, busy && !stale, discard_config, save_config, start_update, load_versions)}
+            {config_modal(app, d, config, removal, error, blocked, busy, stale, EventHandler::new(dismiss_config), discard, pending, save_config, start_update, load_versions)}
         }
         {removal_dialog}
     }
@@ -232,8 +253,11 @@ fn config_modal(
     mut removal: Signal<Option<(run_view::Source, Removal)>>,
     error: Signal<Option<String>>,
     blocked: bool,
-    cancel_locked: bool,
-    on_close: impl FnMut(()) + Clone + 'static,
+    busy: bool,
+    stale: bool,
+    on_close: EventHandler<()>,
+    discard: EventHandler<()>,
+    pending: Signal<bool>,
     save_config: EventHandler<()>,
     start_update: EventHandler<ExtensionView>,
     load_versions: EventHandler<()>,
@@ -242,20 +266,10 @@ fn config_modal(
     let instructions = d.view.kind == ExtensionKind::Instructions;
     let view = d.view.clone();
     let reference = d.view.reference.clone();
-    let mut close = on_close.clone();
-    let mut cancel = on_close;
-    let mut menu = vec![MenuItem {
-        value: "update".into(),
-        label: "Update".into(),
-        icon: None,
-    }];
-    menu.push(MenuItem {
-        value: "uninstall".into(),
-        label: "Uninstall".into(),
-        icon: None,
-    });
+    let mut menu = vec![MenuItem::new("update", "Update")];
+    menu.push(MenuItem::new("uninstall", "Uninstall").danger());
     rsx! {
-        SettingsModal { title: d.view.name.clone(), open: true, on_close: move |_| close(()),
+        SettingsModal { title: d.view.name.clone(), open: true, on_close, close_disabled: busy,
             head_end: rsx! {
                 span { class: "ext-version", "{d.view.version}" }
                 SkSwitch { label: "On", value: d.enabled, disabled: blocked,
@@ -264,7 +278,7 @@ fn config_modal(
                         if d.view.kind == ExtensionKind::Instructions { d.instructions = on; }
                         d.activity.edited()
                     }) }
-                MoreMenu { items: menu, disabled: blocked || dirty,
+                MoreMenu { items: menu, disabled: blocked || dirty, pick_moves_focus: true, trigger_id: MORE_BUTTON_ID.to_owned(),
                     on_pick: move |value: String| if value == "update" {
                         start_update.call(view.clone())
                     } else {
@@ -273,7 +287,9 @@ fn config_modal(
             },
             footer: rsx! {
                 span { class: "settings-modal-grow" }
-                Button { r#type: "button", class: "sk-btn", disabled: cancel_locked, onclick: move |_| cancel(()), "Cancel" }
+                Button { r#type: "button", class: "sk-btn", disabled: busy && !stale,
+                    onclick: move |_| if !*pending.peek() || stale { discard.call(()) },
+                    if dirty { "Discard" } else { "Cancel" } }
                 Button { r#type: "button", class: "sk-btn primary", disabled: blocked || !dirty || d.activity.composing, onclick: move |_| save_config.call(()), "Save" }
             },
             div { class: "sk-form",
@@ -313,7 +329,6 @@ fn config_modal(
                         Button { r#type: "button", class: "sk-btn ghost", disabled: blocked, onclick: move |_| load_versions.call(()), "Load older versions" }
                     }
                 }
-                if let Some(message) = error() { p { role: "alert", class: "sk-alert", "{message}" } }
             }
         }
     }
@@ -324,7 +339,7 @@ fn config_modal(
 fn InstructionsText(app: Signal<AppState>, reference: ExtensionRef) -> Element {
     let text = use_resource(use_reactive!(|reference| async move {
         let source = run_view::capture(app);
-        match source.endpoint() {
+        match endpoint(&source) {
             Ok(e) => e.inspect_extension_instructions(reference).await,
             Err(e) => Err(e),
         }

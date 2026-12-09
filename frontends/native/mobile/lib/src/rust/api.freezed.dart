@@ -55,7 +55,7 @@ extension AttentionKindPatterns on AttentionKind {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( AttentionKind_BotAsk value)?  botAsk,TResult Function( AttentionKind_Question value)?  question,TResult Function( AttentionKind_FailedRun value)?  failedRun,TResult Function( AttentionKind_Changes value)?  changes,TResult Function( AttentionKind_ConnectorDown value)?  connectorDown,TResult Function( AttentionKind_ScheduleBlocked value)?  scheduleBlocked,TResult Function( AttentionKind_ScheduleResult value)?  scheduleResult,TResult Function( AttentionKind_SecretExpiring value)?  secretExpiring,TResult Function( AttentionKind_AccountSignIn value)?  accountSignIn,TResult Function( AttentionKind_QuotaLow value)?  quotaLow,TResult Function( AttentionKind_ResetExpiring value)?  resetExpiring,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( AttentionKind_BotAsk value)?  botAsk,TResult Function( AttentionKind_Question value)?  question,TResult Function( AttentionKind_FailedRun value)?  failedRun,TResult Function( AttentionKind_Changes value)?  changes,TResult Function( AttentionKind_ConnectorDown value)?  connectorDown,TResult Function( AttentionKind_ScheduleBlocked value)?  scheduleBlocked,TResult Function( AttentionKind_ScheduleConfirm value)?  scheduleConfirm,TResult Function( AttentionKind_SecretExpiring value)?  secretExpiring,TResult Function( AttentionKind_AccountSignIn value)?  accountSignIn,TResult Function( AttentionKind_QuotaLow value)?  quotaLow,TResult Function( AttentionKind_ResetExpiring value)?  resetExpiring,TResult Function( AttentionKind_BrowserTakeover value)?  browserTakeover,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk() when botAsk != null:
@@ -64,12 +64,13 @@ return question(_that);case AttentionKind_FailedRun() when failedRun != null:
 return failedRun(_that);case AttentionKind_Changes() when changes != null:
 return changes(_that);case AttentionKind_ConnectorDown() when connectorDown != null:
 return connectorDown(_that);case AttentionKind_ScheduleBlocked() when scheduleBlocked != null:
-return scheduleBlocked(_that);case AttentionKind_ScheduleResult() when scheduleResult != null:
-return scheduleResult(_that);case AttentionKind_SecretExpiring() when secretExpiring != null:
+return scheduleBlocked(_that);case AttentionKind_ScheduleConfirm() when scheduleConfirm != null:
+return scheduleConfirm(_that);case AttentionKind_SecretExpiring() when secretExpiring != null:
 return secretExpiring(_that);case AttentionKind_AccountSignIn() when accountSignIn != null:
 return accountSignIn(_that);case AttentionKind_QuotaLow() when quotaLow != null:
 return quotaLow(_that);case AttentionKind_ResetExpiring() when resetExpiring != null:
-return resetExpiring(_that);case _:
+return resetExpiring(_that);case AttentionKind_BrowserTakeover() when browserTakeover != null:
+return browserTakeover(_that);case _:
   return orElse();
 
 }
@@ -87,7 +88,7 @@ return resetExpiring(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( AttentionKind_BotAsk value)  botAsk,required TResult Function( AttentionKind_Question value)  question,required TResult Function( AttentionKind_FailedRun value)  failedRun,required TResult Function( AttentionKind_Changes value)  changes,required TResult Function( AttentionKind_ConnectorDown value)  connectorDown,required TResult Function( AttentionKind_ScheduleBlocked value)  scheduleBlocked,required TResult Function( AttentionKind_ScheduleResult value)  scheduleResult,required TResult Function( AttentionKind_SecretExpiring value)  secretExpiring,required TResult Function( AttentionKind_AccountSignIn value)  accountSignIn,required TResult Function( AttentionKind_QuotaLow value)  quotaLow,required TResult Function( AttentionKind_ResetExpiring value)  resetExpiring,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( AttentionKind_BotAsk value)  botAsk,required TResult Function( AttentionKind_Question value)  question,required TResult Function( AttentionKind_FailedRun value)  failedRun,required TResult Function( AttentionKind_Changes value)  changes,required TResult Function( AttentionKind_ConnectorDown value)  connectorDown,required TResult Function( AttentionKind_ScheduleBlocked value)  scheduleBlocked,required TResult Function( AttentionKind_ScheduleConfirm value)  scheduleConfirm,required TResult Function( AttentionKind_SecretExpiring value)  secretExpiring,required TResult Function( AttentionKind_AccountSignIn value)  accountSignIn,required TResult Function( AttentionKind_QuotaLow value)  quotaLow,required TResult Function( AttentionKind_ResetExpiring value)  resetExpiring,required TResult Function( AttentionKind_BrowserTakeover value)  browserTakeover,}){
 final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk():
@@ -96,12 +97,13 @@ return question(_that);case AttentionKind_FailedRun():
 return failedRun(_that);case AttentionKind_Changes():
 return changes(_that);case AttentionKind_ConnectorDown():
 return connectorDown(_that);case AttentionKind_ScheduleBlocked():
-return scheduleBlocked(_that);case AttentionKind_ScheduleResult():
-return scheduleResult(_that);case AttentionKind_SecretExpiring():
+return scheduleBlocked(_that);case AttentionKind_ScheduleConfirm():
+return scheduleConfirm(_that);case AttentionKind_SecretExpiring():
 return secretExpiring(_that);case AttentionKind_AccountSignIn():
 return accountSignIn(_that);case AttentionKind_QuotaLow():
 return quotaLow(_that);case AttentionKind_ResetExpiring():
-return resetExpiring(_that);}
+return resetExpiring(_that);case AttentionKind_BrowserTakeover():
+return browserTakeover(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -115,7 +117,7 @@ return resetExpiring(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( AttentionKind_BotAsk value)?  botAsk,TResult? Function( AttentionKind_Question value)?  question,TResult? Function( AttentionKind_FailedRun value)?  failedRun,TResult? Function( AttentionKind_Changes value)?  changes,TResult? Function( AttentionKind_ConnectorDown value)?  connectorDown,TResult? Function( AttentionKind_ScheduleBlocked value)?  scheduleBlocked,TResult? Function( AttentionKind_ScheduleResult value)?  scheduleResult,TResult? Function( AttentionKind_SecretExpiring value)?  secretExpiring,TResult? Function( AttentionKind_AccountSignIn value)?  accountSignIn,TResult? Function( AttentionKind_QuotaLow value)?  quotaLow,TResult? Function( AttentionKind_ResetExpiring value)?  resetExpiring,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( AttentionKind_BotAsk value)?  botAsk,TResult? Function( AttentionKind_Question value)?  question,TResult? Function( AttentionKind_FailedRun value)?  failedRun,TResult? Function( AttentionKind_Changes value)?  changes,TResult? Function( AttentionKind_ConnectorDown value)?  connectorDown,TResult? Function( AttentionKind_ScheduleBlocked value)?  scheduleBlocked,TResult? Function( AttentionKind_ScheduleConfirm value)?  scheduleConfirm,TResult? Function( AttentionKind_SecretExpiring value)?  secretExpiring,TResult? Function( AttentionKind_AccountSignIn value)?  accountSignIn,TResult? Function( AttentionKind_QuotaLow value)?  quotaLow,TResult? Function( AttentionKind_ResetExpiring value)?  resetExpiring,TResult? Function( AttentionKind_BrowserTakeover value)?  browserTakeover,}){
 final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk() when botAsk != null:
@@ -124,12 +126,13 @@ return question(_that);case AttentionKind_FailedRun() when failedRun != null:
 return failedRun(_that);case AttentionKind_Changes() when changes != null:
 return changes(_that);case AttentionKind_ConnectorDown() when connectorDown != null:
 return connectorDown(_that);case AttentionKind_ScheduleBlocked() when scheduleBlocked != null:
-return scheduleBlocked(_that);case AttentionKind_ScheduleResult() when scheduleResult != null:
-return scheduleResult(_that);case AttentionKind_SecretExpiring() when secretExpiring != null:
+return scheduleBlocked(_that);case AttentionKind_ScheduleConfirm() when scheduleConfirm != null:
+return scheduleConfirm(_that);case AttentionKind_SecretExpiring() when secretExpiring != null:
 return secretExpiring(_that);case AttentionKind_AccountSignIn() when accountSignIn != null:
 return accountSignIn(_that);case AttentionKind_QuotaLow() when quotaLow != null:
 return quotaLow(_that);case AttentionKind_ResetExpiring() when resetExpiring != null:
-return resetExpiring(_that);case _:
+return resetExpiring(_that);case AttentionKind_BrowserTakeover() when browserTakeover != null:
+return browserTakeover(_that);case _:
   return null;
 
 }
@@ -146,20 +149,21 @@ return resetExpiring(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope)?  botAsk,TResult Function( String questionId,  List<QuestionPrompt> prompts)?  question,TResult Function( String runId,  String title,  String message,  PlatformInt64 settledAt)?  failedRun,TResult Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed)?  changes,TResult Function( String connectionId,  String service,  String status,  String explanation)?  connectorDown,TResult Function( String scheduleId,  String title,  String reason)?  scheduleBlocked,TResult Function( String occurrenceId,  String title,  PlatformInt64 messageId)?  scheduleResult,TResult Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)?  secretExpiring,TResult Function( AttentionAccount account)?  accountSignIn,TResult Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)?  quotaLow,TResult Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)?  resetExpiring,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope,  bool commandTruncated)?  botAsk,TResult Function( String questionId,  List<QuestionPrompt> prompts,  String? handoff)?  question,TResult Function( String runId,  String title,  String message,  PlatformInt64 settledAt)?  failedRun,TResult Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed,  String? branch,  String? scanFault)?  changes,TResult Function( String connectionId,  String service,  String status,  String explanation)?  connectorDown,TResult Function( String scheduleId,  PlatformInt64 revision,  String title,  String reason)?  scheduleBlocked,TResult Function( String scheduleId,  PlatformInt64 revision,  String occurrenceId,  String title)?  scheduleConfirm,TResult Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)?  secretExpiring,TResult Function( AttentionAccount account)?  accountSignIn,TResult Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)?  quotaLow,TResult Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)?  resetExpiring,TResult Function( String profile,  BigInt session,  int tab,  String? url,  String reason)?  browserTakeover,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk() when botAsk != null:
-return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope);case AttentionKind_Question() when question != null:
-return question(_that.questionId,_that.prompts);case AttentionKind_FailedRun() when failedRun != null:
+return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope,_that.commandTruncated);case AttentionKind_Question() when question != null:
+return question(_that.questionId,_that.prompts,_that.handoff);case AttentionKind_FailedRun() when failedRun != null:
 return failedRun(_that.runId,_that.title,_that.message,_that.settledAt);case AttentionKind_Changes() when changes != null:
-return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed);case AttentionKind_ConnectorDown() when connectorDown != null:
+return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed,_that.branch,_that.scanFault);case AttentionKind_ConnectorDown() when connectorDown != null:
 return connectorDown(_that.connectionId,_that.service,_that.status,_that.explanation);case AttentionKind_ScheduleBlocked() when scheduleBlocked != null:
-return scheduleBlocked(_that.scheduleId,_that.title,_that.reason);case AttentionKind_ScheduleResult() when scheduleResult != null:
-return scheduleResult(_that.occurrenceId,_that.title,_that.messageId);case AttentionKind_SecretExpiring() when secretExpiring != null:
+return scheduleBlocked(_that.scheduleId,_that.revision,_that.title,_that.reason);case AttentionKind_ScheduleConfirm() when scheduleConfirm != null:
+return scheduleConfirm(_that.scheduleId,_that.revision,_that.occurrenceId,_that.title);case AttentionKind_SecretExpiring() when secretExpiring != null:
 return secretExpiring(_that.name,_that.expiresAt,_that.state);case AttentionKind_AccountSignIn() when accountSignIn != null:
 return accountSignIn(_that.account);case AttentionKind_QuotaLow() when quotaLow != null:
 return quotaLow(_that.account,_that.window,_that.usedPercent,_that.resetsAt);case AttentionKind_ResetExpiring() when resetExpiring != null:
-return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case _:
+return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case AttentionKind_BrowserTakeover() when browserTakeover != null:
+return browserTakeover(_that.profile,_that.session,_that.tab,_that.url,_that.reason);case _:
   return orElse();
 
 }
@@ -177,20 +181,21 @@ return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope)  botAsk,required TResult Function( String questionId,  List<QuestionPrompt> prompts)  question,required TResult Function( String runId,  String title,  String message,  PlatformInt64 settledAt)  failedRun,required TResult Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed)  changes,required TResult Function( String connectionId,  String service,  String status,  String explanation)  connectorDown,required TResult Function( String scheduleId,  String title,  String reason)  scheduleBlocked,required TResult Function( String occurrenceId,  String title,  PlatformInt64 messageId)  scheduleResult,required TResult Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)  secretExpiring,required TResult Function( AttentionAccount account)  accountSignIn,required TResult Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)  quotaLow,required TResult Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)  resetExpiring,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope,  bool commandTruncated)  botAsk,required TResult Function( String questionId,  List<QuestionPrompt> prompts,  String? handoff)  question,required TResult Function( String runId,  String title,  String message,  PlatformInt64 settledAt)  failedRun,required TResult Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed,  String? branch,  String? scanFault)  changes,required TResult Function( String connectionId,  String service,  String status,  String explanation)  connectorDown,required TResult Function( String scheduleId,  PlatformInt64 revision,  String title,  String reason)  scheduleBlocked,required TResult Function( String scheduleId,  PlatformInt64 revision,  String occurrenceId,  String title)  scheduleConfirm,required TResult Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)  secretExpiring,required TResult Function( AttentionAccount account)  accountSignIn,required TResult Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)  quotaLow,required TResult Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)  resetExpiring,required TResult Function( String profile,  BigInt session,  int tab,  String? url,  String reason)  browserTakeover,}) {final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk():
-return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope);case AttentionKind_Question():
-return question(_that.questionId,_that.prompts);case AttentionKind_FailedRun():
+return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope,_that.commandTruncated);case AttentionKind_Question():
+return question(_that.questionId,_that.prompts,_that.handoff);case AttentionKind_FailedRun():
 return failedRun(_that.runId,_that.title,_that.message,_that.settledAt);case AttentionKind_Changes():
-return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed);case AttentionKind_ConnectorDown():
+return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed,_that.branch,_that.scanFault);case AttentionKind_ConnectorDown():
 return connectorDown(_that.connectionId,_that.service,_that.status,_that.explanation);case AttentionKind_ScheduleBlocked():
-return scheduleBlocked(_that.scheduleId,_that.title,_that.reason);case AttentionKind_ScheduleResult():
-return scheduleResult(_that.occurrenceId,_that.title,_that.messageId);case AttentionKind_SecretExpiring():
+return scheduleBlocked(_that.scheduleId,_that.revision,_that.title,_that.reason);case AttentionKind_ScheduleConfirm():
+return scheduleConfirm(_that.scheduleId,_that.revision,_that.occurrenceId,_that.title);case AttentionKind_SecretExpiring():
 return secretExpiring(_that.name,_that.expiresAt,_that.state);case AttentionKind_AccountSignIn():
 return accountSignIn(_that.account);case AttentionKind_QuotaLow():
 return quotaLow(_that.account,_that.window,_that.usedPercent,_that.resetsAt);case AttentionKind_ResetExpiring():
-return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);}
+return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case AttentionKind_BrowserTakeover():
+return browserTakeover(_that.profile,_that.session,_that.tab,_that.url,_that.reason);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -204,20 +209,21 @@ return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope)?  botAsk,TResult? Function( String questionId,  List<QuestionPrompt> prompts)?  question,TResult? Function( String runId,  String title,  String message,  PlatformInt64 settledAt)?  failedRun,TResult? Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed)?  changes,TResult? Function( String connectionId,  String service,  String status,  String explanation)?  connectorDown,TResult? Function( String scheduleId,  String title,  String reason)?  scheduleBlocked,TResult? Function( String occurrenceId,  String title,  PlatformInt64 messageId)?  scheduleResult,TResult? Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)?  secretExpiring,TResult? Function( AttentionAccount account)?  accountSignIn,TResult? Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)?  quotaLow,TResult? Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)?  resetExpiring,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String askId,  String runId,  String botName,  String action,  String? command,  String scope,  bool commandTruncated)?  botAsk,TResult? Function( String questionId,  List<QuestionPrompt> prompts,  String? handoff)?  question,TResult? Function( String runId,  String title,  String message,  PlatformInt64 settledAt)?  failedRun,TResult? Function( String botId,  String projectId,  String revision,  int files,  int added,  int removed,  String? branch,  String? scanFault)?  changes,TResult? Function( String connectionId,  String service,  String status,  String explanation)?  connectorDown,TResult? Function( String scheduleId,  PlatformInt64 revision,  String title,  String reason)?  scheduleBlocked,TResult? Function( String scheduleId,  PlatformInt64 revision,  String occurrenceId,  String title)?  scheduleConfirm,TResult? Function( String name,  PlatformInt64? expiresAt,  SecretCondition state)?  secretExpiring,TResult? Function( AttentionAccount account)?  accountSignIn,TResult? Function( AttentionAccount account,  String window,  double usedPercent,  PlatformInt64? resetsAt)?  quotaLow,TResult? Function( AttentionAccount account,  String benefitId,  PlatformInt64 expiresAt)?  resetExpiring,TResult? Function( String profile,  BigInt session,  int tab,  String? url,  String reason)?  browserTakeover,}) {final _that = this;
 switch (_that) {
 case AttentionKind_BotAsk() when botAsk != null:
-return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope);case AttentionKind_Question() when question != null:
-return question(_that.questionId,_that.prompts);case AttentionKind_FailedRun() when failedRun != null:
+return botAsk(_that.askId,_that.runId,_that.botName,_that.action,_that.command,_that.scope,_that.commandTruncated);case AttentionKind_Question() when question != null:
+return question(_that.questionId,_that.prompts,_that.handoff);case AttentionKind_FailedRun() when failedRun != null:
 return failedRun(_that.runId,_that.title,_that.message,_that.settledAt);case AttentionKind_Changes() when changes != null:
-return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed);case AttentionKind_ConnectorDown() when connectorDown != null:
+return changes(_that.botId,_that.projectId,_that.revision,_that.files,_that.added,_that.removed,_that.branch,_that.scanFault);case AttentionKind_ConnectorDown() when connectorDown != null:
 return connectorDown(_that.connectionId,_that.service,_that.status,_that.explanation);case AttentionKind_ScheduleBlocked() when scheduleBlocked != null:
-return scheduleBlocked(_that.scheduleId,_that.title,_that.reason);case AttentionKind_ScheduleResult() when scheduleResult != null:
-return scheduleResult(_that.occurrenceId,_that.title,_that.messageId);case AttentionKind_SecretExpiring() when secretExpiring != null:
+return scheduleBlocked(_that.scheduleId,_that.revision,_that.title,_that.reason);case AttentionKind_ScheduleConfirm() when scheduleConfirm != null:
+return scheduleConfirm(_that.scheduleId,_that.revision,_that.occurrenceId,_that.title);case AttentionKind_SecretExpiring() when secretExpiring != null:
 return secretExpiring(_that.name,_that.expiresAt,_that.state);case AttentionKind_AccountSignIn() when accountSignIn != null:
 return accountSignIn(_that.account);case AttentionKind_QuotaLow() when quotaLow != null:
 return quotaLow(_that.account,_that.window,_that.usedPercent,_that.resetsAt);case AttentionKind_ResetExpiring() when resetExpiring != null:
-return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case _:
+return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case AttentionKind_BrowserTakeover() when browserTakeover != null:
+return browserTakeover(_that.profile,_that.session,_that.tab,_that.url,_that.reason);case _:
   return null;
 
 }
@@ -229,7 +235,7 @@ return resetExpiring(_that.account,_that.benefitId,_that.expiresAt);case _:
 
 
 class AttentionKind_BotAsk extends AttentionKind {
-  const AttentionKind_BotAsk({required this.askId, required this.runId, required this.botName, required this.action, this.command, required this.scope}): super._();
+  const AttentionKind_BotAsk({required this.askId, required this.runId, required this.botName, required this.action, this.command, required this.scope, required this.commandTruncated}): super._();
   
 
  final  String askId;
@@ -238,6 +244,7 @@ class AttentionKind_BotAsk extends AttentionKind {
  final  String action;
  final  String? command;
  final  String scope;
+ final  bool commandTruncated;
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
@@ -249,16 +256,16 @@ $AttentionKind_BotAskCopyWith<AttentionKind_BotAsk> get copyWith => _$AttentionK
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_BotAsk&&(identical(other.askId, askId) || other.askId == askId)&&(identical(other.runId, runId) || other.runId == runId)&&(identical(other.botName, botName) || other.botName == botName)&&(identical(other.action, action) || other.action == action)&&(identical(other.command, command) || other.command == command)&&(identical(other.scope, scope) || other.scope == scope));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_BotAsk&&(identical(other.askId, askId) || other.askId == askId)&&(identical(other.runId, runId) || other.runId == runId)&&(identical(other.botName, botName) || other.botName == botName)&&(identical(other.action, action) || other.action == action)&&(identical(other.command, command) || other.command == command)&&(identical(other.scope, scope) || other.scope == scope)&&(identical(other.commandTruncated, commandTruncated) || other.commandTruncated == commandTruncated));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,askId,runId,botName,action,command,scope);
+int get hashCode => Object.hash(runtimeType,askId,runId,botName,action,command,scope,commandTruncated);
 
 @override
 String toString() {
-  return 'AttentionKind.botAsk(askId: $askId, runId: $runId, botName: $botName, action: $action, command: $command, scope: $scope)';
+  return 'AttentionKind.botAsk(askId: $askId, runId: $runId, botName: $botName, action: $action, command: $command, scope: $scope, commandTruncated: $commandTruncated)';
 }
 
 
@@ -269,7 +276,7 @@ abstract mixin class $AttentionKind_BotAskCopyWith<$Res> implements $AttentionKi
   factory $AttentionKind_BotAskCopyWith(AttentionKind_BotAsk value, $Res Function(AttentionKind_BotAsk) _then) = _$AttentionKind_BotAskCopyWithImpl;
 @useResult
 $Res call({
- String askId, String runId, String botName, String action, String? command, String scope
+ String askId, String runId, String botName, String action, String? command, String scope, bool commandTruncated
 });
 
 
@@ -286,7 +293,7 @@ class _$AttentionKind_BotAskCopyWithImpl<$Res>
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? askId = null,Object? runId = null,Object? botName = null,Object? action = null,Object? command = freezed,Object? scope = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? askId = null,Object? runId = null,Object? botName = null,Object? action = null,Object? command = freezed,Object? scope = null,Object? commandTruncated = null,}) {
   return _then(AttentionKind_BotAsk(
 askId: null == askId ? _self.askId : askId // ignore: cast_nullable_to_non_nullable
 as String,runId: null == runId ? _self.runId : runId // ignore: cast_nullable_to_non_nullable
@@ -294,7 +301,8 @@ as String,botName: null == botName ? _self.botName : botName // ignore: cast_nul
 as String,action: null == action ? _self.action : action // ignore: cast_nullable_to_non_nullable
 as String,command: freezed == command ? _self.command : command // ignore: cast_nullable_to_non_nullable
 as String?,scope: null == scope ? _self.scope : scope // ignore: cast_nullable_to_non_nullable
-as String,
+as String,commandTruncated: null == commandTruncated ? _self.commandTruncated : commandTruncated // ignore: cast_nullable_to_non_nullable
+as bool,
   ));
 }
 
@@ -305,7 +313,7 @@ as String,
 
 
 class AttentionKind_Question extends AttentionKind {
-  const AttentionKind_Question({required this.questionId, required final  List<QuestionPrompt> prompts}): _prompts = prompts,super._();
+  const AttentionKind_Question({required this.questionId, required final  List<QuestionPrompt> prompts, this.handoff}): _prompts = prompts,super._();
   
 
  final  String questionId;
@@ -316,6 +324,7 @@ class AttentionKind_Question extends AttentionKind {
   return EqualUnmodifiableListView(_prompts);
 }
 
+ final  String? handoff;
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
@@ -327,16 +336,16 @@ $AttentionKind_QuestionCopyWith<AttentionKind_Question> get copyWith => _$Attent
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_Question&&(identical(other.questionId, questionId) || other.questionId == questionId)&&const DeepCollectionEquality().equals(other._prompts, _prompts));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_Question&&(identical(other.questionId, questionId) || other.questionId == questionId)&&const DeepCollectionEquality().equals(other._prompts, _prompts)&&(identical(other.handoff, handoff) || other.handoff == handoff));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,questionId,const DeepCollectionEquality().hash(_prompts));
+int get hashCode => Object.hash(runtimeType,questionId,const DeepCollectionEquality().hash(_prompts),handoff);
 
 @override
 String toString() {
-  return 'AttentionKind.question(questionId: $questionId, prompts: $prompts)';
+  return 'AttentionKind.question(questionId: $questionId, prompts: $prompts, handoff: $handoff)';
 }
 
 
@@ -347,7 +356,7 @@ abstract mixin class $AttentionKind_QuestionCopyWith<$Res> implements $Attention
   factory $AttentionKind_QuestionCopyWith(AttentionKind_Question value, $Res Function(AttentionKind_Question) _then) = _$AttentionKind_QuestionCopyWithImpl;
 @useResult
 $Res call({
- String questionId, List<QuestionPrompt> prompts
+ String questionId, List<QuestionPrompt> prompts, String? handoff
 });
 
 
@@ -364,11 +373,12 @@ class _$AttentionKind_QuestionCopyWithImpl<$Res>
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? questionId = null,Object? prompts = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? questionId = null,Object? prompts = null,Object? handoff = freezed,}) {
   return _then(AttentionKind_Question(
 questionId: null == questionId ? _self.questionId : questionId // ignore: cast_nullable_to_non_nullable
 as String,prompts: null == prompts ? _self._prompts : prompts // ignore: cast_nullable_to_non_nullable
-as List<QuestionPrompt>,
+as List<QuestionPrompt>,handoff: freezed == handoff ? _self.handoff : handoff // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 
@@ -451,7 +461,7 @@ as PlatformInt64,
 
 
 class AttentionKind_Changes extends AttentionKind {
-  const AttentionKind_Changes({required this.botId, required this.projectId, required this.revision, required this.files, required this.added, required this.removed}): super._();
+  const AttentionKind_Changes({required this.botId, required this.projectId, required this.revision, required this.files, required this.added, required this.removed, this.branch, this.scanFault}): super._();
   
 
  final  String botId;
@@ -460,6 +470,8 @@ class AttentionKind_Changes extends AttentionKind {
  final  int files;
  final  int added;
  final  int removed;
+ final  String? branch;
+ final  String? scanFault;
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
@@ -471,16 +483,16 @@ $AttentionKind_ChangesCopyWith<AttentionKind_Changes> get copyWith => _$Attentio
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_Changes&&(identical(other.botId, botId) || other.botId == botId)&&(identical(other.projectId, projectId) || other.projectId == projectId)&&(identical(other.revision, revision) || other.revision == revision)&&(identical(other.files, files) || other.files == files)&&(identical(other.added, added) || other.added == added)&&(identical(other.removed, removed) || other.removed == removed));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_Changes&&(identical(other.botId, botId) || other.botId == botId)&&(identical(other.projectId, projectId) || other.projectId == projectId)&&(identical(other.revision, revision) || other.revision == revision)&&(identical(other.files, files) || other.files == files)&&(identical(other.added, added) || other.added == added)&&(identical(other.removed, removed) || other.removed == removed)&&(identical(other.branch, branch) || other.branch == branch)&&(identical(other.scanFault, scanFault) || other.scanFault == scanFault));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,botId,projectId,revision,files,added,removed);
+int get hashCode => Object.hash(runtimeType,botId,projectId,revision,files,added,removed,branch,scanFault);
 
 @override
 String toString() {
-  return 'AttentionKind.changes(botId: $botId, projectId: $projectId, revision: $revision, files: $files, added: $added, removed: $removed)';
+  return 'AttentionKind.changes(botId: $botId, projectId: $projectId, revision: $revision, files: $files, added: $added, removed: $removed, branch: $branch, scanFault: $scanFault)';
 }
 
 
@@ -491,7 +503,7 @@ abstract mixin class $AttentionKind_ChangesCopyWith<$Res> implements $AttentionK
   factory $AttentionKind_ChangesCopyWith(AttentionKind_Changes value, $Res Function(AttentionKind_Changes) _then) = _$AttentionKind_ChangesCopyWithImpl;
 @useResult
 $Res call({
- String botId, String projectId, String revision, int files, int added, int removed
+ String botId, String projectId, String revision, int files, int added, int removed, String? branch, String? scanFault
 });
 
 
@@ -508,7 +520,7 @@ class _$AttentionKind_ChangesCopyWithImpl<$Res>
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? botId = null,Object? projectId = null,Object? revision = null,Object? files = null,Object? added = null,Object? removed = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? botId = null,Object? projectId = null,Object? revision = null,Object? files = null,Object? added = null,Object? removed = null,Object? branch = freezed,Object? scanFault = freezed,}) {
   return _then(AttentionKind_Changes(
 botId: null == botId ? _self.botId : botId // ignore: cast_nullable_to_non_nullable
 as String,projectId: null == projectId ? _self.projectId : projectId // ignore: cast_nullable_to_non_nullable
@@ -516,7 +528,9 @@ as String,revision: null == revision ? _self.revision : revision // ignore: cast
 as String,files: null == files ? _self.files : files // ignore: cast_nullable_to_non_nullable
 as int,added: null == added ? _self.added : added // ignore: cast_nullable_to_non_nullable
 as int,removed: null == removed ? _self.removed : removed // ignore: cast_nullable_to_non_nullable
-as int,
+as int,branch: freezed == branch ? _self.branch : branch // ignore: cast_nullable_to_non_nullable
+as String?,scanFault: freezed == scanFault ? _self.scanFault : scanFault // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 
@@ -601,10 +615,11 @@ as String,
 
 
 class AttentionKind_ScheduleBlocked extends AttentionKind {
-  const AttentionKind_ScheduleBlocked({required this.scheduleId, required this.title, required this.reason}): super._();
+  const AttentionKind_ScheduleBlocked({required this.scheduleId, required this.revision, required this.title, required this.reason}): super._();
   
 
  final  String scheduleId;
+ final  PlatformInt64 revision;
  final  String title;
  final  String reason;
 
@@ -618,16 +633,16 @@ $AttentionKind_ScheduleBlockedCopyWith<AttentionKind_ScheduleBlocked> get copyWi
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_ScheduleBlocked&&(identical(other.scheduleId, scheduleId) || other.scheduleId == scheduleId)&&(identical(other.title, title) || other.title == title)&&(identical(other.reason, reason) || other.reason == reason));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_ScheduleBlocked&&(identical(other.scheduleId, scheduleId) || other.scheduleId == scheduleId)&&(identical(other.revision, revision) || other.revision == revision)&&(identical(other.title, title) || other.title == title)&&(identical(other.reason, reason) || other.reason == reason));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,scheduleId,title,reason);
+int get hashCode => Object.hash(runtimeType,scheduleId,revision,title,reason);
 
 @override
 String toString() {
-  return 'AttentionKind.scheduleBlocked(scheduleId: $scheduleId, title: $title, reason: $reason)';
+  return 'AttentionKind.scheduleBlocked(scheduleId: $scheduleId, revision: $revision, title: $title, reason: $reason)';
 }
 
 
@@ -638,7 +653,7 @@ abstract mixin class $AttentionKind_ScheduleBlockedCopyWith<$Res> implements $At
   factory $AttentionKind_ScheduleBlockedCopyWith(AttentionKind_ScheduleBlocked value, $Res Function(AttentionKind_ScheduleBlocked) _then) = _$AttentionKind_ScheduleBlockedCopyWithImpl;
 @useResult
 $Res call({
- String scheduleId, String title, String reason
+ String scheduleId, PlatformInt64 revision, String title, String reason
 });
 
 
@@ -655,10 +670,11 @@ class _$AttentionKind_ScheduleBlockedCopyWithImpl<$Res>
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? scheduleId = null,Object? title = null,Object? reason = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? scheduleId = null,Object? revision = null,Object? title = null,Object? reason = null,}) {
   return _then(AttentionKind_ScheduleBlocked(
 scheduleId: null == scheduleId ? _self.scheduleId : scheduleId // ignore: cast_nullable_to_non_nullable
-as String,title: null == title ? _self.title : title // ignore: cast_nullable_to_non_nullable
+as String,revision: null == revision ? _self.revision : revision // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,title: null == title ? _self.title : title // ignore: cast_nullable_to_non_nullable
 as String,reason: null == reason ? _self.reason : reason // ignore: cast_nullable_to_non_nullable
 as String,
   ));
@@ -670,45 +686,46 @@ as String,
 /// @nodoc
 
 
-class AttentionKind_ScheduleResult extends AttentionKind {
-  const AttentionKind_ScheduleResult({required this.occurrenceId, required this.title, required this.messageId}): super._();
+class AttentionKind_ScheduleConfirm extends AttentionKind {
+  const AttentionKind_ScheduleConfirm({required this.scheduleId, required this.revision, required this.occurrenceId, required this.title}): super._();
   
 
+ final  String scheduleId;
+ final  PlatformInt64 revision;
  final  String occurrenceId;
  final  String title;
- final  PlatformInt64 messageId;
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
 @pragma('vm:prefer-inline')
-$AttentionKind_ScheduleResultCopyWith<AttentionKind_ScheduleResult> get copyWith => _$AttentionKind_ScheduleResultCopyWithImpl<AttentionKind_ScheduleResult>(this, _$identity);
+$AttentionKind_ScheduleConfirmCopyWith<AttentionKind_ScheduleConfirm> get copyWith => _$AttentionKind_ScheduleConfirmCopyWithImpl<AttentionKind_ScheduleConfirm>(this, _$identity);
 
 
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_ScheduleResult&&(identical(other.occurrenceId, occurrenceId) || other.occurrenceId == occurrenceId)&&(identical(other.title, title) || other.title == title)&&(identical(other.messageId, messageId) || other.messageId == messageId));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_ScheduleConfirm&&(identical(other.scheduleId, scheduleId) || other.scheduleId == scheduleId)&&(identical(other.revision, revision) || other.revision == revision)&&(identical(other.occurrenceId, occurrenceId) || other.occurrenceId == occurrenceId)&&(identical(other.title, title) || other.title == title));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,occurrenceId,title,messageId);
+int get hashCode => Object.hash(runtimeType,scheduleId,revision,occurrenceId,title);
 
 @override
 String toString() {
-  return 'AttentionKind.scheduleResult(occurrenceId: $occurrenceId, title: $title, messageId: $messageId)';
+  return 'AttentionKind.scheduleConfirm(scheduleId: $scheduleId, revision: $revision, occurrenceId: $occurrenceId, title: $title)';
 }
 
 
 }
 
 /// @nodoc
-abstract mixin class $AttentionKind_ScheduleResultCopyWith<$Res> implements $AttentionKindCopyWith<$Res> {
-  factory $AttentionKind_ScheduleResultCopyWith(AttentionKind_ScheduleResult value, $Res Function(AttentionKind_ScheduleResult) _then) = _$AttentionKind_ScheduleResultCopyWithImpl;
+abstract mixin class $AttentionKind_ScheduleConfirmCopyWith<$Res> implements $AttentionKindCopyWith<$Res> {
+  factory $AttentionKind_ScheduleConfirmCopyWith(AttentionKind_ScheduleConfirm value, $Res Function(AttentionKind_ScheduleConfirm) _then) = _$AttentionKind_ScheduleConfirmCopyWithImpl;
 @useResult
 $Res call({
- String occurrenceId, String title, PlatformInt64 messageId
+ String scheduleId, PlatformInt64 revision, String occurrenceId, String title
 });
 
 
@@ -716,21 +733,22 @@ $Res call({
 
 }
 /// @nodoc
-class _$AttentionKind_ScheduleResultCopyWithImpl<$Res>
-    implements $AttentionKind_ScheduleResultCopyWith<$Res> {
-  _$AttentionKind_ScheduleResultCopyWithImpl(this._self, this._then);
+class _$AttentionKind_ScheduleConfirmCopyWithImpl<$Res>
+    implements $AttentionKind_ScheduleConfirmCopyWith<$Res> {
+  _$AttentionKind_ScheduleConfirmCopyWithImpl(this._self, this._then);
 
-  final AttentionKind_ScheduleResult _self;
-  final $Res Function(AttentionKind_ScheduleResult) _then;
+  final AttentionKind_ScheduleConfirm _self;
+  final $Res Function(AttentionKind_ScheduleConfirm) _then;
 
 /// Create a copy of AttentionKind
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? occurrenceId = null,Object? title = null,Object? messageId = null,}) {
-  return _then(AttentionKind_ScheduleResult(
-occurrenceId: null == occurrenceId ? _self.occurrenceId : occurrenceId // ignore: cast_nullable_to_non_nullable
+@pragma('vm:prefer-inline') $Res call({Object? scheduleId = null,Object? revision = null,Object? occurrenceId = null,Object? title = null,}) {
+  return _then(AttentionKind_ScheduleConfirm(
+scheduleId: null == scheduleId ? _self.scheduleId : scheduleId // ignore: cast_nullable_to_non_nullable
+as String,revision: null == revision ? _self.revision : revision // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,occurrenceId: null == occurrenceId ? _self.occurrenceId : occurrenceId // ignore: cast_nullable_to_non_nullable
 as String,title: null == title ? _self.title : title // ignore: cast_nullable_to_non_nullable
-as String,messageId: null == messageId ? _self.messageId : messageId // ignore: cast_nullable_to_non_nullable
-as PlatformInt64,
+as String,
   ));
 }
 
@@ -1016,6 +1034,80 @@ as PlatformInt64,
 }
 
 /// @nodoc
+
+
+class AttentionKind_BrowserTakeover extends AttentionKind {
+  const AttentionKind_BrowserTakeover({required this.profile, required this.session, required this.tab, this.url, required this.reason}): super._();
+  
+
+ final  String profile;
+ final  BigInt session;
+ final  int tab;
+ final  String? url;
+ final  String reason;
+
+/// Create a copy of AttentionKind
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$AttentionKind_BrowserTakeoverCopyWith<AttentionKind_BrowserTakeover> get copyWith => _$AttentionKind_BrowserTakeoverCopyWithImpl<AttentionKind_BrowserTakeover>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AttentionKind_BrowserTakeover&&(identical(other.profile, profile) || other.profile == profile)&&(identical(other.session, session) || other.session == session)&&(identical(other.tab, tab) || other.tab == tab)&&(identical(other.url, url) || other.url == url)&&(identical(other.reason, reason) || other.reason == reason));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,profile,session,tab,url,reason);
+
+@override
+String toString() {
+  return 'AttentionKind.browserTakeover(profile: $profile, session: $session, tab: $tab, url: $url, reason: $reason)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $AttentionKind_BrowserTakeoverCopyWith<$Res> implements $AttentionKindCopyWith<$Res> {
+  factory $AttentionKind_BrowserTakeoverCopyWith(AttentionKind_BrowserTakeover value, $Res Function(AttentionKind_BrowserTakeover) _then) = _$AttentionKind_BrowserTakeoverCopyWithImpl;
+@useResult
+$Res call({
+ String profile, BigInt session, int tab, String? url, String reason
+});
+
+
+
+
+}
+/// @nodoc
+class _$AttentionKind_BrowserTakeoverCopyWithImpl<$Res>
+    implements $AttentionKind_BrowserTakeoverCopyWith<$Res> {
+  _$AttentionKind_BrowserTakeoverCopyWithImpl(this._self, this._then);
+
+  final AttentionKind_BrowserTakeover _self;
+  final $Res Function(AttentionKind_BrowserTakeover) _then;
+
+/// Create a copy of AttentionKind
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? profile = null,Object? session = null,Object? tab = null,Object? url = freezed,Object? reason = null,}) {
+  return _then(AttentionKind_BrowserTakeover(
+profile: null == profile ? _self.profile : profile // ignore: cast_nullable_to_non_nullable
+as String,session: null == session ? _self.session : session // ignore: cast_nullable_to_non_nullable
+as BigInt,tab: null == tab ? _self.tab : tab // ignore: cast_nullable_to_non_nullable
+as int,url: freezed == url ? _self.url : url // ignore: cast_nullable_to_non_nullable
+as String?,reason: null == reason ? _self.reason : reason // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
 mixin _$BotEngine {
 
 
@@ -1132,12 +1224,12 @@ return remote(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  host,TResult Function( bool network)?  sandbox,TResult Function( String image,  bool network)?  container,TResult Function( BotVmImage image,  int cpus,  int memoryMb)?  virtualMachine,TResult Function( String host,  int port,  String user,  String keySecret)?  remote,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  host,TResult Function( bool network)?  sandbox,TResult Function( String image,  bool network,  bool desktop)?  container,TResult Function( BotVmImage image,  int cpus,  int memoryMb)?  virtualMachine,TResult Function( String host,  int port,  String user,  String keySecret)?  remote,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case BotEngine_Host() when host != null:
 return host();case BotEngine_Sandbox() when sandbox != null:
 return sandbox(_that.network);case BotEngine_Container() when container != null:
-return container(_that.image,_that.network);case BotEngine_VirtualMachine() when virtualMachine != null:
+return container(_that.image,_that.network,_that.desktop);case BotEngine_VirtualMachine() when virtualMachine != null:
 return virtualMachine(_that.image,_that.cpus,_that.memoryMb);case BotEngine_Remote() when remote != null:
 return remote(_that.host,_that.port,_that.user,_that.keySecret);case _:
   return orElse();
@@ -1157,12 +1249,12 @@ return remote(_that.host,_that.port,_that.user,_that.keySecret);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  host,required TResult Function( bool network)  sandbox,required TResult Function( String image,  bool network)  container,required TResult Function( BotVmImage image,  int cpus,  int memoryMb)  virtualMachine,required TResult Function( String host,  int port,  String user,  String keySecret)  remote,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  host,required TResult Function( bool network)  sandbox,required TResult Function( String image,  bool network,  bool desktop)  container,required TResult Function( BotVmImage image,  int cpus,  int memoryMb)  virtualMachine,required TResult Function( String host,  int port,  String user,  String keySecret)  remote,}) {final _that = this;
 switch (_that) {
 case BotEngine_Host():
 return host();case BotEngine_Sandbox():
 return sandbox(_that.network);case BotEngine_Container():
-return container(_that.image,_that.network);case BotEngine_VirtualMachine():
+return container(_that.image,_that.network,_that.desktop);case BotEngine_VirtualMachine():
 return virtualMachine(_that.image,_that.cpus,_that.memoryMb);case BotEngine_Remote():
 return remote(_that.host,_that.port,_that.user,_that.keySecret);}
 }
@@ -1178,12 +1270,12 @@ return remote(_that.host,_that.port,_that.user,_that.keySecret);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  host,TResult? Function( bool network)?  sandbox,TResult? Function( String image,  bool network)?  container,TResult? Function( BotVmImage image,  int cpus,  int memoryMb)?  virtualMachine,TResult? Function( String host,  int port,  String user,  String keySecret)?  remote,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  host,TResult? Function( bool network)?  sandbox,TResult? Function( String image,  bool network,  bool desktop)?  container,TResult? Function( BotVmImage image,  int cpus,  int memoryMb)?  virtualMachine,TResult? Function( String host,  int port,  String user,  String keySecret)?  remote,}) {final _that = this;
 switch (_that) {
 case BotEngine_Host() when host != null:
 return host();case BotEngine_Sandbox() when sandbox != null:
 return sandbox(_that.network);case BotEngine_Container() when container != null:
-return container(_that.image,_that.network);case BotEngine_VirtualMachine() when virtualMachine != null:
+return container(_that.image,_that.network,_that.desktop);case BotEngine_VirtualMachine() when virtualMachine != null:
 return virtualMachine(_that.image,_that.cpus,_that.memoryMb);case BotEngine_Remote() when remote != null:
 return remote(_that.host,_that.port,_that.user,_that.keySecret);case _:
   return null;
@@ -1295,11 +1387,13 @@ as bool,
 
 
 class BotEngine_Container extends BotEngine {
-  const BotEngine_Container({required this.image, required this.network}): super._();
+  const BotEngine_Container({required this.image, required this.network, required this.desktop}): super._();
   
 
  final  String image;
  final  bool network;
+/// A desktop starts when needed and stops when idle.
+ final  bool desktop;
 
 /// Create a copy of BotEngine
 /// with the given fields replaced by the non-null parameter values.
@@ -1311,16 +1405,16 @@ $BotEngine_ContainerCopyWith<BotEngine_Container> get copyWith => _$BotEngine_Co
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotEngine_Container&&(identical(other.image, image) || other.image == image)&&(identical(other.network, network) || other.network == network));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotEngine_Container&&(identical(other.image, image) || other.image == image)&&(identical(other.network, network) || other.network == network)&&(identical(other.desktop, desktop) || other.desktop == desktop));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,image,network);
+int get hashCode => Object.hash(runtimeType,image,network,desktop);
 
 @override
 String toString() {
-  return 'BotEngine.container(image: $image, network: $network)';
+  return 'BotEngine.container(image: $image, network: $network, desktop: $desktop)';
 }
 
 
@@ -1331,7 +1425,7 @@ abstract mixin class $BotEngine_ContainerCopyWith<$Res> implements $BotEngineCop
   factory $BotEngine_ContainerCopyWith(BotEngine_Container value, $Res Function(BotEngine_Container) _then) = _$BotEngine_ContainerCopyWithImpl;
 @useResult
 $Res call({
- String image, bool network
+ String image, bool network, bool desktop
 });
 
 
@@ -1348,10 +1442,11 @@ class _$BotEngine_ContainerCopyWithImpl<$Res>
 
 /// Create a copy of BotEngine
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? image = null,Object? network = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? image = null,Object? network = null,Object? desktop = null,}) {
   return _then(BotEngine_Container(
 image: null == image ? _self.image : image // ignore: cast_nullable_to_non_nullable
 as String,network: null == network ? _self.network : network // ignore: cast_nullable_to_non_nullable
+as bool,desktop: null == desktop ? _self.desktop : desktop // ignore: cast_nullable_to_non_nullable
 as bool,
   ));
 }
@@ -1505,304 +1600,6 @@ as String,port: null == port ? _self.port : port // ignore: cast_nullable_to_non
 as int,user: null == user ? _self.user : user // ignore: cast_nullable_to_non_nullable
 as String,keySecret: null == keySecret ? _self.keySecret : keySecret // ignore: cast_nullable_to_non_nullable
 as String,
-  ));
-}
-
-
-}
-
-/// @nodoc
-mixin _$BotProjects {
-
-
-
-
-
-@override
-bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotProjects);
-}
-
-
-@override
-int get hashCode => runtimeType.hashCode;
-
-@override
-String toString() {
-  return 'BotProjects()';
-}
-
-
-}
-
-/// @nodoc
-class $BotProjectsCopyWith<$Res>  {
-$BotProjectsCopyWith(BotProjects _, $Res Function(BotProjects) __);
-}
-
-
-/// Adds pattern-matching-related methods to [BotProjects].
-extension BotProjectsPatterns on BotProjects {
-/// A variant of `map` that fallback to returning `orElse`.
-///
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case final Subclass value:
-///     return ...;
-///   case _:
-///     return orElse();
-/// }
-/// ```
-
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( BotProjects_Chosen value)?  chosen,TResult Function( BotProjects_All value)?  all,required TResult orElse(),}){
-final _that = this;
-switch (_that) {
-case BotProjects_Chosen() when chosen != null:
-return chosen(_that);case BotProjects_All() when all != null:
-return all(_that);case _:
-  return orElse();
-
-}
-}
-/// A `switch`-like method, using callbacks.
-///
-/// Callbacks receives the raw object, upcasted.
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case final Subclass value:
-///     return ...;
-///   case final Subclass2 value:
-///     return ...;
-/// }
-/// ```
-
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( BotProjects_Chosen value)  chosen,required TResult Function( BotProjects_All value)  all,}){
-final _that = this;
-switch (_that) {
-case BotProjects_Chosen():
-return chosen(_that);case BotProjects_All():
-return all(_that);}
-}
-/// A variant of `map` that fallback to returning `null`.
-///
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case final Subclass value:
-///     return ...;
-///   case _:
-///     return null;
-/// }
-/// ```
-
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( BotProjects_Chosen value)?  chosen,TResult? Function( BotProjects_All value)?  all,}){
-final _that = this;
-switch (_that) {
-case BotProjects_Chosen() when chosen != null:
-return chosen(_that);case BotProjects_All() when all != null:
-return all(_that);case _:
-  return null;
-
-}
-}
-/// A variant of `when` that fallback to an `orElse` callback.
-///
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case Subclass(:final field):
-///     return ...;
-///   case _:
-///     return orElse();
-/// }
-/// ```
-
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( List<BotGrant> grants)?  chosen,TResult Function( bool copy)?  all,required TResult orElse(),}) {final _that = this;
-switch (_that) {
-case BotProjects_Chosen() when chosen != null:
-return chosen(_that.grants);case BotProjects_All() when all != null:
-return all(_that.copy);case _:
-  return orElse();
-
-}
-}
-/// A `switch`-like method, using callbacks.
-///
-/// As opposed to `map`, this offers destructuring.
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case Subclass(:final field):
-///     return ...;
-///   case Subclass2(:final field2):
-///     return ...;
-/// }
-/// ```
-
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( List<BotGrant> grants)  chosen,required TResult Function( bool copy)  all,}) {final _that = this;
-switch (_that) {
-case BotProjects_Chosen():
-return chosen(_that.grants);case BotProjects_All():
-return all(_that.copy);}
-}
-/// A variant of `when` that fallback to returning `null`
-///
-/// It is equivalent to doing:
-/// ```dart
-/// switch (sealedClass) {
-///   case Subclass(:final field):
-///     return ...;
-///   case _:
-///     return null;
-/// }
-/// ```
-
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( List<BotGrant> grants)?  chosen,TResult? Function( bool copy)?  all,}) {final _that = this;
-switch (_that) {
-case BotProjects_Chosen() when chosen != null:
-return chosen(_that.grants);case BotProjects_All() when all != null:
-return all(_that.copy);case _:
-  return null;
-
-}
-}
-
-}
-
-/// @nodoc
-
-
-class BotProjects_Chosen extends BotProjects {
-  const BotProjects_Chosen({required final  List<BotGrant> grants}): _grants = grants,super._();
-  
-
- final  List<BotGrant> _grants;
- List<BotGrant> get grants {
-  if (_grants is EqualUnmodifiableListView) return _grants;
-  // ignore: implicit_dynamic_type
-  return EqualUnmodifiableListView(_grants);
-}
-
-
-/// Create a copy of BotProjects
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$BotProjects_ChosenCopyWith<BotProjects_Chosen> get copyWith => _$BotProjects_ChosenCopyWithImpl<BotProjects_Chosen>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotProjects_Chosen&&const DeepCollectionEquality().equals(other._grants, _grants));
-}
-
-
-@override
-int get hashCode => Object.hash(runtimeType,const DeepCollectionEquality().hash(_grants));
-
-@override
-String toString() {
-  return 'BotProjects.chosen(grants: $grants)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $BotProjects_ChosenCopyWith<$Res> implements $BotProjectsCopyWith<$Res> {
-  factory $BotProjects_ChosenCopyWith(BotProjects_Chosen value, $Res Function(BotProjects_Chosen) _then) = _$BotProjects_ChosenCopyWithImpl;
-@useResult
-$Res call({
- List<BotGrant> grants
-});
-
-
-
-
-}
-/// @nodoc
-class _$BotProjects_ChosenCopyWithImpl<$Res>
-    implements $BotProjects_ChosenCopyWith<$Res> {
-  _$BotProjects_ChosenCopyWithImpl(this._self, this._then);
-
-  final BotProjects_Chosen _self;
-  final $Res Function(BotProjects_Chosen) _then;
-
-/// Create a copy of BotProjects
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? grants = null,}) {
-  return _then(BotProjects_Chosen(
-grants: null == grants ? _self._grants : grants // ignore: cast_nullable_to_non_nullable
-as List<BotGrant>,
-  ));
-}
-
-
-}
-
-/// @nodoc
-
-
-class BotProjects_All extends BotProjects {
-  const BotProjects_All({required this.copy}): super._();
-  
-
- final  bool copy;
-
-/// Create a copy of BotProjects
-/// with the given fields replaced by the non-null parameter values.
-@JsonKey(includeFromJson: false, includeToJson: false)
-@pragma('vm:prefer-inline')
-$BotProjects_AllCopyWith<BotProjects_All> get copyWith => _$BotProjects_AllCopyWithImpl<BotProjects_All>(this, _$identity);
-
-
-
-@override
-bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is BotProjects_All&&(identical(other.copy, copy) || other.copy == copy));
-}
-
-
-@override
-int get hashCode => Object.hash(runtimeType,copy);
-
-@override
-String toString() {
-  return 'BotProjects.all(copy: $copy)';
-}
-
-
-}
-
-/// @nodoc
-abstract mixin class $BotProjects_AllCopyWith<$Res> implements $BotProjectsCopyWith<$Res> {
-  factory $BotProjects_AllCopyWith(BotProjects_All value, $Res Function(BotProjects_All) _then) = _$BotProjects_AllCopyWithImpl;
-@useResult
-$Res call({
- bool copy
-});
-
-
-
-
-}
-/// @nodoc
-class _$BotProjects_AllCopyWithImpl<$Res>
-    implements $BotProjects_AllCopyWith<$Res> {
-  _$BotProjects_AllCopyWithImpl(this._self, this._then);
-
-  final BotProjects_All _self;
-  final $Res Function(BotProjects_All) _then;
-
-/// Create a copy of BotProjects
-/// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? copy = null,}) {
-  return _then(BotProjects_All(
-copy: null == copy ? _self.copy : copy // ignore: cast_nullable_to_non_nullable
-as bool,
   ));
 }
 
@@ -2265,15 +2062,15 @@ return question(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered)?  user,TResult Function( String id,  String text,  bool streaming,  bool finalAnswer)?  assistant,TResult Function( String id,  String text,  bool streaming)?  thinking,TResult Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)?  toolGroup,TResult Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script)?  tool,TResult Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun)?  notice,TResult Function( String id,  PhoneUsageLimit limit)?  usageLimit,TResult Function( String id,  int delayMs,  int attempt,  int max)?  retry,TResult Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)?  question,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered,  String? botId)?  user,TResult Function( String id,  String text,  bool streaming,  bool finalAnswer)?  assistant,TResult Function( String id,  String text,  bool streaming)?  thinking,TResult Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)?  toolGroup,TResult Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script,  PhoneToolPresentation? presentation,  String? plan,  AskedProjectCall? asked)?  tool,TResult Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun,  List<String> names)?  notice,TResult Function( String id,  PhoneUsageLimit limit)?  usageLimit,TResult Function( String id,  int delayMs,  int attempt,  int max)?  retry,TResult Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)?  question,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case ChatRow_User() when user != null:
-return user(_that.id,_that.text,_that.attachments,_that.steered);case ChatRow_Assistant() when assistant != null:
+return user(_that.id,_that.text,_that.attachments,_that.steered,_that.botId);case ChatRow_Assistant() when assistant != null:
 return assistant(_that.id,_that.text,_that.streaming,_that.finalAnswer);case ChatRow_Thinking() when thinking != null:
 return thinking(_that.id,_that.text,_that.streaming);case ChatRow_ToolGroup() when toolGroup != null:
 return toolGroup(_that.id,_that.summary,_that.failed,_that.count,_that.running);case ChatRow_Tool() when tool != null:
-return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script);case ChatRow_Notice() when notice != null:
-return notice(_that.id,_that.text,_that.kind,_that.failedRun);case ChatRow_UsageLimit() when usageLimit != null:
+return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script,_that.presentation,_that.plan,_that.asked);case ChatRow_Notice() when notice != null:
+return notice(_that.id,_that.text,_that.kind,_that.failedRun,_that.names);case ChatRow_UsageLimit() when usageLimit != null:
 return usageLimit(_that.id,_that.limit);case ChatRow_Retry() when retry != null:
 return retry(_that.id,_that.delayMs,_that.attempt,_that.max);case ChatRow_Question() when question != null:
 return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status,_that.answers);case _:
@@ -2294,15 +2091,15 @@ return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered)  user,required TResult Function( String id,  String text,  bool streaming,  bool finalAnswer)  assistant,required TResult Function( String id,  String text,  bool streaming)  thinking,required TResult Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)  toolGroup,required TResult Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script)  tool,required TResult Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun)  notice,required TResult Function( String id,  PhoneUsageLimit limit)  usageLimit,required TResult Function( String id,  int delayMs,  int attempt,  int max)  retry,required TResult Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)  question,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered,  String? botId)  user,required TResult Function( String id,  String text,  bool streaming,  bool finalAnswer)  assistant,required TResult Function( String id,  String text,  bool streaming)  thinking,required TResult Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)  toolGroup,required TResult Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script,  PhoneToolPresentation? presentation,  String? plan,  AskedProjectCall? asked)  tool,required TResult Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun,  List<String> names)  notice,required TResult Function( String id,  PhoneUsageLimit limit)  usageLimit,required TResult Function( String id,  int delayMs,  int attempt,  int max)  retry,required TResult Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)  question,}) {final _that = this;
 switch (_that) {
 case ChatRow_User():
-return user(_that.id,_that.text,_that.attachments,_that.steered);case ChatRow_Assistant():
+return user(_that.id,_that.text,_that.attachments,_that.steered,_that.botId);case ChatRow_Assistant():
 return assistant(_that.id,_that.text,_that.streaming,_that.finalAnswer);case ChatRow_Thinking():
 return thinking(_that.id,_that.text,_that.streaming);case ChatRow_ToolGroup():
 return toolGroup(_that.id,_that.summary,_that.failed,_that.count,_that.running);case ChatRow_Tool():
-return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script);case ChatRow_Notice():
-return notice(_that.id,_that.text,_that.kind,_that.failedRun);case ChatRow_UsageLimit():
+return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script,_that.presentation,_that.plan,_that.asked);case ChatRow_Notice():
+return notice(_that.id,_that.text,_that.kind,_that.failedRun,_that.names);case ChatRow_UsageLimit():
 return usageLimit(_that.id,_that.limit);case ChatRow_Retry():
 return retry(_that.id,_that.delayMs,_that.attempt,_that.max);case ChatRow_Question():
 return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status,_that.answers);}
@@ -2319,15 +2116,15 @@ return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered)?  user,TResult? Function( String id,  String text,  bool streaming,  bool finalAnswer)?  assistant,TResult? Function( String id,  String text,  bool streaming)?  thinking,TResult? Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)?  toolGroup,TResult? Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script)?  tool,TResult? Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun)?  notice,TResult? Function( String id,  PhoneUsageLimit limit)?  usageLimit,TResult? Function( String id,  int delayMs,  int attempt,  int max)?  retry,TResult? Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)?  question,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String id,  String text,  List<AttachmentInfo> attachments,  bool steered,  String? botId)?  user,TResult? Function( String id,  String text,  bool streaming,  bool finalAnswer)?  assistant,TResult? Function( String id,  String text,  bool streaming)?  thinking,TResult? Function( String id,  String summary,  PlatformInt64 failed,  PlatformInt64 count,  bool running)?  toolGroup,TResult? Function( String id,  String title,  String? target,  ToolState state,  String details,  String? output,  List<DiffFile> files,  BigInt? durationMs,  bool inGroup,  bool? activityPinned,  bool scriptCall,  ToolScript? script,  PhoneToolPresentation? presentation,  String? plan,  AskedProjectCall? asked)?  tool,TResult? Function( String id,  String text,  NoticeKind kind,  FailedRunNotice? failedRun,  List<String> names)?  notice,TResult? Function( String id,  PhoneUsageLimit limit)?  usageLimit,TResult? Function( String id,  int delayMs,  int attempt,  int max)?  retry,TResult? Function( String id,  String questionId,  String runId,  List<QuestionPrompt> prompts,  PhoneQuestionStatus status,  List<String> answers)?  question,}) {final _that = this;
 switch (_that) {
 case ChatRow_User() when user != null:
-return user(_that.id,_that.text,_that.attachments,_that.steered);case ChatRow_Assistant() when assistant != null:
+return user(_that.id,_that.text,_that.attachments,_that.steered,_that.botId);case ChatRow_Assistant() when assistant != null:
 return assistant(_that.id,_that.text,_that.streaming,_that.finalAnswer);case ChatRow_Thinking() when thinking != null:
 return thinking(_that.id,_that.text,_that.streaming);case ChatRow_ToolGroup() when toolGroup != null:
 return toolGroup(_that.id,_that.summary,_that.failed,_that.count,_that.running);case ChatRow_Tool() when tool != null:
-return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script);case ChatRow_Notice() when notice != null:
-return notice(_that.id,_that.text,_that.kind,_that.failedRun);case ChatRow_UsageLimit() when usageLimit != null:
+return tool(_that.id,_that.title,_that.target,_that.state,_that.details,_that.output,_that.files,_that.durationMs,_that.inGroup,_that.activityPinned,_that.scriptCall,_that.script,_that.presentation,_that.plan,_that.asked);case ChatRow_Notice() when notice != null:
+return notice(_that.id,_that.text,_that.kind,_that.failedRun,_that.names);case ChatRow_UsageLimit() when usageLimit != null:
 return usageLimit(_that.id,_that.limit);case ChatRow_Retry() when retry != null:
 return retry(_that.id,_that.delayMs,_that.attempt,_that.max);case ChatRow_Question() when question != null:
 return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status,_that.answers);case _:
@@ -2342,7 +2139,7 @@ return question(_that.id,_that.questionId,_that.runId,_that.prompts,_that.status
 
 
 class ChatRow_User extends ChatRow {
-  const ChatRow_User({required this.id, required this.text, required final  List<AttachmentInfo> attachments, required this.steered}): _attachments = attachments,super._();
+  const ChatRow_User({required this.id, required this.text, required final  List<AttachmentInfo> attachments, required this.steered, this.botId}): _attachments = attachments,super._();
   
 
 @override final  String id;
@@ -2355,6 +2152,8 @@ class ChatRow_User extends ChatRow {
 }
 
  final  bool steered;
+/// The bot that sent it where you would, as in a project chat it started.
+ final  String? botId;
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
@@ -2366,16 +2165,16 @@ $ChatRow_UserCopyWith<ChatRow_User> get copyWith => _$ChatRow_UserCopyWithImpl<C
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_User&&(identical(other.id, id) || other.id == id)&&(identical(other.text, text) || other.text == text)&&const DeepCollectionEquality().equals(other._attachments, _attachments)&&(identical(other.steered, steered) || other.steered == steered));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_User&&(identical(other.id, id) || other.id == id)&&(identical(other.text, text) || other.text == text)&&const DeepCollectionEquality().equals(other._attachments, _attachments)&&(identical(other.steered, steered) || other.steered == steered)&&(identical(other.botId, botId) || other.botId == botId));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,id,text,const DeepCollectionEquality().hash(_attachments),steered);
+int get hashCode => Object.hash(runtimeType,id,text,const DeepCollectionEquality().hash(_attachments),steered,botId);
 
 @override
 String toString() {
-  return 'ChatRow.user(id: $id, text: $text, attachments: $attachments, steered: $steered)';
+  return 'ChatRow.user(id: $id, text: $text, attachments: $attachments, steered: $steered, botId: $botId)';
 }
 
 
@@ -2386,7 +2185,7 @@ abstract mixin class $ChatRow_UserCopyWith<$Res> implements $ChatRowCopyWith<$Re
   factory $ChatRow_UserCopyWith(ChatRow_User value, $Res Function(ChatRow_User) _then) = _$ChatRow_UserCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String text, List<AttachmentInfo> attachments, bool steered
+ String id, String text, List<AttachmentInfo> attachments, bool steered, String? botId
 });
 
 
@@ -2403,13 +2202,14 @@ class _$ChatRow_UserCopyWithImpl<$Res>
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? text = null,Object? attachments = null,Object? steered = null,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? text = null,Object? attachments = null,Object? steered = null,Object? botId = freezed,}) {
   return _then(ChatRow_User(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,text: null == text ? _self.text : text // ignore: cast_nullable_to_non_nullable
 as String,attachments: null == attachments ? _self._attachments : attachments // ignore: cast_nullable_to_non_nullable
 as List<AttachmentInfo>,steered: null == steered ? _self.steered : steered // ignore: cast_nullable_to_non_nullable
-as bool,
+as bool,botId: freezed == botId ? _self.botId : botId // ignore: cast_nullable_to_non_nullable
+as String?,
   ));
 }
 
@@ -2638,7 +2438,7 @@ as bool,
 
 
 class ChatRow_Tool extends ChatRow {
-  const ChatRow_Tool({required this.id, required this.title, this.target, required this.state, required this.details, this.output, required final  List<DiffFile> files, this.durationMs, required this.inGroup, this.activityPinned, required this.scriptCall, this.script}): _files = files,super._();
+  const ChatRow_Tool({required this.id, required this.title, this.target, required this.state, required this.details, this.output, required final  List<DiffFile> files, this.durationMs, required this.inGroup, this.activityPinned, required this.scriptCall, this.script, this.presentation, this.plan, this.asked}): _files = files,super._();
   
 
 @override final  String id;
@@ -2664,6 +2464,11 @@ class ChatRow_Tool extends ChatRow {
  final  bool scriptCall;
 /// For a codemode `exec` call: its script, the calls it made and its output.
  final  ToolScript? script;
+ final  PhoneToolPresentation? presentation;
+/// A proposed plan's text. The row shows as an Implementation plan card.
+ final  String? plan;
+/// A bot asking a project's agent. The row shows as the Asked card.
+ final  AskedProjectCall? asked;
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
@@ -2675,16 +2480,16 @@ $ChatRow_ToolCopyWith<ChatRow_Tool> get copyWith => _$ChatRow_ToolCopyWithImpl<C
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_Tool&&(identical(other.id, id) || other.id == id)&&(identical(other.title, title) || other.title == title)&&(identical(other.target, target) || other.target == target)&&(identical(other.state, state) || other.state == state)&&(identical(other.details, details) || other.details == details)&&(identical(other.output, output) || other.output == output)&&const DeepCollectionEquality().equals(other._files, _files)&&(identical(other.durationMs, durationMs) || other.durationMs == durationMs)&&(identical(other.inGroup, inGroup) || other.inGroup == inGroup)&&(identical(other.activityPinned, activityPinned) || other.activityPinned == activityPinned)&&(identical(other.scriptCall, scriptCall) || other.scriptCall == scriptCall)&&(identical(other.script, script) || other.script == script));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_Tool&&(identical(other.id, id) || other.id == id)&&(identical(other.title, title) || other.title == title)&&(identical(other.target, target) || other.target == target)&&(identical(other.state, state) || other.state == state)&&(identical(other.details, details) || other.details == details)&&(identical(other.output, output) || other.output == output)&&const DeepCollectionEquality().equals(other._files, _files)&&(identical(other.durationMs, durationMs) || other.durationMs == durationMs)&&(identical(other.inGroup, inGroup) || other.inGroup == inGroup)&&(identical(other.activityPinned, activityPinned) || other.activityPinned == activityPinned)&&(identical(other.scriptCall, scriptCall) || other.scriptCall == scriptCall)&&(identical(other.script, script) || other.script == script)&&(identical(other.presentation, presentation) || other.presentation == presentation)&&(identical(other.plan, plan) || other.plan == plan)&&(identical(other.asked, asked) || other.asked == asked));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,id,title,target,state,details,output,const DeepCollectionEquality().hash(_files),durationMs,inGroup,activityPinned,scriptCall,script);
+int get hashCode => Object.hash(runtimeType,id,title,target,state,details,output,const DeepCollectionEquality().hash(_files),durationMs,inGroup,activityPinned,scriptCall,script,presentation,plan,asked);
 
 @override
 String toString() {
-  return 'ChatRow.tool(id: $id, title: $title, target: $target, state: $state, details: $details, output: $output, files: $files, durationMs: $durationMs, inGroup: $inGroup, activityPinned: $activityPinned, scriptCall: $scriptCall, script: $script)';
+  return 'ChatRow.tool(id: $id, title: $title, target: $target, state: $state, details: $details, output: $output, files: $files, durationMs: $durationMs, inGroup: $inGroup, activityPinned: $activityPinned, scriptCall: $scriptCall, script: $script, presentation: $presentation, plan: $plan, asked: $asked)';
 }
 
 
@@ -2695,7 +2500,7 @@ abstract mixin class $ChatRow_ToolCopyWith<$Res> implements $ChatRowCopyWith<$Re
   factory $ChatRow_ToolCopyWith(ChatRow_Tool value, $Res Function(ChatRow_Tool) _then) = _$ChatRow_ToolCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String title, String? target, ToolState state, String details, String? output, List<DiffFile> files, BigInt? durationMs, bool inGroup, bool? activityPinned, bool scriptCall, ToolScript? script
+ String id, String title, String? target, ToolState state, String details, String? output, List<DiffFile> files, BigInt? durationMs, bool inGroup, bool? activityPinned, bool scriptCall, ToolScript? script, PhoneToolPresentation? presentation, String? plan, AskedProjectCall? asked
 });
 
 
@@ -2712,7 +2517,7 @@ class _$ChatRow_ToolCopyWithImpl<$Res>
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? title = null,Object? target = freezed,Object? state = null,Object? details = null,Object? output = freezed,Object? files = null,Object? durationMs = freezed,Object? inGroup = null,Object? activityPinned = freezed,Object? scriptCall = null,Object? script = freezed,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? title = null,Object? target = freezed,Object? state = null,Object? details = null,Object? output = freezed,Object? files = null,Object? durationMs = freezed,Object? inGroup = null,Object? activityPinned = freezed,Object? scriptCall = null,Object? script = freezed,Object? presentation = freezed,Object? plan = freezed,Object? asked = freezed,}) {
   return _then(ChatRow_Tool(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,title: null == title ? _self.title : title // ignore: cast_nullable_to_non_nullable
@@ -2726,7 +2531,10 @@ as BigInt?,inGroup: null == inGroup ? _self.inGroup : inGroup // ignore: cast_nu
 as bool,activityPinned: freezed == activityPinned ? _self.activityPinned : activityPinned // ignore: cast_nullable_to_non_nullable
 as bool?,scriptCall: null == scriptCall ? _self.scriptCall : scriptCall // ignore: cast_nullable_to_non_nullable
 as bool,script: freezed == script ? _self.script : script // ignore: cast_nullable_to_non_nullable
-as ToolScript?,
+as ToolScript?,presentation: freezed == presentation ? _self.presentation : presentation // ignore: cast_nullable_to_non_nullable
+as PhoneToolPresentation?,plan: freezed == plan ? _self.plan : plan // ignore: cast_nullable_to_non_nullable
+as String?,asked: freezed == asked ? _self.asked : asked // ignore: cast_nullable_to_non_nullable
+as AskedProjectCall?,
   ));
 }
 
@@ -2737,13 +2545,22 @@ as ToolScript?,
 
 
 class ChatRow_Notice extends ChatRow {
-  const ChatRow_Notice({required this.id, required this.text, required this.kind, this.failedRun}): super._();
+  const ChatRow_Notice({required this.id, required this.text, required this.kind, this.failedRun, required final  List<String> names}): _names = names,super._();
   
 
 @override final  String id;
  final  String text;
  final  NoticeKind kind;
  final  FailedRunNotice? failedRun;
+/// A sent reminder's prompt names, in stack order; empty otherwise.
+ final  List<String> _names;
+/// A sent reminder's prompt names, in stack order; empty otherwise.
+ List<String> get names {
+  if (_names is EqualUnmodifiableListView) return _names;
+  // ignore: implicit_dynamic_type
+  return EqualUnmodifiableListView(_names);
+}
+
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
@@ -2755,16 +2572,16 @@ $ChatRow_NoticeCopyWith<ChatRow_Notice> get copyWith => _$ChatRow_NoticeCopyWith
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_Notice&&(identical(other.id, id) || other.id == id)&&(identical(other.text, text) || other.text == text)&&(identical(other.kind, kind) || other.kind == kind)&&(identical(other.failedRun, failedRun) || other.failedRun == failedRun));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ChatRow_Notice&&(identical(other.id, id) || other.id == id)&&(identical(other.text, text) || other.text == text)&&(identical(other.kind, kind) || other.kind == kind)&&(identical(other.failedRun, failedRun) || other.failedRun == failedRun)&&const DeepCollectionEquality().equals(other._names, _names));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,id,text,kind,failedRun);
+int get hashCode => Object.hash(runtimeType,id,text,kind,failedRun,const DeepCollectionEquality().hash(_names));
 
 @override
 String toString() {
-  return 'ChatRow.notice(id: $id, text: $text, kind: $kind, failedRun: $failedRun)';
+  return 'ChatRow.notice(id: $id, text: $text, kind: $kind, failedRun: $failedRun, names: $names)';
 }
 
 
@@ -2775,7 +2592,7 @@ abstract mixin class $ChatRow_NoticeCopyWith<$Res> implements $ChatRowCopyWith<$
   factory $ChatRow_NoticeCopyWith(ChatRow_Notice value, $Res Function(ChatRow_Notice) _then) = _$ChatRow_NoticeCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String text, NoticeKind kind, FailedRunNotice? failedRun
+ String id, String text, NoticeKind kind, FailedRunNotice? failedRun, List<String> names
 });
 
 
@@ -2792,13 +2609,14 @@ class _$ChatRow_NoticeCopyWithImpl<$Res>
 
 /// Create a copy of ChatRow
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? text = null,Object? kind = null,Object? failedRun = freezed,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? text = null,Object? kind = null,Object? failedRun = freezed,Object? names = null,}) {
   return _then(ChatRow_Notice(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,text: null == text ? _self.text : text // ignore: cast_nullable_to_non_nullable
 as String,kind: null == kind ? _self.kind : kind // ignore: cast_nullable_to_non_nullable
 as NoticeKind,failedRun: freezed == failedRun ? _self.failedRun : failedRun // ignore: cast_nullable_to_non_nullable
-as FailedRunNotice?,
+as FailedRunNotice?,names: null == names ? _self._names : names // ignore: cast_nullable_to_non_nullable
+as List<String>,
   ));
 }
 
@@ -2810,7 +2628,7 @@ as FailedRunNotice?,
 
 class ChatRow_UsageLimit extends ChatRow {
   const ChatRow_UsageLimit({required this.id, required this.limit}): super._();
-
+  
 
 @override final  String id;
  final  PhoneUsageLimit limit;
@@ -2878,7 +2696,7 @@ as PhoneUsageLimit,
 
 class ChatRow_Retry extends ChatRow {
   const ChatRow_Retry({required this.id, required this.delayMs, required this.attempt, required this.max}): super._();
-
+  
 
 @override final  String id;
  final  int delayMs;
@@ -3027,6 +2845,338 @@ as String,prompts: null == prompts ? _self._prompts : prompts // ignore: cast_nu
 as List<QuestionPrompt>,status: null == status ? _self.status : status // ignore: cast_nullable_to_non_nullable
 as PhoneQuestionStatus,answers: null == answers ? _self._answers : answers // ignore: cast_nullable_to_non_nullable
 as List<String>,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$DashboardSpend {
+
+ double get left; String get currency;
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$DashboardSpendCopyWith<DashboardSpend> get copyWith => _$DashboardSpendCopyWithImpl<DashboardSpend>(this as DashboardSpend, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is DashboardSpend&&(identical(other.left, left) || other.left == left)&&(identical(other.currency, currency) || other.currency == currency));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,left,currency);
+
+@override
+String toString() {
+  return 'DashboardSpend(left: $left, currency: $currency)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $DashboardSpendCopyWith<$Res>  {
+  factory $DashboardSpendCopyWith(DashboardSpend value, $Res Function(DashboardSpend) _then) = _$DashboardSpendCopyWithImpl;
+@useResult
+$Res call({
+ double left, String currency
+});
+
+
+
+
+}
+/// @nodoc
+class _$DashboardSpendCopyWithImpl<$Res>
+    implements $DashboardSpendCopyWith<$Res> {
+  _$DashboardSpendCopyWithImpl(this._self, this._then);
+
+  final DashboardSpend _self;
+  final $Res Function(DashboardSpend) _then;
+
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') @override $Res call({Object? left = null,Object? currency = null,}) {
+  return _then(_self.copyWith(
+left: null == left ? _self.left : left // ignore: cast_nullable_to_non_nullable
+as double,currency: null == currency ? _self.currency : currency // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+}
+
+
+/// Adds pattern-matching-related methods to [DashboardSpend].
+extension DashboardSpendPatterns on DashboardSpend {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( DashboardSpend_Budget value)?  budget,TResult Function( DashboardSpend_Balance value)?  balance,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case DashboardSpend_Budget() when budget != null:
+return budget(_that);case DashboardSpend_Balance() when balance != null:
+return balance(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( DashboardSpend_Budget value)  budget,required TResult Function( DashboardSpend_Balance value)  balance,}){
+final _that = this;
+switch (_that) {
+case DashboardSpend_Budget():
+return budget(_that);case DashboardSpend_Balance():
+return balance(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( DashboardSpend_Budget value)?  budget,TResult? Function( DashboardSpend_Balance value)?  balance,}){
+final _that = this;
+switch (_that) {
+case DashboardSpend_Budget() when budget != null:
+return budget(_that);case DashboardSpend_Balance() when balance != null:
+return balance(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( double left,  double limit,  String currency,  String? period)?  budget,TResult Function( double left,  String currency)?  balance,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case DashboardSpend_Budget() when budget != null:
+return budget(_that.left,_that.limit,_that.currency,_that.period);case DashboardSpend_Balance() when balance != null:
+return balance(_that.left,_that.currency);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( double left,  double limit,  String currency,  String? period)  budget,required TResult Function( double left,  String currency)  balance,}) {final _that = this;
+switch (_that) {
+case DashboardSpend_Budget():
+return budget(_that.left,_that.limit,_that.currency,_that.period);case DashboardSpend_Balance():
+return balance(_that.left,_that.currency);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( double left,  double limit,  String currency,  String? period)?  budget,TResult? Function( double left,  String currency)?  balance,}) {final _that = this;
+switch (_that) {
+case DashboardSpend_Budget() when budget != null:
+return budget(_that.left,_that.limit,_that.currency,_that.period);case DashboardSpend_Balance() when balance != null:
+return balance(_that.left,_that.currency);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class DashboardSpend_Budget extends DashboardSpend {
+  const DashboardSpend_Budget({required this.left, required this.limit, required this.currency, this.period}): super._();
+  
+
+@override final  double left;
+ final  double limit;
+@override final  String currency;
+ final  String? period;
+
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$DashboardSpend_BudgetCopyWith<DashboardSpend_Budget> get copyWith => _$DashboardSpend_BudgetCopyWithImpl<DashboardSpend_Budget>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is DashboardSpend_Budget&&(identical(other.left, left) || other.left == left)&&(identical(other.limit, limit) || other.limit == limit)&&(identical(other.currency, currency) || other.currency == currency)&&(identical(other.period, period) || other.period == period));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,left,limit,currency,period);
+
+@override
+String toString() {
+  return 'DashboardSpend.budget(left: $left, limit: $limit, currency: $currency, period: $period)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $DashboardSpend_BudgetCopyWith<$Res> implements $DashboardSpendCopyWith<$Res> {
+  factory $DashboardSpend_BudgetCopyWith(DashboardSpend_Budget value, $Res Function(DashboardSpend_Budget) _then) = _$DashboardSpend_BudgetCopyWithImpl;
+@override @useResult
+$Res call({
+ double left, double limit, String currency, String? period
+});
+
+
+
+
+}
+/// @nodoc
+class _$DashboardSpend_BudgetCopyWithImpl<$Res>
+    implements $DashboardSpend_BudgetCopyWith<$Res> {
+  _$DashboardSpend_BudgetCopyWithImpl(this._self, this._then);
+
+  final DashboardSpend_Budget _self;
+  final $Res Function(DashboardSpend_Budget) _then;
+
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? left = null,Object? limit = null,Object? currency = null,Object? period = freezed,}) {
+  return _then(DashboardSpend_Budget(
+left: null == left ? _self.left : left // ignore: cast_nullable_to_non_nullable
+as double,limit: null == limit ? _self.limit : limit // ignore: cast_nullable_to_non_nullable
+as double,currency: null == currency ? _self.currency : currency // ignore: cast_nullable_to_non_nullable
+as String,period: freezed == period ? _self.period : period // ignore: cast_nullable_to_non_nullable
+as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class DashboardSpend_Balance extends DashboardSpend {
+  const DashboardSpend_Balance({required this.left, required this.currency}): super._();
+  
+
+@override final  double left;
+@override final  String currency;
+
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$DashboardSpend_BalanceCopyWith<DashboardSpend_Balance> get copyWith => _$DashboardSpend_BalanceCopyWithImpl<DashboardSpend_Balance>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is DashboardSpend_Balance&&(identical(other.left, left) || other.left == left)&&(identical(other.currency, currency) || other.currency == currency));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,left,currency);
+
+@override
+String toString() {
+  return 'DashboardSpend.balance(left: $left, currency: $currency)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $DashboardSpend_BalanceCopyWith<$Res> implements $DashboardSpendCopyWith<$Res> {
+  factory $DashboardSpend_BalanceCopyWith(DashboardSpend_Balance value, $Res Function(DashboardSpend_Balance) _then) = _$DashboardSpend_BalanceCopyWithImpl;
+@override @useResult
+$Res call({
+ double left, String currency
+});
+
+
+
+
+}
+/// @nodoc
+class _$DashboardSpend_BalanceCopyWithImpl<$Res>
+    implements $DashboardSpend_BalanceCopyWith<$Res> {
+  _$DashboardSpend_BalanceCopyWithImpl(this._self, this._then);
+
+  final DashboardSpend_Balance _self;
+  final $Res Function(DashboardSpend_Balance) _then;
+
+/// Create a copy of DashboardSpend
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? left = null,Object? currency = null,}) {
+  return _then(DashboardSpend_Balance(
+left: null == left ? _self.left : left // ignore: cast_nullable_to_non_nullable
+as double,currency: null == currency ? _self.currency : currency // ignore: cast_nullable_to_non_nullable
+as String,
   ));
 }
 
@@ -3728,7 +3878,7 @@ as String,
 
 class MachineUpdate_WorkersChanged extends MachineUpdate {
   const MachineUpdate_WorkersChanged({required this.chatId}): super._();
-
+  
 
  final  PlatformInt64 chatId;
 
@@ -3990,6 +4140,820 @@ as String,
 }
 
 /// @nodoc
+mixin _$ModelRuleScope {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ModelRuleScope);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'ModelRuleScope()';
+}
+
+
+}
+
+/// @nodoc
+class $ModelRuleScopeCopyWith<$Res>  {
+$ModelRuleScopeCopyWith(ModelRuleScope _, $Res Function(ModelRuleScope) __);
+}
+
+
+/// Adds pattern-matching-related methods to [ModelRuleScope].
+extension ModelRuleScopePatterns on ModelRuleScope {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( ModelRuleScope_All value)?  all,TResult Function( ModelRuleScope_Provider value)?  provider,TResult Function( ModelRuleScope_Model value)?  model,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case ModelRuleScope_All() when all != null:
+return all(_that);case ModelRuleScope_Provider() when provider != null:
+return provider(_that);case ModelRuleScope_Model() when model != null:
+return model(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( ModelRuleScope_All value)  all,required TResult Function( ModelRuleScope_Provider value)  provider,required TResult Function( ModelRuleScope_Model value)  model,}){
+final _that = this;
+switch (_that) {
+case ModelRuleScope_All():
+return all(_that);case ModelRuleScope_Provider():
+return provider(_that);case ModelRuleScope_Model():
+return model(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( ModelRuleScope_All value)?  all,TResult? Function( ModelRuleScope_Provider value)?  provider,TResult? Function( ModelRuleScope_Model value)?  model,}){
+final _that = this;
+switch (_that) {
+case ModelRuleScope_All() when all != null:
+return all(_that);case ModelRuleScope_Provider() when provider != null:
+return provider(_that);case ModelRuleScope_Model() when model != null:
+return model(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  all,TResult Function( String id)?  provider,TResult Function( String id)?  model,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case ModelRuleScope_All() when all != null:
+return all();case ModelRuleScope_Provider() when provider != null:
+return provider(_that.id);case ModelRuleScope_Model() when model != null:
+return model(_that.id);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  all,required TResult Function( String id)  provider,required TResult Function( String id)  model,}) {final _that = this;
+switch (_that) {
+case ModelRuleScope_All():
+return all();case ModelRuleScope_Provider():
+return provider(_that.id);case ModelRuleScope_Model():
+return model(_that.id);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  all,TResult? Function( String id)?  provider,TResult? Function( String id)?  model,}) {final _that = this;
+switch (_that) {
+case ModelRuleScope_All() when all != null:
+return all();case ModelRuleScope_Provider() when provider != null:
+return provider(_that.id);case ModelRuleScope_Model() when model != null:
+return model(_that.id);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class ModelRuleScope_All extends ModelRuleScope {
+  const ModelRuleScope_All(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ModelRuleScope_All);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'ModelRuleScope.all()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class ModelRuleScope_Provider extends ModelRuleScope {
+  const ModelRuleScope_Provider({required this.id}): super._();
+  
+
+ final  String id;
+
+/// Create a copy of ModelRuleScope
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$ModelRuleScope_ProviderCopyWith<ModelRuleScope_Provider> get copyWith => _$ModelRuleScope_ProviderCopyWithImpl<ModelRuleScope_Provider>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ModelRuleScope_Provider&&(identical(other.id, id) || other.id == id));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,id);
+
+@override
+String toString() {
+  return 'ModelRuleScope.provider(id: $id)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $ModelRuleScope_ProviderCopyWith<$Res> implements $ModelRuleScopeCopyWith<$Res> {
+  factory $ModelRuleScope_ProviderCopyWith(ModelRuleScope_Provider value, $Res Function(ModelRuleScope_Provider) _then) = _$ModelRuleScope_ProviderCopyWithImpl;
+@useResult
+$Res call({
+ String id
+});
+
+
+
+
+}
+/// @nodoc
+class _$ModelRuleScope_ProviderCopyWithImpl<$Res>
+    implements $ModelRuleScope_ProviderCopyWith<$Res> {
+  _$ModelRuleScope_ProviderCopyWithImpl(this._self, this._then);
+
+  final ModelRuleScope_Provider _self;
+  final $Res Function(ModelRuleScope_Provider) _then;
+
+/// Create a copy of ModelRuleScope
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? id = null,}) {
+  return _then(ModelRuleScope_Provider(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class ModelRuleScope_Model extends ModelRuleScope {
+  const ModelRuleScope_Model({required this.id}): super._();
+  
+
+ final  String id;
+
+/// Create a copy of ModelRuleScope
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$ModelRuleScope_ModelCopyWith<ModelRuleScope_Model> get copyWith => _$ModelRuleScope_ModelCopyWithImpl<ModelRuleScope_Model>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is ModelRuleScope_Model&&(identical(other.id, id) || other.id == id));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,id);
+
+@override
+String toString() {
+  return 'ModelRuleScope.model(id: $id)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $ModelRuleScope_ModelCopyWith<$Res> implements $ModelRuleScopeCopyWith<$Res> {
+  factory $ModelRuleScope_ModelCopyWith(ModelRuleScope_Model value, $Res Function(ModelRuleScope_Model) _then) = _$ModelRuleScope_ModelCopyWithImpl;
+@useResult
+$Res call({
+ String id
+});
+
+
+
+
+}
+/// @nodoc
+class _$ModelRuleScope_ModelCopyWithImpl<$Res>
+    implements $ModelRuleScope_ModelCopyWith<$Res> {
+  _$ModelRuleScope_ModelCopyWithImpl(this._self, this._then);
+
+  final ModelRuleScope_Model _self;
+  final $Res Function(ModelRuleScope_Model) _then;
+
+/// Create a copy of ModelRuleScope
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? id = null,}) {
+  return _then(ModelRuleScope_Model(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$PhoneBlockContent {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneBlockContent()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneBlockContentCopyWith<$Res>  {
+$PhoneBlockContentCopyWith(PhoneBlockContent _, $Res Function(PhoneBlockContent) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneBlockContent].
+extension PhoneBlockContentPatterns on PhoneBlockContent {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneBlockContent_Own value)?  own,TResult Function( PhoneBlockContent_Text value)?  text,TResult Function( PhoneBlockContent_Linked value)?  linked,TResult Function( PhoneBlockContent_Copy value)?  copy,TResult Function( PhoneBlockContent_Inherited value)?  inherited,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own() when own != null:
+return own(_that);case PhoneBlockContent_Text() when text != null:
+return text(_that);case PhoneBlockContent_Linked() when linked != null:
+return linked(_that);case PhoneBlockContent_Copy() when copy != null:
+return copy(_that);case PhoneBlockContent_Inherited() when inherited != null:
+return inherited(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneBlockContent_Own value)  own,required TResult Function( PhoneBlockContent_Text value)  text,required TResult Function( PhoneBlockContent_Linked value)  linked,required TResult Function( PhoneBlockContent_Copy value)  copy,required TResult Function( PhoneBlockContent_Inherited value)  inherited,}){
+final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own():
+return own(_that);case PhoneBlockContent_Text():
+return text(_that);case PhoneBlockContent_Linked():
+return linked(_that);case PhoneBlockContent_Copy():
+return copy(_that);case PhoneBlockContent_Inherited():
+return inherited(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneBlockContent_Own value)?  own,TResult? Function( PhoneBlockContent_Text value)?  text,TResult? Function( PhoneBlockContent_Linked value)?  linked,TResult? Function( PhoneBlockContent_Copy value)?  copy,TResult? Function( PhoneBlockContent_Inherited value)?  inherited,}){
+final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own() when own != null:
+return own(_that);case PhoneBlockContent_Text() when text != null:
+return text(_that);case PhoneBlockContent_Linked() when linked != null:
+return linked(_that);case PhoneBlockContent_Copy() when copy != null:
+return copy(_that);case PhoneBlockContent_Inherited() when inherited != null:
+return inherited(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  own,TResult Function( String name,  String body,  String? from)?  text,TResult Function( String promptId)?  linked,TResult Function( String promptId,  String body,  String? from)?  copy,TResult Function( String promptId,  PhonePromptPart assignedPart)?  inherited,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own() when own != null:
+return own();case PhoneBlockContent_Text() when text != null:
+return text(_that.name,_that.body,_that.from);case PhoneBlockContent_Linked() when linked != null:
+return linked(_that.promptId);case PhoneBlockContent_Copy() when copy != null:
+return copy(_that.promptId,_that.body,_that.from);case PhoneBlockContent_Inherited() when inherited != null:
+return inherited(_that.promptId,_that.assignedPart);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  own,required TResult Function( String name,  String body,  String? from)  text,required TResult Function( String promptId)  linked,required TResult Function( String promptId,  String body,  String? from)  copy,required TResult Function( String promptId,  PhonePromptPart assignedPart)  inherited,}) {final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own():
+return own();case PhoneBlockContent_Text():
+return text(_that.name,_that.body,_that.from);case PhoneBlockContent_Linked():
+return linked(_that.promptId);case PhoneBlockContent_Copy():
+return copy(_that.promptId,_that.body,_that.from);case PhoneBlockContent_Inherited():
+return inherited(_that.promptId,_that.assignedPart);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  own,TResult? Function( String name,  String body,  String? from)?  text,TResult? Function( String promptId)?  linked,TResult? Function( String promptId,  String body,  String? from)?  copy,TResult? Function( String promptId,  PhonePromptPart assignedPart)?  inherited,}) {final _that = this;
+switch (_that) {
+case PhoneBlockContent_Own() when own != null:
+return own();case PhoneBlockContent_Text() when text != null:
+return text(_that.name,_that.body,_that.from);case PhoneBlockContent_Linked() when linked != null:
+return linked(_that.promptId);case PhoneBlockContent_Copy() when copy != null:
+return copy(_that.promptId,_that.body,_that.from);case PhoneBlockContent_Inherited() when inherited != null:
+return inherited(_that.promptId,_that.assignedPart);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneBlockContent_Own extends PhoneBlockContent {
+  const PhoneBlockContent_Own(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent_Own);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneBlockContent.own()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class PhoneBlockContent_Text extends PhoneBlockContent {
+  const PhoneBlockContent_Text({required this.name, required this.body, this.from}): super._();
+  
+
+ final  String name;
+ final  String body;
+ final  String? from;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneBlockContent_TextCopyWith<PhoneBlockContent_Text> get copyWith => _$PhoneBlockContent_TextCopyWithImpl<PhoneBlockContent_Text>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent_Text&&(identical(other.name, name) || other.name == name)&&(identical(other.body, body) || other.body == body)&&(identical(other.from, from) || other.from == from));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,name,body,from);
+
+@override
+String toString() {
+  return 'PhoneBlockContent.text(name: $name, body: $body, from: $from)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneBlockContent_TextCopyWith<$Res> implements $PhoneBlockContentCopyWith<$Res> {
+  factory $PhoneBlockContent_TextCopyWith(PhoneBlockContent_Text value, $Res Function(PhoneBlockContent_Text) _then) = _$PhoneBlockContent_TextCopyWithImpl;
+@useResult
+$Res call({
+ String name, String body, String? from
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneBlockContent_TextCopyWithImpl<$Res>
+    implements $PhoneBlockContent_TextCopyWith<$Res> {
+  _$PhoneBlockContent_TextCopyWithImpl(this._self, this._then);
+
+  final PhoneBlockContent_Text _self;
+  final $Res Function(PhoneBlockContent_Text) _then;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? name = null,Object? body = null,Object? from = freezed,}) {
+  return _then(PhoneBlockContent_Text(
+name: null == name ? _self.name : name // ignore: cast_nullable_to_non_nullable
+as String,body: null == body ? _self.body : body // ignore: cast_nullable_to_non_nullable
+as String,from: freezed == from ? _self.from : from // ignore: cast_nullable_to_non_nullable
+as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneBlockContent_Linked extends PhoneBlockContent {
+  const PhoneBlockContent_Linked({required this.promptId}): super._();
+  
+
+ final  String promptId;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneBlockContent_LinkedCopyWith<PhoneBlockContent_Linked> get copyWith => _$PhoneBlockContent_LinkedCopyWithImpl<PhoneBlockContent_Linked>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent_Linked&&(identical(other.promptId, promptId) || other.promptId == promptId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,promptId);
+
+@override
+String toString() {
+  return 'PhoneBlockContent.linked(promptId: $promptId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneBlockContent_LinkedCopyWith<$Res> implements $PhoneBlockContentCopyWith<$Res> {
+  factory $PhoneBlockContent_LinkedCopyWith(PhoneBlockContent_Linked value, $Res Function(PhoneBlockContent_Linked) _then) = _$PhoneBlockContent_LinkedCopyWithImpl;
+@useResult
+$Res call({
+ String promptId
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneBlockContent_LinkedCopyWithImpl<$Res>
+    implements $PhoneBlockContent_LinkedCopyWith<$Res> {
+  _$PhoneBlockContent_LinkedCopyWithImpl(this._self, this._then);
+
+  final PhoneBlockContent_Linked _self;
+  final $Res Function(PhoneBlockContent_Linked) _then;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? promptId = null,}) {
+  return _then(PhoneBlockContent_Linked(
+promptId: null == promptId ? _self.promptId : promptId // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneBlockContent_Copy extends PhoneBlockContent {
+  const PhoneBlockContent_Copy({required this.promptId, required this.body, this.from}): super._();
+  
+
+ final  String promptId;
+ final  String body;
+ final  String? from;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneBlockContent_CopyCopyWith<PhoneBlockContent_Copy> get copyWith => _$PhoneBlockContent_CopyCopyWithImpl<PhoneBlockContent_Copy>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent_Copy&&(identical(other.promptId, promptId) || other.promptId == promptId)&&(identical(other.body, body) || other.body == body)&&(identical(other.from, from) || other.from == from));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,promptId,body,from);
+
+@override
+String toString() {
+  return 'PhoneBlockContent.copy(promptId: $promptId, body: $body, from: $from)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneBlockContent_CopyCopyWith<$Res> implements $PhoneBlockContentCopyWith<$Res> {
+  factory $PhoneBlockContent_CopyCopyWith(PhoneBlockContent_Copy value, $Res Function(PhoneBlockContent_Copy) _then) = _$PhoneBlockContent_CopyCopyWithImpl;
+@useResult
+$Res call({
+ String promptId, String body, String? from
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneBlockContent_CopyCopyWithImpl<$Res>
+    implements $PhoneBlockContent_CopyCopyWith<$Res> {
+  _$PhoneBlockContent_CopyCopyWithImpl(this._self, this._then);
+
+  final PhoneBlockContent_Copy _self;
+  final $Res Function(PhoneBlockContent_Copy) _then;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? promptId = null,Object? body = null,Object? from = freezed,}) {
+  return _then(PhoneBlockContent_Copy(
+promptId: null == promptId ? _self.promptId : promptId // ignore: cast_nullable_to_non_nullable
+as String,body: null == body ? _self.body : body // ignore: cast_nullable_to_non_nullable
+as String,from: freezed == from ? _self.from : from // ignore: cast_nullable_to_non_nullable
+as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneBlockContent_Inherited extends PhoneBlockContent {
+  const PhoneBlockContent_Inherited({required this.promptId, required this.assignedPart}): super._();
+  
+
+ final  String promptId;
+ final  PhonePromptPart assignedPart;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneBlockContent_InheritedCopyWith<PhoneBlockContent_Inherited> get copyWith => _$PhoneBlockContent_InheritedCopyWithImpl<PhoneBlockContent_Inherited>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBlockContent_Inherited&&(identical(other.promptId, promptId) || other.promptId == promptId)&&(identical(other.assignedPart, assignedPart) || other.assignedPart == assignedPart));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,promptId,assignedPart);
+
+@override
+String toString() {
+  return 'PhoneBlockContent.inherited(promptId: $promptId, assignedPart: $assignedPart)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneBlockContent_InheritedCopyWith<$Res> implements $PhoneBlockContentCopyWith<$Res> {
+  factory $PhoneBlockContent_InheritedCopyWith(PhoneBlockContent_Inherited value, $Res Function(PhoneBlockContent_Inherited) _then) = _$PhoneBlockContent_InheritedCopyWithImpl;
+@useResult
+$Res call({
+ String promptId, PhonePromptPart assignedPart
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneBlockContent_InheritedCopyWithImpl<$Res>
+    implements $PhoneBlockContent_InheritedCopyWith<$Res> {
+  _$PhoneBlockContent_InheritedCopyWithImpl(this._self, this._then);
+
+  final PhoneBlockContent_Inherited _self;
+  final $Res Function(PhoneBlockContent_Inherited) _then;
+
+/// Create a copy of PhoneBlockContent
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? promptId = null,Object? assignedPart = null,}) {
+  return _then(PhoneBlockContent_Inherited(
+promptId: null == promptId ? _self.promptId : promptId // ignore: cast_nullable_to_non_nullable
+as String,assignedPart: null == assignedPart ? _self.assignedPart : assignedPart // ignore: cast_nullable_to_non_nullable
+as PhonePromptPart,
+  ));
+}
+
+
+}
+
+/// @nodoc
 mixin _$PhoneBrowserUpdate {
 
 
@@ -4033,13 +4997,14 @@ extension PhoneBrowserUpdatePatterns on PhoneBrowserUpdate {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneBrowserUpdate_View value)?  view,TResult Function( PhoneBrowserUpdate_Frame value)?  frame,TResult Function( PhoneBrowserUpdate_Audio value)?  audio,TResult Function( PhoneBrowserUpdate_Gap value)?  gap,TResult Function( PhoneBrowserUpdate_Error value)?  error,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneBrowserUpdate_View value)?  view,TResult Function( PhoneBrowserUpdate_Frame value)?  frame,TResult Function( PhoneBrowserUpdate_Audio value)?  audio,TResult Function( PhoneBrowserUpdate_Live value)?  live,TResult Function( PhoneBrowserUpdate_Gap value)?  gap,TResult Function( PhoneBrowserUpdate_Error value)?  error,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View() when view != null:
 return view(_that);case PhoneBrowserUpdate_Frame() when frame != null:
 return frame(_that);case PhoneBrowserUpdate_Audio() when audio != null:
-return audio(_that);case PhoneBrowserUpdate_Gap() when gap != null:
+return audio(_that);case PhoneBrowserUpdate_Live() when live != null:
+return live(_that);case PhoneBrowserUpdate_Gap() when gap != null:
 return gap(_that);case PhoneBrowserUpdate_Error() when error != null:
 return error(_that);case _:
   return orElse();
@@ -4059,13 +5024,14 @@ return error(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneBrowserUpdate_View value)  view,required TResult Function( PhoneBrowserUpdate_Frame value)  frame,required TResult Function( PhoneBrowserUpdate_Audio value)  audio,required TResult Function( PhoneBrowserUpdate_Gap value)  gap,required TResult Function( PhoneBrowserUpdate_Error value)  error,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneBrowserUpdate_View value)  view,required TResult Function( PhoneBrowserUpdate_Frame value)  frame,required TResult Function( PhoneBrowserUpdate_Audio value)  audio,required TResult Function( PhoneBrowserUpdate_Live value)  live,required TResult Function( PhoneBrowserUpdate_Gap value)  gap,required TResult Function( PhoneBrowserUpdate_Error value)  error,}){
 final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View():
 return view(_that);case PhoneBrowserUpdate_Frame():
 return frame(_that);case PhoneBrowserUpdate_Audio():
-return audio(_that);case PhoneBrowserUpdate_Gap():
+return audio(_that);case PhoneBrowserUpdate_Live():
+return live(_that);case PhoneBrowserUpdate_Gap():
 return gap(_that);case PhoneBrowserUpdate_Error():
 return error(_that);}
 }
@@ -4081,13 +5047,14 @@ return error(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneBrowserUpdate_View value)?  view,TResult? Function( PhoneBrowserUpdate_Frame value)?  frame,TResult? Function( PhoneBrowserUpdate_Audio value)?  audio,TResult? Function( PhoneBrowserUpdate_Gap value)?  gap,TResult? Function( PhoneBrowserUpdate_Error value)?  error,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneBrowserUpdate_View value)?  view,TResult? Function( PhoneBrowserUpdate_Frame value)?  frame,TResult? Function( PhoneBrowserUpdate_Audio value)?  audio,TResult? Function( PhoneBrowserUpdate_Live value)?  live,TResult? Function( PhoneBrowserUpdate_Gap value)?  gap,TResult? Function( PhoneBrowserUpdate_Error value)?  error,}){
 final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View() when view != null:
 return view(_that);case PhoneBrowserUpdate_Frame() when frame != null:
 return frame(_that);case PhoneBrowserUpdate_Audio() when audio != null:
-return audio(_that);case PhoneBrowserUpdate_Gap() when gap != null:
+return audio(_that);case PhoneBrowserUpdate_Live() when live != null:
+return live(_that);case PhoneBrowserUpdate_Gap() when gap != null:
 return gap(_that);case PhoneBrowserUpdate_Error() when error != null:
 return error(_that);case _:
   return null;
@@ -4106,12 +5073,13 @@ return error(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PhoneBrowserView view)?  view,TResult Function( String data,  int width,  int height)?  frame,TResult Function( String data,  int sampleRate,  int channels)?  audio,TResult Function()?  gap,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PhoneBrowserView view)?  view,TResult Function( int tab,  String data,  int width,  int height,  bool replayed)?  frame,TResult Function( String data,  int sampleRate,  int channels)?  audio,TResult Function( int width,  int height,  int above,  int below,  String decoder,  bool hardware)?  live,TResult Function()?  gap,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View() when view != null:
 return view(_that.view);case PhoneBrowserUpdate_Frame() when frame != null:
-return frame(_that.data,_that.width,_that.height);case PhoneBrowserUpdate_Audio() when audio != null:
-return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Gap() when gap != null:
+return frame(_that.tab,_that.data,_that.width,_that.height,_that.replayed);case PhoneBrowserUpdate_Audio() when audio != null:
+return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Live() when live != null:
+return live(_that.width,_that.height,_that.above,_that.below,_that.decoder,_that.hardware);case PhoneBrowserUpdate_Gap() when gap != null:
 return gap();case PhoneBrowserUpdate_Error() when error != null:
 return error(_that.message);case _:
   return orElse();
@@ -4131,12 +5099,13 @@ return error(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PhoneBrowserView view)  view,required TResult Function( String data,  int width,  int height)  frame,required TResult Function( String data,  int sampleRate,  int channels)  audio,required TResult Function()  gap,required TResult Function( String message)  error,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PhoneBrowserView view)  view,required TResult Function( int tab,  String data,  int width,  int height,  bool replayed)  frame,required TResult Function( String data,  int sampleRate,  int channels)  audio,required TResult Function( int width,  int height,  int above,  int below,  String decoder,  bool hardware)  live,required TResult Function()  gap,required TResult Function( String message)  error,}) {final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View():
 return view(_that.view);case PhoneBrowserUpdate_Frame():
-return frame(_that.data,_that.width,_that.height);case PhoneBrowserUpdate_Audio():
-return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Gap():
+return frame(_that.tab,_that.data,_that.width,_that.height,_that.replayed);case PhoneBrowserUpdate_Audio():
+return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Live():
+return live(_that.width,_that.height,_that.above,_that.below,_that.decoder,_that.hardware);case PhoneBrowserUpdate_Gap():
 return gap();case PhoneBrowserUpdate_Error():
 return error(_that.message);}
 }
@@ -4152,12 +5121,13 @@ return error(_that.message);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PhoneBrowserView view)?  view,TResult? Function( String data,  int width,  int height)?  frame,TResult? Function( String data,  int sampleRate,  int channels)?  audio,TResult? Function()?  gap,TResult? Function( String message)?  error,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PhoneBrowserView view)?  view,TResult? Function( int tab,  String data,  int width,  int height,  bool replayed)?  frame,TResult? Function( String data,  int sampleRate,  int channels)?  audio,TResult? Function( int width,  int height,  int above,  int below,  String decoder,  bool hardware)?  live,TResult? Function()?  gap,TResult? Function( String message)?  error,}) {final _that = this;
 switch (_that) {
 case PhoneBrowserUpdate_View() when view != null:
 return view(_that.view);case PhoneBrowserUpdate_Frame() when frame != null:
-return frame(_that.data,_that.width,_that.height);case PhoneBrowserUpdate_Audio() when audio != null:
-return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Gap() when gap != null:
+return frame(_that.tab,_that.data,_that.width,_that.height,_that.replayed);case PhoneBrowserUpdate_Audio() when audio != null:
+return audio(_that.data,_that.sampleRate,_that.channels);case PhoneBrowserUpdate_Live() when live != null:
+return live(_that.width,_that.height,_that.above,_that.below,_that.decoder,_that.hardware);case PhoneBrowserUpdate_Gap() when gap != null:
 return gap();case PhoneBrowserUpdate_Error() when error != null:
 return error(_that.message);case _:
   return null;
@@ -4237,12 +5207,14 @@ as PhoneBrowserView,
 
 
 class PhoneBrowserUpdate_Frame extends PhoneBrowserUpdate {
-  const PhoneBrowserUpdate_Frame({required this.data, required this.width, required this.height}): super._();
+  const PhoneBrowserUpdate_Frame({required this.tab, required this.data, required this.width, required this.height, required this.replayed}): super._();
   
 
+ final  int tab;
  final  String data;
  final  int width;
  final  int height;
+ final  bool replayed;
 
 /// Create a copy of PhoneBrowserUpdate
 /// with the given fields replaced by the non-null parameter values.
@@ -4254,16 +5226,16 @@ $PhoneBrowserUpdate_FrameCopyWith<PhoneBrowserUpdate_Frame> get copyWith => _$Ph
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBrowserUpdate_Frame&&(identical(other.data, data) || other.data == data)&&(identical(other.width, width) || other.width == width)&&(identical(other.height, height) || other.height == height));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBrowserUpdate_Frame&&(identical(other.tab, tab) || other.tab == tab)&&(identical(other.data, data) || other.data == data)&&(identical(other.width, width) || other.width == width)&&(identical(other.height, height) || other.height == height)&&(identical(other.replayed, replayed) || other.replayed == replayed));
 }
 
 
 @override
-int get hashCode => Object.hash(runtimeType,data,width,height);
+int get hashCode => Object.hash(runtimeType,tab,data,width,height,replayed);
 
 @override
 String toString() {
-  return 'PhoneBrowserUpdate.frame(data: $data, width: $width, height: $height)';
+  return 'PhoneBrowserUpdate.frame(tab: $tab, data: $data, width: $width, height: $height, replayed: $replayed)';
 }
 
 
@@ -4274,7 +5246,7 @@ abstract mixin class $PhoneBrowserUpdate_FrameCopyWith<$Res> implements $PhoneBr
   factory $PhoneBrowserUpdate_FrameCopyWith(PhoneBrowserUpdate_Frame value, $Res Function(PhoneBrowserUpdate_Frame) _then) = _$PhoneBrowserUpdate_FrameCopyWithImpl;
 @useResult
 $Res call({
- String data, int width, int height
+ int tab, String data, int width, int height, bool replayed
 });
 
 
@@ -4291,12 +5263,14 @@ class _$PhoneBrowserUpdate_FrameCopyWithImpl<$Res>
 
 /// Create a copy of PhoneBrowserUpdate
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') $Res call({Object? data = null,Object? width = null,Object? height = null,}) {
+@pragma('vm:prefer-inline') $Res call({Object? tab = null,Object? data = null,Object? width = null,Object? height = null,Object? replayed = null,}) {
   return _then(PhoneBrowserUpdate_Frame(
-data: null == data ? _self.data : data // ignore: cast_nullable_to_non_nullable
+tab: null == tab ? _self.tab : tab // ignore: cast_nullable_to_non_nullable
+as int,data: null == data ? _self.data : data // ignore: cast_nullable_to_non_nullable
 as String,width: null == width ? _self.width : width // ignore: cast_nullable_to_non_nullable
 as int,height: null == height ? _self.height : height // ignore: cast_nullable_to_non_nullable
-as int,
+as int,replayed: null == replayed ? _self.replayed : replayed // ignore: cast_nullable_to_non_nullable
+as bool,
   ));
 }
 
@@ -4367,6 +5341,83 @@ data: null == data ? _self.data : data // ignore: cast_nullable_to_non_nullable
 as String,sampleRate: null == sampleRate ? _self.sampleRate : sampleRate // ignore: cast_nullable_to_non_nullable
 as int,channels: null == channels ? _self.channels : channels // ignore: cast_nullable_to_non_nullable
 as int,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneBrowserUpdate_Live extends PhoneBrowserUpdate {
+  const PhoneBrowserUpdate_Live({required this.width, required this.height, required this.above, required this.below, required this.decoder, required this.hardware}): super._();
+  
+
+ final  int width;
+ final  int height;
+ final  int above;
+ final  int below;
+/// "mediacodec", "videotoolbox", "openh264" and such.
+ final  String decoder;
+ final  bool hardware;
+
+/// Create a copy of PhoneBrowserUpdate
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneBrowserUpdate_LiveCopyWith<PhoneBrowserUpdate_Live> get copyWith => _$PhoneBrowserUpdate_LiveCopyWithImpl<PhoneBrowserUpdate_Live>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneBrowserUpdate_Live&&(identical(other.width, width) || other.width == width)&&(identical(other.height, height) || other.height == height)&&(identical(other.above, above) || other.above == above)&&(identical(other.below, below) || other.below == below)&&(identical(other.decoder, decoder) || other.decoder == decoder)&&(identical(other.hardware, hardware) || other.hardware == hardware));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,width,height,above,below,decoder,hardware);
+
+@override
+String toString() {
+  return 'PhoneBrowserUpdate.live(width: $width, height: $height, above: $above, below: $below, decoder: $decoder, hardware: $hardware)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneBrowserUpdate_LiveCopyWith<$Res> implements $PhoneBrowserUpdateCopyWith<$Res> {
+  factory $PhoneBrowserUpdate_LiveCopyWith(PhoneBrowserUpdate_Live value, $Res Function(PhoneBrowserUpdate_Live) _then) = _$PhoneBrowserUpdate_LiveCopyWithImpl;
+@useResult
+$Res call({
+ int width, int height, int above, int below, String decoder, bool hardware
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneBrowserUpdate_LiveCopyWithImpl<$Res>
+    implements $PhoneBrowserUpdate_LiveCopyWith<$Res> {
+  _$PhoneBrowserUpdate_LiveCopyWithImpl(this._self, this._then);
+
+  final PhoneBrowserUpdate_Live _self;
+  final $Res Function(PhoneBrowserUpdate_Live) _then;
+
+/// Create a copy of PhoneBrowserUpdate
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? width = null,Object? height = null,Object? above = null,Object? below = null,Object? decoder = null,Object? hardware = null,}) {
+  return _then(PhoneBrowserUpdate_Live(
+width: null == width ? _self.width : width // ignore: cast_nullable_to_non_nullable
+as int,height: null == height ? _self.height : height // ignore: cast_nullable_to_non_nullable
+as int,above: null == above ? _self.above : above // ignore: cast_nullable_to_non_nullable
+as int,below: null == below ? _self.below : below // ignore: cast_nullable_to_non_nullable
+as int,decoder: null == decoder ? _self.decoder : decoder // ignore: cast_nullable_to_non_nullable
+as String,hardware: null == hardware ? _self.hardware : hardware // ignore: cast_nullable_to_non_nullable
+as bool,
   ));
 }
 
@@ -4470,6 +5521,1564 @@ as String,
 
 
 }
+
+/// @nodoc
+mixin _$PhoneDesktopAction {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneDesktopAction()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneDesktopActionCopyWith<$Res>  {
+$PhoneDesktopActionCopyWith(PhoneDesktopAction _, $Res Function(PhoneDesktopAction) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneDesktopAction].
+extension PhoneDesktopActionPatterns on PhoneDesktopAction {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneDesktopAction_Start value)?  start,TResult Function( PhoneDesktopAction_View value)?  view,TResult Function( PhoneDesktopAction_Take value)?  take,TResult Function( PhoneDesktopAction_Release value)?  release,TResult Function( PhoneDesktopAction_Frame value)?  frame,TResult Function( PhoneDesktopAction_Click value)?  click,TResult Function( PhoneDesktopAction_Type value)?  type,TResult Function( PhoneDesktopAction_Press value)?  press,TResult Function( PhoneDesktopAction_Stop value)?  stop,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start() when start != null:
+return start(_that);case PhoneDesktopAction_View() when view != null:
+return view(_that);case PhoneDesktopAction_Take() when take != null:
+return take(_that);case PhoneDesktopAction_Release() when release != null:
+return release(_that);case PhoneDesktopAction_Frame() when frame != null:
+return frame(_that);case PhoneDesktopAction_Click() when click != null:
+return click(_that);case PhoneDesktopAction_Type() when type != null:
+return type(_that);case PhoneDesktopAction_Press() when press != null:
+return press(_that);case PhoneDesktopAction_Stop() when stop != null:
+return stop(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneDesktopAction_Start value)  start,required TResult Function( PhoneDesktopAction_View value)  view,required TResult Function( PhoneDesktopAction_Take value)  take,required TResult Function( PhoneDesktopAction_Release value)  release,required TResult Function( PhoneDesktopAction_Frame value)  frame,required TResult Function( PhoneDesktopAction_Click value)  click,required TResult Function( PhoneDesktopAction_Type value)  type,required TResult Function( PhoneDesktopAction_Press value)  press,required TResult Function( PhoneDesktopAction_Stop value)  stop,}){
+final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start():
+return start(_that);case PhoneDesktopAction_View():
+return view(_that);case PhoneDesktopAction_Take():
+return take(_that);case PhoneDesktopAction_Release():
+return release(_that);case PhoneDesktopAction_Frame():
+return frame(_that);case PhoneDesktopAction_Click():
+return click(_that);case PhoneDesktopAction_Type():
+return type(_that);case PhoneDesktopAction_Press():
+return press(_that);case PhoneDesktopAction_Stop():
+return stop(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneDesktopAction_Start value)?  start,TResult? Function( PhoneDesktopAction_View value)?  view,TResult? Function( PhoneDesktopAction_Take value)?  take,TResult? Function( PhoneDesktopAction_Release value)?  release,TResult? Function( PhoneDesktopAction_Frame value)?  frame,TResult? Function( PhoneDesktopAction_Click value)?  click,TResult? Function( PhoneDesktopAction_Type value)?  type,TResult? Function( PhoneDesktopAction_Press value)?  press,TResult? Function( PhoneDesktopAction_Stop value)?  stop,}){
+final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start() when start != null:
+return start(_that);case PhoneDesktopAction_View() when view != null:
+return view(_that);case PhoneDesktopAction_Take() when take != null:
+return take(_that);case PhoneDesktopAction_Release() when release != null:
+return release(_that);case PhoneDesktopAction_Frame() when frame != null:
+return frame(_that);case PhoneDesktopAction_Click() when click != null:
+return click(_that);case PhoneDesktopAction_Type() when type != null:
+return type(_that);case PhoneDesktopAction_Press() when press != null:
+return press(_that);case PhoneDesktopAction_Stop() when stop != null:
+return stop(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  start,TResult Function()?  view,TResult Function( String sessionId)?  take,TResult Function( String sessionId,  String lease)?  release,TResult Function( String sessionId)?  frame,TResult Function( String sessionId,  String lease,  int x,  int y)?  click,TResult Function( String sessionId,  String lease,  String text)?  type,TResult Function( String sessionId,  String lease,  PhoneDesktopKey key)?  press,TResult Function( String sessionId)?  stop,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start() when start != null:
+return start();case PhoneDesktopAction_View() when view != null:
+return view();case PhoneDesktopAction_Take() when take != null:
+return take(_that.sessionId);case PhoneDesktopAction_Release() when release != null:
+return release(_that.sessionId,_that.lease);case PhoneDesktopAction_Frame() when frame != null:
+return frame(_that.sessionId);case PhoneDesktopAction_Click() when click != null:
+return click(_that.sessionId,_that.lease,_that.x,_that.y);case PhoneDesktopAction_Type() when type != null:
+return type(_that.sessionId,_that.lease,_that.text);case PhoneDesktopAction_Press() when press != null:
+return press(_that.sessionId,_that.lease,_that.key);case PhoneDesktopAction_Stop() when stop != null:
+return stop(_that.sessionId);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  start,required TResult Function()  view,required TResult Function( String sessionId)  take,required TResult Function( String sessionId,  String lease)  release,required TResult Function( String sessionId)  frame,required TResult Function( String sessionId,  String lease,  int x,  int y)  click,required TResult Function( String sessionId,  String lease,  String text)  type,required TResult Function( String sessionId,  String lease,  PhoneDesktopKey key)  press,required TResult Function( String sessionId)  stop,}) {final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start():
+return start();case PhoneDesktopAction_View():
+return view();case PhoneDesktopAction_Take():
+return take(_that.sessionId);case PhoneDesktopAction_Release():
+return release(_that.sessionId,_that.lease);case PhoneDesktopAction_Frame():
+return frame(_that.sessionId);case PhoneDesktopAction_Click():
+return click(_that.sessionId,_that.lease,_that.x,_that.y);case PhoneDesktopAction_Type():
+return type(_that.sessionId,_that.lease,_that.text);case PhoneDesktopAction_Press():
+return press(_that.sessionId,_that.lease,_that.key);case PhoneDesktopAction_Stop():
+return stop(_that.sessionId);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  start,TResult? Function()?  view,TResult? Function( String sessionId)?  take,TResult? Function( String sessionId,  String lease)?  release,TResult? Function( String sessionId)?  frame,TResult? Function( String sessionId,  String lease,  int x,  int y)?  click,TResult? Function( String sessionId,  String lease,  String text)?  type,TResult? Function( String sessionId,  String lease,  PhoneDesktopKey key)?  press,TResult? Function( String sessionId)?  stop,}) {final _that = this;
+switch (_that) {
+case PhoneDesktopAction_Start() when start != null:
+return start();case PhoneDesktopAction_View() when view != null:
+return view();case PhoneDesktopAction_Take() when take != null:
+return take(_that.sessionId);case PhoneDesktopAction_Release() when release != null:
+return release(_that.sessionId,_that.lease);case PhoneDesktopAction_Frame() when frame != null:
+return frame(_that.sessionId);case PhoneDesktopAction_Click() when click != null:
+return click(_that.sessionId,_that.lease,_that.x,_that.y);case PhoneDesktopAction_Type() when type != null:
+return type(_that.sessionId,_that.lease,_that.text);case PhoneDesktopAction_Press() when press != null:
+return press(_that.sessionId,_that.lease,_that.key);case PhoneDesktopAction_Stop() when stop != null:
+return stop(_that.sessionId);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Start extends PhoneDesktopAction {
+  const PhoneDesktopAction_Start(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Start);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.start()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class PhoneDesktopAction_View extends PhoneDesktopAction {
+  const PhoneDesktopAction_View(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_View);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.view()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Take extends PhoneDesktopAction {
+  const PhoneDesktopAction_Take({required this.sessionId}): super._();
+  
+
+ final  String sessionId;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_TakeCopyWith<PhoneDesktopAction_Take> get copyWith => _$PhoneDesktopAction_TakeCopyWithImpl<PhoneDesktopAction_Take>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Take&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.take(sessionId: $sessionId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_TakeCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_TakeCopyWith(PhoneDesktopAction_Take value, $Res Function(PhoneDesktopAction_Take) _then) = _$PhoneDesktopAction_TakeCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_TakeCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_TakeCopyWith<$Res> {
+  _$PhoneDesktopAction_TakeCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Take _self;
+  final $Res Function(PhoneDesktopAction_Take) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,}) {
+  return _then(PhoneDesktopAction_Take(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Release extends PhoneDesktopAction {
+  const PhoneDesktopAction_Release({required this.sessionId, required this.lease}): super._();
+  
+
+ final  String sessionId;
+ final  String lease;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_ReleaseCopyWith<PhoneDesktopAction_Release> get copyWith => _$PhoneDesktopAction_ReleaseCopyWithImpl<PhoneDesktopAction_Release>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Release&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId)&&(identical(other.lease, lease) || other.lease == lease));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId,lease);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.release(sessionId: $sessionId, lease: $lease)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_ReleaseCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_ReleaseCopyWith(PhoneDesktopAction_Release value, $Res Function(PhoneDesktopAction_Release) _then) = _$PhoneDesktopAction_ReleaseCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId, String lease
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_ReleaseCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_ReleaseCopyWith<$Res> {
+  _$PhoneDesktopAction_ReleaseCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Release _self;
+  final $Res Function(PhoneDesktopAction_Release) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,Object? lease = null,}) {
+  return _then(PhoneDesktopAction_Release(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,lease: null == lease ? _self.lease : lease // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Frame extends PhoneDesktopAction {
+  const PhoneDesktopAction_Frame({required this.sessionId}): super._();
+  
+
+ final  String sessionId;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_FrameCopyWith<PhoneDesktopAction_Frame> get copyWith => _$PhoneDesktopAction_FrameCopyWithImpl<PhoneDesktopAction_Frame>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Frame&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.frame(sessionId: $sessionId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_FrameCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_FrameCopyWith(PhoneDesktopAction_Frame value, $Res Function(PhoneDesktopAction_Frame) _then) = _$PhoneDesktopAction_FrameCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_FrameCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_FrameCopyWith<$Res> {
+  _$PhoneDesktopAction_FrameCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Frame _self;
+  final $Res Function(PhoneDesktopAction_Frame) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,}) {
+  return _then(PhoneDesktopAction_Frame(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Click extends PhoneDesktopAction {
+  const PhoneDesktopAction_Click({required this.sessionId, required this.lease, required this.x, required this.y}): super._();
+  
+
+ final  String sessionId;
+ final  String lease;
+ final  int x;
+ final  int y;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_ClickCopyWith<PhoneDesktopAction_Click> get copyWith => _$PhoneDesktopAction_ClickCopyWithImpl<PhoneDesktopAction_Click>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Click&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId)&&(identical(other.lease, lease) || other.lease == lease)&&(identical(other.x, x) || other.x == x)&&(identical(other.y, y) || other.y == y));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId,lease,x,y);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.click(sessionId: $sessionId, lease: $lease, x: $x, y: $y)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_ClickCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_ClickCopyWith(PhoneDesktopAction_Click value, $Res Function(PhoneDesktopAction_Click) _then) = _$PhoneDesktopAction_ClickCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId, String lease, int x, int y
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_ClickCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_ClickCopyWith<$Res> {
+  _$PhoneDesktopAction_ClickCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Click _self;
+  final $Res Function(PhoneDesktopAction_Click) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,Object? lease = null,Object? x = null,Object? y = null,}) {
+  return _then(PhoneDesktopAction_Click(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,lease: null == lease ? _self.lease : lease // ignore: cast_nullable_to_non_nullable
+as String,x: null == x ? _self.x : x // ignore: cast_nullable_to_non_nullable
+as int,y: null == y ? _self.y : y // ignore: cast_nullable_to_non_nullable
+as int,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Type extends PhoneDesktopAction {
+  const PhoneDesktopAction_Type({required this.sessionId, required this.lease, required this.text}): super._();
+  
+
+ final  String sessionId;
+ final  String lease;
+ final  String text;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_TypeCopyWith<PhoneDesktopAction_Type> get copyWith => _$PhoneDesktopAction_TypeCopyWithImpl<PhoneDesktopAction_Type>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Type&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId)&&(identical(other.lease, lease) || other.lease == lease)&&(identical(other.text, text) || other.text == text));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId,lease,text);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.type(sessionId: $sessionId, lease: $lease, text: $text)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_TypeCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_TypeCopyWith(PhoneDesktopAction_Type value, $Res Function(PhoneDesktopAction_Type) _then) = _$PhoneDesktopAction_TypeCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId, String lease, String text
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_TypeCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_TypeCopyWith<$Res> {
+  _$PhoneDesktopAction_TypeCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Type _self;
+  final $Res Function(PhoneDesktopAction_Type) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,Object? lease = null,Object? text = null,}) {
+  return _then(PhoneDesktopAction_Type(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,lease: null == lease ? _self.lease : lease // ignore: cast_nullable_to_non_nullable
+as String,text: null == text ? _self.text : text // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Press extends PhoneDesktopAction {
+  const PhoneDesktopAction_Press({required this.sessionId, required this.lease, required this.key}): super._();
+  
+
+ final  String sessionId;
+ final  String lease;
+ final  PhoneDesktopKey key;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_PressCopyWith<PhoneDesktopAction_Press> get copyWith => _$PhoneDesktopAction_PressCopyWithImpl<PhoneDesktopAction_Press>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Press&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId)&&(identical(other.lease, lease) || other.lease == lease)&&(identical(other.key, key) || other.key == key));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId,lease,key);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.press(sessionId: $sessionId, lease: $lease, key: $key)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_PressCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_PressCopyWith(PhoneDesktopAction_Press value, $Res Function(PhoneDesktopAction_Press) _then) = _$PhoneDesktopAction_PressCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId, String lease, PhoneDesktopKey key
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_PressCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_PressCopyWith<$Res> {
+  _$PhoneDesktopAction_PressCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Press _self;
+  final $Res Function(PhoneDesktopAction_Press) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,Object? lease = null,Object? key = null,}) {
+  return _then(PhoneDesktopAction_Press(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,lease: null == lease ? _self.lease : lease // ignore: cast_nullable_to_non_nullable
+as String,key: null == key ? _self.key : key // ignore: cast_nullable_to_non_nullable
+as PhoneDesktopKey,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneDesktopAction_Stop extends PhoneDesktopAction {
+  const PhoneDesktopAction_Stop({required this.sessionId}): super._();
+  
+
+ final  String sessionId;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneDesktopAction_StopCopyWith<PhoneDesktopAction_Stop> get copyWith => _$PhoneDesktopAction_StopCopyWithImpl<PhoneDesktopAction_Stop>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneDesktopAction_Stop&&(identical(other.sessionId, sessionId) || other.sessionId == sessionId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,sessionId);
+
+@override
+String toString() {
+  return 'PhoneDesktopAction.stop(sessionId: $sessionId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneDesktopAction_StopCopyWith<$Res> implements $PhoneDesktopActionCopyWith<$Res> {
+  factory $PhoneDesktopAction_StopCopyWith(PhoneDesktopAction_Stop value, $Res Function(PhoneDesktopAction_Stop) _then) = _$PhoneDesktopAction_StopCopyWithImpl;
+@useResult
+$Res call({
+ String sessionId
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneDesktopAction_StopCopyWithImpl<$Res>
+    implements $PhoneDesktopAction_StopCopyWith<$Res> {
+  _$PhoneDesktopAction_StopCopyWithImpl(this._self, this._then);
+
+  final PhoneDesktopAction_Stop _self;
+  final $Res Function(PhoneDesktopAction_Stop) _then;
+
+/// Create a copy of PhoneDesktopAction
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? sessionId = null,}) {
+  return _then(PhoneDesktopAction_Stop(
+sessionId: null == sessionId ? _self.sessionId : sessionId // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$PhoneJobOutputUpdate {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneJobOutputUpdate);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneJobOutputUpdate()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneJobOutputUpdateCopyWith<$Res>  {
+$PhoneJobOutputUpdateCopyWith(PhoneJobOutputUpdate _, $Res Function(PhoneJobOutputUpdate) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneJobOutputUpdate].
+extension PhoneJobOutputUpdatePatterns on PhoneJobOutputUpdate {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneJobOutputUpdate_Output value)?  output,TResult Function( PhoneJobOutputUpdate_Error value)?  error,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output() when output != null:
+return output(_that);case PhoneJobOutputUpdate_Error() when error != null:
+return error(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneJobOutputUpdate_Output value)  output,required TResult Function( PhoneJobOutputUpdate_Error value)  error,}){
+final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output():
+return output(_that);case PhoneJobOutputUpdate_Error():
+return error(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneJobOutputUpdate_Output value)?  output,TResult? Function( PhoneJobOutputUpdate_Error value)?  error,}){
+final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output() when output != null:
+return output(_that);case PhoneJobOutputUpdate_Error() when error != null:
+return error(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PlatformInt64 nextOffset,  bool running,  int? exitCode,  String text)?  output,TResult Function( String message)?  error,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output() when output != null:
+return output(_that.nextOffset,_that.running,_that.exitCode,_that.text);case PhoneJobOutputUpdate_Error() when error != null:
+return error(_that.message);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PlatformInt64 nextOffset,  bool running,  int? exitCode,  String text)  output,required TResult Function( String message)  error,}) {final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output():
+return output(_that.nextOffset,_that.running,_that.exitCode,_that.text);case PhoneJobOutputUpdate_Error():
+return error(_that.message);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PlatformInt64 nextOffset,  bool running,  int? exitCode,  String text)?  output,TResult? Function( String message)?  error,}) {final _that = this;
+switch (_that) {
+case PhoneJobOutputUpdate_Output() when output != null:
+return output(_that.nextOffset,_that.running,_that.exitCode,_that.text);case PhoneJobOutputUpdate_Error() when error != null:
+return error(_that.message);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneJobOutputUpdate_Output extends PhoneJobOutputUpdate {
+  const PhoneJobOutputUpdate_Output({required this.nextOffset, required this.running, this.exitCode, required this.text}): super._();
+  
+
+ final  PlatformInt64 nextOffset;
+ final  bool running;
+ final  int? exitCode;
+ final  String text;
+
+/// Create a copy of PhoneJobOutputUpdate
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneJobOutputUpdate_OutputCopyWith<PhoneJobOutputUpdate_Output> get copyWith => _$PhoneJobOutputUpdate_OutputCopyWithImpl<PhoneJobOutputUpdate_Output>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneJobOutputUpdate_Output&&(identical(other.nextOffset, nextOffset) || other.nextOffset == nextOffset)&&(identical(other.running, running) || other.running == running)&&(identical(other.exitCode, exitCode) || other.exitCode == exitCode)&&(identical(other.text, text) || other.text == text));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,nextOffset,running,exitCode,text);
+
+@override
+String toString() {
+  return 'PhoneJobOutputUpdate.output(nextOffset: $nextOffset, running: $running, exitCode: $exitCode, text: $text)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneJobOutputUpdate_OutputCopyWith<$Res> implements $PhoneJobOutputUpdateCopyWith<$Res> {
+  factory $PhoneJobOutputUpdate_OutputCopyWith(PhoneJobOutputUpdate_Output value, $Res Function(PhoneJobOutputUpdate_Output) _then) = _$PhoneJobOutputUpdate_OutputCopyWithImpl;
+@useResult
+$Res call({
+ PlatformInt64 nextOffset, bool running, int? exitCode, String text
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneJobOutputUpdate_OutputCopyWithImpl<$Res>
+    implements $PhoneJobOutputUpdate_OutputCopyWith<$Res> {
+  _$PhoneJobOutputUpdate_OutputCopyWithImpl(this._self, this._then);
+
+  final PhoneJobOutputUpdate_Output _self;
+  final $Res Function(PhoneJobOutputUpdate_Output) _then;
+
+/// Create a copy of PhoneJobOutputUpdate
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? nextOffset = null,Object? running = null,Object? exitCode = freezed,Object? text = null,}) {
+  return _then(PhoneJobOutputUpdate_Output(
+nextOffset: null == nextOffset ? _self.nextOffset : nextOffset // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,running: null == running ? _self.running : running // ignore: cast_nullable_to_non_nullable
+as bool,exitCode: freezed == exitCode ? _self.exitCode : exitCode // ignore: cast_nullable_to_non_nullable
+as int?,text: null == text ? _self.text : text // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneJobOutputUpdate_Error extends PhoneJobOutputUpdate {
+  const PhoneJobOutputUpdate_Error({required this.message}): super._();
+  
+
+ final  String message;
+
+/// Create a copy of PhoneJobOutputUpdate
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneJobOutputUpdate_ErrorCopyWith<PhoneJobOutputUpdate_Error> get copyWith => _$PhoneJobOutputUpdate_ErrorCopyWithImpl<PhoneJobOutputUpdate_Error>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneJobOutputUpdate_Error&&(identical(other.message, message) || other.message == message));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,message);
+
+@override
+String toString() {
+  return 'PhoneJobOutputUpdate.error(message: $message)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneJobOutputUpdate_ErrorCopyWith<$Res> implements $PhoneJobOutputUpdateCopyWith<$Res> {
+  factory $PhoneJobOutputUpdate_ErrorCopyWith(PhoneJobOutputUpdate_Error value, $Res Function(PhoneJobOutputUpdate_Error) _then) = _$PhoneJobOutputUpdate_ErrorCopyWithImpl;
+@useResult
+$Res call({
+ String message
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneJobOutputUpdate_ErrorCopyWithImpl<$Res>
+    implements $PhoneJobOutputUpdate_ErrorCopyWith<$Res> {
+  _$PhoneJobOutputUpdate_ErrorCopyWithImpl(this._self, this._then);
+
+  final PhoneJobOutputUpdate_Error _self;
+  final $Res Function(PhoneJobOutputUpdate_Error) _then;
+
+/// Create a copy of PhoneJobOutputUpdate
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? message = null,}) {
+  return _then(PhoneJobOutputUpdate_Error(
+message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$PhoneLibrarySave {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneLibrarySave);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneLibrarySave()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneLibrarySaveCopyWith<$Res>  {
+$PhoneLibrarySaveCopyWith(PhoneLibrarySave _, $Res Function(PhoneLibrarySave) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneLibrarySave].
+extension PhoneLibrarySavePatterns on PhoneLibrarySave {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneLibrarySave_Saved value)?  saved,TResult Function( PhoneLibrarySave_Changed value)?  changed,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved() when saved != null:
+return saved(_that);case PhoneLibrarySave_Changed() when changed != null:
+return changed(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneLibrarySave_Saved value)  saved,required TResult Function( PhoneLibrarySave_Changed value)  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved():
+return saved(_that);case PhoneLibrarySave_Changed():
+return changed(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneLibrarySave_Saved value)?  saved,TResult? Function( PhoneLibrarySave_Changed value)?  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved() when saved != null:
+return saved(_that);case PhoneLibrarySave_Changed() when changed != null:
+return changed(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PhonePromptLibrary library_)?  saved,TResult Function()?  changed,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved() when saved != null:
+return saved(_that.library_);case PhoneLibrarySave_Changed() when changed != null:
+return changed();case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PhonePromptLibrary library_)  saved,required TResult Function()  changed,}) {final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved():
+return saved(_that.library_);case PhoneLibrarySave_Changed():
+return changed();}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PhonePromptLibrary library_)?  saved,TResult? Function()?  changed,}) {final _that = this;
+switch (_that) {
+case PhoneLibrarySave_Saved() when saved != null:
+return saved(_that.library_);case PhoneLibrarySave_Changed() when changed != null:
+return changed();case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneLibrarySave_Saved extends PhoneLibrarySave {
+  const PhoneLibrarySave_Saved({required this.library_}): super._();
+  
+
+ final  PhonePromptLibrary library_;
+
+/// Create a copy of PhoneLibrarySave
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneLibrarySave_SavedCopyWith<PhoneLibrarySave_Saved> get copyWith => _$PhoneLibrarySave_SavedCopyWithImpl<PhoneLibrarySave_Saved>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneLibrarySave_Saved&&(identical(other.library_, library_) || other.library_ == library_));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,library_);
+
+@override
+String toString() {
+  return 'PhoneLibrarySave.saved(library_: $library_)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneLibrarySave_SavedCopyWith<$Res> implements $PhoneLibrarySaveCopyWith<$Res> {
+  factory $PhoneLibrarySave_SavedCopyWith(PhoneLibrarySave_Saved value, $Res Function(PhoneLibrarySave_Saved) _then) = _$PhoneLibrarySave_SavedCopyWithImpl;
+@useResult
+$Res call({
+ PhonePromptLibrary library_
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneLibrarySave_SavedCopyWithImpl<$Res>
+    implements $PhoneLibrarySave_SavedCopyWith<$Res> {
+  _$PhoneLibrarySave_SavedCopyWithImpl(this._self, this._then);
+
+  final PhoneLibrarySave_Saved _self;
+  final $Res Function(PhoneLibrarySave_Saved) _then;
+
+/// Create a copy of PhoneLibrarySave
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? library_ = null,}) {
+  return _then(PhoneLibrarySave_Saved(
+library_: null == library_ ? _self.library_ : library_ // ignore: cast_nullable_to_non_nullable
+as PhonePromptLibrary,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneLibrarySave_Changed extends PhoneLibrarySave {
+  const PhoneLibrarySave_Changed(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneLibrarySave_Changed);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneLibrarySave.changed()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+mixin _$PhoneModelRuleSave {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneModelRuleSave);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneModelRuleSave()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneModelRuleSaveCopyWith<$Res>  {
+$PhoneModelRuleSaveCopyWith(PhoneModelRuleSave _, $Res Function(PhoneModelRuleSave) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneModelRuleSave].
+extension PhoneModelRuleSavePatterns on PhoneModelRuleSave {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneModelRuleSave_Saved value)?  saved,TResult Function( PhoneModelRuleSave_Changed value)?  changed,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved() when saved != null:
+return saved(_that);case PhoneModelRuleSave_Changed() when changed != null:
+return changed(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneModelRuleSave_Saved value)  saved,required TResult Function( PhoneModelRuleSave_Changed value)  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved():
+return saved(_that);case PhoneModelRuleSave_Changed():
+return changed(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneModelRuleSave_Saved value)?  saved,TResult? Function( PhoneModelRuleSave_Changed value)?  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved() when saved != null:
+return saved(_that);case PhoneModelRuleSave_Changed() when changed != null:
+return changed(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PlatformInt64 revision)?  saved,TResult Function()?  changed,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved() when saved != null:
+return saved(_that.revision);case PhoneModelRuleSave_Changed() when changed != null:
+return changed();case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PlatformInt64 revision)  saved,required TResult Function()  changed,}) {final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved():
+return saved(_that.revision);case PhoneModelRuleSave_Changed():
+return changed();}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PlatformInt64 revision)?  saved,TResult? Function()?  changed,}) {final _that = this;
+switch (_that) {
+case PhoneModelRuleSave_Saved() when saved != null:
+return saved(_that.revision);case PhoneModelRuleSave_Changed() when changed != null:
+return changed();case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneModelRuleSave_Saved extends PhoneModelRuleSave {
+  const PhoneModelRuleSave_Saved({required this.revision}): super._();
+  
+
+ final  PlatformInt64 revision;
+
+/// Create a copy of PhoneModelRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneModelRuleSave_SavedCopyWith<PhoneModelRuleSave_Saved> get copyWith => _$PhoneModelRuleSave_SavedCopyWithImpl<PhoneModelRuleSave_Saved>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneModelRuleSave_Saved&&(identical(other.revision, revision) || other.revision == revision));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,revision);
+
+@override
+String toString() {
+  return 'PhoneModelRuleSave.saved(revision: $revision)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneModelRuleSave_SavedCopyWith<$Res> implements $PhoneModelRuleSaveCopyWith<$Res> {
+  factory $PhoneModelRuleSave_SavedCopyWith(PhoneModelRuleSave_Saved value, $Res Function(PhoneModelRuleSave_Saved) _then) = _$PhoneModelRuleSave_SavedCopyWithImpl;
+@useResult
+$Res call({
+ PlatformInt64 revision
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneModelRuleSave_SavedCopyWithImpl<$Res>
+    implements $PhoneModelRuleSave_SavedCopyWith<$Res> {
+  _$PhoneModelRuleSave_SavedCopyWithImpl(this._self, this._then);
+
+  final PhoneModelRuleSave_Saved _self;
+  final $Res Function(PhoneModelRuleSave_Saved) _then;
+
+/// Create a copy of PhoneModelRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? revision = null,}) {
+  return _then(PhoneModelRuleSave_Saved(
+revision: null == revision ? _self.revision : revision // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneModelRuleSave_Changed extends PhoneModelRuleSave {
+  const PhoneModelRuleSave_Changed(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneModelRuleSave_Changed);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneModelRuleSave.changed()';
+}
+
+
+}
+
+
+
 
 /// @nodoc
 mixin _$PhoneModelSelection {
@@ -4774,6 +7383,336 @@ as PlatformInt64,
 }
 
 /// @nodoc
+mixin _$PhoneRuleSave {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneRuleSave);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneRuleSave()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneRuleSaveCopyWith<$Res>  {
+$PhoneRuleSaveCopyWith(PhoneRuleSave _, $Res Function(PhoneRuleSave) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneRuleSave].
+extension PhoneRuleSavePatterns on PhoneRuleSave {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneRuleSave_Saved value)?  saved,TResult Function( PhoneRuleSave_Changed value)?  changed,TResult Function( PhoneRuleSave_Invalid value)?  invalid,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved() when saved != null:
+return saved(_that);case PhoneRuleSave_Changed() when changed != null:
+return changed(_that);case PhoneRuleSave_Invalid() when invalid != null:
+return invalid(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneRuleSave_Saved value)  saved,required TResult Function( PhoneRuleSave_Changed value)  changed,required TResult Function( PhoneRuleSave_Invalid value)  invalid,}){
+final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved():
+return saved(_that);case PhoneRuleSave_Changed():
+return changed(_that);case PhoneRuleSave_Invalid():
+return invalid(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneRuleSave_Saved value)?  saved,TResult? Function( PhoneRuleSave_Changed value)?  changed,TResult? Function( PhoneRuleSave_Invalid value)?  invalid,}){
+final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved() when saved != null:
+return saved(_that);case PhoneRuleSave_Changed() when changed != null:
+return changed(_that);case PhoneRuleSave_Invalid() when invalid != null:
+return invalid(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( ToolPolicySnapshot snapshot)?  saved,TResult Function()?  changed,TResult Function( String message)?  invalid,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved() when saved != null:
+return saved(_that.snapshot);case PhoneRuleSave_Changed() when changed != null:
+return changed();case PhoneRuleSave_Invalid() when invalid != null:
+return invalid(_that.message);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( ToolPolicySnapshot snapshot)  saved,required TResult Function()  changed,required TResult Function( String message)  invalid,}) {final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved():
+return saved(_that.snapshot);case PhoneRuleSave_Changed():
+return changed();case PhoneRuleSave_Invalid():
+return invalid(_that.message);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( ToolPolicySnapshot snapshot)?  saved,TResult? Function()?  changed,TResult? Function( String message)?  invalid,}) {final _that = this;
+switch (_that) {
+case PhoneRuleSave_Saved() when saved != null:
+return saved(_that.snapshot);case PhoneRuleSave_Changed() when changed != null:
+return changed();case PhoneRuleSave_Invalid() when invalid != null:
+return invalid(_that.message);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneRuleSave_Saved extends PhoneRuleSave {
+  const PhoneRuleSave_Saved({required this.snapshot}): super._();
+  
+
+ final  ToolPolicySnapshot snapshot;
+
+/// Create a copy of PhoneRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneRuleSave_SavedCopyWith<PhoneRuleSave_Saved> get copyWith => _$PhoneRuleSave_SavedCopyWithImpl<PhoneRuleSave_Saved>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneRuleSave_Saved&&(identical(other.snapshot, snapshot) || other.snapshot == snapshot));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,snapshot);
+
+@override
+String toString() {
+  return 'PhoneRuleSave.saved(snapshot: $snapshot)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneRuleSave_SavedCopyWith<$Res> implements $PhoneRuleSaveCopyWith<$Res> {
+  factory $PhoneRuleSave_SavedCopyWith(PhoneRuleSave_Saved value, $Res Function(PhoneRuleSave_Saved) _then) = _$PhoneRuleSave_SavedCopyWithImpl;
+@useResult
+$Res call({
+ ToolPolicySnapshot snapshot
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneRuleSave_SavedCopyWithImpl<$Res>
+    implements $PhoneRuleSave_SavedCopyWith<$Res> {
+  _$PhoneRuleSave_SavedCopyWithImpl(this._self, this._then);
+
+  final PhoneRuleSave_Saved _self;
+  final $Res Function(PhoneRuleSave_Saved) _then;
+
+/// Create a copy of PhoneRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? snapshot = null,}) {
+  return _then(PhoneRuleSave_Saved(
+snapshot: null == snapshot ? _self.snapshot : snapshot // ignore: cast_nullable_to_non_nullable
+as ToolPolicySnapshot,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneRuleSave_Changed extends PhoneRuleSave {
+  const PhoneRuleSave_Changed(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneRuleSave_Changed);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneRuleSave.changed()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class PhoneRuleSave_Invalid extends PhoneRuleSave {
+  const PhoneRuleSave_Invalid({required this.message}): super._();
+  
+
+ final  String message;
+
+/// Create a copy of PhoneRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneRuleSave_InvalidCopyWith<PhoneRuleSave_Invalid> get copyWith => _$PhoneRuleSave_InvalidCopyWithImpl<PhoneRuleSave_Invalid>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneRuleSave_Invalid&&(identical(other.message, message) || other.message == message));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,message);
+
+@override
+String toString() {
+  return 'PhoneRuleSave.invalid(message: $message)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneRuleSave_InvalidCopyWith<$Res> implements $PhoneRuleSaveCopyWith<$Res> {
+  factory $PhoneRuleSave_InvalidCopyWith(PhoneRuleSave_Invalid value, $Res Function(PhoneRuleSave_Invalid) _then) = _$PhoneRuleSave_InvalidCopyWithImpl;
+@useResult
+$Res call({
+ String message
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneRuleSave_InvalidCopyWithImpl<$Res>
+    implements $PhoneRuleSave_InvalidCopyWith<$Res> {
+  _$PhoneRuleSave_InvalidCopyWithImpl(this._self, this._then);
+
+  final PhoneRuleSave_Invalid _self;
+  final $Res Function(PhoneRuleSave_Invalid) _then;
+
+/// Create a copy of PhoneRuleSave
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? message = null,}) {
+  return _then(PhoneRuleSave_Invalid(
+message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
 mixin _$PhoneSkillListingScope {
 
 
@@ -5061,6 +8000,1323 @@ int get hashCode => runtimeType.hashCode;
 @override
 String toString() {
   return 'PhoneSkillListingScope.allProjects()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+mixin _$PhoneStackOwner {
+
+ String get id;
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneStackOwnerCopyWith<PhoneStackOwner> get copyWith => _$PhoneStackOwnerCopyWithImpl<PhoneStackOwner>(this as PhoneStackOwner, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackOwner&&(identical(other.id, id) || other.id == id));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,id);
+
+@override
+String toString() {
+  return 'PhoneStackOwner(id: $id)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneStackOwnerCopyWith<$Res>  {
+  factory $PhoneStackOwnerCopyWith(PhoneStackOwner value, $Res Function(PhoneStackOwner) _then) = _$PhoneStackOwnerCopyWithImpl;
+@useResult
+$Res call({
+ String id
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneStackOwnerCopyWithImpl<$Res>
+    implements $PhoneStackOwnerCopyWith<$Res> {
+  _$PhoneStackOwnerCopyWithImpl(this._self, this._then);
+
+  final PhoneStackOwner _self;
+  final $Res Function(PhoneStackOwner) _then;
+
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') @override $Res call({Object? id = null,}) {
+  return _then(_self.copyWith(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneStackOwner].
+extension PhoneStackOwnerPatterns on PhoneStackOwner {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneStackOwner_Agent value)?  agent,TResult Function( PhoneStackOwner_Bot value)?  bot,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent() when agent != null:
+return agent(_that);case PhoneStackOwner_Bot() when bot != null:
+return bot(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneStackOwner_Agent value)  agent,required TResult Function( PhoneStackOwner_Bot value)  bot,}){
+final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent():
+return agent(_that);case PhoneStackOwner_Bot():
+return bot(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneStackOwner_Agent value)?  agent,TResult? Function( PhoneStackOwner_Bot value)?  bot,}){
+final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent() when agent != null:
+return agent(_that);case PhoneStackOwner_Bot() when bot != null:
+return bot(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String id)?  agent,TResult Function( String id)?  bot,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent() when agent != null:
+return agent(_that.id);case PhoneStackOwner_Bot() when bot != null:
+return bot(_that.id);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String id)  agent,required TResult Function( String id)  bot,}) {final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent():
+return agent(_that.id);case PhoneStackOwner_Bot():
+return bot(_that.id);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String id)?  agent,TResult? Function( String id)?  bot,}) {final _that = this;
+switch (_that) {
+case PhoneStackOwner_Agent() when agent != null:
+return agent(_that.id);case PhoneStackOwner_Bot() when bot != null:
+return bot(_that.id);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneStackOwner_Agent extends PhoneStackOwner {
+  const PhoneStackOwner_Agent({required this.id}): super._();
+  
+
+@override final  String id;
+
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneStackOwner_AgentCopyWith<PhoneStackOwner_Agent> get copyWith => _$PhoneStackOwner_AgentCopyWithImpl<PhoneStackOwner_Agent>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackOwner_Agent&&(identical(other.id, id) || other.id == id));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,id);
+
+@override
+String toString() {
+  return 'PhoneStackOwner.agent(id: $id)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneStackOwner_AgentCopyWith<$Res> implements $PhoneStackOwnerCopyWith<$Res> {
+  factory $PhoneStackOwner_AgentCopyWith(PhoneStackOwner_Agent value, $Res Function(PhoneStackOwner_Agent) _then) = _$PhoneStackOwner_AgentCopyWithImpl;
+@override @useResult
+$Res call({
+ String id
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneStackOwner_AgentCopyWithImpl<$Res>
+    implements $PhoneStackOwner_AgentCopyWith<$Res> {
+  _$PhoneStackOwner_AgentCopyWithImpl(this._self, this._then);
+
+  final PhoneStackOwner_Agent _self;
+  final $Res Function(PhoneStackOwner_Agent) _then;
+
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,}) {
+  return _then(PhoneStackOwner_Agent(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneStackOwner_Bot extends PhoneStackOwner {
+  const PhoneStackOwner_Bot({required this.id}): super._();
+  
+
+@override final  String id;
+
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@override @JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneStackOwner_BotCopyWith<PhoneStackOwner_Bot> get copyWith => _$PhoneStackOwner_BotCopyWithImpl<PhoneStackOwner_Bot>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackOwner_Bot&&(identical(other.id, id) || other.id == id));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,id);
+
+@override
+String toString() {
+  return 'PhoneStackOwner.bot(id: $id)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneStackOwner_BotCopyWith<$Res> implements $PhoneStackOwnerCopyWith<$Res> {
+  factory $PhoneStackOwner_BotCopyWith(PhoneStackOwner_Bot value, $Res Function(PhoneStackOwner_Bot) _then) = _$PhoneStackOwner_BotCopyWithImpl;
+@override @useResult
+$Res call({
+ String id
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneStackOwner_BotCopyWithImpl<$Res>
+    implements $PhoneStackOwner_BotCopyWith<$Res> {
+  _$PhoneStackOwner_BotCopyWithImpl(this._self, this._then);
+
+  final PhoneStackOwner_Bot _self;
+  final $Res Function(PhoneStackOwner_Bot) _then;
+
+/// Create a copy of PhoneStackOwner
+/// with the given fields replaced by the non-null parameter values.
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,}) {
+  return _then(PhoneStackOwner_Bot(
+id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$PhoneStackSave {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackSave);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneStackSave()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneStackSaveCopyWith<$Res>  {
+$PhoneStackSaveCopyWith(PhoneStackSave _, $Res Function(PhoneStackSave) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneStackSave].
+extension PhoneStackSavePatterns on PhoneStackSave {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneStackSave_Saved value)?  saved,TResult Function( PhoneStackSave_Changed value)?  changed,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved() when saved != null:
+return saved(_that);case PhoneStackSave_Changed() when changed != null:
+return changed(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneStackSave_Saved value)  saved,required TResult Function( PhoneStackSave_Changed value)  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved():
+return saved(_that);case PhoneStackSave_Changed():
+return changed(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneStackSave_Saved value)?  saved,TResult? Function( PhoneStackSave_Changed value)?  changed,}){
+final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved() when saved != null:
+return saved(_that);case PhoneStackSave_Changed() when changed != null:
+return changed(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( PhonePromptStack stack)?  saved,TResult Function()?  changed,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved() when saved != null:
+return saved(_that.stack);case PhoneStackSave_Changed() when changed != null:
+return changed();case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( PhonePromptStack stack)  saved,required TResult Function()  changed,}) {final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved():
+return saved(_that.stack);case PhoneStackSave_Changed():
+return changed();}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( PhonePromptStack stack)?  saved,TResult? Function()?  changed,}) {final _that = this;
+switch (_that) {
+case PhoneStackSave_Saved() when saved != null:
+return saved(_that.stack);case PhoneStackSave_Changed() when changed != null:
+return changed();case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneStackSave_Saved extends PhoneStackSave {
+  const PhoneStackSave_Saved({required this.stack}): super._();
+  
+
+ final  PhonePromptStack stack;
+
+/// Create a copy of PhoneStackSave
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneStackSave_SavedCopyWith<PhoneStackSave_Saved> get copyWith => _$PhoneStackSave_SavedCopyWithImpl<PhoneStackSave_Saved>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackSave_Saved&&(identical(other.stack, stack) || other.stack == stack));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,stack);
+
+@override
+String toString() {
+  return 'PhoneStackSave.saved(stack: $stack)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneStackSave_SavedCopyWith<$Res> implements $PhoneStackSaveCopyWith<$Res> {
+  factory $PhoneStackSave_SavedCopyWith(PhoneStackSave_Saved value, $Res Function(PhoneStackSave_Saved) _then) = _$PhoneStackSave_SavedCopyWithImpl;
+@useResult
+$Res call({
+ PhonePromptStack stack
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneStackSave_SavedCopyWithImpl<$Res>
+    implements $PhoneStackSave_SavedCopyWith<$Res> {
+  _$PhoneStackSave_SavedCopyWithImpl(this._self, this._then);
+
+  final PhoneStackSave_Saved _self;
+  final $Res Function(PhoneStackSave_Saved) _then;
+
+/// Create a copy of PhoneStackSave
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? stack = null,}) {
+  return _then(PhoneStackSave_Saved(
+stack: null == stack ? _self.stack : stack // ignore: cast_nullable_to_non_nullable
+as PhonePromptStack,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneStackSave_Changed extends PhoneStackSave {
+  const PhoneStackSave_Changed(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneStackSave_Changed);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneStackSave.changed()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+mixin _$PhoneSummaryModel {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneSummaryModel);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneSummaryModel()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneSummaryModelCopyWith<$Res>  {
+$PhoneSummaryModelCopyWith(PhoneSummaryModel _, $Res Function(PhoneSummaryModel) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneSummaryModel].
+extension PhoneSummaryModelPatterns on PhoneSummaryModel {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneSummaryModel_ThisModel value)?  thisModel,TResult Function( PhoneSummaryModel_Model value)?  model,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel() when thisModel != null:
+return thisModel(_that);case PhoneSummaryModel_Model() when model != null:
+return model(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneSummaryModel_ThisModel value)  thisModel,required TResult Function( PhoneSummaryModel_Model value)  model,}){
+final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel():
+return thisModel(_that);case PhoneSummaryModel_Model():
+return model(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneSummaryModel_ThisModel value)?  thisModel,TResult? Function( PhoneSummaryModel_Model value)?  model,}){
+final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel() when thisModel != null:
+return thisModel(_that);case PhoneSummaryModel_Model() when model != null:
+return model(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  thisModel,TResult Function( String providerId,  String modelId)?  model,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel() when thisModel != null:
+return thisModel();case PhoneSummaryModel_Model() when model != null:
+return model(_that.providerId,_that.modelId);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  thisModel,required TResult Function( String providerId,  String modelId)  model,}) {final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel():
+return thisModel();case PhoneSummaryModel_Model():
+return model(_that.providerId,_that.modelId);}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  thisModel,TResult? Function( String providerId,  String modelId)?  model,}) {final _that = this;
+switch (_that) {
+case PhoneSummaryModel_ThisModel() when thisModel != null:
+return thisModel();case PhoneSummaryModel_Model() when model != null:
+return model(_that.providerId,_that.modelId);case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneSummaryModel_ThisModel extends PhoneSummaryModel {
+  const PhoneSummaryModel_ThisModel(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneSummaryModel_ThisModel);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneSummaryModel.thisModel()';
+}
+
+
+}
+
+
+
+
+/// @nodoc
+
+
+class PhoneSummaryModel_Model extends PhoneSummaryModel {
+  const PhoneSummaryModel_Model({required this.providerId, required this.modelId}): super._();
+  
+
+ final  String providerId;
+ final  String modelId;
+
+/// Create a copy of PhoneSummaryModel
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneSummaryModel_ModelCopyWith<PhoneSummaryModel_Model> get copyWith => _$PhoneSummaryModel_ModelCopyWithImpl<PhoneSummaryModel_Model>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneSummaryModel_Model&&(identical(other.providerId, providerId) || other.providerId == providerId)&&(identical(other.modelId, modelId) || other.modelId == modelId));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,providerId,modelId);
+
+@override
+String toString() {
+  return 'PhoneSummaryModel.model(providerId: $providerId, modelId: $modelId)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneSummaryModel_ModelCopyWith<$Res> implements $PhoneSummaryModelCopyWith<$Res> {
+  factory $PhoneSummaryModel_ModelCopyWith(PhoneSummaryModel_Model value, $Res Function(PhoneSummaryModel_Model) _then) = _$PhoneSummaryModel_ModelCopyWithImpl;
+@useResult
+$Res call({
+ String providerId, String modelId
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneSummaryModel_ModelCopyWithImpl<$Res>
+    implements $PhoneSummaryModel_ModelCopyWith<$Res> {
+  _$PhoneSummaryModel_ModelCopyWithImpl(this._self, this._then);
+
+  final PhoneSummaryModel_Model _self;
+  final $Res Function(PhoneSummaryModel_Model) _then;
+
+/// Create a copy of PhoneSummaryModel
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? providerId = null,Object? modelId = null,}) {
+  return _then(PhoneSummaryModel_Model(
+providerId: null == providerId ? _self.providerId : providerId // ignore: cast_nullable_to_non_nullable
+as String,modelId: null == modelId ? _self.modelId : modelId // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+mixin _$PhoneToolRuleChange {
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange()';
+}
+
+
+}
+
+/// @nodoc
+class $PhoneToolRuleChangeCopyWith<$Res>  {
+$PhoneToolRuleChangeCopyWith(PhoneToolRuleChange _, $Res Function(PhoneToolRuleChange) __);
+}
+
+
+/// Adds pattern-matching-related methods to [PhoneToolRuleChange].
+extension PhoneToolRuleChangePatterns on PhoneToolRuleChange {
+/// A variant of `map` that fallback to returning `orElse`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( PhoneToolRuleChange_Turn value)?  turn,TResult Function( PhoneToolRuleChange_Approval value)?  approval,TResult Function( PhoneToolRuleChange_Project value)?  project,TResult Function( PhoneToolRuleChange_Limit value)?  limit,TResult Function( PhoneToolRuleChange_Reset value)?  reset,required TResult orElse(),}){
+final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn() when turn != null:
+return turn(_that);case PhoneToolRuleChange_Approval() when approval != null:
+return approval(_that);case PhoneToolRuleChange_Project() when project != null:
+return project(_that);case PhoneToolRuleChange_Limit() when limit != null:
+return limit(_that);case PhoneToolRuleChange_Reset() when reset != null:
+return reset(_that);case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// Callbacks receives the raw object, upcasted.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case final Subclass2 value:
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( PhoneToolRuleChange_Turn value)  turn,required TResult Function( PhoneToolRuleChange_Approval value)  approval,required TResult Function( PhoneToolRuleChange_Project value)  project,required TResult Function( PhoneToolRuleChange_Limit value)  limit,required TResult Function( PhoneToolRuleChange_Reset value)  reset,}){
+final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn():
+return turn(_that);case PhoneToolRuleChange_Approval():
+return approval(_that);case PhoneToolRuleChange_Project():
+return project(_that);case PhoneToolRuleChange_Limit():
+return limit(_that);case PhoneToolRuleChange_Reset():
+return reset(_that);}
+}
+/// A variant of `map` that fallback to returning `null`.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case final Subclass value:
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( PhoneToolRuleChange_Turn value)?  turn,TResult? Function( PhoneToolRuleChange_Approval value)?  approval,TResult? Function( PhoneToolRuleChange_Project value)?  project,TResult? Function( PhoneToolRuleChange_Limit value)?  limit,TResult? Function( PhoneToolRuleChange_Reset value)?  reset,}){
+final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn() when turn != null:
+return turn(_that);case PhoneToolRuleChange_Approval() when approval != null:
+return approval(_that);case PhoneToolRuleChange_Project() when project != null:
+return project(_that);case PhoneToolRuleChange_Limit() when limit != null:
+return limit(_that);case PhoneToolRuleChange_Reset() when reset != null:
+return reset(_that);case _:
+  return null;
+
+}
+}
+/// A variant of `when` that fallback to an `orElse` callback.
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return orElse();
+/// }
+/// ```
+
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( bool on_)?  turn,TResult Function( PhoneApproval approval)?  approval,TResult Function( String? project)?  project,TResult Function( PhoneToolLimit limit,  String? text)?  limit,TResult Function()?  reset,required TResult orElse(),}) {final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn() when turn != null:
+return turn(_that.on_);case PhoneToolRuleChange_Approval() when approval != null:
+return approval(_that.approval);case PhoneToolRuleChange_Project() when project != null:
+return project(_that.project);case PhoneToolRuleChange_Limit() when limit != null:
+return limit(_that.limit,_that.text);case PhoneToolRuleChange_Reset() when reset != null:
+return reset();case _:
+  return orElse();
+
+}
+}
+/// A `switch`-like method, using callbacks.
+///
+/// As opposed to `map`, this offers destructuring.
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case Subclass2(:final field2):
+///     return ...;
+/// }
+/// ```
+
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( bool on_)  turn,required TResult Function( PhoneApproval approval)  approval,required TResult Function( String? project)  project,required TResult Function( PhoneToolLimit limit,  String? text)  limit,required TResult Function()  reset,}) {final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn():
+return turn(_that.on_);case PhoneToolRuleChange_Approval():
+return approval(_that.approval);case PhoneToolRuleChange_Project():
+return project(_that.project);case PhoneToolRuleChange_Limit():
+return limit(_that.limit,_that.text);case PhoneToolRuleChange_Reset():
+return reset();}
+}
+/// A variant of `when` that fallback to returning `null`
+///
+/// It is equivalent to doing:
+/// ```dart
+/// switch (sealedClass) {
+///   case Subclass(:final field):
+///     return ...;
+///   case _:
+///     return null;
+/// }
+/// ```
+
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( bool on_)?  turn,TResult? Function( PhoneApproval approval)?  approval,TResult? Function( String? project)?  project,TResult? Function( PhoneToolLimit limit,  String? text)?  limit,TResult? Function()?  reset,}) {final _that = this;
+switch (_that) {
+case PhoneToolRuleChange_Turn() when turn != null:
+return turn(_that.on_);case PhoneToolRuleChange_Approval() when approval != null:
+return approval(_that.approval);case PhoneToolRuleChange_Project() when project != null:
+return project(_that.project);case PhoneToolRuleChange_Limit() when limit != null:
+return limit(_that.limit,_that.text);case PhoneToolRuleChange_Reset() when reset != null:
+return reset();case _:
+  return null;
+
+}
+}
+
+}
+
+/// @nodoc
+
+
+class PhoneToolRuleChange_Turn extends PhoneToolRuleChange {
+  const PhoneToolRuleChange_Turn({required this.on_}): super._();
+  
+
+ final  bool on_;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneToolRuleChange_TurnCopyWith<PhoneToolRuleChange_Turn> get copyWith => _$PhoneToolRuleChange_TurnCopyWithImpl<PhoneToolRuleChange_Turn>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange_Turn&&(identical(other.on_, on_) || other.on_ == on_));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,on_);
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange.turn(on_: $on_)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneToolRuleChange_TurnCopyWith<$Res> implements $PhoneToolRuleChangeCopyWith<$Res> {
+  factory $PhoneToolRuleChange_TurnCopyWith(PhoneToolRuleChange_Turn value, $Res Function(PhoneToolRuleChange_Turn) _then) = _$PhoneToolRuleChange_TurnCopyWithImpl;
+@useResult
+$Res call({
+ bool on_
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneToolRuleChange_TurnCopyWithImpl<$Res>
+    implements $PhoneToolRuleChange_TurnCopyWith<$Res> {
+  _$PhoneToolRuleChange_TurnCopyWithImpl(this._self, this._then);
+
+  final PhoneToolRuleChange_Turn _self;
+  final $Res Function(PhoneToolRuleChange_Turn) _then;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? on_ = null,}) {
+  return _then(PhoneToolRuleChange_Turn(
+on_: null == on_ ? _self.on_ : on_ // ignore: cast_nullable_to_non_nullable
+as bool,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneToolRuleChange_Approval extends PhoneToolRuleChange {
+  const PhoneToolRuleChange_Approval({required this.approval}): super._();
+  
+
+ final  PhoneApproval approval;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneToolRuleChange_ApprovalCopyWith<PhoneToolRuleChange_Approval> get copyWith => _$PhoneToolRuleChange_ApprovalCopyWithImpl<PhoneToolRuleChange_Approval>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange_Approval&&(identical(other.approval, approval) || other.approval == approval));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,approval);
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange.approval(approval: $approval)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneToolRuleChange_ApprovalCopyWith<$Res> implements $PhoneToolRuleChangeCopyWith<$Res> {
+  factory $PhoneToolRuleChange_ApprovalCopyWith(PhoneToolRuleChange_Approval value, $Res Function(PhoneToolRuleChange_Approval) _then) = _$PhoneToolRuleChange_ApprovalCopyWithImpl;
+@useResult
+$Res call({
+ PhoneApproval approval
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneToolRuleChange_ApprovalCopyWithImpl<$Res>
+    implements $PhoneToolRuleChange_ApprovalCopyWith<$Res> {
+  _$PhoneToolRuleChange_ApprovalCopyWithImpl(this._self, this._then);
+
+  final PhoneToolRuleChange_Approval _self;
+  final $Res Function(PhoneToolRuleChange_Approval) _then;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? approval = null,}) {
+  return _then(PhoneToolRuleChange_Approval(
+approval: null == approval ? _self.approval : approval // ignore: cast_nullable_to_non_nullable
+as PhoneApproval,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneToolRuleChange_Project extends PhoneToolRuleChange {
+  const PhoneToolRuleChange_Project({this.project}): super._();
+  
+
+ final  String? project;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneToolRuleChange_ProjectCopyWith<PhoneToolRuleChange_Project> get copyWith => _$PhoneToolRuleChange_ProjectCopyWithImpl<PhoneToolRuleChange_Project>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange_Project&&(identical(other.project, project) || other.project == project));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,project);
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange.project(project: $project)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneToolRuleChange_ProjectCopyWith<$Res> implements $PhoneToolRuleChangeCopyWith<$Res> {
+  factory $PhoneToolRuleChange_ProjectCopyWith(PhoneToolRuleChange_Project value, $Res Function(PhoneToolRuleChange_Project) _then) = _$PhoneToolRuleChange_ProjectCopyWithImpl;
+@useResult
+$Res call({
+ String? project
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneToolRuleChange_ProjectCopyWithImpl<$Res>
+    implements $PhoneToolRuleChange_ProjectCopyWith<$Res> {
+  _$PhoneToolRuleChange_ProjectCopyWithImpl(this._self, this._then);
+
+  final PhoneToolRuleChange_Project _self;
+  final $Res Function(PhoneToolRuleChange_Project) _then;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? project = freezed,}) {
+  return _then(PhoneToolRuleChange_Project(
+project: freezed == project ? _self.project : project // ignore: cast_nullable_to_non_nullable
+as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneToolRuleChange_Limit extends PhoneToolRuleChange {
+  const PhoneToolRuleChange_Limit({required this.limit, this.text}): super._();
+  
+
+ final  PhoneToolLimit limit;
+ final  String? text;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$PhoneToolRuleChange_LimitCopyWith<PhoneToolRuleChange_Limit> get copyWith => _$PhoneToolRuleChange_LimitCopyWithImpl<PhoneToolRuleChange_Limit>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange_Limit&&(identical(other.limit, limit) || other.limit == limit)&&(identical(other.text, text) || other.text == text));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,limit,text);
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange.limit(limit: $limit, text: $text)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $PhoneToolRuleChange_LimitCopyWith<$Res> implements $PhoneToolRuleChangeCopyWith<$Res> {
+  factory $PhoneToolRuleChange_LimitCopyWith(PhoneToolRuleChange_Limit value, $Res Function(PhoneToolRuleChange_Limit) _then) = _$PhoneToolRuleChange_LimitCopyWithImpl;
+@useResult
+$Res call({
+ PhoneToolLimit limit, String? text
+});
+
+
+
+
+}
+/// @nodoc
+class _$PhoneToolRuleChange_LimitCopyWithImpl<$Res>
+    implements $PhoneToolRuleChange_LimitCopyWith<$Res> {
+  _$PhoneToolRuleChange_LimitCopyWithImpl(this._self, this._then);
+
+  final PhoneToolRuleChange_Limit _self;
+  final $Res Function(PhoneToolRuleChange_Limit) _then;
+
+/// Create a copy of PhoneToolRuleChange
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? limit = null,Object? text = freezed,}) {
+  return _then(PhoneToolRuleChange_Limit(
+limit: null == limit ? _self.limit : limit // ignore: cast_nullable_to_non_nullable
+as PhoneToolLimit,text: freezed == text ? _self.text : text // ignore: cast_nullable_to_non_nullable
+as String?,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class PhoneToolRuleChange_Reset extends PhoneToolRuleChange {
+  const PhoneToolRuleChange_Reset(): super._();
+  
+
+
+
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is PhoneToolRuleChange_Reset);
+}
+
+
+@override
+int get hashCode => runtimeType.hashCode;
+
+@override
+String toString() {
+  return 'PhoneToolRuleChange.reset()';
 }
 
 

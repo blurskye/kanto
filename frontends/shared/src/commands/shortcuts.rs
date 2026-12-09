@@ -13,7 +13,9 @@ pub enum ShortcutAction {
     AddSelection,
     SearchChats,
     SearchProjects,
+    AddProject,
     ToggleSidebar,
+    OpenDashboard,
     SelectModel,
     SelectMainAgent,
     SelectThinking,
@@ -41,6 +43,10 @@ pub enum ShortcutAction {
     FocusFiles,
     GoToFile,
     CloseFile,
+    PreviousFile,
+    NextFile,
+    TerminalBelow,
+    ShowSubagents,
 }
 
 impl ShortcutAction {
@@ -74,7 +80,9 @@ impl ShortcutAction {
             Self::AddSelection => "app.composer.addSelection",
             Self::SearchChats => "app.chat.search",
             Self::SearchProjects => "app.project.search",
+            Self::AddProject => "app.project.add",
             Self::ToggleSidebar => "app.sidebar.toggle",
+            Self::OpenDashboard => "app.dashboard.open",
             Self::SelectModel => "app.runtime.model.select",
             Self::SelectMainAgent => "app.runtime.mainAgent.select",
             Self::SelectThinking => "app.runtime.thinking.select",
@@ -102,6 +110,10 @@ impl ShortcutAction {
             Self::FocusFiles => "app.editor.files",
             Self::GoToFile => "app.editor.goToFile",
             Self::CloseFile => "app.editor.closeFile",
+            Self::PreviousFile => "app.editor.previousFile",
+            Self::NextFile => "app.editor.nextFile",
+            Self::TerminalBelow => "app.editor.terminal",
+            Self::ShowSubagents => "app.subagents.show",
         }
     }
 }
@@ -203,12 +215,12 @@ pub struct EffectiveBinding<'a> {
 }
 
 impl EffectiveBinding<'_> {
-    pub fn matches(self, key: &str, control: bool, meta: bool, alt: bool, shift: bool) -> bool {
-        self.key.eq_ignore_ascii_case(key)
-            && self.control == control
-            && self.meta == meta
-            && self.alt == alt
-            && self.shift == shift
+    pub fn matches(self, event: EffectiveBinding<'_>) -> bool {
+        self.key.eq_ignore_ascii_case(event.key)
+            && self.control == event.control
+            && self.meta == event.meta
+            && self.alt == event.alt
+            && self.shift == event.shift
     }
 
     pub fn label(self, platform: ShortcutPlatform) -> String {
@@ -290,7 +302,7 @@ const ESCAPE_OR_CONTROL_C: &[ShortcutBinding] = &[
     ShortcutBinding::bare("Escape"),
     ShortcutBinding::control("c"),
 ];
-const APP_COMMANDS: &[ShortcutBinding] = &[ShortcutBinding::primary("k")];
+const APP_COMMANDS: &[ShortcutBinding] = &[ShortcutBinding::primary_shift("p")];
 const TUI_COMMANDS: &[ShortcutBinding] = &[ShortcutBinding::control("k")];
 // Avoid browser-reserved primary+N and primary+L; the app bindings must work in webviews and tabs.
 const APP_NEW_CHAT: &[ShortcutBinding] = &[ShortcutBinding::primary_shift("o")];
@@ -399,6 +411,15 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         tui_bindings: NONE,
     },
     ShortcutSpec {
+        action: ShortcutAction::AddProject,
+        title: "Add project",
+        description: "Open the folder picker to add a project",
+        category: "Navigation",
+        allows_editable: false,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
         action: ShortcutAction::ToggleSidebar,
         title: "Toggle sidebar",
         description: "Show or hide project navigation",
@@ -484,6 +505,15 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
 /// Actions with feature-specific dispatchers, exposed separately until a client wires them.
 pub const NAVIGATION_SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
+        action: ShortcutAction::OpenDashboard,
+        title: "Dashboard",
+        description: "Open Dashboard",
+        category: "Navigation",
+        allows_editable: true,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
         action: ShortcutAction::FocusLeft,
         title: "Focus left",
         description: "Move to the pane on the left",
@@ -532,6 +562,15 @@ pub const NAVIGATION_SHORTCUTS: &[ShortcutSpec] = &[
         action: ShortcutAction::NextSubagent,
         title: "Next subagent",
         description: "Switch the chat to the next running subagent",
+        category: "Subagents",
+        allows_editable: true,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
+        action: ShortcutAction::ShowSubagents,
+        title: "Show subagents",
+        description: "This chat's agents, in the side panel",
         category: "Subagents",
         allows_editable: true,
         app_bindings: NONE,
@@ -646,9 +685,36 @@ pub const NAVIGATION_SHORTCUTS: &[ShortcutSpec] = &[
         tui_bindings: NONE,
     },
     ShortcutSpec {
+        action: ShortcutAction::PreviousFile,
+        title: "Previous file",
+        description: "Go to the open file on the left",
+        category: "Editor",
+        allows_editable: true,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
+        action: ShortcutAction::NextFile,
+        title: "Next file",
+        description: "Go to the open file on the right",
+        category: "Editor",
+        allows_editable: true,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
         action: ShortcutAction::CloseFile,
         title: "Close file",
         description: "Close the file you are looking at",
+        category: "Editor",
+        allows_editable: true,
+        app_bindings: NONE,
+        tui_bindings: NONE,
+    },
+    ShortcutSpec {
+        action: ShortcutAction::TerminalBelow,
+        title: "Terminal below",
+        description: "Show a terminal under the code, or hide it",
         category: "Editor",
         allows_editable: true,
         app_bindings: NONE,
@@ -666,7 +732,9 @@ impl ShortcutAction {
         match self {
             Self::CommandPalette => Some(":"),
             Self::NewChat => Some("n"),
+            Self::AddProject => Some("i"),
             Self::ToggleSidebar => Some("s"),
+            Self::OpenDashboard => Some("d"),
             Self::SelectModel => Some("m"),
             Self::OpenSettings => Some(","),
             Self::ShowShortcuts => Some("?"),
@@ -684,6 +752,10 @@ impl ShortcutAction {
             Self::FocusFiles => Some("e"),
             Self::GoToFile => Some("o"),
             Self::CloseFile => Some("x"),
+            Self::PreviousFile => Some("["),
+            Self::NextFile => Some("]"),
+            Self::TerminalBelow => Some("j"),
+            Self::ShowSubagents => Some("u"),
             _ => None,
         }
     }
@@ -706,18 +778,12 @@ pub fn resolve_shortcut(
     surface: ShortcutSurface,
     platform: ShortcutPlatform,
     context: ShortcutContext,
-    key: &str,
-    control: bool,
-    meta: bool,
-    alt: bool,
-    shift: bool,
+    event: EffectiveBinding<'_>,
 ) -> Option<ShortcutAction> {
     resolve_shortcut_with(context, |spec| {
-        spec.bindings(surface).iter().any(|binding| {
-            binding
-                .effective(platform)
-                .matches(key, control, meta, alt, shift)
-        })
+        spec.bindings(surface)
+            .iter()
+            .any(|binding| binding.effective(platform).matches(event))
     })
 }
 
@@ -791,13 +857,13 @@ mod tests {
             binding
                 .effective(ShortcutPlatform::MacOs)
                 .label(ShortcutPlatform::MacOs),
-            "⌘K"
+            "⇧⌘P"
         );
         assert_eq!(
             binding
                 .effective(ShortcutPlatform::WindowsLinux)
                 .label(ShortcutPlatform::WindowsLinux),
-            "Ctrl+K"
+            "Ctrl+Shift+P"
         );
     }
 
@@ -813,11 +879,13 @@ mod tests {
                 ShortcutSurface::App,
                 ShortcutPlatform::WindowsLinux,
                 editable,
-                "n",
-                true,
-                false,
-                false,
-                false,
+                EffectiveBinding {
+                    key: "n",
+                    control: true,
+                    meta: false,
+                    alt: false,
+                    shift: false,
+                },
             ),
             None
         );
@@ -826,11 +894,13 @@ mod tests {
                 ShortcutSurface::App,
                 ShortcutPlatform::WindowsLinux,
                 editable,
-                "o",
-                true,
-                false,
-                false,
-                false
+                EffectiveBinding {
+                    key: "o",
+                    control: true,
+                    meta: false,
+                    alt: false,
+                    shift: false,
+                },
             ),
             Some(ShortcutAction::ToggleTools)
         );
@@ -842,11 +912,13 @@ mod tests {
                     run_active: true,
                     ..editable
                 },
-                "Escape",
-                false,
-                false,
-                false,
-                false,
+                EffectiveBinding {
+                    key: "Escape",
+                    control: false,
+                    meta: false,
+                    alt: false,
+                    shift: false,
+                },
             ),
             Some(ShortcutAction::RunStop)
         );
@@ -860,11 +932,13 @@ mod tests {
                     ShortcutSurface::Tui,
                     platform,
                     ShortcutContext::default(),
-                    "b",
-                    true,
-                    false,
-                    false,
-                    false
+                    EffectiveBinding {
+                        key: "b",
+                        control: true,
+                        meta: false,
+                        alt: false,
+                        shift: false,
+                    },
                 ),
                 Some(ShortcutAction::ToggleSidebar)
             );
@@ -873,11 +947,13 @@ mod tests {
                     ShortcutSurface::Tui,
                     platform,
                     ShortcutContext::default(),
-                    "b",
-                    false,
-                    false,
-                    false,
-                    false
+                    EffectiveBinding {
+                        key: "b",
+                        control: false,
+                        meta: false,
+                        alt: false,
+                        shift: false,
+                    },
                 ),
                 None
             );
@@ -892,11 +968,13 @@ mod tests {
                     ShortcutSurface::Tui,
                     platform,
                     ShortcutContext::default(),
-                    "F4",
-                    false,
-                    false,
-                    false,
-                    false
+                    EffectiveBinding {
+                        key: "F4",
+                        control: false,
+                        meta: false,
+                        alt: false,
+                        shift: false,
+                    },
                 ),
                 Some(ShortcutAction::SelectModel)
             );
@@ -906,11 +984,13 @@ mod tests {
                         ShortcutSurface::Tui,
                         platform,
                         ShortcutContext::default(),
-                        key,
-                        true,
-                        false,
-                        false,
-                        false
+                        EffectiveBinding {
+                            key,
+                            control: true,
+                            meta: false,
+                            alt: false,
+                            shift: false,
+                        },
                     ),
                     None
                 );
@@ -934,11 +1014,13 @@ mod tests {
                 surface_open: true,
                 run_active: true,
             },
-            "Escape",
-            false,
-            false,
-            false,
-            false,
+            EffectiveBinding {
+                key: "Escape",
+                control: false,
+                meta: false,
+                alt: false,
+                shift: false,
+            },
         );
         assert_eq!(action, Some(ShortcutAction::SurfaceClose));
     }

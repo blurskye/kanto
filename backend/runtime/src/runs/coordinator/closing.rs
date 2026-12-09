@@ -1,4 +1,4 @@
-//! Shared root-report, steering and goal checks at a real final-answer boundary.
+//! Combine root reports with steering and goal checks at a final-answer boundary.
 use super::RunContext;
 use crate::runs::context::AdmittedRunRequest;
 use kanto_contracts::providers::wire::{ChatMessage, ChatRole};
@@ -15,14 +15,8 @@ pub(super) async fn after_answer(
     depth: i64,
     answer: &str,
     todos_written: bool,
+    mut updates: Vec<ChatMessage>,
 ) -> anyhow::Result<AfterAnswer> {
-    let mut updates = crate::runs::root_reports::apply_for_run(
-        context.database,
-        Some(&context.credentials),
-        request.chat_id,
-        request.fresh_retry.as_ref().map(|_| run),
-    )
-    .await?;
     updates.extend(crate::tasks::steering::apply(context.database, run, false).await?);
     if !updates.is_empty() {
         return Ok(AfterAnswer::Continue(updates));
@@ -41,9 +35,9 @@ pub(super) async fn after_answer(
             }
         }
         super::goal::GoalStep::SendBack(line) => {
-            let mut message = ChatMessage::text(ChatRole::SystemUpdate, line);
-            message.injected = true;
-            Ok(AfterAnswer::Continue(vec![message]))
+            let update = ChatMessage::text(ChatRole::SystemUpdate, line);
+            crate::runs::context::record_update(context.database, request, &update).await?;
+            Ok(AfterAnswer::Continue(vec![update]))
         }
     }
 }
@@ -86,7 +80,7 @@ mod tests {
             .1;
         request.goal = Some(
             crate::conversations::goals::save_chat_goal(
-                db,
+                &f.caller,
                 accepted.chat_id,
                 0,
                 Some("Finish the parser"),
@@ -108,7 +102,8 @@ mod tests {
                 &accepted.run_id,
                 0,
                 "Working.",
-                false
+                false,
+                Vec::new(),
             )
             .await
             .unwrap(),
@@ -119,7 +114,7 @@ mod tests {
             operation_id: "during-goal".into(),
             message: "Check the parser too".into(),
         };
-        crate::tasks::steering::submit(db, f.caller.principal(), &steer)
+        crate::tasks::steering::submit(&f.caller, &steer)
             .await
             .unwrap();
         let applied = crate::tasks::steering::apply(db, &accepted.run_id, false)

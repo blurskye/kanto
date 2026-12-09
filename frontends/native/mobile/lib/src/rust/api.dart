@@ -8,6 +8,8 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
+// These functions are ignored because they are not marked as `pub`: `run_chat_send`
+
 Future<void> markChatSeen({
   required String machineId,
   required PlatformInt64 chatId,
@@ -29,24 +31,16 @@ Future<List<MachineSummary>> pairedMachines() =>
 Future<MachineDetails> machineDetails({required String machineId}) =>
     RustLib.instance.api.crateApiMachineDetails(machineId: machineId);
 
-Future<MachineSummary> pairMachine({required String ticket}) =>
+/// Checks the invitation format locally without connecting to the machine.
+bool isPairingTicket({required String ticket}) =>
+    RustLib.instance.api.crateApiIsPairingTicket(ticket: ticket);
+
+/// Pairs the phone, or returns no machine if the ticket is for first-owner setup.
+Future<MachineSummary?> pairMachine({required String ticket}) =>
     RustLib.instance.api.crateApiPairMachine(ticket: ticket);
 
 Future<List<BotPoolChoice>> botPoolChoices({required String machineId}) =>
     RustLib.instance.api.crateApiBotPoolChoices(machineId: machineId);
-
-BotEngineText botEngineText({required BotEngine engine}) =>
-    RustLib.instance.api.crateApiBotEngineText(engine: engine);
-
-List<BotScopeRow> botScopeRows({
-  required BotProjects projects,
-  required List<String> secrets,
-  required List<ProjectChoice> directories,
-}) => RustLib.instance.api.crateApiBotScopeRows(
-  projects: projects,
-  secrets: secrets,
-  directories: directories,
-);
 
 /// The projects a bot can be given: this machine's registered project directories.
 Future<List<ProjectChoice>> botProjects({required String machineId}) =>
@@ -55,21 +49,62 @@ Future<List<ProjectChoice>> botProjects({required String machineId}) =>
 Future<List<BotInfo>> listBots({required String machineId}) =>
     RustLib.instance.api.crateApiListBots(machineId: machineId);
 
-Future<BotInfo> saveBot({required String machineId, required BotInfo bot}) =>
+Future<bool> saveBot({required String machineId, required BotInfo bot}) =>
     RustLib.instance.api.crateApiSaveBot(machineId: machineId, bot: bot);
 
 Future<void> deleteBot({required String machineId, required String id}) =>
     RustLib.instance.api.crateApiDeleteBot(machineId: machineId, id: id);
 
-Future<PlatformInt64> botThread({
+/// Deletes a bot. With `delete_projects` the projects it made leave your
+/// projects too (their folders and chats stay); otherwise they become yours.
+Future<void> deleteBotWithProjects({
   required String machineId,
   required String id,
-}) => RustLib.instance.api.crateApiBotThread(machineId: machineId, id: id);
+  required bool deleteProjects,
+}) => RustLib.instance.api.crateApiDeleteBotWithProjects(
+  machineId: machineId,
+  id: id,
+  deleteProjects: deleteProjects,
+);
 
-/// Each bot's own newest chat and every chat with more than one bot, with the
-/// last thing said in it. A bot without a chat is absent.
-Future<List<LatestWords>> latestWords({required String machineId}) =>
-    RustLib.instance.api.crateApiLatestWords(machineId: machineId);
+/// The chats a bot started, up to 30 a page, newest first.
+Future<BotStartedChatsPage> botStartedChats({
+  required String machineId,
+  required String id,
+  PlatformInt64? before,
+}) => RustLib.instance.api.crateApiBotStartedChats(
+  machineId: machineId,
+  id: id,
+  before: before,
+);
+
+Future<BotBelongingsView> botBelongings({
+  required String machineId,
+  required String id,
+}) => RustLib.instance.api.crateApiBotBelongings(machineId: machineId, id: id);
+
+/// How many saved hooks are scoped to this bot, disabled ones included.
+Future<PlatformInt64> botHookCount({
+  required String machineId,
+  required String id,
+}) => RustLib.instance.api.crateApiBotHookCount(machineId: machineId, id: id);
+
+/// The projects this bot made: it always reaches them Live, and they can't be
+/// taken away. Directory ids, as `BotGrant.project_id` names them.
+Future<List<String>> botMadeProjects({
+  required String machineId,
+  required String id,
+}) =>
+    RustLib.instance.api.crateApiBotMadeProjects(machineId: machineId, id: id);
+
+/// Previews for each bot's own newest chat and the loaded group chats.
+Future<List<LatestWords>> latestWords({
+  required String machineId,
+  required Int64List groupChats,
+}) => RustLib.instance.api.crateApiLatestWords(
+  machineId: machineId,
+  groupChats: groupChats,
+);
 
 Future<List<BotChangeInfo>> listBotChanges({required String machineId}) =>
     RustLib.instance.api.crateApiListBotChanges(machineId: machineId);
@@ -78,10 +113,12 @@ Future<void> discardBotChanges({
   required String machineId,
   required String botId,
   required String projectId,
+  required String expectedRevision,
 }) => RustLib.instance.api.crateApiDiscardBotChanges(
   machineId: machineId,
   botId: botId,
   projectId: projectId,
+  expectedRevision: expectedRevision,
 );
 
 /// Merges the copy into the project and returns a sentence saying what landed.
@@ -117,7 +154,16 @@ Future<List<String>> removeChatBot({
   botId: botId,
 );
 
-Future<void> editChat({
+Future<ChatEditSnapshot> chatEditSnapshot({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiChatEditSnapshot(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+/// Returns false when the runtime refused the change with a conflict.
+Future<bool> editChat({
   required String machineId,
   required PlatformInt64 chatId,
   required String expectedTitle,
@@ -131,14 +177,6 @@ Future<void> editChat({
   projectId: projectId,
   title: title,
   lastMessageId: lastMessageId,
-);
-
-Future<PlatformInt64> chatLastMessage({
-  required String machineId,
-  required PlatformInt64 chatId,
-}) => RustLib.instance.api.crateApiChatLastMessage(
-  machineId: machineId,
-  chatId: chatId,
 );
 
 Future<void> moveChat({
@@ -177,26 +215,20 @@ Future<ChatSummary> forkChat({
   messageId: messageId,
 );
 
-Future<AttachmentChunk> attachmentChunk({
+Future<String> attachmentDirectory({
   required String machineId,
-  required PlatformInt64 chatId,
   required String id,
-  required BigInt offset,
-}) => RustLib.instance.api.crateApiAttachmentChunk(
+}) => RustLib.instance.api.crateApiAttachmentDirectory(
   machineId: machineId,
-  chatId: chatId,
   id: id,
-  offset: offset,
 );
 
 Future<Uint8List?> attachmentPreview({
   required String machineId,
-  required PlatformInt64 chatId,
   required String id,
   required bool expanded,
 }) => RustLib.instance.api.crateApiAttachmentPreview(
   machineId: machineId,
-  chatId: chatId,
   id: id,
   expanded: expanded,
 );
@@ -212,8 +244,29 @@ Future<PlatformInt64> createProject({
 Future<List<ProjectGroup>> listChats({required String machineId}) =>
     RustLib.instance.api.crateApiListChats(machineId: machineId);
 
-Future<ChatSidebar> chatSidebar({required String machineId}) =>
-    RustLib.instance.api.crateApiChatSidebar(machineId: machineId);
+Future<ChatSidebar> chatSidebar({required String machineId, String? after}) =>
+    RustLib.instance.api.crateApiChatSidebar(
+      machineId: machineId,
+      after: after,
+    );
+
+/// A known chat, independent of the sidebar cursor and its status reads.
+Future<RememberedChatSummary?> rememberedChatSummary({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiRememberedChatSummary(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+/// The project chat a bot's Asked card follows.
+Future<AskedChatView> askedProjectChat({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiAskedProjectChat(
+  machineId: machineId,
+  chatId: chatId,
+);
 
 Future<PlatformInt64> createChat({
   required String machineId,
@@ -221,6 +274,16 @@ Future<PlatformInt64> createChat({
 }) => RustLib.instance.api.crateApiCreateChat(
   machineId: machineId,
   projectId: projectId,
+);
+
+/// A new chat with `bot_id` as its bot, made in one step so a failure never
+/// leaves a chat without it.
+Future<PlatformInt64> createChatWithBot({
+  required String machineId,
+  required String botId,
+}) => RustLib.instance.api.crateApiCreateChatWithBot(
+  machineId: machineId,
+  botId: botId,
 );
 
 /// Recognizes the same goal syntax as the other apps.
@@ -321,8 +384,7 @@ Future<DraftState> saveDraft({
 );
 
 /// Saves the draft at `draft_revision`, then submits `text` as a new run.
-/// Sends the composer's text. `attachment_ids` are the files uploaded for it,
-/// referenced by the run as the web's send does.
+/// With `read_only`, only checks whether the original send was accepted.
 Future<SendOutcome> sendMessage({
   required String machineId,
   required PlatformInt64 chatId,
@@ -331,6 +393,7 @@ Future<SendOutcome> sendMessage({
   required List<String> attachmentIds,
   required String speed,
   String? botId,
+  required bool readOnly,
 }) => RustLib.instance.api.crateApiSendMessage(
   machineId: machineId,
   chatId: chatId,
@@ -339,6 +402,7 @@ Future<SendOutcome> sendMessage({
   attachmentIds: attachmentIds,
   speed: speed,
   botId: botId,
+  readOnly: readOnly,
 );
 
 /// Submits a queued message without writing or consuming the composer's draft.
@@ -372,67 +436,24 @@ Future<String> retryFailedTurn({
   readOnly: readOnly,
 );
 
-/// True when accepted, false when there is no active run to steer.
-Future<bool> steerChat({
+/// Sends to the displayed run, or returns a conflict without starting another run.
+Future<void> steerChat({
   required String machineId,
   required PlatformInt64 chatId,
+  required String runId,
   required String text,
   required List<String> attachmentIds,
   required String clientId,
 }) => RustLib.instance.api.crateApiSteerChat(
   machineId: machineId,
   chatId: chatId,
+  runId: runId,
   text: text,
   attachmentIds: attachmentIds,
   clientId: clientId,
 );
 
-Future<String> phoneLoadAccountModelSettings({
-  required String machineId,
-  required String targetJson,
-}) => RustLib.instance.api.crateApiPhoneLoadAccountModelSettings(
-  machineId: machineId,
-  targetJson: targetJson,
-);
-
-Future<String> phoneSaveAccountModelSettings({
-  required String machineId,
-  required String requestJson,
-}) => RustLib.instance.api.crateApiPhoneSaveAccountModelSettings(
-  machineId: machineId,
-  requestJson: requestJson,
-);
-
-Future<String> phoneLoadModelSettingsInheritance({
-  required String machineId,
-  required String targetJson,
-}) => RustLib.instance.api.crateApiPhoneLoadModelSettingsInheritance(
-  machineId: machineId,
-  targetJson: targetJson,
-);
-
-/// Advanced settings for the exact account and model selected on this machine.
-Future<ModelSettingsPage> loadModelSettings({
-  required String machineId,
-  required PhoneModelSelection model,
-  PlatformInt64? chatId,
-}) => RustLib.instance.api.crateApiLoadModelSettings(
-  machineId: machineId,
-  model: model,
-  chatId: chatId,
-);
-
-/// Saves the Advanced page's form.
-Future<void> saveModelSettings({
-  required String machineId,
-  required ModelSettingsSave request,
-}) => RustLib.instance.api.crateApiSaveModelSettings(
-  machineId: machineId,
-  request: request,
-);
-
-/// `selected[i]` lists the chosen option indexes of question `i`; `other[i]` holds
-/// its typed answer, checkbox value or "other" text. Both follow the question order.
+/// Approves or declines a bot's request.
 Future<void> answerBotAsk({
   required String machineId,
   required String askId,
@@ -443,6 +464,8 @@ Future<void> answerBotAsk({
   allow: allow,
 );
 
+/// `selected[i]` lists the chosen option indexes of question `i`; `other[i]` holds
+/// its typed answer, checkbox value or "other" text. Both follow the question order.
 Future<void> answerQuestion({
   required String machineId,
   required PlatformInt64 chatId,
@@ -513,17 +536,8 @@ List<AccessOption> accessOptions() =>
 Future<List<AgentChoice>> agents({required String machineId}) =>
     RustLib.instance.api.crateApiAgents(machineId: machineId);
 
-/// The accounts of one provider.
-Future<List<AccountChoice>> providerAccounts({
-  required String machineId,
-  required String providerId,
-}) => RustLib.instance.api.crateApiProviderAccounts(
-  machineId: machineId,
-  providerId: providerId,
-);
-
 /// The conversation models the model menu lists, provider by provider.
-Future<List<ProviderModels>> modelMenu({required String machineId}) =>
+Future<ModelMenu> modelMenu({required String machineId}) =>
     RustLib.instance.api.crateApiModelMenu(machineId: machineId);
 
 /// The runtime a chat has, or None before it has one.
@@ -569,8 +583,59 @@ Future<void> saveChatAccess({
 Future<List<ProjectChoice>> projects({required String machineId}) =>
     RustLib.instance.api.crateApiProjects(machineId: machineId);
 
+/// Renames a saved project and returns it as the projects call lists it.
+Future<ProjectChoice> renameProject({
+  required String machineId,
+  required PlatformInt64 projectId,
+  required String directoryId,
+  required String expectedTitle,
+  required String title,
+}) => RustLib.instance.api.crateApiRenameProject(
+  machineId: machineId,
+  projectId: projectId,
+  directoryId: directoryId,
+  expectedTitle: expectedTitle,
+  title: title,
+);
+
+/// Points a saved project at the folder it was moved to; files never move.
+Future<ProjectChoice> relocateProject({
+  required String machineId,
+  required PlatformInt64 projectId,
+  required String directoryId,
+  required String expectedPath,
+  required String path,
+}) => RustLib.instance.api.crateApiRelocateProject(
+  machineId: machineId,
+  projectId: projectId,
+  directoryId: directoryId,
+  expectedPath: expectedPath,
+  path: path,
+);
+
+Future<ProjectToolCountsView> projectToolCounts({
+  required String machineId,
+  required PlatformInt64 projectId,
+  required String directoryId,
+}) => RustLib.instance.api.crateApiProjectToolCounts(
+  machineId: machineId,
+  projectId: projectId,
+  directoryId: directoryId,
+);
+
+/// Takes a saved project off the list. Its chats and files stay.
+Future<void> forgetProject({
+  required String machineId,
+  required PlatformInt64 projectId,
+  required String directoryId,
+}) => RustLib.instance.api.crateApiForgetProject(
+  machineId: machineId,
+  projectId: projectId,
+  directoryId: directoryId,
+);
+
 /// Opens a project for a chat. An empty value is the default project.
-Future<void> openProject({
+Future<ProjectChoice?> openProject({
   required String machineId,
   required PlatformInt64 chatId,
   required String value,
@@ -578,17 +643,6 @@ Future<void> openProject({
   machineId: machineId,
   chatId: chatId,
   value: value,
-);
-
-/// Opens an explicitly chosen directory on the machine, not on the phone.
-Future<ProjectChoice> openProjectDirectory({
-  required String machineId,
-  PlatformInt64? chatId,
-  required String path,
-}) => RustLib.instance.api.crateApiOpenProjectDirectory(
-  machineId: machineId,
-  chatId: chatId,
-  path: path,
 );
 
 /// The line under the greeting, or None when the chat can send.
@@ -624,11 +678,29 @@ Future<ContextUsage?> contextUsage({
   chatId: chatId,
 );
 
+/// The chat's registered project directory or existing private folder for Saved Files.
+Future<String?> savedFilesDirectory({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiSavedFilesDirectory(
+  machineId: machineId,
+  chatId: chatId,
+);
+
 /// Whether the chat has a project workspace, which the terminal and editor need.
 Future<bool> workspaceReady({
   required String machineId,
   required PlatformInt64 chatId,
 }) => RustLib.instance.api.crateApiWorkspaceReady(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+/// The saved project or the chat's private workspace, if one has been prepared.
+Future<ProjectChoice?> chatProject({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiChatProject(
   machineId: machineId,
   chatId: chatId,
 );
@@ -645,9 +717,13 @@ Future<String> notificationPage({required String machineId, BigInt? after}) =>
 Future<DeviceProfileInfo?> deviceProfile() =>
     RustLib.instance.api.crateApiDeviceProfile();
 
-/// Saves this phone's name and returns the saved profile.
-Future<DeviceProfileInfo> saveDeviceName({required String name}) =>
-    RustLib.instance.api.crateApiSaveDeviceName(name: name);
+/// Saves this phone's name and picture (None removes it) and returns the saved
+/// profile.
+Future<DeviceProfileInfo> saveDeviceProfile({
+  required String name,
+  String? avatar,
+}) =>
+    RustLib.instance.api.crateApiSaveDeviceProfile(name: name, avatar: avatar);
 
 /// The interface scales and code sizes this phone offers.
 Future<AppearanceOptions> appearanceOptions() =>
@@ -674,8 +750,13 @@ Future<void> saveOwnerPassword({
 Future<String> shortcutSettings() =>
     RustLib.instance.api.crateApiShortcutSettings();
 
-Future<String> saveShortcutSettings({required String overrides}) =>
-    RustLib.instance.api.crateApiSaveShortcutSettings(overrides: overrides);
+Future<String> saveShortcutSettings({
+  required String overrides,
+  required bool preview,
+}) => RustLib.instance.api.crateApiSaveShortcutSettings(
+  overrides: overrides,
+  preview: preview,
+);
 
 Future<String> hooksList({required String machineId}) =>
     RustLib.instance.api.crateApiHooksList(machineId: machineId);
@@ -713,6 +794,10 @@ Future<String> duplicateHook({
   request: request,
 );
 
+/// Parses the hook definitions without submitting or modifying them.
+Future<String> previewHookImport({required String request}) =>
+    RustLib.instance.api.crateApiPreviewHookImport(request: request);
+
 Future<String> importHooks({
   required String machineId,
   required String request,
@@ -745,25 +830,8 @@ Future<String> testHook({required String machineId, required String request}) =>
       request: request,
     );
 
-Future<DevicePreferences> devicePreferences() =>
-    RustLib.instance.api.crateApiDevicePreferences();
-
-/// Transforms an already sampled, straight-alpha RGBA frame. No image is uploaded.
-Future<Uint8List?> backgroundFrame({
-  required List<int> rgba,
-  required int columns,
-  required int rows,
-  required String effectJson,
-  required int ink,
-  required bool gif,
-}) => RustLib.instance.api.crateApiBackgroundFrame(
-  rgba: rgba,
-  columns: columns,
-  rows: rows,
-  effectJson: effectJson,
-  ink: ink,
-  gif: gif,
-);
+Future<DevicePreferences> devicePreferences({required bool reset}) =>
+    RustLib.instance.api.crateApiDevicePreferences(reset: reset);
 
 Future<void> saveDevicePreferences({required DevicePreferences value}) =>
     RustLib.instance.api.crateApiSaveDevicePreferences(value: value);
@@ -895,17 +963,24 @@ Future<void> setProviderAccountEnabled({
   revision: revision,
 );
 
-/// Adds an API-key connection for a provider.
-Future<void> connectApiKeyAccount({
+/// Adds an API-key connection. False means it was refused; an error leaves
+/// the outcome unconfirmed.
+Future<bool> connectApiKeyAccount({
   required String machineId,
   required String providerId,
+  required String method,
   required String label,
   required String credential,
+  required String operationId,
+  required bool retry,
 }) => RustLib.instance.api.crateApiConnectApiKeyAccount(
   machineId: machineId,
   providerId: providerId,
+  method: method,
   label: label,
   credential: credential,
+  operationId: operationId,
+  retry: retry,
 );
 
 /// Removes an account.
@@ -919,9 +994,9 @@ Future<void> deleteProviderAccount({
   accountId: accountId,
 );
 
-/// The pools the machine has.
-Future<List<PoolRow>> poolsList({required String machineId}) =>
-    RustLib.instance.api.crateApiPoolsList(machineId: machineId);
+/// Lists pools on the machine, starting after the given cursor.
+Future<PoolListPage> poolsList({required String machineId, String? after}) =>
+    RustLib.instance.api.crateApiPoolsList(machineId: machineId, after: after);
 
 /// The agent profiles the machine has.
 Future<List<AgentRow>> agentsList({required String machineId}) =>
@@ -933,7 +1008,7 @@ Future<AgentEditor> loadAgentEditor({
 }) =>
     RustLib.instance.api.crateApiLoadAgentEditor(machineId: machineId, id: id);
 
-Future<void> saveAgentEditor({
+Future<AgentSaved> saveAgentEditor({
   required String machineId,
   required AgentEditor request,
   required bool delete,
@@ -954,38 +1029,103 @@ Future<void> duplicateAgent({
   revision: revision,
 );
 
-/// Reads whether the selected machine allows internet access.
-Future<bool> internet({required String machineId}) =>
-    RustLib.instance.api.crateApiInternet(machineId: machineId);
-
-/// Changes internet access without changing any tool rule.
-Future<void> setInternet({required String machineId, required bool enabled}) =>
-    RustLib.instance.api.crateApiSetInternet(
-      machineId: machineId,
-      enabled: enabled,
-    );
-
-/// The tool rules the machine keeps.
-Future<List<ToolRuleRow>> toolRules({required String machineId}) =>
+/// Reads the machine's tool policy.
+Future<ToolPolicySnapshot> toolRules({required String machineId}) =>
     RustLib.instance.api.crateApiToolRules(machineId: machineId);
 
 /// Tools offered by the machine's installed extensions and MCP servers.
 Future<List<ToolRuleChoice>> toolRuleChoices({required String machineId}) =>
     RustLib.instance.api.crateApiToolRuleChoices(machineId: machineId);
 
-/// Changes a tool rule's switches and choice.
-Future<void> updateToolRule({
+/// Changes one tool's rule, or every tool of a built-in group. Nothing is saved if the
+/// policy changed since `revision`.
+Future<PhoneRuleSave> saveToolRule({
   required String machineId,
   required String tool,
-  required bool enabled,
-  required bool granted,
-  required PhoneRule choice,
-}) => RustLib.instance.api.crateApiUpdateToolRule(
+  required PlatformInt64 revision,
+  required PhoneToolRuleChange change,
+}) => RustLib.instance.api.crateApiSaveToolRule(
   machineId: machineId,
   tool: tool,
-  enabled: enabled,
-  granted: granted,
-  choice: choice,
+  revision: revision,
+  change: change,
+);
+
+/// Reads the machine's model rules with its models and prompt library.
+Future<ModelRulesPage> modelRules({required String machineId}) =>
+    RustLib.instance.api.crateApiModelRules(machineId: machineId);
+
+/// Replaces one rule. Nothing is saved if the rules changed since `revision`.
+Future<PhoneModelRuleSave> saveModelRule({
+  required String machineId,
+  required PlatformInt64 revision,
+  required ModelRuleScope scope,
+  required PhoneModelRule rule,
+}) => RustLib.instance.api.crateApiSaveModelRule(
+  machineId: machineId,
+  revision: revision,
+  scope: scope,
+  rule: rule,
+);
+
+/// Reads the machine's prompt library.
+Future<PhonePromptLibrary> promptLibrary({required String machineId}) =>
+    RustLib.instance.api.crateApiPromptLibrary(machineId: machineId);
+
+/// Adds a library prompt, or changes the one with its id. Nothing is saved if the machine's
+/// settings changed since `revision`.
+Future<PhoneLibrarySave> saveLibraryPrompt({
+  required String machineId,
+  required PlatformInt64 revision,
+  required LibraryPromptRow prompt,
+}) => RustLib.instance.api.crateApiSaveLibraryPrompt(
+  machineId: machineId,
+  revision: revision,
+  prompt: prompt,
+);
+
+/// Deletes a library prompt. Stacks keep their copies of it as written text.
+Future<PhoneLibrarySave> deleteLibraryPrompt({
+  required String machineId,
+  required PlatformInt64 revision,
+  required String id,
+}) => RustLib.instance.api.crateApiDeleteLibraryPrompt(
+  machineId: machineId,
+  revision: revision,
+  id: id,
+);
+
+Future<PhonePromptStack> promptStack({
+  required String machineId,
+  required PhoneStackOwner owner,
+}) => RustLib.instance.api.crateApiPromptStack(
+  machineId: machineId,
+  owner: owner,
+);
+
+/// Replaces an agent's or bot's stack. Nothing is saved if the machine's settings changed since
+/// `revision`.
+Future<PhoneStackSave> savePromptStack({
+  required String machineId,
+  required PlatformInt64 revision,
+  required PhoneStackOwner owner,
+  required List<PhonePromptBlock> blocks,
+  required int remindEvery,
+}) => RustLib.instance.api.crateApiSavePromptStack(
+  machineId: machineId,
+  revision: revision,
+  owner: owner,
+  blocks: blocks,
+  remindEvery: remindEvery,
+);
+
+/// The system prompt and reminder prompt an agent or bot sends.
+Future<PhonePromptPreview> previewPromptStack({
+  required String machineId,
+  required PhoneStackOwner owner,
+}) => RustLib.instance.api.crateApiPreviewPromptStack(
+  machineId: machineId,
+  owner: owner,
 );
 
 /// A report for the exact captured query.
@@ -1047,7 +1187,50 @@ Future<UsageSummary> usageSummary({
 Future<List<UsageAccountRow>> usageAccounts({required String machineId}) =>
     RustLib.instance.api.crateApiUsageAccounts(machineId: machineId);
 
-/// The memory mode and context budget.
+/// The saved resets an account used, the latest first (up to 100).
+Future<List<PhoneUsedReset>> resetHistory({
+  required String machineId,
+  required String providerId,
+  required String accountId,
+}) => RustLib.instance.api.crateApiResetHistory(
+  machineId: machineId,
+  providerId: providerId,
+  accountId: accountId,
+);
+
+/// Uses the account's saved reset that expires soonest. Retrying with the same `operation_id`
+/// reads the first attempt back and never uses a second reset.
+Future<PhoneResetOutcome> useSavedReset({
+  required String machineId,
+  required String providerId,
+  required String accountId,
+  required String operationId,
+}) => RustLib.instance.api.crateApiUseSavedReset(
+  machineId: machineId,
+  providerId: providerId,
+  accountId: accountId,
+  operationId: operationId,
+);
+
+/// The accounts the Dashboard's Usage section shows.
+Future<DashboardAccounts> dashboardAccounts({required String machineId}) =>
+    RustLib.instance.api.crateApiDashboardAccounts(machineId: machineId);
+
+/// The days starting at `starts` (local midnights, oldest first) up to `now`, for the
+/// Dashboard's Used card.
+Future<List<UsedDay>> usedDays({
+  required String machineId,
+  required Int64List starts,
+  required PlatformInt64 now,
+  required int utcOffsetMinutes,
+}) => RustLib.instance.api.crateApiUsedDays(
+  machineId: machineId,
+  starts: starts,
+  now: now,
+  utcOffsetMinutes: utcOffsetMinutes,
+);
+
+/// How agents remember and the memory agent's model.
 Future<MemorySettingsView> memorySettings({required String machineId}) =>
     RustLib.instance.api.crateApiMemorySettings(machineId: machineId);
 
@@ -1059,74 +1242,169 @@ Future<void> saveMemorySettings({
   request: request,
 );
 
-Future<InstructionsView> loadInstructions({required String machineId}) =>
-    RustLib.instance.api.crateApiLoadInstructions(machineId: machineId);
+/// How many things the memory agent knows.
+Future<PlatformInt64> memoryKnowledgeCount({required String machineId}) =>
+    RustLib.instance.api.crateApiMemoryKnowledgeCount(machineId: machineId);
 
-Future<void> saveInstructions({
+/// The embedding models offered: this machine's, then each provider account's.
+Future<List<EmbeddingModelRow>> embeddingModels({required String machineId}) =>
+    RustLib.instance.api.crateApiEmbeddingModels(machineId: machineId);
+
+/// Downloads a local model if needed and embeds what it knows with the saved model.
+Future<EmbeddingSetupView> startEmbedding({
   required String machineId,
   required PlatformInt64 revision,
-  required String text,
-}) => RustLib.instance.api.crateApiSaveInstructions(
+  required String modelId,
+}) => RustLib.instance.api.crateApiStartEmbedding(
   machineId: machineId,
   revision: revision,
-  text: text,
+  modelId: modelId,
 );
 
-Future<void> saveMemoryFile({
+Future<EmbeddingSetupView> embeddingSetup({
   required String machineId,
-  required String expected,
-  required String text,
-}) => RustLib.instance.api.crateApiSaveMemoryFile(
+  required String operationId,
+}) => RustLib.instance.api.crateApiEmbeddingSetup(
   machineId: machineId,
-  expected: expected,
-  text: text,
+  operationId: operationId,
 );
 
-/// The memory file's text.
-Future<String> memoryFile({required String machineId}) =>
-    RustLib.instance.api.crateApiMemoryFile(machineId: machineId);
+/// Embeds what it knows again with the saved model, as seen from `chat_id`.
+/// The number of notes queued; zero when there was nothing to embed.
+Future<PlatformInt64> reembedMemory({
+  required String machineId,
+  required PlatformInt64 revision,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiReembedMemory(
+  machineId: machineId,
+  revision: revision,
+  chatId: chatId,
+);
 
-Future<SavedMemoriesPage> savedMemories({
+/// The share of notes embedded while a rebuild runs; none once nothing waits.
+Future<int?> memoryEmbeddedShare({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiMemoryEmbeddedShare(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+/// What it knows that matches, as seen from `chat_id`: by its words, or by
+/// meaning when embeddings are ready.
+Future<MemorySearchView> searchMemory({
   required String machineId,
   required PlatformInt64 chatId,
   required String query,
-  String? after,
-}) => RustLib.instance.api.crateApiSavedMemories(
+  required bool meaning,
+}) => RustLib.instance.api.crateApiSearchMemory(
   machineId: machineId,
   chatId: chatId,
   query: query,
-  after: after,
+  meaning: meaning,
 );
 
-Future<void> saveSavedMemory({
+/// Asks the memory agent a question about what it knows, as seen from
+/// `chat_id` (0 for what it knows about you); its model answers in words and
+/// cites the notes it used.
+Future<MemoryAgentAnswerView> askMemoryAgent({
   required String machineId,
   required PlatformInt64 chatId,
-  required SavedMemoryRow record,
-  required String title,
-  required String content,
-  required bool delete,
-}) => RustLib.instance.api.crateApiSaveSavedMemory(
+  required String question,
+}) => RustLib.instance.api.crateApiAskMemoryAgent(
   machineId: machineId,
   chatId: chatId,
-  record: record,
-  title: title,
-  content: content,
-  delete: delete,
+  question: question,
 );
+
+/// Forgets one thing it knows.
+Future<void> forgetMemory({
+  required String machineId,
+  required PlatformInt64 chatId,
+  required String id,
+  required PlatformInt64 version,
+}) => RustLib.instance.api.crateApiForgetMemory(
+  machineId: machineId,
+  chatId: chatId,
+  id: id,
+  version: version,
+);
+
+/// Forgets everything it knows that `chat_id` can see; returns how many.
+Future<PlatformInt64> forgetAllMemories({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiForgetAllMemories(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+Future<ServingView> modelServing({required String machineId}) =>
+    RustLib.instance.api.crateApiModelServing(machineId: machineId);
+
+/// Saves the switches, port and served models; the reply carries the next revision.
+Future<ServingSettings> saveModelServing({
+  required String machineId,
+  required ServingSettings settings,
+}) => RustLib.instance.api.crateApiSaveModelServing(
+  machineId: machineId,
+  settings: settings,
+);
+
+/// Makes an API key. Empty models lets it call every served model.
+Future<CreatedServingKeyRow> createServingKey({
+  required String machineId,
+  required String label,
+  PlatformInt64? expiresAt,
+  required List<String> models,
+}) => RustLib.instance.api.crateApiCreateServingKey(
+  machineId: machineId,
+  label: label,
+  expiresAt: expiresAt,
+  models: models,
+);
+
+Future<void> revokeServingKey({
+  required String machineId,
+  required String id,
+}) =>
+    RustLib.instance.api.crateApiRevokeServingKey(machineId: machineId, id: id);
 
 /// Transcribes a microphone recording through the machine's saved media settings.
-Future<String> transcribeRecording({
+Future<String> uploadRecording({
   required String machineId,
   required PlatformInt64 chatId,
+  required String operationId,
   required List<int> bytes,
-}) => RustLib.instance.api.crateApiTranscribeRecording(
+}) => RustLib.instance.api.crateApiUploadRecording(
   machineId: machineId,
   chatId: chatId,
+  operationId: operationId,
   bytes: bytes,
 );
 
-Future<MediaPreferences> loadMediaPreferences({required String machineId}) =>
-    RustLib.instance.api.crateApiLoadMediaPreferences(machineId: machineId);
+/// Transcribes an uploaded recording through the machine's saved media settings.
+Future<String> transcribeRecording({
+  required String machineId,
+  required PlatformInt64 chatId,
+  required String operationId,
+  required String attachment,
+  required bool resume,
+}) => RustLib.instance.api.crateApiTranscribeRecording(
+  machineId: machineId,
+  chatId: chatId,
+  operationId: operationId,
+  attachment: attachment,
+  resume: resume,
+);
+
+Future<MediaPreferences> loadMediaPreferences({
+  required String machineId,
+  required bool includeChoices,
+}) => RustLib.instance.api.crateApiLoadMediaPreferences(
+  machineId: machineId,
+  includeChoices: includeChoices,
+);
 
 Future<PlatformInt64> saveMediaPreferences({
   required String machineId,
@@ -1204,64 +1482,24 @@ Future<void> attentionDismiss({
   eventId: eventId,
 );
 
-Future<PhoneResetView> inspectReset({
+Future<ScheduleHistoryPage> scheduleHistory({
   required String machineId,
-  required String providerId,
-  required String accountId,
-}) => RustLib.instance.api.crateApiInspectReset(
+  required String id,
+  PlatformInt64? before,
+}) => RustLib.instance.api.crateApiScheduleHistory(
   machineId: machineId,
-  providerId: providerId,
-  accountId: accountId,
+  id: id,
+  before: before,
 );
 
-Future<PhoneResetView> redeemReset({
+/// One page of schedules, excluding removed rows.
+Future<ScheduleListPage> schedulesList({
   required String machineId,
-  required String providerId,
-  required String accountId,
-  required BigInt expectedQuotaRevision,
-}) => RustLib.instance.api.crateApiRedeemReset(
+  String? after,
+}) => RustLib.instance.api.crateApiSchedulesList(
   machineId: machineId,
-  providerId: providerId,
-  accountId: accountId,
-  expectedQuotaRevision: expectedQuotaRevision,
+  after: after,
 );
-
-Future<PhoneResetView> checkReset({
-  required String machineId,
-  required String providerId,
-  required String accountId,
-  required String operationId,
-  required BigInt quotaRevision,
-}) => RustLib.instance.api.crateApiCheckReset(
-  machineId: machineId,
-  providerId: providerId,
-  accountId: accountId,
-  operationId: operationId,
-  quotaRevision: quotaRevision,
-);
-
-Future<PhoneResetView> refreshResetQuota({
-  required String machineId,
-  required String providerId,
-  required String accountId,
-}) => RustLib.instance.api.crateApiRefreshResetQuota(
-  machineId: machineId,
-  providerId: providerId,
-  accountId: accountId,
-);
-
-/// Pauses a schedule at its current revision, as a blocked schedule's Pause does.
-Future<void> schedulePause({
-  required String machineId,
-  required String scheduleId,
-}) => RustLib.instance.api.crateApiSchedulePause(
-  machineId: machineId,
-  scheduleId: scheduleId,
-);
-
-/// The schedules that are not removed.
-Future<List<ScheduleRow>> schedulesList({required String machineId}) =>
-    RustLib.instance.api.crateApiSchedulesList(machineId: machineId);
 
 /// Pauses or resumes a schedule. `revision` is the one the page last read.
 Future<void> setSchedulePaused({
@@ -1274,6 +1512,35 @@ Future<void> setSchedulePaused({
   id: id,
   revision: revision,
   paused: paused,
+);
+
+/// Runs (`run`) or skips an occurrence of a schedule set to ask each time.
+Future<void> decideScheduleOccurrence({
+  required String machineId,
+  required String id,
+  required PlatformInt64 revision,
+  required String occurrenceId,
+  required bool run,
+}) => RustLib.instance.api.crateApiDecideScheduleOccurrence(
+  machineId: machineId,
+  id: id,
+  revision: revision,
+  occurrenceId: occurrenceId,
+  run: run,
+);
+
+/// Runs a schedule now. A retry of an unconfirmed start passes the same
+/// `operation_id`; a new id would start a second run.
+Future<void> runScheduleNow({
+  required String machineId,
+  required String id,
+  required PlatformInt64 revision,
+  required String operationId,
+}) => RustLib.instance.api.crateApiRunScheduleNow(
+  machineId: machineId,
+  id: id,
+  revision: revision,
+  operationId: operationId,
 );
 
 /// Removes a schedule. `revision` is the one the page last read.
@@ -1379,7 +1646,9 @@ Future<void> saveMachineDefaults({
 Future<String> newScheduleId({required String machineId}) =>
     RustLib.instance.api.crateApiNewScheduleId(machineId: machineId);
 
-Future<void> saveSchedule({
+/// Saves a schedule and answers it as the machine saved it: the revision the
+/// next save expects, its next run and its definition.
+Future<ScheduleRow> saveSchedule({
   required String machineId,
   required String request,
 }) => RustLib.instance.api.crateApiSaveSchedule(
@@ -1394,6 +1663,15 @@ Future<String> resolveScheduleTime({
   machineId: machineId,
   request: request,
 );
+
+/// The time zones the schedule time sheet lists.
+ScheduleZones scheduleTimeZones() =>
+    RustLib.instance.api.crateApiScheduleTimeZones();
+
+/// The machine's saved workflows, for an After an event schedule.
+Future<List<ScheduleWorkflowRow>> scheduleWorkflows({
+  required String machineId,
+}) => RustLib.instance.api.crateApiScheduleWorkflows(machineId: machineId);
 
 Future<String> providerTools({required String machineId}) =>
     RustLib.instance.api.crateApiProviderTools(machineId: machineId);
@@ -1484,6 +1762,16 @@ Future<void> uninstallExtension({
 /// One bounded page of the machine's saved MCP definitions.
 Future<PhoneMcpPage> mcpList({required String machineId, String? after}) =>
     RustLib.instance.api.crateApiMcpList(machineId: machineId, after: after);
+
+/// Imports a standard MCP config (`mcpServers`). Each `env` value becomes a named secret on the
+/// machine; the servers start off and keep only the secret's name.
+Future<List<PhoneMcpServer>> importMcpServers({
+  required String machineId,
+  required String json,
+}) => RustLib.instance.api.crateApiImportMcpServers(
+  machineId: machineId,
+  json: json,
+);
 
 Future<PhoneMcpServer> configureMcpServer({
   required String machineId,
@@ -1589,6 +1877,57 @@ Future<void> revokeConnectorSenderGrant({
 Future<List<ConnectorRow>> connectorsList({required String machineId}) =>
     RustLib.instance.api.crateApiConnectorsList(machineId: machineId);
 
+/// Checks credentials at the revision shown in the connector detail.
+Future<String> checkConnectorCredentials({
+  required String machineId,
+  required String request,
+}) => RustLib.instance.api.crateApiCheckConnectorCredentials(
+  machineId: machineId,
+  request: request,
+);
+
+/// Activates a saved connector, replacing a binding only with an explicit switch request.
+Future<void> activateConnector({
+  required String machineId,
+  required String request,
+}) => RustLib.instance.api.crateApiActivateConnector(
+  machineId: machineId,
+  request: request,
+);
+
+/// Issues a pair code for a saved, active connector at this revision.
+Future<ConnectorPairCodeView> connectorPairCode({
+  required String machineId,
+  required String connectionId,
+  required PlatformInt64 revision,
+}) => RustLib.instance.api.crateApiConnectorPairCode(
+  machineId: machineId,
+  connectionId: connectionId,
+  revision: revision,
+);
+
+/// The chats that sent the current pair code. Pairing grants nothing until saved.
+Future<List<PhoneConnectorPairCandidate>> connectorPairCandidates({
+  required String machineId,
+  required String connectionId,
+  required PlatformInt64 revision,
+}) => RustLib.instance.api.crateApiConnectorPairCandidates(
+  machineId: machineId,
+  connectionId: connectionId,
+  revision: revision,
+);
+
+/// Removes a connector, at the revision shown.
+Future<void> removeConnector({
+  required String machineId,
+  required String connectionId,
+  required PlatformInt64 revision,
+}) => RustLib.instance.api.crateApiRemoveConnector(
+  machineId: machineId,
+  connectionId: connectionId,
+  revision: revision,
+);
+
 /// Asks a connector that gave up to connect again, at its current revision.
 Future<void> connectorReconnect({
   required String machineId,
@@ -1612,11 +1951,14 @@ Future<String> saveEditorSettings({
 );
 
 /// Saves write-only secret input and safe metadata under an exact revision.
-Future<void> saveSecret({required String machineId, required String request}) =>
-    RustLib.instance.api.crateApiSaveSecret(
-      machineId: machineId,
-      request: request,
-    );
+/// Returns the saved row so the next edit uses its new revision.
+Future<SecretRow> saveSecret({
+  required String machineId,
+  required String request,
+}) => RustLib.instance.api.crateApiSaveSecret(
+  machineId: machineId,
+  request: request,
+);
 
 /// A bounded audit page for the selected secret, in the service's JSON format.
 Future<String> secretAudit({
@@ -1638,17 +1980,6 @@ Future<String> secretConsumerCandidates({
   machineId: machineId,
   projectDirectoryId: projectDirectoryId,
   after: after,
-);
-
-/// Changes only who can use the selected secret; never replaces its value.
-Future<SecretRow> saveSecretConsumers({
-  required String machineId,
-  required SecretRow selected,
-  required String consumers,
-}) => RustLib.instance.api.crateApiSaveSecretConsumers(
-  machineId: machineId,
-  selected: selected,
-  consumers: consumers,
 );
 
 Future<void> revokeSecret({
@@ -1711,7 +2042,7 @@ Future<String> previewBackupImport({
 );
 
 /// Apply the exact reviewed import preview and revision.
-Future<String> applyBackupImport({
+Future<BackupImportOutcome> applyBackupImport({
   required String machineId,
   required String request,
 }) => RustLib.instance.api.crateApiApplyBackupImport(
@@ -1773,13 +2104,39 @@ Future<String> storageSettings({required String machineId}) =>
 Future<List<SecretRow>> secretsList({required String machineId}) =>
     RustLib.instance.api.crateApiSecretsList(machineId: machineId);
 
+/// Gives one of your secrets to a saved project (or takes it back). The value
+/// never moves; the secret stays yours.
+Future<void> setProjectSecretGrant({
+  required String machineId,
+  required String secretId,
+  required PlatformInt64 revision,
+  required PlatformInt64 projectId,
+  required String directoryId,
+  required bool granted,
+}) => RustLib.instance.api.crateApiSetProjectSecretGrant(
+  machineId: machineId,
+  secretId: secretId,
+  revision: revision,
+  projectId: projectId,
+  directoryId: directoryId,
+  granted: granted,
+);
+
+/// The project's own secrets, then yours given to it.
 Future<List<SecretRow>> projectSecrets({
   required String machineId,
-  required PlatformInt64 projectId,
+  required String projectDirectoryId,
 }) => RustLib.instance.api.crateApiProjectSecrets(
   machineId: machineId,
-  projectId: projectId,
+  projectDirectoryId: projectDirectoryId,
 );
+
+/// A bot's own secrets. They are private to it and never in the other lists.
+Future<List<SecretRow>> botSecrets({
+  required String machineId,
+  required String botId,
+}) =>
+    RustLib.instance.api.crateApiBotSecrets(machineId: machineId, botId: botId);
 
 Future<String> diagnosticsBundle({required String machineId}) =>
     RustLib.instance.api.crateApiDiagnosticsBundle(machineId: machineId);
@@ -1860,27 +2217,35 @@ Future<PhoneCheckout> phoneCheckout({
   chatId: chatId,
 );
 
-/// Call after confirming the selected branch/worktree and saving editor changes.
-Future<void> phoneSelectCheckout({
+/// Call after confirming the selected branch/worktree and saving editor changes. Neither a
+/// branch nor a worktree is Agent picks. `stash` keeps uncommitted changes in a stash when
+/// switching branch.
+Future<PhoneCheckoutIssue?> phoneSelectCheckout({
   required String machineId,
   required PlatformInt64 chatId,
+  required String directoryId,
   PhoneBranch? branch,
   String? worktree,
+  required bool stash,
 }) => RustLib.instance.api.crateApiPhoneSelectCheckout(
   machineId: machineId,
   chatId: chatId,
+  directoryId: directoryId,
   branch: branch,
   worktree: worktree,
+  stash: stash,
 );
 
 Future<PhoneDirectory> phoneFiles({
   required String machineId,
   required PlatformInt64 chatId,
   required String path,
+  String? cursor,
 }) => RustLib.instance.api.crateApiPhoneFiles(
   machineId: machineId,
   chatId: chatId,
   path: path,
+  cursor: cursor,
 );
 
 Future<PhoneFile> phoneOpenFile({
@@ -1893,7 +2258,8 @@ Future<PhoneFile> phoneOpenFile({
   path: path,
 );
 
-Future<PhoneFile> phoneSaveFile({
+/// Returns None on a revision conflict, not a transport failure.
+Future<PhoneFile?> phoneSaveFile({
   required String machineId,
   required PlatformInt64 chatId,
   required PhoneFile file,
@@ -1903,61 +2269,95 @@ Future<PhoneFile> phoneSaveFile({
   file: file,
 );
 
+/// Resolves the scope to keep fixed across retries of a terminal start.
+Future<PhoneTerminalScope> phoneTerminalScope({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiPhoneTerminalScope(
+  machineId: machineId,
+  chatId: chatId,
+);
+
 /// Call only after the person acknowledges full host OS access.
 Future<PhoneTerminalView> phoneStartTerminal({
   required String machineId,
-  required PlatformInt64 chatId,
+  required PhoneTerminalScope scope,
   required String operationId,
   required int cols,
   required int rows,
+  required bool fullHostAccess,
 }) => RustLib.instance.api.crateApiPhoneStartTerminal(
   machineId: machineId,
-  chatId: chatId,
+  scope: scope,
   operationId: operationId,
   cols: cols,
   rows: rows,
+  fullHostAccess: fullHostAccess,
 );
 
 Future<PhoneTerminalView> phoneReadTerminal({
   required String machineId,
-  required PlatformInt64 chatId,
+  required PhoneTerminalScope scope,
   required String sessionId,
+  BigInt? afterRevision,
 }) => RustLib.instance.api.crateApiPhoneReadTerminal(
   machineId: machineId,
-  chatId: chatId,
+  scope: scope,
   sessionId: sessionId,
+  afterRevision: afterRevision,
 );
 
 Future<PhoneTerminalView> phoneTerminalInput({
   required String machineId,
-  required PlatformInt64 chatId,
+  required PhoneTerminalScope scope,
   required String sessionId,
   required BigInt sequence,
   required String text,
   required bool close,
+  required bool paste,
 }) => RustLib.instance.api.crateApiPhoneTerminalInput(
   machineId: machineId,
-  chatId: chatId,
+  scope: scope,
   sessionId: sessionId,
   sequence: sequence,
   text: text,
   close: close,
+  paste: paste,
 );
 
 Future<PhoneTerminalView> phoneResizeTerminal({
   required String machineId,
-  required PlatformInt64 chatId,
+  required PhoneTerminalScope scope,
   required String sessionId,
   required BigInt sequence,
   required int cols,
   required int rows,
 }) => RustLib.instance.api.crateApiPhoneResizeTerminal(
   machineId: machineId,
-  chatId: chatId,
+  scope: scope,
   sessionId: sessionId,
   sequence: sequence,
   cols: cols,
   rows: rows,
+);
+
+/// Encodes a phone key with the same terminal modes as the other clients.
+String? phoneEncodeTerminalKey({
+  required String key,
+  required bool ctrl,
+  required bool alt,
+  required bool shift,
+  required bool keypad,
+  required bool applicationCursor,
+  required bool applicationKeypad,
+}) => RustLib.instance.api.crateApiPhoneEncodeTerminalKey(
+  key: key,
+  ctrl: ctrl,
+  alt: alt,
+  shift: shift,
+  keypad: keypad,
+  applicationCursor: applicationCursor,
+  applicationKeypad: applicationKeypad,
 );
 
 Future<PhoneSubagentBar> phoneSubagentBar({
@@ -1970,7 +2370,8 @@ Future<PhoneSubagentBar> phoneSubagentBar({
   viewingWorkerChat: viewingWorkerChat,
 );
 
-Future<List<PhoneWorker>> phoneSubagents({
+/// Returns None when the read failed temporarily and can be retried.
+Future<PhoneWorkers?> phoneSubagents({
   required String machineId,
   required PlatformInt64 chatId,
 }) => RustLib.instance.api.crateApiPhoneSubagents(
@@ -1988,11 +2389,114 @@ Stream<PhoneBrowserUpdate> phoneWatchBrowser({
   required String machineId,
   required String profile,
   required BrowserWatch watch,
+  required PhoneLive live,
 }) => RustLib.instance.api.crateApiPhoneWatchBrowser(
   machineId: machineId,
   profile: profile,
   watch: watch,
+  live: live,
 );
+
+PhoneLive newPhoneLive() => RustLib.instance.api.crateApiNewPhoneLive();
+
+/// The Flutter texture the live picture is drawn on; 0 for none.
+void phoneLiveTexture({
+  required PhoneLive live,
+  required PlatformInt64 texture,
+}) =>
+    RustLib.instance.api.crateApiPhoneLiveTexture(live: live, texture: texture);
+
+/// The browser is on screen. Only then does the phone hold the input channel that also
+/// brings the live picture.
+void phoneLiveVisible({required PhoneLive live, required bool visible}) =>
+    RustLib.instance.api.crateApiPhoneLiveVisible(live: live, visible: visible);
+
+/// Report the next live picture even if nothing about it changed.
+void phoneLiveReportNext({required PhoneLive live}) =>
+    RustLib.instance.api.crateApiPhoneLiveReportNext(live: live);
+
+/// A tap at x, y on the shown page picture, `width` x `height` logical pixels. False when
+/// it did not go on the live channel; the app then clicks over HTTP.
+bool phoneLiveTap({
+  required PhoneLive live,
+  required List<int> lease,
+  required double x,
+  required double y,
+  required double width,
+  required double height,
+}) => RustLib.instance.api.crateApiPhoneLiveTap(
+  live: live,
+  lease: lease,
+  x: x,
+  y: y,
+  width: width,
+  height: height,
+);
+
+/// A finger at x, y dragging the page picture by dx, dy logical pixels; `page_width` is
+/// the page's width in CSS pixels. False when it did not go on the live channel.
+bool phoneLivePan({
+  required PhoneLive live,
+  required List<int> lease,
+  required double x,
+  required double y,
+  required double width,
+  required double height,
+  required double dx,
+  required double dy,
+  required double pageWidth,
+}) => RustLib.instance.api.crateApiPhoneLivePan(
+  live: live,
+  lease: lease,
+  x: x,
+  y: y,
+  width: width,
+  height: height,
+  dx: dx,
+  dy: dy,
+  pageWidth: pageWidth,
+);
+
+/// A hardware keyboard key by its USB HID usage (Flutter's `usbHidUsage`), with the text
+/// it typed on the way down. False when it did not go on the live channel; the app then
+/// types or presses it over HTTP.
+bool phoneLiveKey({
+  required PhoneLive live,
+  required List<int> lease,
+  required int usage,
+  String? character,
+  required bool down,
+  required bool shift,
+  required bool shortcut,
+}) => RustLib.instance.api.crateApiPhoneLiveKey(
+  live: live,
+  lease: lease,
+  usage: usage,
+  character: character,
+  down: down,
+  shift: shift,
+  shortcut: shortcut,
+);
+
+/// Text from the page keyboard. Returns what did not go on the live channel, for the app
+/// to type over HTTP; empty when all of it went.
+String phoneLiveText({
+  required PhoneLive live,
+  required List<int> lease,
+  required String text,
+}) => RustLib.instance.api.crateApiPhoneLiveText(
+  live: live,
+  lease: lease,
+  text: text,
+);
+
+/// The key name (Enter, ArrowLeft, F5...) to press over HTTP for a key that types no text.
+String? phoneLiveKeyName({required int usage}) =>
+    RustLib.instance.api.crateApiPhoneLiveKeyName(usage: usage);
+
+/// The decoder now drawing the live picture and its counts; None while none runs.
+PhoneLiveStats? phoneLiveStats({required PhoneLive live}) =>
+    RustLib.instance.api.crateApiPhoneLiveStats(live: live);
 
 Future<String> phoneBrowserProfiles({required String machineId}) =>
     RustLib.instance.api.crateApiPhoneBrowserProfiles(machineId: machineId);
@@ -2004,6 +2508,11 @@ Future<String> phoneChangeBrowserProfiles({
   machineId: machineId,
   requestJson: requestJson,
 );
+
+/// Clears history, saved tabs and caches of the owner's browser profiles; sign-ins stay.
+/// Returns how many profiles were cleared.
+Future<int> phoneClearBrowsingData({required String machineId}) =>
+    RustLib.instance.api.crateApiPhoneClearBrowsingData(machineId: machineId);
 
 Future<PhoneBrowserView> phoneBrowserControl({
   required String machineId,
@@ -2035,7 +2544,7 @@ Future<PhoneBrowserView> phoneBrowserInput({
   y: y,
 );
 
-Future<PhoneBrowserView> phoneBrowserGrant({
+Future<String> phoneBrowserGrant({
   required String machineId,
   required String profile,
   required String grant,
@@ -2045,11 +2554,72 @@ Future<PhoneBrowserView> phoneBrowserGrant({
   grant: grant,
 );
 
+/// Starts, shows or drives the chat's desktop (a bot's, with `bot_id`).
+Future<PhoneDesktopView> phoneDesktop({
+  required String machineId,
+  required PlatformInt64 chatId,
+  String? botId,
+  required PhoneDesktopAction action,
+}) => RustLib.instance.api.crateApiPhoneDesktop(
+  machineId: machineId,
+  chatId: chatId,
+  botId: botId,
+  action: action,
+);
+
+JobOutputWatch newJobOutputWatch() =>
+    RustLib.instance.api.crateApiNewJobOutputWatch();
+
+void cancelJobOutputWatch({required JobOutputWatch watch}) =>
+    RustLib.instance.api.crateApiCancelJobOutputWatch(watch: watch);
+
+/// Streams a chat's background command output from `after_offset` (its retained
+/// tail when none) until the command ends or this watch is cancelled.
+Stream<PhoneJobOutputUpdate> phoneWatchJobOutput({
+  required String machineId,
+  required PlatformInt64 chatId,
+  required String jobId,
+  PlatformInt64? afterOffset,
+  required JobOutputWatch watch,
+}) => RustLib.instance.api.crateApiPhoneWatchJobOutput(
+  machineId: machineId,
+  chatId: chatId,
+  jobId: jobId,
+  afterOffset: afterOffset,
+  watch: watch,
+);
+
+/// A chat's newest background commands.
+Future<List<PhoneBackgroundJob>> chatBackgroundJobs({
+  required String machineId,
+  required PlatformInt64 chatId,
+}) => RustLib.instance.api.crateApiChatBackgroundJobs(
+  machineId: machineId,
+  chatId: chatId,
+);
+
+/// Stops a chat's background command; its output stays readable.
+Future<void> stopBackgroundJob({
+  required String machineId,
+  required PlatformInt64 chatId,
+  required String jobId,
+}) => RustLib.instance.api.crateApiStopBackgroundJob(
+  machineId: machineId,
+  chatId: chatId,
+  jobId: jobId,
+);
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<BrowserWatch>>
 abstract class BrowserWatch implements RustOpaqueInterface {}
 
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<JobOutputWatch>>
+abstract class JobOutputWatch implements RustOpaqueInterface {}
+
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<MachineWatch>>
 abstract class MachineWatch implements RustOpaqueInterface {}
+
+// Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<PhoneLive>>
+abstract class PhoneLive implements RustOpaqueInterface {}
 
 // Rust type: RustOpaqueMoi<flutter_rust_bridge::for_generated::RustAutoOpaqueInner<RunWatch>>
 abstract class RunWatch implements RustOpaqueInterface {}
@@ -2091,43 +2661,6 @@ class AccessOption {
           title == other.title &&
           hint == other.hint &&
           short == other.short;
-}
-
-/// One account of a provider. `ready` is the web's Ready status: enabled and
-/// not waiting for a claim.
-class AccountChoice {
-  final String id;
-  final String providerId;
-  final String label;
-  final bool ready;
-  final bool credentialPresent;
-
-  const AccountChoice({
-    required this.id,
-    required this.providerId,
-    required this.label,
-    required this.ready,
-    required this.credentialPresent,
-  });
-
-  @override
-  int get hashCode =>
-      id.hashCode ^
-      providerId.hashCode ^
-      label.hashCode ^
-      ready.hashCode ^
-      credentialPresent.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is AccountChoice &&
-          runtimeType == other.runtimeType &&
-          id == other.id &&
-          providerId == other.providerId &&
-          label == other.label &&
-          ready == other.ready &&
-          credentialPresent == other.credentialPresent;
 }
 
 /// The account a machine reports for this phone's session.
@@ -2242,7 +2775,6 @@ class AgentEditor {
   final String icon;
   final List<String>? tools;
   final PhoneModelSelection? modelSelection;
-  final AgentModelReadiness modelReadiness;
   final AgentTailFile? tail;
 
   const AgentEditor({
@@ -2259,7 +2791,6 @@ class AgentEditor {
     required this.icon,
     this.tools,
     this.modelSelection,
-    required this.modelReadiness,
     this.tail,
   });
 
@@ -2278,7 +2809,6 @@ class AgentEditor {
       icon.hashCode ^
       tools.hashCode ^
       modelSelection.hashCode ^
-      modelReadiness.hashCode ^
       tail.hashCode;
 
   @override
@@ -2299,11 +2829,8 @@ class AgentEditor {
           icon == other.icon &&
           tools == other.tools &&
           modelSelection == other.modelSelection &&
-          modelReadiness == other.modelReadiness &&
           tail == other.tail;
 }
-
-enum AgentModelReadiness { notSelected, notReady, ready }
 
 /// One agent profile on the Agents page.
 class AgentRow {
@@ -2317,7 +2844,6 @@ class AgentRow {
   /// The provider and the model the agent uses.
   final String modelLine;
   final PhoneModelSelection? modelSelection;
-  final AgentModelReadiness modelReadiness;
   final AgentTailFile? tail;
   final List<String>? tools;
   final String icon;
@@ -2329,7 +2855,6 @@ class AgentRow {
     required this.description,
     required this.modelLine,
     this.modelSelection,
-    required this.modelReadiness,
     this.tail,
     this.tools,
     required this.icon,
@@ -2343,7 +2868,6 @@ class AgentRow {
       description.hashCode ^
       modelLine.hashCode ^
       modelSelection.hashCode ^
-      modelReadiness.hashCode ^
       tail.hashCode ^
       tools.hashCode ^
       icon.hashCode;
@@ -2359,10 +2883,29 @@ class AgentRow {
           description == other.description &&
           modelLine == other.modelLine &&
           modelSelection == other.modelSelection &&
-          modelReadiness == other.modelReadiness &&
           tail == other.tail &&
           tools == other.tools &&
           icon == other.icon;
+}
+
+/// What a save left: the agent's id (a new agent's is made here; empty after
+/// a delete) and the machine's settings revision to save against next.
+class AgentSaved {
+  final String id;
+  final PlatformInt64 revision;
+
+  const AgentSaved({required this.id, required this.revision});
+
+  @override
+  int get hashCode => id.hashCode ^ revision.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AgentSaved &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          revision == other.revision;
 }
 
 class AgentTailFile {
@@ -2409,6 +2952,62 @@ class AppearanceOptions {
           codeSizeMax == other.codeSizeMax;
 }
 
+/// How the project chat a bot started is doing, for the bot chat's card.
+class AskedChatView {
+  /// The chat, to open it; none once it is gone.
+  final RememberedChatSummary? chat;
+  final PhoneRowStatus status;
+
+  /// What the project's agent said last, once the chat has settled.
+  final String? answer;
+
+  /// Unix seconds of that answer.
+  final PlatformInt64? answeredAt;
+
+  const AskedChatView({
+    this.chat,
+    required this.status,
+    this.answer,
+    this.answeredAt,
+  });
+
+  @override
+  int get hashCode =>
+      chat.hashCode ^ status.hashCode ^ answer.hashCode ^ answeredAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AskedChatView &&
+          runtimeType == other.runtimeType &&
+          chat == other.chat &&
+          status == other.status &&
+          answer == other.answer &&
+          answeredAt == other.answeredAt;
+}
+
+/// A bot's `message_project_agent` call: the project it asked and, once
+/// started, the chat and run on the project's side.
+class AskedProjectCall {
+  final String projectId;
+  final PlatformInt64? chatId;
+  final String? runId;
+
+  const AskedProjectCall({required this.projectId, this.chatId, this.runId});
+
+  @override
+  int get hashCode => projectId.hashCode ^ chatId.hashCode ^ runId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AskedProjectCall &&
+          runtimeType == other.runtimeType &&
+          projectId == other.projectId &&
+          chatId == other.chatId &&
+          runId == other.runId;
+}
+
 class AttachmentChunk {
   final Uint8List bytes;
   final BigInt total;
@@ -2433,17 +3032,23 @@ class AttachmentInfo {
   final String name;
   final String contentType;
   final BigInt size;
+  final String sizeLabel;
 
   const AttachmentInfo({
     required this.id,
     required this.name,
     required this.contentType,
     required this.size,
+    required this.sizeLabel,
   });
 
   @override
   int get hashCode =>
-      id.hashCode ^ name.hashCode ^ contentType.hashCode ^ size.hashCode;
+      id.hashCode ^
+      name.hashCode ^
+      contentType.hashCode ^
+      size.hashCode ^
+      sizeLabel.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2453,7 +3058,8 @@ class AttachmentInfo {
           id == other.id &&
           name == other.name &&
           contentType == other.contentType &&
-          size == other.size;
+          size == other.size &&
+          sizeLabel == other.sizeLabel;
 }
 
 /// The provider account an upkeep row is about, named for the row.
@@ -2526,10 +3132,12 @@ sealed class AttentionKind with _$AttentionKind {
     required String action,
     String? command,
     required String scope,
+    required bool commandTruncated,
   }) = AttentionKind_BotAsk;
   const factory AttentionKind.question({
     required String questionId,
     required List<QuestionPrompt> prompts,
+    String? handoff,
   }) = AttentionKind_Question;
   const factory AttentionKind.failedRun({
     required String runId,
@@ -2544,6 +3152,8 @@ sealed class AttentionKind with _$AttentionKind {
     required int files,
     required int added,
     required int removed,
+    String? branch,
+    String? scanFault,
   }) = AttentionKind_Changes;
   const factory AttentionKind.connectorDown({
     required String connectionId,
@@ -2557,14 +3167,16 @@ sealed class AttentionKind with _$AttentionKind {
   }) = AttentionKind_ConnectorDown;
   const factory AttentionKind.scheduleBlocked({
     required String scheduleId,
+    required PlatformInt64 revision,
     required String title,
     required String reason,
   }) = AttentionKind_ScheduleBlocked;
-  const factory AttentionKind.scheduleResult({
+  const factory AttentionKind.scheduleConfirm({
+    required String scheduleId,
+    required PlatformInt64 revision,
     required String occurrenceId,
     required String title,
-    required PlatformInt64 messageId,
-  }) = AttentionKind_ScheduleResult;
+  }) = AttentionKind_ScheduleConfirm;
   const factory AttentionKind.secretExpiring({
     required String name,
     PlatformInt64? expiresAt,
@@ -2584,6 +3196,13 @@ sealed class AttentionKind with _$AttentionKind {
     required String benefitId,
     required PlatformInt64 expiresAt,
   }) = AttentionKind_ResetExpiring;
+  const factory AttentionKind.browserTakeover({
+    required String profile,
+    required BigInt session,
+    required int tab,
+    String? url,
+    required String reason,
+  }) = AttentionKind_BrowserTakeover;
 }
 
 class AttentionRow {
@@ -2632,6 +3251,42 @@ class AttentionRow {
           seen == other.seen;
 }
 
+enum BackupImportOutcome { applied, refused }
+
+/// What is deleted with a bot.
+class BotBelongingsView {
+  final int schedules;
+  final int channels;
+  final int secrets;
+
+  /// The projects it made; deleting asks whether they stay.
+  final int projects;
+
+  const BotBelongingsView({
+    required this.schedules,
+    required this.channels,
+    required this.secrets,
+    required this.projects,
+  });
+
+  @override
+  int get hashCode =>
+      schedules.hashCode ^
+      channels.hashCode ^
+      secrets.hashCode ^
+      projects.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BotBelongingsView &&
+          runtimeType == other.runtimeType &&
+          schedules == other.schedules &&
+          channels == other.channels &&
+          secrets == other.secrets &&
+          projects == other.projects;
+}
+
 /// What one bot changed in its own copy of a project.
 class BotChangeInfo {
   final String botId;
@@ -2639,9 +3294,6 @@ class BotChangeInfo {
 
   /// The bot's copy folder.
   final String path;
-
-  /// True for a git worktree copy, the only kind that can be merged.
-  final bool worktree;
   final String? branch;
   final int files;
   final int added;
@@ -2649,23 +3301,28 @@ class BotChangeInfo {
 
   /// The first six changed files.
   final List<String> paths;
+
+  /// No counts or paths could be determined for this copy.
+  final bool comparisonUnavailable;
   final PlatformInt64? chatId;
 
   /// Unix seconds of the newest change.
   final PlatformInt64 updatedAt;
+  final String? scanFault;
 
   const BotChangeInfo({
     required this.botId,
     required this.projectId,
     required this.path,
-    required this.worktree,
     this.branch,
     required this.files,
     required this.added,
     required this.removed,
     required this.paths,
+    required this.comparisonUnavailable,
     this.chatId,
     required this.updatedAt,
+    this.scanFault,
   });
 
   @override
@@ -2673,14 +3330,15 @@ class BotChangeInfo {
       botId.hashCode ^
       projectId.hashCode ^
       path.hashCode ^
-      worktree.hashCode ^
       branch.hashCode ^
       files.hashCode ^
       added.hashCode ^
       removed.hashCode ^
       paths.hashCode ^
+      comparisonUnavailable.hashCode ^
       chatId.hashCode ^
-      updatedAt.hashCode;
+      updatedAt.hashCode ^
+      scanFault.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2690,14 +3348,15 @@ class BotChangeInfo {
           botId == other.botId &&
           projectId == other.projectId &&
           path == other.path &&
-          worktree == other.worktree &&
           branch == other.branch &&
           files == other.files &&
           added == other.added &&
           removed == other.removed &&
           paths == other.paths &&
+          comparisonUnavailable == other.comparisonUnavailable &&
           chatId == other.chatId &&
-          updatedAt == other.updatedAt;
+          updatedAt == other.updatedAt &&
+          scanFault == other.scanFault;
 }
 
 @freezed
@@ -2709,6 +3368,9 @@ sealed class BotEngine with _$BotEngine {
   const factory BotEngine.container({
     required String image,
     required bool network,
+
+    /// A desktop starts when needed and stops when idle.
+    required bool desktop,
   }) = BotEngine_Container;
   const factory BotEngine.virtualMachine({
     required BotVmImage image,
@@ -2725,51 +3387,20 @@ sealed class BotEngine with _$BotEngine {
   }) = BotEngine_Remote;
 }
 
-/// The plain words for an engine: its name, the line the bot's prompt gets, and
-/// what stops it from being saved.
-class BotEngineText {
-  final String label;
-  final String promptLine;
-  final String? problem;
-
-  const BotEngineText({
-    required this.label,
-    required this.promptLine,
-    this.problem,
-  });
-
-  @override
-  int get hashCode => label.hashCode ^ promptLine.hashCode ^ problem.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is BotEngineText &&
-          runtimeType == other.runtimeType &&
-          label == other.label &&
-          promptLine == other.promptLine &&
-          problem == other.problem;
-}
-
 class BotGrant {
-  /// A registered project directory's id.
   final String projectId;
 
-  /// Works in the real folder rather than its own copy.
-  final bool live;
-
-  const BotGrant({required this.projectId, required this.live});
+  const BotGrant({required this.projectId});
 
   @override
-  int get hashCode => projectId.hashCode ^ live.hashCode;
+  int get hashCode => projectId.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is BotGrant &&
           runtimeType == other.runtimeType &&
-          projectId == other.projectId &&
-          live == other.live;
+          projectId == other.projectId;
 }
 
 class BotInfo {
@@ -2784,12 +3415,19 @@ class BotInfo {
   final String model;
   final String effort;
 
+  /// A short word under its name, such as Support; empty for none.
+  final String tag;
+
+  /// It can use its own browser.
+  final bool browser;
+
   /// Where its commands and file tools run.
   final BotEngine engine;
   final List<String> askFirst;
+  final String? notifications;
 
-  /// Saved secret names its runs may use. Values never leave the machine.
-  final List<String> secrets;
+  /// IDs of machine secrets granted to this bot. Values never leave the machine.
+  final List<BotSecretGrant> secrets;
   final BotProjects projects;
   final PlatformInt64 revision;
 
@@ -2804,8 +3442,11 @@ class BotInfo {
     required this.provider,
     required this.model,
     required this.effort,
+    required this.tag,
+    required this.browser,
     required this.engine,
     required this.askFirst,
+    this.notifications,
     required this.secrets,
     required this.projects,
     required this.revision,
@@ -2823,8 +3464,11 @@ class BotInfo {
       provider.hashCode ^
       model.hashCode ^
       effort.hashCode ^
+      tag.hashCode ^
+      browser.hashCode ^
       engine.hashCode ^
       askFirst.hashCode ^
+      notifications.hashCode ^
       secrets.hashCode ^
       projects.hashCode ^
       revision.hashCode;
@@ -2844,8 +3488,11 @@ class BotInfo {
           provider == other.provider &&
           model == other.model &&
           effort == other.effort &&
+          tag == other.tag &&
+          browser == other.browser &&
           engine == other.engine &&
           askFirst == other.askFirst &&
+          notifications == other.notifications &&
           secrets == other.secrets &&
           projects == other.projects &&
           revision == other.revision;
@@ -2875,40 +3522,93 @@ class BotPoolChoice {
           available == other.available;
 }
 
-@freezed
-sealed class BotProjects with _$BotProjects {
-  const BotProjects._();
+/// Projects granted to this bot, all used in its own system.
+class BotProjects {
+  final List<BotGrant> rows;
+  final bool anyProject;
 
-  /// Exactly these projects, each live or in the bot's own copy.
-  const factory BotProjects.chosen({required List<BotGrant> grants}) =
-      BotProjects_Chosen;
-
-  /// Every current and future project; `copy` decides live or copy for all.
-  const factory BotProjects.all({required bool copy}) = BotProjects_All;
-}
-
-class BotScopeRow {
-  final String key;
-  final String title;
-  final String meta;
-
-  const BotScopeRow({
-    required this.key,
-    required this.title,
-    required this.meta,
-  });
+  const BotProjects({required this.rows, required this.anyProject});
 
   @override
-  int get hashCode => key.hashCode ^ title.hashCode ^ meta.hashCode;
+  int get hashCode => rows.hashCode ^ anyProject.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is BotScopeRow &&
+      other is BotProjects &&
           runtimeType == other.runtimeType &&
-          key == other.key &&
+          rows == other.rows &&
+          anyProject == other.anyProject;
+}
+
+class BotSecretGrant {
+  final String id;
+
+  const BotSecretGrant({required this.id});
+
+  @override
+  int get hashCode => id.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BotSecretGrant &&
+          runtimeType == other.runtimeType &&
+          id == other.id;
+}
+
+/// A chat a bot started, newest first.
+class BotStartedChatRow {
+  final PlatformInt64 chatId;
+  final String title;
+  final PlatformInt64? projectId;
+
+  /// Unix seconds; None when the machine's time can't be read.
+  final PlatformInt64? updatedAt;
+
+  const BotStartedChatRow({
+    required this.chatId,
+    required this.title,
+    this.projectId,
+    this.updatedAt,
+  });
+
+  @override
+  int get hashCode =>
+      chatId.hashCode ^
+      title.hashCode ^
+      projectId.hashCode ^
+      updatedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BotStartedChatRow &&
+          runtimeType == other.runtimeType &&
+          chatId == other.chatId &&
           title == other.title &&
-          meta == other.meta;
+          projectId == other.projectId &&
+          updatedAt == other.updatedAt;
+}
+
+class BotStartedChatsPage {
+  final List<BotStartedChatRow> chats;
+
+  /// Send as `before` to read the next page; None on the last one.
+  final PlatformInt64? nextBefore;
+
+  const BotStartedChatsPage({required this.chats, this.nextBefore});
+
+  @override
+  int get hashCode => chats.hashCode ^ nextBefore.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BotStartedChatsPage &&
+          runtimeType == other.runtimeType &&
+          chats == other.chats &&
+          nextBefore == other.nextBefore;
 }
 
 @freezed
@@ -2918,6 +3618,38 @@ sealed class BotVmImage with _$BotVmImage {
   const factory BotVmImage.debian() = BotVmImage_Debian;
   const factory BotVmImage.arch() = BotVmImage_Arch;
   const factory BotVmImage.file({required String path}) = BotVmImage_File;
+}
+
+/// Current values for confirming a chat edit.
+class ChatEditSnapshot {
+  final String title;
+  final PlatformInt64? projectId;
+  final String? projectTitle;
+  final PlatformInt64 lastMessageId;
+
+  const ChatEditSnapshot({
+    required this.title,
+    this.projectId,
+    this.projectTitle,
+    required this.lastMessageId,
+  });
+
+  @override
+  int get hashCode =>
+      title.hashCode ^
+      projectId.hashCode ^
+      projectTitle.hashCode ^
+      lastMessageId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ChatEditSnapshot &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          projectId == other.projectId &&
+          projectTitle == other.projectTitle &&
+          lastMessageId == other.lastMessageId;
 }
 
 class ChatGoal {
@@ -2947,10 +3679,37 @@ class ChatHistory {
   final PlatformInt64? nextBefore;
   final ActiveRun? activeRun;
 
-  const ChatHistory({required this.rows, this.nextBefore, this.activeRun});
+  /// Newest stored message represented in this page, before tools are folded.
+  final PlatformInt64? lastMessageId;
+
+  /// The bot that started this chat by messaging the project's agent.
+  final String? startedBy;
+
+  /// When each stored row of `rows` was written, where the machine knows.
+  final List<RowTime> times;
+
+  /// The bot that wrote each stored reply of `rows`, where one did.
+  final List<RowWriter> writers;
+
+  const ChatHistory({
+    required this.rows,
+    this.nextBefore,
+    this.activeRun,
+    this.lastMessageId,
+    this.startedBy,
+    required this.times,
+    required this.writers,
+  });
 
   @override
-  int get hashCode => rows.hashCode ^ nextBefore.hashCode ^ activeRun.hashCode;
+  int get hashCode =>
+      rows.hashCode ^
+      nextBefore.hashCode ^
+      activeRun.hashCode ^
+      lastMessageId.hashCode ^
+      startedBy.hashCode ^
+      times.hashCode ^
+      writers.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -2959,7 +3718,11 @@ class ChatHistory {
           runtimeType == other.runtimeType &&
           rows == other.rows &&
           nextBefore == other.nextBefore &&
-          activeRun == other.activeRun;
+          activeRun == other.activeRun &&
+          lastMessageId == other.lastMessageId &&
+          startedBy == other.startedBy &&
+          times == other.times &&
+          writers == other.writers;
 }
 
 @freezed
@@ -2971,6 +3734,9 @@ sealed class ChatRow with _$ChatRow {
     required String text,
     required List<AttachmentInfo> attachments,
     required bool steered,
+
+    /// The bot that sent it where you would, as in a project chat it started.
+    String? botId,
   }) = ChatRow_User;
   const factory ChatRow.assistant({
     required String id,
@@ -3021,12 +3787,22 @@ sealed class ChatRow with _$ChatRow {
 
     /// For a codemode `exec` call: its script, the calls it made and its output.
     ToolScript? script,
+    PhoneToolPresentation? presentation,
+
+    /// A proposed plan's text. The row shows as an Implementation plan card.
+    String? plan,
+
+    /// A bot asking a project's agent. The row shows as the Asked card.
+    AskedProjectCall? asked,
   }) = ChatRow_Tool;
   const factory ChatRow.notice({
     required String id,
     required String text,
     required NoticeKind kind,
     FailedRunNotice? failedRun,
+
+    /// A sent reminder's prompt names, in stack order; empty otherwise.
+    required List<String> names,
   }) = ChatRow_Notice;
   const factory ChatRow.usageLimit({
     required String id,
@@ -3092,14 +3868,18 @@ class ChatRuntime {
           project == other.project;
 }
 
+/// Why a chat send or lookup did not return a receipt.
+enum ChatSendFailure { rejected, draftChanged, unconfirmed, notObserved }
+
 class ChatSidebar {
   final PlatformInt64 revision;
   final List<ProjectGroup> groups;
+  final String? next;
 
-  const ChatSidebar({required this.revision, required this.groups});
+  const ChatSidebar({required this.revision, required this.groups, this.next});
 
   @override
-  int get hashCode => revision.hashCode ^ groups.hashCode;
+  int get hashCode => revision.hashCode ^ groups.hashCode ^ next.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3107,7 +3887,8 @@ class ChatSidebar {
       other is ChatSidebar &&
           runtimeType == other.runtimeType &&
           revision == other.revision &&
-          groups == other.groups;
+          groups == other.groups &&
+          next == other.next;
 }
 
 class ChatSummary {
@@ -3127,6 +3908,9 @@ class ChatSummary {
   final PlatformInt64? seenThrough;
   final PlatformInt64? lastMessageId;
 
+  /// Replies newer than your read mark.
+  final int unread;
+
   const ChatSummary({
     required this.id,
     required this.title,
@@ -3137,6 +3921,7 @@ class ChatSummary {
     this.botStatus,
     this.seenThrough,
     this.lastMessageId,
+    required this.unread,
   });
 
   @override
@@ -3149,7 +3934,8 @@ class ChatSummary {
       status.hashCode ^
       botStatus.hashCode ^
       seenThrough.hashCode ^
-      lastMessageId.hashCode;
+      lastMessageId.hashCode ^
+      unread.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3164,7 +3950,29 @@ class ChatSummary {
           status == other.status &&
           botStatus == other.botStatus &&
           seenThrough == other.seenThrough &&
-          lastMessageId == other.lastMessageId;
+          lastMessageId == other.lastMessageId &&
+          unread == other.unread;
+}
+
+/// A code someone sends the bot to pair their chat. Never kept.
+class ConnectorPairCodeView {
+  final String code;
+
+  /// Unix seconds.
+  final PlatformInt64 expiresAt;
+
+  const ConnectorPairCodeView({required this.code, required this.expiresAt});
+
+  @override
+  int get hashCode => code.hashCode ^ expiresAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ConnectorPairCodeView &&
+          runtimeType == other.runtimeType &&
+          code == other.code &&
+          expiresAt == other.expiresAt;
 }
 
 /// One bot connector on the Connectors page.
@@ -3232,9 +4040,158 @@ class ContextUsage {
           cost == other.cost;
 }
 
+class CreatedServingKeyRow {
+  final ServingKeyRow key;
+  final String bearer;
+
+  const CreatedServingKeyRow({required this.key, required this.bearer});
+
+  @override
+  int get hashCode => key.hashCode ^ bearer.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CreatedServingKeyRow &&
+          runtimeType == other.runtimeType &&
+          key == other.key &&
+          bearer == other.bearer;
+}
+
+/// One provider account on the Dashboard.
+class DashboardAccount {
+  final String providerId;
+  final String accountId;
+
+  /// The provider's name.
+  final String name;
+
+  /// The account's own name, such as "Work".
+  final String label;
+  final String? logoSvg;
+
+  /// The account and its plan, such as "Work · Pro".
+  final String sub;
+
+  /// Limits that reset, the one that runs out first first.
+  final List<DashboardLimit> limits;
+  final DashboardSpend? spend;
+
+  /// None when the account can't save resets.
+  final PhoneSavedResets? resets;
+
+  const DashboardAccount({
+    required this.providerId,
+    required this.accountId,
+    required this.name,
+    required this.label,
+    this.logoSvg,
+    required this.sub,
+    required this.limits,
+    this.spend,
+    this.resets,
+  });
+
+  @override
+  int get hashCode =>
+      providerId.hashCode ^
+      accountId.hashCode ^
+      name.hashCode ^
+      label.hashCode ^
+      logoSvg.hashCode ^
+      sub.hashCode ^
+      limits.hashCode ^
+      spend.hashCode ^
+      resets.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DashboardAccount &&
+          runtimeType == other.runtimeType &&
+          providerId == other.providerId &&
+          accountId == other.accountId &&
+          name == other.name &&
+          label == other.label &&
+          logoSvg == other.logoSvg &&
+          sub == other.sub &&
+          limits == other.limits &&
+          spend == other.spend &&
+          resets == other.resets;
+}
+
+/// The Dashboard's accounts: the ones that report something left.
+class DashboardAccounts {
+  /// Some provider account is connected, though none may report a limit.
+  final bool connected;
+  final List<DashboardAccount> accounts;
+
+  const DashboardAccounts({required this.connected, required this.accounts});
+
+  @override
+  int get hashCode => connected.hashCode ^ accounts.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DashboardAccounts &&
+          runtimeType == other.runtimeType &&
+          connected == other.connected &&
+          accounts == other.accounts;
+}
+
+/// One limit that resets: what is left of it.
+class DashboardLimit {
+  final String id;
+  final String label;
+
+  /// Whole percent left.
+  final int left;
+
+  /// Unix seconds; none while the window hasn't started.
+  final PlatformInt64? resetAt;
+
+  const DashboardLimit({
+    required this.id,
+    required this.label,
+    required this.left,
+    this.resetAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ label.hashCode ^ left.hashCode ^ resetAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DashboardLimit &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          left == other.left &&
+          resetAt == other.resetAt;
+}
+
+@freezed
+sealed class DashboardSpend with _$DashboardSpend {
+  const DashboardSpend._();
+
+  /// A spending cap: what is left of it. `period` reads "this month" and the like.
+  const factory DashboardSpend.budget({
+    required double left,
+    required double limit,
+    required String currency,
+    String? period,
+  }) = DashboardSpend_Budget;
+  const factory DashboardSpend.balance({
+    required double left,
+    required String currency,
+  }) = DashboardSpend_Balance;
+}
+
 /// This phone's own settings. Saved on this phone only.
 class DevicePreferences {
-  final bool developerMode;
   final bool showStats;
   final bool showContextInjection;
   final PhoneTheme theme;
@@ -3254,12 +4211,8 @@ class DevicePreferences {
   final bool? pasteFiles;
   final int? themeLight;
   final int? themeDark;
-  final int? accent;
   final int? diffColors;
   final bool? compact;
-  final String? background;
-  final int? backgroundOpacity;
-  final String? backgroundEffect;
   final String? audioInput;
   final String? audioOutput;
   final PhoneNotifications? notifications;
@@ -3268,7 +4221,6 @@ class DevicePreferences {
   final List<PhoneModelSelection>? modelFavorites;
 
   const DevicePreferences({
-    required this.developerMode,
     required this.showStats,
     required this.showContextInjection,
     required this.theme,
@@ -3288,12 +4240,8 @@ class DevicePreferences {
     this.pasteFiles,
     this.themeLight,
     this.themeDark,
-    this.accent,
     this.diffColors,
     this.compact,
-    this.background,
-    this.backgroundOpacity,
-    this.backgroundEffect,
     this.audioInput,
     this.audioOutput,
     this.notifications,
@@ -3304,7 +4252,6 @@ class DevicePreferences {
 
   @override
   int get hashCode =>
-      developerMode.hashCode ^
       showStats.hashCode ^
       showContextInjection.hashCode ^
       theme.hashCode ^
@@ -3324,12 +4271,8 @@ class DevicePreferences {
       pasteFiles.hashCode ^
       themeLight.hashCode ^
       themeDark.hashCode ^
-      accent.hashCode ^
       diffColors.hashCode ^
       compact.hashCode ^
-      background.hashCode ^
-      backgroundOpacity.hashCode ^
-      backgroundEffect.hashCode ^
       audioInput.hashCode ^
       audioOutput.hashCode ^
       notifications.hashCode ^
@@ -3342,7 +4285,6 @@ class DevicePreferences {
       identical(this, other) ||
       other is DevicePreferences &&
           runtimeType == other.runtimeType &&
-          developerMode == other.developerMode &&
           showStats == other.showStats &&
           showContextInjection == other.showContextInjection &&
           theme == other.theme &&
@@ -3362,12 +4304,8 @@ class DevicePreferences {
           pasteFiles == other.pasteFiles &&
           themeLight == other.themeLight &&
           themeDark == other.themeDark &&
-          accent == other.accent &&
           diffColors == other.diffColors &&
           compact == other.compact &&
-          background == other.background &&
-          backgroundOpacity == other.backgroundOpacity &&
-          backgroundEffect == other.backgroundEffect &&
           audioInput == other.audioInput &&
           audioOutput == other.audioOutput &&
           notifications == other.notifications &&
@@ -3376,15 +4314,23 @@ class DevicePreferences {
           modelFavorites == other.modelFavorites;
 }
 
-/// This phone's name, and how many machines have not received it yet.
+/// This phone's name and picture, and how many machines have not received
+/// the name yet.
 class DeviceProfileInfo {
   final String name;
   final int pending;
 
-  const DeviceProfileInfo({required this.name, required this.pending});
+  /// This phone's picture, a PNG or JPEG data URL; never sent to machines.
+  final String? avatar;
+
+  const DeviceProfileInfo({
+    required this.name,
+    required this.pending,
+    this.avatar,
+  });
 
   @override
-  int get hashCode => name.hashCode ^ pending.hashCode;
+  int get hashCode => name.hashCode ^ pending.hashCode ^ avatar.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3392,7 +4338,8 @@ class DeviceProfileInfo {
       other is DeviceProfileInfo &&
           runtimeType == other.runtimeType &&
           name == other.name &&
-          pending == other.pending;
+          pending == other.pending &&
+          avatar == other.avatar;
 }
 
 /// A device paired with the connected machine.
@@ -3461,10 +4408,19 @@ class DiffFile {
   final List<DiffLine> lines;
   final String? newlineNote;
 
-  const DiffFile({required this.path, required this.lines, this.newlineNote});
+  /// Captured text with original line endings, separate from display lines.
+  final String? after;
+
+  const DiffFile({
+    required this.path,
+    required this.lines,
+    this.newlineNote,
+    this.after,
+  });
 
   @override
-  int get hashCode => path.hashCode ^ lines.hashCode ^ newlineNote.hashCode;
+  int get hashCode =>
+      path.hashCode ^ lines.hashCode ^ newlineNote.hashCode ^ after.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3473,7 +4429,8 @@ class DiffFile {
           runtimeType == other.runtimeType &&
           path == other.path &&
           lines == other.lines &&
-          newlineNote == other.newlineNote;
+          newlineNote == other.newlineNote &&
+          after == other.after;
 }
 
 class DiffLine {
@@ -3527,11 +4484,19 @@ class DraftState {
 class EarlierRows {
   final List<ChatRow> rows;
   final PlatformInt64? nextBefore;
+  final List<RowTime> times;
+  final List<RowWriter> writers;
 
-  const EarlierRows({required this.rows, this.nextBefore});
+  const EarlierRows({
+    required this.rows,
+    this.nextBefore,
+    required this.times,
+    required this.writers,
+  });
 
   @override
-  int get hashCode => rows.hashCode ^ nextBefore.hashCode;
+  int get hashCode =>
+      rows.hashCode ^ nextBefore.hashCode ^ times.hashCode ^ writers.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3539,7 +4504,9 @@ class EarlierRows {
       other is EarlierRows &&
           runtimeType == other.runtimeType &&
           rows == other.rows &&
-          nextBefore == other.nextBefore;
+          nextBefore == other.nextBefore &&
+          times == other.times &&
+          writers == other.writers;
 }
 
 /// An effort a model accepts. `key` is what the runtime saves; `label` is shown.
@@ -3559,6 +4526,84 @@ class EffortOption {
           runtimeType == other.runtimeType &&
           key == other.key &&
           label == other.label;
+}
+
+/// An embedding model the memory agent can search with.
+class EmbeddingModelRow {
+  final String id;
+  final String label;
+
+  /// Who runs it, such as "OpenAI · provider request".
+  final String source;
+
+  /// Runs on this machine; it downloads once picked.
+  final bool local;
+
+  /// Downloaded, or a provider's, so it can embed now.
+  final bool ready;
+
+  const EmbeddingModelRow({
+    required this.id,
+    required this.label,
+    required this.source,
+    required this.local,
+    required this.ready,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      label.hashCode ^
+      source.hashCode ^
+      local.hashCode ^
+      ready.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EmbeddingModelRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          source == other.source &&
+          local == other.local &&
+          ready == other.ready;
+}
+
+/// Getting what it knows ready to search by meaning with one model.
+class EmbeddingSetupView {
+  final String operationId;
+  final String modelId;
+
+  /// accepted, running, completed, failed or unknown.
+  final String state;
+
+  /// How much of a local model has downloaded, once its size is known.
+  final int? downloadPercent;
+
+  const EmbeddingSetupView({
+    required this.operationId,
+    required this.modelId,
+    required this.state,
+    this.downloadPercent,
+  });
+
+  @override
+  int get hashCode =>
+      operationId.hashCode ^
+      modelId.hashCode ^
+      state.hashCode ^
+      downloadPercent.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EmbeddingSetupView &&
+          runtimeType == other.runtimeType &&
+          operationId == other.operationId &&
+          modelId == other.modelId &&
+          state == other.state &&
+          downloadPercent == other.downloadPercent;
 }
 
 class FailedRunNotice {
@@ -3588,25 +4633,6 @@ sealed class GoalIntent with _$GoalIntent {
   const factory GoalIntent.clear() = GoalIntent_Clear;
 }
 
-/// Instructions shared by every agent, with the configuration revision.
-class InstructionsView {
-  final PlatformInt64 revision;
-  final String text;
-
-  const InstructionsView({required this.revision, required this.text});
-
-  @override
-  int get hashCode => revision.hashCode ^ text.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is InstructionsView &&
-          runtimeType == other.runtimeType &&
-          revision == other.revision &&
-          text == other.text;
-}
-
 /// The last thing said in a chat a bot row or group row opens.
 class LatestWords {
   final PlatformInt64 chatId;
@@ -3630,6 +4656,44 @@ class LatestWords {
           chatId == other.chatId &&
           botId == other.botId &&
           preview == other.preview;
+}
+
+/// One prompt in the machine's library.
+class LibraryPromptRow {
+  final String id;
+  final String name;
+  final PhonePromptPart part_;
+  final String body;
+
+  /// The parts every agent and bot gets it in.
+  final List<PhonePromptPart> everyone;
+
+  const LibraryPromptRow({
+    required this.id,
+    required this.name,
+    required this.part_,
+    required this.body,
+    required this.everyone,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      part_.hashCode ^
+      body.hashCode ^
+      everyone.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is LibraryPromptRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          part_ == other.part_ &&
+          body == other.body &&
+          everyone == other.everyone;
 }
 
 /// Facts reported by the selected runtime, not by this phone.
@@ -3945,29 +5009,151 @@ class MediaVideoOptions {
 
 enum MediaVideoPeople { providerDefault, adultsOnly, adultsAndChildren }
 
-/// The memory mode and the context budget on the Context & memory page.
+/// What the memory agent said, and the notes it cited.
+class MemoryAgentAnswerView {
+  final String answer;
+  final List<MemoryAgentMatchRow> matches;
+
+  const MemoryAgentAnswerView({required this.answer, required this.matches});
+
+  @override
+  int get hashCode => answer.hashCode ^ matches.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MemoryAgentAnswerView &&
+          runtimeType == other.runtimeType &&
+          answer == other.answer &&
+          matches == other.matches;
+}
+
+/// A note the memory agent cited: Forget sends this exact version, so a newer
+/// edit is never forgotten by accident.
+class MemoryAgentMatchRow {
+  final String id;
+  final PlatformInt64 version;
+  final String text;
+
+  const MemoryAgentMatchRow({
+    required this.id,
+    required this.version,
+    required this.text,
+  });
+
+  @override
+  int get hashCode => id.hashCode ^ version.hashCode ^ text.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MemoryAgentMatchRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          version == other.version &&
+          text == other.text;
+}
+
+/// One thing the memory agent knows.
+class MemoryFact {
+  final String id;
+  final PlatformInt64 version;
+  final String text;
+
+  /// you, `bot:<id>`, project or chat.
+  final String scope;
+
+  /// Lowercase path such as personal/health; empty at the top.
+  final String folder;
+  final String updatedAt;
+
+  const MemoryFact({
+    required this.id,
+    required this.version,
+    required this.text,
+    required this.scope,
+    required this.folder,
+    required this.updatedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      version.hashCode ^
+      text.hashCode ^
+      scope.hashCode ^
+      folder.hashCode ^
+      updatedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MemoryFact &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          version == other.version &&
+          text == other.text &&
+          scope == other.scope &&
+          folder == other.folder &&
+          updatedAt == other.updatedAt;
+}
+
+class MemorySearchView {
+  final List<MemoryFact> facts;
+
+  /// False when meaning search fell back to words.
+  final bool byMeaning;
+
+  const MemorySearchView({required this.facts, required this.byMeaning});
+
+  @override
+  int get hashCode => facts.hashCode ^ byMeaning.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MemorySearchView &&
+          runtimeType == other.runtimeType &&
+          facts == other.facts &&
+          byMeaning == other.byMeaning;
+}
+
+/// How agents remember, on the Memory page. Bots always have both layers.
 class MemorySettingsView {
   final PlatformInt64 revision;
-  final String mode;
-  final String modeLabel;
-  final String modeHelp;
-  final int budgetTokens;
+
+  /// The agent keeps its own memory folder; memory.md is sent every session.
+  final bool file;
+
+  /// The memory agent reads every chat and learns.
+  final bool agent;
+
+  /// The memory agent's model. None uses [`Self::default_model`].
+  final PhoneModelSelection? agentModel;
+
+  /// The cheap model the memory agent uses when none is picked.
+  final String defaultModel;
+
+  /// The embedding model memories are searched with. None searches their words.
+  final String? embedding;
 
   const MemorySettingsView({
     required this.revision,
-    required this.mode,
-    required this.modeLabel,
-    required this.modeHelp,
-    required this.budgetTokens,
+    required this.file,
+    required this.agent,
+    this.agentModel,
+    required this.defaultModel,
+    this.embedding,
   });
 
   @override
   int get hashCode =>
       revision.hashCode ^
-      mode.hashCode ^
-      modeLabel.hashCode ^
-      modeHelp.hashCode ^
-      budgetTokens.hashCode;
+      file.hashCode ^
+      agent.hashCode ^
+      agentModel.hashCode ^
+      defaultModel.hashCode ^
+      embedding.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -3975,10 +5161,11 @@ class MemorySettingsView {
       other is MemorySettingsView &&
           runtimeType == other.runtimeType &&
           revision == other.revision &&
-          mode == other.mode &&
-          modeLabel == other.modeLabel &&
-          modeHelp == other.modeHelp &&
-          budgetTokens == other.budgetTokens;
+          file == other.file &&
+          agent == other.agent &&
+          agentModel == other.agentModel &&
+          defaultModel == other.defaultModel &&
+          embedding == other.embedding;
 }
 
 class ModelChoice {
@@ -4049,279 +5236,194 @@ class ModelChoice {
           speedVariants == other.speedVariants;
 }
 
-/// The controls a model supports. A control that is `None`, empty or false is
-/// not shown.
-class ModelSettingsCapabilities {
-  /// The largest output limit the model accepts.
-  final PlatformInt64? maxOutputTokens;
-  final ModelSettingsLimit? temperature;
-  final ModelSettingsLimit? topP;
-  final ModelSettingsLimit? presencePenalty;
-  final ModelSettingsLimit? frequencyPenalty;
-  final PlatformInt64? stopLimit;
+/// Model choices and providers whose account rosters could not be read.
+class ModelMenu {
+  final List<ProviderModels> accounts;
+  final List<String> unavailableProviders;
 
-  /// The verbosity levels the model accepts, as "low", "medium" or "high".
-  final List<String> verbosity;
-  final bool text;
-  final bool json;
-  final bool jsonSchema;
+  const ModelMenu({required this.accounts, required this.unavailableProviders});
 
-  const ModelSettingsCapabilities({
-    this.maxOutputTokens,
-    this.temperature,
-    this.topP,
-    this.presencePenalty,
-    this.frequencyPenalty,
-    this.stopLimit,
-    required this.verbosity,
-    required this.text,
-    required this.json,
-    required this.jsonSchema,
+  @override
+  int get hashCode => accounts.hashCode ^ unavailableProviders.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ModelMenu &&
+          runtimeType == other.runtimeType &&
+          accounts == other.accounts &&
+          unavailableProviders == other.unavailableProviders;
+}
+
+/// One row of a model's prompt stack: the agent's own part, or a library prompt.
+class ModelPromptRow {
+  final String id;
+  final PhonePromptPart part_;
+  final bool on_;
+
+  /// None for the agent's own system or reminder prompt.
+  final String? promptId;
+
+  const ModelPromptRow({
+    required this.id,
+    required this.part_,
+    required this.on_,
+    this.promptId,
   });
 
   @override
   int get hashCode =>
-      maxOutputTokens.hashCode ^
-      temperature.hashCode ^
-      topP.hashCode ^
-      presencePenalty.hashCode ^
-      frequencyPenalty.hashCode ^
-      stopLimit.hashCode ^
-      verbosity.hashCode ^
-      text.hashCode ^
-      json.hashCode ^
-      jsonSchema.hashCode;
+      id.hashCode ^ part_.hashCode ^ on_.hashCode ^ promptId.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is ModelSettingsCapabilities &&
+      other is ModelPromptRow &&
           runtimeType == other.runtimeType &&
-          maxOutputTokens == other.maxOutputTokens &&
-          temperature == other.temperature &&
-          topP == other.topP &&
-          presencePenalty == other.presencePenalty &&
-          frequencyPenalty == other.frequencyPenalty &&
-          stopLimit == other.stopLimit &&
-          verbosity == other.verbosity &&
-          text == other.text &&
-          json == other.json &&
-          jsonSchema == other.jsonSchema;
+          id == other.id &&
+          part_ == other.part_ &&
+          on_ == other.on_ &&
+          promptId == other.promptId;
 }
 
-/// The range of one numeric setting. `default_hint` is shown as a hint, never
-/// as the value.
-class ModelSettingsLimit {
-  final double min;
-  final double max;
-  final String? defaultHint;
+/// A model the machine's ready accounts offer, and its own rule.
+class ModelRuleModel {
+  final String id;
+  final String label;
 
-  const ModelSettingsLimit({
-    required this.min,
-    required this.max,
-    this.defaultHint,
+  /// The biggest window among the accounts that offer it.
+  final BigInt? contextWindow;
+
+  /// How many reasoning efforts it takes.
+  final int efforts;
+
+  /// The ready accounts that offer it.
+  final List<String> accounts;
+  final PhoneModelRule rule;
+
+  const ModelRuleModel({
+    required this.id,
+    required this.label,
+    this.contextWindow,
+    required this.efforts,
+    required this.accounts,
+    required this.rule,
   });
 
   @override
-  int get hashCode => min.hashCode ^ max.hashCode ^ defaultHint.hashCode;
+  int get hashCode =>
+      id.hashCode ^
+      label.hashCode ^
+      contextWindow.hashCode ^
+      efforts.hashCode ^
+      accounts.hashCode ^
+      rule.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is ModelSettingsLimit &&
+      other is ModelRuleModel &&
           runtimeType == other.runtimeType &&
-          min == other.min &&
-          max == other.max &&
-          defaultHint == other.defaultHint;
+          id == other.id &&
+          label == other.label &&
+          contextWindow == other.contextWindow &&
+          efforts == other.efforts &&
+          accounts == other.accounts &&
+          rule == other.rule;
 }
 
-/// What the Advanced page shows: the model default, this chat's effective
-/// settings, and the controls the model supports.
-class ModelSettingsPage {
-  final ModelSettingsTarget target;
+/// A provider with ready accounts: its rule and its models.
+class ModelRuleProvider {
+  final String id;
+  final String label;
+  final String? logoSvg;
 
-  /// The settings revision a save must be based on.
+  /// Its server can compact a chat.
+  final bool compactsOnServer;
+  final PhoneModelRule rule;
+  final List<ModelRuleModel> models;
+
+  const ModelRuleProvider({
+    required this.id,
+    required this.label,
+    this.logoSvg,
+    required this.compactsOnServer,
+    required this.rule,
+    required this.models,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      label.hashCode ^
+      logoSvg.hashCode ^
+      compactsOnServer.hashCode ^
+      rule.hashCode ^
+      models.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ModelRuleProvider &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          logoSvg == other.logoSvg &&
+          compactsOnServer == other.compactsOnServer &&
+          rule == other.rule &&
+          models == other.models;
+}
+
+@freezed
+sealed class ModelRuleScope with _$ModelRuleScope {
+  const ModelRuleScope._();
+
+  const factory ModelRuleScope.all() = ModelRuleScope_All;
+  const factory ModelRuleScope.provider({required String id}) =
+      ModelRuleScope_Provider;
+  const factory ModelRuleScope.model({required String id}) =
+      ModelRuleScope_Model;
+}
+
+/// The Models page: the rule for every model, each provider's and each model's, and the library
+/// prompts a rule can use.
+class ModelRulesPage {
   final PlatformInt64 revision;
+  final PhoneModelRule all;
+  final List<ModelRuleProvider> providers;
+  final List<LibraryPromptRow> prompts;
 
-  /// Whether this chat overrides the model default.
-  final bool hasChatOverride;
-  final ModelSettingsValues modelDefault;
-  final ModelSettingsValues effective;
-  final ModelSettingsCapabilities capabilities;
-
-  const ModelSettingsPage({
-    required this.target,
+  const ModelRulesPage({
     required this.revision,
-    required this.hasChatOverride,
-    required this.modelDefault,
-    required this.effective,
-    required this.capabilities,
+    required this.all,
+    required this.providers,
+    required this.prompts,
   });
 
   @override
   int get hashCode =>
-      target.hashCode ^
-      revision.hashCode ^
-      hasChatOverride.hashCode ^
-      modelDefault.hashCode ^
-      effective.hashCode ^
-      capabilities.hashCode;
+      revision.hashCode ^ all.hashCode ^ providers.hashCode ^ prompts.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is ModelSettingsPage &&
+      other is ModelRulesPage &&
           runtimeType == other.runtimeType &&
-          target == other.target &&
           revision == other.revision &&
-          hasChatOverride == other.hasChatOverride &&
-          modelDefault == other.modelDefault &&
-          effective == other.effective &&
-          capabilities == other.capabilities;
+          all == other.all &&
+          providers == other.providers &&
+          prompts == other.prompts;
 }
 
-/// One save from the Advanced page.
-class ModelSettingsSave {
-  final ModelSettingsTarget target;
-  final PlatformInt64 revision;
+enum NoticeKind {
+  error,
+  compaction,
+  stopped,
+  unsupported,
 
-  /// True edits the model default; false edits this chat.
-  final bool scopeModelDefault;
-
-  /// True clears this chat's override so it follows the model default.
-  final bool inherit;
-  final ModelSettingsValues values;
-
-  const ModelSettingsSave({
-    required this.target,
-    required this.revision,
-    required this.scopeModelDefault,
-    required this.inherit,
-    required this.values,
-  });
-
-  @override
-  int get hashCode =>
-      target.hashCode ^
-      revision.hashCode ^
-      scopeModelDefault.hashCode ^
-      inherit.hashCode ^
-      values.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ModelSettingsSave &&
-          runtimeType == other.runtimeType &&
-          target == other.target &&
-          revision == other.revision &&
-          scopeModelDefault == other.scopeModelDefault &&
-          inherit == other.inherit &&
-          values == other.values;
+  /// The stack's reminder prompt was sent to the model here.
+  reminder,
 }
-
-/// The machine, model, account and chat a settings page is for.
-class ModelSettingsTarget {
-  final String providerId;
-  final String accountId;
-  final String modelId;
-
-  /// `None` when there is no chat yet, so only the model default can change.
-  final PlatformInt64? chatId;
-  final PlatformInt64 catalogRevision;
-
-  const ModelSettingsTarget({
-    required this.providerId,
-    required this.accountId,
-    required this.modelId,
-    this.chatId,
-    required this.catalogRevision,
-  });
-
-  @override
-  int get hashCode =>
-      providerId.hashCode ^
-      accountId.hashCode ^
-      modelId.hashCode ^
-      chatId.hashCode ^
-      catalogRevision.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ModelSettingsTarget &&
-          runtimeType == other.runtimeType &&
-          providerId == other.providerId &&
-          accountId == other.accountId &&
-          modelId == other.modelId &&
-          chatId == other.chatId &&
-          catalogRevision == other.catalogRevision;
-}
-
-/// The advanced model settings as the phone's form holds them. Numbers stay as
-/// typed text, so a blank field means the provider default.
-class ModelSettingsValues {
-  final String maxOutputTokens;
-  final String temperature;
-  final String topP;
-  final String presencePenalty;
-  final String frequencyPenalty;
-
-  /// One stop sequence per line.
-  final String stops;
-
-  /// "low", "medium" or "high"; `None` keeps the model's default.
-  final String? verbosity;
-
-  /// "default", "text", "json" or "schema".
-  final String format;
-  final String schemaName;
-  final String schema;
-
-  const ModelSettingsValues({
-    required this.maxOutputTokens,
-    required this.temperature,
-    required this.topP,
-    required this.presencePenalty,
-    required this.frequencyPenalty,
-    required this.stops,
-    this.verbosity,
-    required this.format,
-    required this.schemaName,
-    required this.schema,
-  });
-
-  @override
-  int get hashCode =>
-      maxOutputTokens.hashCode ^
-      temperature.hashCode ^
-      topP.hashCode ^
-      presencePenalty.hashCode ^
-      frequencyPenalty.hashCode ^
-      stops.hashCode ^
-      verbosity.hashCode ^
-      format.hashCode ^
-      schemaName.hashCode ^
-      schema.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is ModelSettingsValues &&
-          runtimeType == other.runtimeType &&
-          maxOutputTokens == other.maxOutputTokens &&
-          temperature == other.temperature &&
-          topP == other.topP &&
-          presencePenalty == other.presencePenalty &&
-          frequencyPenalty == other.frequencyPenalty &&
-          stops == other.stops &&
-          verbosity == other.verbosity &&
-          format == other.format &&
-          schemaName == other.schemaName &&
-          schema == other.schema;
-}
-
-enum NoticeKind { error, compaction, stopped }
 
 /// A pairing ticket another phone can use to pair with the connected machine.
 class PairingOfferView {
@@ -4342,6 +5444,29 @@ class PairingOfferView {
           runtimeType == other.runtimeType &&
           ticket == other.ticket &&
           expiresAt == other.expiresAt;
+}
+
+/// When a tool asks first. Ask (shown as Default, or On for an MCP or extension tool)
+/// follows the chat's access level, Always allow never asks, and Off hides the tool.
+enum PhoneApproval { off, ask, alwaysAllow }
+
+/// One of a chat's background commands, for the row that started it.
+class PhoneBackgroundJob {
+  final String id;
+  final PhoneJobState state;
+
+  const PhoneBackgroundJob({required this.id, required this.state});
+
+  @override
+  int get hashCode => id.hashCode ^ state.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneBackgroundJob &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          state == other.state;
 }
 
 class PhoneBarAgent {
@@ -4372,14 +5497,57 @@ class PhoneBarAgent {
           live == other.live;
 }
 
+@freezed
+sealed class PhoneBlockContent with _$PhoneBlockContent {
+  const PhoneBlockContent._();
+
+  /// The agent's or bot's own instructions.
+  const factory PhoneBlockContent.own() = PhoneBlockContent_Own;
+
+  /// Words written in this stack; `from` names the stack they were copied from.
+  const factory PhoneBlockContent.text({
+    required String name,
+    required String body,
+    String? from,
+  }) = PhoneBlockContent_Text;
+
+  /// A library prompt: edits in the library show up here.
+  const factory PhoneBlockContent.linked({required String promptId}) =
+      PhoneBlockContent_Linked;
+
+  /// A library prompt's words, edited here.
+  const factory PhoneBlockContent.copy({
+    required String promptId,
+    required String body,
+    String? from,
+  }) = PhoneBlockContent_Copy;
+
+  /// A library prompt every agent and bot gets in `assigned_part`.
+  const factory PhoneBlockContent.inherited({
+    required String promptId,
+    required PhonePromptPart assignedPart,
+  }) = PhoneBlockContent_Inherited;
+}
+
 class PhoneBranch {
   final String name;
   final String objectId;
+  final String runtimeId;
+  final String directoryId;
 
-  const PhoneBranch({required this.name, required this.objectId});
+  const PhoneBranch({
+    required this.name,
+    required this.objectId,
+    required this.runtimeId,
+    required this.directoryId,
+  });
 
   @override
-  int get hashCode => name.hashCode ^ objectId.hashCode;
+  int get hashCode =>
+      name.hashCode ^
+      objectId.hashCode ^
+      runtimeId.hashCode ^
+      directoryId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4387,7 +5555,9 @@ class PhoneBranch {
       other is PhoneBranch &&
           runtimeType == other.runtimeType &&
           name == other.name &&
-          objectId == other.objectId;
+          objectId == other.objectId &&
+          runtimeId == other.runtimeId &&
+          directoryId == other.directoryId;
 }
 
 enum PhoneBrowserAction {
@@ -4451,15 +5621,31 @@ sealed class PhoneBrowserUpdate with _$PhoneBrowserUpdate {
   const factory PhoneBrowserUpdate.view({required PhoneBrowserView view}) =
       PhoneBrowserUpdate_View;
   const factory PhoneBrowserUpdate.frame({
+    required int tab,
     required String data,
     required int width,
     required int height,
+    required bool replayed,
   }) = PhoneBrowserUpdate_Frame;
   const factory PhoneBrowserUpdate.audio({
     required String data,
     required int sampleRate,
     required int channels,
   }) = PhoneBrowserUpdate_Audio;
+
+  /// The live picture on the screen's texture changed: its size in pixels, the rows
+  /// above and below the page it holds (never shown), and the decoder drawing it.
+  /// Sent for the first picture, on every change, and after `phone_live_report_next`.
+  const factory PhoneBrowserUpdate.live({
+    required int width,
+    required int height,
+    required int above,
+    required int below,
+
+    /// "mediacodec", "videotoolbox", "openh264" and such.
+    required String decoder,
+    required bool hardware,
+  }) = PhoneBrowserUpdate_Live;
   const factory PhoneBrowserUpdate.gap() = PhoneBrowserUpdate_Gap;
   const factory PhoneBrowserUpdate.error({required String message}) =
       PhoneBrowserUpdate_Error;
@@ -4467,6 +5653,7 @@ sealed class PhoneBrowserUpdate with _$PhoneBrowserUpdate {
 
 class PhoneBrowserView {
   final BigInt session;
+  final BigInt revision;
   final List<PhoneBrowserTab> tabs;
   final String url;
   final String title;
@@ -4476,8 +5663,18 @@ class PhoneBrowserView {
   final bool? running;
   final bool? heldElsewhere;
 
+  /// An agent's command is running in this browser now.
+  final bool? agentBusy;
+  final int viewportWidth;
+  final int viewportHeight;
+
+  /// The agent that asked you to take over the active tab (a CAPTCHA, a
+  /// sign-in), while no one holds it.
+  final PhoneBrowserWaiting? waitingForYou;
+
   const PhoneBrowserView({
     required this.session,
+    required this.revision,
     required this.tabs,
     required this.url,
     required this.title,
@@ -4486,11 +5683,16 @@ class PhoneBrowserView {
     this.agentGrant,
     this.running,
     this.heldElsewhere,
+    this.agentBusy,
+    required this.viewportWidth,
+    required this.viewportHeight,
+    this.waitingForYou,
   });
 
   @override
   int get hashCode =>
       session.hashCode ^
+      revision.hashCode ^
       tabs.hashCode ^
       url.hashCode ^
       title.hashCode ^
@@ -4498,7 +5700,11 @@ class PhoneBrowserView {
       detail.hashCode ^
       agentGrant.hashCode ^
       running.hashCode ^
-      heldElsewhere.hashCode;
+      heldElsewhere.hashCode ^
+      agentBusy.hashCode ^
+      viewportWidth.hashCode ^
+      viewportHeight.hashCode ^
+      waitingForYou.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4506,6 +5712,7 @@ class PhoneBrowserView {
       other is PhoneBrowserView &&
           runtimeType == other.runtimeType &&
           session == other.session &&
+          revision == other.revision &&
           tabs == other.tabs &&
           url == other.url &&
           title == other.title &&
@@ -4513,7 +5720,30 @@ class PhoneBrowserView {
           detail == other.detail &&
           agentGrant == other.agentGrant &&
           running == other.running &&
-          heldElsewhere == other.heldElsewhere;
+          heldElsewhere == other.heldElsewhere &&
+          agentBusy == other.agentBusy &&
+          viewportWidth == other.viewportWidth &&
+          viewportHeight == other.viewportHeight &&
+          waitingForYou == other.waitingForYou;
+}
+
+/// Who waits for you in the browser: its chat, and its bot when a bot asked.
+class PhoneBrowserWaiting {
+  final PlatformInt64 chatId;
+  final String? botId;
+
+  const PhoneBrowserWaiting({required this.chatId, this.botId});
+
+  @override
+  int get hashCode => chatId.hashCode ^ botId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneBrowserWaiting &&
+          runtimeType == other.runtimeType &&
+          chatId == other.chatId &&
+          botId == other.botId;
 }
 
 /// An area to read again through the usual machine calls.
@@ -4540,19 +5770,30 @@ enum PhoneChatWidth { reading, wide }
 class PhoneCheckout {
   final String branch;
   final String path;
-  final List<PhoneBranch> branches;
-  final List<String> worktrees;
+  final List<PhoneBranch>? branches;
+  final List<PhoneWorktree> worktrees;
+
+  /// Nothing is pinned: the chat works in the main checkout on its current branch.
+  final bool agentPicks;
+  final String directoryId;
 
   const PhoneCheckout({
     required this.branch,
     required this.path,
-    required this.branches,
+    this.branches,
     required this.worktrees,
+    required this.agentPicks,
+    required this.directoryId,
   });
 
   @override
   int get hashCode =>
-      branch.hashCode ^ path.hashCode ^ branches.hashCode ^ worktrees.hashCode;
+      branch.hashCode ^
+      path.hashCode ^
+      branches.hashCode ^
+      worktrees.hashCode ^
+      agentPicks.hashCode ^
+      directoryId.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4562,14 +5803,48 @@ class PhoneCheckout {
           branch == other.branch &&
           path == other.path &&
           branches == other.branches &&
-          worktrees == other.worktrees;
+          worktrees == other.worktrees &&
+          agentPicks == other.agentPicks &&
+          directoryId == other.directoryId;
+}
+
+class PhoneCheckoutIssue {
+  final String message;
+  final bool uncertain;
+  final bool confirmed;
+
+  const PhoneCheckoutIssue({
+    required this.message,
+    required this.uncertain,
+    required this.confirmed,
+  });
+
+  @override
+  int get hashCode =>
+      message.hashCode ^ uncertain.hashCode ^ confirmed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneCheckoutIssue &&
+          runtimeType == other.runtimeType &&
+          message == other.message &&
+          uncertain == other.uncertain &&
+          confirmed == other.confirmed;
 }
 
 /// Only a bundled face or the operating system's monospace face.
 enum PhoneCodeFont { system, jetBrainsMono }
 
+/// Off: tool calls one by one. On: tools plus scripts that call them. Only: one script that calls
+/// the tools.
+enum PhoneCodemode { off, on_, only }
+
 /// How a codemode call is shown.
 enum PhoneCodemodeCallView { tools, script }
+
+/// Who compacts a chat: Kanto, with a summary model and prompt, or the provider on its server.
+enum PhoneCompaction { kanto, provider }
 
 class PhoneConnectorActivity {
   final PlatformInt64 sequence;
@@ -4750,6 +6025,28 @@ class PhoneConnectorDetail {
           explanation == other.explanation;
 }
 
+/// A chat that sent the pair code: who sent it and from where.
+class PhoneConnectorPairCandidate {
+  final String senderId;
+  final PhoneConnectorDestination destination;
+
+  const PhoneConnectorPairCandidate({
+    required this.senderId,
+    required this.destination,
+  });
+
+  @override
+  int get hashCode => senderId.hashCode ^ destination.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneConnectorPairCandidate &&
+          runtimeType == other.runtimeType &&
+          senderId == other.senderId &&
+          destination == other.destination;
+}
+
 class PhoneConnectorTest {
   final String operationId;
   final String connectionId;
@@ -4791,14 +6088,120 @@ class PhoneConnectorTest {
 
 enum PhoneDeliveryState { pending, claimed, sent, rejected, unknown, blocked }
 
+@freezed
+sealed class PhoneDesktopAction with _$PhoneDesktopAction {
+  const PhoneDesktopAction._();
+
+  const factory PhoneDesktopAction.start() = PhoneDesktopAction_Start;
+  const factory PhoneDesktopAction.view() = PhoneDesktopAction_View;
+  const factory PhoneDesktopAction.take({required String sessionId}) =
+      PhoneDesktopAction_Take;
+  const factory PhoneDesktopAction.release({
+    required String sessionId,
+    required String lease,
+  }) = PhoneDesktopAction_Release;
+  const factory PhoneDesktopAction.frame({required String sessionId}) =
+      PhoneDesktopAction_Frame;
+  const factory PhoneDesktopAction.click({
+    required String sessionId,
+    required String lease,
+    required int x,
+    required int y,
+  }) = PhoneDesktopAction_Click;
+  const factory PhoneDesktopAction.type({
+    required String sessionId,
+    required String lease,
+    required String text,
+  }) = PhoneDesktopAction_Type;
+  const factory PhoneDesktopAction.press({
+    required String sessionId,
+    required String lease,
+    required PhoneDesktopKey key,
+  }) = PhoneDesktopAction_Press;
+  const factory PhoneDesktopAction.stop({required String sessionId}) =
+      PhoneDesktopAction_Stop;
+}
+
+/// The keys a phone keyboard can't send to a desktop as text.
+enum PhoneDesktopKey {
+  enter,
+  escape,
+  tab,
+  backspace,
+  delete,
+  left,
+  right,
+  up,
+  down,
+}
+
+/// A chat's own desktop as the phone shows it.
+class PhoneDesktopView {
+  /// stopped, starting, running, stopping, failed or unavailable.
+  final String state;
+  final String? sessionId;
+
+  /// You hold its input; the agent waits until you give it back.
+  final bool humanHolding;
+
+  /// Present while you hold it. Input and Give back name it.
+  final String? lease;
+
+  /// An agent's command is running on it now.
+  final bool agentBusy;
+  final String? warning;
+
+  /// Base64 JPEG; only in the reply to `Frame`.
+  final String? jpeg;
+
+  const PhoneDesktopView({
+    required this.state,
+    this.sessionId,
+    required this.humanHolding,
+    this.lease,
+    required this.agentBusy,
+    this.warning,
+    this.jpeg,
+  });
+
+  @override
+  int get hashCode =>
+      state.hashCode ^
+      sessionId.hashCode ^
+      humanHolding.hashCode ^
+      lease.hashCode ^
+      agentBusy.hashCode ^
+      warning.hashCode ^
+      jpeg.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneDesktopView &&
+          runtimeType == other.runtimeType &&
+          state == other.state &&
+          sessionId == other.sessionId &&
+          humanHolding == other.humanHolding &&
+          lease == other.lease &&
+          agentBusy == other.agentBusy &&
+          warning == other.warning &&
+          jpeg == other.jpeg;
+}
+
 class PhoneDirectory {
   final List<PhoneFileEntry> entries;
   final bool truncated;
+  final String? nextCursor;
 
-  const PhoneDirectory({required this.entries, required this.truncated});
+  const PhoneDirectory({
+    required this.entries,
+    required this.truncated,
+    this.nextCursor,
+  });
 
   @override
-  int get hashCode => entries.hashCode ^ truncated.hashCode;
+  int get hashCode =>
+      entries.hashCode ^ truncated.hashCode ^ nextCursor.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -4806,7 +6209,8 @@ class PhoneDirectory {
       other is PhoneDirectory &&
           runtimeType == other.runtimeType &&
           entries == other.entries &&
-          truncated == other.truncated;
+          truncated == other.truncated &&
+          nextCursor == other.nextCursor;
 }
 
 class PhoneExtensionPage {
@@ -4974,6 +6378,88 @@ class PhoneFileEntry {
           directory == other.directory;
 }
 
+@freezed
+sealed class PhoneJobOutputUpdate with _$PhoneJobOutputUpdate {
+  const PhoneJobOutputUpdate._();
+
+  /// Output after the last read. Read on from `next_offset`; once `running` is
+  /// false the command has ended and this is the last update.
+  const factory PhoneJobOutputUpdate.output({
+    required PlatformInt64 nextOffset,
+    required bool running,
+    int? exitCode,
+    required String text,
+  }) = PhoneJobOutputUpdate_Output;
+
+  /// The stream broke or was refused; nothing more comes.
+  const factory PhoneJobOutputUpdate.error({required String message}) =
+      PhoneJobOutputUpdate_Error;
+}
+
+/// Where a background command is.
+enum PhoneJobState { running, done, failed, stopped }
+
+@freezed
+sealed class PhoneLibrarySave with _$PhoneLibrarySave {
+  const PhoneLibrarySave._();
+
+  const factory PhoneLibrarySave.saved({required PhonePromptLibrary library_}) =
+      PhoneLibrarySave_Saved;
+
+  /// The machine's settings changed since the page read them.
+  const factory PhoneLibrarySave.changed() = PhoneLibrarySave_Changed;
+}
+
+/// How the live picture decodes, for the app's log.
+class PhoneLiveStats {
+  final String decoder;
+  final bool hardware;
+  final BigInt received;
+  final BigInt decoded;
+  final BigInt shown;
+  final BigInt skipped;
+  final BigInt keyRequests;
+
+  /// Times a hardware decoder failed and the software one took over.
+  final int fallbacks;
+
+  const PhoneLiveStats({
+    required this.decoder,
+    required this.hardware,
+    required this.received,
+    required this.decoded,
+    required this.shown,
+    required this.skipped,
+    required this.keyRequests,
+    required this.fallbacks,
+  });
+
+  @override
+  int get hashCode =>
+      decoder.hashCode ^
+      hardware.hashCode ^
+      received.hashCode ^
+      decoded.hashCode ^
+      shown.hashCode ^
+      skipped.hashCode ^
+      keyRequests.hashCode ^
+      fallbacks.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneLiveStats &&
+          runtimeType == other.runtimeType &&
+          decoder == other.decoder &&
+          hardware == other.hardware &&
+          received == other.received &&
+          decoded == other.decoded &&
+          shown == other.shown &&
+          skipped == other.skipped &&
+          keyRequests == other.keyRequests &&
+          fallbacks == other.fallbacks;
+}
+
 class PhoneMcpDiscovery {
   final PhoneMcpRef reference;
   final String operationId;
@@ -5116,6 +6602,64 @@ enum PhoneModelProtocol {
   claudeAgentSdk,
 }
 
+/// What a rule sets. Each field left unset follows the wider rule. A stack replaces the wider
+/// rule's stack, even when it is empty.
+class PhoneModelRule {
+  final PhoneCodemode? codemode;
+  final List<ModelPromptRow>? prompts;
+  final BigInt? contextLimit;
+  final int? compactAt;
+  final PhoneCompaction? compaction;
+  final PhoneSummaryModel? summaryModel;
+
+  /// A library prompt's id.
+  final String? summaryPrompt;
+
+  const PhoneModelRule({
+    this.codemode,
+    this.prompts,
+    this.contextLimit,
+    this.compactAt,
+    this.compaction,
+    this.summaryModel,
+    this.summaryPrompt,
+  });
+
+  @override
+  int get hashCode =>
+      codemode.hashCode ^
+      prompts.hashCode ^
+      contextLimit.hashCode ^
+      compactAt.hashCode ^
+      compaction.hashCode ^
+      summaryModel.hashCode ^
+      summaryPrompt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneModelRule &&
+          runtimeType == other.runtimeType &&
+          codemode == other.codemode &&
+          prompts == other.prompts &&
+          contextLimit == other.contextLimit &&
+          compactAt == other.compactAt &&
+          compaction == other.compaction &&
+          summaryModel == other.summaryModel &&
+          summaryPrompt == other.summaryPrompt;
+}
+
+@freezed
+sealed class PhoneModelRuleSave with _$PhoneModelRuleSave {
+  const PhoneModelRuleSave._();
+
+  const factory PhoneModelRuleSave.saved({required PlatformInt64 revision}) =
+      PhoneModelRuleSave_Saved;
+
+  /// The rules changed since the page read them.
+  const factory PhoneModelRuleSave.changed() = PhoneModelRuleSave_Changed;
+}
+
 @freezed
 sealed class PhoneModelSelection with _$PhoneModelSelection {
   const PhoneModelSelection._();
@@ -5200,91 +6744,237 @@ class PhoneNotifications {
           quietEnd == other.quietEnd;
 }
 
+class PhonePromptBlock {
+  final String id;
+  final PhonePromptPart part_;
+  final bool on_;
+  final PhoneBlockContent content;
+
+  const PhonePromptBlock({
+    required this.id,
+    required this.part_,
+    required this.on_,
+    required this.content,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ part_.hashCode ^ on_.hashCode ^ content.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhonePromptBlock &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          part_ == other.part_ &&
+          on_ == other.on_ &&
+          content == other.content;
+}
+
+/// The machine's prompt library and where each prompt is used.
+class PhonePromptLibrary {
+  final PlatformInt64 revision;
+  final List<LibraryPromptRow> prompts;
+  final List<PhonePromptUse> uses;
+
+  const PhonePromptLibrary({
+    required this.revision,
+    required this.prompts,
+    required this.uses,
+  });
+
+  @override
+  int get hashCode => revision.hashCode ^ prompts.hashCode ^ uses.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhonePromptLibrary &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          prompts == other.prompts &&
+          uses == other.uses;
+}
+
+/// The system prompt, sent once at the start, or the reminder prompt, sent every few turns.
+enum PhonePromptPart { system, reminder }
+
+/// What the model gets from a stack, put together by the machine.
+class PhonePromptPreview {
+  final String system;
+  final String reminder;
+  final int remindEvery;
+
+  const PhonePromptPreview({
+    required this.system,
+    required this.reminder,
+    required this.remindEvery,
+  });
+
+  @override
+  int get hashCode =>
+      system.hashCode ^ reminder.hashCode ^ remindEvery.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhonePromptPreview &&
+          runtimeType == other.runtimeType &&
+          system == other.system &&
+          reminder == other.reminder &&
+          remindEvery == other.remindEvery;
+}
+
+/// An agent's or bot's prompt stack: each part's blocks in the order they are sent.
+class PhonePromptStack {
+  final PlatformInt64 revision;
+
+  /// The owner's own instructions, saved on its own page.
+  final String ownerText;
+  final List<PhonePromptBlock> blocks;
+
+  /// Turns between reminders, from 1.
+  final int remindEvery;
+
+  const PhonePromptStack({
+    required this.revision,
+    required this.ownerText,
+    required this.blocks,
+    required this.remindEvery,
+  });
+
+  @override
+  int get hashCode =>
+      revision.hashCode ^
+      ownerText.hashCode ^
+      blocks.hashCode ^
+      remindEvery.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhonePromptStack &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          ownerText == other.ownerText &&
+          blocks == other.blocks &&
+          remindEvery == other.remindEvery;
+}
+
+/// One stack's block that uses a library prompt.
+class PhonePromptUse {
+  final PhoneStackOwner owner;
+  final String ownerName;
+  final String promptId;
+  final PhonePromptPart part_;
+  final bool on_;
+  final PhonePromptUseMode mode;
+
+  const PhonePromptUse({
+    required this.owner,
+    required this.ownerName,
+    required this.promptId,
+    required this.part_,
+    required this.on_,
+    required this.mode,
+  });
+
+  @override
+  int get hashCode =>
+      owner.hashCode ^
+      ownerName.hashCode ^
+      promptId.hashCode ^
+      part_.hashCode ^
+      on_.hashCode ^
+      mode.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhonePromptUse &&
+          runtimeType == other.runtimeType &&
+          owner == other.owner &&
+          ownerName == other.ownerName &&
+          promptId == other.promptId &&
+          part_ == other.part_ &&
+          on_ == other.on_ &&
+          mode == other.mode;
+}
+
+enum PhonePromptUseMode { linked, copy, inherited }
+
 enum PhoneQuestionStatus { pending, answered, dismissed, stopped }
 
-class PhoneResetOperation {
-  final String operationId;
-  final BigInt quotaRevision;
-  final BigInt revision;
-  final PhoneResetState state;
+/// What a saved reset restores: the 5-hour and weekly limits, or the 5-hour limit.
+enum PhoneResetKind { full, session }
 
-  const PhoneResetOperation({
-    required this.operationId,
-    required this.quotaRevision,
-    required this.revision,
-    required this.state,
-  });
-
-  @override
-  int get hashCode =>
-      operationId.hashCode ^
-      quotaRevision.hashCode ^
-      revision.hashCode ^
-      state.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PhoneResetOperation &&
-          runtimeType == other.runtimeType &&
-          operationId == other.operationId &&
-          quotaRevision == other.quotaRevision &&
-          revision == other.revision &&
-          state == other.state;
-}
-
-enum PhoneResetState {
-  claimed,
-  dispatching,
-  checkingOutcome,
-  confirmed,
-  notConsumed,
-  recoveryVerified,
-}
-
-class PhoneResetView {
-  final String providerId;
-  final String accountId;
-  final BigInt? redeemableRevision;
-  final String? pendingOperationId;
-  final BigInt? pendingQuotaRevision;
-  final PhoneResetOperation? latestOperation;
-
-  const PhoneResetView({
-    required this.providerId,
-    required this.accountId,
-    this.redeemableRevision,
-    this.pendingOperationId,
-    this.pendingQuotaRevision,
-    this.latestOperation,
-  });
-
-  @override
-  int get hashCode =>
-      providerId.hashCode ^
-      accountId.hashCode ^
-      redeemableRevision.hashCode ^
-      pendingOperationId.hashCode ^
-      pendingQuotaRevision.hashCode ^
-      latestOperation.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is PhoneResetView &&
-          runtimeType == other.runtimeType &&
-          providerId == other.providerId &&
-          accountId == other.accountId &&
-          redeemableRevision == other.redeemableRevision &&
-          pendingOperationId == other.pendingOperationId &&
-          pendingQuotaRevision == other.pendingQuotaRevision &&
-          latestOperation == other.latestOperation;
-}
+/// What came of using a saved reset: used, not used, or still settling with the provider.
+enum PhoneResetOutcome { used, notUsed, checking }
 
 enum PhoneRowStatus { ask, question, limited, working, failed, done, idle }
 
-/// Whether a saved tool rule allows or blocks a tool.
-enum PhoneRule { allow, block }
+@freezed
+sealed class PhoneRuleSave with _$PhoneRuleSave {
+  const PhoneRuleSave._();
+
+  const factory PhoneRuleSave.saved({required ToolPolicySnapshot snapshot}) =
+      PhoneRuleSave_Saved;
+
+  /// The policy changed since the page read it.
+  const factory PhoneRuleSave.changed() = PhoneRuleSave_Changed;
+
+  /// A limit list the machine would not take, and why.
+  const factory PhoneRuleSave.invalid({required String message}) =
+      PhoneRuleSave_Invalid;
+}
+
+/// A saved reset an account can still use.
+class PhoneSavedReset {
+  final String id;
+
+  /// None when the provider doesn't say which limits it restores.
+  final PhoneResetKind? kind;
+
+  /// Unix seconds.
+  final PlatformInt64? expiresAt;
+
+  const PhoneSavedReset({required this.id, this.kind, this.expiresAt});
+
+  @override
+  int get hashCode => id.hashCode ^ kind.hashCode ^ expiresAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneSavedReset &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          kind == other.kind &&
+          expiresAt == other.expiresAt;
+}
+
+/// An account's saved resets, the soonest to expire first.
+class PhoneSavedResets {
+  final List<PhoneSavedReset> saved;
+
+  /// The account is out of its limits and no reset is settling, so using one helps now. The
+  /// machine uses the one that expires soonest.
+  final bool usable;
+
+  const PhoneSavedResets({required this.saved, required this.usable});
+
+  @override
+  int get hashCode => saved.hashCode ^ usable.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneSavedResets &&
+          runtimeType == other.runtimeType &&
+          saved == other.saved &&
+          usable == other.usable;
+}
 
 /// The key that sends a message from the keyboard.
 enum PhoneSendShortcut { enter, controlEnter }
@@ -5477,6 +7167,26 @@ class PhoneSkillTarget {
           projectDirectoryId == other.projectDirectoryId;
 }
 
+@freezed
+sealed class PhoneStackOwner with _$PhoneStackOwner {
+  const PhoneStackOwner._();
+
+  const factory PhoneStackOwner.agent({required String id}) =
+      PhoneStackOwner_Agent;
+  const factory PhoneStackOwner.bot({required String id}) = PhoneStackOwner_Bot;
+}
+
+@freezed
+sealed class PhoneStackSave with _$PhoneStackSave {
+  const PhoneStackSave._();
+
+  const factory PhoneStackSave.saved({required PhonePromptStack stack}) =
+      PhoneStackSave_Saved;
+
+  /// The machine's settings changed since the page read them.
+  const factory PhoneStackSave.changed() = PhoneStackSave_Changed;
+}
+
 enum PhoneStartupDestination { lastChat, newChat, dashboard }
 
 class PhoneSubagentBar {
@@ -5495,6 +7205,17 @@ class PhoneSubagentBar {
           runtimeType == other.runtimeType &&
           label == other.label &&
           agents == other.agents;
+}
+
+@freezed
+sealed class PhoneSummaryModel with _$PhoneSummaryModel {
+  const PhoneSummaryModel._();
+
+  const factory PhoneSummaryModel.thisModel() = PhoneSummaryModel_ThisModel;
+  const factory PhoneSummaryModel.model({
+    required String providerId,
+    required String modelId,
+  }) = PhoneSummaryModel_Model;
 }
 
 class PhoneTerminalCell {
@@ -5552,6 +7273,34 @@ class PhoneTerminalCell {
           inverse == other.inverse;
 }
 
+/// What the phone can safely infer about a failed terminal request.
+enum PhoneTerminalError { missing, busy, refused, unknown }
+
+class PhoneTerminalScope {
+  final String runtimeId;
+  final String directoryId;
+  final PlatformInt64 chatId;
+
+  const PhoneTerminalScope({
+    required this.runtimeId,
+    required this.directoryId,
+    required this.chatId,
+  });
+
+  @override
+  int get hashCode =>
+      runtimeId.hashCode ^ directoryId.hashCode ^ chatId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneTerminalScope &&
+          runtimeType == other.runtimeType &&
+          runtimeId == other.runtimeId &&
+          directoryId == other.directoryId &&
+          chatId == other.chatId;
+}
+
 class PhoneTerminalView {
   final String sessionId;
   final BigInt nextSequence;
@@ -5561,6 +7310,12 @@ class PhoneTerminalView {
   final int cursorCol;
   final bool running;
   final String? detail;
+  final PhoneTerminalScope scope;
+  final BigInt revision;
+  final bool cleanupConfirmed;
+  final bool failed;
+  final bool applicationCursor;
+  final bool applicationKeypad;
 
   const PhoneTerminalView({
     required this.sessionId,
@@ -5571,6 +7326,12 @@ class PhoneTerminalView {
     required this.cursorCol,
     required this.running,
     this.detail,
+    required this.scope,
+    required this.revision,
+    required this.cleanupConfirmed,
+    required this.failed,
+    required this.applicationCursor,
+    required this.applicationKeypad,
   });
 
   @override
@@ -5582,7 +7343,13 @@ class PhoneTerminalView {
       cursorRow.hashCode ^
       cursorCol.hashCode ^
       running.hashCode ^
-      detail.hashCode;
+      detail.hashCode ^
+      scope.hashCode ^
+      revision.hashCode ^
+      cleanupConfirmed.hashCode ^
+      failed.hashCode ^
+      applicationCursor.hashCode ^
+      applicationKeypad.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -5596,7 +7363,13 @@ class PhoneTerminalView {
           cursorRow == other.cursorRow &&
           cursorCol == other.cursorCol &&
           running == other.running &&
-          detail == other.detail;
+          detail == other.detail &&
+          scope == other.scope &&
+          revision == other.revision &&
+          cleanupConfirmed == other.cleanupConfirmed &&
+          failed == other.failed &&
+          applicationCursor == other.applicationCursor &&
+          applicationKeypad == other.applicationKeypad;
 }
 
 /// Which app theme the phone uses.
@@ -5607,6 +7380,129 @@ enum PhoneThinkingView { compressed, compact, full }
 
 /// How a run of tool calls is shown.
 enum PhoneToolCallView { full, minimal, compressed }
+
+/// A list a tool can be limited to.
+enum PhoneToolLimit { paths, programs, hosts }
+
+class PhoneToolPresentation {
+  final String kind;
+  final List<PhoneToolSource> sources;
+  final String? agent;
+  final String? task;
+  final bool? background;
+  final String? workerRunId;
+  final String? failure;
+  final String? reviewerReason;
+  final String? askId;
+  final String? askAnswer;
+  final String? askCommand;
+  final bool askHasCall;
+  final String? document;
+
+  /// A command started in the background: its job, whose output opens in the panel.
+  final String? jobId;
+
+  const PhoneToolPresentation({
+    required this.kind,
+    required this.sources,
+    this.agent,
+    this.task,
+    this.background,
+    this.workerRunId,
+    this.failure,
+    this.reviewerReason,
+    this.askId,
+    this.askAnswer,
+    this.askCommand,
+    required this.askHasCall,
+    this.document,
+    this.jobId,
+  });
+
+  @override
+  int get hashCode =>
+      kind.hashCode ^
+      sources.hashCode ^
+      agent.hashCode ^
+      task.hashCode ^
+      background.hashCode ^
+      workerRunId.hashCode ^
+      failure.hashCode ^
+      reviewerReason.hashCode ^
+      askId.hashCode ^
+      askAnswer.hashCode ^
+      askCommand.hashCode ^
+      askHasCall.hashCode ^
+      document.hashCode ^
+      jobId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneToolPresentation &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          sources == other.sources &&
+          agent == other.agent &&
+          task == other.task &&
+          background == other.background &&
+          workerRunId == other.workerRunId &&
+          failure == other.failure &&
+          reviewerReason == other.reviewerReason &&
+          askId == other.askId &&
+          askAnswer == other.askAnswer &&
+          askCommand == other.askCommand &&
+          askHasCall == other.askHasCall &&
+          document == other.document &&
+          jobId == other.jobId;
+}
+
+@freezed
+sealed class PhoneToolRuleChange with _$PhoneToolRuleChange {
+  const PhoneToolRuleChange._();
+
+  /// The row's switch. Off remembers Always allow, so on brings it back.
+  const factory PhoneToolRuleChange.turn({required bool on_}) =
+      PhoneToolRuleChange_Turn;
+
+  /// "When it asks".
+  const factory PhoneToolRuleChange.approval({
+    required PhoneApproval approval,
+  }) = PhoneToolRuleChange_Approval;
+
+  /// "Applies to": None is every project, else one project directory id.
+  const factory PhoneToolRuleChange.project({String? project}) =
+      PhoneToolRuleChange_Project;
+
+  /// A "Limit to" list: None is Any, else one entry per line.
+  const factory PhoneToolRuleChange.limit({
+    required PhoneToolLimit limit,
+    String? text,
+  }) = PhoneToolRuleChange_Limit;
+
+  /// Back to the tool's default.
+  const factory PhoneToolRuleChange.reset() = PhoneToolRuleChange_Reset;
+}
+
+class PhoneToolSource {
+  final String title;
+  final String url;
+  final String? excerpt;
+
+  const PhoneToolSource({required this.title, required this.url, this.excerpt});
+
+  @override
+  int get hashCode => title.hashCode ^ url.hashCode ^ excerpt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneToolSource &&
+          runtimeType == other.runtimeType &&
+          title == other.title &&
+          url == other.url &&
+          excerpt == other.excerpt;
+}
 
 class PhoneUsageAccount {
   final String id;
@@ -5956,13 +7852,36 @@ class PhoneUsageRequestPage {
           observedAt == other.observedAt;
 }
 
+/// A saved reset the account used.
+class PhoneUsedReset {
+  final String id;
+  final PhoneResetKind? kind;
+
+  /// Unix seconds.
+  final PlatformInt64 usedAt;
+
+  const PhoneUsedReset({required this.id, this.kind, required this.usedAt});
+
+  @override
+  int get hashCode => id.hashCode ^ kind.hashCode ^ usedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneUsedReset &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          kind == other.kind &&
+          usedAt == other.usedAt;
+}
+
 class PhoneWorker {
   final String runId;
   final PlatformInt64 chatId;
   final String name;
   final String assignment;
   final String? model;
-  final String status;
+  final PhoneWorkerStatus status;
   final bool active;
   final String? error;
 
@@ -6017,6 +7936,110 @@ class PhoneWorker {
           endedAt == other.endedAt;
 }
 
+enum PhoneWorkerStatus {
+  queued,
+  running,
+  stopping,
+  done,
+  failed,
+  stopped,
+  interrupted,
+}
+
+class PhoneWorkers {
+  final PlatformInt64? rootChatId;
+  final List<PhoneWorker> workers;
+  final bool more;
+
+  const PhoneWorkers({
+    this.rootChatId,
+    required this.workers,
+    required this.more,
+  });
+
+  @override
+  int get hashCode => rootChatId.hashCode ^ workers.hashCode ^ more.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneWorkers &&
+          runtimeType == other.runtimeType &&
+          rootChatId == other.rootChatId &&
+          workers == other.workers &&
+          more == other.more;
+}
+
+class PhoneWorktree {
+  final String path;
+
+  /// None when the worktree has no attached branch.
+  final String? branch;
+  final bool main;
+
+  /// Files changed in it; None when the count couldn't be read.
+  final int? changedFiles;
+
+  const PhoneWorktree({
+    required this.path,
+    this.branch,
+    required this.main,
+    this.changedFiles,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^ branch.hashCode ^ main.hashCode ^ changedFiles.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PhoneWorktree &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          branch == other.branch &&
+          main == other.main &&
+          changedFiles == other.changedFiles;
+}
+
+/// An alias that can be selected for a schedule.
+class PoolAliasRow {
+  final String id;
+  final String label;
+
+  const PoolAliasRow({required this.id, required this.label});
+
+  @override
+  int get hashCode => id.hashCode ^ label.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PoolAliasRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label;
+}
+
+/// One bounded page of pools.
+class PoolListPage {
+  final List<PoolRow> pools;
+  final String? nextAfter;
+
+  const PoolListPage({required this.pools, this.nextAfter});
+
+  @override
+  int get hashCode => pools.hashCode ^ nextAfter.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PoolListPage &&
+          runtimeType == other.runtimeType &&
+          pools == other.pools &&
+          nextAfter == other.nextAfter;
+}
+
 /// One pool on the Pools & models page.
 class PoolRow {
   final String id;
@@ -6027,6 +8050,8 @@ class PoolRow {
   final bool paused;
   final bool retired;
   final int members;
+  final PlatformInt64 revision;
+  final List<PoolAliasRow> aliases;
 
   const PoolRow({
     required this.id,
@@ -6035,6 +8060,8 @@ class PoolRow {
     required this.paused,
     required this.retired,
     required this.members,
+    required this.revision,
+    required this.aliases,
   });
 
   @override
@@ -6044,7 +8071,9 @@ class PoolRow {
       routing.hashCode ^
       paused.hashCode ^
       retired.hashCode ^
-      members.hashCode;
+      members.hashCode ^
+      revision.hashCode ^
+      aliases.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -6056,7 +8085,9 @@ class PoolRow {
           routing == other.routing &&
           paused == other.paused &&
           retired == other.retired &&
-          members == other.members;
+          members == other.members &&
+          revision == other.revision &&
+          aliases == other.aliases;
 }
 
 /// A project a chat can open in. Its value is "p:" and a saved project's id, or
@@ -6068,12 +8099,16 @@ class ProjectChoice {
   final String? directoryId;
   final String? path;
 
+  /// The bot that made this project; None when you did.
+  final String? madeBy;
+
   const ProjectChoice({
     required this.value,
     required this.label,
     this.projectId,
     this.directoryId,
     this.path,
+    this.madeBy,
   });
 
   @override
@@ -6082,7 +8117,8 @@ class ProjectChoice {
       label.hashCode ^
       projectId.hashCode ^
       directoryId.hashCode ^
-      path.hashCode;
+      path.hashCode ^
+      madeBy.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -6093,7 +8129,8 @@ class ProjectChoice {
           label == other.label &&
           projectId == other.projectId &&
           directoryId == other.directoryId &&
-          path == other.path;
+          path == other.path &&
+          madeBy == other.madeBy;
 }
 
 class ProjectGroup {
@@ -6139,6 +8176,34 @@ class ProjectName {
           runtimeType == other.runtimeType &&
           id == other.id &&
           name == other.name;
+}
+
+/// A saved project's own hooks and skills.
+class ProjectToolCountsView {
+  final int hooks;
+  final int skills;
+
+  /// The skill count is at least this many; the machine stopped looking.
+  final bool skillsTruncated;
+
+  const ProjectToolCountsView({
+    required this.hooks,
+    required this.skills,
+    required this.skillsTruncated,
+  });
+
+  @override
+  int get hashCode =>
+      hooks.hashCode ^ skills.hashCode ^ skillsTruncated.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ProjectToolCountsView &&
+          runtimeType == other.runtimeType &&
+          hooks == other.hooks &&
+          skills == other.skills &&
+          skillsTruncated == other.skillsTruncated;
 }
 
 enum PromptKind { choice, text, number, checkbox }
@@ -6278,11 +8343,18 @@ class ProviderChoice {
   final String id;
   final String label;
   final ProviderMark? mark;
+  final String method;
 
-  const ProviderChoice({required this.id, required this.label, this.mark});
+  const ProviderChoice({
+    required this.id,
+    required this.label,
+    this.mark,
+    required this.method,
+  });
 
   @override
-  int get hashCode => id.hashCode ^ label.hashCode ^ mark.hashCode;
+  int get hashCode =>
+      id.hashCode ^ label.hashCode ^ mark.hashCode ^ method.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -6291,7 +8363,8 @@ class ProviderChoice {
           runtimeType == other.runtimeType &&
           id == other.id &&
           label == other.label &&
-          mark == other.mark;
+          mark == other.mark &&
+          method == other.method;
 }
 
 /// A backgroundless inventory mark. Both filled and outline marks take the
@@ -6321,6 +8394,8 @@ class ProviderModels {
   final String accountId;
   final String accountLabel;
   final bool ready;
+
+  /// Missing for a ready account if its catalog could not be read.
   final PlatformInt64? catalogRevision;
   final List<ModelChoice> models;
 
@@ -6593,6 +8668,8 @@ class QuestionPrompt {
   final List<String> options;
   final bool multiSelect;
   final bool allowOther;
+  final List<String> optionDescriptions;
+  final int answerLimit;
 
   const QuestionPrompt({
     required this.text,
@@ -6601,6 +8678,8 @@ class QuestionPrompt {
     required this.options,
     required this.multiSelect,
     required this.allowOther,
+    required this.optionDescriptions,
+    required this.answerLimit,
   });
 
   @override
@@ -6610,7 +8689,9 @@ class QuestionPrompt {
       kind.hashCode ^
       options.hashCode ^
       multiSelect.hashCode ^
-      allowOther.hashCode;
+      allowOther.hashCode ^
+      optionDescriptions.hashCode ^
+      answerLimit.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -6622,7 +8703,9 @@ class QuestionPrompt {
           kind == other.kind &&
           options == other.options &&
           multiSelect == other.multiSelect &&
-          allowOther == other.allowOther;
+          allowOther == other.allowOther &&
+          optionDescriptions == other.optionDescriptions &&
+          answerLimit == other.answerLimit;
 }
 
 class RememberedChat {
@@ -6643,6 +8726,24 @@ class RememberedChat {
           chatId == other.chatId;
 }
 
+class RememberedChatSummary {
+  final ChatSummary chat;
+  final PlatformInt64? projectId;
+
+  const RememberedChatSummary({required this.chat, this.projectId});
+
+  @override
+  int get hashCode => chat.hashCode ^ projectId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RememberedChatSummary &&
+          runtimeType == other.runtimeType &&
+          chat == other.chat &&
+          projectId == other.projectId;
+}
+
 class RowAppend {
   final String id;
   final String text;
@@ -6659,6 +8760,44 @@ class RowAppend {
           runtimeType == other.runtimeType &&
           id == other.id &&
           text == other.text;
+}
+
+/// A stored row's time: UTC Unix seconds from the machine's transcript.
+class RowTime {
+  final String id;
+  final PlatformInt64 at;
+
+  const RowTime({required this.id, required this.at});
+
+  @override
+  int get hashCode => id.hashCode ^ at.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RowTime &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          at == other.at;
+}
+
+/// The bot that wrote a stored reply, thinking or tool row.
+class RowWriter {
+  final String id;
+  final String botId;
+
+  const RowWriter({required this.id, required this.botId});
+
+  @override
+  int get hashCode => id.hashCode ^ botId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RowWriter &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          botId == other.botId;
 }
 
 /// What kind of run a row on the timeline stands for.
@@ -6909,81 +9048,40 @@ class SavedFileRow {
           imagePreview == other.imagePreview;
 }
 
-class SavedMemoriesPage {
-  final List<SavedMemoryRow> records;
-  final bool more;
+class ScheduleHistoryPage {
+  final List<ScheduleRunRow> runs;
+  final PlatformInt64? nextBefore;
 
-  const SavedMemoriesPage({required this.records, required this.more});
+  const ScheduleHistoryPage({required this.runs, this.nextBefore});
 
   @override
-  int get hashCode => records.hashCode ^ more.hashCode;
+  int get hashCode => runs.hashCode ^ nextBefore.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is SavedMemoriesPage &&
+      other is ScheduleHistoryPage &&
           runtimeType == other.runtimeType &&
-          records == other.records &&
-          more == other.more;
+          runs == other.runs &&
+          nextBefore == other.nextBefore;
 }
 
-class SavedMemoryRow {
-  final String id;
-  final BigInt version;
-  final String? when;
-  final bool pinned;
-  final String title;
-  final String folder;
-  final String kind;
-  final String scope;
-  final String content;
-  final List<String> sources;
-  final String updatedAt;
+class ScheduleListPage {
+  final List<ScheduleRow> schedules;
+  final String? nextAfter;
 
-  const SavedMemoryRow({
-    required this.id,
-    required this.version,
-    this.when,
-    required this.pinned,
-    required this.title,
-    required this.folder,
-    required this.kind,
-    required this.scope,
-    required this.content,
-    required this.sources,
-    required this.updatedAt,
-  });
+  const ScheduleListPage({required this.schedules, this.nextAfter});
 
   @override
-  int get hashCode =>
-      id.hashCode ^
-      version.hashCode ^
-      when.hashCode ^
-      pinned.hashCode ^
-      title.hashCode ^
-      folder.hashCode ^
-      kind.hashCode ^
-      scope.hashCode ^
-      content.hashCode ^
-      sources.hashCode ^
-      updatedAt.hashCode;
+  int get hashCode => schedules.hashCode ^ nextAfter.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is SavedMemoryRow &&
+      other is ScheduleListPage &&
           runtimeType == other.runtimeType &&
-          id == other.id &&
-          version == other.version &&
-          when == other.when &&
-          pinned == other.pinned &&
-          title == other.title &&
-          folder == other.folder &&
-          kind == other.kind &&
-          scope == other.scope &&
-          content == other.content &&
-          sources == other.sources &&
-          updatedAt == other.updatedAt;
+          schedules == other.schedules &&
+          nextAfter == other.nextAfter;
 }
 
 /// One scheduled run on the Schedules page.
@@ -7005,6 +9103,13 @@ class ScheduleRow {
   /// The bot the schedule runs as, when it runs as one.
   final String? botId;
 
+  /// The saved definition as the contract's JSON. The schedule's Settings
+  /// tab edits it and saves it back against `revision`.
+  final String definition;
+
+  /// The latest occurrence is waiting for your OK before it runs.
+  final bool needsApproval;
+
   const ScheduleRow({
     required this.id,
     required this.revision,
@@ -7014,6 +9119,8 @@ class ScheduleRow {
     this.nextAt,
     this.supportReason,
     this.botId,
+    required this.definition,
+    required this.needsApproval,
   });
 
   @override
@@ -7025,7 +9132,9 @@ class ScheduleRow {
       projectId.hashCode ^
       nextAt.hashCode ^
       supportReason.hashCode ^
-      botId.hashCode;
+      botId.hashCode ^
+      definition.hashCode ^
+      needsApproval.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -7039,7 +9148,121 @@ class ScheduleRow {
           projectId == other.projectId &&
           nextAt == other.nextAt &&
           supportReason == other.supportReason &&
-          botId == other.botId;
+          botId == other.botId &&
+          definition == other.definition &&
+          needsApproval == other.needsApproval;
+}
+
+class ScheduleRunRow {
+  final String id;
+  final PlatformInt64 dueAt;
+  final String outcome;
+  final String delivery;
+  final bool manual;
+  final String? reason;
+  final PlatformInt64? chatId;
+
+  /// The report's first line, for the run's row.
+  final String? summary;
+
+  /// The report the run posted, or what stopped it.
+  final String? report;
+  final PlatformInt64? startedAt;
+  final PlatformInt64? finishedAt;
+
+  const ScheduleRunRow({
+    required this.id,
+    required this.dueAt,
+    required this.outcome,
+    required this.delivery,
+    required this.manual,
+    this.reason,
+    this.chatId,
+    this.summary,
+    this.report,
+    this.startedAt,
+    this.finishedAt,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      dueAt.hashCode ^
+      outcome.hashCode ^
+      delivery.hashCode ^
+      manual.hashCode ^
+      reason.hashCode ^
+      chatId.hashCode ^
+      summary.hashCode ^
+      report.hashCode ^
+      startedAt.hashCode ^
+      finishedAt.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ScheduleRunRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          dueAt == other.dueAt &&
+          outcome == other.outcome &&
+          delivery == other.delivery &&
+          manual == other.manual &&
+          reason == other.reason &&
+          chatId == other.chatId &&
+          summary == other.summary &&
+          report == other.report &&
+          startedAt == other.startedAt &&
+          finishedAt == other.finishedAt;
+}
+
+/// A saved workflow an After an event schedule can run, pinned by version.
+class ScheduleWorkflowRow {
+  final String id;
+  final PlatformInt64 revision;
+  final String title;
+  final String description;
+
+  const ScheduleWorkflowRow({
+    required this.id,
+    required this.revision,
+    required this.title,
+    required this.description,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^ revision.hashCode ^ title.hashCode ^ description.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ScheduleWorkflowRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          revision == other.revision &&
+          title == other.title &&
+          description == other.description;
+}
+
+/// The time zones a schedule can use, by IANA name.
+class ScheduleZones {
+  /// This phone's own zone, when it is listed (or UTC).
+  final String? local;
+  final List<String> zones;
+
+  const ScheduleZones({this.local, required this.zones});
+
+  @override
+  int get hashCode => local.hashCode ^ zones.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ScheduleZones &&
+          runtimeType == other.runtimeType &&
+          local == other.local &&
+          zones == other.zones;
 }
 
 /// One tool call a script made.
@@ -7128,6 +9351,9 @@ class SecretRow {
 class SendOutcome {
   final String runId;
 
+  /// The stored user message, also the exclusive cursor for the preceding turns.
+  final PlatformInt64 userMessageId;
+
   /// The draft revision the runtime now holds for this chat.
   final PlatformInt64 draftRevision;
 
@@ -7140,6 +9366,7 @@ class SendOutcome {
 
   const SendOutcome({
     required this.runId,
+    required this.userMessageId,
     required this.draftRevision,
     required this.draftConsumed,
     required this.reconciled,
@@ -7148,6 +9375,7 @@ class SendOutcome {
   @override
   int get hashCode =>
       runId.hashCode ^
+      userMessageId.hashCode ^
       draftRevision.hashCode ^
       draftConsumed.hashCode ^
       reconciled.hashCode;
@@ -7158,9 +9386,132 @@ class SendOutcome {
       other is SendOutcome &&
           runtimeType == other.runtimeType &&
           runId == other.runId &&
+          userMessageId == other.userMessageId &&
           draftRevision == other.draftRevision &&
           draftConsumed == other.draftConsumed &&
           reconciled == other.reconciled;
+}
+
+/// One model the machine serves under a public name.
+class ServedModelRow {
+  final String name;
+  final PhoneModelSelection selection;
+
+  const ServedModelRow({required this.name, required this.selection});
+
+  @override
+  int get hashCode => name.hashCode ^ selection.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServedModelRow &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          selection == other.selection;
+}
+
+/// An API key; the secret itself is shown once, when it is made.
+class ServingKeyRow {
+  final String id;
+  final String label;
+  final String preview;
+
+  /// Unix seconds; none for Never.
+  final PlatformInt64? expiresAt;
+
+  /// Empty means every served model.
+  final List<String> models;
+  final PlatformInt64 createdAt;
+  final PlatformInt64? lastUsed;
+
+  const ServingKeyRow({
+    required this.id,
+    required this.label,
+    required this.preview,
+    this.expiresAt,
+    required this.models,
+    required this.createdAt,
+    this.lastUsed,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      label.hashCode ^
+      preview.hashCode ^
+      expiresAt.hashCode ^
+      models.hashCode ^
+      createdAt.hashCode ^
+      lastUsed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServingKeyRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          preview == other.preview &&
+          expiresAt == other.expiresAt &&
+          models == other.models &&
+          createdAt == other.createdAt &&
+          lastUsed == other.lastUsed;
+}
+
+class ServingSettings {
+  final PlatformInt64 revision;
+  final bool enabled;
+
+  /// Other devices on the network may call it, each with an API key.
+  final bool lan;
+  final int port;
+  final List<ServedModelRow> models;
+
+  const ServingSettings({
+    required this.revision,
+    required this.enabled,
+    required this.lan,
+    required this.port,
+    required this.models,
+  });
+
+  @override
+  int get hashCode =>
+      revision.hashCode ^
+      enabled.hashCode ^
+      lan.hashCode ^
+      port.hashCode ^
+      models.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServingSettings &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          enabled == other.enabled &&
+          lan == other.lan &&
+          port == other.port &&
+          models == other.models;
+}
+
+class ServingView {
+  final ServingSettings settings;
+  final List<ServingKeyRow> keys;
+
+  const ServingView({required this.settings, required this.keys});
+
+  @override
+  int get hashCode => settings.hashCode ^ keys.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ServingView &&
+          runtimeType == other.runtimeType &&
+          settings == other.settings &&
+          keys == other.keys;
 }
 
 /// One speed variant a model accepts, as the phone's Speed menu lists it.
@@ -7183,6 +9534,31 @@ class SpeedChoice {
           label == other.label;
 }
 
+/// The rules from one policy revision, and every built-in tool the machine has.
+class ToolPolicySnapshot {
+  final PlatformInt64 revision;
+  final List<String> tools;
+  final List<ToolRuleRow> rows;
+
+  const ToolPolicySnapshot({
+    required this.revision,
+    required this.tools,
+    required this.rows,
+  });
+
+  @override
+  int get hashCode => revision.hashCode ^ tools.hashCode ^ rows.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ToolPolicySnapshot &&
+          runtimeType == other.runtimeType &&
+          revision == other.revision &&
+          tools == other.tools &&
+          rows == other.rows;
+}
+
 class ToolRuleChoice {
   final String tool;
   final String label;
@@ -7201,23 +9577,43 @@ class ToolRuleChoice {
           label == other.label;
 }
 
-/// One tool rule on the Tools & permissions page.
+/// One row of the Tools & permissions page: a built-in tool (named by the first tool of its
+/// group, such as command_run for Run commands) or a saved MCP or extension tool rule.
 class ToolRuleRow {
   final String tool;
-  final bool enabled;
-  final bool granted;
-  final PhoneRule rule;
+  final PhoneApproval approval;
+  final bool builtIn;
+
+  /// Whether it differs from the tool's default.
+  final bool saved;
+
+  /// None is every project; otherwise the project directory ids.
+  final List<String>? projects;
+  final List<String>? paths;
+  final List<String>? programs;
+  final List<String>? hosts;
 
   const ToolRuleRow({
     required this.tool,
-    required this.enabled,
-    required this.granted,
-    required this.rule,
+    required this.approval,
+    required this.builtIn,
+    required this.saved,
+    this.projects,
+    this.paths,
+    this.programs,
+    this.hosts,
   });
 
   @override
   int get hashCode =>
-      tool.hashCode ^ enabled.hashCode ^ granted.hashCode ^ rule.hashCode;
+      tool.hashCode ^
+      approval.hashCode ^
+      builtIn.hashCode ^
+      saved.hashCode ^
+      projects.hashCode ^
+      paths.hashCode ^
+      programs.hashCode ^
+      hosts.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -7225,9 +9621,13 @@ class ToolRuleRow {
       other is ToolRuleRow &&
           runtimeType == other.runtimeType &&
           tool == other.tool &&
-          enabled == other.enabled &&
-          granted == other.granted &&
-          rule == other.rule;
+          approval == other.approval &&
+          builtIn == other.builtIn &&
+          saved == other.saved &&
+          projects == other.projects &&
+          paths == other.paths &&
+          programs == other.programs &&
+          hosts == other.hosts;
 }
 
 /// A codemode script as the Script view shows it.
@@ -7289,6 +9689,10 @@ class UsageAccountRow {
   final String label;
   final String? plan;
   final bool enabled;
+  final List<String> limits;
+
+  /// None when the account can't save resets.
+  final PhoneSavedResets? resets;
 
   const UsageAccountRow({
     required this.accountId,
@@ -7297,6 +9701,8 @@ class UsageAccountRow {
     required this.label,
     this.plan,
     required this.enabled,
+    required this.limits,
+    this.resets,
   });
 
   @override
@@ -7306,7 +9712,9 @@ class UsageAccountRow {
       providerLabel.hashCode ^
       label.hashCode ^
       plan.hashCode ^
-      enabled.hashCode;
+      enabled.hashCode ^
+      limits.hashCode ^
+      resets.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -7318,7 +9726,9 @@ class UsageAccountRow {
           providerLabel == other.providerLabel &&
           label == other.label &&
           plan == other.plan &&
-          enabled == other.enabled;
+          enabled == other.enabled &&
+          limits == other.limits &&
+          resets == other.resets;
 }
 
 class UsageAttemptCost {
@@ -7400,12 +9810,16 @@ class UsageBucket {
   final PlatformInt64 startsAt;
   final PlatformInt64? inputTokens;
   final PlatformInt64? outputTokens;
+  final PlatformInt64? totalTokens;
+  final bool totalTokensPartial;
   final List<UsageCost> costs;
 
   const UsageBucket({
     required this.startsAt,
     this.inputTokens,
     this.outputTokens,
+    this.totalTokens,
+    required this.totalTokensPartial,
     required this.costs,
   });
 
@@ -7414,6 +9828,8 @@ class UsageBucket {
       startsAt.hashCode ^
       inputTokens.hashCode ^
       outputTokens.hashCode ^
+      totalTokens.hashCode ^
+      totalTokensPartial.hashCode ^
       costs.hashCode;
 
   @override
@@ -7424,17 +9840,24 @@ class UsageBucket {
           startsAt == other.startsAt &&
           inputTokens == other.inputTokens &&
           outputTokens == other.outputTokens &&
+          totalTokens == other.totalTokens &&
+          totalTokensPartial == other.totalTokensPartial &&
           costs == other.costs;
 }
 
 class UsageCost {
   final String currency;
+  final UsageCostBasis basis;
   final PlatformInt64 millionths;
 
-  const UsageCost({required this.currency, required this.millionths});
+  const UsageCost({
+    required this.currency,
+    required this.basis,
+    required this.millionths,
+  });
 
   @override
-  int get hashCode => currency.hashCode ^ millionths.hashCode;
+  int get hashCode => currency.hashCode ^ basis.hashCode ^ millionths.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -7442,6 +9865,7 @@ class UsageCost {
       other is UsageCost &&
           runtimeType == other.runtimeType &&
           currency == other.currency &&
+          basis == other.basis &&
           millionths == other.millionths;
 }
 
@@ -7766,6 +10190,9 @@ enum UsageSubset { included, additional, unknown }
 
 /// The usage over a range of days.
 class UsageSummary {
+  final PlatformInt64 from;
+  final PlatformInt64 until;
+  final UsageGranularity granularity;
   final PlatformInt64 requests;
   final PlatformInt64 succeeded;
   final PlatformInt64 failed;
@@ -7773,19 +10200,24 @@ class UsageSummary {
   /// None until the providers report input tokens for the range.
   final PlatformInt64? inputTokens;
   final PlatformInt64? outputTokens;
-
-  /// Each currency's cost, as the web shows it.
-  final List<String> costs;
+  final PlatformInt64? totalTokens;
+  final bool totalTokensPartial;
+  final List<UsageCost> costs;
   final List<UsageBucket> buckets;
   final List<UsageProviderTotal> providers;
   final bool truncated;
 
   const UsageSummary({
+    required this.from,
+    required this.until,
+    required this.granularity,
     required this.requests,
     required this.succeeded,
     required this.failed,
     this.inputTokens,
     this.outputTokens,
+    this.totalTokens,
+    required this.totalTokensPartial,
     required this.costs,
     required this.buckets,
     required this.providers,
@@ -7794,11 +10226,16 @@ class UsageSummary {
 
   @override
   int get hashCode =>
+      from.hashCode ^
+      until.hashCode ^
+      granularity.hashCode ^
       requests.hashCode ^
       succeeded.hashCode ^
       failed.hashCode ^
       inputTokens.hashCode ^
       outputTokens.hashCode ^
+      totalTokens.hashCode ^
+      totalTokensPartial.hashCode ^
       costs.hashCode ^
       buckets.hashCode ^
       providers.hashCode ^
@@ -7809,11 +10246,16 @@ class UsageSummary {
       identical(this, other) ||
       other is UsageSummary &&
           runtimeType == other.runtimeType &&
+          from == other.from &&
+          until == other.until &&
+          granularity == other.granularity &&
           requests == other.requests &&
           succeeded == other.succeeded &&
           failed == other.failed &&
           inputTokens == other.inputTokens &&
           outputTokens == other.outputTokens &&
+          totalTokens == other.totalTokens &&
+          totalTokensPartial == other.totalTokensPartial &&
           costs == other.costs &&
           buckets == other.buckets &&
           providers == other.providers &&
@@ -7873,4 +10315,71 @@ class UsageTokens {
           cacheWriteSemantics == other.cacheWriteSemantics &&
           reasoningSemantics == other.reasoningSemantics &&
           source == other.source;
+}
+
+/// One day of the Dashboard's Used card. Money is in millionths of a US dollar at API prices.
+class UsedDay {
+  /// Local midnight, unix seconds.
+  final PlatformInt64 startsAt;
+  final PlatformInt64 cost;
+
+  /// What the day had cost by the time of day it is now.
+  final PlatformInt64 byNow;
+
+  /// Provider-reported tokens; none when no request reported any.
+  final PlatformInt64? tokens;
+
+  /// Cost per provider: the same providers in the same order every day, the biggest first.
+  final List<UsedPart> parts;
+
+  const UsedDay({
+    required this.startsAt,
+    required this.cost,
+    required this.byNow,
+    this.tokens,
+    required this.parts,
+  });
+
+  @override
+  int get hashCode =>
+      startsAt.hashCode ^
+      cost.hashCode ^
+      byNow.hashCode ^
+      tokens.hashCode ^
+      parts.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UsedDay &&
+          runtimeType == other.runtimeType &&
+          startsAt == other.startsAt &&
+          cost == other.cost &&
+          byNow == other.byNow &&
+          tokens == other.tokens &&
+          parts == other.parts;
+}
+
+class UsedPart {
+  final String providerId;
+  final String name;
+  final PlatformInt64 cost;
+
+  const UsedPart({
+    required this.providerId,
+    required this.name,
+    required this.cost,
+  });
+
+  @override
+  int get hashCode => providerId.hashCode ^ name.hashCode ^ cost.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UsedPart &&
+          runtimeType == other.runtimeType &&
+          providerId == other.providerId &&
+          name == other.name &&
+          cost == other.cost;
 }

@@ -1,31 +1,23 @@
 //! Retained chat-local development workspace. The shell composes it once around
 //! both transcript and composer; closing a view never stops backend execution.
 mod authority;
+mod chat_desktop;
 pub(crate) mod dashboard;
 mod desktop;
+pub(crate) mod tabs;
 pub(crate) use authority::use_verified_source;
 pub(crate) use desktop::opens_new_tab;
 mod geometry;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    not(feature = "device-store"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 pub(crate) mod paired_fixtures;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    not(feature = "device-store"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 mod phone;
 pub(crate) use phone::{
     shown_url, Web as PhoneWeb, WebAction as PhoneWebAction, WebMenu as PhoneWebMenu,
 };
+pub(crate) mod panel_keys;
+mod place;
 mod preferences;
 #[cfg(test)]
 mod retention_tests;
@@ -47,29 +39,62 @@ use crate::{
 };
 use dioxus::prelude::*;
 use kanto_client::connection::RuntimeConnection;
-pub(crate) use state::{Scope, State, Tool};
+use kanto_contracts::{runs::workers::Worker, tools::project::BackgroundJob};
+use kanto_frontend_shared::presentation::tool_views::{self, SpawnedAgent};
+use state::VisibleTab;
+pub(crate) use state::{PageDraft, Scope, State, Tool};
+pub(crate) use web_tabs::Binding as BrowserPage;
 
 pub(crate) fn sync_browser(
-    app: &mut AppState,
+    mut app: Signal<AppState>,
     scope: &Scope,
     view: &kanto_contracts::browser::BrowserSessionView,
+    visible: bool,
 ) -> Option<kanto_contracts::browser::BrowserCommand> {
-    let entry = app.workspace.get_mut(scope)?;
-    let before = entry.clone();
-    entry.sync_browser(view);
-    let command = entry.browser_command(view);
-    if *entry != before {
-        app.workspace.changed(scope);
+    let (next, command) = {
+        let state = app.peek();
+        let entry = state.workspace.get(scope)?;
+        let mut next = entry.clone();
+        next.sync_browser(view, visible);
+        let command = next.browser_command(view);
+        ((next != *entry).then_some(next), command)
+    };
+    if let Some(next) = next {
+        let mut state = app.write();
+        if let Some(entry) = state.workspace.get_mut(scope) {
+            let layout_changed =
+                preferences::Layout::capture(entry) != preferences::Layout::capture(&next);
+            *entry = next;
+            if layout_changed {
+                state.workspace.changed(scope);
+            }
+        }
     }
     command
 }
 
-pub(crate) fn browser_missing(app: &mut AppState, scope: &Scope, profile: &str) {
-    let Some(entry) = app.workspace.get_mut(scope) else {
-        return;
+pub(crate) fn browser_missing(mut app: Signal<AppState>, scope: &Scope, profile: &str) {
+    let next = {
+        let state = app.peek();
+        let Some(entry) = state.workspace.get(scope) else {
+            return;
+        };
+        let mut next = entry.clone();
+        next.browser_missing(profile);
+        if next == *entry {
+            return;
+        }
+        next
     };
-    entry.browser_missing(profile);
-    app.workspace.changed(scope);
+    let mut state = app.write();
+    if let Some(entry) = state.workspace.get_mut(scope) {
+        let layout_changed =
+            preferences::Layout::capture(entry) != preferences::Layout::capture(&next);
+        *entry = next;
+        if layout_changed {
+            state.workspace.changed(scope);
+        }
+    }
 }
 
 pub(crate) fn browser_created(
@@ -79,16 +104,25 @@ pub(crate) fn browser_created(
     view: &kanto_contracts::browser::BrowserSessionView,
 ) {
     if let Some(entry) = app.workspace.get_mut(scope) {
+        let before = preferences::Layout::capture(entry);
         entry.browser_created(page, view);
-        app.workspace.changed(scope);
+        if preferences::Layout::capture(entry) != before {
+            app.workspace.changed(scope);
+        }
     }
 }
 
-pub(crate) fn browser_closed(app: &mut AppState, scope: &Scope, profile: &str, id: u32) {
+pub(crate) fn browser_closed(
+    app: &mut AppState,
+    scope: &Scope,
+    profile: &str,
+    session: u64,
+    id: u32,
+) {
     if let Some(entry) = app.workspace.get_mut(scope) {
-        entry
-            .browser_closed
-            .retain(|binding| binding.profile != profile || binding.tab != id);
+        entry.browser_closed.retain(|binding| {
+            binding.profile != profile || binding.session != session || binding.tab != id
+        });
     }
 }
 use std::{
@@ -120,7 +154,6 @@ pub(crate) struct Retirement {
     access: crate::features::conversations::composer::access::Store,
     memory: crate::features::memory_settings::MemoryEditor,
     media: crate::features::media_interaction::ForegroundMedia,
-    workflows: crate::features::workflows::WorkflowsStore,
 }
 impl Retirement {
     pub(crate) fn blocked(self) -> bool {
@@ -129,10 +162,18 @@ impl Retirement {
     /// What still holds this session open, in a few words for the user.
     pub(crate) fn blocker(self) -> Option<&'static str> {
         let Ok(app) = self.app.try_read() else {
-            return Some("The app is busy. Try again.");
+            return Some("The app is busy.");
         };
         if let Some(reason) = crate::features::machines::switch_blocker(&app) {
             return Some(reason);
+        }
+        if app
+            .workspace
+            .entries
+            .iter()
+            .any(state::Entry::has_page_text)
+        {
+            return Some("Send or discard your browser text first.");
         }
         drop(app);
         if !self.editor.try_read().is_ok_and(|s| !s.blocks_retirement()) {
@@ -154,9 +195,6 @@ impl Retirement {
         if crate::features::media_interaction::blocks_retirement(self.media) {
             return Some("Stop recording or dictation first.");
         }
-        if self.workflows.blocks_retirement() {
-            return Some("Save or discard your workflow edits first.");
-        }
         None
     }
 }
@@ -169,21 +207,15 @@ pub(crate) fn capture_retirement(app: Option<Signal<AppState>>) -> Option<Retire
         access: try_consume_context::<crate::features::conversations::composer::access::Store>()?,
         memory: try_consume_context::<crate::features::memory_settings::MemoryEditor>()?,
         media: try_consume_context::<crate::features::media_interaction::ForegroundMedia>()?,
-        workflows: try_consume_context::<crate::features::workflows::WorkflowsStore>()?,
     })
 }
 pub(crate) fn retirement_blocked(guard: Option<Retirement>) -> bool {
     guard.is_none_or(Retirement::blocked)
 }
 
-/// The retained editor models, shared by Editor tabs and the dock's Editor tool.
+/// The retained editor models, shared by Editor tabs.
 pub(crate) fn editor_store() -> Option<Signal<EditorStore>> {
     try_consume_context::<Stores>().map(|stores| stores.editor)
-}
-
-/// The retained terminal sessions, shared by Terminal tabs and the editor's bottom panel.
-pub(crate) fn terminal_store() -> Option<Signal<TerminalStore>> {
-    try_consume_context::<Stores>().map(|stores| stores.terminal)
 }
 
 /// A project is selected, registered and settled, so its tools can run.
@@ -203,8 +235,6 @@ pub(crate) fn provide(app: Signal<AppState>) {
     // Inherits the application root's owner; isolated workspace compositions
     // install the same owner instead of omitting media from retirement checks.
     crate::features::media_interaction::provide();
-    let workflows = crate::features::workflows::use_workflows_state(app);
-    use_context_provider(|| workflows);
     let editor = use_signal(EditorStore::default);
     let terminal = use_signal(TerminalStore::default);
     let identity = use_memo(move || state::Stamp::capture(&app.read()));
@@ -226,6 +256,7 @@ pub(crate) fn provide(app: Signal<AppState>) {
         epoch,
         next_epoch,
     });
+    panel_keys::provide();
     preferences::provide(app);
 }
 
@@ -242,6 +273,9 @@ pub(crate) fn OperationHost(app: Signal<AppState>, suspended: bool, phone: bool)
 #[derive(Clone, Copy)]
 struct Composition(Signal<bool>);
 
+#[derive(Clone, Copy)]
+struct PhoneLayout(Memo<bool>);
+
 #[derive(Clone)]
 struct Resize {
     pointer: i32,
@@ -252,6 +286,28 @@ struct Resize {
     scale: f64,
     scope: Scope,
     stamp: state::Stamp,
+}
+
+/// The measured workbench width, shared with chat navigation outside the frame.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameWidth(Signal<f64>);
+
+impl FrameWidth {
+    pub(crate) fn provide() {
+        use_context_provider(|| Self(Signal::new(0.0)));
+    }
+}
+
+fn narrow_layout(phone: bool, width: f64) -> bool {
+    phone || (width > 0.0 && width < geometry::SPLIT_MIN)
+}
+
+pub(crate) fn replaces_conversation(
+    app: &AppState,
+    phone: bool,
+    width: Option<FrameWidth>,
+) -> bool {
+    is_open(app) && narrow_layout(phone, width.map_or(0.0, |width| *width.0.peek()))
 }
 
 pub(crate) fn is_open(app: &AppState) -> bool {
@@ -365,42 +421,85 @@ pub(crate) fn next_subagent(mut app: Signal<AppState>) {
                     .peek()
                     .workspace
                     .get(&scope)
-                    .and_then(|entry| entry.worker.as_ref())
+                    .and_then(|entry| entry.desktop_worker())
                     .map(|worker| worker.run_id.clone());
                 let next = current
                     .and_then(|run| workers.iter().position(|worker| worker.run_id == run))
                     .map_or(0, |index| (index + 1) % workers.len());
-                if app.write().workspace.add(&scope, Tool::Subagents).is_some() {
-                    let pane = app
-                        .peek()
-                        .workspace
-                        .get(&scope)
-                        .map(|entry| entry.id)
-                        .unwrap();
-                    app.write().workspace.get_mut(&scope).unwrap().worker =
-                        Some(workers[next].clone());
-                    crate::primitives::focus::request(&format!(
-                        "workspace-{pane}-worker-{}",
-                        workers[next].run_id
-                    ));
-                }
+                open_worker(app, &scope, workers[next].clone(), false);
             }
             Err(error) => {
-                app.write().ui.shortcut_status = Some(format!("Subagents unavailable: {error}"))
+                crate::features::notice::show(app, format!("Subagents unavailable: {error}"))
             }
         }
     });
 }
 
-/// Opens the Subagents panel on an agent a transcript row started: its run
-/// when the call returned one, otherwise the one worker with that agent and
-/// task. Without a single match the panel shows its list.
-pub(crate) fn open_subagent(
-    mut app: Signal<AppState>,
-    run: Option<String>,
-    agent: String,
-    task: String,
-) {
+pub(crate) fn spawned_worker<'a>(
+    spawn: &SpawnedAgent,
+    workers: &'a [Worker],
+) -> Option<&'a Worker> {
+    let mut matches = workers
+        .iter()
+        .filter(|worker| worker.parent_run_id.is_some())
+        .filter(|worker| {
+            tool_views::agent_matches(
+                spawn,
+                &tool_views::Worker {
+                    run_id: &worker.run_id,
+                    agent_id: worker.agent_id.as_deref(),
+                    assignment: &worker.assignment,
+                    assignment_truncated: worker.assignment_truncated,
+                },
+            )
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Opens a background command's output in the panel, beside the chat that started it.
+pub(crate) fn open_command(mut app: Signal<AppState>, owner: usize, job: BackgroundJob) {
+    let source = app.peek();
+    if state::blocked(&source) || job.chat_id != owner as i64 {
+        return;
+    }
+    let Some(scope) =
+        Scope::capture(&source).filter(|scope| scope.chat_id == owner as i64 && owner > 0)
+    else {
+        return;
+    };
+    drop(source);
+    let tab = VisibleTab::Command(job.id.clone());
+    let pane = {
+        let mut state = app.write();
+        state.workspace.reveal(&scope);
+        let Some(entry) = state.workspace.get_mut(&scope) else {
+            return;
+        };
+        entry.open_command(job);
+        entry.id
+    };
+    crate::primitives::focus::request(&visible_tab_id(pane, &tab));
+}
+
+pub(crate) fn open_subagents(mut app: Signal<AppState>, owner: usize) {
+    let source = app.peek();
+    if state::blocked(&source) {
+        return;
+    }
+    let Some(scope) =
+        Scope::capture(&source).filter(|scope| scope.chat_id == owner as i64 && owner > 0)
+    else {
+        return;
+    };
+    drop(source);
+    let mut state = app.write();
+    state.workspace.reveal(&scope);
+    state.workspace.add(&scope, Tool::Subagents);
+}
+
+/// Opens the Subagents panel, selecting the worker if it can be identified.
+pub(crate) fn open_subagent(mut app: Signal<AppState>, started: SpawnedAgent) {
     let source = crate::features::run_view::capture(app);
     let snapshot = app.peek();
     if state::blocked(&snapshot) {
@@ -409,16 +508,20 @@ pub(crate) fn open_subagent(
     let Some(scope) = Scope::capture(&snapshot).filter(|scope| scope.chat_id > 0) else {
         return;
     };
-    let open = snapshot
-        .workspace
-        .get(&scope)
-        .is_some_and(|entry| entry.open);
     drop(snapshot);
-    if !open {
-        app.write().workspace.toggle(scope.clone());
-    }
-    if app.write().workspace.add(&scope, Tool::Subagents).is_none() {
-        return;
+    let layout = try_consume_context::<PhoneLayout>();
+    let started_on_phone = layout.is_some_and(|layout| *layout.0.peek());
+    if started_on_phone {
+        let mut state = app.write();
+        let workspace = &mut state.workspace;
+        workspace.reveal(&scope);
+        if workspace.add(&scope, Tool::Subagents).is_none()
+            && workspace
+                .get(&scope)
+                .is_none_or(|entry| entry.worker_tabs.is_empty())
+        {
+            return;
+        }
     }
     spawn(async move {
         let result = async {
@@ -431,33 +534,20 @@ pub(crate) fn open_subagent(
         if !source.current() || !scope.current(&app.peek()) || state::blocked(&app.peek()) {
             return;
         }
-        let Ok(tree) = result else {
-            return;
-        };
-        let matches: Vec<_> = tree
-            .workers
-            .into_iter()
-            .filter(|worker| worker.parent_run_id.is_some())
-            .filter(|worker| match &run {
-                Some(run) => worker.run_id == *run,
-                None => {
-                    worker.agent_id.as_deref() == Some(agent.as_str())
-                        && (worker.assignment == task
-                            || (worker.assignment_truncated
-                                && task.starts_with(&worker.assignment)))
-                }
-            })
-            .collect();
-        let [worker] = matches.as_slice() else {
-            return;
-        };
-        let Some(pane) = app.peek().workspace.get(&scope).map(|entry| entry.id) else {
-            return;
-        };
-        if let Some(entry) = app.write().workspace.get_mut(&scope) {
-            entry.worker = Some(worker.clone());
+        let worker = result
+            .ok()
+            .and_then(|tree| spawned_worker(&started, &tree.workers).cloned());
+        if !started_on_phone {
+            let mut state = app.write();
+            state.workspace.reveal(&scope);
+            if worker.is_none() {
+                state.workspace.add(&scope, Tool::Subagents);
+            }
         }
-        crate::primitives::focus::request(&format!("workspace-{pane}-worker-{}", worker.run_id));
+        if let Some(worker) = worker {
+            let phone = layout.is_some_and(|layout| *layout.0.peek());
+            open_worker(app, &scope, worker, phone);
+        }
     });
 }
 
@@ -472,16 +562,30 @@ pub(crate) fn main_chat(mut app: Signal<AppState>) {
     crate::primitives::focus::request("Message Kanto Bot");
 }
 
-fn select_worker(
-    mut app: Signal<AppState>,
-    scope: &Scope,
-    worker: Option<kanto_contracts::runs::workers::Worker>,
-) {
+fn open_worker(mut app: Signal<AppState>, scope: &Scope, worker: Worker, phone: bool) {
     if !scope.current(&app.peek()) || state::blocked(&app.peek()) {
         return;
     }
-    if let Some(entry) = app.write().workspace.get_mut(scope) {
-        entry.worker = worker;
+    let pane = {
+        let mut app = app.write();
+        let workspace = &mut app.workspace;
+        let Some(entry) = workspace.get_mut(scope).filter(|entry| entry.open) else {
+            return;
+        };
+        let before = entry.active;
+        if !entry.open_worker(worker, phone) {
+            return;
+        }
+        let pane = entry.id;
+        if entry.active != before {
+            workspace.changed(scope);
+        }
+        pane
+    };
+    if phone {
+        crate::primitives::focus::request(&subagents::back_id(pane));
+    } else {
+        focus_active_tab(app, scope);
     }
 }
 
@@ -493,20 +597,62 @@ pub(crate) fn focus_address(mut app: Signal<AppState>) {
     let Some(scope) = Scope::capture(&state) else {
         return;
     };
-    drop(state);
-    let browser = app.peek().workspace.get(&scope).and_then(|entry| {
+    let browser = state.workspace.get(&scope).and_then(|entry| {
         entry
-            .tabs
-            .iter()
-            .find(|tab| tab.tool == Some(Tool::Browser))
+            .tab(entry.active)
+            .filter(|tab| tab.tool == Tool::Browser)
+            .or_else(|| entry.tabs.iter().find(|tab| tab.tool == Tool::Browser))
             .map(|tab| tab.id)
     });
-    if let Some(tab) = browser {
-        app.write().workspace.select(&scope, tab);
-    } else {
-        app.write().workspace.add(&scope, Tool::Browser);
+    drop(state);
+    let opened = {
+        let mut state = app.write();
+        state.workspace.reveal(&scope);
+        if let Some(tab) = browser {
+            state.workspace.select(&scope, tab);
+            true
+        } else {
+            state.workspace.add(&scope, Tool::Browser).is_some()
+        }
+    };
+    if opened {
+        crate::features::projects::editor::show_chat(app);
+        crate::primitives::focus::request("Search or enter address");
     }
-    crate::primitives::focus::request("Search or enter address");
+}
+
+/// The tool of the tab the open panel shows, for the leader's Website and Editor groups.
+pub(crate) fn shown_tool(state: &AppState) -> Option<Tool> {
+    let scope = Scope::capture(state)?;
+    let entry = state.workspace.get(&scope).filter(|entry| entry.open)?;
+    entry.tab(entry.active).map(|tab| tab.tool)
+}
+
+/// Leader then J on an Editor tab: the terminal under the code, or hides it
+/// (the same rules as the Editor's Terminal button).
+pub(crate) fn toggle_terminal_below(mut app: Signal<AppState>) {
+    let state = app.peek();
+    if state::blocked(&state) || shown_tool(&state) != Some(Tool::Editor) {
+        return;
+    }
+    let Some(scope) = Scope::capture(&state) else {
+        return;
+    };
+    let unavailable = context_note(&state, Tool::Terminal);
+    drop(state);
+    if let Some(reason) = unavailable {
+        crate::features::notice::show(app, format!("{reason}."));
+        return;
+    }
+    let mut state = app.write();
+    if let Some(entry) = state.workspace.get_mut(&scope) {
+        if entry.terminal_below {
+            entry.terminal_below = false;
+        } else {
+            entry.show_terminal_below();
+        }
+    }
+    state.workspace.changed(&scope);
 }
 
 /// Shell shortcuts act on the focused panel using the same guards as its strip.
@@ -519,10 +665,84 @@ pub(crate) fn new_tab(mut app: Signal<AppState>) {
         return;
     };
     drop(state);
-    app.write().workspace.launcher(&scope);
-    focus_active_tab(app, &scope);
+    let mut state = app.write();
+    state.workspace.reveal(&scope);
+    let Some(entry) = state.workspace.get_mut(&scope) else {
+        return;
+    };
+    let (pane, empty) = (entry.id, entry.tabs.is_empty());
+    // An empty panel lists the choices itself, so the menu would repeat them.
+    entry.new_menu = !empty;
+    drop(state);
+    if empty {
+        focus_first_surface(app, &scope, pane);
+    }
 }
-pub(crate) fn move_tab(mut app: Signal<AppState>, previous: bool) {
+
+/// Focuses the empty panel's first tool that can open here.
+fn focus_first_surface(app: Signal<AppState>, scope: &Scope, pane: u64) {
+    let state = app.peek();
+    if let Some(tool) = offered(&state)
+        .into_iter()
+        .find(|tool| launch_blocker(&state, scope, *tool, false).is_none())
+    {
+        crate::primitives::focus::current().request(&desktop::surface_id(pane, tool));
+    }
+}
+
+/// Ctrl+` shows the chat's terminal (the last one used, or a new one) and
+/// Ctrl+Shift+` opens another, from anywhere in the window. True when used.
+pub(crate) fn terminal_shortcut(
+    mut app: Signal<AppState>,
+    event: &KeyboardEvent,
+    phone: bool,
+) -> bool {
+    let modifiers = event.modifiers();
+    if event.is_composing()
+        || !modifiers.contains(Modifiers::CONTROL)
+        || modifiers.intersects(Modifiers::META | Modifiers::ALT)
+        || event.code() != Code::Backquote
+    {
+        return false;
+    }
+    let state = app.peek();
+    let Some(scope) = Scope::capture(&state) else {
+        return false;
+    };
+    if state::blocked(&state) || crate::primitives::focus::modal_open() {
+        return false;
+    }
+    let blocker = launch_blocker(&state, &scope, Tool::Terminal, phone);
+    drop(state);
+    event.prevent_default();
+    event.stop_propagation();
+    if let Some(reason) = blocker {
+        crate::features::notice::show(app, format!("{reason}."));
+        return true;
+    }
+    let focus = crate::primitives::focus::current();
+    let inside = focus.within("Chat workspace");
+    {
+        let mut state = app.write();
+        let workspace = &mut state.workspace;
+        workspace.reveal(&scope);
+        let last = workspace
+            .get(&scope)
+            .and_then(state::Entry::terminal_tab)
+            .filter(|_| !modifiers.contains(Modifiers::SHIFT));
+        match last {
+            Some(tab) => workspace.select(&scope, tab),
+            None => {
+                workspace.add(&scope, Tool::Terminal);
+            }
+        }
+    }
+    if inside {
+        focus_active_tab(app, &scope);
+    }
+    true
+}
+pub(crate) fn move_tab(app: Signal<AppState>, previous: bool) {
     let state = app.peek();
     if state::blocked(&state) {
         return;
@@ -533,19 +753,19 @@ pub(crate) fn move_tab(mut app: Signal<AppState>, previous: bool) {
     let Some(entry) = state.workspace.get(&scope).filter(|entry| entry.open) else {
         return;
     };
-    let Some(index) = entry.tabs.iter().position(|tab| tab.id == entry.active) else {
+    let tabs = entry.visible_tabs();
+    let Some(index) = tabs.iter().position(|tab| *tab == entry.selected_tab()) else {
         return;
     };
     let next = if previous {
-        (index + entry.tabs.len() - 1) % entry.tabs.len()
+        (index + tabs.len() - 1) % tabs.len()
     } else {
-        (index + 1) % entry.tabs.len()
+        (index + 1) % tabs.len()
     };
-    let tab = entry.tabs[next].id;
     drop(state);
-    app.write().workspace.select(&scope, tab);
-    focus_active_tab(app, &scope);
+    select_visible_tab(app, &scope, &tabs[next]);
 }
+
 pub(crate) fn close_active_tab(app: Signal<AppState>) {
     let state = app.peek();
     if state::blocked(&state) {
@@ -557,18 +777,70 @@ pub(crate) fn close_active_tab(app: Signal<AppState>) {
     let Some(entry) = state.workspace.get(&scope).filter(|entry| entry.open) else {
         return;
     };
-    let (pane, tab) = (entry.id, entry.active);
-    let Some(stores) = try_consume_context::<Stores>() else {
-        return;
-    };
-    let context = Contexts::capture(&state, *stores.epoch.peek());
+    let tab = entry.selected_tab();
     drop(state);
-    close_tab(app, &stores, &context, &scope, pane, tab);
+    close_visible_tab(app, &scope, &tab);
 }
+
+fn select_visible_tab(mut app: Signal<AppState>, scope: &Scope, tab: &VisibleTab) {
+    match tab {
+        VisibleTab::Tool(id) => app.write().workspace.select(scope, *id),
+        VisibleTab::Worker(_) | VisibleTab::Command(_) => {
+            if let Some(entry) = app.write().workspace.get_mut(scope) {
+                entry.select_visible(tab);
+            }
+        }
+    }
+    focus_active_tab(app, scope);
+}
+
+fn visible_tab_id(pane: u64, tab: &VisibleTab) -> String {
+    match tab {
+        VisibleTab::Tool(id) => tab_id(pane, *id),
+        VisibleTab::Worker(run) => format!("workspace-{pane}-worker-{run}"),
+        VisibleTab::Command(id) => format!("workspace-{pane}-command-{id}"),
+    }
+}
+
 fn focus_active_tab(app: Signal<AppState>, scope: &Scope) {
     if let Some(entry) = app.peek().workspace.get(scope) {
-        crate::primitives::focus::request(&tab_id(entry.id, entry.active));
+        crate::primitives::focus::request(&visible_tab_id(entry.id, &entry.selected_tab()));
     }
+}
+
+fn strip_keys(app: Signal<AppState>, scope: &Scope, tab: &VisibleTab, event: KeyboardEvent) {
+    if !scope.current(&app.peek()) || state::blocked(&app.peek()) {
+        return;
+    }
+    let key = event.key();
+    if key == Key::Delete {
+        if close_visible_tab(app, scope, tab) {
+            event.prevent_default();
+            event.stop_propagation();
+        }
+        return;
+    }
+    let Some(tabs) = app
+        .peek()
+        .workspace
+        .get(scope)
+        .map(state::Entry::visible_tabs)
+    else {
+        return;
+    };
+    let Some(index) = tabs.iter().position(|item| item == tab) else {
+        return;
+    };
+    let next = match key {
+        Key::ArrowRight => (index + 1).min(tabs.len() - 1),
+        Key::ArrowLeft => index.saturating_sub(1),
+        Key::Home => 0,
+        Key::End => tabs.len() - 1,
+        _ => return,
+    };
+    event.prevent_default();
+    event.stop_propagation();
+    select_visible_tab(app, scope, &tabs[next]);
 }
 
 fn trigger_id(id: u64) -> String {
@@ -614,8 +886,8 @@ pub(crate) fn Toggle(
     rsx! {
         Button {
             id: trigger_id(id), r#type: "button", class: "kanto-workspace-toggle",
-            aria_label: if phone { if open { "Close tools" } else { "Open tools" } } else { match (side_panel, open) { (true, true) => "Close workspace sidebar", (true, false) => "Open workspace sidebar", (false, true) => "Close workspace", (false, false) => "Open workspace" } },
-            title: if phone { "Tools" } else { match (side_panel, open) { (true, true) => "Close workspace sidebar", (true, false) => "Open workspace sidebar", (false, true) => "Close workspace", (false, false) => "Open workspace" } },
+            aria_label: if phone { if open { "Close tools" } else { "Open tools" } } else if open { "Hide side panel" } else { "Show side panel" },
+            title: if phone { "Tools" } else if open { "Hide side panel" } else { "Show side panel" },
             aria_expanded: open.to_string(), aria_controls: pane_id(id), disabled,
             onclick: move |_| {
                 if let Some(action) = on_toggle { action.call(()); } else { toggle(app); }
@@ -651,10 +923,12 @@ pub(crate) fn Frame(
     corner: bool,
     children: Element,
 ) -> Element {
-    let mut total = use_signal(|| 0.0_f64);
+    let phone_layout = use_memo(use_reactive!(|phone| phone));
+    use_context_provider(|| PhoneLayout(phone_layout));
+    let local_width = use_signal(|| 0.0_f64);
+    let mut total = try_use_context::<FrameWidth>().map_or(local_width, |width| width.0);
     let mut drag = use_signal(|| None::<Resize>);
     let mut composing = use_signal(|| false);
-    let preference_status = try_consume_context::<preferences::Status>();
     let identity = use_memo(move || state::Stamp::capture(&app.read()));
     let appearance = try_consume_context::<crate::features::appearance::Appearance>();
     let reduced = appearance.is_some_and(|a| a.value().reduce_motion(*a.system.read()));
@@ -665,12 +939,32 @@ pub(crate) fn Frame(
         .as_ref()
         .and_then(|scope| snapshot.workspace.get(scope));
     let open = entry.is_some_and(|entry| entry.open);
-    let narrow = phone || (total() > 0.0 && total() < geometry::SPLIT_MIN);
+    let narrow = narrow_layout(phone, total());
     let width = geometry::preferred(entry.and_then(|entry| entry.width), total());
     let id = entry.map(|entry| entry.id).unwrap_or(0);
-    let entries = snapshot.workspace.entries.clone();
+    let entries: Vec<_> = snapshot
+        .workspace
+        .entries
+        .iter()
+        .filter(|entry| !entry.cosmetic())
+        .cloned()
+        .collect();
     let blocked = state::blocked(&snapshot) || suspended;
+    let has_tabs = entry.is_some_and(|entry| !entry.tabs.is_empty());
     drop(snapshot);
+    // Each time a desktop chat with tabs is shown, its panel settles (see `State::settle`).
+    let viewport = try_consume_context::<crate::platform::viewport::MeasuredViewport>();
+    let measured = use_memo(move || viewport.is_some_and(|viewport| viewport.0.read().is_some()));
+    let settle_scope = scope.clone();
+    use_effect(use_reactive!(|settle_scope, has_tabs, phone| {
+        let width = viewport.and_then(|viewport| *viewport.0.peek());
+        if !measured() || phone || !has_tabs {
+            return;
+        }
+        if let (Some(scope), Some((width, _))) = (settle_scope, width) {
+            app.write().workspace.settle(&scope, width);
+        }
+    }));
     use_effect(use_reactive!(|open, narrow, blocked, scale, suspended| {
         let _ = identity();
         if suspended {
@@ -804,8 +1098,7 @@ pub(crate) fn Frame(
                     Pane { key: "{entry.id}", app, entry: entry.clone(),
                         active: open && scope.as_ref() == Some(&entry.scope) && !blocked,
                         visible: scope.as_ref() == Some(&entry.scope), narrow, phone, on_load_chat,
-                        toggle: corner && open && scope.as_ref() == Some(&entry.scope),
-                        preference_error: preference_status.and_then(|status| status.0.read().clone()) }
+                        toggle: corner && open && scope.as_ref() == Some(&entry.scope) }
                 }
             }
             if drag().is_some() {
@@ -846,27 +1139,25 @@ struct Contexts {
     /// A project is selected and settled; the launcher's Editor button needs it.
     project: bool,
     terminal: Option<TerminalScope>,
+    /// The chat exists; its desktop belongs to it.
+    chat: bool,
 }
 impl Contexts {
     fn capture(app: &AppState, epoch: u64) -> Self {
         Self {
             project: project_ready(app),
+            chat: app.chat.selected_chat > 0,
             terminal: terminal_scope(app, 0).map(|scope| TerminalScope { epoch, ..scope }),
         }
     }
     /// The one plain reason the launcher's project tools are off, if any.
     fn launch_note(&self, tool: Tool) -> Option<&'static str> {
         match tool {
-            Tool::Terminal | Tool::Editor if !self.project => Some("Open a project"),
-            Tool::Terminal if self.terminal.is_none() => Some("Start this chat"),
+            Tool::Terminal | Tool::Editor if !self.project => Some("Pick a project first"),
+            // A terminal belongs to the chat, which exists once its first message is sent.
+            Tool::Terminal if self.terminal.is_none() => Some("Starts after your first message"),
+            Tool::Desktop if !self.chat => Some("Starts after your first message"),
             _ => None,
-        }
-    }
-    fn available(&self, tool: Tool) -> bool {
-        match tool {
-            Tool::Terminal => self.terminal.is_some(),
-            Tool::Editor => self.project,
-            Tool::Subagents | Tool::Browser | Tool::Workflows | Tool::Media => true,
         }
     }
     /// Each Terminal tab has its own shell.
@@ -876,6 +1167,34 @@ impl Contexts {
     }
 }
 
+/// What a new tab can show here: the tools, then a bot chat's lists of its place.
+fn offered(app: &AppState) -> Vec<Tool> {
+    let mut tools = Tool::ALL.to_vec();
+    if !place::place_bots(app).is_empty() {
+        tools.extend(Tool::PLACES);
+    }
+    tools
+}
+
+fn launch_blocker(app: &AppState, scope: &Scope, tool: Tool, phone: bool) -> Option<&'static str> {
+    if tool.place() && place::place_bots(app).is_empty() {
+        return Some("Only in a bot chat");
+    }
+    Contexts::capture(app, 0).launch_note(tool).or_else(|| {
+        if phone && tool == Tool::Editor {
+            return scope.owner.is_none().then_some("Open a chat");
+        }
+        app.workspace
+            .get(scope)
+            .and_then(|entry| entry.add_blocker(tool))
+    })
+}
+
+/// Why a project tool can't open in the current chat, if it can't.
+fn context_note(app: &AppState, tool: Tool) -> Option<&'static str> {
+    Contexts::capture(app, 0).launch_note(tool)
+}
+
 /// The phone Editor is its own screen; it keeps the tools panel's bottom bar.
 #[component]
 pub(crate) fn PhoneEditorBar(app: Signal<AppState>) -> Element {
@@ -883,9 +1202,20 @@ pub(crate) fn PhoneEditorBar(app: Signal<AppState>) -> Element {
     let entry = Scope::capture(&state)
         .and_then(|scope| state.workspace.get(&scope))
         .cloned();
-    let context = Contexts::capture(&state, 0);
     drop(state);
-    rsx! { if let Some(entry) = entry { phone::Bar { app, entry, active: true, context, busy: Vec::new(), composing: false, editor: true } } }
+    rsx! {
+        if let Some(entry) = entry {
+            phone::Bar { app, entry, active: true, composing: false, editor: true }
+        } else {
+            phone::EditorBackBar { app }
+        }
+    }
+}
+
+/// Each Editor tab is its own editor view with its own open files. Never 0 and
+/// below the chat strip's views (`editor::tabs::FIRST_VIEW`).
+pub(crate) fn editor_view(pane: u64, tab: u64) -> u64 {
+    ((pane + 1) << 20) | (tab & 0xF_FFFF)
 }
 
 fn tab_id(pane: u64, tab: u64) -> String {
@@ -894,34 +1224,98 @@ fn tab_id(pane: u64, tab: u64) -> String {
 fn panel_id(pane: u64, tab: u64) -> String {
     format!("workspace-{pane}-{tab}-panel")
 }
-/// Close a tab, drop its stopped terminal or its editor view and focus the
-/// tab shown instead. A running shell keeps its tab: nothing else could stop it.
-fn close_tab(
-    mut app: Signal<AppState>,
-    stores: &Stores,
-    context: &Contexts,
-    scope: &Scope,
-    pane: u64,
-    tab: u64,
-) {
-    let mut terminal = stores.terminal;
-    let shell = context.terminal(tab);
-    if shell
-        .as_ref()
-        .is_some_and(|shell| terminal.peek().busy(shell))
-    {
-        return;
+
+fn close_visible_tab(mut app: Signal<AppState>, scope: &Scope, tab: &VisibleTab) -> bool {
+    let snapshot = app.peek();
+    if !scope.current(&snapshot) || state::blocked(&snapshot) {
+        return false;
     }
-    let Some(removed) = app.write().workspace.close_tab(scope, tab) else {
-        return;
+    let Some(entry) = snapshot.workspace.get(scope) else {
+        return false;
     };
-    if let (Some(Tool::Terminal), Some(shell)) = (removed.tool, shell) {
-        terminal.write().forget(&shell);
+    let selected = entry.selected_tab() == *tab;
+    match tab {
+        VisibleTab::Tool(id) => {
+            let Some(tool) = entry.tab(*id) else {
+                return false;
+            };
+            let Some(stores) = try_consume_context::<Stores>() else {
+                return false;
+            };
+            let mut terminal = stores.terminal;
+            if tool.tool == Tool::Terminal && terminal.peek().workspace_tab_busy(scope, *id) {
+                return false;
+            }
+            let shell = terminal_scope(&snapshot, *id);
+            let pane = entry.id;
+            drop(snapshot);
+            let Some(removed) = app.write().workspace.close_tab(scope, *id) else {
+                return false;
+            };
+            match (removed.tool, shell) {
+                (Tool::Terminal, Some(shell)) => terminal.write().forget(&shell),
+                // Its open-file list goes; the files' buffers stay for other Editor tabs.
+                (Tool::Editor, _) => {
+                    let mut editor = stores.editor;
+                    editor.write().forget_tab(editor_view(pane, *id));
+                }
+                _ => {}
+            }
+            let closed = app
+                .peek()
+                .workspace
+                .get(scope)
+                .is_none_or(|entry| !entry.open);
+            if closed {
+                // Closing the last tab closes the panel; its button takes focus back.
+                crate::primitives::focus::current().request(&trigger_id(pane));
+                return true;
+            }
+        }
+        VisibleTab::Worker(run) => {
+            drop(snapshot);
+            if !app
+                .write()
+                .workspace
+                .get_mut(scope)
+                .is_some_and(|entry| entry.close_worker(run))
+            {
+                return false;
+            }
+        }
+        VisibleTab::Command(id) => {
+            drop(snapshot);
+            if !app
+                .write()
+                .workspace
+                .get_mut(scope)
+                .is_some_and(|entry| entry.close_command(id))
+            {
+                return false;
+            }
+        }
     }
-    let next = app.peek().workspace.get(scope).map(|entry| entry.active);
-    if let Some(next) = next {
-        crate::primitives::focus::current().request(&tab_id(pane, next));
+    if selected {
+        focus_active_tab(app, scope);
     }
+    true
+}
+
+fn use_busy_tabs(entry: &state::Entry) -> Memo<Vec<u64>> {
+    let terminals = use_context::<Stores>().terminal;
+    let scope = entry.scope.clone();
+    let tabs: Vec<_> = entry
+        .tabs
+        .iter()
+        .filter(|tab| tab.tool == Tool::Terminal)
+        .map(|tab| tab.id)
+        .collect();
+    use_memo(use_reactive!(|scope, tabs| {
+        let store = terminals.read();
+        tabs.into_iter()
+            .filter(|tab| store.workspace_tab_busy(&scope, *tab))
+            .collect()
+    }))
 }
 
 #[component]
@@ -933,15 +1327,15 @@ fn Pane(
     narrow: bool,
     phone: bool,
     on_load_chat: EventHandler<usize>,
-    preference_error: Option<String>,
     /// Ends the header with the side panel button (see `Frame::corner`).
     #[props(default)]
     toggle: bool,
 ) -> Element {
     let stores = use_context::<Stores>();
+    let preference_status = try_consume_context::<preferences::Status>();
     let pane = entry.id;
-    // The Terminal tab on screen is the selected one, when the dock shows a terminal.
-    let shown = (entry.tool() == Some(Tool::Terminal)).then_some(entry.active);
+    // The Terminal tab on screen: the selected one, or the one below the Editor.
+    let shown = entry.shown_terminal();
     let source_epoch = stores.epoch;
     let counter = stores.next_epoch.clone();
     // A Settings or slot A→B→A interruption, or another terminal tab, changes
@@ -977,45 +1371,14 @@ fn Pane(
     let context = retained.borrow().clone();
     // The terminal store changes on every poll; re-render only when a tab's
     // shell starts or stops.
-    let terminal_tabs: Vec<u64> = entry
-        .tabs
-        .iter()
-        .filter(|tab| tab.tool == Some(Tool::Terminal))
-        .map(|tab| tab.id)
-        .collect();
-    let shells = context.terminal.clone();
-    let terminals = stores.terminal;
-    let busy = use_memo(use_reactive!(|shells, terminal_tabs| {
-        let store = terminals.read();
-        terminal_tabs
-            .into_iter()
-            .filter(|tab| {
-                shells.as_ref().is_some_and(|shell| {
-                    store.busy(&TerminalScope {
-                        tab: *tab,
-                        ..shell.clone()
-                    })
-                })
-            })
-            .collect::<Vec<u64>>()
-    }));
+    let busy = use_busy_tabs(&entry);
     let mut composing = use_signal(|| false);
     let mut terminal_controls = use_signal(|| false);
-    let mut worker_tabs = use_signal(Vec::<kanto_contracts::runs::workers::Worker>::new);
     let mut new_menu = use_signal(|| false);
-    let selected_worker = entry.worker.as_ref().map(|worker| worker.run_id.clone());
-    let requested_worker = entry.worker.clone();
-    use_effect(use_reactive!(|requested_worker| {
-        if let Some(worker) = requested_worker {
-            if !worker_tabs
-                .peek()
-                .iter()
-                .any(|tab| tab.run_id == worker.run_id)
-            {
-                worker_tabs.write().push(worker);
-            }
-        }
-    }));
+    let selected_worker = entry.desktop_worker().map(|worker| worker.run_id.clone());
+    let selected_command = entry.shown_command().map(|job| job.id.clone());
+    // A worker or command tab covers the tool tabs' panels.
+    let item_shown = selected_command.is_some() || (!phone && selected_worker.is_some());
     use_context_provider(|| Composition(composing));
     // The browser on screen lends the phone's bottom bar Back and Forward.
     phone::use_web();
@@ -1028,18 +1391,76 @@ fn Pane(
     let scope = entry.scope.clone();
     let back_scope = scope.clone();
     let escape_scope = scope.clone();
-    let new_scope = scope.clone();
-    let ids: Vec<u64> = entry.tabs.iter().map(|tab| tab.id).collect();
-    let lone = entry.tabs.len() == 1;
-    let full =
-        entry.tabs.len() >= state::MAX_TABS && entry.tabs.iter().all(|tab| tab.tool.is_some());
-    let can_add = active && !full && entry.tabs.len() + worker_tabs().len() < state::MAX_TABS;
-    // The desktop New tab page takes its letters wherever the pane has focus.
-    let new_page = !phone && selected_worker.is_none() && entry.tool().is_none();
+    let empty = entry.tabs.is_empty();
+    let can_add = active;
+    // An empty desktop panel lists the tools; their letters work wherever the pane has focus.
+    let new_page = !phone && !item_shown && empty;
     let shortcut_scope = scope.clone();
+    let reduced = try_consume_context::<crate::features::appearance::Appearance>()
+        .is_some_and(|a| a.value().reduce_motion(*a.system.read()));
+    // The shell's New tab shortcut asks for the + menu.
+    let menu_request = entry.new_menu;
+    let request_scope = scope.clone();
+    use_effect(use_reactive!(|menu_request| {
+        if menu_request {
+            new_menu.set(true);
+            if let Some(entry) = app.write().workspace.get_mut(&request_scope) {
+                entry.new_menu = false;
+            }
+        }
+    }));
+    // A tab change fades the shown panel in; the first show does not.
+    let showing = (!empty).then_some(entry.active);
+    let first_shown = use_hook(|| showing);
+    let mut switched = use_signal(|| false);
+    use_effect(use_reactive!(|showing| {
+        if showing != first_shown && !*switched.peek() {
+            switched.set(true);
+        }
+    }));
+    let editor_shown = entry.tool() == Some(Tool::Editor) && !item_shown;
+    let below = editor_shown.then_some(shown).flatten();
+    // A bot chat's place: whose lists show, and the faces that pick it.
+    let live = use_hook(try_consume_context::<crate::features::attention::Live>);
+    let (place_bots, who, own, stale) = {
+        let state = app.read();
+        if current {
+            let bots = place::place_bots(&state);
+            let feed = live.and_then(|live| live.feed.read().clone());
+            let who = place::who(&state, &bots, entry.who.as_deref(), feed.as_ref());
+            let own = crate::features::conversations::botchat::of(&state).is_some();
+            let stale = place::stale(&state, &entry, &bots);
+            (bots, who, own, stale)
+        } else {
+            (Vec::new(), None, false, false)
+        }
+    };
+    // A list tab restored for a chat that has no bot place (its bot was removed) would be blank: drop it.
+    let stale_scope = scope.clone();
+    use_effect(use_reactive!(|stale| {
+        if !stale {
+            return;
+        }
+        let ids: Vec<u64> = app
+            .peek()
+            .workspace
+            .get(&stale_scope)
+            .map(|entry| {
+                entry
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.tool.place())
+                    .map(|tab| tab.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            app.write().workspace.close_tab(&stale_scope, id);
+        }
+    }));
     rsx! {
         Region { id: pane_id(pane), class: "kanto-workbench-pane",
-            "data-reader-active": active.to_string(),
+            "data-reader-active": active.to_string(), "data-switched": switched().to_string(),
             hidden: !visible, inert: if active { None } else { Some("") }, aria_label: "Chat workspace",
             // A click on empty space focuses the pane, so its keys work there too.
             tabindex: "-1",
@@ -1051,65 +1472,55 @@ fn Pane(
                     event.prevent_default(); event.stop_propagation(); close(app, &escape_scope);
                 } else if !phone && desktop::opens_new_tab(&event) {
                     event.prevent_default(); event.stop_propagation();
-                    if can_add { new_menu.set(true); }
+                    if !can_add {
+                    } else if empty {
+                        focus_first_surface(app, &shortcut_scope, pane);
+                    } else {
+                        new_menu.set(true);
+                    }
                 } else if new_page {
                     desktop::open_shortcut(app, &shortcut_scope, pane, &event);
                 }
             },
-            if phone { phone::Top { entry: entry.clone(), on_terminal_controls: move |_| terminal_controls.toggle() } }
-            Div { class: "kanto-workbench-header", hidden: phone,
+            if phone { phone::Top { entry: entry.clone(), face: who.clone().filter(|_| place_bots.len() > 1 || !own), on_terminal_controls: move |_| terminal_controls.toggle() } }
+            Div { class: "kanto-workbench-header", hidden: phone, "data-focus-region": "true", "data-focus-entry": "selected",
                 if narrow { Button { class: "kanto-workbench-back", r#type: "button",
-                    disabled: composing(), onclick: move |_| { close(app, &back_scope); }, "← Back to chat" } }
+                    disabled: composing(), onclick: move |_| { close(app, &back_scope); },
+                    crate::components::shared::icons::LineIcon { size: 14,
+                        path { d: "m12 19-7-7 7-7" }
+                        path { d: "M19 12H5" }
+                    }
+                    "Back to chat"
+                } }
+                if let Some(who) = who.clone() {
+                    place::Faces { app, scope: scope.clone(), pane, bots: place_bots.clone(), who, own, disabled: composing(), phone: false }
+                }
                 Div { class: "kanto-workbench-strip",
-                    Div { class: "kanto-workbench-tabs", role: "tablist", aria_label: "Workspace",
-                        for tab in entry.tabs.iter().filter(|tab| phone || matches!(tab.tool, Some(Tool::Browser | Tool::Terminal | Tool::Editor | Tool::Subagents))).cloned() {
+                    Div { class: "kanto-workbench-tabs", role: "tablist", aria_label: "Workspace tabs",
+                        for tab in entry.tabs.iter().cloned() {
                             {
                                 let id = tab.id;
-                                let selected = entry.active == id && selected_worker.is_none();
+                                let selected = entry.active == id && !item_shown;
                                 let label = tab.label();
                                 let running = busy.read().contains(&id);
                                 let (select_scope, keys_scope, close_scope) = (scope.clone(), scope.clone(), scope.clone());
-                                let mute_scope = scope.clone();
-                                let (keys_stores, close_stores) = (stores.clone(), stores.clone());
-                                let (keys_context, close_context) = (context.clone(), context.clone());
-                                let ids = ids.clone();
-                                // The lone New tab page is the empty state; it has nothing to close to.
-                                let closable = !(lone && tab.tool.is_none());
+                                let (mute_scope, middle_scope) = (scope.clone(), scope.clone());
                                 rsx! {
                                     Div { key: "{id}", class: "kanto-workbench-tab", role: "presentation", "data-selected": selected.to_string(),
                                         Button { id: tab_id(pane, id), role: "tab", r#type: "button",
-                                            aria_selected: selected.to_string(), aria_controls: if !phone && tab.tool == Some(Tool::Browser) { format!("workspace-{pane}-browser-panel") } else { panel_id(pane, id) }, title: "{label}",
+                                            aria_selected: selected.to_string(), aria_controls: if !phone && tab.tool == Tool::Browser { format!("workspace-{pane}-browser-panel") } else { panel_id(pane, id) }, title: "{label}",
                                             tabindex: if selected { "0" } else { "-1" }, disabled: composing(),
                                             onkeydown: move |event: KeyboardEvent| {
-                                                if !active || composing() || event.is_composing() || !keys_scope.current(&app.peek()) { return; }
-                                                if event.key() == Key::Delete {
-                                                    if closable && !running {
-                                                        event.prevent_default(); event.stop_propagation();
-                                                        close_tab(app, &keys_stores, &keys_context, &keys_scope, pane, id);
-                                                    }
-                                                    return;
+                                                if active && !composing() && !event.is_composing() {
+                                                    strip_keys(app, &keys_scope, &VisibleTab::Tool(id), event);
                                                 }
-                                                let index = ids.iter().position(|tab| *tab == id).unwrap_or(0);
-                                                let worker = if !phone && event.key() == Key::End {
-                                                    worker_tabs.peek().last().cloned()
-                                                } else if !phone && event.key() == Key::ArrowRight && index + 1 == ids.len() {
-                                                    worker_tabs.peek().first().cloned()
-                                                } else { None };
-                                                if let Some(worker) = worker {
-                                                    event.prevent_default(); event.stop_propagation();
-                                                    select_worker(app, &keys_scope, Some(worker.clone()));
-                                                    crate::primitives::focus::current().request(&format!("workspace-{pane}-worker-{}", worker.run_id));
-                                                    return;
-                                                }
-                                                let next = match event.key() {
-                                                    Key::ArrowRight => ids.get((index + 1).min(ids.len() - 1)),
-                                                    Key::ArrowLeft => ids.get(index.saturating_sub(1)),
-                                                    Key::Home => ids.first(), Key::End => ids.last(), _ => None,
-                                                };
-                                                if let Some(next) = next.copied() {
-                                                    event.prevent_default(); event.stop_propagation();
-                                                    let mut app = app; app.write().workspace.select(&keys_scope, next);
-                                                    crate::primitives::focus::current().request(&tab_id(pane, next));
+                                            },
+                                            // A middle click closes the tab, as in a browser.
+                                            onmousedown: move |event: MouseEvent| {
+                                                if event.trigger_button() != Some(dioxus::html::input_data::MouseButton::Auxiliary) { return; }
+                                                event.prevent_default();
+                                                if active && !composing() && !running && middle_scope.current(&app.peek()) {
+                                                    close_visible_tab(app, &middle_scope, &VisibleTab::Tool(id));
                                                 }
                                             },
                                             onclick: move |_| {
@@ -1118,7 +1529,7 @@ fn Pane(
                                                 app.write().workspace.select(&select_scope, id);
                                             },
                                             if !phone {
-                                                if let Some(tool) = tab.tool { desktop::TabIcon { tool, icon: tab.browser.icon.clone() } }
+                                                desktop::TabIcon { tool: tab.tool, icon: tab.browser.icon.clone(), loading: tab.browser.loading }
                                             }
                                             span { "{label}" }
                                         }
@@ -1138,85 +1549,102 @@ fn Pane(
                                                 crate::components::shared::icons::IconSpeaker { muted: tab.browser.muted }
                                             }
                                         }
-                                        if closable {
-                                            Button { class: "kanto-workbench-tab-close", r#type: "button", tabindex: "-1",
-                                                aria_label: format!("Close {label} tab"),
-                                                title: if running { "Stop the shell to close this tab" } else { "Close tab" },
-                                                disabled: running || composing(),
-                                                onclick: move |_| {
-                                                    if !active || composing() || !close_scope.current(&app.peek()) { return; }
-                                                    close_tab(app, &close_stores, &close_context, &close_scope, pane, id);
-                                                },
-                                                crate::components::shared::icons::IconClose {}
+                                        Button { class: "kanto-workbench-tab-close", r#type: "button", tabindex: "-1",
+                                            aria_label: format!("Close {label} tab"),
+                                            title: if running { "Stop the shell to close this tab".to_string() } else if tab.page_text.is_some() { "Send or discard the page text first".to_string() } else { format!("Close {label}") },
+                                            disabled: running || composing() || tab.page_text.is_some(),
+                                            onclick: move |_| {
+                                                if !active || composing() || !close_scope.current(&app.peek()) { return; }
+                                                close_visible_tab(app, &close_scope, &VisibleTab::Tool(id));
+                                            },
+                                            crate::components::shared::icons::LineIcon { size: 12, stroke: 1.8,
+                                                path { d: "M18 6 6 18" }
+                                                path { d: "m6 6 12 12" }
                                             }
                                         }
                                     }
                                 }
                             }
                         }
-                        if !phone {
-                            for worker in worker_tabs() {
-                                {
-                                    let run = worker.run_id.clone();
-                                    let close_run = run.clone();
-                                    let key_run = run.clone();
-                                    let base_ids = ids.clone();
-                                    let selected = selected_worker.as_deref() == Some(run.as_str());
-                                    let worker_scope = scope.clone();
-                                    let worker_key_scope = scope.clone();
-                                    let worker_close_scope = scope.clone();
-                                    rsx! {
-                                        Div { key: "worker-{run}", class: "kanto-workbench-tab", role: "presentation", "data-selected": selected.to_string(),
-                                            Button { id: "workspace-{pane}-worker-{run}", role: "tab", r#type: "button",
-                                                aria_selected: selected.to_string(), aria_controls: "workspace-{pane}-worker-panel-{run}",
-                                                tabindex: if selected { "0" } else { "-1" }, disabled: composing(),
-                                                onkeydown: move |event: KeyboardEvent| {
-                                                    if !active || composing() || event.is_composing() || !worker_key_scope.current(&app.peek()) { return; }
-                                                    let tabs = worker_tabs();
-                                                    let index = tabs.iter().position(|worker| worker.run_id == key_run).unwrap_or(0);
-                                                    let base = if event.key() == Key::Home { base_ids.first().copied() }
-                                                        else if event.key() == Key::ArrowLeft && index == 0 { base_ids.last().copied() }
-                                                        else { None };
-                                                    if let Some(id) = base {
-                                                        event.prevent_default(); event.stop_propagation();
-                                                        let mut app = app; app.write().workspace.select(&worker_key_scope, id);
-                                                        crate::primitives::focus::current().request(&tab_id(pane, id));
-                                                        return;
-                                                    }
-                                                    if event.key() == Key::Delete {
-                                                        event.prevent_default(); event.stop_propagation();
-                                                        worker_tabs.write().retain(|worker| worker.run_id != key_run);
-                                                        select_worker(app, &worker_key_scope, None);
-                                                        crate::primitives::focus::current().request(&tab_id(pane, entry.active));
-                                                        return;
-                                                    }
-                                                    let next = match event.key() {
-                                                        Key::ArrowLeft => Some(index.saturating_sub(1)),
-                                                        Key::ArrowRight => Some((index + 1).min(tabs.len() - 1)),
-                                                        Key::End => Some(tabs.len() - 1),
-                                                        _ => None,
-                                                    };
-                                                    if let Some(next) = next {
-                                                        event.prevent_default(); event.stop_propagation();
-                                                        select_worker(app, &worker_key_scope, Some(tabs[next].clone()));
-                                                        crate::primitives::focus::current().request(&format!("workspace-{pane}-worker-{}", tabs[next].run_id));
-                                                    }
-                                                },
-                                                onclick: move |_| {
-                                                    if active && !composing() && worker_scope.current(&app.peek()) { select_worker(app, &worker_scope, worker_tabs.peek().iter().find(|worker| worker.run_id == run).cloned()); }
-                                                },
-                                                desktop::ToolIcon { tool: Tool::Subagents }
-                                                span { "{worker.name}" }
+                        for worker in entry.worker_tabs.iter().cloned() {
+                            {
+                                let run = worker.run_id.clone();
+                                let tab = VisibleTab::Worker(run.clone());
+                                let selected = selected_worker.as_deref() == Some(run.as_str());
+                                let select_scope = scope.clone();
+                                let key_scope = scope.clone();
+                                let close_scope = scope.clone();
+                                let key_tab = tab.clone();
+                                let select_tab = tab.clone();
+                                rsx! {
+                                    Div { key: "worker-{run}", class: "kanto-workbench-tab", role: "presentation", "data-selected": selected.to_string(),
+                                        Button { id: visible_tab_id(pane, &tab), role: "tab", r#type: "button",
+                                            aria_selected: selected.to_string(), aria_controls: "workspace-{pane}-worker-panel-{run}",
+                                            tabindex: if selected { "0" } else { "-1" }, disabled: composing(),
+                                            onkeydown: move |event: KeyboardEvent| {
+                                                if active && !composing() && !event.is_composing() {
+                                                    strip_keys(app, &key_scope, &key_tab, event);
+                                                }
+                                            },
+                                            onclick: move |_| {
+                                                if !phone && active && !composing() && select_scope.current(&app.peek()) {
+                                                    select_visible_tab(app, &select_scope, &select_tab);
+                                                }
+                                            },
+                                            desktop::ToolIcon { tool: Tool::Subagents, size: 14 }
+                                            span { "{worker.name}" }
+                                        }
+                                        Button { class: "kanto-workbench-tab-close", r#type: "button", tabindex: "-1", aria_label: "Close {worker.name} tab", title: "Close {worker.name}", disabled: composing(),
+                                            onclick: move |_| {
+                                                if active && !composing() {
+                                                    close_visible_tab(app, &close_scope, &tab);
+                                                }
+                                            },
+                                            crate::components::shared::icons::LineIcon { size: 12, stroke: 1.8,
+                                                path { d: "M18 6 6 18" }
+                                                path { d: "m6 6 12 12" }
                                             }
-                                            Button { class: "kanto-workbench-tab-close", r#type: "button", tabindex: "-1", aria_label: "Close {worker.name} tab", disabled: composing(),
-                                                onclick: move |_| {
-                                                    if !active || composing() || !worker_close_scope.current(&app.peek()) { return; }
-                                                    worker_tabs.write().retain(|worker| worker.run_id != close_run);
-                                                    if app.peek().workspace.get(&worker_close_scope).and_then(|entry| entry.worker.as_ref()).is_some_and(|worker| worker.run_id == close_run) {
-                                                        select_worker(app, &worker_close_scope, None);
-                                                        crate::primitives::focus::current().request(&tab_id(pane, entry.active));
-                                                    }
-                                                }, crate::components::shared::icons::IconClose {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for job in entry.command_tabs.iter().cloned() {
+                            {
+                                let tab = VisibleTab::Command(job.id.clone());
+                                let selected = selected_command.as_deref() == Some(job.id.as_str());
+                                let select_scope = scope.clone();
+                                let key_scope = scope.clone();
+                                let close_scope = scope.clone();
+                                let key_tab = tab.clone();
+                                let select_tab = tab.clone();
+                                rsx! {
+                                    Div { key: "command-{job.id}", class: "kanto-workbench-tab", role: "presentation", "data-selected": selected.to_string(),
+                                        Button { id: visible_tab_id(pane, &tab), role: "tab", r#type: "button", title: "{job.command}",
+                                            aria_selected: selected.to_string(), aria_controls: "workspace-{pane}-command-panel-{job.id}",
+                                            tabindex: if selected { "0" } else { "-1" }, disabled: composing(),
+                                            onkeydown: move |event: KeyboardEvent| {
+                                                if active && !composing() && !event.is_composing() {
+                                                    strip_keys(app, &key_scope, &key_tab, event);
+                                                }
+                                            },
+                                            onclick: move |_| {
+                                                if active && !composing() && select_scope.current(&app.peek()) {
+                                                    select_visible_tab(app, &select_scope, &select_tab);
+                                                }
+                                            },
+                                            desktop::ToolIcon { tool: Tool::Terminal, size: 14 }
+                                            span { class: "kanto-workbench-tab-command", "{job.command}" }
+                                        }
+                                        Button { class: "kanto-workbench-tab-close", r#type: "button", tabindex: "-1", aria_label: "Close {job.command} tab", title: "Close", disabled: composing(),
+                                            onclick: move |_| {
+                                                if active && !composing() {
+                                                    close_visible_tab(app, &close_scope, &tab);
+                                                }
+                                            },
+                                            crate::components::shared::icons::LineIcon { size: 12, stroke: 1.8,
+                                                path { d: "M18 6 6 18" }
+                                                path { d: "m6 6 12 12" }
                                             }
                                         }
                                     }
@@ -1225,95 +1653,105 @@ fn Pane(
                         }
                     }
                     if !phone {
-                        desktop::NewTab { app, scope: scope.clone(), pane, enabled: can_add, composing: composing(), expanded: new_menu, on_pick: { let scope = scope.clone(); move |_| select_worker(app, &scope, None) } }
-                    } else {
-                    Button { class: "kanto-workbench-new-tab", r#type: "button", aria_label: "New tab", title: "New tab",
-                        disabled: !active || composing() || full,
-                        onclick: move |_| {
-                            if !active || composing() || !new_scope.current(&app.peek()) { return; }
-                            let mut app = app;
-                            app.write().workspace.launcher(&new_scope);
-                            let next = app.peek().workspace.get(&new_scope).map(|entry| entry.active);
-                            if let Some(next) = next {
-                                crate::primitives::focus::current().request(&tab_id(pane, next));
-                            }
-                        },
-                        "+"
-                    }
-                    }
-                }
-                if !phone && selected_worker.is_none() && entry.tool() == Some(Tool::Terminal) {
-                    Div { class: "kanto-workspace-access", title: "This shell has full access to its host computer",
-                        svg { width: "13", height: "13", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.65", "aria-hidden": "true",
-                            path { d: "M12 3 4 6v6c0 5 8 9 8 9s8-4 8-9V6l-8-3Z" }
-                            path { d: "M12 8v4m0 4h.01" }
-                        }
-                        "Unrestricted"
+                        desktop::NewTab { app, scope: scope.clone(), pane, enabled: can_add, composing: composing(),
+                            empty: empty && entry.worker_tabs.is_empty() && entry.command_tabs.is_empty(), reduced, expanded: new_menu }
                     }
                 }
                 if toggle { Div { class: "kanto-workbench-header-end", Toggle { app, side_panel: true } } }
             }
-            if let Some(error) = preference_error { p { class: "kanto-workspace-error", role: "status", "{error}" } }
-            for tab in entry.tabs.iter().filter(|tab| tab.tool != Some(Tool::Terminal) && (phone || tab.tool != Some(Tool::Browser))).cloned() {
+            if let Some(status) = preference_status.filter(|_| visible) {
+                if let Some(error) = (status.error)() {
+                    p { class: "kanto-workspace-error", role: "status", "{error}" }
+                }
+            }
+            for tab in entry.tabs.iter().filter(|tab| tab.tool != Tool::Terminal && (phone || tab.tool != Tool::Browser)).cloned() {
                 {
-                    let reading = active && entry.active == tab.id && (phone || selected_worker.is_none());
+                    let reading = active && entry.active == tab.id && !item_shown;
                     rsx! {
                         Div { key: "{tab.id}", class: "kanto-workbench-section", role: "tabpanel",
                             id: panel_id(pane, tab.id), aria_labelledby: tab_id(pane, tab.id),
-                            hidden: entry.active != tab.id || (!phone && selected_worker.is_some()), "data-reader-active": reading.to_string(),
+                            // Subagents and a desktop are one pane each; an Editor or browser has its own.
+                            "data-focus-region": (matches!(tab.tool, Tool::Subagents | Tool::Desktop) || tab.tool.place()).then_some("true"),
+                            "data-focus-main": (matches!(tab.tool, Tool::Subagents | Tool::Desktop) || tab.tool.place()).then_some("true"),
+                            hidden: entry.active != tab.id || item_shown, "data-reader-active": reading.to_string(),
                             inert: if reading { None } else { Some("") },
                             if tab.visited {
                                 match tab.tool {
-                                    Some(Tool::Subagents) => rsx! {
+                                    Tool::Subagents => rsx! {
                                         subagents::Subagents { app, scope: scope.clone(), view: pane, active: reading, phone, on_load_chat,
-                                            can_open: entry.tabs.len() + worker_tabs().len() < state::MAX_TABS,
-                                            on_open_worker: { let scope = scope.clone(); move |worker: kanto_contracts::runs::workers::Worker| {
-                                                if !active || composing() || !scope.current(&app.peek()) { return; }
-                                                let run = worker.run_id.clone();
-                                                if !worker_tabs.peek().iter().any(|tab| tab.run_id == run) { worker_tabs.write().push(worker.clone()); }
-                                                select_worker(app, &scope, Some(worker));
-                                                crate::primitives::focus::current().request(&format!("workspace-{pane}-worker-{run}"));
+                                            on_open_worker: { let scope = scope.clone(); move |worker: Worker| {
+                                                if active && !composing() {
+                                                    open_worker(app, &scope, worker, phone);
+                                                }
                                             } }
                                         }
                                     },
-                                    Some(Tool::Browser) => rsx! {
+                                    Tool::Browser => rsx! {
                                         crate::features::browser::BrowserPane { app, scope: scope.clone(), pane, tab: tab.id, active: reading, phone, desktop: !phone }
                                     },
-                                    Some(Tool::Editor) => rsx! {
-                                        crate::features::projects::editor::EditorPane { app,
-                                            scope: crate::features::projects::editor::EditorScope::capture(&app.read()),
-                                            store: stores.editor, active: reading, phone, desktop: !phone }
+                                    Tool::Desktop => rsx! {
+                                        chat_desktop::ChatDesktop { app, chat: scope.chat_id, active: reading, phone }
                                     },
-                                    Some(Tool::Workflows) if phone => { let workflow_scope = scope.clone(); rsx! {
-                                        crate::features::workflows::WorkflowsPane { app, active: reading,
-                                            on_open_chat: move |chat_id: i64| {
-                                                if !reading || !workflow_scope.current(&app.peek())
-                                                    || crate::features::work::workers::navigation_blocked(&app.peek()) { return; }
-                                                if let Ok(chat_id) = usize::try_from(chat_id) {
-                                                    on_load_chat.call(chat_id);
+                                    Tool::Chats | Tool::Projects | Tool::Activity => rsx! {
+                                        if let Some(who) = who.clone() {
+                                            place::PlaceList { key: "{who}", app, tool: tab.tool, who, disabled: composing(), phone, on_load_chat }
+                                        }
+                                    },
+                                    Tool::Editor => {
+                                        // Each Editor tab is its own view, with its own open files.
+                                        let editor = crate::features::projects::editor::EditorScope::capture(&app.read())
+                                            .map(|editor| crate::features::projects::editor::EditorScope { view: editor_view(pane, tab.id), ..editor });
+                                        let unavailable = (!phone).then(|| context_note(&app.read(), Tool::Terminal)).flatten();
+                                        let below_open = entry.terminal_below;
+                                        let toggle_scope = scope.clone();
+                                        let back_scope = scope.clone();
+                                        rsx! {
+                                            crate::features::projects::editor::EditorPane { app, scope: editor, store: stores.editor, active: reading, phone,
+                                                on_back: move |_| { close(app, &back_scope); } }
+                                            if !phone {
+                                                // Far bottom right of the Editor, under the explorer.
+                                                Div { class: "kanto-workbench-terminal-toggle",
+                                                    Button { class: "kanto-workbench-terminal-toggle-button", r#type: "button",
+                                                        aria_expanded: below_open.to_string(),
+                                                        title: if below_open { "Hide terminal" } else { "Show terminal" },
+                                                        disabled: !reading || composing() || unavailable.is_some(),
+                                                        onclick: move |_| {
+                                                            if !active || composing() || !toggle_scope.current(&app.peek()) { return; }
+                                                            let mut app = app;
+                                                            let mut state = app.write();
+                                                            if let Some(entry) = state.workspace.get_mut(&toggle_scope) {
+                                                                if entry.terminal_below { entry.terminal_below = false; } else { entry.show_terminal_below(); }
+                                                            }
+                                                            state.workspace.changed(&toggle_scope);
+                                                        },
+                                                        crate::components::shared::icons::LineIcon { size: 14,
+                                                            path { d: "M12 19h8" }
+                                                            path { d: "m4 17 6-6-6-6" }
+                                                        }
+                                                        "Terminal"
+                                                    }
                                                 }
                                             }
                                         }
-                                    } },
-                                    Some(Tool::Media) if phone => rsx! {
-                                        crate::features::media_work::MediaWorkPane { app }
                                     },
-                                    // The New tab page.
-                                    _ => rsx! {
-                                        if phone {
-                                            phone::Surfaces { app, scope: scope.clone(), context: fresh.clone(), active: reading, composing: composing() }
-                                        } else {
-                                            desktop::Surfaces { app, scope: scope.clone(), pane, enabled: reading, composing: composing(), menu: false, on_pick: |_| {} }
-                                        }
-                                    },
+                                    Tool::Terminal => rsx! {},
                                 }
                             }
                         }
                     }
                 }
             }
+            if empty && entry.worker_tabs.is_empty() && entry.command_tabs.is_empty() {
+                if phone {
+                    Div { class: "kanto-workbench-section",
+                        phone::Surfaces { app, scope: scope.clone(), active, composing: composing() }
+                    }
+                } else {
+                    desktop::Surfaces { app, scope: scope.clone(), pane, enabled: active, composing: composing(), menu: false, on_pick: |_| {} }
+                }
+            }
             if !phone {
-                for worker in worker_tabs() {
+                for worker in entry.worker_tabs.iter().cloned() {
                     {
                         let run = worker.run_id.clone();
                         let selected = selected_worker.as_deref() == Some(run.as_str());
@@ -1323,9 +1761,27 @@ fn Pane(
                                 hidden: !selected, inert: if active && selected { None } else { Some("") },
                                 subagents::Detail { app, worker, scope: scope.clone(), view: pane, denied: false,
                                     active: active && selected, phone: false, on_load_chat,
-                                    on_back: { let scope = scope.clone(); move |_| { select_worker(app, &scope, None); crate::primitives::focus::current().request(&tab_id(pane, entry.active)); } }
+                                    on_back: { let scope = scope.clone(); move |_| {
+                                        if active && scope.current(&app.peek()) {
+                                            select_visible_tab(app, &scope, &VisibleTab::Tool(entry.active));
+                                        }
+                                    } }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            // A command's output keeps reading while its tab is hidden, so switching back shows it all.
+            for job in entry.command_tabs.iter().cloned() {
+                {
+                    let selected = selected_command.as_deref() == Some(job.id.as_str());
+                    rsx! {
+                        Div { key: "command-{job.id}", class: "kanto-workbench-section kanto-workspace-command", role: "tabpanel",
+                            "data-focus-region": "true", "data-focus-main": "true",
+                            id: "workspace-{pane}-command-panel-{job.id}", aria_labelledby: "workspace-{pane}-command-{job.id}",
+                            hidden: !selected, inert: if active && selected { None } else { Some("") },
+                            crate::features::work::jobs::CommandOutput { app, job, active: active && selected }
                         }
                     }
                 }
@@ -1334,27 +1790,32 @@ fn Pane(
             if !phone && entry.keeps_browser() {
                 Div { class: "kanto-workbench-section", role: "tabpanel",
                     id: "workspace-{pane}-browser-panel", aria_labelledby: tab_id(pane, entry.active),
-                    hidden: entry.tool() != Some(Tool::Browser) || selected_worker.is_some(),
-                    inert: if active && entry.tool() == Some(Tool::Browser) && selected_worker.is_none() { None } else { Some("") },
-                    crate::features::browser::BrowserPane { app, scope: scope.clone(), pane, tab: entry.active, active: active && entry.tool() == Some(Tool::Browser) && selected_worker.is_none(), desktop: true }
+                    hidden: entry.tool() != Some(Tool::Browser) || item_shown,
+                    inert: if active && entry.tool() == Some(Tool::Browser) && !item_shown { None } else { Some("") },
+                    crate::features::browser::BrowserPane { app, scope: scope.clone(), pane, tab: entry.active, active: active && entry.tool() == Some(Tool::Browser) && !item_shown, desktop: true }
                 }
             }
-            // One mounted terminal per Terminal tab. Only the selected one is on
-            // screen; hiding or closing a view never starts or stops a shell.
-            for tab in entry.tabs.iter().filter(|tab| tab.tool == Some(Tool::Terminal)).cloned() {
+            // One mounted terminal per Terminal tab: shown full by its tab, or below
+            // the Editor when it is the one used last. Hiding or moving a view never
+            // starts or stops a shell.
+            for tab in entry.tabs.iter().filter(|tab| tab.tool == Tool::Terminal).cloned() {
                 {
-                    let on_screen = shown == Some(tab.id) && (phone || selected_worker.is_none());
+                    let on_screen = shown == Some(tab.id) && !item_shown;
+                    let bottom = below == Some(tab.id);
                     let reading = active && on_screen && fresh.terminal.is_some();
                     rsx! {
                         Div { key: "{tab.id}", class: "kanto-workspace-terminal-slot", role: "tabpanel",
-                            id: panel_id(pane, tab.id), aria_labelledby: tab_id(pane, tab.id),
+                            id: panel_id(pane, tab.id), aria_labelledby: tab_id(pane, if bottom { entry.active } else { tab.id }),
+                            "data-placement": if bottom { "bottom" } else { "full" },
                             "data-reader-active": reading.to_string(),
+                            "data-focus-region": "true", "data-focus-entry": ".kanto-terminal-grid",
+                            "data-focus-main": (!bottom).then_some("true"),
                             hidden: !on_screen, inert: if active && on_screen { None } else { Some("") },
                             if tab.visited {
                                 if let Some(scope) = context.terminal(tab.id) {
                                     crate::features::terminal::TerminalPane { app, scope, store: stores.terminal, active: reading, phone, phone_controls: terminal_controls(), desktop: !phone }
                                 } else {
-                                    p { class: "kanto-workspace-notice", "Open a project and send a message to use the terminal." }
+                                    p { class: "kanto-workspace-notice", {context_note(&app.read(), Tool::Terminal).unwrap_or("Starts after your first message")} }
                                 }
                             }
                         }
@@ -1362,7 +1823,7 @@ fn Pane(
                 }
             }
             if phone {
-                phone::Bar { app, entry: entry.clone(), active, context: fresh.clone(), busy: busy(), composing: composing() }
+                phone::Bar { app, entry: entry.clone(), active, composing: composing() }
             }
         }
     }

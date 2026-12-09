@@ -2,41 +2,36 @@
 use dioxus::prelude::*;
 use kanto_contracts::conversations::sessions::ChatProjectChange;
 #[cfg(feature = "server")]
-use kanto_runtime::conversations::order as repository;
+use kanto_runtime::{conversations::order as repository, identity::caller::CallerRevoked};
 #[cfg(feature = "server")]
 pub(crate) use repository::migrate;
 
-#[post("/api/conversations/project", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/conversations/project", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn move_chat(request: ChatProjectChange) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if !principal.is_admin() {
-            return Err(rejected(403, "Chat organization is not authorized."));
-        }
         if !request.valid() {
             return Err(rejected(400, "Invalid chat project."));
         }
-        let store = crate::resources::store()
+        let result = repository::move_chat(&caller, &request)
             .await
-            .map_err(|_| rejected(503, "Chat storage is unavailable."))?;
-        // Moving a chat rebinds its membership, so the chat's own owners decide first.
-        crate::conversations::access::authorize_chat(&store.database, &principal, request.chat_id)
-            .await?;
-        if !repository::move_chat(&store.database, &principal, &request)
-            .await
-            .map_err(|_| {
-                rejected(
-                    503,
+            .map_err(|error| {
+                write_error(
+                    error,
                     "Chat project was not confirmed. Reload before retrying.",
                 )
-            })?
-        {
-            return Err(rejected(
+            })?;
+        match result {
+            repository::MoveChat::Moved => Ok(()),
+            repository::MoveChat::Changed => Err(rejected(
                 409,
                 "The chat or authorized project changed. Reload before moving it.",
-            ));
+            )),
+            repository::MoveChat::HasAttachments => Err(rejected(
+                422,
+                "Chats with attachments can't move to another project.",
+            )),
         }
-        Ok(())
     }
     #[cfg(not(feature = "server"))]
     unreachable!("generated transport")
@@ -65,28 +60,56 @@ pub async fn chat_page(
     unreachable!("generated transport")
 }
 
-#[post("/api/conversations/place", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/conversations/page/count", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn chat_match_count(
+    request: kanto_contracts::conversations::browse::ChatMatchCount,
+) -> Result<u64, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        if !principal.is_admin() {
+            return Err(rejected(403, "Chat browsing is not authorized."));
+        }
+        if !request.valid() {
+            return Err(rejected(400, "Invalid chat search."));
+        }
+        let store = crate::resources::store()
+            .await
+            .map_err(|_| rejected(503, "Chat storage is unavailable."))?;
+        repository::match_count(&store.database, &principal, &request)
+            .await
+            .map_err(|_| rejected(503, "Could not count chats."))
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("generated transport")
+}
+
+#[post("/api/conversations/place", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn place_chat(
     request: kanto_contracts::conversations::browse::ChatPlacement,
 ) -> Result<i64, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        if !principal.is_admin() {
-            return Err(rejected(403, "Chat organization is not authorized."));
-        }
         if !request.valid() {
             return Err(rejected(400, "Invalid chat placement."));
         }
-        let store = crate::resources::store()
+        repository::place(&caller, &request)
             .await
-            .map_err(|_| rejected(503, "Chat storage is unavailable."))?;
-        repository::place(&store.database, &principal, &request)
-            .await
-            .map_err(|_| rejected(503, "Chat order was not confirmed."))?
+            .map_err(|error| write_error(error, "Chat order was not confirmed."))?
             .ok_or_else(|| rejected(409, "Chat order changed. Refresh before reordering."))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("generated transport")
+}
+
+#[cfg(feature = "server")]
+fn write_error(error: anyhow::Error, message: &str) -> ServerFnError {
+    if error.is::<CallerRevoked>() {
+        rejected(403, "Chat organization is not authorized.")
+    } else if error.is::<kanto_runtime::conversations::ChatUnavailable>() {
+        rejected(404, "Chat is unavailable.")
+    } else {
+        rejected(503, message)
+    }
 }
 
 #[cfg(feature = "server")]

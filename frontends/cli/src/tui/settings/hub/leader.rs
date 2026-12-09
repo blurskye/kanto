@@ -3,7 +3,7 @@ use crate::tui::{leader, Completion, TuiApp};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use kanto_frontend_shared::commands::shortcuts::ShortcutAction;
 
-const FAILURE: &str = "Couldn't save the Leader key. Try again.";
+const FAILURE: &str = "Couldn't save the Leader key.";
 
 impl TuiApp {
     pub(super) fn sync_leader_row(&mut self) {
@@ -71,28 +71,32 @@ impl TuiApp {
             }
         } else {
             let platform = crate::tui::tui_shortcut_platform();
-            let candidate = leader::chord(key).and_then(|chord| {
-                let index = (!self
-                    .leader
-                    .bindings
-                    .chords(ShortcutAction::Leader, platform)
-                    .is_empty())
-                .then_some(0);
-                self.leader
-                    .bindings
-                    .changed(ShortcutAction::Leader, index, Some(chord), platform)
-                    .ok()
-            });
+            let candidate = leader::chord(key)
+                .ok_or_else(|| "Choose a different key.".to_owned())
+                .and_then(|chord| {
+                    let index = (!self
+                        .leader
+                        .bindings
+                        .chords(ShortcutAction::Leader, platform)
+                        .is_empty())
+                    .then_some(0);
+                    self.leader.bindings.changed(
+                        ShortcutAction::Leader,
+                        index,
+                        Some(chord),
+                        platform,
+                    )
+                });
             let hub = &mut self.selected_mut().transcript.settings.hub;
-            if let Some(next) = candidate {
-                let label = next
-                    .label(ShortcutAction::Leader, platform)
-                    .unwrap_or_default();
-                hub.open_text(Id::LeaderKey, "Leader key", &label, false);
-                hub.leader_candidate = Some(next);
-            } else {
-                hub.leader_candidate = None;
-                hub.text_error("Choose a different key.");
+            match candidate {
+                Ok(next) => {
+                    let label = next
+                        .label(ShortcutAction::Leader, platform)
+                        .unwrap_or_default();
+                    hub.open_text(Id::LeaderKey, "Leader key", &label, false);
+                    hub.leader_candidate = Some(next);
+                }
+                Err(error) => hub.text_error(&error),
             }
         }
         true
@@ -113,7 +117,6 @@ impl TuiApp {
         };
         if let Some(chat) = self.sessions.get_mut(tab) {
             let hub = &mut chat.transcript.settings.hub;
-            hub.leader_pending = false;
             if matches!(
                 hub.modal(),
                 Some(Modal::Text {
@@ -137,7 +140,16 @@ impl TuiApp {
                 }
             }
         }
-        self.sync_leader_row();
+        let label = self
+            .leader
+            .bindings
+            .label(ShortcutAction::Leader, crate::tui::tui_shortcut_platform())
+            .unwrap_or_default();
+        for chat in self.sessions.states_mut() {
+            let hub = &mut chat.transcript.settings.hub;
+            hub.leader_label.clone_from(&label);
+            hub.leader_pending = false;
+        }
     }
 }
 

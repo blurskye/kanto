@@ -73,9 +73,7 @@ async fn staged_original_receipt_and_configuration_cas_rollback_together() {
                 .unwrap(),
             1
         );
-        record(&mut tx, "owner", &submitted, &payload, &status)
-            .await
-            .unwrap();
+        record(&mut tx, "owner", &submitted, &status).await.unwrap();
         assert!(
             find(&mut tx, "owner", &reference)
                 .await
@@ -84,6 +82,10 @@ async fn staged_original_receipt_and_configuration_cas_rollback_together() {
                 .status
                 == status
         );
+        assert!(find(&mut tx, "other-owner", &reference)
+            .await
+            .unwrap()
+            .is_none());
         if explicit {
             tx.rollback().await.unwrap();
         } else {
@@ -92,12 +94,6 @@ async fn staged_original_receipt_and_configuration_cas_rollback_together() {
         assert_eq!(counts(&database).await, (0, 0));
         assert_eq!(config::load(&database).await.unwrap(), (1, payload.clone()));
     }
-    let mut tx = database.write_transaction().await.unwrap();
-    assert!(find(&mut tx, "other-owner", &reference)
-        .await
-        .unwrap()
-        .is_none());
-    tx.rollback().await.unwrap();
 }
 
 #[tokio::test]
@@ -115,7 +111,7 @@ async fn settled_saves_past_the_retention_window_are_dropped_when_a_save_is_reco
     crate::storage::db::migrations::configuration_operations::migrate(&database)
         .await
         .unwrap();
-    sqlx::query("insert into configuration_original_operations(runtime_id,principal_id,nonce,fingerprint,expected_revision,original_intent,outcome,recorded_at) values($1,'owner',$2,$3,1,'{}','{}',1)")
+    sqlx::query("insert into configuration_original_operations(runtime_id,principal_id,nonce,fingerprint,expected_revision,outcome,recorded_at) values($1,'owner',$2,$3,1,'{}',1)")
         .bind("a".repeat(32))
         .bind("d".repeat(64))
         .bind("e".repeat(64))
@@ -143,9 +139,7 @@ async fn settled_saves_past_the_retention_window_are_dropped_when_a_save_is_reco
         configuration: accepted,
     });
     let mut tx = database.write_transaction().await.unwrap();
-    record(&mut tx, "owner", &submitted, "{}", &status)
-        .await
-        .unwrap();
+    record(&mut tx, "owner", &submitted, &status).await.unwrap();
     tx.commit().await.unwrap();
     let old: i64 =
         sqlx::query_scalar("select count(*) from configuration_original_operations where nonce=$1")

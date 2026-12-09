@@ -1,53 +1,132 @@
-//! Agents: the agent profiles the daemon's configuration holds. The page lists them and edits a
-//! profile's roles, model, instructions and tools. Saves publish the agents part of the
-//! revisioned configuration, as the web does.
+//! Agents: the agent profiles the daemon's configuration holds. The page lists them, and one opens
+//! as its own page: what it is used for, when other agents hand it work, its model and effort, its
+//! prompt stack with a file to re-read, and its tools. An added agent saves as you go; a new one
+//! keeps Cancel / Add agent. Duplicate and Delete sit in the ⋯ menu, and deleting moves its bots
+//! and chats to the agent that takes over.
 
 mod editor;
+mod model;
 #[cfg(test)]
 mod tests;
 
-use super::layout::{
-    add_button, card, outline_button, primary_button, row, row_text, run, segment, segments,
-    switch, tall_box,
-};
+use super::layout::{alert, card, chevron, compact_section, empty, row, row_text, run};
 use super::{
     catalog::Page,
-    detail::{self, Trail, TrailEvent},
-    models::{read_catalogs, retry_read, watch_model_changes},
+    detail::{Trail, TrailEvent},
+    models::{read_labeled_catalogs, retry_read, watch_model_changes, LabeledCatalog},
+    prompt_stack::{OpenPrompt, PromptStackEditor},
 };
-use crate::avatar::editor as avatar_editor;
 use crate::composer::input::{InputEvent, TextInput};
 use crate::icons;
 use crate::session::Session;
-use crate::theme::{px, Theme};
-use gpui::{div, prelude::*, ClickEvent, Context, Div, Entity, Render, Subscription, Task, Window};
-use kanto_client::configuration::ConfigurationConnection;
+use crate::theme::{px, Theme, TEXT_BASE};
+use editor::{AgentEditor, Ask};
+use gpui::{
+    div, prelude::*, AnyElement, ClickEvent, Context, Entity, EventEmitter, Render, Subscription,
+    Task, Window,
+};
+use kanto_client::projects::ProjectConnection;
+use kanto_client::prompts::PromptConnection;
 use kanto_client::providers::pools::PoolsConnection;
 use kanto_client::tasks::TaskControlConnection;
-use kanto_contracts::configuration::{Configuration, StoredAgent, TailFile};
-use kanto_contracts::providers::catalog::AccountCatalog;
+use kanto_client::{configuration::ConfigurationConnection, connection::ClientError};
+use kanto_contracts::configuration::{
+    AgentDeletion, Configuration, DeleteAgent, DeletedAgent, StoredAgent, TailFile,
+    MAX_AGENT_NAME_BYTES,
+};
+use kanto_contracts::prompts::{SaveStack, StackOwner};
 use kanto_contracts::providers::inventory::find_provider;
 use kanto_contracts::providers::pools::{ListPools, ModelSelection, PoolView};
 use kanto_frontend_shared::presentation::agents as rules;
-use std::collections::HashMap;
+use model::has_own_model;
+use std::time::Duration;
 
-/// An agent being edited: the inputs that hold its text until a save.
-struct AgentEditor {
-    id: String,
-    name: Entity<TextInput>,
-    description: Entity<TextInput>,
-    prompt: Entity<TextInput>,
-    tail_path: Entity<TextInput>,
-    tail_every: Entity<TextInput>,
-    tab: &'static str,
-    model_search: Entity<TextInput>,
-    choosing_model: bool,
-    picture_busy: bool,
-    picture_error: bool,
-    /// Removing waits for a second click.
-    confirming_delete: bool,
-    _changes: Vec<Subscription>,
+/// Typing saves after this pause; a switch or a pick saves at once.
+const TYPING_PAUSE: Duration = Duration::from_millis(600);
+/// How long "Saved" shows after a change lands.
+const SAVED_FOR: Duration = Duration::from_millis(1600);
+
+/// The name an agent's prompt stack uses for it.
+fn stack_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        "This agent".into()
+    } else {
+        name.to_owned()
+    }
 }
+
+/// What stops an agent being saved, as the page says it.
+pub(super) fn problem(agent: &StoredAgent, agents: &[StoredAgent]) -> Option<&'static str> {
+    let name = agent.name.trim();
+    let taken = agents.iter().any(|other| {
+        other.id != agent.id && other.name.trim().to_lowercase() == name.to_lowercase()
+    });
+    if name.is_empty() {
+        Some("Give it a name.")
+    } else if taken {
+        Some("That name is taken.")
+    } else if name.len() > MAX_AGENT_NAME_BYTES {
+        Some("Use a shorter name.")
+    } else if agent.is_subagent && !has_own_model(agent) {
+        Some("Subagents need a model or a pool.")
+    } else if agent
+        .tail
+        .as_ref()
+        .is_some_and(|tail| !TailFile::valid_path(&tail.path))
+    {
+        Some("Use a file inside the project.")
+    } else if agent.description.len() > 8192 {
+        Some("Use a shorter description.")
+    } else {
+        None
+    }
+}
+
+/// "Chats · Subagent", or "Not in use".
+pub(super) fn roles(agent: &StoredAgent) -> String {
+    let mut parts = Vec::new();
+    if agent.is_main_agent {
+        parts.push("Chats");
+    }
+    if agent.is_subagent {
+        parts.push("Subagent");
+    }
+    if parts.is_empty() {
+        "Not in use".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// What deleting moves, as the confirmation says it.
+pub(super) fn deletion_text(deletion: Option<&AgentDeletion>) -> String {
+    let Some(deletion) = deletion else {
+        return String::new();
+    };
+    let heir = deletion.successor.as_ref().map(|s| s.name.as_str());
+    match (heir, deletion.bot_count) {
+        (Some(heir), 1) => format!("Its bot moves to {heir}."),
+        (Some(heir), n) if n > 1 => format!("Its {n} bots move to {heir}."),
+        (None, 1) => "Its bot has no agent to move to.".into(),
+        (None, n) if n > 1 => format!("Its {n} bots have no agent to move to."),
+        (Some(heir), _) => format!("Chats using it move to {heir}."),
+        (None, _) => String::new(),
+    }
+}
+
+/// The saved configuration with one agent put in, or replaced.
+fn with_agent(saved: &Configuration, agent: StoredAgent) -> Configuration {
+    let mut next = saved.clone();
+    match next.agents.iter_mut().find(|other| other.id == agent.id) {
+        Some(slot) => *slot = agent,
+        None => next.agents.push(agent),
+    }
+    next
+}
+
+impl EventEmitter<OpenPrompt> for AgentsPage {}
+impl EventEmitter<super::prompt_stack::OpenMemory> for AgentsPage {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AddAction {
@@ -55,30 +134,46 @@ enum AddAction {
     Duplicate,
 }
 
-/// The Agents page: the saved profiles, and the editor for one of them.
+impl AddAction {
+    fn failure(self) -> &'static str {
+        match self {
+            Self::New => AgentsPage::ADD_ERROR,
+            Self::Duplicate => AgentsPage::DUPLICATE_ERROR,
+        }
+    }
+}
+
+/// The Agents page: the saved profiles, and one of them open as its own page.
 pub struct AgentsPage {
     session: Session,
     /// The configuration as saved. Its revision is the one a save must name.
     saved: Option<Configuration>,
-    /// The working list of profiles. Changes stay here until a save or a discard.
-    agents: Vec<StoredAgent>,
     editor: Option<AgentEditor>,
     trail: Entity<Trail>,
     _trail_changes: Subscription,
+    /// Adding, duplicating or deleting is on its way.
     busy: bool,
-    message: Option<(bool, String)>,
-    add_error: Option<AddAction>,
+    load_failed: bool,
     watch: Option<Task<()>>,
-    catalogs: Vec<AccountCatalog>,
+    catalogs: Vec<LabeledCatalog>,
     catalogs_loading: bool,
+    catalogs_pending: bool,
+    /// The catalogs and pools were read at least once, so a missing model is known.
+    catalogs_read: bool,
     pools: Vec<PoolView>,
-    pool_labels: HashMap<(String, String), String>,
+    /// The composer's runtime picker with Model and Effort, over the open agent.
+    runtime: Entity<crate::composer::Composer>,
+    _runtime_picks: Subscription,
 }
 
 impl AgentsPage {
     pub(super) const ADD_LABEL: &'static str = "Add agent";
-    const ADD_ERROR: &'static str = "Couldn't add the agent. Try again.";
-    const SAVE_ERROR: &'static str = "Couldn't save the agent. Try again.";
+    const ADD_ERROR: &'static str = "Couldn't add the agent.";
+    const DUPLICATE_ERROR: &'static str = "Couldn't duplicate the agent.";
+    const SAVE_ERROR: &'static str = "Couldn't save this agent.";
+    const STACK_COPY_ERROR: &'static str = "Couldn't copy its prompts.";
+    const DELETE_ERROR: &'static str = "Couldn't delete this agent.";
+    const CHANGED_ELSEWHERE: &'static str = "Agents changed elsewhere.";
 
     /// Reads the page's daemon data again. The settings window calls this each time the page opens.
     pub fn on_open(&mut self, cx: &mut Context<Self>) {
@@ -94,40 +189,40 @@ impl AgentsPage {
     }
 
     pub fn new(session: Session, trail: Entity<Trail>, cx: &mut Context<Self>) -> Self {
+        // A crumb above the agent closes it; what was typed saves first.
         let changes = cx.subscribe(&trail, |page, _, event: &TrailEvent, cx| {
             if matches!(
                 event,
                 TrailEvent::Close {
                     page: Page::Agents,
-                    ..
+                    depth: 1,
                 }
             ) {
-                page.flush_editor(cx);
-                page.editor = None;
-                page.message = None;
-                page.add_error = None;
-                cx.notify();
+                page.leave_editor(cx);
             }
         });
+        let runtime = cx.new(crate::composer::Composer::model_field);
+        let picks = cx.subscribe(&runtime, Self::runtime_event);
         Self {
             session,
             saved: None,
-            agents: Vec::new(),
             editor: None,
             trail,
             _trail_changes: changes,
             busy: false,
-            message: None,
-            add_error: None,
+            load_failed: false,
             watch: None,
             catalogs: Vec::new(),
             catalogs_loading: false,
+            catalogs_pending: false,
+            catalogs_read: false,
             pools: Vec::new(),
-            pool_labels: HashMap::new(),
+            runtime,
+            _runtime_picks: picks,
         }
     }
 
-    /// Reads the configuration, and with it the profiles and the computer's name.
+    /// Reads the configuration, and with it the profiles.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let connection = self.session.connection.clone();
         run(
@@ -142,320 +237,111 @@ impl AgentsPage {
     }
 
     fn finish_reload(&mut self, result: Result<Configuration, String>, cx: &mut Context<Self>) {
-        if let Ok(configuration) = result {
-            self.show(configuration, cx);
-            cx.notify();
+        match result {
+            Ok(configuration) => self.show(configuration, cx),
+            Err(_) => self.load_failed = self.saved.is_none(),
         }
+        cx.notify();
     }
 
+    /// Takes a newer configuration. An open agent with nothing waiting to save follows it; one
+    /// with edits keeps them for its next save.
     fn show(&mut self, configuration: Configuration, cx: &mut Context<Self>) {
-        // A dirty draft keeps the revision it was edited against.
-        if let Some(saved) = &self.saved {
-            if self.busy
-                || saved.revision >= configuration.revision
-                || self.working_list_edited()
-                || self.editor_has_edits(cx)
-            {
-                return;
-            }
-        } else {
-            let drafts = std::mem::take(&mut self.agents);
-            self.agents = configuration.agents.clone();
-            self.agents.extend(drafts);
-            self.saved = Some(configuration);
-            return;
-        }
-        let editor_changed = self.editor.as_ref().is_some_and(|editor| {
-            self.agents.iter().find(|agent| agent.id == editor.id)
-                != configuration
-                    .agents
-                    .iter()
-                    .find(|agent| agent.id == editor.id)
-        });
-        self.agents = configuration.agents.clone();
-        self.saved = Some(configuration);
-        if editor_changed {
-            if let Some(editor) = self.editor.take() {
-                self.open(&editor.id, cx);
-            }
-        }
-    }
-
-    /// Whether the working list of profiles has changes that the saved configuration does not have.
-    fn working_list_edited(&self) -> bool {
-        self.saved
+        self.load_failed = false;
+        if self
+            .saved
             .as_ref()
-            .is_some_and(|saved| self.agents != saved.agents)
-    }
-
-    /// Whether the open profile's inputs differ from its copy in the working list.
-    fn editor_has_edits(&self, cx: &Context<Self>) -> bool {
-        let Some(editor) = &self.editor else {
-            return false;
-        };
-        let Some(agent) = self.agents.iter().find(|agent| agent.id == editor.id) else {
-            return false;
-        };
-        editor.name.read(cx).text() != agent.name
-            || editor.description.read(cx).text() != agent.description
-            || editor.prompt.read(cx).text() != agent.prompt
-            || agent.tail.as_ref().is_some_and(|tail| {
-                editor.tail_path.read(cx).text() != tail.path
-                    || editor.tail_every.read(cx).text() != tail.every_turns.to_string()
-            })
-    }
-
-    fn flush_editor(&mut self, cx: &Context<Self>) {
-        if let Some(editor) = &self.editor {
-            if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == editor.id) {
-                agent.name = editor.name.read(cx).text().to_owned();
-                agent.description = editor.description.read(cx).text().to_owned();
-                agent.prompt = editor.prompt.read(cx).text().to_owned();
-                if let Some(tail) = &mut agent.tail {
-                    tail.path = editor.tail_path.read(cx).text().to_owned();
-                    // Keep invalid input in the editor; save validates it before publication.
-                    if let Ok(every) = editor.tail_every.read(cx).text().parse() {
-                        tail.every_turns = every;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Opens the editor on one profile in the working list.
-    fn open(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Err(message) = self.validate_tail(cx) {
-            self.note(false, message, cx);
-            return;
-        }
-        self.flush_editor(cx);
-        let Some(agent) = self.agents.iter().find(|agent| agent.id == id).cloned() else {
-            self.editor = None;
-            cx.notify();
-            return;
-        };
-        let name = cx.new(|cx| TextInput::new(cx, "Name", false, false));
-        let description = cx.new(|cx| TextInput::new(cx, "", true, false));
-        let prompt = cx.new(|cx| TextInput::new(cx, "Instructions", true, false));
-        name.update(cx, |input, cx| input.set_text(&agent.name, cx));
-        description.update(cx, |input, cx| input.set_text(&agent.description, cx));
-        prompt.update(cx, |input, cx| input.set_text(&agent.prompt, cx));
-        let tail_path = cx.new(|cx| TextInput::new(cx, "tail.md", false, false));
-        let tail_every = cx.new(|cx| TextInput::new(cx, "10", false, false));
-        let tail = agent.tail.clone().unwrap_or_default();
-        tail_path.update(cx, |input, cx| input.set_text(&tail.path, cx));
-        tail_every.update(cx, |input, cx| {
-            input.set_text(&tail.every_turns.to_string(), cx)
-        });
-        let model_search = cx.new(|cx| TextInput::new(cx, "Search models", false, false));
-        let changes = [
-            name.clone(),
-            description.clone(),
-            prompt.clone(),
-            tail_path.clone(),
-            tail_every.clone(),
-            model_search.clone(),
-        ]
-        .into_iter()
-        .map(|input| {
-            cx.subscribe(&input, |_: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Changed) {
-                    cx.notify();
-                }
-            })
-        })
-        .collect();
-        self.trail.update(cx, |trail, cx| {
-            if trail.on(Page::Agents).next().is_some() {
-                trail.rename(agent.name.clone(), cx);
-            } else {
-                trail.open(Page::Agents, agent.name.clone(), cx);
-            }
-        });
-        self.editor = Some(AgentEditor {
-            id: agent.id,
-            name,
-            description,
-            prompt,
-            tail_path,
-            tail_every,
-            tab: "General",
-            model_search,
-            choosing_model: false,
-            picture_busy: false,
-            picture_error: false,
-            confirming_delete: false,
-            _changes: changes,
-        });
-        self.message = None;
-        self.add_error = None;
-        cx.notify();
-    }
-
-    /// Changes the profile the editor shows, in the working list.
-    fn with_selected(&mut self, change: impl FnOnce(&mut StoredAgent), cx: &mut Context<Self>) {
-        if let Some(id) = self.editor.as_ref().map(|editor| editor.id.clone()) {
-            if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
-                change(agent);
-            }
-        }
-        self.message = None;
-        cx.notify();
-    }
-
-    fn note(&mut self, ok: bool, text: String, cx: &mut Context<Self>) {
-        self.busy = false;
-        self.message = Some((ok, text));
-        cx.notify();
-    }
-
-    /// Copies the typed name, description and instructions into the working list, then saves the
-    /// agents part of the configuration under its revision.
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if self.busy
-            || self
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.picture_busy)
+            .is_some_and(|saved| saved.revision > configuration.revision)
         {
             return;
         }
-        self.add_error = None;
-        if let Err(message) = self.validate_tail(cx) {
-            self.note(false, message, cx);
-            return;
-        }
-        self.flush_editor(cx);
-        // The open profile's typed text goes into the working list first, if one is open.
-        let typed = self.editor.as_ref().map(|editor| {
-            (
-                editor.id.clone(),
-                editor.name.read(cx).text().trim().to_owned(),
-                editor.description.read(cx).text().trim().to_owned(),
-                editor.prompt.read(cx).text().to_owned(),
-            )
-        });
-        if let Some((id, name, description, prompt)) = typed {
-            if name.is_empty() {
-                self.note(false, "Give the agent a name.".to_owned(), cx);
-                return;
-            }
-            if let Some(agent) = self.agents.iter_mut().find(|agent| agent.id == id) {
-                agent.name = name;
-                agent.description = description;
-                agent.prompt = prompt;
-            }
-        }
-        let Some(saved) = self.saved.clone() else {
-            return;
-        };
-        let configuration = Configuration {
-            agents: self.agents.clone(),
-            ..saved
-        };
-        let submitted = self.agents.clone();
-        self.busy = true;
-        self.message = None;
-        let connection = self.session.connection.clone();
-        run(
-            cx,
-            async move {
-                if super::capture_settings_failures() {
-                    return Err(String::new());
-                }
-                connection
-                    .save_configuration(configuration)
-                    .await
-                    .map_err(|_| String::new())
-            },
-            move |page, result, cx| page.finish_save(result, &submitted, cx),
-        );
+        let before = self.saved.replace(configuration);
         cx.notify();
-    }
-
-    fn finish_save(
-        &mut self,
-        result: Result<Configuration, String>,
-        submitted: &[StoredAgent],
-        cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(updated) => self.on_saved(updated, submitted, cx),
-            Err(_) => self.note(false, Self::SAVE_ERROR.to_owned(), cx),
-        }
-    }
-
-    fn on_saved(
-        &mut self,
-        updated: Configuration,
-        submitted: &[StoredAgent],
-        cx: &mut Context<Self>,
-    ) {
-        self.flush_editor(cx);
-        if self.agents == submitted {
-            self.agents = updated.agents.clone();
-        }
-        self.saved = Some(updated);
-        let message = if self.working_list_edited() {
-            "Agents saved. Newer edits are not saved yet."
-        } else {
-            "Agents saved."
-        };
-        self.note(true, message.to_owned(), cx);
-    }
-
-    /// Drops the changes that were not saved.
-    fn discard(&mut self, cx: &mut Context<Self>) {
-        let Some(saved) = self.saved.as_ref() else {
+        let Some(editor) = &self.editor else {
             return;
         };
-        self.agents = saved.agents.clone();
-        if let Some(id) = self.editor.as_ref().map(|editor| editor.id.clone()) {
-            self.editor = None;
-            self.open(&id, cx);
-            if self.editor.is_none() {
-                self.trail.update(cx, |trail, cx| trail.close(cx));
+        if !editor.added || editor.saving || editor.pause.is_some() {
+            return;
+        }
+        let id = editor.draft.id.clone();
+        let was = before.and_then(|saved| saved.agents.into_iter().find(|a| a.id == id));
+        let now = self.saved_agent(&id).cloned();
+        if was.as_ref() == Some(&editor.current(cx)) && now != was {
+            match now {
+                Some(agent) => self.reset_editor(agent, cx),
+                None => self.drop_editor(cx),
             }
         }
-        self.reload(cx);
-        self.message = Some((true, "Discarded the unsaved changes.".to_owned()));
-        cx.notify();
     }
 
-    /// Adds a new profile with the defaults the web uses, and opens it.
-    fn create(&mut self, cx: &mut Context<Self>) {
-        self.add(None, cx);
+    fn saved_agent(&self, id: &str) -> Option<&StoredAgent> {
+        self.saved
+            .as_ref()
+            .and_then(|saved| saved.agents.iter().find(|agent| agent.id == id))
     }
 
-    /// Adds a copy of the open profile, and opens the copy.
-    fn duplicate(&mut self, cx: &mut Context<Self>) {
-        if let Err(message) = self.validate_tail(cx) {
-            self.note(false, message, cx);
-            return;
-        }
-        self.flush_editor(cx);
-        let source = self.editor.as_ref().and_then(|editor| {
-            self.agents
-                .iter()
-                .find(|agent| agent.id == editor.id)
-                .cloned()
-        });
-        self.add(source, cx);
+    /// The agent new chats start with.
+    fn default_agent(&self) -> Option<&str> {
+        let saved = self.saved.as_ref()?;
+        saved
+            .default_runtime
+            .as_ref()
+            .map(|selection| selection.agent_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| {
+                kanto_contracts::configuration::default_main_agent_id(
+                    saved
+                        .agents
+                        .iter()
+                        .map(|agent| (agent.id.as_str(), agent.is_main_agent)),
+                )
+            })
     }
 
-    /// Asks the daemon for an id, then adds the profile under it.
-    fn add(&mut self, source: Option<StoredAgent>, cx: &mut Context<Self>) {
+    /// Opens a saved agent as its own page.
+    fn open(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        self.busy = true;
-        self.message = None;
-        self.add_error = None;
+        let Some(agent) = self.saved_agent(id).cloned() else {
+            return;
+        };
+        self.leave_editor(cx);
+        let name = agent.name.clone();
+        self.editor = Some(self.new_editor(agent, true, cx));
+        self.trail
+            .update(cx, |trail, cx| trail.open(Page::Agents, name, cx));
+        cx.notify();
+    }
+
+    /// Opens a new agent's page; it is saved only by Add agent.
+    fn open_draft(&mut self, agent: StoredAgent, cx: &mut Context<Self>) {
+        let reopened = self.editor.is_some();
+        self.leave_editor(cx);
+        self.editor = Some(self.new_editor(agent, false, cx));
+        self.trail.update(cx, |trail, cx| {
+            if reopened && trail.on(Page::Agents).next().is_some() {
+                trail.back_to(Page::Agents, 1, cx);
+                trail.rename(Page::Agents, "New agent", cx);
+            } else {
+                trail.open(Page::Agents, "New agent", cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Asks the daemon for an id, then opens a new agent, or a copy of the open one.
+    fn create(&mut self, source: Option<StoredAgent>, cx: &mut Context<Self>) {
+        if self.busy || self.saved.is_none() {
+            return;
+        }
         let action = if source.is_some() {
             AddAction::Duplicate
         } else {
             AddAction::New
         };
+        self.busy = true;
+        let from = source.as_ref().map(|agent| agent.id.clone());
         let connection = self.session.connection.clone();
         run(
             cx,
@@ -468,212 +354,583 @@ impl AgentsPage {
                     .await
                     .map_err(|_| String::new())
             },
-            move |page, result, cx| match result {
-                Ok(allocated) => {
-                    let id = rules::new_agent_id(&allocated);
-                    let profile = match source {
-                        Some(mut copy) => {
-                            copy.id = id.clone();
-                            copy.name = format!("{} copy", copy.name);
-                            copy
+            move |page, result, cx| {
+                page.busy = false;
+                match result {
+                    Ok(allocated) => {
+                        let id = rules::new_agent_id(&allocated);
+                        let agent = match source {
+                            Some(copy) => StoredAgent {
+                                id,
+                                name: format!("{} copy", copy.name.trim()),
+                                ..copy
+                            },
+                            None => new_agent(id),
+                        };
+                        page.open_draft(agent, cx);
+                        if let Some(editor) = &mut page.editor {
+                            editor.stack_from = from;
                         }
-                        None => StoredAgent {
-                            id: id.clone(),
-                            name: "New agent".to_owned(),
-                            is_main_agent: true,
-                            is_subagent: false,
-                            description: String::new(),
-                            icon: "agent".to_owned(),
-                            provider: String::new(),
-                            model: String::new(),
-                            default_thinking_variant: "Default".to_owned(),
-                            prompt: String::new(),
-                            tools: None,
-                            tail: None,
-                            model_selection: None,
-                        },
-                    };
-                    page.agents.push(profile);
-                    page.busy = false;
-                    page.open(&id, cx);
-                    page.note(true, "Added. Save to keep it.".to_owned(), cx);
+                    }
+                    Err(_) => crate::toast::show(action.failure(), cx),
                 }
-                Err(_) => {
-                    page.busy = false;
-                    page.add_error = Some(action);
-                    cx.notify();
-                }
+                cx.notify();
             },
         );
         cx.notify();
     }
 
-    /// Removes the open profile from the working list. The first click asks for a second one.
-    fn delete(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.as_mut() else {
+    /// Duplicate in the ⋯ menu: what was typed saves, then a copy opens unsaved.
+    fn duplicate(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
             return;
         };
-        if !editor.confirming_delete {
-            editor.confirming_delete = true;
+        editor.menu = None;
+        let copy = editor.current(cx);
+        self.flush(cx);
+        self.create(Some(copy), cx);
+    }
+
+    /// Typing saves an added agent after a pause.
+    fn typed(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut().filter(|editor| editor.added) else {
             cx.notify();
             return;
-        }
-        let id = editor.id.clone();
-        let last = rules::is_last_subagent(
-            self.agents
-                .iter()
-                .map(|agent| (agent.id.as_str(), agent.is_subagent)),
-            &id,
-        );
-        if last {
-            self.note(
-                false,
-                "Keep at least one agent available for delegation.".to_owned(),
-                cx,
-            );
-            return;
-        }
-        self.agents.retain(|agent| agent.id != id);
-        self.editor = None;
-        self.trail.update(cx, |trail, cx| trail.close(cx));
-        self.message = Some((true, "Removed. Save to keep this change.".to_owned()));
+        };
+        editor.pause = Some(cx.spawn(async move |page, cx| {
+            cx.background_executor().timer(TYPING_PAUSE).await;
+            let _ = page.update(cx, |page, cx| {
+                if let Some(editor) = &mut page.editor {
+                    editor.pause = None;
+                }
+                page.save(cx);
+            });
+        }));
         cx.notify();
     }
 
-    pub(super) fn dismiss_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(editor) = &mut self.editor {
-            if editor.choosing_model {
-                editor.choosing_model = false;
-                cx.notify();
-                return true;
-            }
+    /// A switch or a pick changed the draft: an added agent saves now.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        if self.editor.as_ref().is_some_and(|editor| editor.added) {
+            self.flush(cx);
         }
-        if self.editor.is_none() {
-            return false;
-        }
-        self.close(cx);
-        true
+        cx.notify();
     }
 
-    fn cancel(&mut self, cx: &mut Context<Self>) {
+    /// Saves what is waiting now.
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.editor.as_mut().filter(|editor| editor.added) {
+            editor.pause = None;
+            self.save(cx);
+        }
+    }
+
+    /// Sends an added agent's change, or adds a new one, under the saved revision.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.saved.clone() else {
+            return;
+        };
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        if editor.saving || (!editor.added && self.busy) {
+            return;
+        }
+        let agent = editor.current(cx);
+        let base = saved.agents.iter().find(|a| a.id == agent.id).cloned();
+        let unchanged = editor.added && base.as_ref() == Some(&agent);
+        if unchanged || editor.failed.as_ref() == Some(&agent) {
+            return;
+        }
+        if problem(&agent, &saved.agents).is_some() {
+            cx.notify();
+            return;
+        }
+        let adding = !editor.added;
+        editor.saving = true;
+        editor.error = None;
+        if adding {
+            self.busy = true;
+        }
+        let connection = self.session.connection.clone();
+        let sent = agent.clone();
+        let pending = crate::net::spawn(cx, async move {
+            if super::capture_settings_failures() {
+                return Err(ClientError::InvalidRequest);
+            }
+            match connection
+                .save_configuration(with_agent(&saved, agent.clone()))
+                .await
+            {
+                // Another change landed first. Unless it touched this agent, send this one
+                // again on top of it.
+                Err(ClientError::Conflict) => {
+                    let latest = retry_read(|| connection.load_configuration()).await?;
+                    if latest.agents.iter().find(|a| a.id == agent.id) != base.as_ref() {
+                        return Err(ClientError::Conflict);
+                    }
+                    connection
+                        .save_configuration(with_agent(&latest, agent))
+                        .await
+                }
+                result => result,
+            }
+        });
+        cx.spawn(async move |page, cx| {
+            let result = pending.await;
+            let _ = page.update(cx, |page, cx| page.finish_save(sent, adding, result, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// An added duplicate gets the prompt stack of the agent it was copied from.
+    fn copy_stack(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+        let connection = self.session.connection.clone();
+        crate::net::run_owned(
+            cx,
+            async move {
+                let source = connection
+                    .read_prompt_stack(StackOwner::Agent(from))
+                    .await?;
+                let target = connection
+                    .read_prompt_stack(StackOwner::Agent(to.clone()))
+                    .await?;
+                connection
+                    .save_prompt_stack(SaveStack {
+                        expected_revision: target.revision,
+                        owner: StackOwner::Agent(to),
+                        stack: source.stack,
+                    })
+                    .await
+            },
+            |_: &mut Self, result, cx| {
+                if result.is_err() {
+                    crate::toast::show(Self::STACK_COPY_ERROR, cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn finish_save(
+        &mut self,
+        sent: StoredAgent,
+        adding: bool,
+        result: Result<Configuration, ClientError>,
+        cx: &mut Context<Self>,
+    ) {
+        if adding {
+            self.busy = false;
+        }
+        let open = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.draft.id == sent.id);
+        match result {
+            Ok(updated) => {
+                let renamed = self.saved_agent(&sent.id).map(|a| &a.name) != Some(&sent.name);
+                self.saved = Some(updated);
+                if open && adding {
+                    if let Some(from) = self
+                        .editor
+                        .as_mut()
+                        .and_then(|editor| editor.stack_from.take())
+                    {
+                        self.copy_stack(from, sent.id.clone(), cx);
+                    }
+                    self.drop_editor(cx);
+                } else if open {
+                    if renamed {
+                        let name = sent.name.clone();
+                        self.trail
+                            .update(cx, |trail, cx| trail.rename(Page::Agents, name, cx));
+                    }
+                    let editor = self.editor.as_mut().unwrap();
+                    editor.saving = false;
+                    editor.failed = None;
+                    editor.saved_tick = Some(cx.spawn(async move |page, cx| {
+                        cx.background_executor().timer(SAVED_FOR).await;
+                        let _ = page.update(cx, |page, cx| {
+                            if let Some(editor) = &mut page.editor {
+                                editor.saved_tick = None;
+                            }
+                            cx.notify();
+                        });
+                    }));
+                    // What was typed while this was on its way goes next.
+                    if editor.pause.is_none() {
+                        self.save(cx);
+                    }
+                }
+            }
+            Err(error) => {
+                if let Some(editor) = self.editor.as_mut().filter(|_| open) {
+                    editor.saving = false;
+                    editor.failed = Some(sent);
+                    if error == ClientError::Conflict {
+                        editor.error = Some(Self::CHANGED_ELSEWHERE);
+                    }
+                }
+                if error != ClientError::Conflict {
+                    crate::toast::show(Self::SAVE_ERROR, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// "Agents changed elsewhere." → Reload: reads the saved agents and shows this one as saved.
+    fn reload_agent(&mut self, cx: &mut Context<Self>) {
+        let connection = self.session.connection.clone();
+        run(
+            cx,
+            async move {
+                retry_read(|| connection.load_configuration())
+                    .await
+                    .map_err(|_| String::new())
+            },
+            |page, result, cx| {
+                let Ok(latest) = result else {
+                    crate::toast::show("Couldn't reload the agents.", cx);
+                    cx.notify();
+                    return;
+                };
+                let id = page.editor.as_ref().map(|editor| editor.draft.id.clone());
+                page.saved = Some(latest);
+                match id.and_then(|id| page.saved_agent(&id).cloned()) {
+                    Some(agent) => page.reset_editor(agent, cx),
+                    None => page.drop_editor(cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn set_main(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let id = editor.draft.id.clone();
+        let last = self.saved.as_ref().is_some_and(|saved| {
+            saved
+                .agents
+                .iter()
+                .all(|other| other.id == id || !other.is_main_agent)
+        });
+        if !on && editor.added && last {
+            editor.ask = Some(Ask::LastChat);
+            cx.notify();
+            return;
+        }
+        editor.draft.is_main_agent = on;
+        self.changed(cx);
+    }
+
+    fn set_subagent(&mut self, on: bool, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        let last = self.saved.as_ref().is_some_and(|saved| {
+            rules::is_last_subagent(
+                saved
+                    .agents
+                    .iter()
+                    .map(|agent| (agent.id.as_str(), agent.is_subagent)),
+                &editor.draft.id,
+            )
+        });
+        if !on && editor.added && last {
+            editor.ask = Some(Ask::LastSubagent);
+            cx.notify();
+            return;
+        }
+        editor.draft.is_subagent = on;
+        self.changed(cx);
+    }
+
+    /// "Turn off" in the last-agent questions.
+    fn turn_off(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.editor else {
+            return;
+        };
+        match editor.ask.take() {
+            Some(Ask::LastChat) => editor.draft.is_main_agent = false,
+            Some(Ask::LastSubagent) => editor.draft.is_subagent = false,
+            _ => return,
+        }
+        self.changed(cx);
+    }
+
+    /// "Delete <name>" in the ⋯ menu: asks first, with who takes over.
+    fn ask_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.as_mut().filter(|editor| editor.added) else {
+            return;
+        };
+        editor.menu = None;
+        editor.ask = Some(Ask::Delete);
+        editor.deletion = None;
+        let id = editor.draft.id.clone();
+        let connection = self.session.connection.clone();
+        crate::net::run_owned(
+            cx,
+            async move { connection.preview_agent_deletion(id).await },
+            |page: &mut Self, result, cx| {
+                if let (Some(editor), Ok(deletion)) = (&mut page.editor, result) {
+                    if editor.ask == Some(Ask::Delete) {
+                        editor.deletion = Some(deletion);
+                        cx.notify();
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    /// Deletes at the machine's current revision; its bots and chats move to the agent the
+    /// machine picks.
+    fn delete(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        if let Some(editor) = self.editor.take() {
-            if let Some(saved) = self
-                .saved
-                .as_ref()
-                .and_then(|c| c.agents.iter().find(|agent| agent.id == editor.id))
-            {
-                if let Some(draft) = self.agents.iter_mut().find(|agent| agent.id == editor.id) {
-                    *draft = saved.clone();
+        let Some(editor) = self.editor.as_mut().filter(|editor| !editor.saving) else {
+            return;
+        };
+        editor.ask = None;
+        editor.error = None;
+        editor.pause = None;
+        let id = editor.draft.id.clone();
+        self.busy = true;
+        let connection = self.session.connection.clone();
+        run(
+            cx,
+            async move {
+                if super::capture_settings_failures() {
+                    return Err(String::new());
                 }
-            } else {
-                self.agents.retain(|agent| agent.id != editor.id);
-            }
-            self.trail.update(cx, |trail, cx| trail.close(cx));
-            self.message = None;
-            self.add_error = None;
-            cx.notify();
-        }
+                let preview = connection
+                    .preview_agent_deletion(id.clone())
+                    .await
+                    .map_err(|_| String::new())?;
+                connection
+                    .delete_agent(DeleteAgent {
+                        id,
+                        expected_revision: preview.revision,
+                    })
+                    .await
+                    .map_err(|_| String::new())
+            },
+            Self::finish_delete,
+        );
+        cx.notify();
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if let Err(message) = self.validate_tail(cx) {
-            self.note(false, message, cx);
+    fn finish_delete(&mut self, result: Result<DeletedAgent, String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(deleted) => {
+                self.saved = Some(deleted.configuration);
+                self.drop_editor(cx);
+            }
+            Err(_) => crate::toast::show(Self::DELETE_ERROR, cx),
+        }
+        cx.notify();
+    }
+
+    /// Escape inside the page: a menu or a question closes first, then the prompt stack's own
+    /// menus, then the agent's page.
+    pub(super) fn dismiss_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(editor) = &mut self.editor else {
+            return false;
+        };
+        if editor.menu.is_some() || editor.ask.is_some() {
+            editor.menu = None;
+            if editor.ask.take() == Some(Ask::Discard) {
+                self.trail
+                    .update(cx, |trail, _| trail.set_discard_destination(None));
+            }
+            cx.notify();
+            return true;
+        }
+        if let Some(stack) = editor.stack.clone() {
+            // The full prompt is a crumb of its own, which Settings closes.
+            if stack.read(cx).previewing() {
+                return false;
+            }
+            if stack.update(cx, |stack, cx| stack.dismiss(cx)) {
+                return true;
+            }
+        }
+        self.request_close(None, cx);
+        true
+    }
+
+    /// Back from the agent: an added agent saves what was typed and closes; a new one with
+    /// changes asks first.
+    pub(in crate::settings) fn request_close(
+        &mut self,
+        destination: Option<Page>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = &mut self.editor else {
+            self.trail
+                .update(cx, |trail, cx| trail.close(Page::Agents, cx));
+            return;
+        };
+        if let Some(stack) = editor.stack.clone() {
+            if stack.read(cx).previewing() {
+                self.trail
+                    .update(cx, |trail, cx| trail.back_to(Page::Agents, 1, cx));
+                if destination.is_none() {
+                    return;
+                }
+            }
+        }
+        if self.busy {
             return;
         }
-        self.flush_editor(cx);
+        let editor = self.editor.as_mut().unwrap();
+        if !editor.added && editor.current(cx) != editor.opened {
+            editor.menu = None;
+            editor.ask = Some(Ask::Discard);
+            self.trail
+                .update(cx, |trail, _| trail.set_discard_destination(destination));
+            cx.notify();
+            return;
+        }
+        self.leave_editor(cx);
+        self.trail
+            .update(cx, |trail, cx| trail.close(Page::Agents, cx));
+    }
+
+    /// "Discard" for a new agent that was never added.
+    fn discard(&mut self, cx: &mut Context<Self>) {
         self.editor = None;
-        self.trail.update(cx, |trail, cx| trail.close(cx));
-        self.message = None;
-        self.add_error = None;
+        self.trail
+            .update(cx, |trail, cx| trail.discard(Page::Agents, cx));
         cx.notify();
+    }
+
+    /// Leaves the open agent, saving what was typed.
+    fn leave_editor(&mut self, cx: &mut Context<Self>) {
+        self.runtime
+            .update(cx, |picker, cx| picker.dismiss_menu(cx));
+        if let Some(stack) = self.editor.as_ref().and_then(|editor| editor.stack.clone()) {
+            stack.update(cx, |stack, cx| stack.flush(cx));
+        }
+        self.flush(cx);
+        self.editor = None;
+        cx.notify();
+    }
+
+    /// Closes the agent's page without saving, after it was added, deleted or removed elsewhere.
+    fn drop_editor(&mut self, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.trail
+            .update(cx, |trail, cx| trail.close(Page::Agents, cx));
+        cx.notify();
+    }
+}
+
+/// A new agent: a subagent at Medium effort, until it is changed.
+fn new_agent(id: String) -> StoredAgent {
+    StoredAgent {
+        id,
+        name: String::new(),
+        is_main_agent: false,
+        is_subagent: true,
+        description: String::new(),
+        icon: "agent".to_owned(),
+        provider: String::new(),
+        model: String::new(),
+        default_thinking_variant: "Medium".to_owned(),
+        prompt: String::new(),
+        tools: None,
+        tail: None,
+        model_selection: None,
     }
 }
 
 impl Render for AgentsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let save_label = if self.busy { "Saving…" } else { "Save" };
-        let dirty = self.working_list_edited() || self.editor_has_edits(cx);
-        if let Some(editor) = &self.editor {
-            let footer =
-                self.editor_footer(editor, dirty && !editor.picture_busy, save_label, theme, cx);
-            return detail::view(
-                self.editor_tabs(editor, theme, cx),
-                Some(footer.into_any_element()),
-                theme,
-            )
-            .into_any_element();
-        }
-        let mut page = div().flex().flex_col().gap(px(8.)).child(
-            div()
-                .min_h(px(32.))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(theme.muted)
-                        .child("Agents"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .when(self.add_error == Some(AddAction::New), |actions| {
-                            actions.child(note_line(Self::ADD_ERROR, theme.danger))
-                        })
-                        .child(
-                            add_button("new-agent", Self::ADD_LABEL, true, theme).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.create(cx)),
-                            ),
-                        ),
-                ),
-        );
-        let footer = div().flex().justify_end().gap(px(8.)).when(dirty, |s| {
-            s.child(
-                outline_button("agent-discard-all", "Discard", theme)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.discard(cx))),
-            )
-            .child(
-                primary_button("agent-save-all", save_label, theme)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save(cx))),
-            )
-        });
-        page = page.child(self.agent_list(theme, cx));
-        if dirty {
-            if let Some((false, message)) = &self.message {
-                page = page.child(note_line(message, theme.danger));
+        self.sync_tail_check(cx);
+        if let Some(stack) = self.editor.as_ref().and_then(|editor| editor.stack.clone()) {
+            if stack.read(cx).previewing() {
+                return stack.update(cx, |stack, cx| stack.preview_page(theme, cx));
             }
-            page = page.child(footer);
         }
-        page.into_any_element()
+        if self.editor.is_some() {
+            return self.agent_page(theme, window, cx);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(compact_section(
+                "Agents",
+                div(),
+                self.agent_list(theme, cx),
+                theme,
+            ))
+            .into_any_element()
     }
 }
 
 impl AgentsPage {
-    /// One row per profile; a click opens it.
-    fn agent_list(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// One row per agent, then Add agent.
+    fn agent_list(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(saved) = &self.saved else {
+            if self.load_failed {
+                return alert("Couldn't load agents.".into(), theme).into_any_element();
+            }
+            return div().into_any_element();
+        };
         let mut list = card(theme);
-        if self.saved.is_none() && self.agents.is_empty() {
-            return div();
+        if saved.agents.is_empty() {
+            list = list.child(
+                empty("No agents yet", theme)
+                    .border_b_1()
+                    .border_color(theme.line),
+            );
         }
-        if self.agents.is_empty() {
-            return list.child(note_line(
-                "No agents yet. Make one with New agent.",
-                theme.muted,
-            ));
-        }
-        for (index, agent) in self.agents.iter().enumerate() {
+        for (index, agent) in saved.agents.iter().enumerate() {
             list = list.child(self.agent_row(index, agent, theme, cx));
         }
-        list
+        list.child(self.add_row(theme, cx)).into_any_element()
     }
 
+    fn add_row(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = !self.busy;
+        row(theme, true)
+            .id("agent-add")
+            .text_size(px(TEXT_BASE))
+            .text_color(theme.secondary)
+            .when(enabled, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.bg(theme.hover))
+                    .on_click(cx.listener(|page, _: &ClickEvent, _, cx| page.create(None, cx)))
+            })
+            .when(!enabled, |s| s.opacity(0.45))
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon(icons::KIT_PLUS, px(15.), theme.muted)),
+            )
+            .child(
+                div()
+                    .child(Self::ADD_LABEL)
+                    .debug_selector(|| Self::ADD_LABEL.into()),
+            )
+    }
+
+    /// The name, then "Default · what it is for · its model · its effort"; Off when it is not
+    /// in use, and a subagent's model problem.
     fn agent_row(
         &self,
         index: usize,
@@ -682,242 +939,55 @@ impl AgentsPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = agent.id.clone();
-        let meta = self.agent_meta(agent);
-        row(theme, index + 1 == self.agents.len())
+        let flag = if !agent.is_main_agent && !agent.is_subagent {
+            Some(super::schedules::chip("Off", None, theme))
+        } else if agent.is_subagent && !has_own_model(agent) {
+            Some(super::schedules::chip(
+                "Needs a model",
+                Some(theme.accent),
+                theme,
+            ))
+        } else if agent.is_subagent && self.model_missing(agent) {
+            Some(super::schedules::chip(
+                "Model unavailable",
+                Some(theme.accent),
+                theme,
+            ))
+        } else {
+            None
+        };
+        row(theme, false)
             .id(("agent-row", index))
             .cursor_pointer()
             .hover(move |style| style.bg(theme.hover))
             .active(move |style| style.bg(theme.hover))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open(&id, cx)))
-            .child(avatar_editor::portrait(
-                &agent.icon,
-                &agent.name,
-                false,
-                theme,
-            ))
-            .child(row_text(agent.name.clone(), meta, theme))
-            .child(icons::icon(icons::CHEVRON_RIGHT, px(14.), theme.secondary))
+            .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.open(&id, cx)))
+            .child(row_text(agent.name.clone(), self.agent_meta(agent), theme))
+            .children(flag)
+            .child(chevron(theme))
     }
 
     fn agent_meta(&self, agent: &StoredAgent) -> String {
-        let default = self
-            .saved
-            .as_ref()
-            .and_then(|configuration| configuration.default_runtime.as_ref())
-            .map(|selection| selection.agent_id.as_str())
-            .filter(|id| !id.is_empty())
-            .or_else(|| {
-                kanto_contracts::configuration::default_main_agent_id(
-                    self.agents
-                        .iter()
-                        .map(|agent| (agent.id.as_str(), agent.is_main_agent)),
-                )
-            });
-        if default == Some(agent.id.as_str()) {
-            "Default".to_owned()
-        } else {
-            let mut roles = Vec::new();
-            if agent.is_main_agent {
-                roles.push("Chats".to_owned());
-            }
-            if agent.is_subagent {
-                roles.push("Subagent".to_owned());
-            }
-            let model = match &agent.model_selection {
-                Some(ModelSelection::PoolAlias { pool_id, .. }) => self
-                    .pools
-                    .iter()
-                    .find(|pool| &pool.id == pool_id)
-                    .map(|pool| pool.configuration.label.as_str())
-                    .unwrap_or(&agent.model),
-                _ => &agent.model,
-            };
-            if agent.is_subagent && !model.is_empty() {
-                roles.push(model.to_owned());
-            }
-            if roles.is_empty() {
-                "Not in use".to_owned()
-            } else {
-                roles.join(" · ")
-            }
+        let mut parts = Vec::new();
+        if self.default_agent() == Some(agent.id.as_str()) {
+            parts.push("Default".to_owned());
         }
-    }
-
-    fn general_panel(
-        &self,
-        editor: &AgentEditor,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let Some(agent) = self.agents.iter().find(|agent| agent.id == editor.id) else {
-            return div();
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div().flex().justify_center().pt(px(4.)).pb(px(24.)).child(
-                    avatar_editor::Controls {
-                        has_picture: kanto_contracts::avatars::raster(&agent.icon),
-                        busy: editor.picture_busy,
-                        saving: self.busy,
-                        rejected: editor.picture_error,
-                        upload: Self::choose_picture,
-                        remove: Self::remove_picture,
-                        shuffle: None,
-                    }
-                    .render(
-                        avatar_editor::portrait(
-                            &agent.icon,
-                            editor.name.read(cx).text(),
-                            true,
-                            theme,
-                        ),
-                        theme,
-                        cx,
-                    ),
-                ),
-            )
-            .child(field_row(
-                "Name",
-                input_box(editor.name.clone(), theme),
-                theme,
-            ))
-            .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Use in chats")
-                    .child(
-                        self.toggle(("in-chat", 0), agent.is_main_agent, theme, cx, |agent| {
-                            agent.is_main_agent = !agent.is_main_agent;
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child("Use as a subagent")
-                    .child(
-                        switch(("delegation", 0_usize), agent.is_subagent, theme).on_click(
-                            cx.listener(|page, _: &ClickEvent, _, cx| page.toggle_subagent(cx)),
-                        ),
-                    ),
-            )
-            .when_some(
-                Self::description_input(editor, agent),
-                |panel, description| {
-                    panel.child(field_row(
-                        "When to use it",
-                        tall_box(description, theme).min_h(px(72.)).h(px(72.)),
-                        theme,
-                    ))
-                },
-            )
-    }
-
-    fn description_input(editor: &AgentEditor, agent: &StoredAgent) -> Option<Entity<TextInput>> {
-        agent.is_subagent.then(|| editor.description.clone())
-    }
-
-    fn toggle_subagent(&mut self, cx: &mut Context<Self>) {
-        self.with_selected(|agent| agent.is_subagent = !agent.is_subagent, cx);
-    }
-
-    fn choose_picture(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = &mut self.editor else {
-            return;
-        };
-        if self.busy || editor.picture_busy {
-            return;
+        if agent.is_subagent {
+            let line = agent
+                .description
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty());
+            parts.extend(line.map(str::to_owned));
         }
-        let opened = editor.name.clone();
-        editor.picture_busy = true;
-        editor.picture_error = false;
-        cx.notify();
-        avatar_editor::choose(cx, move |page, result, cx| {
-            let Some(editor) = page.editor.as_mut().filter(|editor| editor.name == opened) else {
-                return;
-            };
-            editor.picture_busy = false;
-            match result {
-                Some(Ok(icon)) => page.with_selected(|agent| agent.icon = icon, cx),
-                Some(Err(())) => editor.picture_error = true,
-                None => (),
-            }
-            cx.notify();
-        });
+        if has_own_model(agent) {
+            parts.push(self.selected_model_label(agent));
+        }
+        let efforts = self.efforts(agent);
+        parts.push(model::shown_effort(
+            &agent.default_thinking_variant,
+            &efforts,
+        ));
+        parts.join(" · ")
     }
-
-    fn remove_picture(&mut self, cx: &mut Context<Self>) {
-        self.with_selected(|agent| agent.icon = "agent".into(), cx);
-    }
-
-    /// An on/off choice for one flag of the open profile.
-    fn toggle(
-        &self,
-        id: (&'static str, usize),
-        on: bool,
-        theme: Theme,
-        cx: &mut Context<Self>,
-        flip: fn(&mut StoredAgent),
-    ) -> impl IntoElement {
-        div().flex().flex_row().gap(px(6.)).child(
-            switch(id, on, theme).on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.with_selected(flip, cx)),
-            ),
-        )
-    }
-}
-
-/// The model a profile uses, as the profile names it: its provider and model, or none.
-fn model_label(agent: &StoredAgent) -> String {
-    if agent.model.is_empty() {
-        return "No model selected".to_owned();
-    }
-    let provider =
-        find_provider(&agent.provider).map_or(agent.provider.as_str(), |found| found.label);
-    format!("{provider} / {}", agent.model)
-}
-
-/// A single-line field inside a border.
-fn input_box(input: Entity<TextInput>, theme: Theme) -> Div {
-    div()
-        .h(px(32.))
-        .px(px(10.))
-        .flex()
-        .items_center()
-        .border_1()
-        .border_color(theme.line)
-        .rounded(px(6.))
-        .child(input)
-}
-
-/// A label above its control.
-fn field_row(label: &'static str, control: impl IntoElement, theme: Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(theme.muted)
-                .child(label),
-        )
-        .child(control)
-}
-
-/// A line of small text in the given colour.
-fn note_line(text: &str, ink: gpui::Hsla) -> Div {
-    div()
-        .text_size(px(12.))
-        .text_color(ink)
-        .child(text.to_owned())
 }

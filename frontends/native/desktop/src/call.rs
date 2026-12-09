@@ -1,30 +1,17 @@
-//! The Call sheet the composer's Call button opens. Calls run in the web app and
-//! need a microphone. This window cannot capture audio, so the sheet shows the
-//! settings a call would use and cannot start one.
+//! Explains why calls are unavailable in this app.
 
-use crate::theme::px;
-use crate::{motion, net, session::Session, theme::Theme};
+use crate::motion;
+use crate::theme::{px, Theme};
 use gpui::{
     div, hsla, prelude::*, rgba, ClickEvent, Context, EventEmitter, FocusHandle, FontWeight,
-    IntoElement, KeyDownEvent, MouseButton, Render, Task, Window,
+    IntoElement, KeyDownEvent, MouseButton, Render, Window,
 };
-use kanto_client::media_settings::MediaSettingsConnection;
 
 pub enum CallEvent {
     Close,
 }
 
-/// What the sheet shows, read from the media settings the web's call uses.
-struct Settings {
-    microphone: bool,
-    upload: bool,
-    voice: String,
-}
-
 pub struct CallSheet {
-    settings: Option<Settings>,
-    error: Option<String>,
-    _load: Task<()>,
     /// The sheet takes the keyboard when it opens, so Enter cannot reach the composer.
     focus: FocusHandle,
     focus_pending: bool,
@@ -33,45 +20,11 @@ pub struct CallSheet {
 impl EventEmitter<CallEvent> for CallSheet {}
 
 impl CallSheet {
-    pub fn new(session: Session, cx: &mut Context<Self>) -> Self {
-        let connection = session.connection.clone();
-        let request = net::spawn(cx, async move {
-            connection
-                .load_media_settings()
-                .await
-                .map(|view| Settings {
-                    microphone: view.settings.privacy.allow_microphone,
-                    upload: view.settings.privacy.allow_provider_upload,
-                    voice: view.settings.realtime.voice,
-                })
-                .map_err(|error| error.to_string())
-        });
-        let load = cx.spawn(async move |this, cx| {
-            let result = request.await;
-            this.update(cx, |sheet, cx| {
-                match result {
-                    Ok(settings) => sheet.settings = Some(settings),
-                    Err(message) => sheet.error = Some(message),
-                }
-                cx.notify();
-            })
-            .ok();
-        });
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            settings: None,
-            error: None,
-            _load: load,
             focus: cx.focus_handle(),
             focus_pending: true,
         }
-    }
-}
-
-fn on_off(on: bool) -> &'static str {
-    if on {
-        "on"
-    } else {
-        "off"
     }
 }
 
@@ -81,22 +34,6 @@ impl Render for CallSheet {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus);
         }
-        let (microphone, upload, voice) = match &self.settings {
-            Some(settings) => (
-                on_off(settings.microphone).to_owned(),
-                on_off(settings.upload).to_owned(),
-                settings.voice.clone(),
-            ),
-            None => (String::new(), String::new(), String::new()),
-        };
-        let fact = |text: String| {
-            div()
-                .w_full()
-                .text_size(px(13.))
-                .line_height(px(17.333))
-                .text_color(theme.text)
-                .child(text)
-        };
         let card = div()
             .w(px(440.))
             .flex()
@@ -146,34 +83,11 @@ impl Render for CallSheet {
             )
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(match &self.error {
-                        Some(message) => vec![fact(message.clone())],
-                        None => vec![
-                            fact(format!("Microphone: {microphone}")),
-                            fact(format!("Provider upload: {upload}")),
-                            fact(format!("Voice: {voice}")),
-                        ],
-                    }),
-            )
-            .child(
-                // Nothing can start a call here, so the button is drawn disabled.
-                div()
                     .w_full()
-                    .h(px(32.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(theme.line)
                     .text_size(px(13.))
+                    .line_height(px(17.333))
                     .text_color(theme.text)
-                    .opacity(0.5)
-                    .child("Start call"),
+                    .child("This app can't use the microphone for calls. Use the web app."),
             );
         let scrim = div()
             .id("call-scrim")

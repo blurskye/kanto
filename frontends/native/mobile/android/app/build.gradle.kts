@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -5,11 +7,13 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+val androidVersions = JsonSlurper().parse(rootProject.file("versions.json")) as Map<*, *>
+
 android {
     namespace = "bot.kanto.flutter"
     compileSdk = flutter.compileSdkVersion
     // The bridge library is built against this NDK in the flutter builder shell.
-    ndkVersion = "28.2.13676358"
+    ndkVersion = androidVersions["ndkVersion"] as String
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -25,8 +29,8 @@ android {
         applicationId = "bot.kanto.flutter"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
-        // The Rust bridge is linked against API 24.
-        minSdk = 24
+        // Use the same API as the Rust linker.
+        minSdk = androidVersions["minSdk"] as Int
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName

@@ -90,6 +90,15 @@ fn access_is_chat_local_captured_once_and_does_not_mutate_draft() {
             ));
         });
         assert_eq!(capture(app).unwrap(), AccessScope::FullAccess);
+        let mut store = probe.borrow().store.unwrap();
+        store.0.write().clear();
+        let source = run_view::capture(app);
+        restore(&source, capture_restore(app), None);
+        assert_eq!(
+            capture(app).unwrap(),
+            AccessScope::FullAccess,
+            "restoring an absent preference keeps the same owner's explicit choice"
+        );
         app.with_mut(|state| crate::features::chat_sessions::state::activate(state, 18).unwrap());
         assert!(
             capture(app).is_err(),
@@ -123,10 +132,10 @@ fn inactive_receipt_reconciles_only_captured_access_owner_and_preserves_newer_ma
         assert_eq!(send.owner, owner);
         assert!(send.ticket == ticket);
         // Simulate an actual later preference revision at the same retained owner.
-        store.update(sent_key, AccessScope::FullAccess, None, None);
+        store.update(sent_key, Some(AccessScope::FullAccess), None, None);
         app.with_mut(|state| crate::features::chat_sessions::state::activate(state, 9).unwrap());
         let current_key = key(&app.peek()).unwrap();
-        store.update(current_key, AccessScope::WorkspaceWrite, None, None);
+        store.update(current_key, Some(AccessScope::WorkspaceWrite), None, None);
         let started = kanto_contracts::runs::StartedAgentRun {
             run_id: "origin-run".into(),
             chat_id: 17,
@@ -167,8 +176,9 @@ fn inactive_receipt_reconciles_only_captured_access_owner_and_preserves_newer_ma
         app.with_mut(|state| crate::features::chat_sessions::state::activate(state, 0).unwrap());
         assert_eq!(
             capture(app).unwrap(),
-            AccessScope::WorkspaceWrite,
-            "fresh chat zero cannot borrow the retired owner's choice"
+            AccessScope::ReadOnly,
+            "fresh chat zero starts with the access last picked in Chat, not the retired \
+             owner's later preference"
         );
     });
 }
@@ -254,7 +264,7 @@ fn only_matched_saved_access_success_or_restore_updates_durable_intent() {
             let ticket = Edit::default();
             store.update(
                 key.clone(),
-                AccessScope::FullAccess,
+                Some(AccessScope::FullAccess),
                 Some(ticket.clone()),
                 None,
             );
@@ -291,7 +301,7 @@ fn only_matched_saved_access_success_or_restore_updates_durable_intent() {
         let ticket = Edit::default();
         store.update(
             key.clone(),
-            AccessScope::ReadOnly,
+            Some(AccessScope::ReadOnly),
             Some(ticket.clone()),
             None,
         );
@@ -328,7 +338,7 @@ fn pending_or_unconfirmed_save_blocks_binding_and_stale_restore_does_not_win() {
         let key = key(&app.peek()).unwrap();
         store.update(
             key.clone(),
-            AccessScope::ReadOnly,
+            Some(AccessScope::ReadOnly),
             Some(Edit::default()),
             None,
         );
@@ -339,10 +349,10 @@ fn pending_or_unconfirmed_save_blocks_binding_and_stale_restore_does_not_win() {
             restore_token.clone(),
             Some(&saved(7, AccessScope::FullAccess)),
         );
-        assert_eq!(store.view(&app.peek()).0, AccessScope::ReadOnly);
+        assert_eq!(store.view(&app.peek()).0, Some(AccessScope::ReadOnly));
         store.update(
             key.clone(),
-            AccessScope::ReadOnly,
+            Some(AccessScope::ReadOnly),
             None,
             Some("Save unconfirmed".into()),
         );
@@ -358,14 +368,14 @@ fn pending_or_unconfirmed_save_blocks_binding_and_stale_restore_does_not_win() {
             restore_token.clone(),
             Some(&saved(7, AccessScope::FullAccess)),
         );
-        assert_eq!(store.view(&app.peek()).0, AccessScope::ReadOnly);
+        assert_eq!(store.view(&app.peek()).0, Some(AccessScope::ReadOnly));
         app.write().chat.attachment_epoch += 1;
         restore(
             &source,
             restore_token,
             Some(&saved(7, AccessScope::FullAccess)),
         );
-        assert_eq!(store.view(&app.peek()).0, AccessScope::ReadOnly);
+        assert_eq!(store.view(&app.peek()).0, Some(AccessScope::ReadOnly));
         let current = run_view::capture(app);
         restore(
             &current,
@@ -383,5 +393,97 @@ fn pending_or_unconfirmed_save_blocks_binding_and_stale_restore_does_not_win() {
         );
         assert_eq!(capture(app).unwrap(), AccessScope::ReadOnly);
         assert!(!store.blocks_retirement());
+    });
+}
+
+#[test]
+fn new_chats_follow_remembered_access_that_arrives_late_unless_picked_by_hand() {
+    use crate::features::projects::state::{access_owner, RememberedAccess};
+    let probe = Rc::new(RefCell::new(Probe::default()));
+    let mut dom = VirtualDom::new_with_props(root, probe.clone());
+    dom.rebuild_in_place();
+    let mut app = probe.borrow().app.unwrap();
+    let store = probe.borrow().store.unwrap();
+    dom.in_scope(ScopeId::APP, || {
+        let owner = access_owner(&app.peek()).unwrap();
+        let mut arrive = move |chat: AccessScope, lab: AccessScope| {
+            let saved = kanto_contracts::projects::RememberedAccess {
+                chat: Some(chat),
+                projects: [("d:lab".to_owned(), lab)].into(),
+            };
+            let remembered = RememberedAccess::loaded(owner.clone(), saved);
+            app.with_mut(|state| state.projects.remembered = remembered);
+        };
+        // Opened before the list: the default, until the list says otherwise.
+        assert_eq!(capture(app).unwrap(), AccessScope::WorkspaceWrite);
+        arrive(AccessScope::ReadOnly, AccessScope::AutoReview);
+        assert_eq!(capture(app).unwrap(), AccessScope::ReadOnly);
+        // Restoring an empty draft settles no level of its own.
+        let source = run_view::capture(app);
+        restore(&source, capture_restore(app), None);
+        arrive(AccessScope::AutoReview, AccessScope::AutoReview);
+        assert_eq!(capture(app).unwrap(), AccessScope::AutoReview);
+        // A pick by hand in this chat wins over a list that arrives later.
+        select(app, AccessScope::FullAccess);
+        arrive(AccessScope::ReadOnly, AccessScope::AutoReview);
+        assert_eq!(capture(app).unwrap(), AccessScope::FullAccess);
+        // Moved into a project while empty, it follows that project's level.
+        app.with_mut(|state| state.projects.selected_id = Some("d:lab".into()));
+        follow_project(app, Some(store));
+        assert_eq!(capture(app).unwrap(), AccessScope::AutoReview);
+        arrive(AccessScope::ReadOnly, AccessScope::ReadOnly);
+        assert_eq!(capture(app).unwrap(), AccessScope::ReadOnly);
+        // Another person on this machine never sees this list. (Saved chats
+        // ignore it: see access_is_chat_local_captured_once_and_does_not_mutate_draft.)
+        app.with_mut(|state| {
+            state.auth.binding.as_mut().unwrap().principal_id = "different-owner".into();
+            crate::features::chat_sessions::state::synchronize(state);
+        });
+        assert_eq!(capture(app).unwrap(), AccessScope::WorkspaceWrite);
+    });
+}
+
+#[test]
+fn a_new_chats_first_send_waits_for_remembered_access_and_a_failure_uses_the_default() {
+    use crate::features::projects::state::{access_owner, settle_remembered};
+    let probe = Rc::new(RefCell::new(Probe::default()));
+    let mut dom = VirtualDom::new_with_props(root, probe.clone());
+    dom.rebuild_in_place();
+    let mut app = probe.borrow().app.unwrap();
+    dom.in_scope(ScopeId::APP, || {
+        let wait = Err::<AccessScope, String>("Wait for your default access setting.".into());
+        let sign_in = |app: &mut Signal<AppState>, principal: &str| {
+            app.with_mut(|state| {
+                state.auth.binding.as_mut().unwrap().principal_id = principal.into();
+                crate::features::chat_sessions::state::synchronize(state);
+            });
+        };
+        let saved = kanto_contracts::projects::RememberedAccess {
+            chat: Some(AccessScope::ReadOnly),
+            projects: Default::default(),
+        };
+        // The read started: the default may be wider, so the send waits.
+        let first = access_owner(&app.peek()).unwrap();
+        app.with_mut(|state| state.projects.remembered.track());
+        assert_eq!(capture(app), wait);
+        assert!(blocked(app));
+        // Someone else's read settles nothing here.
+        let other = ("a".repeat(32), "someone-else".to_owned());
+        app.with_mut(|state| settle_remembered(state, other, Some(saved.clone())));
+        assert_eq!(capture(app), wait);
+        app.with_mut(|state| settle_remembered(state, first, Some(saved)));
+        assert_eq!(capture(app).unwrap(), AccessScope::ReadOnly);
+        assert!(!blocked(app));
+        // A new person waits for their own read; a failed one uses the default.
+        sign_in(&mut app, "second-owner");
+        assert_eq!(capture(app), wait);
+        let second = access_owner(&app.peek()).unwrap();
+        app.with_mut(|state| settle_remembered(state, second, None));
+        assert_eq!(capture(app).unwrap(), AccessScope::WorkspaceWrite);
+        // A pick by hand sends at once, read or not.
+        sign_in(&mut app, "third-owner");
+        assert_eq!(capture(app), wait);
+        select(app, AccessScope::FullAccess);
+        assert_eq!(capture(app).unwrap(), AccessScope::FullAccess);
     });
 }

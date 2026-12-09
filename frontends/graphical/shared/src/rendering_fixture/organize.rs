@@ -24,9 +24,14 @@ pub(super) fn provide() {
 }
 pub(super) fn seed(mut app: Signal<AppState>) {
     app.with_mut(|s| {
-        s.chat.selected_chat = 1;
+        let Ok(changed) = crate::features::chat_sessions::state::activate(s, 1) else {
+            return;
+        };
+        if changed {
+            s.chat.messages = super::messages();
+            s.chat.next_message_id = 33;
+        }
         s.chat.pinned_project_id = Some(1);
-        s.chat.attachment_epoch = s.chat.attachment_epoch.wrapping_add(1);
         s.projects.items = [(1, "Example"), (2, "Archive"), (3, "Empty")]
             .into_iter()
             .map(|(id, title)| SidebarItem {
@@ -34,6 +39,7 @@ pub(super) fn seed(mut app: Signal<AppState>) {
                 title: title.into(),
                 location: Some(format!("/fixture/{id}")),
                 directory_id: None,
+                made_by: None,
             })
             .collect();
         s.projects.registered = s

@@ -13,21 +13,28 @@ use crate::{
 };
 use gpui::{
     div, prelude::*, AnyElement, ClickEvent, Context, Entity, IntoElement, MouseDownEvent,
-    Subscription,
+    Subscription, Task,
 };
-use kanto_client::projects::git::GitConnection;
-use kanto_contracts::projects::git::{
-    context::GitHeadState, GitQuery, GitQueryRequest, GitQueryResult, GitScope,
+use kanto_client::{
+    connection::{ClientSession, ResourceContext},
+    projects::git::GitSelection,
 };
+use kanto_contracts::projects::git::{context::GitHeadState, GitQuery, GitQueryResult, GitScope};
 use kanto_frontend_shared::editor::language_id;
 
 /// The status bar's height in pixels.
-const STATUS_HEIGHT: f32 = 36.;
+pub(super) const STATUS_HEIGHT: f32 = 36.;
+
+enum Branch {
+    Unknown,
+    NoRepository,
+    Head(Option<String>),
+}
 
 /// What the status bar knows about the project's git repository.
 pub struct Git {
-    /// The current branch, or what the head says when it is not on a branch.
-    pub branch: Option<String>,
+    branch: Branch,
+    branch_read: Option<Task<()>>,
     /// The branch and worktree list. It reads the repository when it opens.
     pub picker: Entity<GitPicker>,
     /// Whether the list is open.
@@ -43,7 +50,8 @@ impl Git {
                 tab.load_branch(cx)
             });
         Self {
-            branch: None,
+            branch: Branch::Unknown,
+            branch_read: None,
             picker,
             picker_open: false,
             _picker_events: picker_events,
@@ -54,33 +62,45 @@ impl Git {
 impl EditorTab {
     /// Reads the repository's head for the status bar.
     pub fn load_branch(&mut self, cx: &mut Context<Self>) {
-        let connection = self.session.connection.clone();
-        let request = GitQueryRequest {
-            scope: project_scope(&self.session, &self.project),
-            query: GitQuery::Context,
-            expected_state: None,
-        };
-        net::run(
-            cx,
+        // Cancel the older read before it can update the label.
+        drop(self.git.branch_read.take());
+        let pending = net::spawn(cx, {
+            let client = ClientSession::new(
+                self.session.connection.clone(),
+                ResourceContext {
+                    runtime_id: self.session.runtime_id.clone(),
+                    // The context query does not use the principal label.
+                    principal_id: String::new(),
+                    project_directory_id: Some(self.project.clone()),
+                },
+            );
             async move {
-                connection
-                    .git_query(request)
+                let selection = GitSelection::new(None);
+                client
+                    .query_git(&selection, GitQuery::Context, None)
                     .await
-                    .map_err(|error| error.to_string())
-            },
-            |tab, result, cx| {
-                if let Ok(GitQueryResult::Context(context)) = result {
-                    tab.git.branch = branch_of(&context.head);
-                }
+                    .into_current(&client, &selection)
+            }
+        });
+        self.git.branch_read = Some(cx.spawn(async move |this, cx| {
+            let branch = match pending.await {
+                Ok(GitQueryResult::Context(context)) => Branch::Head(branch_of(&context.head)),
+                Ok(GitQueryResult::NoRepository { .. }) => Branch::NoRepository,
+                _ => Branch::Unknown,
+            };
+            this.update(cx, |tab, cx| {
+                tab.git.branch = branch;
                 cx.notify();
-            },
-        );
+            })
+            .ok();
+        }));
     }
 
     /// Opens or closes the list. Opening reads the branches and worktrees again.
     fn toggle_branch_picker(&mut self, cx: &mut Context<Self>) {
         self.git.picker_open = !self.git.picker_open;
         if self.git.picker_open {
+            self.load_branch(cx);
             self.git.picker.update(cx, |picker, cx| picker.load(cx));
         }
         cx.notify();
@@ -114,10 +134,11 @@ impl EditorTab {
         if let Some(language) = self.language_name() {
             bar = bar.child(language);
         }
-        bar.when(!self.problems().is_empty(), |bar| {
-            bar.child(self.problems_item(theme, cx))
+        let count = self.problem_count();
+        bar.when(count > 0, |bar| {
+            bar.child(self.problems_item(count, theme, cx))
         })
-        .when(!self.tree_open, |bar| {
+        .when(!self.tree_shown() && self.panel.controls_fit(), |bar| {
             bar.child(self.terminal_toggle(theme, cx))
         })
     }
@@ -143,11 +164,11 @@ impl EditorTab {
                 theme.secondary,
             ))
             .child("Terminal")
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 if this.panel.open && this.panel.tab == PanelTab::Terminal {
-                    this.toggle_panel(cx);
+                    this.toggle_panel(window, cx);
                 } else {
-                    this.show_panel(PanelTab::Terminal, cx);
+                    this.show_panel(PanelTab::Terminal, window, cx);
                 }
             }))
     }
@@ -185,10 +206,11 @@ impl EditorTab {
     /// The branch's name, which opens the branch and worktree list.
     fn branch_item(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let label = match &self.git.branch {
-            Some(branch) => branch.clone(),
-            None => "No branch".to_owned(),
+            Branch::Head(Some(branch)) => branch.clone(),
+            Branch::Head(None) | Branch::NoRepository => "No branch".to_owned(),
+            Branch::Unknown => "Branch".to_owned(),
         };
-        let mut item = div()
+        div()
             .id("editor-status-branch")
             .min_w_0()
             .h(px(26.))
@@ -209,20 +231,24 @@ impl EditorTab {
                 crate::icons::CHEVRON_DOWN,
                 px(11.),
                 theme.secondary,
-            ));
-        // Without a branch the folder is not a repository, so there is no list to open.
-        if self.git.branch.is_some() {
-            item = item
-                .cursor_pointer()
-                .hover(move |style| style.text_color(theme.text))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_branch_picker(cx)));
-        }
-        item.into_any_element()
+            ))
+            .when(
+                !matches!(self.git.branch, Branch::NoRepository) || self.git.picker_open,
+                |item| {
+                    item.cursor_pointer()
+                        .hover(move |style| style.text_color(theme.text))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.toggle_branch_picker(cx)
+                            }),
+                        )
+                },
+            )
+            .into_any_element()
     }
 
     /// The problem count, which opens the Problems tab.
-    fn problems_item(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let count = self.problems().len();
+    fn problems_item(&self, count: usize, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let label = match count {
             0 => "No problems".to_owned(),
             1 => "1 problem".to_owned(),
@@ -232,9 +258,9 @@ impl EditorTab {
             .id("editor-status-problems")
             .cursor_pointer()
             .hover(move |style| style.text_color(theme.text))
-            .on_click(
-                cx.listener(|this, _: &ClickEvent, _, cx| this.show_panel(PanelTab::Problems, cx)),
-            )
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.show_panel(PanelTab::Problems, window, cx)
+            }))
             .child(label)
             .into_any_element()
     }

@@ -1,30 +1,33 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:kanto/src/composer/composer_sheet.dart';
+import 'package:kanto/src/chat/chat_screen.dart';
+import 'package:kanto/src/chat/pending_sends.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/theme.dart';
 
 import 'support/fake_bridge.dart';
 
-/// A host button that opens the sheet and records each speed the sheet picks.
-Widget _host(FakeBridge bridge, List<String> picked) => Scaffold(
-  body: Builder(
-    builder: (context) => Center(
-      child: TextButton(
-        onPressed: () => showComposerSheet(
-          context,
-          bridge: bridge,
-          machineId: 'm1',
-          chatId: 3,
-          onAttached: (_) {},
-          speed: 'default',
-          onSpeed: picked.add,
-        ),
-        child: const Text('open sheet'),
+Future<void> _openComposer(WidgetTester tester, FakeBridge bridge) async {
+  tester.view.physicalSize = const Size(390, 844);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: kantoTheme(Brightness.light),
+      home: ChatScreen(
+        bridge: bridge,
+        machineId: 'm1',
+        chatId: 3,
+        title: 'Chat',
+        pendingSends: PendingSends(),
       ),
     ),
-  ),
-);
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('composer-sheet-button')));
+  await tester.pumpAndSettle();
+}
 
 /// A chat on a model with the given speed variants.
 FakeBridge _bridge(List<api.SpeedChoice> speeds) {
@@ -70,25 +73,15 @@ FakeBridge _bridge(List<api.SpeedChoice> speeds) {
 }
 
 void main() {
-  testWidgets('a model with speed variants shows a Speed row that picks one', (
+  testWidgets('the chat sends with the speed picked in the composer', (
     tester,
   ) async {
-    final picked = <String>[];
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: kantoTheme(Brightness.light),
-        home: _host(
-          _bridge(const [
-            api.SpeedChoice(key: 'default', label: 'Default'),
-            api.SpeedChoice(key: 'normal', label: 'Normal'),
-            api.SpeedChoice(key: 'fast', label: 'Fast'),
-          ]),
-          picked,
-        ),
-      ),
-    );
-    await tester.tap(find.text('open sheet'));
-    await tester.pumpAndSettle();
+    final bridge = _bridge(const [
+      api.SpeedChoice(key: 'default', label: 'Default'),
+      api.SpeedChoice(key: 'normal', label: 'Normal'),
+      api.SpeedChoice(key: 'fast', label: 'Fast'),
+    ]);
+    await _openComposer(tester, bridge);
 
     expect(find.text('Speed'), findsOneWidget);
     await tester.tap(find.text('Speed'));
@@ -97,23 +90,27 @@ void main() {
     await tester.tap(find.text('Fast'));
     await tester.pumpAndSettle();
 
-    expect(picked, ['fast']);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('composer-field')),
+      'Use the chosen speed',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('send-button')));
+    await tester.pump();
+    await tester.pump();
+    expect(bridge.sends.single.text, 'Use the chosen speed');
+    expect(bridge.sentSpeeds.single, 'fast');
   });
 
   testWidgets('a model with one speed variant has no Speed row', (
     tester,
   ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: kantoTheme(Brightness.light),
-        home: _host(
-          _bridge(const [api.SpeedChoice(key: 'default', label: 'Default')]),
-          <String>[],
-        ),
-      ),
+    await _openComposer(
+      tester,
+      _bridge(const [api.SpeedChoice(key: 'default', label: 'Default')]),
     );
-    await tester.tap(find.text('open sheet'));
-    await tester.pumpAndSettle();
 
     expect(find.text('Speed'), findsNothing);
   });

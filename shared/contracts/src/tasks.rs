@@ -87,6 +87,7 @@ pub struct TaskView {
     pub model_attempts_used: u32,
     pub tool_calls_used: u32,
     pub deadline: i64,
+    pub can_steer: bool,
     /// Persisted limit condition, distinct from a user-requested stop.
     pub limit_reason: Option<String>,
 }

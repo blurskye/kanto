@@ -18,10 +18,6 @@ extension DashboardColors on KantoColors {
   /// The phone shell's canvas, which the dashboard and its sheets sit on.
   Color get page => workspaceCanvas;
 
-  /// `--kanto-accent`: the link colour unless the person picked an accent.
-  Color get accent =>
-      link == KantoColors.dark.link ? const Color(0xff2f80ed) : link;
-
   /// `--border-default`: buttons and dashed outlines, a step above [border].
   Color get strongBorder => border == KantoColors.dark.border
       ? const Color(0xff484848)
@@ -39,7 +35,7 @@ Color kindColor(BuildContext context, api.RunHistoryKind kind) {
     api.RunHistoryKind.subagent =>
       dark ? const Color(0xff008300) : const Color(0xff1f8f45),
     api.RunHistoryKind.bot =>
-      dark ? const Color(0xffc98500) : const Color(0xffe09a00),
+      dark ? const Color(0xff8e6bd8) : const Color(0xff7a56c9),
     api.RunHistoryKind.workflow =>
       dark ? const Color(0xffd55181) : const Color(0xffd8578c),
   };
@@ -76,11 +72,22 @@ enum DashGlyph {
     '<circle cx="12" cy="12" r="10"/>'
     '<line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>',
   ),
+  shield(
+    '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
+  ),
+  globe(
+    '<circle cx="12" cy="12" r="10"/>'
+    '<path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+  ),
   chevron('<path d="m6 9 6 6 6-6"/>'),
   right('<path d="m9 18 6-6-6-6"/>'),
   left('<path d="m15 18-6-6 6-6"/>'),
   back('<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>'),
   square('<rect width="18" height="18" x="3" y="3" rx="2"/>'),
+  calendar(
+    '<path d="M8 2v4"/><path d="M16 2v4"/>'
+    '<rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/>',
+  ),
   key(
     '<path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/>'
     '<circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/>',
@@ -109,11 +116,24 @@ class Glyph extends StatelessWidget {
 }
 
 /// `.pd-btn`: drawn 32.4 tall with a 1 px border, laid out a whole touch
-/// target tall so the hit area is 44.
+/// target tall so the hit area is 44. [pill] is the phone Needs you row's
+/// button (`.need-buttons .sk-btn`): a raised pill, or filled in the text
+/// colour when [primary].
 class PdButton extends StatelessWidget {
-  const PdButton(this.label, {super.key, this.onPressed, this.semantics});
+  const PdButton(
+    this.label, {
+    super.key,
+    this.onPressed,
+    this.semantics,
+    this.primary = false,
+    this.pill = false,
+  });
 
   final String label;
+
+  /// The row's main action: the accent, or the text colour on a [pill].
+  final bool primary;
+  final bool pill;
 
   /// Null greys the button out.
   final VoidCallback? onPressed;
@@ -122,10 +142,17 @@ class PdButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final fill = pill
+        ? (primary ? colors.textPrimary : colors.raised)
+        : (primary ? colors.accent : null);
+    final ink = pill
+        ? (primary ? colors.canvas : colors.textPrimary)
+        : (primary ? Colors.white : colors.textPrimary);
     return Semantics(
       button: true,
       enabled: onPressed != null,
       label: semantics,
+      onTap: semantics == null ? null : onPressed,
       excludeSemantics: semantics != null,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -136,17 +163,22 @@ class PdButton extends StatelessWidget {
             child: Opacity(
               opacity: onPressed == null ? .5 : 1,
               child: Container(
-                height: 32.4,
-                padding: const EdgeInsets.symmetric(horizontal: 12.6),
+                height: pill ? 39.6 : 32.4,
+                padding: EdgeInsets.symmetric(horizontal: pill ? 16.2 : 12.6),
                 alignment: Alignment.center,
                 decoration: BoxDecoration(
-                  border: Border.all(color: colors.strongBorder),
-                  borderRadius: BorderRadius.circular(9),
+                  color: fill,
+                  border: pill
+                      ? null
+                      : Border.all(
+                          color: primary ? colors.accent : colors.strongBorder,
+                        ),
+                  borderRadius: BorderRadius.circular(pill ? 19.8 : 9),
                 ),
                 child: Text(
                   label,
                   maxLines: 1,
-                  style: pdText(colors.textPrimary),
+                  style: pdText(ink),
                 ),
               ),
             ),
@@ -155,6 +187,24 @@ class PdButton extends StatelessWidget {
       ),
     );
   }
+}
+
+/// `.pd-card`: a bordered group of rows on the page gutters.
+Widget pdCard(BuildContext context, List<Widget> children) {
+  final colors = KantoColors.of(context);
+  return Container(
+    margin: const EdgeInsets.symmetric(horizontal: gutter),
+    clipBehavior: Clip.antiAlias,
+    decoration: BoxDecoration(
+      color: colors.panel,
+      border: Border.all(color: colors.border),
+      borderRadius: BorderRadius.circular(10.8),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: children,
+    ),
+  );
 }
 
 /// `.pd-icon`: a 44 px square icon button.
@@ -185,6 +235,7 @@ class PdIconButton extends StatelessWidget {
       button: true,
       enabled: onPressed != null,
       label: label,
+      onTap: onPressed,
       excludeSemantics: true,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
@@ -290,24 +341,31 @@ class SheetHeading extends StatelessWidget {
   }
 }
 
-/// `.pd-sheet-option`: a full-width choice with an optional trailing icon.
+/// `.pd-sheet-option`: a full-width choice with an optional trailing icon or
+/// word. A [shown] row only tells something, so it never reads as off.
 class SheetOption extends StatelessWidget {
   const SheetOption({
     super.key,
     required this.label,
+    this.description = '',
     this.glyph,
     this.glyphSize = 14,
+    this.end,
+    this.shown = false,
     this.onPressed,
   });
   final String label;
+  final String description;
   final DashGlyph? glyph;
   final double glyphSize;
+  final String? end;
+  final bool shown;
   final VoidCallback? onPressed;
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     return Opacity(
-      opacity: onPressed == null ? .5 : 1,
+      opacity: onPressed == null && !shown ? .5 : 1,
       child: Material(
         type: MaterialType.transparency,
         child: InkWell(
@@ -322,8 +380,23 @@ class SheetOption extends StatelessWidget {
               child: Row(
                 children: [
                   Expanded(
-                    child: Text(label, style: pdText(colors.textPrimary)),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(label, style: pdText(colors.textPrimary)),
+                        if (description.isNotEmpty)
+                          Text(
+                            description,
+                            style: pdText(colors.textSecondary),
+                          ),
+                      ],
+                    ),
                   ),
+                  if (end case final end?) ...[
+                    const SizedBox(width: 10.8),
+                    Text(end, style: pdText(colors.textMuted, size: 11.7)),
+                  ],
                   if (glyph != null) ...[
                     const SizedBox(width: 10.8),
                     Glyph(glyph!, size: glyphSize, color: colors.textPrimary),

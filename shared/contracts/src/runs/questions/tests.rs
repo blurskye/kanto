@@ -52,9 +52,16 @@ fn questions_accept_custom_text_and_format_exactly_one_line_per_question() {
         .validate_answers(&[vec!["A".into(), "B".into()]])
         .is_err());
     input.questions[0].multi_select = true;
-    assert!(input
-        .validate_answers(&[vec!["A".into(), "B".into()]])
-        .is_ok());
+    for pair in [["A", "B"], ["A", "Custom"]] {
+        assert!(input
+            .validate_answers(&[pair.map(String::from).to_vec()])
+            .is_ok());
+    }
+    for pair in [["A", "A"], ["Custom", "Another"]] {
+        assert!(input
+            .validate_answers(&[pair.map(String::from).to_vec()])
+            .is_err());
+    }
 }
 #[test]
 fn comma_labels_preserve_answer_boundaries() {
@@ -76,9 +83,11 @@ fn comma_labels_preserve_answer_boundaries() {
 
 #[test]
 fn labels_are_bounded_and_unambiguous_before_publication() {
-    for label in ["x".repeat(16385), "雪".repeat(5462)] {
+    for character in ['x', '雪'] {
         let mut ask = input();
-        ask.questions[0].options[0].label = label;
+        ask.questions[0].options[0].label = character.to_string().repeat(160);
+        assert!(ask.validate_for_ask_user().is_ok());
+        ask.questions[0].options[0].label.push(character);
         assert!(ask.validate_for_ask_user().is_err());
     }
     let mut ask = input();

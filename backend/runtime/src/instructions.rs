@@ -3,8 +3,9 @@
 //! contributes its `AGENTS.md`, or its `CLAUDE.md` when it has no `AGENTS.md`.
 //! Run admission captures these instructions and the skills list once. Kanto
 //! supplies that shared context to provider adapters and passes it to workers.
+use crate::credentials::scrub::Scrubber;
 use crate::skills::files::{self, Entry, Root};
-use crate::skills::Locations;
+use crate::skills::{Locations, SkillFolder};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -21,13 +22,42 @@ pub struct ProjectContext {
     pub text: String,
     /// One line per instruction file, shown in the chat.
     pub files: Vec<String>,
-    /// `SKILL.md` paths of the skills in the prompt.
-    pub skill_files: Vec<String>,
+    /// Directory identities of the skills in the prompt. Older snapshots lack this field.
+    pub(crate) skill_folders: Option<Vec<SkillFolder>>,
 }
 
 impl ProjectContext {
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.files.is_empty() && self.skill_files.is_empty()
+    /// Only omit the default context; a completed scan with no skills must round-trip.
+    pub(crate) fn is_uncaptured_empty(&self) -> bool {
+        self.text.is_empty() && self.files.is_empty() && self.skill_folders.is_none()
+    }
+
+    pub(crate) fn skill_folders(&self) -> &[SkillFolder] {
+        self.skill_folders.as_deref().unwrap_or_default()
+    }
+
+    /// A nonempty pre-capture context cannot prove which skill folders the agent saw.
+    pub(crate) fn missing_skill_capture(&self) -> bool {
+        !self.text.is_empty() && self.skill_folders.is_none()
+    }
+
+    /// Recover only verifiable descriptors, without changing the saved snapshot.
+    pub(crate) async fn reopen_skills(&mut self) -> anyhow::Result<()> {
+        if let Some(folders) = self
+            .skill_folders
+            .as_mut()
+            .filter(|folders| !folders.is_empty())
+        {
+            let mut reopened = folders.clone();
+            *folders = tokio::task::spawn_blocking(move || {
+                for folder in &mut reopened {
+                    folder.reopen();
+                }
+                reopened
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -40,11 +70,22 @@ pub struct Loaded {
 }
 
 /// Instruction files and the skills list for one run. `limit` bounds the text.
-pub fn project_context(
+#[cfg(test)]
+fn project_context(
     locations: &Locations,
     work: Option<&Path>,
     disabled: &HashSet<String>,
     limit: usize,
+) -> ProjectContext {
+    project_context_scrubbed(locations, work, disabled, limit, &Scrubber::default())
+}
+
+pub(crate) fn project_context_scrubbed(
+    locations: &Locations,
+    work: Option<&Path>,
+    disabled: &HashSet<String>,
+    limit: usize,
+    scrub: &Scrubber,
 ) -> ProjectContext {
     // Below this there is no room for even the notes; the prompt stays as it is.
     if limit < 1024 {
@@ -52,30 +93,20 @@ pub fn project_context(
             files: vec![
                 "Instruction files and skills were left out: no room in the prompt.".into(),
             ],
+            skill_folders: Some(Vec::new()),
             ..ProjectContext::default()
         };
     }
-    let mut skills = crate::skills::active(locations, disabled);
-    let total = skills.len();
-    skills.truncate(crate::skills::MAX_LISTED);
     // The skills list takes at most half the room, so instruction files keep the rest.
-    let mut skill_text = crate::skills::prompt(&skills);
-    while skill_text.len() > limit / 2 && !skills.is_empty() {
-        skills.pop();
-        skill_text = crate::skills::prompt(&skills);
-    }
-    if skills.len() < total {
-        skill_text.push_str(&format!(
-            "\n({} more skills are not listed; they are in Settings.)",
-            total - skills.len()
-        ));
-    }
-    let loaded = load(locations, work, limit.saturating_sub(skill_text.len() + 2));
-    let mut text = [loaded.text, skill_text]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let (skill_text, skill_folders) = capture_skills(locations, disabled, limit / 2);
+    let skill_text = scrub.redact_output(&skill_text);
+    let loaded = load_scrubbed(
+        locations,
+        work,
+        limit.saturating_sub(skill_text.len() + 2),
+        scrub,
+    );
+    let mut text = join_prompt(&loaded.text, &skill_text);
     // Omission notes are not charged to the budget above, so the cut is final.
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
@@ -85,26 +116,58 @@ pub fn project_context(
     ProjectContext {
         text,
         files: loaded.files,
-        // The folders as found now; one swapped for a link later is not readable.
-        skill_files: skills
-            .iter()
-            .map(|skill| skill.file().display().to_string())
-            .collect(),
+        skill_folders: Some(skill_folders),
     }
 }
 
-/// `work` is the folder the agent works in; it must lie inside the project.
-pub fn load(locations: &Locations, work: Option<&Path>, limit: usize) -> Loaded {
-    let limit = limit.min(TOTAL_LIMIT);
-    let mut sources = Vec::new();
-    let mut skipped = Vec::new();
-    if let Some(file) = locations
-        .personal_instruction_files()
-        .into_iter()
-        .find(|file| files::read_configured(file, 0).is_some())
-    {
-        sources.push(Source::Personal(file));
+fn join_prompt(first: &str, second: &str) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second.to_owned(),
+        (_, true) => first.to_owned(),
+        (false, false) => format!("{first}\n\n{second}"),
     }
+}
+
+fn capture_skills(
+    locations: &Locations,
+    disabled: &HashSet<String>,
+    limit: usize,
+) -> (String, Vec<SkillFolder>) {
+    let (skills, total) = crate::skills::active(locations, disabled);
+    let (mut skills, mut folders): (Vec<_>, Vec<_>) = skills.into_iter().unzip();
+    let mut text = crate::skills::prompt(&skills);
+    while text.len() > limit && !skills.is_empty() {
+        skills.pop();
+        folders.pop();
+        text = crate::skills::prompt(&skills);
+    }
+    if skills.len() < total {
+        let note = format!(
+            "\n({} more skills are not listed; they are in Settings.)",
+            total - skills.len()
+        );
+        if text.len() + note.len() <= limit {
+            text.push_str(&note);
+        }
+    }
+    (text, folders)
+}
+
+/// `work` is the folder the agent works in; it must lie inside the project.
+#[cfg(test)]
+fn load(locations: &Locations, work: Option<&Path>, limit: usize) -> Loaded {
+    load_scrubbed(locations, work, limit, &Scrubber::default())
+}
+
+fn load_scrubbed(
+    locations: &Locations,
+    work: Option<&Path>,
+    limit: usize,
+    scrub: &Scrubber,
+) -> Loaded {
+    let limit = limit.min(TOTAL_LIMIT);
+    let mut sources = vec![Source::Personal(locations.data_dir.join("AGENTS.md"))];
+    let mut skipped = Vec::new();
     if let Some(root) = locations.project_root() {
         for dir in folders_down(&root, locations.project.as_deref(), work) {
             let mut chosen = None;
@@ -126,32 +189,36 @@ pub fn load(locations: &Locations, work: Option<&Path>, limit: usize) -> Loaded 
         }
     }
     let mut loaded = Loaded::default();
-    // The heading, path lines and notes count against the limit too.
-    let mut used = 160usize;
+    const HEADING: &str =
+        "Instruction files from this machine and project follow, most general first. Follow them.";
     for source in sources {
-        let path = source.path().display().to_string();
-        let reserve = 256 + path.len();
-        let available = FILE_LIMIT.min(limit.saturating_sub(used + reserve));
+        let path = scrub.redact_output(&source.path().display().to_string());
+        let heading = if loaded.text.is_empty() { HEADING } else { "" };
+        let remaining = limit.saturating_sub(loaded.text.len());
+        // Reserve the heading, path and longest possible cut note before reading.
+        let reserve = heading.len() + path.len() + source.recovery_note().len() + 128;
+        let available = FILE_LIMIT.min(remaining.saturating_sub(reserve));
+        let Some((text, shown, total)) = source.read(available, scrub) else {
+            continue;
+        };
+        if text.trim().is_empty() && shown >= total {
+            continue;
+        }
         if available == 0 {
             loaded
                 .files
                 .push(format!("{path} (Cut: no room left in the prompt)"));
-            loaded.text.push_str(&format!(
+            let note = format!(
                 "\n\n[Not loaded, no room left: {path}. {}]",
                 source.recovery_note()
-            ));
+            );
+            if heading.len() + note.len() <= remaining {
+                loaded.text.push_str(heading);
+                loaded.text.push_str(&note);
+            }
             continue;
         }
-        let Some((text, total)) = source.read(available) else {
-            continue;
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        let shown = text.len();
-        if loaded.text.is_empty() {
-            loaded.text.push_str("Instruction files from this machine and project follow, most general first. Follow them.");
-        }
+        loaded.text.push_str(heading);
         loaded.text.push_str(&format!("\n\n# {path}\n{text}"));
         if shown < total {
             let note = format!(
@@ -163,11 +230,12 @@ pub fn load(locations: &Locations, work: Option<&Path>, limit: usize) -> Loaded 
             loaded.text.push_str(&format!("\n[{note}]"));
             loaded.files.push(format!("{path} ({note})"));
         } else {
-            loaded.files.push(path.to_string());
+            loaded.files.push(path);
         }
-        used += shown + reserve;
     }
-    loaded.files.extend(skipped);
+    loaded
+        .files
+        .extend(skipped.iter().map(|path| scrub.redact_output(path)));
     loaded
 }
 
@@ -193,21 +261,47 @@ impl Source {
         }
     }
 
-    /// The start of the file, cut on a character boundary, and its full size.
-    fn read(&self, limit: usize) -> Option<(String, usize)> {
+    /// Bounded lossy text, the source bytes it covers, and the full source size.
+    fn read(&self, limit: usize, scrub: &Scrubber) -> Option<(String, u64, u64)> {
+        // A credential can start before the display bound and finish beyond it.
+        let read_limit = limit.saturating_add(scrub.lookahead()).saturating_add(3);
         let (bytes, total) = match self {
-            Source::Personal(file) => files::read_configured(file, limit)?,
-            Source::Project(dir, name) => dir.read_limited(name, limit)?,
+            Source::Personal(file) => files::read_configured(file, read_limit)?,
+            Source::Project(dir, name) => dir.read_limited(name, read_limit)?,
         };
-        let total = total as usize;
-        let mut text = String::from_utf8_lossy(&bytes).into_owned();
-        if bytes.len() < total {
-            // A cut inside a character leaves a replacement mark at the end.
-            while text.ends_with('\u{fffd}') {
-                text.pop();
+        let total = total.max(bytes.len() as u64);
+        if !scrub.is_empty() {
+            let mut stream = scrub.stream();
+            let clean = stream.push_bytes(&bytes, total <= bytes.len() as u64);
+            let clean = String::from_utf8_lossy(&clean);
+            let end = clean.floor_char_boundary(limit.min(clean.len()));
+            let shown = if end < clean.len() || total > bytes.len() as u64 {
+                (limit as u64).min(total.saturating_sub(1))
+            } else {
+                total
+            };
+            return Some((clean[..end].to_owned(), shown, total));
+        }
+        let mut text = String::with_capacity(bytes.len());
+        let mut shown = 0;
+        for chunk in bytes.utf8_chunks() {
+            let valid = chunk.valid();
+            let len = valid.floor_char_boundary((limit - text.len()).min(valid.len()));
+            text.push_str(&valid[..len]);
+            shown += len;
+            if len < valid.len() {
+                break;
+            }
+            let invalid = chunk.invalid();
+            if !invalid.is_empty() {
+                if limit - text.len() < char::REPLACEMENT_CHARACTER.len_utf8() {
+                    break;
+                }
+                text.push(char::REPLACEMENT_CHARACTER);
+                shown += invalid.len();
             }
         }
-        Some((text, total))
+        Some((text, shown as u64, total))
     }
 }
 
@@ -336,10 +430,35 @@ mod tests {
         );
         let none = HashSet::new();
         let full = project_context(&locations(&root), None, &none, 10);
-        assert!(full.text.is_empty() && full.skill_files.is_empty());
+        assert!(full.text.is_empty() && full.skill_folders().is_empty());
         assert_eq!(full.files.len(), 1);
         let room = project_context(&locations(&root), None, &none, 4096);
         assert!(room.text.contains("rules") && room.text.len() <= 4096);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_skill_descriptors_preserves_the_saved_capture() {
+        let root = std::env::temp_dir().join(format!("kanto-instr-{}", uuid::Uuid::new_v4()));
+        write(
+            root.join("data/skills/alpha/SKILL.md"),
+            "---\nname: alpha\ndescription: Alpha.\n---\n",
+        );
+        let captured = project_context(&locations(&root), None, &HashSet::new(), 4096);
+        let saved = serde_json::to_string(&captured).unwrap();
+        let mut restored: ProjectContext = serde_json::from_str(&saved).unwrap();
+        assert!(!restored.missing_skill_capture());
+        restored.reopen_skills().await.unwrap();
+        assert_eq!(restored, captured);
+        assert_eq!(serde_json::to_string(&restored).unwrap(), saved);
+
+        let old: ProjectContext = serde_json::from_value(serde_json::json!({
+            "text": captured.text,
+            "files": [],
+        }))
+        .unwrap();
+        assert!(old.missing_skill_capture());
+        assert!(old.skill_folders().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -355,7 +474,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::os::unix::fs::symlink(root.join("outside/note.md"), folder.join("SKILL.md")).unwrap();
         let context = project_context(&locations(&root), None, &HashSet::new(), 64 * 1024);
-        assert!(context.skill_files.is_empty());
+        assert!(context.skill_folders().is_empty());
         assert!(!context.text.contains("linked"));
         std::fs::remove_dir_all(root).unwrap();
     }

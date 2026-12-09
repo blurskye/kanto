@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import '../bridge.dart';
 import '../color_tokens.dart';
 import '../rust/api.dart' as api;
-import '../settings/agent_avatar.dart';
+import '../sidebar/sidebar_parts.dart' show RunningSpinner, WorkEnd, WorkMark;
 
 class SubagentBar extends StatefulWidget {
   const SubagentBar({
@@ -35,10 +35,8 @@ class SubagentBar extends StatefulWidget {
 class _SubagentBarState extends State<SubagentBar> {
   final _anchor = GlobalKey();
   api.PhoneSubagentBar? _bar;
-  Map<String, String> _pictures = const {};
   StreamSubscription<api.MachineUpdate>? _updates;
   int _read = 0;
-  bool _picturesRequested = false;
   bool _open = false;
 
   @override
@@ -66,14 +64,6 @@ class _SubagentBarState extends State<SubagentBar> {
       );
       if (!mounted || read != _read) return;
       setState(() => _bar = bar);
-      if (bar.agents.isEmpty || _picturesRequested) return;
-      _picturesRequested = true;
-      final profiles = await widget.bridge.agentRows(widget.machineId);
-      if (mounted) {
-        setState(() => _pictures = {
-          for (final profile in profiles) profile.name: profile.icon,
-        });
-      }
     } catch (_) {
       // Keep the current bar until the next push.
     }
@@ -85,11 +75,10 @@ class _SubagentBarState extends State<SubagentBar> {
     super.dispose();
   }
 
-  Widget _face(api.PhoneBarAgent agent) => AgentFace(
-    name: agent.name,
-    picture: _pictures[agent.name] ?? '',
-    size: 20,
-    done: !agent.live,
+  /// Agents are names only: a row leads with how its work is going.
+  Widget _mark(api.PhoneBarAgent agent) => SizedBox(
+    width: 20,
+    child: Center(child: WorkMark(end: agent.live ? null : WorkEnd.done)),
   );
 
   Future<void> _switch(List<api.PhoneBarAgent> agents) async {
@@ -176,7 +165,7 @@ class _SubagentBarState extends State<SubagentBar> {
             if (agent == null)
               const SizedBox(width: 20, child: Icon(Icons.chat_bubble_outline, size: 14))
             else
-              _face(agent),
+              _mark(agent),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -232,12 +221,8 @@ class _SubagentBarState extends State<SubagentBar> {
                     mainAxisSize: MainAxisSize.min,
                     spacing: 7,
                     children: [
-                      if (agents.isNotEmpty)
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          spacing: 3,
-                          children: [for (final agent in agents.take(3)) _face(agent)],
-                        ),
+                      if (agents.any((agent) => agent.live))
+                        const RunningSpinner(),
                       Flexible(
                         child: Text(
                           label,

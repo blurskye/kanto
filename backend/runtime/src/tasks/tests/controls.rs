@@ -15,16 +15,12 @@ async fn steering_receipts_are_ordered_idempotent_and_applied_only_at_boundaries
         operation_id: "first".into(),
         message: "Verify the boundary, not just the status.".into(),
     };
-    let receipt = steering::submit(&db, &principal, &steer).await.unwrap();
+    let receipt = steering::submit(&db.caller, &steer).await.unwrap();
     assert_eq!(receipt.sequence, 1);
     assert_eq!(receipt.applied_message_id, None);
-    assert_eq!(
-        steering::submit(&db, &principal, &steer).await.unwrap(),
-        receipt
-    );
+    assert_eq!(steering::submit(&db.caller, &steer).await.unwrap(), receipt);
     assert!(steering::submit(
-        &db,
-        &principal,
+        &db.caller,
         &SteerTask {
             message: "different".into(),
             ..steer.clone()
@@ -32,16 +28,14 @@ async fn steering_receipts_are_ordered_idempotent_and_applied_only_at_boundaries
     )
     .await
     .is_err());
-    assert!(steering::submit(&db, db.other.principal(), &steer)
-        .await
-        .is_err());
+    assert!(steering::submit(&db.other, &steer).await.is_err());
     let second = SteerTask {
         operation_id: "second".into(),
         message: "Retain the evidence.".into(),
         ..steer.clone()
     };
     assert_eq!(
-        steering::submit(&db, &principal, &second)
+        steering::submit(&db.caller, &second)
             .await
             .unwrap()
             .sequence,
@@ -91,8 +85,7 @@ async fn steering_receipts_are_ordered_idempotent_and_applied_only_at_boundaries
                 .unwrap();
         }
         assert!(steering::submit(
-            &db,
-            &principal,
+            &db.caller,
             &SteerTask {
                 operation_id: "too-late".into(),
                 ..second.clone()
@@ -102,12 +95,47 @@ async fn steering_receipts_are_ordered_idempotent_and_applied_only_at_boundaries
         .is_err());
     }
     assert!(
-        steering::submit(&db, &principal, &steer)
+        steering::submit(&db.caller, &steer)
             .await
             .unwrap()
             .applied_message_id
             .is_some(),
         "A lost acknowledgement still reconciles after sealing"
+    );
+}
+
+#[tokio::test]
+async fn revoked_session_cannot_steer_a_task_owned_by_the_same_user() {
+    use crate::identity::caller::AuthenticatedCaller;
+
+    let db = database().await;
+    let principal = db.caller.principal();
+    let input = input("revoked-steering");
+    let task = admit(&db, principal, &input, prepared(&input))
+        .await
+        .unwrap();
+    let identity = db.resources.store.identity();
+    let session = identity
+        .issue_session("owner", crate::storage::unix_timestamp().unwrap() as i64)
+        .await
+        .unwrap();
+    let caller = AuthenticatedCaller::from_session(db.resources.clone(), session.token.clone())
+        .await
+        .unwrap();
+    identity.revoke_session(&session.token).await.unwrap();
+    let steer = SteerTask {
+        task_id: task.task_id,
+        operation_id: "revoked-steering-message".into(),
+        message: "Do not queue this message.".into(),
+    };
+    assert!(steering::submit(&caller, &steer).await.is_err());
+    assert!(steering::list(&db, principal, task.task_id, 0)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        steering::submit(&db.caller, &steer).await.unwrap().sequence,
+        1
     );
 }
 
@@ -228,6 +256,7 @@ async fn chat_steering_reaches_a_running_worker_in_its_own_chat() {
     lifecycle::mark_running(&db, "main").await.unwrap();
     lifecycle::mark_running(&db, "child").await.unwrap();
     let input = SteerChat {
+        run_id: "child".into(),
         text: "Compare both sources".into(),
         attachments: vec![],
         client_id: "send-now".into(),
@@ -261,7 +290,7 @@ async fn chat_steering_applies_once_at_the_next_boundary() {
     lifecycle::mark_running(&db, run).await.unwrap();
     let root = &db.resources.data_dir;
     let blobs = &db.resources.handles.blobs;
-    let file = crate::attachments::service::upload(
+    let file = crate::attachments::tests::upload(
         &db,
         root,
         blobs,
@@ -273,16 +302,23 @@ async fn chat_steering_applies_once_at_the_next_boundary() {
             content_type: "text/plain".into(),
             data_base64: "bm90ZXM=".into(),
         },
-        None,
     )
     .await
     .unwrap()
     .file;
     let input = SteerChat {
+        run_id: run.into(),
         text: "Read my notes".into(),
         attachments: vec![file.id.clone()],
         client_id: "send-now".into(),
     };
+    let wrong_run = SteerChat {
+        run_id: "previous-run".into(),
+        ..input.clone()
+    };
+    assert!(!steering::submit_chat(&db.caller, chat, &wrong_run)
+        .await
+        .unwrap());
     for _ in 0..2 {
         assert!(steering::submit_chat(&db.caller, chat, &input)
             .await

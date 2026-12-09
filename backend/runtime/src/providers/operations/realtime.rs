@@ -5,7 +5,49 @@ pub(crate) mod transcription;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::providers::wire::*;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashSet, io, sync::Arc};
+
+const MAX_FRAME_BYTES: usize = 15 * 1024 * 1024;
+const AUDIO_FRAME_BUDGET: usize = MAX_FRAME_BYTES - 1024 * 1024;
+// Mono PCM16 at 24 kHz expands to 64 base64 bytes per millisecond.
+const BASE64_BYTES_PER_MS: usize = 64;
+pub(crate) const MAX_CAPTURE_SECONDS: u16 =
+    (AUDIO_FRAME_BUDGET / (1000 * BASE64_BYTES_PER_MS)) as u16;
+
+pub(crate) fn require_audio_frame_budget(
+    durations_ms: impl IntoIterator<Item = i64>,
+) -> anyhow::Result<()> {
+    let mut bytes = 0usize;
+    for duration_ms in durations_ms {
+        // Durations round down. Allow for the remainder of the millisecond;
+        // the separate 1 MiB reserve covers text, schemas and JSON framing.
+        let clip = usize::try_from(duration_ms)?
+            .saturating_add(1)
+            .saturating_mul(BASE64_BYTES_PER_MS);
+        bytes = bytes.saturating_add(clip);
+        anyhow::ensure!(
+            bytes <= AUDIO_FRAME_BUDGET,
+            "These recordings are too large to send together. Try a shorter recording."
+        );
+    }
+    Ok(())
+}
+
+/// Safe local refusal raised before a Realtime frame is constructed or sent.
+#[derive(Debug)]
+pub(crate) struct MissingRecording;
+impl std::fmt::Display for MissingRecording {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The recording was lost before the reply. Please record your message again.")
+    }
+}
+impl std::error::Error for MissingRecording {}
+
+fn last_answer(messages: &[ChatMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.role == ChatRole::Assistant && message.tool_calls.is_empty())
+}
 
 pub(crate) fn supported(model: &str) -> bool {
     matches!(model, "gpt-realtime" | "gpt-realtime-2025-08-28")
@@ -41,26 +83,68 @@ pub(crate) fn configuration(
     }}))
 }
 
-/// Conservative byte upper bound for text/schema tokens. Audio contributes
-/// 50 tokens/second plus framing. Refuse rather than trim any tool or message.
 pub(crate) fn response(
     request: &ChatRequest,
     audio_output: bool,
-    mut audio: impl FnMut(&str, u32) -> anyhow::Result<Option<Arc<[u8]>>>,
+    audio: impl FnMut(&str, u32) -> anyhow::Result<Option<Arc<[u8]>>>,
 ) -> anyhow::Result<Value> {
+    let (mut frame, audio) = prepare_response(request, audio_output, audio)?;
+    for clip in audio {
+        frame["response"]["input"][clip.message]["content"][clip.part]["audio"] =
+            STANDARD.encode(&clip.pcm).into();
+    }
+    Ok(frame)
+}
+
+pub(crate) fn check_response(
+    request: &ChatRequest,
+    audio_output: bool,
+    audio: impl FnMut(&str, u32) -> anyhow::Result<Option<Arc<[u8]>>>,
+) -> anyhow::Result<()> {
+    prepare_response(request, audio_output, audio)?;
+    Ok(())
+}
+
+struct Recording {
+    message: usize,
+    part: usize,
+    pcm: Arc<[u8]>,
+}
+
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Conservative byte upper bound for text/schema tokens. Audio contributes
+/// 50 tokens/second plus framing. Refuse rather than trim any tool or message.
+fn prepare_response(
+    request: &ChatRequest,
+    audio_output: bool,
+    mut audio: impl FnMut(&str, u32) -> anyhow::Result<Option<Arc<[u8]>>>,
+) -> anyhow::Result<(Value, Vec<Recording>)> {
     anyhow::ensure!(
         request.provider_id == "openai" && supported(&request.model_id),
         "Calls need a supported OpenAI voice model and an API-key account."
     );
-    let mut settings = request.model_settings.clone();
-    settings.max_output_tokens = None;
-    anyhow::ensure!(
-        settings == Default::default(),
-        "Calls don't support your saved response settings. Clear them before starting a call."
-    );
     let mut instructions = String::new();
     let mut input = Vec::new();
     let mut upper: usize = 0;
+    let last_answer = last_answer(&request.messages);
+    let last_assistant = request
+        .messages
+        .iter()
+        .rposition(|message| message.role == ChatRole::Assistant);
+    let mut recordings = Vec::new();
+    let mut audio_bytes: usize = 0;
     for (index, message) in request.messages.iter().enumerate() {
         anyhow::ensure!(
             message.native.is_none(),
@@ -78,10 +162,7 @@ pub(crate) fn response(
         }
         let assistant = message.role == ChatRole::Assistant;
         let mut content = Vec::new();
-        if !message.content.is_empty() {
-            content.push(json!({"type":if assistant {"output_text"} else {"input_text"},"text":message.content}));
-            upper = upper.saturating_add(message.content.len());
-        }
+        let mut has_audio = false;
         for part in &message.content_parts {
             match part {
                 ChatContentPart::Text { text } => {
@@ -93,21 +174,36 @@ pub(crate) fn response(
                     turn,
                     duration_ms,
                 } if request.realtime_call.as_deref() == Some(call_id.as_str()) => {
-                    if let Some(pcm) = audio(call_id, *turn)? {
+                    let pcm = if last_answer.is_some_and(|answer| index < answer) {
+                        None
+                    } else {
+                        audio(call_id, *turn)?
+                    };
+                    if let Some(pcm) = pcm {
                         anyhow::ensure!(
                             !assistant && !pcm.is_empty() && pcm.len() % 2 == 0,
                             "This chat contains an unreadable voice recording."
                         );
                         upper = upper.saturating_add((*duration_ms as usize).div_ceil(20) + 32);
-                        content.push(json!({"type":"input_audio","audio":STANDARD.encode(&pcm)}));
+                        audio_bytes =
+                            audio_bytes.saturating_add(pcm.len().div_ceil(3).saturating_mul(4));
+                        anyhow::ensure!(
+                            audio_bytes <= MAX_FRAME_BYTES,
+                            "This call's request is too large to send. Try a shorter chat."
+                        );
+                        // Reserve a JSON string slot without allocating the encoded PCM.
+                        recordings.push(Recording {
+                            message: input.len(),
+                            part: content.len(),
+                            pcm,
+                        });
+                        has_audio = true;
+                        content.push(json!({"type":"input_audio","audio":""}));
                     } else if !message.content.is_empty()
                         && !message.content.contains("not transcribed")
                     {
                         // The transcript is already included as text above.
-                    } else if request.messages[index + 1..]
-                        .iter()
-                        .any(|later| later.role == ChatRole::Assistant)
-                    {
+                    } else if last_assistant.is_some_and(|answer| index < answer) {
                         let text = format!(
                             "Voice message ({} ms); audio expired after the call.",
                             duration_ms
@@ -115,14 +211,11 @@ pub(crate) fn response(
                         upper = upper.saturating_add(text.len());
                         content.push(json!({"type":"input_text","text":text}));
                     } else {
-                        anyhow::bail!(
-                            "The recording was lost before the reply. Please record your message again."
-                        );
+                        return Err(MissingRecording.into());
                     }
                 }
                 ChatContentPart::VoiceInput { duration_ms, .. } => {
-                    if !message.content.is_empty() && !message.content.contains("not transcribed") {
-                        // The retained transcript was already appended above.
+                    if !message.content.is_empty() {
                         continue;
                     }
                     let text = format!(
@@ -139,6 +232,10 @@ pub(crate) fn response(
                 }
             }
         }
+        if !has_audio && !message.content.is_empty() {
+            content.insert(0, json!({"type":if assistant {"output_text"} else {"input_text"},"text":message.content}));
+            upper = upper.saturating_add(message.content.len());
+        }
         if !content.is_empty() {
             input.push(json!({"type":"message","role":if assistant {"assistant"} else if message.role==ChatRole::SystemUpdate {"system"} else {"user"},"content":content}));
             upper = upper.saturating_add(32);
@@ -154,11 +251,7 @@ pub(crate) fn response(
     );
     let tools: Vec<_> = request.tools.iter().map(|t|json!({"type":"function","name":t.name,"description":t.description,"parameters":t.parameters})).collect();
     upper = upper.saturating_add(instructions.len() + serde_json::to_vec(&tools)?.len() + 256);
-    let output = request.model_settings.max_output_tokens.unwrap_or(4096);
-    anyhow::ensure!(
-        (1..=4096).contains(&output),
-        "Calls support replies of up to 4096 tokens. Lower the response limit before calling."
-    );
+    let output = request.operation_output_budget.unwrap_or(4096).min(4096);
     anyhow::ensure!(upper<=28672 && upper.saturating_add(output as usize)<=32768, "This chat is too long for a call. Start a new chat; nothing has been removed from this one.");
     let choice = match &request.tool_choice {
         ToolChoice::Auto => json!("auto"),
@@ -167,11 +260,14 @@ pub(crate) fn response(
     };
     let frame = json!({"type":"response.create","response":{"conversation":"none","input":input,"instructions":instructions,
         "tools":tools,"tool_choice":choice,"output_modalities":[if audio_output {"audio"} else {"text"}],"max_output_tokens":output}});
+    // Base64 uses no JSON escapes, so these lengths exactly fill the empty slots.
+    let mut size = ByteCount(audio_bytes);
+    serde_json::to_writer(&mut size, &frame)?;
     anyhow::ensure!(
-        serde_json::to_vec(&frame)?.len() <= 15 * 1024 * 1024,
+        size.0 <= MAX_FRAME_BYTES,
         "This call's request is too large to send. Try a shorter chat."
     );
-    Ok(frame)
+    Ok((frame, recordings))
 }
 
 pub(crate) enum Event {
@@ -255,6 +351,7 @@ pub(crate) fn decode(bytes: &[u8], model: &str) -> anyhow::Result<Event> {
             );
             let mut calls = Vec::new();
             if state == "completed" {
+                let mut ids = HashSet::new();
                 for item in r["output"]
                     .as_array()
                     .ok_or_else(|| anyhow::anyhow!("The voice provider returned an empty reply."))?
@@ -265,16 +362,25 @@ pub(crate) fn decode(bytes: &[u8], model: &str) -> anyhow::Result<Event> {
                             "The voice provider returned an unfinished tool call."
                         );
                         let field = |key: &str| {
-                            item[key].as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "The voice provider returned an unreadable tool call."
-                                )
-                            })
+                            item[key]
+                                .as_str()
+                                .filter(|v| !v.trim().is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "The voice provider returned an unreadable tool call."
+                                    )
+                                })
                         };
+                        let id = field("call_id")?;
+                        let arguments: Value = serde_json::from_str(field("arguments")?)?;
+                        anyhow::ensure!(
+                            ids.insert(id) && arguments.is_object(),
+                            "The voice provider returned an unreadable tool call."
+                        );
                         calls.push(ToolCall {
-                            id: field("call_id")?.into(),
+                            id: id.into(),
                             name: field("name")?.into(),
-                            arguments: serde_json::from_str(field("arguments")?)?,
+                            arguments,
                         });
                     }
                 }
@@ -298,11 +404,18 @@ pub(crate) fn decode(bytes: &[u8], model: &str) -> anyhow::Result<Event> {
             }
         }
         "input_audio_buffer.committed" => Event::Committed(string("item_id")?),
-        "conversation.item.input_audio_transcription.completed" => Event::Transcript {
-            item: string("item_id")?,
-            text: string("transcript")?,
-            usage: v["usage"].clone(),
-        },
+        "conversation.item.input_audio_transcription.completed" => {
+            let text = string("transcript")?;
+            anyhow::ensure!(
+                text.len() <= MAX_TRANSCRIPT_BYTES,
+                "Input transcript exceeds bound."
+            );
+            Event::Transcript {
+                item: string("item_id")?,
+                text,
+                usage: transcription_usage(&v["usage"])?,
+            }
+        }
         "conversation.item.input_audio_transcription.failed" => {
             anyhow::bail!("Couldn't transcribe your recording. Please try again; the model hasn't been changed.")
         }
@@ -311,6 +424,32 @@ pub(crate) fn decode(bytes: &[u8], model: &str) -> anyhow::Result<Event> {
         }
         _ => Event::Other,
     })
+}
+
+pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024;
+
+fn transcription_usage(usage: &Value) -> anyhow::Result<Value> {
+    match usage["type"].as_str() {
+        Some("tokens") => {
+            let mut measured = json!({"type":"tokens"});
+            for key in ["input_tokens", "output_tokens", "total_tokens"] {
+                let count = usage[key]
+                    .as_u64()
+                    .filter(crate::providers::usage_reporting::valid_token_count)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid transcription token usage."))?;
+                measured[key] = json!(count);
+            }
+            Ok(measured)
+        }
+        Some("duration") => {
+            let seconds = usage["seconds"]
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| anyhow::anyhow!("Invalid transcription duration."))?;
+            Ok(json!({"type":"duration","seconds":seconds}))
+        }
+        _ => anyhow::bail!("Transcription usage shape is unavailable."),
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +467,13 @@ mod tests {
         assert!(
             matches!(decode(&serde_json::to_vec(&done).unwrap(),"gpt-realtime").unwrap(),Event::Finished{calls,..} if calls.len()==1 && calls[0].name=="execute")
         );
+        let output = done["response"]["output"].as_array_mut().unwrap();
+        let duplicate = output[0].clone();
+        output.push(duplicate);
+        assert!(decode(&serde_json::to_vec(&done).unwrap(), "gpt-realtime").is_err());
+        done["response"]["output"].as_array_mut().unwrap().pop();
+        done["response"]["output"][0]["arguments"] = json!("42");
+        assert!(decode(&serde_json::to_vec(&done).unwrap(), "gpt-realtime").is_err());
     }
     #[test]
     fn native_tool_history_and_response_overrides_are_complete() {
@@ -340,7 +486,7 @@ mod tests {
         let mut tool = ChatMessage::text(ChatRole::Tool, "value");
         tool.tool_call_id = Some("c".into());
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_text_only: false,
             realtime_call: Some("call".into()),
@@ -408,15 +554,14 @@ mod tests {
 
     #[test]
     fn expired_voice_reuses_transcript_or_answered_history_but_never_replays_unanswered_input() {
-        let mut voice =
-            ChatMessage::text(ChatRole::User, "Voice message (0.1 s) · not transcribed");
+        let mut voice = ChatMessage::text(ChatRole::User, "");
         voice.content_parts.push(ChatContentPart::VoiceInput {
             call_id: "call".into(),
             turn: 1,
             duration_ms: 100,
         });
         let mut request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_text_only: true,
             realtime_call: Some("call".into()),
@@ -439,9 +584,16 @@ mod tests {
         let frame = response(&request, false, |_, _| Ok(Some(Arc::from(vec![0u8; 4800])))).unwrap();
         assert_eq!(frame["response"]["output_modalities"], json!(["text"]));
         assert_eq!(
+            frame["response"]["input"][0]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
             STANDARD
                 .decode(
-                    frame["response"]["input"][0]["content"][1]["audio"]
+                    frame["response"]["input"][0]["content"][0]["audio"]
                         .as_str()
                         .unwrap()
                 )
@@ -451,17 +603,29 @@ mod tests {
         request
             .messages
             .push(ChatMessage::text(ChatRole::Assistant, "Answered"));
-        let frame = response(&request, false, |_, _| Ok(None)).unwrap();
+        let frame = response(&request, false, |_, _| panic!("answered audio requested")).unwrap();
         assert_eq!(
-            frame["response"]["input"][0]["content"][1]["text"],
+            frame["response"]["input"][0]["content"][0]["text"],
             "Voice message (100 ms); audio expired after the call."
         );
         request.messages.pop();
-        request.messages[0].content = "Retained transcript".into();
+        request.messages[0].content = "I said not transcribed".into();
+        let with_audio =
+            response(&request, false, |_, _| Ok(Some(Arc::from(vec![0u8; 4800])))).unwrap();
+        let parts = with_audio["response"]["input"][0]["content"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], "input_audio");
+        assert!(response(&request, false, |_, _| Ok(None))
+            .unwrap_err()
+            .to_string()
+            .contains("The recording was lost before the reply"));
+        request.messages[0].content = "A usable transcript".into();
         let frame = response(&request, false, |_, _| Ok(None)).unwrap();
         assert_eq!(
             frame["response"]["input"][0]["content"],
-            json!([{"type":"input_text","text":"Retained transcript"}])
+            json!([{"type":"input_text","text":"A usable transcript"}])
         );
         request.realtime_call = Some("another-call".into());
         // This fits the context bound once, but not twice.

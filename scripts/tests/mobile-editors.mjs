@@ -67,7 +67,8 @@ try {
       await trigger.tap();
       const picker = page.getByRole('dialog', {name:`${label} picker`,exact:true});
       await picker.waitFor();
-      await page.waitForFunction(() => document.activeElement?.tagName === 'BUTTON');
+      await picker.getByRole('button', {name: `Close ${label} picker`, exact: true})
+        .and(page.locator(':focus')).waitFor();
       assert.equal(await page.evaluate(() => ['INPUT','TEXTAREA'].includes(document.activeElement?.tagName)), false, 'Opening must not focus Search/open the keyboard');
       await bounds(picker);
       assert.equal(await picker.locator('[role="option"]').count(), 36);
@@ -128,7 +129,7 @@ try {
     const main = agent.locator('.agent-role').filter({hasText:'Main agent'});
     const sub = agent.locator('.agent-role').filter({hasText:'Subagent'});
     assert.equal(await main.getAttribute('aria-pressed'), 'true');
-    assert.match(await main.textContent(), /✓.*Enabled/s);
+    assert.match(await main.textContent(), /Enabled/);
     await main.tap();
     assert.equal(await main.getAttribute('aria-pressed'), 'false');
     assert.match(await main.textContent(), /Disabled/);

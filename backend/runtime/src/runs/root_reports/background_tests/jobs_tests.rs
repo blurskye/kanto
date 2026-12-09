@@ -179,7 +179,7 @@ impl Harness {
     pub(super) async fn job(&self) -> kanto_contracts::tools::project::BackgroundJob {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
-            if let Some(job) = queries::list(self.database(), 1, "owner")
+            if let Some(job) = queries::list(self.database(), 1, "owner", None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -330,15 +330,6 @@ async fn background_jobs_output_waits_returns_only_new_bytes_and_stop_kills_the_
     assert_eq!(final_read["output"], "");
     assert_eq!(final_read["status"], "stopped");
     assert_eq!(final_read["job_id"], stopped["job_id"]);
-    assert!(queries::has_owned(harness.database(), 1, "owner")
-        .await
-        .unwrap());
-    assert!(!queries::has_owned(harness.database(), 1, "other")
-        .await
-        .unwrap());
-    assert!(!queries::has_owned(harness.database(), 2, "owner")
-        .await
-        .unwrap());
     let pid = std::fs::read_to_string(harness.fixture.root.join("commands/child.pid")).unwrap();
     let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
     assert!(
@@ -413,7 +404,10 @@ async fn background_jobs_limit_eight_survive_run_stop_and_revocation_stops_them(
     )
     .await
     .unwrap();
-    for job in queries::list(harness.database(), 1, "owner").await.unwrap() {
+    for job in queries::list(harness.database(), 1, "owner", None)
+        .await
+        .unwrap()
+    {
         assert_eq!(harness.job_ended(&job.id).await.status, "stopped");
     }
     assert_eq!(harness.count("select count(*) from root_reports where job_id is not null and consumed_message_id is null").await, 8);
@@ -459,8 +453,11 @@ async fn background_jobs_shutdown_and_startup_recovery_queue_interruption_withou
         .execute(harness.database().sqlite_pool().unwrap())
         .await
         .unwrap();
-    jobs::recover(harness.database()).await.unwrap();
-    jobs::recover(harness.database()).await.unwrap();
+    for _ in 0..2 {
+        jobs::recover(harness.database(), &harness.resources.data_dir)
+            .await
+            .unwrap();
+    }
     assert_eq!(
         queries::get(harness.database(), 1, &job.id)
             .await

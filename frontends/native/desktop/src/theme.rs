@@ -2,14 +2,16 @@
 //! native window matches it in light and dark mode; sizes are the same tokens' values.
 
 use crate::settings::prefs::{self, Palette, ThemeChoice};
-use gpui::{rgb, FontFeatures, Hsla, Pixels, Rgba, TextSystem, WindowAppearance};
+use gpui::{
+    hsla, point, rgb, BoxShadow, FontFeatures, Hsla, Pixels, Rgba, TextSystem, WindowAppearance,
+};
 use std::{borrow::Cow, collections::HashMap, sync::Arc, sync::OnceLock};
 
 const DESKTOP_DARK: &str =
     include_str!("../../../graphical/shared/src/features/appearance/desktop-dark.css");
 const DESKTOP_LIGHT: &str =
     include_str!("../../../graphical/shared/src/features/appearance/desktop-light.css");
-/// The app-wide palette the desktop tokens build on: accent, danger and syntax colours.
+/// The app-wide palette the desktop tokens build on: accent, danger, success and warning.
 const KANTO_DARK: &str = include_str!("../../../graphical/shared/src/features/appearance/dark.css");
 const KANTO_LIGHT: &str =
     include_str!("../../../graphical/shared/src/features/appearance/light.css");
@@ -77,6 +79,9 @@ pub struct Theme {
     /// Hairlines, and the stronger line around cards and fields.
     pub line: Hsla,
     pub line_strong: Hsla,
+    /// The inset panel's edge, which the active tab shares: the web's `--panel-edge`, 13% text
+    /// over the panel.
+    pub panel_edge: Hsla,
     /// Text, three levels.
     pub text: Hsla,
     pub secondary: Hsla,
@@ -86,19 +91,8 @@ pub struct Theme {
     /// The web's `--green` and `--orange`: meters that fill up, settled calls, script strings.
     pub success: Hsla,
     pub warning: Hsla,
-    /// The mock's `--purple`: script keywords.
+    /// The mock's `--purple`: script and editor keywords.
     pub purple: Hsla,
-    /// Editor syntax colours, one per kind of token the editor colours.
-    pub syntax_keyword: Hsla,
-    pub syntax_string: Hsla,
-    pub syntax_escape: Hsla,
-    pub syntax_number: Hsla,
-    pub syntax_constant: Hsla,
-    pub syntax_type: Hsla,
-    pub syntax_function: Hsla,
-    pub syntax_macro: Hsla,
-    pub syntax_comment: Hsla,
-    pub syntax_variable: Hsla,
     /// Monochrome primary buttons: the fill and the label on it.
     pub primary: Hsla,
     pub on_primary: Hsla,
@@ -106,10 +100,8 @@ pub struct Theme {
     pub code: Hsla,
     /// The account avatar's fill, the web's switch colour.
     pub avatar: Hsla,
-    /// The sidebar switcher's filled track and its raised tab (`--segment-track`,
-    /// `--segment-active`).
-    pub segment_track: Hsla,
-    pub segment_active: Hsla,
+    /// The sidebar's current row, its tab card and its footer page (`--row-card`).
+    pub row_card: Hsla,
     /// Interface and code font families.
     pub sans: &'static str,
     pub mono: &'static str,
@@ -144,9 +136,6 @@ impl Theme {
             },
             dark,
         );
-        if let Some(accent) = choice.accent {
-            theme.accent = rgb(accent).into();
-        }
         theme.code_size = f32::from(choice.code_size);
         theme.motion = !prefs::reduces_motion();
         theme
@@ -182,24 +171,39 @@ impl Theme {
             *target = oklch(level, chroma, hue);
         }
         self.accent = rgb(palette.accent(dark)).into();
+        self.resolve_aliases(dark);
+    }
+
+    fn resolve_aliases(&mut self, dark: bool) {
+        self.on_primary = self.chrome;
+        self.code = self.panel;
+        // `color-mix(in srgb, var(--text) 13%, var(--bg))`, after the palette sets the panel.
+        let (text, bg) = (Rgba::from(self.text), Rgba::from(self.bg));
+        let mix = |a: f32, b: f32| a * 0.13 + b * 0.87;
+        self.panel_edge = Rgba {
+            r: mix(text.r, bg.r),
+            g: mix(text.g, bg.g),
+            b: mix(text.b, bg.b),
+            a: 1.,
+        }
+        .into();
+        self.row_card = if dark {
+            gpui::rgb(0x232327).into()
+        } else {
+            gpui::white()
+        };
     }
 
     pub fn light() -> Self {
-        *LIGHT.get_or_init(|| {
-            let mut theme = Self::from_css(&[DESKTOP_DARK, DESKTOP_LIGHT], KANTO_LIGHT);
-            // `--segment-track: var(--selected)` and `--segment-active: var(--bg)`.
-            theme.segment_track = theme.selected;
-            theme.segment_active = theme.bg;
-            theme
-        })
+        *LIGHT.get_or_init(|| Self::from_css(&[DESKTOP_DARK, DESKTOP_LIGHT], KANTO_LIGHT, false))
     }
 
     pub fn dark() -> Self {
-        *DARK.get_or_init(|| Self::from_css(&[DESKTOP_DARK], KANTO_DARK))
+        *DARK.get_or_init(|| Self::from_css(&[DESKTOP_DARK], KANTO_DARK, true))
     }
 
     /// The desktop sheets apply in order, light over dark, as the web layers them.
-    fn from_css(desktop: &[&str], kanto: &str) -> Self {
+    fn from_css(desktop: &[&str], kanto: &str, dark: bool) -> Self {
         let desktop = desktop
             .iter()
             .flat_map(|css| colors(css, ""))
@@ -212,7 +216,7 @@ impl Theme {
         };
         let token = |name: &str| pick(&desktop, name);
         let palette = |name: &str| pick(&kanto, name);
-        Self {
+        let mut theme = Self {
             chrome: token("chrome"),
             bg: token("bg"),
             content: token("content"),
@@ -223,6 +227,8 @@ impl Theme {
             selected: token("selected"),
             line: token("line"),
             line_strong: token("line-strong"),
+            // Mixed from the text and panel colours in `resolve_aliases`.
+            panel_edge: token("bg"),
             text: token("text"),
             secondary: token("secondary"),
             muted: token("muted"),
@@ -232,30 +238,19 @@ impl Theme {
             success: palette("success"),
             warning: palette("warning"),
             purple: token("purple"),
-            syntax_keyword: palette("syntax-keyword"),
-            syntax_string: palette("syntax-string"),
-            syntax_escape: palette("syntax-escape"),
-            syntax_number: palette("syntax-number"),
-            syntax_constant: palette("syntax-constant"),
-            syntax_type: palette("syntax-type"),
-            syntax_function: palette("syntax-function"),
-            syntax_macro: palette("syntax-macro"),
-            syntax_comment: palette("syntax-comment"),
-            syntax_variable: palette("syntax-variable"),
             // `--btn-primary-bg: var(--text)` and `--btn-primary-text: var(--chrome)`.
             primary: token("text"),
             on_primary: token("chrome"),
             code: token("panel"),
             avatar: palette("switch"),
-            // The dark sheet's `--segment-track: var(--hover)` and
-            // `--segment-active: color-mix(in srgb, var(--text) 11%, var(--chrome))`.
-            segment_track: token("hover"),
-            segment_active: crate::motion::mix(token("chrome"), token("text"), 0.11),
+            row_card: token("bg"),
             sans: SANS,
             mono: MONO,
             code_size: 12.,
             motion: true,
-        }
+        };
+        theme.resolve_aliases(dark);
+        theme
     }
 }
 
@@ -286,6 +281,26 @@ fn oklch(lightness: f32, chroma: f32, hue: f32) -> Hsla {
 /// scale setting resizes the whole interface. Code sizes do not: they follow the code size.
 pub fn px(value: f32) -> Pixels {
     gpui::px(value * prefs::scale_factor())
+}
+
+/// The web's `--shadow`: a hairline ring and a soft drop, lighter on the light theme.
+pub fn shadow(theme: Theme) -> Vec<BoxShadow> {
+    let dark = theme.bg.l < 0.5;
+    let (ring, drop) = if dark { (0.4, 0.45) } else { (0.06, 0.1) };
+    vec![
+        BoxShadow {
+            color: hsla(0., 0., 0., ring),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+        },
+        BoxShadow {
+            color: hsla(0., 0., 0., drop),
+            offset: point(px(0.), px(12.)),
+            blur_radius: px(32.),
+            spread_radius: px(0.),
+        },
+    ]
 }
 
 /// The colour declarations `--<prefix>name: #rrggbb;` and `--<prefix>name: rgb(r g b / a);` of a
@@ -360,9 +375,10 @@ mod tests {
         assert_eq!(hex(dark.selected), (0xffffff, 85));
         assert_eq!(hex(dark.line), (0xffffff, 75));
         assert_eq!(hex(dark.line_strong), (0xffffff, 130));
+        assert_eq!(hex(dark.panel_edge), (0x323233, 1000));
         assert_eq!(hex(dark.text), (0xededed, 1000));
         assert_eq!(hex(dark.secondary), (0xa1a1a1, 1000));
-        assert_eq!(hex(dark.muted), (0x6e6e6e, 1000));
+        assert_eq!(hex(dark.muted), (0x9b9b9b, 1000));
         assert_eq!(hex(dark.on_primary), hex(dark.chrome));
     }
 
@@ -376,9 +392,10 @@ mod tests {
         assert_eq!(hex(light.selected), (0x000000, 70));
         assert_eq!(hex(light.line), (0x000000, 85));
         assert_eq!(hex(light.line_strong), (0x000000, 140));
+        assert_eq!(hex(light.panel_edge), (0xe1e1e1, 1000));
         assert_eq!(hex(light.text), (0x171717, 1000));
         assert_eq!(hex(light.secondary), (0x5c5c5c, 1000));
-        assert_eq!(hex(light.muted), (0x8a8a8a, 1000));
+        assert_eq!(hex(light.muted), (0x606060, 1000));
     }
 
     #[test]

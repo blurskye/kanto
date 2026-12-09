@@ -1,13 +1,14 @@
 //! Exposes attachment upload, listing, preview, reading, claiming and removal requests.
-//! `upload_attachment`, `list_attachments`, `preview_attachment` and
-//! `read_attachment` pass the verified user and installed resources to the runtime.
+//! Listing, preview and reads pass the verified user and installed resources to the runtime.
 //! It does not implement attachment access rules or blob storage;
 //! `kanto_runtime::attachments` owns those behaviors.
+#[cfg(feature = "server")]
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dioxus::prelude::*;
 pub use kanto_contracts::attachments::*;
 #[cfg(feature = "server")]
 pub(crate) mod media;
-#[cfg(all(test, feature = "server", feature = "native-client", unix))]
+#[cfg(all(test, feature = "server", unix))]
 mod tests;
 pub mod transfers;
 
@@ -16,33 +17,13 @@ async fn service_context() -> Result<crate::resources::RuntimeResources, ServerF
     crate::resources::current().map_err(public_error)
 }
 
-#[post("/api/attachments/upload", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
-pub async fn upload_attachment(request: UploadAttachment) -> Result<Attachment, ServerFnError> {
-    #[cfg(feature = "server")]
-    {
-        let resources = service_context().await?;
-        kanto_runtime::attachments::service::upload(
-            &resources.store.database,
-            &resources.data_dir,
-            &resources.handles.blobs,
-            &principal,
-            request,
-            None,
-        )
-        .await
-        .map_err(public_error)
-    }
-    #[cfg(not(feature = "server"))]
-    unreachable!("authenticated client transport")
-}
 #[post("/api/attachments/list", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn list_attachments(
-    workspace_id: String,
+    project_directory_id: String,
     after: Option<String>,
 ) -> Result<Vec<Attachment>, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let project_directory_id = workspace_id; // Legacy RPC field.
         let resources = service_context().await?;
         kanto_runtime::attachments::service::list(
             &resources.store.database,
@@ -56,6 +37,19 @@ pub async fn list_attachments(
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
+#[post("/api/attachments/directory", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+pub async fn attachment_directory(id: String) -> Result<String, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let resources = service_context().await?;
+        kanto_runtime::attachments::service::directory(&resources.store.database, &principal, &id)
+            .await
+            .map_err(public_error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("authenticated client transport")
+}
+
 #[post("/api/attachments/preview", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn preview_attachment(
     project_directory_id: String,
@@ -82,15 +76,14 @@ pub async fn preview_attachment(
 }
 #[post("/api/attachments/read", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn read_attachment(
-    workspace_id: String,
+    project_directory_id: String,
     id: String,
     offset: u64,
 ) -> Result<AttachmentChunk, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let project_directory_id = workspace_id; // Legacy RPC field.
         let resources = service_context().await?;
-        kanto_runtime::attachments::service::read(
+        let (total, bytes) = kanto_runtime::attachments::service::read_bytes(
             &resources.store.database,
             &resources.data_dir,
             &resources.handles.blobs,
@@ -100,37 +93,38 @@ pub async fn read_attachment(
             offset,
         )
         .await
-        .map_err(public_error)
+        .map_err(public_error)?;
+        Ok(AttachmentChunk {
+            id,
+            offset,
+            total,
+            data_base64: STANDARD.encode(bytes),
+        })
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
-#[post("/api/attachments/retire", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
-pub async fn retire_attachment(workspace_id: String, id: String) -> Result<(), ServerFnError> {
+#[post("/api/attachments/retire", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn retire_attachment(
+    project_directory_id: String,
+    id: String,
+) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let project_directory_id = workspace_id; // Legacy RPC field.
-        let resources = service_context().await?;
-        kanto_runtime::attachments::service::retire(
-            &resources.store.database,
-            &principal,
-            &project_directory_id,
-            &id,
-        )
-        .await
-        .map_err(public_error)
+        kanto_runtime::attachments::service::retire(&caller, &project_directory_id, &id)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
 #[post("/api/attachments/claim", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn claim_attachment(
-    workspace_id: String,
+    project_directory_id: String,
     id: String,
 ) -> Result<Attachment, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let project_directory_id = workspace_id; // Legacy RPC field.
         let resources = service_context().await?;
         kanto_runtime::attachments::service::claim(
             &resources.store.database,

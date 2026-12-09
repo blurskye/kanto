@@ -4,9 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:kanto/src/settings/phone_settings_dropdown.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/settings/network_proxies_page.dart';
-import 'package:kanto/src/settings/phone_preferences.dart';
+import 'package:kanto/src/settings/network_section.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> open(WidgetTester tester, FakeBridge bridge) async {
@@ -16,9 +17,25 @@ Future<void> open(WidgetTester tester, FakeBridge bridge) async {
   addTearDown(tester.view.resetDevicePixelRatio);
   await tester.pumpWidget(
     MaterialApp(
-      home: NetworkProxiesPage(bridge: bridge, machineId: 'desk'),
+      home: Scaffold(
+        body: ListView(
+          children: [NetworkSection(bridge: bridge, machineId: 'desk')],
+        ),
+      ),
     ),
   );
+  await tester.pumpAndSettle();
+}
+
+/// The text box under a label-above field.
+Finder field(String label) => find.descendant(
+  of: find.widgetWithText(PhoneField, label),
+  matching: find.byType(TextFormField),
+);
+
+/// Sheets close with a tap above them.
+Future<void> closeSheet(WidgetTester tester) async {
+  await tester.tapAt(const Offset(20, 20));
   await tester.pumpAndSettle();
 }
 
@@ -73,7 +90,7 @@ void main() {
     await open(tester, bridge);
     expect(bridge.targetReads, 1);
     expect(find.text('Direct'), findsOneWidget);
-    expect(find.text('Saved target is not available'), findsNothing);
+    expect(find.text('Provider · work'), findsOneWidget);
     expect(find.textContaining('Private target read'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
@@ -91,35 +108,29 @@ void main() {
     (tester) async {
       final bridge = _NetworkRetryBridge();
       await open(tester, bridge);
-      await tester.tap(find.text('More settings'));
+      await tester.tap(find.text('Connection support'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Check settings'));
       await tester.pumpAndSettle();
-      expect(
-        find.widgetWithText(PhoneSettingsToast, "Couldn't check. Try again."),
-        findsOneWidget,
-      );
+      expect(bannerWith("Couldn't check."), findsOneWidget);
       bridge.rejectCheck = false;
       await tester.tap(find.text('Check settings'));
       await tester.pumpAndSettle();
       expect(bridge.networkChecks, [3, 3]);
-      expect(find.byType(PhoneSettingsToast), findsNothing);
-      await tester.tap(find.byTooltip('Close'));
-      await tester.pumpAndSettle();
+      expect(
+        bannerWith('Settings are valid. Connection not tested.'),
+        findsOneWidget,
+      );
+      await dismissBanner(tester);
+      await closeSheet(tester);
       await tester.tap(find.text('Add proxy'));
       await tester.pump();
-      expect(find.byType(PhoneSettingsToast), findsNothing);
+      expect(banner, findsNothing);
       await tester.pump(const Duration(seconds: 1));
       await tester.pump(const Duration(seconds: 2));
       await tester.pumpAndSettle();
       expect(bridge.secretReads, 3);
-      expect(
-        find.widgetWithText(
-          PhoneSettingsToast,
-          "Couldn't open the proxy. Try again.",
-        ),
-        findsOneWidget,
-      );
+      expect(bannerWith("Couldn't open the proxy."), findsOneWidget);
       expect(find.textContaining('Private'), findsNothing);
     },
   );
@@ -130,14 +141,12 @@ void main() {
       final bridge = FakeBridge();
       await open(tester, bridge);
       expect(find.text('System default'), findsOneWidget);
-      expect(find.text('No proxies'), findsOneWidget);
-      expect(find.text('Everything uses the default route'), findsOneWidget);
+      expect(find.text('No proxies'), findsNothing);
+      expect(find.text('Add proxy'), findsOneWidget);
       expect(
         tester
-            .widget<OutlinedButton>(
-              find.widgetWithText(OutlinedButton, 'Add route'),
-            )
-            .onPressed,
+            .widget<PhoneAddRow>(find.widgetWithText(PhoneAddRow, 'Add route'))
+            .onTap,
         isNull,
       );
       expect(bridge.networkSaves, isEmpty);
@@ -153,6 +162,7 @@ void main() {
       expect(find.text('Office'), findsOneWidget);
       expect(bridge.networkSaves, isEmpty);
       await tester.ensureVisible(find.text('Save'));
+      await tester.pump();
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
       final request = jsonDecode(bridge.networkSaves.single);
@@ -180,22 +190,17 @@ void main() {
     await tester.enterText(find.byType(TextFormField).at(2), 'alice');
     await tester.tap(find.text('New secret'));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextFormField, 'Name').last,
-      'PROXY_PASSWORD',
-    );
-    await tester.enterText(
-      find.widgetWithText(TextFormField, 'Value'),
-      'private-password',
-    );
+    await tester.enterText(field('Name').last, 'PROXY_PASSWORD');
+    await tester.enterText(field('Value'), 'private-password');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     final secret = jsonDecode(bridge.secretSaves.single);
     expect(secret['replacement'], 'private-password');
-    expect(secret['definition']['project_id'], null);
+    expect(secret['definition']['owner'], {'kind': 'you'});
     await tester.tap(find.text('Done'));
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Save'));
+    await tester.pump();
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     final request = jsonDecode(bridge.networkSaves.single);
@@ -217,25 +222,15 @@ void main() {
     await tester.enterText(find.byType(TextFormField).at(0), 'Office');
     await tester.tap(find.text('New secret'));
     await tester.pumpAndSettle();
-    await tester.enterText(
-      find.widgetWithText(TextFormField, 'Name').last,
-      'PASSWORD',
-    );
-    await tester.enterText(find.widgetWithText(TextFormField, 'Value'), 'kept');
+    await tester.enterText(field('Name').last, 'PASSWORD');
+    await tester.enterText(field('Value'), 'kept');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
     expect(find.textContaining('Secret changed elsewhere.'), findsNothing);
-    expect(
-      tester
-          .widget<TextFormField>(find.widgetWithText(TextFormField, 'Value'))
-          .controller!
-          .text,
-      'kept',
-    );
+    expect(tester.widget<TextFormField>(field('Value')).controller!.text, 'kept');
     expect(bridge.secretSaves, isEmpty);
-    await tester.tap(find.text('Cancel').last);
-    await tester.pumpAndSettle();
+    await closeSheet(tester);
     expect(
       tester
           .widget<TextFormField>(find.byType(TextFormField).at(0))
@@ -268,7 +263,7 @@ void main() {
       ),
       findsOneWidget,
     );
-    expect(find.byType(PhoneSettingsToast), findsNothing);
+    expect(banner, findsNothing);
     expect(bridge.networkSaves, isEmpty);
     expect(bridge.secretSaves, isEmpty);
   });
@@ -300,27 +295,24 @@ void main() {
       await open(tester, bridge);
       await addProxy(tester);
       await tester.ensureVisible(find.text('Save'));
+      await tester.pump();
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
-      expect(
-        find.widgetWithText(
-          PhoneSettingsToast,
-          "Couldn't save the proxy. Try again.",
-        ),
-        findsOneWidget,
-      );
+      expect(bannerWith("Couldn't save the proxy."), findsOneWidget);
       expect(
         find.textContaining('Network settings changed elsewhere.'),
         findsNothing,
       );
       expect(find.text('Office'), findsOneWidget);
       expect(bridge.networkSaves, isEmpty);
+      await dismissBanner(tester);
       await tester.ensureVisible(find.text('Discard'));
+      await tester.pump();
       await tester.tap(find.text('Discard'));
       await tester.pumpAndSettle();
-      expect(find.text('No proxies'), findsOneWidget);
       expect(find.text('Office'), findsNothing);
-      expect(find.byType(PhoneSettingsToast), findsNothing);
+      expect(find.text('Discard'), findsNothing);
+      expect(banner, findsNothing);
     },
   );
 
@@ -345,8 +337,11 @@ void main() {
         'binding': {'kind': 'inherit'},
       },
     ]);
-    await tester.tap(find.byTooltip('Remove route'));
+    // A route's sheet also removes it.
+    await tester.tap(find.text('Provider OpenAI'));
     await tester.pumpAndSettle();
-    expect(find.text('Everything uses the default route'), findsOneWidget);
+    await tester.tap(find.text('Remove route'));
+    await tester.pumpAndSettle();
+    expect(find.text('Provider OpenAI'), findsNothing);
   });
 }

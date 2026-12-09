@@ -277,24 +277,169 @@ fn check_download(base: &str, url: &reqwest::Url) -> Result<(), Failure> {
 }
 
 /// The body, bounded and checked to be an MP4 before it is kept.
-async fn read_video(mut response: reqwest::Response) -> Result<Vec<u8>, Failure> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > VIDEO_LIMIT as u64)
-    {
-        return Err(Failure::Unknown);
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unknown)? {
-        if chunk.len() > VIDEO_LIMIT.saturating_sub(bytes.len()) {
-            return Err(Failure::Unknown);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+async fn read_video(response: reqwest::Response) -> Result<Vec<u8>, Failure> {
+    let bytes = crate::providers::inference::network::read_bounded_bytes(response, VIDEO_LIMIT, None)
+        .await
+        .map_err(|_| Failure::Unknown)?;
+    if !has_mp4_video(&bytes) {
         return Err(Failure::Unknown);
     }
     Ok(bytes)
+}
+
+// Probe the container, not the codec. A video sample in the movie's sample
+// table must point to bytes inside a media data payload, not just inside the file.
+fn has_mp4_video(mut bytes: &[u8]) -> bool {
+    let total = bytes.len();
+    let mut budget = 4096;
+    let mut file_type = false;
+    let mut media_data = Vec::new();
+    let mut movies = Vec::new();
+    while !bytes.is_empty() {
+        let Some((kind, payload)) = take_mp4_box(&mut bytes, &mut budget) else {
+            return false;
+        };
+        match kind {
+            b"ftyp" => file_type |= payload.len() >= 8 && payload.len() % 4 == 0,
+            b"mdat" if !payload.is_empty() => {
+                let end = total - bytes.len();
+                media_data.push(end - payload.len()..end);
+            }
+            b"moov" => movies.push(payload),
+            _ => {}
+        }
+    }
+    file_type
+        && !media_data.is_empty()
+        && movies
+            .into_iter()
+            .any(|movie| has_video_sample(movie, &media_data, &mut budget))
+}
+
+fn has_video_sample(
+    mut movie: &[u8],
+    media_data: &[std::ops::Range<usize>],
+    budget: &mut usize,
+) -> bool {
+    while let Some((kind, track)) = take_mp4_box(&mut movie, budget) {
+        if kind != b"trak" {
+            continue;
+        }
+        let Some(media) = mp4_child(track, b"mdia", budget) else {
+            continue;
+        };
+        let is_video = mp4_child(media, b"hdlr", budget)
+            .and_then(|handler| handler.get(8..12))
+            .is_some_and(|kind| kind == b"vide");
+        if !is_video {
+            continue;
+        }
+        let sample = mp4_child(media, b"minf", budget)
+            .and_then(|info| mp4_child(info, b"stbl", budget))
+            .and_then(|table| first_video_sample(table, budget));
+        if let Some(sample) = sample {
+            let index = media_data.partition_point(|range| range.end <= sample.start);
+            if media_data
+                .get(index)
+                .is_some_and(|range| range.start <= sample.start && sample.end <= range.end)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn first_video_sample(table: &[u8], budget: &mut usize) -> Option<std::ops::Range<usize>> {
+    let chunks = mp4_child(table, b"stsc", budget)?;
+    // The first run must describe chunk 1, with at least one sample.
+    if mp4_u32(chunks, 4)? == 0 || mp4_u32(chunks, 8)? != 1 || mp4_u32(chunks, 12)? == 0 {
+        return None;
+    }
+    let description_index = mp4_u32(chunks, 16)?;
+    let descriptions = mp4_child(table, b"stsd", budget)?;
+    if description_index == 0 || description_index > mp4_u32(descriptions, 4)? {
+        return None;
+    }
+    let mut entries = descriptions.get(8..)?;
+    for _ in 1..description_index {
+        take_mp4_box(&mut entries, budget)?;
+    }
+    // A visual sample entry includes a fixed 78-byte header.
+    if take_mp4_box(&mut entries, budget)?.1.len() < 78 {
+        return None;
+    }
+
+    let size = if let Some(sizes) = mp4_child(table, b"stsz", budget) {
+        if mp4_u32(sizes, 8)? == 0 {
+            return None;
+        }
+        match mp4_u32(sizes, 4)? {
+            0 => mp4_u32(sizes, 12)?,
+            uniform => uniform,
+        }
+    } else {
+        let sizes = mp4_child(table, b"stz2", budget)?;
+        if mp4_u32(sizes, 8)? == 0 {
+            return None;
+        }
+        match *sizes.get(7)? {
+            4 => u32::from(*sizes.get(12)? >> 4),
+            8 => u32::from(*sizes.get(12)?),
+            16 => u32::from(u16::from_be_bytes(sizes.get(12..14)?.try_into().ok()?)),
+            _ => return None,
+        }
+    };
+    if size == 0 {
+        return None;
+    }
+
+    // The first sample starts at the first chunk's absolute file offset.
+    let offset = if let Some(offsets) = mp4_child(table, b"stco", budget) {
+        if mp4_u32(offsets, 4)? == 0 {
+            return None;
+        }
+        usize::try_from(mp4_u32(offsets, 8)?).ok()?
+    } else {
+        let offsets = mp4_child(table, b"co64", budget)?;
+        if mp4_u32(offsets, 4)? == 0 {
+            return None;
+        }
+        let offset = u64::from_be_bytes(offsets.get(8..16)?.try_into().ok()?);
+        usize::try_from(offset).ok()?
+    };
+    Some(offset..offset.checked_add(usize::try_from(size).ok()?)?)
+}
+
+fn mp4_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?))
+}
+
+fn mp4_child<'a>(mut bytes: &'a [u8], kind: &[u8; 4], budget: &mut usize) -> Option<&'a [u8]> {
+    while let Some((name, payload)) = take_mp4_box(&mut bytes, budget) {
+        if name == kind {
+            return Some(payload);
+        }
+    }
+    None
+}
+
+fn take_mp4_box<'a>(bytes: &mut &'a [u8], budget: &mut usize) -> Option<(&'a [u8; 4], &'a [u8])> {
+    let input = *bytes;
+    let size = u32::from_be_bytes(input.get(..4)?.try_into().ok()?);
+    let kind = input.get(4..8)?.try_into().ok()?;
+    let (size, header) = match size {
+        0 => (input.len(), 8),
+        1 => (
+            usize::try_from(u64::from_be_bytes(input.get(8..16)?.try_into().ok()?)).ok()?,
+            16,
+        ),
+        size => (size as usize, 8),
+    };
+    let payload = input.get(header..size)?;
+    *budget = budget.checked_sub(1)?;
+    *bytes = input.get(size..)?;
+    Some((kind, payload))
 }
 
 #[cfg(test)]
@@ -447,7 +592,22 @@ mod tests {
     }
 
     #[test]
-    fn poll_reports_running_done_and_failures_without_the_provider_message() {
+    fn veo_poll_and_download_require_a_real_video() {
+        let video = include_bytes!("../../operations/media/service_tests/fixture-video.mp4");
+        assert!(has_mp4_video(video));
+
+        // Leave the description and mdat intact but remove the track's samples.
+        let mut empty_track = video.to_vec();
+        let stsz = video.windows(4).position(|kind| kind == b"stsz").unwrap();
+        empty_track[stsz + 12..stsz + 16].fill(0);
+        assert!(!has_mp4_video(&empty_track));
+
+        // An offset into the file header, rather than the mdat payload, is invalid.
+        let mut wrong_offset = video.to_vec();
+        let stco = video.windows(4).position(|kind| kind == b"stco").unwrap();
+        wrong_offset[stco + 12..stco + 16].fill(0);
+        assert!(!has_mp4_video(&wrong_offset));
+
         assert!(matches!(parse_poll(&json!({"name": "x"})), VideoPoll::Running));
         assert!(matches!(
             parse_poll(&json!({"done": false})),

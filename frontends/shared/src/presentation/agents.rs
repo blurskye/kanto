@@ -1,24 +1,4 @@
-//! The role an agent profile plays, as the graphical agent settings word it, and the rules that
-//! keep the roster usable.
-
-/// The words for an agent's role in chat or in delegation.
-pub fn agent_role_label(is_main_agent: bool) -> &'static str {
-    if is_main_agent {
-        "Available in chat"
-    } else {
-        "Available for delegation"
-    }
-}
-
-/// Index into the mock's seven agent hues (blue, green, orange, purple, pink, cyan, yellow).
-pub fn agent_hue_index(name: &str) -> usize {
-    name.chars()
-        .fold(7i32, |hash, letter| {
-            let first = letter.encode_utf16(&mut [0; 2])[0];
-            hash.wrapping_mul(31).wrapping_add(i32::from(first))
-        })
-        .rem_euclid(7) as usize
-}
+//! Agent profile ids and the rules that keep the roster usable.
 
 /// The id of a new agent profile, made from an id the daemon allocates.
 pub fn new_agent_id(allocated: &str) -> String {

@@ -1,8 +1,15 @@
 //! Slash command dispatch and scoped, read-only command output.
 use super::settings::hub::Section;
 use super::*;
+use kanto_client::schedules::SchedulesConnection;
+use kanto_contracts::tools::project::BACKGROUND_JOB_HISTORY_PAGE_SIZE;
 
 pub(super) const JOB_STOP_UNCONFIRMED: &str = "The command may not have stopped. Check /jobs.";
+pub(super) fn is_forget_new_goal(text: &str) -> bool {
+    text.trim()
+        .strip_prefix("/goal")
+        .is_some_and(|tail| tail.starts_with(char::is_whitespace) && tail.trim() == "--forget")
+}
 
 pub(super) fn consume_command(chat: &mut Chat, revision: u64) {
     if chat.editor.revision() == revision {
@@ -32,17 +39,17 @@ impl TuiApp {
     pub(super) fn read_command(&mut self, text: String) -> anyhow::Result<()> {
         let stopping = text.starts_with("/jobs stop ");
         let notice = if stopping {
-            "Couldn't stop the command. Try again."
-        } else if text == "/jobs" {
-            "Couldn't load the commands. Try again."
+            "Couldn't stop the command."
+        } else if text == "/jobs" || text.starts_with("/jobs before ") {
+            "Couldn't load the commands."
         } else if text.starts_with("/memory ") {
-            "Couldn't load the memories. Try again."
+            "Couldn't load the memories."
         } else if text.starts_with("/accounts ") {
-            "Couldn't load the accounts. Try again."
+            "Couldn't load the accounts."
         } else if text.starts_with("/models ") {
-            "Couldn't load the models. Try again."
+            "Couldn't load the models."
         } else {
-            "Couldn't run the command. Try again."
+            "Couldn't run the command."
         };
         let Some(runtime) = self.state.runtime.clone() else {
             self.status(notice);
@@ -57,10 +64,104 @@ impl TuiApp {
             },
         )?;
         self.remember_command(&owner, &text);
+        if let Some(args) = text.strip_prefix("/schedules ") {
+            let mut parts = args.split_whitespace();
+            if let (Some(schedule), Some(occurrence), None) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if schedule != "--after" && occurrence != "--before" {
+                    self.read_occurrence(owner, schedule.into(), occurrence.into(), None);
+                    return Ok(());
+                }
+            }
+        }
         let sender = self.sender.clone();
         runtime.spawn(async move {
             let result = async {
                 let connection = owner.session.connection();
+                if text == "/schedules" || text.starts_with("/schedules --after ") {
+                    let after = text.strip_prefix("/schedules --after ").map(str::trim);
+                    if after.is_some_and(|after| after.split_whitespace().count() != 1) {
+                        return Err(ClientError::InvalidRequest);
+                    }
+                    let page = connection.list_schedules(after.map(str::to_owned)).await?;
+                    let unavailable = page
+                        .unavailable
+                        .iter()
+                        .filter(|row| !row.retired)
+                        .map(|row| format!("{} · {}\n  /schedules {}", row.id, row.reason, row.id));
+                    let mut rows = page
+                        .schedules
+                        .iter()
+                        .filter(|row| !row.retired)
+                        .map(|row| {
+                            format!(
+                                "{} · {}\n  /schedules {}",
+                                row.definition.name,
+                                row.last.as_ref().map_or("No runs yet", |run| run.label()),
+                                row.id
+                            )
+                        })
+                        .chain(unavailable)
+                        .collect::<Vec<_>>();
+                    if let Some(after) = page.next_after {
+                        rows.push(format!("Next page: /schedules --after {after}"));
+                    }
+                    return Ok(if rows.is_empty() {
+                        if after.is_some() {
+                            "No schedules on this page.".into()
+                        } else {
+                            "No schedules.".into()
+                        }
+                    } else {
+                        rows.join("\n")
+                    });
+                }
+                if let Some(args) = text.strip_prefix("/schedules ") {
+                    let mut parts = args.split_whitespace();
+                    let schedule = parts.next().ok_or(ClientError::InvalidRequest)?;
+                    let before = match (parts.next(), parts.next(), parts.next()) {
+                        (None, None, None) => None,
+                        (Some("--before"), Some(before), None) => Some(
+                            before
+                                .parse::<i64>()
+                                .ok()
+                                .filter(|before| *before > 0)
+                                .ok_or(ClientError::InvalidRequest)?,
+                        ),
+                        _ => return Err(ClientError::InvalidRequest),
+                    };
+                    let page = connection
+                        .schedule_activity(schedule.into(), before)
+                        .await?;
+                    let mut rows = page
+                        .occurrences
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} · {}{}\n  /schedules {schedule} {}",
+                                row.due_at,
+                                row.label(),
+                                if row.manual { " · Test run" } else { "" },
+                                row.id
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(before) = page.next_before {
+                        rows.push(format!(
+                            "Next page: /schedules {schedule} --before {before}"
+                        ));
+                    }
+                    return Ok(if rows.is_empty() {
+                        if before.is_some() {
+                            "History\nNo runs on this page.".into()
+                        } else {
+                            "History\nNo runs yet.".into()
+                        }
+                    } else {
+                        format!("History\n{}", rows.join("\n"))
+                    });
+                }
                 if let Some(query) = text.strip_prefix("/memory ") {
                     if owner.source_chat <= 0 {
                         return Ok("Open a saved chat to see its memories.".into());
@@ -78,27 +179,39 @@ impl TuiApp {
                         crate::app::format_memories(&page.records)
                     ));
                 }
-                if text == "/jobs" {
+                let before = text.strip_prefix("/jobs before ").map(str::trim);
+                if text == "/jobs" || before.is_some() {
                     if owner.source_chat <= 0 {
                         return Ok("Send a message first to create a chat.".into());
                     }
-                    let jobs = connection.background_jobs(owner.source_chat).await?;
-                    return Ok(if jobs.is_empty() {
-                        "No background commands.".into()
-                    } else {
-                        jobs.iter()
-                            .map(|job| {
-                                format!(
-                                    "{} · {} · {}\n  {}",
-                                    job.id,
-                                    job.status,
-                                    job.exit_code.map_or("—".into(), |code| code.to_string()),
-                                    job.command
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    });
+                    let jobs = connection
+                        .background_jobs(owner.source_chat, before)
+                        .await?;
+                    if jobs.is_empty() {
+                        return Ok(if before.is_some() {
+                            "No older background commands.".into()
+                        } else {
+                            "No background commands.".into()
+                        });
+                    }
+                    let mut listing = jobs
+                        .iter()
+                        .map(|job| {
+                            format!(
+                                "{} · {} · {}\n  {}",
+                                job.id,
+                                job.status,
+                                job.exit_code.map_or("—".into(), |code| code.to_string()),
+                                job.command
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut finished = jobs.iter().filter(|job| job.status != "running");
+                    if let Some(last) = finished.nth(BACKGROUND_JOB_HISTORY_PAGE_SIZE - 1) {
+                        listing.push_str(&format!("\n\nOlder commands: /jobs before {}", last.id));
+                    }
+                    return Ok(listing);
                 }
                 if let Some(id) = text.strip_prefix("/jobs stop ") {
                     let result = connection
@@ -175,9 +288,100 @@ impl TuiApp {
         });
         Ok(())
     }
+    fn read_occurrence(
+        &self,
+        owner: RequestOwner,
+        schedule: String,
+        occurrence: String,
+        before: Option<i64>,
+    ) {
+        let Some(runtime) = &self.state.runtime else {
+            return;
+        };
+        let sender = self.sender.clone();
+        runtime.spawn(async move {
+            let result = owner
+                .session
+                .connection()
+                .schedule_activity(schedule.clone(), before)
+                .await;
+            let _ = sender.send(Completion::Occurrence(owner, schedule, occurrence, result));
+        });
+    }
+
+    pub(super) fn occurrence_completion(
+        &mut self,
+        owner: RequestOwner,
+        schedule: String,
+        occurrence: String,
+        result: Result<kanto_contracts::schedules::OccurrencePage, ClientError>,
+    ) -> anyhow::Result<()> {
+        if self.sessions.with_request(&owner, |_| ()).is_none() {
+            return Ok(());
+        }
+        let result = match result {
+            Ok(page) => {
+                if let Some(row) = page
+                    .occurrences
+                    .into_iter()
+                    .find(|row| row.id == occurrence)
+                {
+                    let mut detail = format!(
+                        "Run detail · {}\nDelivery: {}",
+                        row.label(),
+                        row.delivery.label()
+                    );
+                    if row.manual {
+                        detail.push_str("\nTest run");
+                    }
+                    if let Some(reason) = row.reason {
+                        detail.push_str(&format!("\n{reason}"));
+                    }
+                    if let Some(work) = row.work {
+                        detail.push_str(&format!("\nOpen run: /resume {}", work.chat_id));
+                    }
+                    Ok(detail)
+                } else if let Some(before) = page.next_before {
+                    self.read_occurrence(owner, schedule, occurrence, Some(before));
+                    return Ok(());
+                } else {
+                    Ok("Run not found.".into())
+                }
+            }
+            Err(_) => Err("Couldn't run the command.".into()),
+        };
+        let payload = RuntimeEvent::CommandResult(owner.request_generation, result);
+        self.apply_runtime_envelope(RuntimeEnvelope { owner, payload })
+    }
+
     pub(super) fn handle_command(&mut self, text: &str) -> anyhow::Result<bool> {
-        if text.starts_with("/memory ") || text == "/jobs" || text.starts_with("/jobs stop ") {
+        if text.starts_with("/memory ")
+            || text == "/jobs"
+            || text.starts_with("/jobs stop ")
+            || text.starts_with("/jobs before ")
+            || text == "/schedules"
+            || text.starts_with("/schedules ")
+        {
             self.read_command(text.into())?;
+            return Ok(true);
+        }
+        if is_forget_new_goal(text) {
+            let chat = self.selected();
+            let unknown = chat.transcript.unknown_goal.clone();
+            if let Some(owner) = unknown.filter(|_| chat.chat_id() == 0) {
+                self.sessions.finish_request(&owner)?;
+                let chat = self.selected_mut();
+                chat.transcript.goal_pending = false;
+                chat.transcript.unknown_goal = None;
+                chat.transcript.goal_context = None;
+                if chat.editor.text().trim() == text {
+                    let revision = chat.editor.revision();
+                    consume_command(chat, revision);
+                }
+                self.status("Goal may have been saved. Check Chats before trying again.");
+            } else {
+                self.status("No unconfirmed new goal to forget.");
+            }
             return Ok(true);
         }
         if let Some(command) = kanto_frontend_shared::commands::goal::parse(text) {
@@ -193,7 +397,13 @@ impl TuiApp {
             if (self.selected().transcript.goal_pending && !reconcile)
                 || self.selected().pending().is_some()
             {
-                self.status("The earlier goal change is still in progress");
+                if self.selected().chat_id() == 0
+                    && self.selected().transcript.unknown_goal.is_some()
+                {
+                    self.status(runs::GOAL_CREATE_UNCONFIRMED);
+                } else {
+                    self.status("The earlier goal change is still in progress");
+                }
                 return Ok(true);
             }
             let plan_after = match &command {
@@ -208,6 +418,11 @@ impl TuiApp {
                 command,
                 kanto_frontend_shared::commands::goal::GoalCommand::Show
             );
+            let chat = self.selected();
+            if write && (chat.transcript.running || chat.run().is_some_and(|run| run.unresolved()))
+            {
+                return Ok(true);
+            }
             let owner = if reconcile {
                 self.selected().transcript.unknown_goal.clone().unwrap()
             } else {
@@ -221,8 +436,10 @@ impl TuiApp {
                 )?
             };
             if write {
-                self.selected_mut().transcript.goal_pending = true;
-                self.selected_mut().transcript.goal_context = Some(self.selected().context.clone());
+                let chat = self.selected_mut();
+                chat.transcript.goal_pending = true;
+                chat.transcript.goal_context =
+                    Some((chat.context.clone(), chat.transcript.model_pin.clone()));
             }
             self.remember_command(&owner, text);
             let sender = self.sender.clone();
@@ -234,7 +451,7 @@ impl TuiApp {
                     .into_current(&owner.session)
                     .map_err(|error| {
                         (
-                            crate::connection::definitely_refused(&error)
+                            error.definitely_rejected()
                                 || matches!(error, kanto_client::connection::ClientError::Conflict),
                             error.to_string(),
                         )
@@ -266,7 +483,6 @@ impl TuiApp {
             "/agents" => self.open_picker(PickerKind::Agents.into(), false)?,
             "/models" => self.open_picker(PickerKind::Models.into(), false)?,
             "/effort" => self.open_picker(PickerKind::Effort.into(), false)?,
-            "/model-options" => self.open_model_settings()?,
             "/mcp" => self.open_settings_hub(Section::Mcp)?,
             "/skills" => self.open_settings_hub(Section::Skills)?,
             "/memory" => self.open_settings_hub(Section::Memory)?,
@@ -329,7 +545,6 @@ impl TuiApp {
             }
             value if value.starts_with("/account ") => {
                 let chat = self.selected_mut();
-                chat.transcript.settings.selection_changed();
                 chat.context.account = Some(value[9..].trim().to_owned());
                 chat.transcript.model_pin = None;
             }
@@ -385,17 +600,14 @@ impl TuiApp {
             }
             "/show" => self.selected_mut().transcript.history_visible = true,
             "/reload-content" => {
-                self.selected_mut().transcript.content_error = false;
+                self.selected_mut().transcript.content_errors.clear();
                 self.prefetch_content(self.selected_id())?;
             }
             "/search" => self.selected_mut().transcript.search = None,
             value if value.starts_with("/search ") => {
                 self.selected_mut().transcript.search = Some(value[8..].trim().to_lowercase())
             }
-            "/runtime" | "/status" => self.status(format!(
-                "{} · {} extensions",
-                self.machine_label, self.state.extension_count
-            )),
+            "/runtime" | "/status" => self.status(self.machine_label.clone()),
             value if value.starts_with('/') => {
                 self.status(format!("Unknown command: {value}"));
                 ran = false;
@@ -405,7 +617,6 @@ impl TuiApp {
         let settings_command = matches!(
             text,
             "/settings"
-                | "/model-options"
                 | "/mcp"
                 | "/skills"
                 | "/memory"

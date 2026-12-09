@@ -28,3 +28,6 @@ toml = { workspace = true }
 unicode-segmentation = "1.13.2"
 unicode-width = "0.2.2"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+

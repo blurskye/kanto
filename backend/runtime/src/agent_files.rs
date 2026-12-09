@@ -90,7 +90,8 @@ fn kanto_tools(name: &str) -> Vec<String> {
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => &["file_patch"],
         "Bash" => &["command_run", "command_output", "command_stop"],
         "BashOutput" | "KillShell" => &["command_output", "command_stop"],
-        "WebFetch" | "WebSearch" => &["web_fetch"],
+        "WebFetch" => &["web_fetch"],
+        "WebSearch" => &["web_search"],
         "Task" | "Agent" => &["subagent_start"],
         "TodoWrite" => &["todo_write"],
         other => return vec![other.to_owned()],
@@ -110,23 +111,16 @@ pub fn into_subagent(
         .as_deref()
         .is_none_or(|model| model == "inherit");
     let wanted = agent.model.as_deref().unwrap_or("inherit").to_lowercase();
-    let model = available_models
-        .iter()
-        .find(|model| model.to_lowercase() == wanted)
-        .or_else(|| {
-            matches!(wanted.as_str(), "sonnet" | "opus" | "haiku")
-                .then(|| {
-                    available_models
-                        .iter()
-                        .find(|model| model.to_lowercase().contains(&wanted))
-                })
-                .flatten()
-        })
-        .map(String::as_str)
-        .unwrap_or_else(|| match agent.model.as_deref() {
-            None | Some("inherit") => "",
-            Some(model) => model,
-        });
+    let model = if inherits {
+        ""
+    } else {
+        available_models
+            .iter()
+            .find(|model| model.eq_ignore_ascii_case(&wanted))
+            .or_else(|| unique_claude_model(&wanted, available_models))
+            .map(String::as_str)
+            .unwrap_or_else(|| agent.model.as_deref().unwrap_or_default())
+    };
     StoredAgent {
         id: agent.id.clone(),
         name: agent.name.clone(),
@@ -148,6 +142,20 @@ pub fn into_subagent(
     }
 }
 
+fn unique_claude_model<'a>(alias: &str, available_models: &'a [String]) -> Option<&'a String> {
+    if !matches!(alias, "sonnet" | "opus" | "haiku") {
+        return None;
+    }
+    let mut matches = available_models.iter().filter(|id| {
+        let id = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+        id.strip_prefix("claude-")
+            .is_some_and(|name| name.split('-').any(|part| part == alias))
+    });
+    let model = matches.next()?;
+    // An unresolved alias is rejected as an unavailable pin at worker admission.
+    matches.next().is_none().then_some(model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,7 +172,7 @@ mod tests {
 
     #[test]
     fn reads_claude_code_format_and_maps_tools() {
-        let agent = agent("---\nname: code-reviewer\ndescription: Reviews diffs\ntools: Read, Grep, Bash, mcp__x__y\nmodel: sonnet\n---\nYou review code.\n");
+        let agent = agent("---\nname: code-reviewer\ndescription: Reviews diffs\ntools: Read, Grep, Bash, WebSearch, WebFetch, mcp__x__y\nmodel: sonnet\n---\nYou review code.\n");
         assert_eq!(agent.id, "code-reviewer");
         assert_eq!(agent.prompt, "You review code.");
         assert_eq!(
@@ -175,6 +183,8 @@ mod tests {
                 "command_run",
                 "command_output",
                 "command_stop",
+                "web_search",
+                "web_fetch",
                 "mcp__x__y"
             ]
         );
@@ -287,6 +297,16 @@ mod tests {
             "claude-opus-5"
         );
         assert_eq!(into_subagent(&agent, "p", "gpt-x", &[]).model, "opus");
+        let ambiguous = ["anthropic/claude-opus-5", "claude-3-opus-20240229"].map(str::to_owned);
+        assert_eq!(
+            into_subagent(&agent, "p", "gpt-x", &ambiguous).model,
+            "opus"
+        );
+        let unrelated = ["my-opus-model"].map(str::to_owned);
+        assert_eq!(
+            into_subagent(&agent, "p", "gpt-x", &unrelated).model,
+            "opus"
+        );
         let inherit = FileAgent {
             model: Some("inherit".into()),
             ..agent.clone()

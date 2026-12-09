@@ -1,11 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/material.dart';
 
 import '../bot_avatar.dart';
 import '../color_tokens.dart';
-import '../phone_motion.dart';
 import '../phone_focus.dart';
+import '../phone_motion.dart';
 import '../rust/api.dart' as api;
 import 'chat_options.dart';
 import 'relative_time.dart';
@@ -14,9 +15,9 @@ import 'sidebar_parts.dart';
 
 /// The phone's navigation drawer, after the design mock's phone sidebar: Search
 /// on top; New chat and Scheduled; the Bots | Projects | Chats switcher; one
-/// footer row with the machine, Dashboard and Settings. Search, Find a project
-/// and a project's page open over the lists, which stay mounted underneath.
-/// Hold a row for its sheet.
+/// footer row with the machine, Dashboard and Settings. Search, All chats and
+/// a project's or bot's page open over the lists, which stay mounted
+/// underneath. Hold a row for its sheet.
 class Sidebar extends StatefulWidget {
   const Sidebar({
     super.key,
@@ -31,6 +32,7 @@ class Sidebar extends StatefulWidget {
     required this.onNewProjectChat,
     required this.onScheduled,
     required this.onDashboard,
+    required this.onUsage,
     required this.onSettings,
     required this.onMachine,
     required this.onNewBotChat,
@@ -38,11 +40,15 @@ class Sidebar extends StatefulWidget {
     required this.onBotChoice,
     required this.onChatChoice,
     required this.onCreateProject,
+    this.onEditProject,
+    this.onMoreChats,
     this.currentChatId,
     this.currentBotId,
+    this.onPageChanged,
   });
 
   final List<api.ProjectGroup> groups;
+  final VoidCallback? onMoreChats;
   final List<api.BotInfo> bots;
 
   /// The last words in each bot's own chat and each group chat.
@@ -59,24 +65,33 @@ class Sidebar extends StatefulWidget {
   final String? currentBotId;
   final ValueChanged<api.ChatSummary> onOpenChat;
   final VoidCallback? onNewChat;
-  final ValueChanged<int> onNewProjectChat;
+  final ValueChanged<int>? onNewProjectChat;
   final VoidCallback onScheduled;
   final VoidCallback onDashboard;
+  final VoidCallback onUsage;
   final VoidCallback onSettings;
   final VoidCallback onMachine;
   final ValueChanged<api.BotInfo> onNewBotChat;
   final VoidCallback onNewBot;
   final void Function(api.BotInfo bot, BotChoice choice) onBotChoice;
-  final void Function(api.ChatSummary chat, ChatChoice choice) onChatChoice;
+  final void Function(
+    api.ChatSummary chat,
+    int? projectId,
+    ChatChoice choice,
+  ) onChatChoice;
   final VoidCallback onCreateProject;
 
+  /// Opens a project's settings, from its page's Edit project.
+  final ValueChanged<int>? onEditProject;
+  final ValueChanged<bool>? onPageChanged;
+
   @override
-  State<Sidebar> createState() => _SidebarState();
+  SidebarState createState() => SidebarState();
 }
 
 enum _View { bots, projects, chats }
 
-enum _PageKind { search, projects, project, bot }
+enum _PageKind { search, chats, project, bot }
 
 /// A page over the lists. [query] and [limit] are kept while a page on top of
 /// it is open, so Back returns to them.
@@ -90,9 +105,15 @@ class _Page {
 }
 
 const _pageSize = 10;
+
+/// Search shows this many recent chats until two characters are typed.
+const _recent = 8;
+
+/// An open project shows this many of its chats, then Show all.
+const _preview = 3;
 const _labels = ['Bots', 'Projects', 'Chats'];
 
-class _SidebarState extends State<Sidebar> {
+class SidebarState extends State<Sidebar> {
   _View _view = _View.projects;
   final List<_Page> _pages = [];
   final _query = TextEditingController();
@@ -101,10 +122,29 @@ class _SidebarState extends State<Sidebar> {
   final _shown = <(int, bool), api.PhoneRowStatus>{};
   final _pending = <(int, bool), (api.PhoneRowStatus, int)>{};
   Timer? _settle;
+  late Widget _retainedLists;
+  late List<api.ProjectGroup> _projects;
+  late List<api.ChatSummary> _chats;
+  late List<api.ChatSummary> _groupChats;
+
+  /// Your chats with no project and no bot: the Chats tab and All chats.
+  late List<api.ChatSummary> _loose;
+
+  /// Projects opened or closed by hand; the rest follow the default (the
+  /// first two, and the one you are in).
+  final _opened = <int, bool>{};
+  final _chatProject = <int, int?>{};
+  final _chatById = <int, api.ChatSummary>{};
+  final _projectChats = <int, List<api.ChatSummary>>{};
+  final _botChats = <String, List<api.ChatSummary>>{};
+  late Map<int, String> _words;
+  late Map<String, int> _threads;
 
   @override
   void initState() {
     super.initState();
+    _indexChats();
+    _indexPreviews();
     _syncStatuses();
     _query.addListener(() {
       final page = _page;
@@ -119,13 +159,18 @@ class _SidebarState extends State<Sidebar> {
   @override
   void didUpdateWidget(Sidebar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final id = _page?.botId;
-    if (id != null && !widget.bots.any((bot) => bot.id == id)) _back();
-    if (widget.machineLabel != oldWidget.machineLabel) {
-      _shown.clear();
-      _pending.clear();
+    final page = _page;
+    if (page != null && page.botId != null && _botFor(page) == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _page == page && _botFor(page) == null) back();
+      });
     }
-    _syncStatuses();
+    final chatsChanged = !identical(widget.groups, oldWidget.groups);
+    if (chatsChanged) _indexChats();
+    if (!identical(widget.latest, oldWidget.latest)) _indexPreviews();
+    if (chatsChanged || !setEquals(widget.running, oldWidget.running)) {
+      _syncStatuses();
+    }
   }
 
   void _syncStatuses({int? deadline}) {
@@ -138,9 +183,9 @@ class _SidebarState extends State<Sidebar> {
         for (final bot in [false, true]) {
           final key = (chat.id, bot);
           keys.add(key);
-          var raw = (bot ? chat.botStatus : chat.status) ?? api.PhoneRowStatus.idle;
-          if (widget.running.contains(chat.id) &&
-              _rank(raw) == 2 && raw != api.PhoneRowStatus.limited) {
+          var raw =
+              (bot ? chat.botStatus : chat.status) ?? api.PhoneRowStatus.idle;
+          if (widget.running.contains(chat.id) && _rank(raw) == 2) {
             raw = api.PhoneRowStatus.working;
           }
           if (_shown[key] == api.PhoneRowStatus.working &&
@@ -189,16 +234,49 @@ class _SidebarState extends State<Sidebar> {
 
   _Page? get _page => _pages.isEmpty ? null : _pages.last;
 
-  List<api.ProjectGroup> get _projects => [
-    for (final group in widget.groups)
-      if (group.projectId != null) group,
-  ];
+  void _indexChats() {
+    _projects = [
+      for (final group in widget.groups)
+        if (group.projectId != null) group,
+    ];
+    _chats = [for (final group in widget.groups) ...group.chats]
+      ..sort(_newestFirst);
+    _chatProject.clear();
+    _chatById.clear();
+    _projectChats.clear();
+    _botChats.clear();
+    _groupChats = [];
+    _loose = [];
+    for (final group in widget.groups) {
+      for (final chat in group.chats) {
+        _chatProject[chat.id] = group.projectId;
+      }
+    }
+    for (final chat in _chats) {
+      _chatById[chat.id] = chat;
+      // A bot's own chat (1:1 or group) is a Bots row, never a project or
+      // Chats row.
+      if (chat.botIds.isEmpty) {
+        if (_chatProject[chat.id] case final projectId?) {
+          (_projectChats[projectId] ??= []).add(chat);
+        } else {
+          _loose.add(chat);
+        }
+      }
+      if (chat.botIds.length == 1) {
+        (_botChats[chat.botIds.single] ??= []).add(chat);
+      } else if (chat.botIds.length > 1) {
+        _groupChats.add(chat);
+      }
+    }
+  }
 
-  /// Every chat, newest first.
-  List<api.ChatSummary> get _chats {
-    final chats = [for (final group in widget.groups) ...group.chats];
-    chats.sort(_newestFirst);
-    return chats;
+  void _indexPreviews() {
+    _words = {for (final row in widget.latest) row.chatId: row.preview};
+    _threads = {
+      for (final row in widget.latest)
+        if (row.botId != null) row.botId!: row.chatId,
+    };
   }
 
   static int _newestFirst(api.ChatSummary a, api.ChatSummary b) {
@@ -206,17 +284,11 @@ class _SidebarState extends State<Sidebar> {
     return at != 0 ? at : b.id.compareTo(a.id);
   }
 
-  int? _projectOf(int chatId) {
-    for (final group in widget.groups) {
-      if (group.chats.any((chat) => chat.id == chatId)) return group.projectId;
-    }
-    return null;
-  }
-
   void _open(_PageKind kind, [int? projectId, String? botId]) {
     final page = _page;
     if (page != null) page.query = _query.text;
     setState(() => _pages.add(_Page(kind, projectId, botId)));
+    if (page == null) widget.onPageChanged?.call(true);
     _query.text = '';
     if (kind == _PageKind.search) {
       _field.requestFocus();
@@ -225,17 +297,20 @@ class _SidebarState extends State<Sidebar> {
     }
   }
 
-  void _back() {
-    if (_pages.isEmpty) return;
+  bool back() {
+    if (_pages.isEmpty) return false;
     setState(() => _pages.removeLast());
+    if (_pages.isEmpty) widget.onPageChanged?.call(false);
     _query.text = _page?.query ?? '';
     _field.unfocus();
+    return true;
   }
 
   /// Leaves every page: a chat was chosen.
   void _done() {
     if (_pages.isEmpty) return;
     setState(_pages.clear);
+    widget.onPageChanged?.call(false);
     _query.text = '';
     _field.unfocus();
   }
@@ -246,13 +321,15 @@ class _SidebarState extends State<Sidebar> {
   }
 
   Future<void> _holdChat(api.ChatSummary chat) async {
+    final projectId = _chatProject[chat.id];
+    final onChoice = widget.onChatChoice;
     final choice = await showChatSheet(
       context,
       chat: chat,
       projects: _projects,
-      projectId: _projectOf(chat.id),
+      projectId: projectId,
     );
-    if (choice != null) widget.onChatChoice(chat, choice);
+    if (mounted && choice != null) onChoice(chat, projectId, choice);
   }
 
   Future<void> _holdBot(api.BotInfo bot) async {
@@ -264,50 +341,46 @@ class _SidebarState extends State<Sidebar> {
   Widget build(BuildContext context) {
     final page = _page;
     final searching = page != null;
-    return PopScope(
-      canPop: !searching,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _back();
-      },
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (page != null && page.kind != _PageKind.search) _heading(page),
-          PhoneFocusRegion(child: _searchHeader(page)),
-          if (!searching) PhoneFocusRegion(child: _nav()),
-          Expanded(
-            child: PhoneFocusRegion(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    child: Offstage(
-                      offstage: searching,
-                      child: TickerMode(
-                        enabled: !searching,
-                        child: ExcludeFocus(
-                          excluding: searching,
-                          child: _lists(),
-                        ),
+    if (!searching) _retainedLists = _lists();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (page != null && page.kind != _PageKind.search) _heading(page),
+        PhoneFocusRegion(child: _searchHeader(page)),
+        if (!searching) PhoneFocusRegion(child: _nav()),
+        Expanded(
+          child: PhoneFocusRegion(
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Offstage(
+                    offstage: searching,
+                    child: TickerMode(
+                      enabled: !searching,
+                      child: ExcludeFocus(
+                        excluding: searching,
+                        child: _retainedLists,
                       ),
                     ),
                   ),
-                  if (page != null) Positioned.fill(child: _pageBody(page)),
-                ],
-              ),
+                ),
+                if (page != null) Positioned.fill(child: _pageBody(page)),
+              ],
             ),
           ),
-          if (!searching)
-            PhoneFocusRegion(
-              child: DrawerFooter(
-                machine: widget.machineLabel ?? 'No machine',
-                needs: widget.attention?.count ?? 0,
-                onMachine: widget.onMachine,
-                onDashboard: widget.onDashboard,
-                onSettings: widget.onSettings,
-              ),
+        ),
+        if (!searching)
+          PhoneFocusRegion(
+            child: DrawerFooter(
+              machine: widget.machineLabel ?? 'No machine',
+              needs: widget.attention?.count ?? 0,
+              onMachine: widget.onMachine,
+              onDashboard: widget.onDashboard,
+              onUsage: widget.onUsage,
+              onSettings: widget.onSettings,
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 
@@ -316,7 +389,7 @@ class _SidebarState extends State<Sidebar> {
     final title = switch (page.kind) {
       _PageKind.project => _projectTitle(page.projectId),
       _PageKind.bot => _botFor(page)?.name ?? '',
-      _ => 'Projects',
+      _ => 'All chats',
     };
     return SizedBox(
       height: 56,
@@ -327,7 +400,7 @@ class _SidebarState extends State<Sidebar> {
             _IconButton(
               glyph: SidebarGlyph.back,
               label: 'Back to navigation',
-              onTap: _back,
+              onTap: back,
             ),
             const SizedBox(width: 7.2),
             Expanded(
@@ -365,7 +438,7 @@ class _SidebarState extends State<Sidebar> {
     final hint = switch (page?.kind) {
       _PageKind.project => 'Search project chats...',
       _PageKind.bot => 'Search bot chats...',
-      _PageKind.projects => 'Search projects...',
+      _PageKind.chats => 'Search chats...',
       _ => 'Search all chats...',
     };
     return Padding(
@@ -387,7 +460,7 @@ class _SidebarState extends State<Sidebar> {
               _IconButton(
                 glyph: searching ? SidebarGlyph.back : SidebarGlyph.search,
                 label: searching ? 'Close search' : 'Open search',
-                onTap: searching ? _back : () => _open(_PageKind.search),
+                onTap: searching ? back : () => _open(_PageKind.search),
               ),
             Expanded(
               child: searching
@@ -403,9 +476,14 @@ class _SidebarState extends State<Sidebar> {
                         textInputAction: TextInputAction.search,
                         cursorColor: colors.textPrimary,
                         style: drawerStyle(colors.textPrimary),
+                        // The pill is the field; the theme's outline
+                        // borders would draw a second box inside it.
                         decoration: InputDecoration.collapsed(
                           hintText: hint,
                           hintStyle: drawerStyle(colors.textMuted),
+                        ).copyWith(
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
                         ),
                       ),
                     )
@@ -494,122 +572,215 @@ class _SidebarState extends State<Sidebar> {
   Widget _chatRow(
     api.ChatSummary chat, {
     bool nested = false,
+    bool last = false,
     bool botPage = false,
   }) => DrawerChatRow(
     key: ValueKey('chat-${chat.id}'),
     title: chat.title,
-    needsOk: botPage && (widget.attention?.rows.any((row) =>
-        row.chatId == chat.id && !row.seen && row.kind is api.AttentionKind_BotAsk) ?? false),
     nested: nested,
+    last: last,
     selected: chat.id == widget.currentChatId,
-    status: _status(chat.id),
+    status: botPage && _botAsks(chat.id)
+        ? api.PhoneRowStatus.ask
+        : _status(chat.id),
+    time: relativeTime(chat.updatedAt, nowSeconds()),
     onTap: () => _openChat(chat),
     onLongPress: () => unawaited(_holdChat(chat)),
   );
 
+  /// A bot in this chat asks for your OK and you haven't seen it.
+  bool _botAsks(int chatId) =>
+      widget.attention?.rows.any(
+        (row) =>
+            row.chatId == chatId &&
+            !row.seen &&
+            row.kind is api.AttentionKind_BotAsk,
+      ) ??
+      false;
+
+  bool _needsYou(int? chatId) => _rank(_status(chatId)) < 2;
+
+  /// Chats that need you lead; the rest keep their order.
+  List<api.ChatSummary> _needsFirst(List<api.ChatSummary> chats) => [
+    for (final chat in chats)
+      if (_needsYou(chat.id)) chat,
+    for (final chat in chats)
+      if (!_needsYou(chat.id)) chat,
+  ];
+
   /// A row's second line: working, else the last thing said, else nothing yet.
-  static String _detail(String? preview, bool working) {
+  static String _detail(bool hasChats, String? preview, bool working) {
     if (working) return 'Working…';
-    return (preview == null || preview.isEmpty) ? 'No chats yet' : preview;
+    return hasChats ? preview ?? '' : 'No chats yet';
   }
 
   Widget _botsPane() {
     final now = nowSeconds();
-    final chats = {for (final chat in _chats) chat.id: chat};
     final seeds = {for (final bot in widget.bots) bot.id: faceSeed(bot)};
-    final words = {for (final row in widget.latest) row.chatId: row.preview};
-    final threads = {
-      for (final row in widget.latest)
-        if (row.botId != null) row.botId!: row.chatId,
-    };
-    final groups = [
-      for (final chat in _chats)
-        if (chat.botIds.length > 1) chat,
-    ];
-    return _pane('bots', [
-      for (final rank in [0, 1, 2]) ...[
-      for (final bot in widget.bots)
-        if (_rank(_status(threads[bot.id], bot: true)) == rank)
-        Builder(
-          key: ValueKey('bot-${bot.id}'),
-          builder: (context) {
-            final threadId = threads[bot.id];
-            final status = _status(threadId, bot: true);
-            final working = status == api.PhoneRowStatus.working;
-            return DrawerBotRow(
-              face: BotAvatar(
-                seed: faceSeed(bot),
-                picture: bot.icon,
-                size: 40,
-                working: working,
-              ),
-              status: status,
-              name: bot.name,
-              time: relativeTime(chats[threadId]?.updatedAt, now),
-              detail: _detail(words[threadId], working),
-              selected:
-                  widget.currentBotId == bot.id ||
-                  (threadId != null && threadId == widget.currentChatId),
-              onTap: () => _open(_PageKind.bot, null, bot.id),
-              onLongPress: () => unawaited(_holdBot(bot)),
-            );
-          },
-        ),
-      for (final chat in groups)
-        if (_rank(_status(chat.id, bot: true)) == rank)
-        DrawerBotRow(
-          key: ValueKey('group-${chat.id}'),
-          face: BotCluster(
-            seeds: [for (final id in chat.botIds) seeds[id] ?? id],
-            size: 40,
+    final ranked = [<Object>[], <Object>[], <Object>[]];
+    for (final bot in widget.bots) {
+      ranked[_rank(_status(_threads[bot.id], bot: true))].add(bot);
+    }
+    for (final chat in _groupChats) {
+      ranked[_rank(_status(chat.id, bot: true))].add(chat);
+    }
+    final rows = [for (final bucket in ranked) ...bucket];
+    final newBotIndex = rows.length + (widget.bots.isEmpty ? 1 : 0);
+    return ListView.builder(
+      key: const PageStorageKey('bots'),
+      padding: const EdgeInsets.fromLTRB(drawerGutter, 0, drawerGutter, 10.8),
+      itemCount: newBotIndex + 1,
+      itemBuilder: (context, index) {
+        if (index < rows.length) {
+          final row = rows[index];
+          if (row is api.BotInfo) return _botRow(row, now);
+          final chat = row as api.ChatSummary;
+          final status = _status(chat.id, bot: true);
+          return DrawerBotRow(
+            key: ValueKey('group-${chat.id}'),
+            face: BotCluster(
+              seeds: [for (final id in chat.botIds) seeds[id] ?? id],
+              size: 40,
+            ),
+            name: chat.title,
+            time: relativeTime(chat.updatedAt, now),
+            status: status,
+            detail: _detail(
+              true,
+              _words[chat.id],
+              status == api.PhoneRowStatus.working,
+            ),
+            selected: chat.id == widget.currentChatId,
+            unread: _unread(chat),
+            onTap: () => _openChat(chat),
+            onLongPress: () => unawaited(_holdChat(chat)),
+          );
+        }
+        if (index == rows.length && widget.bots.isEmpty) {
+          return _empty('No bots yet.');
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 3.6),
+          child: DrawerNavRow(
+            glyph: SidebarGlyph.plus,
+            label: 'New bot',
+            semanticLabel: 'Create bot',
+            quiet: true,
+            onTap: widget.onNewBot,
           ),
-          name: chat.title,
-          time: relativeTime(chat.updatedAt, now),
-          status: _status(chat.id, bot: true),
-          detail: _detail(words[chat.id], _status(chat.id, bot: true) == api.PhoneRowStatus.working),
-          selected: chat.id == widget.currentChatId,
-          onTap: () => _openChat(chat),
-          onLongPress: () => unawaited(_holdChat(chat)),
-        ),
-      ],
-      if (widget.bots.isEmpty) _empty('No bots yet.'),
-      Padding(
-        padding: const EdgeInsets.only(top: 3.6),
-        child: DrawerNavRow(
-          glyph: SidebarGlyph.plus,
-          label: 'New bot',
-          semanticLabel: 'Create bot',
-          quiet: true,
-          onTap: widget.onNewBot,
-        ),
+        );
+      },
+    );
+  }
+
+  /// Replies you haven't read; none for the open chat.
+  int _unread(api.ChatSummary? chat) =>
+      chat == null || chat.id == widget.currentChatId ? 0 : chat.unread;
+
+  Widget _botRow(api.BotInfo bot, int now) {
+    final threadId = _threads[bot.id];
+    final status = _status(threadId, bot: true);
+    final working = status == api.PhoneRowStatus.working;
+    return DrawerBotRow(
+      key: ValueKey('bot-${bot.id}'),
+      face: BotAvatar(
+        seed: faceSeed(bot),
+        picture: bot.icon,
+        size: 40,
+        working: working,
+      ),
+      status: status,
+      name: bot.name,
+      time: relativeTime(_chatById[threadId]?.updatedAt, now),
+      detail: _detail(
+        threadId != null || _botChats.containsKey(bot.id),
+        _words[threadId],
+        working,
+      ),
+      selected:
+          widget.currentBotId == bot.id ||
+          (threadId != null && threadId == widget.currentChatId),
+      unread: _unread(_chatById[threadId]),
+      onTap: () => _open(_PageKind.bot, null, bot.id),
+      onLongPress: () => unawaited(_holdBot(bot)),
+    );
+  }
+
+  Widget _projectsPane() {
+    // Projects with a chat that needs you lead.
+    final projects = [
+      for (final project in _projects)
+        if (_hasNeeds(project)) project,
+      for (final project in _projects)
+        if (!_hasNeeds(project)) project,
+    ];
+    return _pane('projects', [
+      for (final (index, project) in projects.indexed) _branch(project, index),
+      DrawerNavRow(
+        glyph: SidebarGlyph.plus,
+        label: 'New project',
+        semanticLabel: 'Create project',
+        quiet: true,
+        onTap: widget.onCreateProject,
       ),
     ]);
   }
 
-  Widget _projectsPane() {
+  bool _hasNeeds(api.ProjectGroup project) =>
+      (_projectChats[project.projectId] ?? const <api.ChatSummary>[]).any(
+        (chat) => _needsYou(chat.id),
+      );
+
+  bool _isOpen(api.ProjectGroup project, int index) =>
+      _opened[project.projectId] ??
+      (index < 2 ||
+          (widget.currentChatId != null &&
+              _chatProject[widget.currentChatId] == project.projectId));
+
+  /// A project: its name (with its chat count while closed), New chat in it,
+  /// and while open its newest chats, then Show all.
+  Widget _branch(api.ProjectGroup project, int index) {
     final colors = KantoColors.of(context);
-    return _pane('projects', [
-      // The overview shows four projects, each with its two newest chats;
-      // Find a project opens every one.
-      for (final project in _projects.take(4))
-        Padding(
-          key: ValueKey('project-${project.projectId}'),
-          padding: const EdgeInsets.only(bottom: 5.4),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    final id = project.projectId!;
+    final open = _isOpen(project, index);
+    final chats = _needsFirst(_projectChats[id] ?? const []);
+    final shown = chats.take(_preview).toList();
+    // The chat you are in stays in view.
+    final current = chats
+        .skip(_preview)
+        .where((chat) => chat.id == widget.currentChatId)
+        .firstOrNull;
+    if (current != null) shown.add(current);
+    final create = widget.onNewProjectChat;
+    return Padding(
+      key: ValueKey('project-$id'),
+      padding: const EdgeInsets.only(bottom: 1.8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Stack(
             children: [
               DrawerTap(
-                onTap: () => _open(_PageKind.project, project.projectId),
+                onTap: () => setState(() => _opened[id] = !open),
                 label: project.title,
+                semanticValue: open
+                    ? 'Open'
+                    : chats.isEmpty
+                    ? 'Closed'
+                    : 'Closed, ${chats.length} chats',
                 child: SizedBox(
                   height: drawerRow,
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: drawerPad),
+                    padding: const EdgeInsets.only(
+                      left: 7.2,
+                      right: drawerRow,
+                    ),
                     child: Row(
                       children: [
                         SidebarIcon(
                           SidebarGlyph.folder,
-                          color: colors.textMuted,
+                          size: 18,
+                          color: colors.textSecondary,
                         ),
                         const SizedBox(width: drawerPad),
                         Expanded(
@@ -619,67 +790,99 @@ class _SidebarState extends State<Sidebar> {
                             overflow: TextOverflow.ellipsis,
                             style: drawerStyle(
                               colors.textPrimary,
-                              weight: FontWeight.w500,
+                              weight: FontWeight.w600,
                             ),
                           ),
+                        ),
+                        if (!open && chats.isNotEmpty) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            '${chats.length}',
+                            style: drawerStyle(colors.textMuted, size: 13)
+                                .copyWith(
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                          ),
+                        ],
+                        const SizedBox(width: 8),
+                        SidebarIcon(
+                          open ? SidebarGlyph.chevron : SidebarGlyph.right,
+                          size: 16,
+                          color: colors.textMuted,
                         ),
                       ],
                     ),
                   ),
                 ),
               ),
-              const SizedBox(height: .9),
-              for (final chat in ([
-                ...project.chats,
-              ]..sort(_newestFirst)).take(2))
-                _chatRow(chat, nested: true),
-              const SizedBox(height: 2.7),
+              Positioned(
+                top: 0,
+                right: 0,
+                child: _IconButton(
+                  glyph: SidebarGlyph.plus,
+                  label: 'New chat in ${project.title}',
+                  onTap: create == null
+                      ? null
+                      : () {
+                          _done();
+                          create(id);
+                        },
+                ),
+              ),
             ],
           ),
-        ),
-      DrawerNavRow(
-        glyph: SidebarGlyph.plus,
-        label: 'New project',
-        semanticLabel: 'Create project',
-        quiet: true,
-        onTap: widget.onCreateProject,
+          if (open && shown.isNotEmpty) ...[
+            for (final chat in shown)
+              _chatRow(chat, nested: true, last: chat == shown.last),
+            if (chats.length > _preview)
+              DrawerEndRow(
+                label: 'Show all ${chats.length}',
+                nested: true,
+                onTap: () => _open(_PageKind.project, id),
+              ),
+          ],
+        ],
       ),
-      DrawerNavRow(
-        glyph: SidebarGlyph.search,
-        label: 'Find a project',
-        semanticLabel: 'Search projects',
-        quiet: true,
-        onTap: () => _open(_PageKind.projects),
-      ),
-    ]);
+    );
   }
 
   Widget _chatsPane() {
-    final chats = _chats;
-    return _pane('chats', [
-      for (final chat in chats) _chatRow(chat),
-      if (chats.isEmpty) _empty('No chats yet.'),
-    ]);
+    final chats = _needsFirst(_loose);
+    final end = DrawerEndRow(
+      label: 'Show all',
+      onTap: () => _open(_PageKind.chats),
+    );
+    if (chats.isEmpty) return _pane('chats', [_empty('No chats yet.'), end]);
+    return ListView.builder(
+      key: const PageStorageKey('chats'),
+      padding: const EdgeInsets.fromLTRB(drawerGutter, 0, drawerGutter, 10.8),
+      itemCount: chats.length + 1,
+      itemBuilder: (context, index) =>
+          index < chats.length ? _chatRow(chats[index]) : end,
+    );
   }
 
   Widget _pageBody(_Page page) {
     final colors = KantoColors.of(context);
     final needle = page.query.trim().toLowerCase();
-    final ready = page.kind != _PageKind.search || needle.runes.length >= 2;
-    final chats = switch (page.kind) {
-      _PageKind.projects => <api.ChatSummary>[],
-      _PageKind.project => [
-        for (final group in _projects)
-          if (group.projectId == page.projectId) ...group.chats,
-      ]..sort(_newestFirst),
+    final search = page.kind == _PageKind.search;
+    // Search opens on your recent chats until two characters are typed.
+    final recent = search && needle.runes.length < 2;
+    final List<api.ChatSummary> source = switch (page.kind) {
+      _PageKind.chats => _loose,
+      _PageKind.project => _projectChats[page.projectId] ?? const [],
       _PageKind.search => _chats,
-      _PageKind.bot => [
-        for (final chat in _chats)
-          if (chat.botIds.length == 1 && chat.botIds.single == page.botId) chat,
-      ],
-    }.where((chat) => chat.title.toLowerCase().contains(needle)).toList();
-    final projects = page.kind == _PageKind.project || page.kind == _PageKind.bot
-        ? <api.ProjectGroup>[]
+      _PageKind.bot => _botChats[page.botId] ?? const [],
+    };
+    final chats = recent
+        ? source.take(_recent).toList()
+        : source
+              .where((chat) => chat.title.toLowerCase().contains(needle))
+              .toList();
+    final projects = !search || recent
+        ? const <api.ProjectGroup>[]
         : _projects
               .where((group) => group.title.toLowerCase().contains(needle))
               .toList();
@@ -688,9 +891,11 @@ class _SidebarState extends State<Sidebar> {
     final shownProjects = projects
         .take(page.limit - shownChats.length)
         .toList();
-    final heading = page.kind == _PageKind.project
+    final project = page.kind == _PageKind.project
         ? _projectTitle(page.projectId)
-        : 'Chats';
+        : null;
+    // The machine has older chats than the list holds.
+    final older = recent ? null : widget.onMoreChats;
 
     Widget status(String text) => ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 86.4),
@@ -718,6 +923,7 @@ class _SidebarState extends State<Sidebar> {
     );
 
     final bot = _botFor(page);
+    final edit = widget.onEditProject;
     final rows = <Widget>[
       if (bot != null)
         Row(
@@ -725,7 +931,10 @@ class _SidebarState extends State<Sidebar> {
           children: [
             TextButton(
               onPressed: () => widget.onNewBotChat(bot),
-              child: Text('New chat', semanticsLabel: 'New chat with ${bot.name}'),
+              child: Text(
+                'New chat',
+                semanticsLabel: 'New chat with ${bot.name}',
+              ),
             ),
             TextButton(
               onPressed: () => widget.onBotChoice(bot, BotChoice.edit),
@@ -733,74 +942,50 @@ class _SidebarState extends State<Sidebar> {
             ),
           ],
         ),
-      if (page.kind == _PageKind.projects)
+      if (project != null)
         Align(
           alignment: Alignment.centerRight,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 7.2),
-            child: DrawerTap(
-              onTap: widget.onCreateProject,
-              radius: 5.4,
-              label: 'New project',
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: drawerRow),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8.1),
-                  child: Center(
-                    widthFactor: 1,
-                    child: Text(
-                      'New project',
-                      style: drawerStyle(colors.textSecondary, size: 10.8),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          child: TextButton(
+            onPressed: edit == null
+                ? null
+                : () {
+                    _done();
+                    edit(page.projectId!);
+                  },
+            child: Text('Edit project', semanticsLabel: 'Edit $project'),
           ),
         ),
-      if (needle.isNotEmpty && ready)
+      if (needle.isNotEmpty && !recent)
         section(total == 1 ? '1 match' : '$total matches'),
-      if (!ready)
-        status('Type at least 2 characters')
-      else if (total == 0) ...[
-        if (needle.isEmpty && page.kind == _PageKind.project) ...[
+      if (total == 0) ...[
+        if (needle.isEmpty && project != null) ...[
           status('No chats yet'),
-          _newChatIn(page.projectId!, heading),
+          _newChatIn(page.projectId!, project),
+        ] else if (needle.isEmpty && page.kind == _PageKind.chats) ...[
+          status('No chats yet'),
+          _newChatAction('New chat', _newChat),
         ] else if (needle.isEmpty && bot != null) ...[
           status('No chats yet'),
-          _newChatAction('New chat with ${bot.name}', () => widget.onNewBotChat(bot)),
+          _newChatAction(
+            'New chat with ${bot.name}',
+            () => widget.onNewBotChat(bot),
+          ),
         ] else
-          status('No results found'),
+          status('No results'),
       ] else ...[
         if (shownChats.isNotEmpty) ...[
-          if (page.kind == _PageKind.search) section('Chats'),
-          for (final chat in shownChats)
-            _chatRow(chat, botPage: bot != null),
+          if (search) section(recent ? 'Recent chats' : 'Chats'),
+          for (final chat in shownChats) _chatRow(chat, botPage: bot != null),
         ],
         if (shownProjects.isNotEmpty) ...[
-          if (page.kind == _PageKind.search) section('Projects'),
-          for (final project in shownProjects) _projectResult(project),
+          section('Projects'),
+          for (final group in shownProjects) _projectResult(group),
         ],
-        if (total > page.limit)
-          DrawerTap(
-            onTap: () => setState(() => page.limit += _pageSize),
-            radius: 10.8,
-            label: 'Load more',
-            child: SizedBox(
-              height: drawerRow,
-              child: Center(
-                child: Text(
-                  'Load more',
-                  style: drawerStyle(
-                    colors.textMuted,
-                    size: 10.8,
-                    weight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ),
-          ),
       ],
+      if (!recent && total > page.limit)
+        _moreButton(() => setState(() => page.limit += _pageSize))
+      else if (older != null)
+        _moreButton(older),
     ];
     return ColoredBox(
       color: colors.navigationCanvas,
@@ -812,13 +997,49 @@ class _SidebarState extends State<Sidebar> {
     );
   }
 
-  Widget _newChatIn(int projectId, String name) =>
-      _newChatAction('New chat in $name', () {
-        _done();
-        widget.onNewProjectChat(projectId);
-      });
+  /// New chat from the All chats page.
+  VoidCallback? get _newChat {
+    final create = widget.onNewChat;
+    if (create == null) return null;
+    return () {
+      _done();
+      create();
+    };
+  }
 
-  Widget _newChatAction(String label, VoidCallback onTap) {
+  Widget _moreButton(VoidCallback tap) => DrawerTap(
+    onTap: tap,
+    radius: 10.8,
+    label: 'Load more',
+    child: SizedBox(
+      height: drawerRow,
+      child: Center(
+        child: Text(
+          'Load more',
+          style: drawerStyle(
+            KantoColors.of(context).textMuted,
+            size: 10.8,
+            weight: FontWeight.w600,
+          ),
+        ),
+      ),
+    ),
+  );
+
+  Widget _newChatIn(int projectId, String name) {
+    final create = widget.onNewProjectChat;
+    return _newChatAction(
+      'New chat in $name',
+      create == null
+          ? null
+          : () {
+              _done();
+              create(projectId);
+            },
+    );
+  }
+
+  Widget _newChatAction(String label, VoidCallback? onTap) {
     final colors = KantoColors.of(context);
     return DrawerTap(
       onTap: onTap,
@@ -898,7 +1119,7 @@ class _IconButton extends StatelessWidget {
 
   final SidebarGlyph glyph;
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {

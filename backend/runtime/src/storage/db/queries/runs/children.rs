@@ -6,7 +6,20 @@
 //! SQLite that first write acquires the writer reservation before any read
 //! snapshot, serializing child admission with subtree cancellation.
 
-use crate::storage::db::{with_transaction, Transaction};
+use crate::storage::db::{with_transaction, Database, Transaction};
+
+/// Read a child's close-out state without requiring an executable snapshot.
+pub(crate) async fn recovery_snapshot(
+    database: &Database,
+    child: &str,
+) -> anyhow::Result<Option<(String, i64, String)>> {
+    Ok(sqlx::query_as(
+        "select lifecycle_status,chat_id,request_json from agent_runs where id=$1 and parent_run_id is not null",
+    )
+    .bind(child)
+    .fetch_optional(database.pool())
+    .await?)
+}
 
 /// A completed root is still alive for its background workers, which keep
 /// delegating under their own running parent; a stopped root is not.
@@ -110,10 +123,10 @@ pub async fn insert_message(
     tx: &mut Transaction<'_>,
     chat: i64,
     prompt: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     super::super::conversations::save_message_in(
         tx,
-        &kanto_contracts::conversations::sessions::StoredMessage {
+        &crate::conversations::StoredMessage {
             steered: false,
             bot_id: None,
             id: 0,
@@ -129,8 +142,7 @@ pub async fn insert_message(
             attachments: Vec::new(),
         },
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

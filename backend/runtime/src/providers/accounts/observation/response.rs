@@ -101,7 +101,7 @@ pub(crate) async fn record(
     let sample =
         quota_reporting_snapshot(provider, account, u64::try_from(revision)?, &observation);
     UsageReporting::new(database.clone())
-        .record_quota(principal, &sample)
+        .record_passive_quota(principal, &sample)
         .await
 }
 

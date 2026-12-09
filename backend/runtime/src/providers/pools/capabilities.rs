@@ -210,9 +210,7 @@ pub(super) fn reasons(
         .reasoning
         .filter(|r| *r != ThinkingVariant::Default)
     {
-        if caps.reasoning.value().is_none_or(|r| {
-            !r.supported || r.wire_format.value().is_none() || !r.variants.contains(&reasoning)
-        }) {
+        if !crate::providers::inference::client::allows_thinking(model, reasoning) {
             reasons.push(RouteUnavailable::ReasoningUnsupported);
         }
     }

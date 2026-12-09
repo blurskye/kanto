@@ -24,7 +24,7 @@ void main() {
     for (final choice in [a, b, c]) {
       expect(await first.toggleModelFavorite(choice), isTrue);
     }
-    await first.update(first.value!.copyWith(showStats: true));
+    await first.update((saved) => saved.copyWith(showStats: true));
     final reloaded = PhonePreferences(bridge);
     addTearDown(reloaded.dispose);
     await reloaded.load();

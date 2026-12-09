@@ -1,5 +1,15 @@
 //! Explicit, compare-and-set sidebar actions. Deletion confirms the last message seen.
 use serde::{Deserialize, Serialize};
+
+/// Current values for confirming a chat edit. The watermark includes every message role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatEditSnapshot {
+    pub title: String,
+    pub project_id: Option<i64>,
+    pub project_title: Option<String>,
+    pub last_message_id: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatAction {
     Rename { title: String },

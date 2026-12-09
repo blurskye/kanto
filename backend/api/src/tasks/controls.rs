@@ -20,15 +20,13 @@ pub async fn task_operation_id() -> Result<String, ServerFnError> {
     }
 }
 
-#[post("/api/tasks/steer", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/tasks/steer", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn steer_task(input: SteerTask) -> Result<SteeringReceipt, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let c = crate::agent_runtime::run_context().await?;
-        let c = c.run_context();
-        return kanto_runtime::tasks::steering::submit(c.database, &principal, &input)
+        return kanto_runtime::tasks::steering::submit(&caller, &input)
             .await
-            .map_err(super::error);
+            .map_err(super::submit_error);
     }
     #[cfg(not(feature = "server"))]
     {

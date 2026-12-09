@@ -1,78 +1,119 @@
-//! Settings › Bots on the wide layout: the bot defaults, then the list. Each bot
-//! opens as its own page (`Bots / Kanto`), and a connection opens under it
-//! (`Bots / Kanto / Telegram`). The phone keeps its own bot page.
-mod detail;
-mod engine;
+//! Settings › Bots: the bot defaults, then the list, each bot by its face. On
+//! the wide layout each bot opens as its own page (`Bots / Kanto`), and a
+//! connection opens under it (`Bots / Kanto / Telegram`); the phone opens the
+//! same page over everything.
+pub(crate) mod grants;
+mod page;
 
-use super::kit::{use_detail, DetailPage, SkCard, SkIcon, SkPage, SkRow, SkSection, SkSeg};
+use super::kit::{
+    use_detail, DetailPage, PhoneDetailPage, SkAddRow, SkCard, SkPage, SkRow, SkSection, SkSeg,
+    SkSwitch,
+};
 use crate::components::shared::avatar::BotAvatar;
 use crate::features::bots::{self, NEW_BOT};
 use crate::models::AppState;
 use crate::primitives::controls::Button;
 use dioxus::prelude::*;
-use kanto_contracts::bots::CopyMethod;
 
-pub(crate) use detail::{BotDetail, Link};
+pub(crate) use page::{engine_label, made_projects, problem, started_chat_meta, BotPage, Link};
 
 const STYLE: &str = include_str!("../../../assets/settings-bots.css");
 
 #[component]
-pub(crate) fn DesktopBotsPanel(app: Signal<AppState>, active: bool) -> Element {
+pub(crate) fn BotsPanel(
+    app: Signal<AppState>,
+    active: bool,
+    compact: bool,
+    /// The phone's open bot, from its route.
+    #[props(default)]
+    phone_item: Option<String>,
+) -> Element {
     let detail = use_detail();
+    let navigator = use_navigator();
+    let open = move |id: String| {
+        if compact {
+            super::open_phone_item(navigator, "bots", id);
+        } else {
+            detail.open(id);
+        }
+    };
     let connection = try_consume_context::<crate::features::session::Connection>();
-    bots::use_bots(app, connection, active);
+    let retry = bots::use_bots(app, connection, active);
+    let latest = crate::features::bots::latest::use_latest(app);
+    let in_place = super::general_preferences::bots_in_place();
     let state = app.read();
-    let copy = state.preferences.bots.copy_method;
-    let no_configuration = state.configuration.is_none();
-    let items = state.bots.items.clone();
+    let mut items = state.bots.items.clone();
     let read_failed = state.bots.read_failed;
     let loading = state.bots.loading;
-    let empty = items.is_empty();
+    let empty = state.bots.loaded && items.is_empty();
     drop(state);
-    let item = detail.item();
+    let latest = latest();
+    // The sidebar's order, so both lists read the same.
+    if !in_place {
+        items.sort_by_key(|bot| {
+            let at = latest
+                .threads
+                .get(&bot.id)
+                .and_then(|thread| thread.updated_at);
+            (at.is_none(), std::cmp::Reverse(at.unwrap_or(0)))
+        });
+    }
+    let item = if compact { phone_item } else { detail.item() };
     rsx! {
         style { dangerous_inner_html: STYLE }
         style { dangerous_inner_html: crate::components::shared::avatar::STYLE }
         SkPage { label: "Bots",
             SkSection { title: "Bot defaults",
                 SkCard {
-                    SkRow { title: "Project copies", meta: "How a bot's own copy of a project is made",
-                        end: rsx! { SkSeg { label: "Project copies", labels: vec!["Git worktree", "Plain copy"],
-                            selected: Some(if copy == CopyMethod::PlainCopy { 1 } else { 0 }), disabled: no_configuration,
-                            on_change: move |index: usize| crate::features::configuration::set_bot_copy_method(app,
-                                if index == 1 { CopyMethod::PlainCopy } else { CopyMethod::Worktree }) } }
-                    }
+                    SkRow { title: "Keep bots in place",
+                        end: rsx! { SkSwitch { label: "Keep bots in place", value: in_place,
+                            on_change: move |on: bool| super::general_preferences::set_bots_in_place(on) } } }
                 }
             }
             SkSection { title: "Bots",
-                actions: rsx! { Button { r#type: "button", class: "sk-btn", onclick: move |_| detail.open(NEW_BOT), SkIcon { name: "plus" } "New bot" } },
                 div { class: "sk-card",
-                    for bot in items {
-                        SkRow { key: "{bot.id}", title: bot.name.clone(), meta: summary(&bot),
-                            leading: rsx! { span { class: "sk-bot-face", BotAvatar { id: bot.id.clone(), size: 28 } } },
-                            onclick: { let id = bot.id.clone(); move |_| detail.open(id.clone()) } }
+                    for bot in items.iter() {
+                        SkRow { key: "{bot.id}", title: bot.name.clone(), meta: summary(bot, latest.threads.get(&bot.id)),
+                            leading: rsx! { span { class: "sk-row-icon sk-bot-face", BotAvatar { id: bot.id.clone(), size: 20, row: true, badge: false } } },
+                            onclick: { let id = bot.id.clone(); move |_| open(id.clone()) } }
                     }
-                    if empty {
-                        if loading && !read_failed {
-                            crate::components::shared::sidebar::browse::LoadingRows {}
-                        } else if !read_failed {
-                            div { class: "sk-empty", "No bots" }
-                        }
+                    if read_failed {
+                        RosterError { loading, retry }
+                    } else if loading && items.is_empty() {
+                        crate::components::shared::sidebar::browse::LoadingRows {}
+                    } else if empty {
+                        p { class: "sk-empty-line", "No bots yet" }
                     }
+                    SkAddRow { label: "Add bot", on_click: move |_| open(NEW_BOT.to_owned()) }
                 }
             }
         }
         if let Some(item) = item.filter(|_| active) {
-            BotPageRoute { key: "{item}", app, item,
-                on_close: move |_| detail.close(),
+            BotPageRoute { key: "{item}", app, item, retry, compact,
+                on_close: move |_| if compact { super::close_phone_item(navigator, "bots") } else { detail.close() },
                 on_link: move |link: Link| link.open(app, dioxus::router::navigator()) }
         }
     }
 }
 
-/// The list's second line: where it runs and how it asks.
-fn summary(bot: &kanto_contracts::bots::Bot) -> String {
-    bot.engine.label().to_owned()
+#[component]
+fn RosterError(loading: bool, retry: EventHandler<()>) -> Element {
+    rsx! {
+        p { role: "alert", class: "sk-alert", "Couldn't load bots." }
+        Button { r#type: "button", class: "sk-btn", disabled: loading,
+            onclick: move |_| retry.call(()), "Retry" }
+    }
+}
+
+/// The list's second line: what it last said, else where it runs.
+fn summary(
+    bot: &kanto_contracts::bots::Bot,
+    thread: Option<&crate::features::bots::latest::Thread>,
+) -> String {
+    match thread {
+        Some(thread) if !thread.preview.is_empty() => thread.preview.clone(),
+        _ => engine_label(bot.engine.kind()).to_owned(),
+    }
 }
 
 /// Takes the bot's draft once it is in the roster, and goes back to the list
@@ -81,6 +122,8 @@ fn summary(bot: &kanto_contracts::bots::Bot) -> String {
 fn BotPageRoute(
     app: Signal<AppState>,
     item: String,
+    retry: EventHandler<()>,
+    compact: bool,
     on_close: EventHandler<()>,
     on_link: EventHandler<Link>,
 ) -> Element {
@@ -117,20 +160,25 @@ fn BotPageRoute(
     let connections = crate::features::connectors::desktop::use_connections(app);
     if !owned() {
         let state = app.read();
+        let failed = state.bots.read_failed;
+        let loading = state.bots.loading;
         let missing = id.is_some() && state.bots.loaded && !state.bots.saving;
         let title = id
             .as_deref()
             .and_then(|id| state.bots.by_id(id))
             .map_or_else(|| "New bot".to_owned(), |bot| bot.name.clone());
-        return rsx! {
-            DetailPage { title,
-                if missing { div { class: "sk-empty", role: "status", "This bot no longer exists." } }
-            }
+        let body = rsx! {
+            if failed { RosterError { loading, retry } }
+            else if missing { div { class: "sk-empty", role: "status", "This bot no longer exists." } }
         };
+        if compact {
+            return rsx! { PhoneDetailPage { title, hero: false, on_back: on_close, {body} } };
+        }
+        return rsx! { DetailPage { title, {body} } };
     }
     let epoch = app.read().bots.draft_epoch;
     rsx! {
-        BotDetail { key: "{epoch}", app, connections, on_close, on_link }
+        BotPage { key: "{epoch}", app, connections, compact, on_close, on_link }
         crate::features::connectors::desktop::ConnectionPage { app, connections }
     }
 }

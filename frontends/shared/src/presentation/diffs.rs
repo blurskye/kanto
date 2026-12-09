@@ -2,8 +2,8 @@
 //!
 //! The small-input path computes a longest common subsequence and, on a tie
 //! between removing and adding, prefers the removal so replacements keep the
-//! familiar before-then-after order. Inputs whose `before.len() *
-//! after.len()` exceeds [`MAX_LCS_CELLS`] take the explicit bounded fallback:
+//! familiar before-then-after order. Empty inputs and inputs whose table would
+//! exceed [`MAX_LCS_CELLS`] take the explicit bounded fallback:
 //! the longest common prefix and suffix stay `Context` and the changed middle
 //! is emitted as `Remove*` followed by `Add*`. The fallback never reorders
 //! unrelated lines to manufacture context.
@@ -13,7 +13,7 @@
 //! fabricated `Remove`). Callers render their own layout and large-file
 //! omission messaging on top of these ops.
 
-/// How many line pairs the LCS table may hold before the bounded fallback runs.
+/// How many cells the LCS table may hold before the bounded fallback runs.
 pub const MAX_LCS_CELLS: usize = 1_000_000;
 
 /// One line-level edit operation. Each variant carries the full line text.
@@ -26,11 +26,33 @@ pub enum LineOp {
 
 /// Line diff with an explicit bounded fallback for large inputs.
 pub fn line_diff(before: &[String], after: &[String]) -> Vec<LineOp> {
-    if before.len().saturating_mul(after.len()) > MAX_LCS_CELLS {
-        return bounded_line_diff(before, after);
+    line_diff_preview(before, after).ops
+}
+
+/// Line operations and whether they came from the coarse prefix/suffix fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineDiff {
+    pub ops: Vec<LineOp>,
+    pub approximate: bool,
+}
+
+/// Compute a display diff and retain whether its counts can overstate changes.
+pub fn line_diff_preview(before: &[String], after: &[String]) -> LineDiff {
+    let width = after.len().saturating_add(1);
+    let cells = before.len().saturating_add(1).saturating_mul(width);
+    if before.is_empty() || after.is_empty() {
+        return LineDiff {
+            ops: bounded_line_diff(before, after),
+            approximate: false,
+        };
     }
-    let width = after.len() + 1;
-    let mut lengths = vec![0u32; (before.len() + 1) * width];
+    if cells > MAX_LCS_CELLS {
+        return LineDiff {
+            ops: bounded_line_diff(before, after),
+            approximate: true,
+        };
+    }
+    let mut lengths = vec![0u32; cells];
     for old in (0..before.len()).rev() {
         for new in (0..after.len()).rev() {
             lengths[old * width + new] = if before[old] == after[new] {
@@ -57,7 +79,10 @@ pub fn line_diff(before: &[String], after: &[String]) -> Vec<LineOp> {
     }
     ops.extend(before[old..].iter().cloned().map(LineOp::Remove));
     ops.extend(after[new..].iter().cloned().map(LineOp::Add));
-    ops
+    LineDiff {
+        ops,
+        approximate: false,
+    }
 }
 
 /// Bounded fallback used when the LCS table would be too large.
@@ -202,7 +227,8 @@ mod tests {
         let mut after = before.clone();
         after[1_098] = "line changed".into();
         assert!(before.len() * after.len() > MAX_LCS_CELLS);
-        let ops = line_diff(&before, &after);
+        let LineDiff { ops, approximate } = line_diff_preview(&before, &after);
+        assert!(approximate);
         assert_eq!(context(&ops).len(), 1_099);
         assert_eq!(ops.len(), 1_101);
         assert_eq!(ops[0], LineOp::Context("line 0".into()));

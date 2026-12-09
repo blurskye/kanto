@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
+import '../mock_icons.dart';
 
 /// HTML details has no height/rotation transition in the web settings styles.
 class SettingsDisclosure extends StatefulWidget {
@@ -32,18 +33,20 @@ class _SettingsDisclosureState extends State<SettingsDisclosure> {
             padding: EdgeInsets.fromLTRB(widget.indent, 10, 8, 10),
             child: Row(
               children: [
-                Icon(
-                  _open ? Icons.arrow_drop_down : Icons.arrow_right,
-                  size: 16,
+                MockIcon(
+                  _open ? 'chevron' : 'right',
+                  size: 14,
                   color: KantoColors.of(context).textMuted,
                 ),
-                const SizedBox(width: 2),
-                Text(
-                  widget.title,
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 1.5,
-                    color: KantoColors.of(context).textMuted,
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    widget.title,
+                    style: TextStyle(
+                      fontSize: 12,
+                      height: 1.5,
+                      color: KantoColors.of(context).textMuted,
+                    ),
                   ),
                 ),
               ],

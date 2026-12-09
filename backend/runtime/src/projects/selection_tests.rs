@@ -4,9 +4,9 @@
 mod contention;
 use crate::conversations::service::create_chat_in_project;
 use crate::identity::Principal;
-use crate::projects::selection::{directories, list, select};
+use crate::projects::selection::{list, select};
 use crate::projects::Projects;
-use crate::registry::service::create_sidebar_item;
+use crate::storage::db::queries::projects::create_project;
 use crate::storage::installed::DurableStore;
 use kanto_contracts::projects::ProjectTarget;
 
@@ -35,14 +35,9 @@ async fn one_project_selects_its_directory_and_chat_and_survives_reload() {
     let store = DurableStore::connect(&url).await.unwrap();
     store.migrate().await.unwrap();
     let owner = principal(&store, "owner").await;
-    let record = create_sidebar_item(
-        &store.database,
-        "projects",
-        "d",
-        Some(root.to_str().unwrap()),
-    )
-    .await
-    .unwrap();
+    let record = create_project(&store.database, "d", Some(root.to_str().unwrap()))
+        .await
+        .unwrap();
     let chat = store.create_chat("Project chat").await.unwrap();
     let chosen = select(
         &store.database,
@@ -59,7 +54,10 @@ async fn one_project_selects_its_directory_and_chat_and_survives_reload() {
         store.list_chats().await.unwrap()[0].project_id,
         Some(record)
     );
-    let again = directories(&store.database, &owner).await.unwrap();
+    let again = Projects::new(store.database.clone())
+        .list(&owner)
+        .await
+        .unwrap();
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].record_id, Some(record));
     assert_eq!(list(&store.database, &owner).await.unwrap().len(), 1);
@@ -71,7 +69,13 @@ async fn one_project_selects_its_directory_and_chat_and_survives_reload() {
         store.list_chats().await.unwrap()[0].project_id,
         Some(record)
     );
-    assert_eq!(directories(&store.database, &owner).await.unwrap(), again);
+    assert_eq!(
+        Projects::new(store.database.clone())
+            .list(&owner)
+            .await
+            .unwrap(),
+        again
+    );
     assert_eq!(
         Projects::new(store.database.clone())
             .selected(&owner)
@@ -99,6 +103,42 @@ async fn one_project_selects_its_directory_and_chat_and_survives_reload() {
         store.list_chats().await.unwrap()[0].project_id,
         Some(record)
     );
+    let checkout = ".kanto/worktrees/topic";
+    sqlx::query("insert into chat_runtime_selections(chat_id,agent_id,provider_id,model_id,thinking_variant,updated_at,worktree_path) values($1,'fixture','fixture','fixture','normal','1',$2)")
+        .bind(chat)
+        .bind(checkout)
+        .execute(store.database.sqlite_pool().unwrap())
+        .await
+        .unwrap();
+    select(
+        &store.database,
+        &owner,
+        ProjectTarget::Saved(record),
+        Some(chat),
+    )
+    .await
+    .unwrap();
+    let saved = store.load_chat_runtime(chat).await.unwrap().unwrap();
+    assert_eq!(saved.worktree.as_deref(), Some(checkout));
+
+    let other_dir = root.join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let other = create_project(&store.database, "other", Some(other_dir.to_str().unwrap()))
+        .await
+        .unwrap();
+    select(
+        &store.database,
+        &owner,
+        ProjectTarget::Saved(other),
+        Some(chat),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.list_chats().await.unwrap()[0].project_id, Some(other));
+    let saved = store.load_chat_runtime(chat).await.unwrap().unwrap();
+    assert_eq!(saved.worktree, None);
+    assert_eq!(saved.model_id, "fixture");
+
     select(&store.database, &owner, ProjectTarget::Default, Some(chat))
         .await
         .unwrap();
@@ -178,13 +218,13 @@ async fn new_directory_projects_are_private_and_missing_paths_do_not_select() {
     )
     .await
     .is_err());
-    assert!(directories(&store.database, &other)
+    assert!(Projects::new(store.database.clone())
+        .list(&other)
         .await
         .unwrap()
         .is_empty());
-    let missing = create_sidebar_item(
+    let missing = create_project(
         &store.database,
-        "projects",
         "missing",
         Some(root.join("missing").to_str().unwrap()),
     )

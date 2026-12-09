@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Most runs one page returns.
 pub const MAX_PAGE: u16 = 200;
 
+/// The live chat list is an exact snapshot, not a truncated list of active chats.
+pub const MAX_ACTIVE_CHATS: usize = 4096;
+
 /// Runs that overlap `[from, to)`: created before `to` and not settled before
 /// `from`. Runs still going always overlap their window if they began before `to`.
 /// `before` continues from a page's `next_before`.
@@ -16,6 +19,9 @@ pub struct RunListRequest {
     #[serde(default)]
     pub before: Option<i64>,
     pub limit: u16,
+    /// Restrict the window to runs that have not settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_only: bool,
 }
 
 impl RunListRequest {
@@ -68,6 +74,10 @@ pub struct RunRecord {
     /// The chat's title.
     pub title: String,
     pub agent_id: Option<String>,
+    /// The worker's name from the configuration captured when the run started.
+    pub agent_name: Option<String>,
+    /// First line of a subagent's assignment, separate from its chat title.
+    pub assignment: Option<String>,
     pub model: Option<String>,
     pub project_id: Option<String>,
     pub bot_id: Option<String>,
@@ -78,9 +88,10 @@ pub struct RunRecord {
     pub status: RunLifecycleState,
     /// Subagents this run started, counting the ones that finished.
     pub worker_count: u32,
-    /// The latest tool call of a run that is still going.
+    /// The latest still-open tool call of a run that is still going.
     pub step: Option<String>,
-    /// First line of what a finished run answered.
+    /// First line of what a finished run answered. For a failed run, why it
+    /// failed: one short line with secret values masked.
     pub report: Option<String>,
 }
 
@@ -95,6 +106,7 @@ mod tests {
             to: 200,
             before: None,
             limit: 50,
+            active_only: false,
         };
         assert_eq!(ok.invalid(), None);
         for bad in [

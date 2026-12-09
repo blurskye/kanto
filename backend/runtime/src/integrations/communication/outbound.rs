@@ -2,6 +2,7 @@
 //! Durable claim precedes send; ambiguous send/restart never authorizes replay.
 use super::inbound::digest;
 use super::*;
+use crate::identity::caller::AuthenticatedCaller;
 
 /// Resolve a notification destination inside the run's admission transaction.
 pub(crate) async fn capture_notification_in(
@@ -48,9 +49,7 @@ pub(crate) async fn capture_notification_in(
     })
 }
 
-/// Pages one delivery pass walks. Later passes continue, so a long backlog cannot
-/// hold the connector effects owner and starve inbound work and recovery.
-const DELIVERY_PAGES_PER_PASS: usize = 8;
+const MAX_PARALLEL_DELIVERIES: usize = 4;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct OutboundIntent {
@@ -58,11 +57,38 @@ struct OutboundIntent {
     text: String,
     #[serde(default)]
     hook_invocation_id: Option<String>,
-    /// Private accepted effect epochs. Historical payloads without this capture
-    /// deny dispatch, never acquire today's restored owner/Bot authority.
-    #[serde(default)]
-    transport_epochs: Option<(i64, i64)>,
+    transport_epochs: (i64, i64),
 }
+
+fn decode_intent(
+    row: &db::DeliveryRecord,
+) -> anyhow::Result<(adapters::DeliveryId<'_>, OutboundIntent)> {
+    let id = adapters::DeliveryId::parse(&row.id)?;
+    // Includes worst-case JSON expansion for platform text plus captured IDs.
+    let payload = row
+        .payload
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Saved delivery is not text."))?;
+    anyhow::ensure!(
+        payload.len() <= 64 * 1024,
+        "Saved delivery exceeds its bound."
+    );
+    let intent: OutboundIntent = serde_json::from_str(payload)?;
+    let capture = &intent.capture;
+    anyhow::ensure!(
+        capture.principal_id == row.principal_id
+            && capture.connection_id == row.connection_id
+            && capture.connection_revision == row.connection_revision
+            && capture.binding_revision == row.binding_revision
+            && capture.bot_id == row.bot_id
+            && !intent.text.trim().is_empty()
+            && intent.text.chars().count() <= capture.service.message_limit(),
+        "Saved delivery is invalid."
+    );
+    validate_destination(capture.service, &capture.destination)?;
+    Ok((id, intent))
+}
+
 impl ConnectorRuntime {
     /// Terminal composition calls after winning durable settlement. Restart
     /// owner also uses this same capture/outbox path, never provider inference.
@@ -120,38 +146,6 @@ impl ConnectorRuntime {
             }
         }
         Ok(())
-    }
-    /// Capture this once at hook/normal run admission, never at late completion.
-    /// Bot identity comes from the actual admitted run, not a caller-selected
-    /// different bot with a more permissive external connection.
-    pub async fn capture_notification(
-        &self,
-        principal: &Principal,
-        run_id: &str,
-        destination: ExternalDestination,
-    ) -> anyhow::Result<BindingCapture> {
-        let execution =
-            crate::runs::service::load_authorized_execution(&self.database, principal, run_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Original work run is unavailable."))?;
-        let bot = execution.1.bot_id.as_deref().ok_or_else(|| {
-            anyhow::anyhow!("This run has no durable bot identity for notification.")
-        })?;
-        let capture = self.capture_for_test(principal, bot, destination).await?;
-        self.bind_reply_to_run(&capture, run_id).await
-    }
-    /// Attach the actual admitted normal run to an ORIGINAL inbound capture.
-    /// The normal admission owner calls this only after durable acceptance; it
-    /// does not re-resolve today's bot connector or mint new sender authority.
-    pub async fn bind_reply_to_run(
-        &self,
-        capture: &BindingCapture,
-        run_id: &str,
-    ) -> anyhow::Result<BindingCapture> {
-        let mut guarded = capture.clone();
-        guarded.work_run_id = Some(run_id.into());
-        self.authorize_captured_work(&guarded).await?;
-        Ok(guarded)
     }
     pub(super) async fn authorize_delegated_claim(
         &self,
@@ -228,18 +222,6 @@ impl ConnectorRuntime {
         }
         Ok(())
     }
-    pub(super) async fn capture_for_test(
-        &self,
-        principal: &Principal,
-        bot_id: &str,
-        destination: ExternalDestination,
-    ) -> anyhow::Result<BindingCapture> {
-        let mut tx = self.database.transaction().await?;
-        let capture =
-            capture_notification_in(&mut tx, principal, bot_id, destination, None).await?;
-        tx.commit().await?;
-        Ok(capture)
-    }
     pub async fn inspect_delivery(
         &self,
         principal: &Principal,
@@ -253,17 +235,32 @@ impl ConnectorRuntime {
                 &request.operation_id
             ))?)
         );
-        db::delivery(&self.database, principal.user_id(), &id).await
+        self.delivery_by_id(principal, &id).await
     }
-    pub async fn test_message(
+
+    pub(crate) async fn delivery_by_id(
         &self,
         principal: &Principal,
+        id: &str,
+    ) -> anyhow::Result<Option<DeliveryView>> {
+        db::delivery(&self.database, principal.user_id(), id).await
+    }
+
+    pub async fn test_message(
+        &self,
+        caller: &AuthenticatedCaller,
         request: TestConnectorMessage,
     ) -> anyhow::Result<DeliveryView> {
+        self.require_caller(caller)?;
+        let principal = caller.principal();
         let mut tx = self.database.transaction().await?;
         let record = db::get(&mut tx, principal.user_id(), &request.connection.id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?;
+            .filter(|record| {
+                record.definition.revision == request.connection.expected_revision
+                    && record.status != ConnectorStatus::Retired
+            })
+            .ok_or(ConnectorRevisionConflict)?;
         tx.commit().await?;
         let capture = BindingCapture {
             principal_id: principal.user_id().into(),
@@ -275,8 +272,23 @@ impl ConnectorRuntime {
             destination: request.destination,
             work_run_id: None,
         };
-        self.enqueue_intent(&request.operation_id, &capture, &request.text)
-            .await
+        self.enqueue_guarded(
+            &request.operation_id,
+            &capture,
+            &request.text,
+            None,
+            Some(caller),
+        )
+        .await
+        .map_err(|failure| {
+            if failure.is::<db::BindingChanged>() {
+                ConnectorRevisionConflict.into()
+            } else if failure.is::<db::DeliveryQueueFull>() {
+                ConnectorRefused(failure.to_string()).into()
+            } else {
+                failure
+            }
+        })
     }
     /// Same exact binding path for an accepted reply and a minimal hook status.
     /// The caller must also enforce current accepted-work cancellation/budgets;
@@ -297,7 +309,7 @@ impl ConnectorRuntime {
             )
         })?;
         gate(operation_id.into()).await?;
-        self.enqueue_guarded(operation_id, capture, text, Some(operation_id))
+        self.enqueue_guarded(operation_id, capture, text, Some(operation_id), None)
             .await
     }
     pub async fn enqueue_reply(
@@ -315,7 +327,7 @@ impl ConnectorRuntime {
         capture: &BindingCapture,
         text: &str,
     ) -> anyhow::Result<DeliveryView> {
-        self.enqueue_guarded(operation_id, capture, text, None)
+        self.enqueue_guarded(operation_id, capture, text, None, None)
             .await
     }
     async fn enqueue_guarded(
@@ -324,23 +336,31 @@ impl ConnectorRuntime {
         capture: &BindingCapture,
         text: &str,
         hook_invocation_id: Option<&str>,
+        caller: Option<&AuthenticatedCaller>,
     ) -> anyhow::Result<DeliveryView> {
-        validate_id(operation_id)?;
+        validate_id(operation_id).map_err(|error| ConnectorRefused(error.to_string()))?;
         anyhow::ensure!(
             !self.lifecycle.is_stopping(),
-            "Runtime is stopping; no new external delivery was accepted."
+            ConnectorRefused("Runtime is stopping; no new external delivery was accepted.".into())
         );
         self.authorize_captured_work(capture).await?;
-        validate_destination(capture.service, &capture.destination)?;
+        validate_destination(capture.service, &capture.destination)
+            .map_err(|error| ConnectorRefused(error.to_string()))?;
         anyhow::ensure!(
-            !text.trim().is_empty() && text.chars().count() <= capture.service.message_limit(),
-            "Message exceeds the service text limit; no automatic splitting or posts occur."
+            capture.service.accepts_message(text),
+            ConnectorRefused(
+                "Message exceeds the service text limit; no automatic splitting or posts occur."
+                    .into()
+            )
         );
         let id = format!(
             "send_{}",
             digest(&serde_json::to_vec(&(&capture.principal_id, operation_id))?)
         );
         let mut tx = self.database.write_transaction().await?;
+        if let Some(caller) = caller {
+            caller.verify_in_transaction(&mut tx).await?;
+        }
         self.authorize_delegated_claim(&mut tx, capture).await?;
         if let Some(invocation) = hook_invocation_id {
             let gate = self.notification_claim_gate.as_ref().ok_or_else(|| {
@@ -361,30 +381,27 @@ impl ConnectorRuntime {
         anyhow::ensure!(
             record.definition.draft.bot_id == capture.bot_id
                 && record.definition.draft.service == capture.service,
-            "Original bot/service binding is unavailable."
+            ConnectorRefused("Original bot/service binding is unavailable.".into())
         );
         anyhow::ensure!(
-            permits(
-                &record.definition.draft.access,
-                &capture.destination,
-                ConnectorAction::SendText
-            ) && (capture.destination.thread_id.is_none()
-                || record
-                    .definition
-                    .draft
-                    .access
-                    .actions
-                    .contains(&ConnectorAction::ReplyInThread)),
-            "Destination/send/thread action is not permitted."
+            record
+                .definition
+                .draft
+                .access
+                .permits_message(&capture.destination),
+            ConnectorRefused("Destination/send/thread action is not permitted.".into())
         );
         let epochs = db::transport::epochs(&mut tx, &capture.principal_id, &capture.bot_id).await?;
         let payload = serde_json::to_string(&OutboundIntent {
             capture: capture.clone(),
             text: text.into(),
             hook_invocation_id: hook_invocation_id.map(str::to_owned),
-            transport_epochs: Some(epochs),
+            transport_epochs: epochs,
         })?;
         let hash = digest(payload.as_bytes());
+        if let Some(caller) = caller {
+            caller.verify_in_transaction(&mut tx).await?;
+        }
         let result = db::enqueue(
             &mut tx,
             &id,
@@ -403,269 +420,361 @@ impl ConnectorRuntime {
         Ok(result)
     }
     pub(crate) async fn deliver_pending(&self) -> anyhow::Result<()> {
-        // Continue the bounded scan next pass rather than restarting behind a
-        // failed connection's older rows. Reaching the end wraps to the oldest.
-        let mut position = self.delivery_position.lock().await;
-        let mut after = position.take();
-        let mut pages = 0usize;
-        let mut deferred: std::collections::HashSet<String> = std::collections::HashSet::new();
+        use futures_util::{stream::FuturesUnordered, StreamExt};
+        use std::time::Duration;
+        use tokio::time::{self, Instant};
+
+        let _worker = self.delivery_worker.lock().await;
+        let mut busy = Vec::new();
+        let mut running = FuturesUnordered::new();
+        let mut error = None;
+        let mut prune_at = Instant::now();
         loop {
-            let page = db::pending_deliveries(&self.database, after.as_ref()).await?;
-            pages += 1;
-            let Some((last_created, last)) = page.last() else {
-                *position = None;
-                return Ok(());
-            };
-            after = Some((*last_created, last.id.clone()));
-            *position = after.clone();
-            for (_, row) in page {
-                if self.lifecycle.is_stopping()
-                    || self
-                        .owner_stopping
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Ok(());
-                }
-                let intent: OutboundIntent = serde_json::from_str(&row.payload)?;
-                let capture = &intent.capture;
-                if deferred.contains(&capture.connection_id) {
-                    continue;
-                }
-                if self.authorize_captured_work(capture).await.is_err() {
-                    self.settle_delivery(&row.id,DeliveryState::Blocked,None,"Original work was cancelled or its current grants were revoked; no message sent.").await?;
-                    continue;
-                }
-                let mut tx = self.database.write_transaction().await?;
-                let epochs =
-                    db::transport::epochs(&mut tx, &capture.principal_id, &capture.bot_id).await;
-                if epochs.ok() != intent.transport_epochs || intent.transport_epochs.is_none() {
-                    db::settle_delivery(&mut tx, &row.id, DeliveryState::Blocked, None,
-                    "Original owner/Bot transport authority changed or was not captured; no dispatch or replay.", now()?).await?;
-                    tx.commit().await?;
-                    continue;
-                }
-                let record = db::capture_current(
-                    &mut tx,
-                    &row.principal_id,
-                    &capture.connection_id,
-                    capture.connection_revision,
-                    capture.binding_revision,
-                )
-                .await;
-                let record = match record {
-                    Ok(record)
-                        if permits(
-                            &record.definition.draft.access,
-                            &capture.destination,
-                            ConnectorAction::SendText,
-                        ) =>
+            if error.is_none() && !self.delivery_stopping() {
+                if Instant::now() >= prune_at {
+                    if let Err(err) =
+                        db::clear_unreconcilable_delivery_payloads(&self.database).await
                     {
-                        record
+                        error = Some(err);
                     }
-                    _ => {
-                        db::settle_delivery(
-                            &mut tx,
-                            &row.id,
-                            DeliveryState::Blocked,
-                            None,
-                            "Original binding or permission was revoked before send.",
-                            now()?,
-                        )
-                        .await?;
-                        tx.commit().await?;
-                        continue;
-                    }
-                };
-                tx.commit().await?;
-                let credentials = match self.resolve(&record).await {
-                    Ok(credentials) => credentials,
-                    Err(_) => {
-                        self.settle_delivery(
-                            &row.id,
-                            DeliveryState::Blocked,
-                            None,
-                            "Original credential was revoked before send.",
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                // Metadata checks do not send/read history. Actual platform grants
-                // are an upper bound on saved checkboxes and are checked each time.
-                let captured = async {
-                    let guard = network::CurrentConnector::capture(
-                        self,
-                        &record,
-                        Some(capture.binding_revision),
-                        None,
-                        Some((
-                            capture.clone(),
-                            intent.hook_invocation_id.clone(),
-                            intent.transport_epochs.ok_or_else(|| {
-                                anyhow::anyhow!("Original delivery epochs are unavailable.")
-                            })?,
-                        )),
-                    )
-                    .await?;
-                    self.http
-                        .capture(&record.principal_id, &record.definition.id, guard)
-                        .await
+                    prune_at = Instant::now() + Duration::from_secs(1);
                 }
-                .await;
-                let http = match captured {
-                    Ok(http) => http,
-                    Err(_) => {
-                        self.settle_delivery(
-                            &row.id,
-                            DeliveryState::Blocked,
-                            None,
-                            "Captured connector egress policy is unavailable; no message sent.",
-                        )
-                        .await?;
-                        continue;
-                    }
-                };
-                let metadata =
-                    match adapters::credential_check(&http, capture.service, &credentials).await {
-                        Ok(metadata) => metadata,
-                        Err(error) => {
-                            self.failed_delivery_check(
-                                &row.id,
-                                &capture.connection_id,
-                                &error,
-                                false,
-                            )
-                            .await?;
-                            deferred.insert(capture.connection_id.clone());
-                            continue;
+                // Only the head of an idle connection is eligible. Refill on
+                // every completion without waiting for any other connection.
+                while error.is_none()
+                    && running.len() < MAX_PARALLEL_DELIVERIES
+                    && !self.delivery_stopping()
+                {
+                    let row = match db::next_pending_delivery(&self.database, &busy).await {
+                        Ok(Some(row)) => row,
+                        Ok(None) => break,
+                        Err(err) => {
+                            error = Some(err);
+                            break;
                         }
                     };
-                if Some(&metadata.identity) != record.identity.as_ref() {
-                    self.settle_delivery(
-                        &row.id,
-                        DeliveryState::Blocked,
-                        None,
-                        "Platform identity could not be reverified; no message sent.",
-                    )
-                    .await?;
-                    continue;
+                    busy.push(row.connection_id.clone());
+                    running.push(async move {
+                        let connection = row.connection_id.clone();
+                        (connection, self.deliver_one(row).await)
+                    });
                 }
-                if let Err(error) = adapters::permit_send(
-                    &http,
-                    capture.service,
-                    &credentials,
-                    &metadata,
-                    &capture.destination,
-                )
-                .await
-                {
-                    self.failed_delivery_check(&row.id, &capture.connection_id, &error, true)
-                        .await?;
-                    deferred.insert(capture.connection_id.clone());
-                    continue;
+            }
+            if running.is_empty() {
+                return error.map_or(Ok(()), Err);
+            }
+            // With a free slot, look for newly queued replies even if none of
+            // the current requests finish. On failure or stop, drain claims.
+            let refresh = error.is_none()
+                && !self.delivery_stopping()
+                && running.len() < MAX_PARALLEL_DELIVERIES;
+            let completed = tokio::select! {
+                completed = running.next() => completed,
+                _ = time::sleep(Duration::from_millis(500)), if refresh => continue,
+            };
+            if let Some((connection, result)) = completed {
+                busy.retain(|id| id != &connection);
+                if let Err(err) = result {
+                    error.get_or_insert(err);
                 }
-                if self.authorize_captured_work(capture).await.is_err() {
-                    self.settle_delivery(
-                        &row.id,
-                        DeliveryState::Blocked,
-                        None,
-                        "Original work stopped while checking platform grants; no message sent.",
-                    )
-                    .await?;
-                    continue;
-                }
-                if let Some(invocation) = &intent.hook_invocation_id {
-                    let allowed = match &self.notification_gate {
-                        Some(gate) => gate(invocation.clone()).await.is_ok(),
-                        None => false,
-                    };
-                    if !allowed {
-                        self.settle_delivery(&row.id,DeliveryState::Blocked,None,"Original current hook permission/budget/activation was revoked or unavailable; no notification sent.").await?;
-                        continue;
-                    }
-                }
-                if self.lifecycle.is_stopping()
-                    || self
-                        .owner_stopping
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Ok(());
-                }
-                let mut tx = self.database.write_transaction().await?;
-                if db::transport::epochs(&mut tx, &capture.principal_id, &capture.bot_id)
-                    .await
-                    .ok()
-                    != intent.transport_epochs
-                    || db::capture_current(
-                        &mut tx,
-                        &row.principal_id,
-                        &capture.connection_id,
-                        capture.connection_revision,
-                        capture.binding_revision,
-                    )
-                    .await
-                    .is_err()
-                {
-                    db::settle_delivery(
-                        &mut tx,
-                        &row.id,
-                        DeliveryState::Blocked,
-                        None,
-                        "Original binding was revoked while checking platform grants.",
-                        now()?,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    continue;
-                }
-                let delegated = self.authorize_delegated_claim(&mut tx, capture).await;
-                let hook = if let Some(invocation) = &intent.hook_invocation_id {
-                    match &self.notification_claim_gate {
-                        Some(gate) => gate(&mut tx, invocation).await,
-                        None => Err(anyhow::anyhow!(
-                            "Writer-bound hook claim authority is unavailable."
-                        )),
-                    }
-                } else {
-                    Ok(())
-                };
-                if delegated.is_err() || hook.is_err() {
-                    db::settle_delivery(&mut tx, &row.id, DeliveryState::Blocked, None, "Original sender/hook authority changed while waiting for the final physical claim; no send started.", now()?).await?;
-                    tx.commit().await?;
-                    continue;
-                }
-                let claimed = db::claim_delivery(&mut tx, &row.id, now()?).await?;
-                tx.commit().await?;
-                if !claimed {
-                    continue;
-                }
-                // Nothing after the durable claim looks up a replacement connection.
-                // A swap can block queued sends but cannot move this accepted effect.
-                let outcome = adapters::send(
-                    &http,
-                    capture.service,
-                    &credentials,
-                    &capture.destination,
-                    &intent.text,
+            }
+        }
+    }
+
+    fn delivery_stopping(&self) -> bool {
+        self.lifecycle.is_stopping()
+            || self
+                .owner_stopping
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn deliver_one(&self, row: db::DeliveryRecord) -> anyhow::Result<()> {
+        if self.delivery_stopping() {
+            return Ok(());
+        }
+        let (id, intent) = match decode_intent(&row) {
+            Ok(intent) => intent,
+            Err(_) => {
+                self.settle_delivery(
                     &row.id,
+                    DeliveryState::Blocked,
+                    None,
+                    "Saved message data is invalid; no message sent.",
                 )
-                .await;
-                match outcome {
-                adapters::SendOutcome::Sent(id) => self.settle_delivery(&row.id, DeliveryState::Sent, Some(&id), "Platform confirmed the external message.").await?,
-                adapters::SendOutcome::RateLimited(delay) => {
-                    let mut tx = self.database.write_transaction().await?;
-                    db::retry_rate_limited_delivery(&mut tx, &row.id, delay, now()?).await?;
-                    tx.commit().await?;
-                    deferred.insert(capture.connection_id.clone());
-                }
-                adapters::SendOutcome::Rejected => self.settle_delivery(&row.id, DeliveryState::Rejected, None, "Platform rejected the message; no automatic retry.").await?,
-                adapters::SendOutcome::Unknown => self.settle_delivery(&row.id, DeliveryState::Unknown, None, "External send outcome is unknown; never blindly replayed. Platform-specific reconciliation is required.").await?,
+                .await?;
+                return Ok(());
             }
+        };
+        let capture = &intent.capture;
+        if self.authorize_captured_work(capture).await.is_err() {
+            self.settle_delivery(
+                &row.id,
+                DeliveryState::Blocked,
+                None,
+                "Original work was cancelled or its current grants were revoked; no message sent.",
+            )
+            .await?;
+            return Ok(());
+        }
+        let mut tx = self.database.write_transaction().await?;
+        let epochs =
+            db::transport::current_epochs(&mut tx, &capture.principal_id, &capture.bot_id).await?;
+        if epochs != Some(intent.transport_epochs) {
+            db::settle_delivery(
+                &mut tx,
+                &row.id,
+                DeliveryState::Blocked,
+                None,
+                "Original owner/Bot transport authority changed; no dispatch or replay.",
+                now()?,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        let record = db::capture_current(
+            &mut tx,
+            &row.principal_id,
+            &capture.connection_id,
+            capture.connection_revision,
+            capture.binding_revision,
+        )
+        .await;
+        let record = match record {
+            Ok(record)
+                if record.definition.draft.service == capture.service
+                    && permits(
+                        &record.definition.draft.access,
+                        &capture.destination,
+                        ConnectorAction::SendText,
+                    )
+                    && (capture.destination.thread_id.is_none()
+                        || record
+                            .definition
+                            .draft
+                            .access
+                            .actions
+                            .contains(&ConnectorAction::ReplyInThread)) =>
+            {
+                record
             }
-            if pages >= DELIVERY_PAGES_PER_PASS {
+            _ => {
+                db::settle_delivery(
+                    &mut tx,
+                    &row.id,
+                    DeliveryState::Blocked,
+                    None,
+                    "Original binding or permission was revoked before send.",
+                    now()?,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
+        };
+        tx.commit().await?;
+        let credentials = match self.resolve(&record).await {
+            Ok(credentials) => credentials,
+            Err(_) => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Blocked,
+                    None,
+                    "Original credential was revoked before send.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        // Metadata checks do not send/read history. Actual platform grants
+        // are an upper bound on saved checkboxes and are checked each time.
+        let captured = async {
+            let guard = network::CurrentConnector::capture(
+                self,
+                &record,
+                Some(capture.binding_revision),
+                None,
+                Some((
+                    capture.clone(),
+                    intent.hook_invocation_id.clone(),
+                    intent.transport_epochs,
+                )),
+            )
+            .await?;
+            self.http
+                .capture(&record.principal_id, &record.definition.id, guard)
+                .await
+        }
+        .await;
+        let http = match captured {
+            Ok(http) => http,
+            Err(_) => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Blocked,
+                    None,
+                    "Captured connector egress policy is unavailable; no message sent.",
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let metadata = match adapters::credential_check(&http, capture.service, &credentials).await
+        {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.failed_delivery_check(&row.id, &capture.connection_id, &error, false)
+                    .await?;
+                return Ok(());
+            }
+        };
+        if Some(&metadata.identity) != record.identity.as_ref() {
+            self.settle_delivery(
+                &row.id,
+                DeliveryState::Blocked,
+                None,
+                "Platform identity could not be reverified; no message sent.",
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Err(error) = adapters::permit_send(
+            &http,
+            capture.service,
+            &credentials,
+            &metadata,
+            &capture.destination,
+        )
+        .await
+        {
+            self.failed_delivery_check(&row.id, &capture.connection_id, &error, true)
+                .await?;
+            return Ok(());
+        }
+        if self.authorize_captured_work(capture).await.is_err() {
+            self.settle_delivery(
+                &row.id,
+                DeliveryState::Blocked,
+                None,
+                "Original work stopped while checking platform grants; no message sent.",
+            )
+            .await?;
+            return Ok(());
+        }
+        if let Some(invocation) = &intent.hook_invocation_id {
+            let allowed = match &self.notification_gate {
+                Some(gate) => gate(invocation.clone()).await.is_ok(),
+                None => false,
+            };
+            if !allowed {
+                self.settle_delivery(&row.id,DeliveryState::Blocked,None,"Original current hook permission/budget/activation was revoked or unavailable; no notification sent.").await?;
                 return Ok(());
             }
         }
+        if self.delivery_stopping() {
+            return Ok(());
+        }
+        let mut tx = self.database.write_transaction().await?;
+        if db::transport::current_epochs(&mut tx, &capture.principal_id, &capture.bot_id).await?
+            != Some(intent.transport_epochs)
+            || db::capture_current(
+                &mut tx,
+                &row.principal_id,
+                &capture.connection_id,
+                capture.connection_revision,
+                capture.binding_revision,
+            )
+            .await
+            .is_err()
+        {
+            db::settle_delivery(
+                &mut tx,
+                &row.id,
+                DeliveryState::Blocked,
+                None,
+                "Original binding was revoked while checking platform grants.",
+                now()?,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        let delegated = self.authorize_delegated_claim(&mut tx, capture).await;
+        let hook = if let Some(invocation) = &intent.hook_invocation_id {
+            match &self.notification_claim_gate {
+                Some(gate) => gate(&mut tx, invocation).await,
+                None => Err(anyhow::anyhow!(
+                    "Writer-bound hook claim authority is unavailable."
+                )),
+            }
+        } else {
+            Ok(())
+        };
+        if delegated.is_err() || hook.is_err() {
+            db::settle_delivery(&mut tx, &row.id, DeliveryState::Blocked, None, "Original sender/hook authority changed while waiting for the final physical claim; no send started.", now()?).await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        let claimed = db::claim_delivery(&mut tx, &row.id, now()?).await?;
+        tx.commit().await?;
+        if !claimed {
+            return Ok(());
+        }
+        // Nothing after the durable claim looks up a replacement connection.
+        // A swap can block queued sends but cannot move this accepted effect.
+        let outcome = adapters::send(
+            &http,
+            capture.service,
+            &credentials,
+            &capture.destination,
+            &intent.text,
+            id,
+        )
+        .await;
+        match outcome {
+            adapters::SendOutcome::Sent(id) => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Sent,
+                    Some(&id),
+                    "Platform confirmed the external message.",
+                )
+                .await?;
+            }
+            adapters::SendOutcome::RateLimited(delay) => {
+                let mut tx = self.database.write_transaction().await?;
+                db::retry_rate_limited_delivery(&mut tx, &row.id, delay, now()?).await?;
+                tx.commit().await?;
+            }
+            adapters::SendOutcome::Rejected => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Rejected,
+                    None,
+                    "Platform rejected the message; no automatic retry.",
+                )
+                .await?;
+            }
+            adapters::SendOutcome::Blocked => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Blocked,
+                    None,
+                    "Connection or permission changed before the message was sent.",
+                )
+                .await?;
+            }
+            adapters::SendOutcome::Unknown => {
+                self.settle_delivery(
+                    &row.id,
+                    DeliveryState::Unknown,
+                    None,
+                    "The message might have been sent and will not be retried.",
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
     /// Reconcile a claimed/unknown send using an authenticated live echo, never
     /// by reading unrelated history or posting again. Telegram has no bot-send
@@ -679,24 +788,47 @@ impl ConnectorRuntime {
         external_id: &str,
         text: &str,
     ) -> anyhow::Result<()> {
-        let mut matching = vec![];
-        for row in db::uncertain_deliveries(&self.database, &record.definition.id).await? {
-            let intent: OutboundIntent = serde_json::from_str(&row.payload)?;
-            let expected = match intent.capture.service {
-                ConnectorService::Discord => row.id[row.id.len().saturating_sub(24)..].to_owned(),
-                ConnectorService::Slack => {
-                    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, row.id.as_bytes()).to_string()
+        let service = record.definition.draft.service;
+        if service == ConnectorService::Telegram {
+            return Ok(());
+        }
+        let mut matching = Vec::new();
+        for row in db::uncertain_deliveries(
+            &self.database,
+            &record.definition.id,
+            record.definition.revision,
+            binding,
+        )
+        .await?
+        {
+            let (id, intent) = match decode_intent(&row) {
+                Ok(intent) => intent,
+                Err(_) => {
+                    let cleanup = async {
+                        let mut tx = self.database.write_transaction().await?;
+                        db::discard_invalid_unknown(&mut tx, &row, now()?).await?;
+                        tx.commit().await
+                    }
+                    .await;
+                    if cleanup.is_err() {
+                        tracing::warn!(connection_id = %row.connection_id, "Could not clear invalid delivery receipt");
+                    }
+                    continue;
                 }
-                ConnectorService::Telegram => continue,
             };
-            if expected == wire_id
-                && intent.capture.service == record.definition.draft.service
-                && intent.capture.principal_id == record.principal_id
-                && intent.capture.connection_revision == record.definition.revision
-                && intent.capture.binding_revision == binding
-                && intent.capture.destination == *destination
-                && intent.text == text
+            if intent.capture.service != service
+                || intent.capture.principal_id != record.principal_id
+                || intent.capture.destination != *destination
+                || intent.text != text
             {
+                continue;
+            }
+            let matches = match service {
+                ConnectorService::Discord => adapters::discord::nonce(id) == wire_id,
+                ConnectorService::Slack => adapters::slack::client_message_id(id) == wire_id,
+                ConnectorService::Telegram => false,
+            };
+            if matches {
                 matching.push(row.id);
             }
         }
@@ -718,8 +850,14 @@ impl ConnectorRuntime {
         use adapters::CheckError;
         let rejected = matches!(
             error.downcast_ref::<CheckError>(),
-            Some(CheckError::Rejected)
+            Some(CheckError::Rejected | CheckError::CredentialRejected)
         ) || (permission_check && error.downcast_ref::<CheckError>().is_none());
+        let defer_connection = !permission_check
+            || !rejected
+            || matches!(
+                error.downcast_ref::<CheckError>(),
+                Some(CheckError::CredentialRejected)
+            );
         let delay = match error.downcast_ref::<CheckError>() {
             Some(CheckError::RetryAfter(delay)) => *delay,
             _ => 30,
@@ -741,7 +879,9 @@ impl ConnectorRuntime {
             )
             .await?;
         }
-        db::defer_delivery_checks(&mut tx, connection, delay, reason, now()?).await?;
+        if defer_connection {
+            db::defer_delivery_checks(&mut tx, connection, delay, reason, now()?).await?;
+        }
         tx.commit().await
     }
 

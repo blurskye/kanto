@@ -3,9 +3,13 @@ use super::*;
 use kanto_contracts::runs::submissions::{RetryOutcome, RetryRequest};
 use std::time::Duration;
 
-const FAILED: &str = "Couldn't retry. Try again.";
+const FAILED: &str = "Couldn't retry.";
 
-pub(super) type Reply = (RetryRequest, Result<RetryOutcome, ClientError>);
+pub(super) struct Reply {
+    pub request: RetryRequest,
+    pub was_unconfirmed: bool,
+    pub result: Result<RetryOutcome, ClientError>,
+}
 
 pub(super) struct FailedTurn {
     source: String,
@@ -39,12 +43,12 @@ impl FailedTurn {
 async fn request_retry(
     session: &Session,
     request: &RetryRequest,
-    read_only: bool,
+    was_unconfirmed: bool,
 ) -> Result<RetryOutcome, ClientError> {
     let connection = session.connection();
     let reply = tokio::time::timeout(Duration::from_secs(8), async {
-        if read_only {
-            connection.retry_status(request).await
+        if was_unconfirmed {
+            connection.retry_unconfirmed(request).await
         } else {
             connection.retry_run(request).await
         }
@@ -88,7 +92,7 @@ impl TuiApp {
             );
             return Ok(true);
         };
-        let read_only = turn.request.is_some();
+        let was_unconfirmed = turn.request.is_some();
         let request = match turn.request.clone() {
             Some(request) => request,
             None => {
@@ -116,8 +120,15 @@ impl TuiApp {
         self.begin_retry_presentation(request.clone());
         let sender = self.sender.clone();
         runtime.spawn(async move {
-            let result = request_retry(&owner.session, &request, read_only).await;
-            let _ = sender.send(Completion::Retry(owner, (request, result)));
+            let result = request_retry(&owner.session, &request, was_unconfirmed).await;
+            let _ = sender.send(Completion::Retry(
+                owner,
+                Reply {
+                    request,
+                    was_unconfirmed,
+                    result,
+                },
+            ));
         });
         Ok(true)
     }
@@ -135,7 +146,11 @@ impl TuiApp {
     pub(super) fn retry_reply(
         &mut self,
         owner: RequestOwner,
-        (request, result): Reply,
+        Reply {
+            request,
+            was_unconfirmed,
+            result,
+        }: Reply,
     ) -> anyhow::Result<()> {
         let matches = self.sessions.with_request(&owner, |chat| {
             chat.transcript
@@ -163,12 +178,16 @@ impl TuiApp {
                     let chat = self.sessions.get_mut(owner.tab).unwrap();
                     chat.transcript.transcript.update_failed_turn(|turn| {
                         turn.pending = false;
-                        // A transport failure is ambiguous. Subsequent presses only
-                        // check this receipt; they never dispatch a second request.
+                        // A refusal of the first write proves nothing was sent.
+                        // A refusal while checking an earlier attempt doesn't.
                         if matches!(
-                            result,
+                            &result,
                             Ok(RetryOutcome::Ineligible | RetryOutcome::Conflict)
-                        ) {
+                        ) || (!was_unconfirmed
+                            && result
+                                .as_ref()
+                                .is_err_and(|error| error.definitely_rejected()))
+                        {
                             turn.request = None;
                         }
                     });
@@ -183,6 +202,6 @@ impl TuiApp {
             }
         }
         let _ = self.sessions.finish_request(&owner);
-        Ok(())
+        self.flush_run_history_refresh(owner.tab)
     }
 }

@@ -1,9 +1,9 @@
 //! Event-shape contracts: durable tool lifecycle and
 //! lifecycle events stay readable across versions.
+use crate::conversations::StoredMessage;
 use crate::runs::coordinator::utf8_prefix;
 use crate::runs::events::{events_after, record_tool_result};
 use crate::storage::db::{queries::runs as repo, test_support::Fixture};
-use kanto_contracts::conversations::sessions::StoredMessage;
 use kanto_contracts::providers::wire::{ChatMessage, ToolCall};
 use kanto_contracts::runs::{AgentEvent, ToolOutcome};
 use kanto_contracts::tools::ToolPresentation;
@@ -71,8 +71,8 @@ fn lifecycle_events_round_trip_and_terminal_states_are_explicit() {
     let event = AgentEvent::ChildRunStarted {
         run_id: "child".into(),
         agent_id: "reviewer".into(),
-        agent_name: Some("Vega".into()),
-        task: Some("Check the sources".into()),
+        agent_name: "Vega".into(),
+        task: "Check the sources".into(),
         depth: 1,
     };
     assert_eq!(
@@ -115,9 +115,15 @@ async fn unfinished_tool_projection_ignores_settled_and_unrelated_output() {
             None
         )]
     );
-    crate::runs::events::persist_unfinished_tools(db, 1, "projection-run", "Interrupted")
-        .await
-        .unwrap();
+    crate::runs::events::persist_unfinished_tools(
+        db,
+        1,
+        "projection-run",
+        crate::runs::lifecycle::TerminalStatus::Interrupted,
+        "Interrupted",
+    )
+    .await
+    .unwrap();
     assert!(repo::events::unfinished_tools(db, "projection-run")
         .await
         .unwrap()
@@ -140,12 +146,11 @@ async fn run_with_call(run: &str) -> (Fixture, ToolCall, ToolPresentation) {
     let mut assistant =
         ChatMessage::text(kanto_contracts::providers::wire::ChatRole::Assistant, "");
     assistant.tool_calls.push(call.clone());
-    crate::runs::coordinator::persist_message(
+    repo::reasoning::persist_answer_segment(
         &fixture.database,
-        1,
-        "assistant",
+        run,
         "",
-        Some(&assistant),
+        Some(&serde_json::to_string(&assistant).unwrap()),
     )
     .await
     .unwrap();

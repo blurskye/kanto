@@ -1,6 +1,9 @@
 use super::*;
 use crate::storage::db::queries::providers::usage_reporting::tests::database;
-use kanto_contracts::providers::quota::{ResetBenefit, SubjectSnapshot};
+use kanto_contracts::{
+    events::{AppEvent, ChangeDomain},
+    providers::quota::{ResetBenefit, SubjectSnapshot},
+};
 #[tokio::test]
 async fn deleted_accounts_stop_imposing_subject_policies() {
     let db = database().await;
@@ -12,6 +15,7 @@ async fn deleted_accounts_stop_imposing_subject_policies() {
             verified_subject: Some("shared".into()),
             revision: 1,
             observed_at: now,
+            observed_at_millis: None,
             fresh_until: now + 60,
             source: "adapter".into(),
             ordinary_usage_allowed: Some(false),
@@ -81,6 +85,7 @@ async fn subject_flight_is_account_wide_and_uncertainty_does_not_expire() {
             verified_subject: Some("shared".into()),
             revision: 1,
             observed_at: now,
+            observed_at_millis: None,
             fresh_until: now + 60,
             source: "adapter".into(),
             ordinary_usage_allowed: Some(false),
@@ -164,6 +169,7 @@ async fn startup_settles_interrupted_claims_by_whether_the_guard_passed() {
         verified_subject: Some("shared".into()),
         revision: 1,
         observed_at: now,
+        observed_at_millis: None,
         fresh_until: now + 60,
         source: "adapter".into(),
         ordinary_usage_allowed: Some(false),
@@ -242,14 +248,11 @@ async fn startup_settles_interrupted_claims_by_whether_the_guard_passed() {
     assert_eq!(state_of(&db, "guarded").await, ResetState::CheckingOutcome);
     // Three claims, two dispatches and three recoveries; internal guard custody is not a view change.
     for _ in 0..8 {
-        let got = events.try_recv().unwrap();
-        assert_eq!(got.principal, "owner");
-        assert_eq!(
-            got.event,
-            kanto_contracts::events::AppEvent::DataChanged {
-                domain: kanto_contracts::events::ChangeDomain::Usage,
-            }
-        );
+        for domain in [ChangeDomain::Usage, ChangeDomain::Accounts] {
+            let got = events.try_recv().unwrap();
+            assert_eq!(got.principal, "owner");
+            assert_eq!(got.event, AppEvent::DataChanged { domain });
+        }
     }
     assert_eq!(recover_interrupted(&db, now).await.unwrap(), 0);
     assert!(events.try_recv().is_err());
@@ -314,14 +317,11 @@ async fn policy_compare_exchange_and_manual_default_are_real() {
     .unwrap());
     assert_eq!(policy(&db, "owner", "account-a").await.unwrap().revision, 2);
     for _ in 0..2 {
-        let got = events.try_recv().unwrap();
-        assert_eq!(got.principal, "owner");
-        assert_eq!(
-            got.event,
-            kanto_contracts::events::AppEvent::DataChanged {
-                domain: kanto_contracts::events::ChangeDomain::Usage,
-            }
-        );
+        for domain in [ChangeDomain::Usage, ChangeDomain::Accounts] {
+            let got = events.try_recv().unwrap();
+            assert_eq!(got.principal, "owner");
+            assert_eq!(got.event, AppEvent::DataChanged { domain });
+        }
     }
     assert!(events.try_recv().is_err());
     assert!(!save_policy(
@@ -337,4 +337,130 @@ async fn policy_compare_exchange_and_manual_default_are_real() {
     .await
     .unwrap());
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn history_keeps_only_confirmed_spends_in_uses_order() {
+    let db = database().await;
+    for (id, owner, account, state, windows, effect, updated) in [
+        (
+            "full",
+            "owner",
+            "account-a",
+            "confirmed",
+            Some(r#"["primary","secondary"]"#),
+            Some(20),
+            22,
+        ),
+        (
+            "session",
+            "owner",
+            "account-a",
+            "recovery_verified",
+            Some(r#"["primary"]"#),
+            Some(18),
+            30,
+        ),
+        (
+            "older",
+            "owner",
+            "account-a",
+            "recovery_verified",
+            None,
+            None,
+            10,
+        ),
+        (
+            "not-spent",
+            "owner",
+            "account-a",
+            "not_consumed",
+            None,
+            Some(40),
+            40,
+        ),
+        (
+            "foreign",
+            "other",
+            "account-b",
+            "recovery_verified",
+            None,
+            Some(30),
+            30,
+        ),
+    ] {
+        sqlx::query(
+            "insert into provider_reset_operations(operation_id,principal_id,provider_id,account_id,subject_key,quota_revision,benefit_id,state,updated_at,effect_at,affected_windows)
+             values($1,$2,'fixture',$3,$1,1,$1,$4,$5,$6,$7)",
+        ).bind(id).bind(owner).bind(account).bind(state).bind(updated).bind(effect).bind(windows)
+            .execute(db.pool()).await.unwrap();
+    }
+    let mut tx = db.write_transaction().await.unwrap();
+    let mut request = ResetHistoryRequest {
+        provider_id: "fixture".into(),
+        account_id: "account-a".into(),
+        before: None,
+    };
+    let history = history_in(&mut tx, "owner", &request).await.unwrap();
+    assert_eq!(
+        history
+            .resets
+            .iter()
+            .map(|row| (row.operation_id.as_str(), row.kind, row.used_at))
+            .collect::<Vec<_>>(),
+        [
+            ("full", Some(SavedResetKind::Full), 20),
+            ("session", Some(SavedResetKind::Session), 18),
+            ("older", None, 10),
+        ]
+    );
+    request.before = Some(ResetHistoryCursor {
+        used_at: 18,
+        operation_id: "session".into(),
+    });
+    let history = history_in(&mut tx, "owner", &request).await.unwrap();
+    assert_eq!(history.resets.len(), 1);
+    assert_eq!(history.resets[0].operation_id, "older");
+    assert!(history_in(&mut tx, "other", &request)
+        .await
+        .unwrap()
+        .resets
+        .is_empty());
+}
+
+#[tokio::test]
+async fn history_uses_original_dispatch_time_and_excludes_unconfirmed_or_other_accounts() {
+    let db = database().await;
+    sqlx::query(
+        "insert into provider_reset_operations
+          (operation_id,principal_id,provider_id,account_id,subject_key,quota_revision,benefit_id,state,updated_at,effect_at)
+         values ('first','owner','fixture','account-a','subject',1,'older','recovery_verified',900,100),
+                ('second','owner','fixture','account-a','subject',1,'newer','confirmed',700,300),
+                ('pending','owner','fixture','account-b','other',1,'unknown','checking_outcome',800,400),
+                ('foreign','other','fixture','account-a','other',1,'foreign','recovery_verified',900,500)",
+    ).execute(db.pool()).await.unwrap();
+    let usage = crate::providers::usage_reporting::UsageReporting::new(db.clone());
+    let accounts = usage.accounts("owner").await.unwrap();
+    let find = |id| {
+        accounts
+            .iter()
+            .find(|account| account.account_id == id)
+            .unwrap()
+    };
+    assert_eq!(
+        find("account-a").reset_history,
+        [
+            UsedReset {
+                operation_id: "second".into(),
+                kind: None,
+                used_at: 300
+            },
+            UsedReset {
+                operation_id: "first".into(),
+                kind: None,
+                used_at: 100
+            },
+        ]
+    );
+    assert!(find("account-b").reset_history.is_empty());
 }

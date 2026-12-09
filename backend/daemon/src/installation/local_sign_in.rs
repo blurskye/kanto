@@ -7,7 +7,8 @@ use dioxus::server::axum::{
     extract::{Extension, Query},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
-    Json,
+    routing::get,
+    Form, Json, Router,
 };
 use kanto_api::auth::{http::HttpState, session_response, LoginResponse};
 use kanto_contracts::daemon::WebSignIn;
@@ -16,7 +17,8 @@ use serde::Deserialize;
 
 /// The OS login name labels the first owner. It is display text, never proof.
 fn owner_name() -> String {
-    ["USER", "LOGNAME"]
+    // Windows names the signed-in account in USERNAME.
+    ["USER", "LOGNAME", "USERNAME"]
         .iter()
         .find_map(|name| std::env::var(name).ok())
         .map(|name| name.trim().to_owned())
@@ -79,18 +81,40 @@ pub(super) async fn web_link(
 }
 
 #[derive(Deserialize)]
-pub(super) struct LinkQuery {
+struct LinkQuery {
     token: String,
 }
 
-/// Exchanges a one-time link for the browser's ordinary session cookie. The page
-/// then moves to the app root, so the token leaves the address bar.
-pub(super) async fn redeem_web_link(
+pub(super) fn routes() -> Router {
+    Router::new().route(
+        "/api/auth/link",
+        get(confirm_web_link).post(redeem_web_link),
+    )
+}
+
+async fn confirm_web_link(Query(query): Query<LinkQuery>) -> Response {
+    // Only URL-safe token characters are interpolated into the form.
+    if query.token.len() != 43
+        || !query
+            .token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return link_refused();
+    }
+    let page = format!(
+        r#"<!doctype html><meta charset="utf-8"><meta name="referrer" content="origin"><title>Kanto</title><form method="post" action="/api/auth/link"><input type="hidden" name="token" value="{}"><button type="submit">Sign in</button></form>"#,
+        query.token,
+    );
+    ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
+}
+
+/// Only a form submission spends the link and creates a session.
+async fn redeem_web_link(
     Extension(security): Extension<HttpState>,
-    Query(query): Query<LinkQuery>,
+    Form(query): Form<LinkQuery>,
 ) -> Response {
-    let now = kanto_platform::clock::unix_timestamp();
-    match security.identity.redeem_web_link(&query.token, now).await {
+    match security.identity.redeem_web_link(&query.token).await {
         Ok(Some(session)) => {
             let cookie = security.policy.cookie(&session.token, SESSION_SECONDS);
             (
@@ -103,14 +127,18 @@ pub(super) async fn redeem_web_link(
             )
                 .into_response()
         }
-        Ok(None) => (
-            StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, "no-store")],
-            Html(LINK_REFUSED),
-        )
-            .into_response(),
-        Err(_) => unavailable().into_response(),
+        Ok(None) => link_refused(),
+        Err(_) => (unavailable(), [(header::CACHE_CONTROL, "no-store")]).into_response(),
     }
+}
+
+fn link_refused() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Html(LINK_REFUSED),
+    )
+        .into_response()
 }
 
 // Meta refresh, not a redirect: a SameSite=Strict cookie is sent on the follow-up

@@ -1,18 +1,21 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/grabber_sheet.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/pairing/pairing_screen.dart';
 import 'package:kanto/src/settings/general_profile_page.dart';
+import 'package:kanto/src/settings/notification_delivery.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/settings/settings_widgets.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> pumpPage(
   WidgetTester tester,
   FakeBridge bridge, {
   String? machineId = 'machine-a',
-  VoidCallback? onOpenConnectedMachines,
+  Future<void> Function(String machineId)? onOpenMachine,
+  VoidCallback? onMachinesChanged,
 }) async {
   final preferences = PhonePreferences(bridge);
   await preferences.load();
@@ -23,101 +26,138 @@ Future<void> pumpPage(
         child: GeneralProfilePage(
           bridge: bridge,
           machineId: machineId,
-          onOpenConnectedMachines: onOpenConnectedMachines ?? () {},
+          onOpenMachine: onOpenMachine ?? ((_) async {}),
+          onMachinesChanged: onMachinesChanged,
         ),
       ),
     ),
   );
   await tester.pumpAndSettle();
-  await tester.tap(find.text('More settings'));
-  await tester.pumpAndSettle();
 }
 
-/// The visibility rows sit below the fold, and the list builds them as they scroll in.
+/// Lower rows are built as they scroll in.
 Future<void> scrollTo(WidgetTester tester, Finder finder) async {
-  await tester.drag(find.byType(ListView), const Offset(0, 2000));
-  await tester.pumpAndSettle();
   await tester.scrollUntilVisible(
     finder,
     150,
-    scrollable: find
-        .descendant(
-          of: find.byType(ListView),
-          matching: find.byType(Scrollable),
-        )
-        .first,
+    scrollable: find.byType(Scrollable).first,
   );
   await tester.pumpAndSettle();
 }
 
-class _GeneralReadBridge extends FakeBridge {
-  _GeneralReadBridge({super.machines});
+Finder switchOf(String title) => find.descendant(
+  of: find.widgetWithText(SettingsSwitchRow, title),
+  matching: find.byType(Switch),
+);
 
-  bool rejectAddress = false;
+class _DetailsBridge extends FakeBridge {
+  _DetailsBridge({super.machines});
+
+  final offline = <String>{};
 
   @override
-  Future<api.DiagnosticsView> diagnostics(String machineId) async {
-    if (rejectAddress) throw StateError('private address detail');
-    return super.diagnostics(machineId);
+  Future<api.MachineDetails> machineDetails(String machineId) async {
+    if (offline.contains(machineId)) throw StateError('private detail');
+    return api.MachineDetails(
+      machineId: machineId,
+      runtimeId: 'runtime-$machineId',
+      platform: 'linux',
+      pairedDeviceCount: 1,
+    );
   }
 }
 
-void main() {
-  testWidgets('General opens the real machine pairing route', (tester) async {
-    final bridge = FakeBridge();
-    await pumpPage(tester, bridge);
-    await tester.tap(find.text('Add remote machine'));
-    await tester.pumpAndSettle();
-    expect(find.byType(PairingScreen), findsOneWidget);
-    expect(
-      tester.widget<PairingScreen>(find.byType(PairingScreen)).bridge,
-      same(bridge),
-    );
-  });
+List<api.MachineSummary> _machines() => [
+  api.MachineSummary(id: 'machine-a', label: 'Desk', isDefault: true),
+  api.MachineSummary(id: 'machine-b', label: 'Lab box', isDefault: false),
+];
 
-  testWidgets('Connected machines still opens from More settings', (
+void main() {
+  testWidgets('machine rows show their meta, the one in use, and open it', (
     tester,
   ) async {
-    var opened = false;
+    final bridge = _DetailsBridge(machines: _machines())
+      ..offline.add('machine-b');
+    final opened = <String>[];
     await pumpPage(
       tester,
-      FakeBridge(),
-      onOpenConnectedMachines: () => opened = true,
+      bridge,
+      onOpenMachine: (id) async => opened.add(id),
     );
-    await scrollTo(tester, find.text('Connected machines'));
-    await tester.tap(find.text('Connected machines'));
-    expect(opened, isTrue);
+
+    expect(find.text('Linux · 1 device'), findsOneWidget);
+    expect(find.text('Offline'), findsOneWidget);
+    expect(find.text('In use'), findsOneWidget);
+    expect(find.textContaining('private detail'), findsNothing);
+    await tester.tap(find.text('Lab box'));
+    await tester.pumpAndSettle();
+    expect(opened, ['machine-b']);
   });
 
-  testWidgets('shows the phone name, the account and the visibility switches', (
+  testWidgets('Add remote machine opens the pairing sheet and pairs', (
     tester,
   ) async {
-    final bridge = FakeBridge()
-      ..deviceProfileValue = api.DeviceProfileInfo(name: 'Pixel 8', pending: 0)
-      ..accountValue = api.AccountStatus(username: 'owner', hasPassword: true);
+    final bridge = FakeBridge(machines: _machines())
+      ..failPairs = 1
+      ..pairResult = api.MachineSummary(
+        id: 'machine-c',
+        label: 'New box',
+        isDefault: false,
+      );
+    var changed = 0;
+    await pumpPage(tester, bridge, onMachinesChanged: () => changed++);
+
+    await tester.tap(find.text('Add remote machine'));
+    await tester.pumpAndSettle();
+    expect(find.text('Add a machine'), findsOneWidget);
+    expect(find.text('Pairing code'), findsOneWidget);
+    final continueButton = find.widgetWithText(PhoneSheetAction, 'Continue');
+    expect(
+      tester.widget<PhoneSheetAction>(continueButton).onPressed,
+      isNull,
+    );
+
+    await tester.enterText(
+      find.byKey(const ValueKey('pairing-code')),
+      ' kanto-device-x ',
+    );
+    await tester.pump();
+    await tester.tap(continueButton);
+    await tester.pumpAndSettle();
+    expect(find.text("Couldn't connect to that machine."), findsOneWidget);
+    expect(find.textContaining('private pairing detail'), findsNothing);
+    expect(find.text('Add a machine'), findsOneWidget);
+
+    await tester.tap(continueButton);
+    await tester.pumpAndSettle();
+    expect(bridge.pairTickets, ['kanto-device-x', 'kanto-device-x']);
+    expect(find.text('Add a machine'), findsNothing);
+    expect(changed, 1);
+  });
+
+  testWidgets('a machine that needs its owner first keeps the sheet open', (
+    tester,
+  ) async {
+    final bridge = _OwnerFirstBridge(machines: _machines());
     await pumpPage(tester, bridge);
 
-    await scrollTo(tester, find.text('Pixel 8'));
-    expect(find.text('Pixel 8'), findsOneWidget);
-    await scrollTo(tester, find.text('owner'));
-    expect(find.text('owner'), findsOneWidget);
-    expect(find.text('Change password'), findsOneWidget);
-    await scrollTo(tester, find.text('Show stats'));
-    expect(find.text('Show stats'), findsOneWidget);
-    await scrollTo(tester, find.text('Developer mode'));
-    expect(find.text('Developer mode'), findsOneWidget);
+    await tester.tap(find.text('Add remote machine'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('pairing-code')), 'code');
+    await tester.pump();
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Continue'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Set up the owner on another device first.'),
+      findsOneWidget,
+    );
   });
 
-  testWidgets('a visibility switch saves the setting on this phone', (
-    tester,
-  ) async {
+  testWidgets('a switch saves the setting on this phone', (tester) async {
     final bridge = FakeBridge();
     await pumpPage(tester, bridge);
 
-    final contextSwitch = find.descendant(
-      of: find.widgetWithText(SettingsSwitchRow, 'Context sent to the model'),
-      matching: find.byType(Switch),
-    );
+    final contextSwitch = switchOf('Context sent to the model');
     await scrollTo(tester, contextSwitch);
     await tester.tap(contextSwitch);
     await tester.pumpAndSettle();
@@ -132,202 +172,113 @@ void main() {
     final bridge = FakeBridge()..devicePreferencesSaveFails = true;
     await pumpPage(tester, bridge);
 
-    await scrollTo(tester, find.text('Developer mode'));
-    await tester.tap(find.byType(Switch).last);
+    final stats = switchOf('Response stats');
+    await scrollTo(tester, stats);
+    await tester.tap(stats);
     await tester.pumpAndSettle();
 
-    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
-    expect(find.byType(PhoneSettingsToast), findsOneWidget);
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(tester.widget<Switch>(stats).value, isFalse);
+    expect(banner, findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
   });
 
-  testWidgets('renaming the phone saves the new name', (tester) async {
-    final bridge = FakeBridge()
-      ..deviceProfileValue = api.DeviceProfileInfo(name: 'Pixel 8', pending: 0);
-    await pumpPage(tester, bridge);
-
-    await scrollTo(tester, find.text('Pixel 8'));
-    await tester.tap(find.text('Pixel 8'));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'Work phone');
-    await tester.tap(find.text('Save'));
-    await tester.pumpAndSettle();
-
-    expect(bridge.deviceNameSaves, ['Work phone']);
-    expect(find.text('Work phone'), findsOneWidget);
-  });
-
-  testWidgets('a new owner password is saved and the page says so', (
+  testWidgets('Open with, paste, sound and delete prompts are saved', (
     tester,
   ) async {
-    final bridge = FakeBridge()
-      ..accountValue = api.AccountStatus(username: 'owner', hasPassword: false);
+    final bridge = FakeBridge();
     await pumpPage(tester, bridge);
 
-    await scrollTo(tester, find.text('Set password'));
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Set password'));
+    await tester.tap(find.text('Dashboard'));
     await tester.pumpAndSettle();
-    expect(find.widgetWithText(TextField, 'Current password'), findsNothing);
-    await tester.enterText(
-      find.widgetWithText(TextField, 'New password'),
-      'correct horse battery',
+    expect(
+      bridge.devicePreferencesSaves.last.startupDestination,
+      api.PhoneStartupDestination.dashboard,
     );
-    await tester.enterText(
-      find.widgetWithText(TextField, 'Repeat new password'),
-      'correct horse battery',
-    );
-    await tester.ensureVisible(
-      find.widgetWithText(FilledButton, 'Save password'),
-    );
-    await tester.tap(find.widgetWithText(FilledButton, 'Save password'));
-    await tester.pumpAndSettle();
 
-    expect(bridge.ownerPasswordSaves.single.machineId, 'machine-a');
-    expect(bridge.ownerPasswordSaves.single.currentPassword, isNull);
-    expect(bridge.ownerPasswordSaves.single.password, 'correct horse battery');
-    expect(find.text('Password saved.'), findsOneWidget);
+    for (final (title, saved) in <(String, bool Function(api.DevicePreferences))>[
+      ('Paste files as attachments', (value) => value.pasteFiles ?? true),
+      ('Copy buttons', (value) => value.clipboardCopy),
+      (
+        'Sound when a chat ends',
+        (value) => (value.notifications ?? defaultNotifications).sound,
+      ),
+      ('Ask before deleting a chat', (value) => value.confirmDelete),
+    ]) {
+      await scrollTo(tester, switchOf(title));
+      final before = tester.widget<Switch>(switchOf(title)).value;
+      await tester.tap(switchOf(title));
+      await tester.pumpAndSettle();
+      expect(saved(bridge.devicePreferencesSaves.last), !before, reason: title);
+      expect(tester.widget<Switch>(switchOf(title)).value, !before);
+    }
   });
 
-  testWidgets(
-    'a rejected password save keeps the form and clears feedback on edit',
-    (tester) async {
-      final bridge = FakeBridge()
-        ..accountValue = api.AccountStatus(username: 'owner', hasPassword: true)
-        ..ownerPasswordError =
-            'The current password is incorrect, or the session has ended.';
-      await pumpPage(tester, bridge);
+  testWidgets('the send key choice is saved on this phone', (tester) async {
+    final bridge = FakeBridge();
+    await pumpPage(tester, bridge);
 
-      await scrollTo(tester, find.text('Change password'));
-      await tester.tap(find.widgetWithText(OutlinedButton, 'Change password'));
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.widgetWithText(TextField, 'Current password'),
-        'wrong password',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextField, 'New password'),
-        'correct horse battery',
-      );
-      await tester.enterText(
-        find.widgetWithText(TextField, 'Repeat new password'),
-        'correct horse battery',
-      );
-      await tester.ensureVisible(
-        find.widgetWithText(FilledButton, 'Save password'),
-      );
-      await tester.tap(find.widgetWithText(FilledButton, 'Save password'));
-      await tester.pumpAndSettle();
+    await scrollTo(tester, find.text('Ctrl+Enter'));
+    await tester.tap(find.text('Enter'));
+    await tester.pumpAndSettle();
 
-      expect(bridge.ownerPasswordSaves, isEmpty);
-      final repeat = find.widgetWithText(TextField, 'Repeat new password');
-      expect(
-        tester.widget<TextField>(repeat).controller!.text,
-        'correct horse battery',
-      );
-      expect(
-        find.textContaining('The current password is incorrect'),
-        findsNothing,
-      );
-      expect(
-        find.text("Couldn't save the password. Try again."),
-        findsOneWidget,
-      );
-      await tester.enterText(repeat, 'updated password');
-      await tester.pump();
-      expect(find.text("Couldn't save the password. Try again."), findsNothing);
-    },
-  );
+    expect(
+      bridge.devicePreferencesSaves.single.sendShortcut,
+      api.PhoneSendShortcut.enter,
+    );
+  });
 
-  testWidgets('General retains machines, address and account on read failure', (
+  testWidgets('a rejected send key choice shows one toast and rolls back', (
     tester,
   ) async {
-    api.DiagnosticsView address(String address) => api.DiagnosticsView(
-      signedInAs: null,
-      runtimeId: '',
-      endpointId: '',
-      address: address,
-      protocolVersion: 0,
-    );
-    final bridge =
-        _GeneralReadBridge(
-            machines: [
-              api.MachineSummary(
-                id: 'machine-a',
-                label: 'Desk',
-                isDefault: true,
-              ),
-            ],
-          )
-          ..accountValue = api.AccountStatus(
-            username: 'Casey',
-            hasPassword: true,
-          )
-          ..deviceProfileValue = api.DeviceProfileInfo(
-            name: 'Work phone',
-            pending: 1,
-          )
-          ..diagnosticsValue = address('First address');
+    final bridge = FakeBridge()..devicePreferencesSaveFails = true;
     await pumpPage(tester, bridge);
-    await tester.tap(find.text('Address'));
+    await scrollTo(tester, find.text('Ctrl+Enter'));
+    await tester.tap(find.text('Enter'));
     await tester.pumpAndSettle();
-    expect(find.text('First address', findRichText: true), findsOneWidget);
-    await tester.tap(find.text('Address'));
+
+    expect(find.text("Couldn't save."), findsOneWidget);
+    expect(banner, findsOneWidget);
+    expect(
+      PhonePreferencesScope.of(
+        tester.element(find.byType(GeneralProfilePage)),
+      ).value?.sendShortcut,
+      api.PhoneSendShortcut.controlEnter,
+    );
+    await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
-    bridge.rejectAddress = true;
-    await tester.tap(find.text('Address'));
-    await tester.pump();
-    expect(find.text('First address', findRichText: true), findsOneWidget);
-    expect(find.textContaining('private address detail'), findsNothing);
-    bridge.rejectAddress = false;
-    bridge.diagnosticsValue = address('New address');
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pump();
-    expect(find.text('New address', findRichText: true), findsOneWidget);
+    expect(banner, findsNothing);
+  });
+
+  testWidgets('General keeps its machines when the read after pairing fails', (
+    tester,
+  ) async {
+    final bridge = FakeBridge(machines: _machines())
+      ..pairResult = api.MachineSummary(
+        id: 'machine-c',
+        label: 'New box',
+        isDefault: false,
+      );
+    await pumpPage(tester, bridge);
+    expect(find.text('Desk'), findsOneWidget);
 
     await tester.tap(find.text('Add remote machine'));
     await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('pairing-code')), 'code');
+    await tester.pump();
     bridge.failPairedReads = 1;
-    await tester.pageBack();
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Continue'));
     await tester.pumpAndSettle();
     expect(find.text('Desk'), findsOneWidget);
     expect(find.textContaining('paired read detail'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
-    expect(bridge.pairedReads, 3);
-
-    await scrollTo(tester, find.text('Change password'));
-    bridge.accountError = 'private account detail';
-    await tester.tap(find.text('Change password'));
     await tester.pumpAndSettle();
-    expect(find.text('Casey'), findsOneWidget);
-    expect(find.textContaining('private account detail'), findsNothing);
-    expect(find.textContaining('Syncing'), findsNothing);
-    bridge.accountError = null;
-    bridge.accountValue = api.AccountStatus(
-      username: 'Jamie',
-      hasPassword: true,
-    );
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pump();
-    expect(find.text('Jamie'), findsOneWidget);
+    expect(bridge.pairedReads, 3);
   });
+}
 
-  testWidgets(
-    'without a chosen machine the account and password are unavailable',
-    (tester) async {
-      final bridge = FakeBridge()
-        ..accountValue = api.AccountStatus(
-          username: 'owner',
-          hasPassword: false,
-        );
-      await pumpPage(tester, bridge, machineId: null);
+class _OwnerFirstBridge extends FakeBridge {
+  _OwnerFirstBridge({super.machines});
 
-      await scrollTo(tester, find.text('Set password'));
-      expect(find.text('Signed in as'), findsNothing);
-      expect(find.text('owner'), findsNothing);
-      final button = tester.widget<OutlinedButton>(
-        find.widgetWithText(OutlinedButton, 'Set password'),
-      );
-      expect(button.onPressed, isNull);
-    },
-  );
+  @override
+  Future<api.MachineSummary?> pairMachine(String ticket) async => null;
 }

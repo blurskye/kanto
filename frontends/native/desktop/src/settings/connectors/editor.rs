@@ -24,6 +24,12 @@ pub(super) struct Snapshot {
     app_token: String,
 }
 
+struct SaveAttempt {
+    snapshot: Snapshot,
+    operation_id: String,
+    connection: Option<ConnectorRevision>,
+}
+
 pub(super) struct ConnectorEditor {
     pub saved: Option<ConnectorView>,
     pub service: ConnectorService,
@@ -37,14 +43,12 @@ pub(super) struct ConnectorEditor {
     actions: Vec<ConnectorAction>,
     response_mode: ResponseMode,
     baseline: Snapshot,
-    pub operation: Option<(Snapshot, String)>,
+    operation: Option<SaveAttempt>,
     pub events: Vec<ConnectorActivity>,
     pub cursor: i64,
     pub has_more: bool,
     pub test_text: Entity<TextInput>,
-    pub test_destination: usize,
-    pub test_operation: Option<String>,
-    pub test_delivery: Option<DeliveryView>,
+    pub test_destination: Option<ExternalDestination>,
 }
 
 fn field(
@@ -54,11 +58,20 @@ fn field(
     multiline: bool,
     masked: bool,
 ) -> Entity<TextInput> {
-    cx.new(|cx| {
-        let mut input = TextInput::new(cx, placeholder.to_owned(), multiline, masked);
+    let input = cx.new(|cx| {
+        let mut input =
+            TextInput::new(cx, placeholder.to_owned(), multiline, masked).faint_placeholder();
         input.set_text(text, cx);
         input
+    });
+    cx.subscribe(&input, |page: &mut ConnectorsPage, _, event, cx| {
+        if matches!(event, InputEvent::Changed) {
+            page.confirming_test = false;
+            cx.notify();
+        }
     })
+    .detach();
+    input
 }
 
 pub(super) fn operation_id() -> String {
@@ -108,6 +121,7 @@ impl ConnectorEditor {
                 bot_id: bot,
                 access: ConnectorAccess::default(),
             });
+        let test_destination = draft.access.destinations.first().cloned();
         Self {
             service: draft.service,
             tab: Tab::General,
@@ -161,9 +175,7 @@ impl ConnectorEditor {
             cursor: 0,
             has_more: false,
             test_text: field(cx, "Test message text", "", true, false),
-            test_destination: 0,
-            test_operation: None,
-            test_delivery: None,
+            test_destination,
         }
     }
 
@@ -209,6 +221,20 @@ impl ConnectorEditor {
         self.snapshot(cx) != self.baseline
     }
 
+    fn matching_attempt(&self, snapshot: &Snapshot) -> Option<&SaveAttempt> {
+        self.operation
+            .as_ref()
+            .filter(|attempt| &attempt.snapshot == snapshot)
+    }
+
+    pub fn can_save(&self, conflict: bool, cx: &App) -> bool {
+        if conflict {
+            self.matching_attempt(&self.snapshot(cx)).is_some()
+        } else {
+            self.saved.is_none() || self.dirty(cx)
+        }
+    }
+
     pub fn request(&mut self, cx: &App) -> Result<SaveConnector, &'static str> {
         let snapshot = self.snapshot(cx);
         if snapshot.draft.label.is_empty() || snapshot.draft.bot_id.is_empty() {
@@ -226,24 +252,32 @@ impl ConnectorEditor {
             return Err("Fill in each chat destination.");
         }
         if self.saved.is_none() && snapshot.token.is_empty() {
-            return Err("Enter the credentials to add this connection.");
+            return Err("Enter the credentials to add this integration.");
         }
         if self.service == ConnectorService::Slack
             && snapshot.token.is_empty() != snapshot.app_token.is_empty()
         {
             return Err("Re-enter both the bot token and app token for Slack.");
         }
-        let operation_id = self
-            .operation
-            .as_ref()
-            .filter(|(old, _)| old == &snapshot)
-            .map(|(_, id)| id.clone())
-            .unwrap_or_else(operation_id);
-        self.operation = Some((snapshot.clone(), operation_id.clone()));
+        let (operation_id, connection) = match self.matching_attempt(&snapshot) {
+            Some(attempt) => (attempt.operation_id.clone(), attempt.connection.clone()),
+            None => {
+                let connection = self.saved.as_ref().map(|view| ConnectorRevision {
+                    id: view.definition.id.clone(),
+                    expected_revision: view.definition.revision,
+                });
+                (operation_id(), connection)
+            }
+        };
+        self.operation = Some(SaveAttempt {
+            snapshot: snapshot.clone(),
+            operation_id: operation_id.clone(),
+            connection: connection.clone(),
+        });
         Ok(SaveConnector {
             operation_id,
-            id: self.saved.as_ref().map(|view| view.definition.id.clone()),
-            expected_revision: self.saved.as_ref().map(|view| view.definition.revision),
+            expected_revision: connection.as_ref().map(|target| target.expected_revision),
+            id: connection.map(|target| target.id),
             draft: snapshot.draft,
             replacement: if snapshot.token.is_empty() {
                 None
@@ -257,7 +291,17 @@ impl ConnectorEditor {
         })
     }
 
-    pub fn record_saved(&mut self, saved: ConnectorView) {
+    fn record_saved(&mut self, saved: ConnectorView) {
+        if self.test_destination.as_ref().is_some_and(|destination| {
+            !saved
+                .definition
+                .draft
+                .access
+                .destinations
+                .contains(destination)
+        }) {
+            self.test_destination = None;
+        }
         self.baseline = Snapshot {
             draft: saved.definition.draft.clone(),
             token: String::new(),
@@ -267,27 +311,73 @@ impl ConnectorEditor {
         self.operation = None;
     }
 
-    pub fn accept(&mut self, saved: ConnectorView, cx: &mut Context<ConnectorsPage>) {
-        self.token.update(cx, |input, cx| {
-            input.set_text("", cx);
-            input.set_placeholder("Saved", cx);
-        });
-        self.app_token.update(cx, |input, cx| {
-            input.set_text("", cx);
-            input.set_placeholder("Saved", cx);
-        });
-        self.baseline = Snapshot {
-            draft: saved.definition.draft.clone(),
-            token: String::new(),
-            app_token: String::new(),
-        };
-        self.saved = Some(saved);
-        self.operation = None;
+    pub fn accept(
+        &mut self,
+        saved: ConnectorView,
+        submitted: &Snapshot,
+        cx: &mut Context<ConnectorsPage>,
+    ) {
+        for (field, sent) in [
+            (&self.token, &submitted.token),
+            (&self.app_token, &submitted.app_token),
+        ] {
+            field.update(cx, |input, cx| {
+                if input.text() == sent.as_str() {
+                    input.set_text("", cx);
+                }
+                input.set_placeholder("Saved", cx);
+            });
+        }
+        self.record_saved(saved);
     }
 
-    pub fn general(&self, bots: &[Bot], theme: Theme, cx: &mut Context<ConnectorsPage>) -> Div {
+    pub fn load_saved(&mut self, saved: ConnectorView, cx: &mut Context<ConnectorsPage>) {
+        let draft = &saved.definition.draft;
+        if draft.label != self.baseline.draft.label {
+            self.name
+                .update(cx, |input, cx| input.set_text(&draft.label, cx));
+        }
+        self.bot = draft.bot_id.clone();
+        if draft.access.sender_ids != self.baseline.draft.access.sender_ids {
+            self.senders.update(cx, |input, cx| {
+                input.set_text(&draft.access.sender_ids.join("\n"), cx)
+            });
+        }
+        if draft.access.destinations != self.baseline.draft.access.destinations {
+            self.destinations = draft
+                .access
+                .destinations
+                .iter()
+                .map(|destination| destination_inputs(destination, cx))
+                .collect();
+        }
+        self.actions = draft.access.actions.clone();
+        self.response_mode = draft.access.response_mode;
+        self.record_saved(saved);
+    }
+
+    pub fn reconcile_test_destination(&mut self, cx: &App) {
+        if self.test_destination.as_ref().is_some_and(|destination| {
+            !self
+                .snapshot(cx)
+                .draft
+                .access
+                .destinations
+                .contains(destination)
+        }) {
+            self.test_destination = None;
+        }
+    }
+
+    pub fn general(
+        &self,
+        bots: Option<&[Bot]>,
+        bots_failed: bool,
+        theme: Theme,
+        cx: &mut Context<ConnectorsPage>,
+    ) -> Div {
         let mut choices = div().flex().flex_wrap().gap(px(6.));
-        for (index, bot) in bots.iter().enumerate() {
+        for (index, bot) in bots.unwrap_or_default().iter().enumerate() {
             let id = bot.id.clone();
             choices = choices.child(
                 segment(
@@ -304,8 +394,15 @@ impl ConnectorEditor {
                 })),
             );
         }
-        if bots.is_empty() {
-            choices = choices.child(note("Create a bot before adding a connection.", theme));
+        if bots_failed {
+            choices = choices.child(note("Couldn't load bots.", theme)).child(
+                outline_button("connector-reload-bots", "Retry", theme)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reload_bots(cx))),
+            );
+        } else if bots.is_some_and(|bots| bots.is_empty()) {
+            choices = choices.child(note("Create a bot before adding an integration.", theme));
+        } else if bots.is_none() {
+            choices = choices.child(crate::motion::loading("Loading", theme));
         }
         let mut form = div()
             .flex()
@@ -339,6 +436,7 @@ impl ConnectorEditor {
             (ResponseMode::AllPermitted, "Every message"),
         ]
         .into_iter()
+        .filter(|(mode, _)| self.service.supports_response_mode(*mode))
         .enumerate()
         {
             modes = modes.child(
@@ -417,6 +515,7 @@ impl ConnectorEditor {
                                 if let Some(editor) = &mut this.editor {
                                     if index < editor.destinations.len() {
                                         editor.destinations.remove(index);
+                                        editor.reconcile_test_destination(cx);
                                     }
                                 }
                                 cx.notify();
@@ -426,7 +525,7 @@ impl ConnectorEditor {
         }
         form = form.child(compact_section(
             "Chats",
-            outline_button("connector-chat-add", "+ Add chat", theme).on_click(cx.listener(
+            outline_button("connector-chat-add", "Add chat", theme).on_click(cx.listener(
                 |this, _: &ClickEvent, _, cx| {
                     let destination = destination_inputs(
                         &ExternalDestination {
@@ -451,7 +550,6 @@ impl ConnectorEditor {
             (ConnectorAction::ReceiveText, "Receive messages"),
             (ConnectorAction::SendText, "Send messages"),
             (ConnectorAction::ReplyInThread, "Reply in threads"),
-            (ConnectorAction::Attachments, "Attachments"),
         ]
         .into_iter()
         .enumerate()
@@ -488,6 +586,7 @@ mod tests {
 
     fn session() -> Session {
         Session {
+            machine: None,
             connection: kanto_client::http::HttpConnection::new("http://localhost:9", "test")
                 .unwrap()
                 .into(),
@@ -497,7 +596,8 @@ mod tests {
 
     #[gpui::test]
     fn credentials_are_required_and_slack_replacement_is_complete(cx: &mut gpui::TestAppContext) {
-        let page = cx.new(|cx| ConnectorsPage::new(session(), cx));
+        let test_messages = cx.new(|_| TestMessages::default());
+        let page = cx.new(|cx| ConnectorsPage::new(session(), test_messages, cx));
         page.update(cx, |_page, cx| {
             let mut editor =
                 ConnectorEditor::new(None, ConnectorService::Slack, "bot-1".into(), cx);
@@ -528,7 +628,8 @@ mod tests {
 
     #[gpui::test]
     fn destinations_and_permissions_are_explicit(cx: &mut gpui::TestAppContext) {
-        let page = cx.new(|cx| ConnectorsPage::new(session(), cx));
+        let test_messages = cx.new(|_| TestMessages::default());
+        let page = cx.new(|cx| ConnectorsPage::new(session(), test_messages, cx));
         page.update(cx, |_page, cx| {
             let mut editor =
                 ConnectorEditor::new(None, ConnectorService::Telegram, "bot-1".into(), cx);

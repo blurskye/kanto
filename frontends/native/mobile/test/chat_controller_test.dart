@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:kanto/src/chat/composer_choices.dart';
 import 'package:kanto/src/chat/chat_controller.dart';
 import 'package:kanto/src/chat/pending_sends.dart';
 import 'package:kanto/src/rust/api.dart' as api;
@@ -19,11 +18,11 @@ ChatController controllerFor(FakeBridge bridge, PendingSends pendingSends) =>
 
 List<String> userTexts(ChatController controller) => [
   for (final id in controller.visibleIds.value)
-    if (controller.rowNotifier(id).value case api.ChatRow_User(:final text))
+    if (controller.rowNotifier(id)!.value case api.ChatRow_User(:final text))
       text,
 ];
 
-const _viewHistory = api.ChatHistory(
+const _viewHistory = api.ChatHistory(writers: [], times: [],
   rows: [
     api.ChatRow.toolGroup(
       id: 'g',
@@ -54,7 +53,7 @@ class _RecoveringReads extends FakeBridge {
   @override
   Future<api.ChatHistory> openChat(String machineId, int chatId) async {
     if (++opens == 1) throw StateError('private history detail');
-    return const api.ChatHistory(
+    return const api.ChatHistory(writers: [], times: [],
       rows: [
         api.ChatRow.user(
           steered: false,
@@ -82,7 +81,7 @@ class _RecoveringReads extends FakeBridge {
   ) async {
     cursors.add(before);
     if (cursors.length == 1) throw StateError('private earlier detail');
-    return const api.EarlierRows(
+    return const api.EarlierRows(writers: [], times: [],
       rows: [
         api.ChatRow.user(
           steered: false,
@@ -96,7 +95,123 @@ class _RecoveringReads extends FakeBridge {
   }
 }
 
+class _BlockedFirstDraftSave extends FakeBridge {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<api.DraftState> saveDraft(
+    String machineId,
+    int chatId,
+    int expectedRevision,
+    String text,
+  ) async {
+    if (text == 'first') {
+      started.complete();
+      await finish.future;
+    }
+    return super.saveDraft(machineId, chatId, expectedRevision, text);
+  }
+}
+
+class _LostSendReply extends FakeBridge {
+  api.SendOutcome? _receipt;
+  final attemptedRevisions = <int>[];
+
+  @override
+  Future<api.SendOutcome> sendMessage(
+    String machineId,
+    int chatId,
+    String text,
+    int draftRevision,
+    List<String> attachmentIds,
+    String speed, {
+    String? botId,
+    bool readOnly = false,
+  }) async {
+    if (readOnly && _receipt == null) throw api.ChatSendFailure.notObserved;
+    attemptedRevisions.add(draftRevision);
+    if (_receipt case final receipt?) return receipt;
+    final sent = await super.sendMessage(
+      machineId,
+      chatId,
+      text,
+      draftRevision,
+      attachmentIds,
+      speed,
+      botId: botId,
+    );
+    _receipt = api.SendOutcome(
+      runId: sent.runId,
+      userMessageId: sent.userMessageId,
+      draftRevision: sent.draftRevision,
+      draftConsumed: true,
+      reconciled: true,
+    );
+    throw api.ChatSendFailure.unconfirmed;
+  }
+}
+
+class _UnconfirmedSteer extends FakeBridge {
+  @override
+  Future<void> steerChat(
+    String machineId,
+    int chatId,
+    String runId,
+    String text,
+    List<String> attachmentIds,
+    String clientId,
+  ) async {
+    await super.steerChat(
+      machineId,
+      chatId,
+      runId,
+      text,
+      attachmentIds,
+      clientId,
+    );
+    if (steers.length == 1) throw StateError('Reply lost');
+  }
+}
+
+class _GatedDraft extends FakeBridge {
+  final draftStarted = Completer<void>();
+  final draftRead = Completer<void>();
+
+  @override
+  Future<api.DraftState> loadDraft(String machineId, int chatId) async {
+    if (!draftStarted.isCompleted) draftStarted.complete();
+    await draftRead.future;
+    return super.loadDraft(machineId, chatId);
+  }
+}
+
 void main() {
+  test('reopening restores edits made before the draft load', () async {
+    final bridge = _GatedDraft()
+      ..draftText = 'Saved remotely'
+      ..draftRevision = 4;
+    final pending = PendingSends();
+    final first = controllerFor(bridge, pending);
+    final opening = first.open();
+    await bridge.draftStarted.future;
+    first.draftChanged('Typed before leaving');
+    first.dispose();
+
+    final reopened = controllerFor(bridge, pending);
+    addTearDown(reopened.dispose);
+    expect(bridge.saves, isEmpty);
+    final reopening = reopened.open();
+    bridge.draftRead.complete();
+    await opening;
+    await reopening;
+
+    expect(bridge.saves, [
+      (text: 'Typed before leaving', expectedRevision: 4),
+    ]);
+    expect(bridge.draftText, 'Typed before leaving');
+  });
+
   testWidgets(
     'opening and paging recover independently while the run stays visible',
     (tester) async {
@@ -218,7 +333,7 @@ void main() {
     'Tools replaces a loaded script with its calls; Script hides the calls',
     () async {
       final bridge = FakeBridge(
-        history: const api.ChatHistory(
+        history: const api.ChatHistory(writers: [], times: [],
           rows: [
             api.ChatRow.tool(
               id: 'script',
@@ -268,7 +383,7 @@ void main() {
       await controller.open();
       expect(controller.visibleIds.value, ['call', 'unloaded']);
       await controller.preferences.update(
-        controller.preferences.value!.copyWith(
+        (saved) => saved.copyWith(
           codemodeCalls: api.PhoneCodemodeCallView.script,
         ),
       );
@@ -276,6 +391,24 @@ void main() {
       controller.dispose();
     },
   );
+
+  test('a file-only send waits for the saved draft', () async {
+    final bridge = FakeBridge()
+      ..draftText = 'Saved draft'
+      ..draftRevision = 3;
+    final controller = controllerFor(bridge, PendingSends());
+    addTearDown(controller.dispose);
+    controller.addAttachment(
+      await bridge.uploadAttachment('machine-1', 7, 'a.txt', 'text/plain', [1]),
+    );
+
+    final opening = controller.open();
+    expect(await controller.send(''), isNull);
+    expect(bridge.sends, isEmpty);
+    final draft = await opening;
+    expect(draft?.text, 'Saved draft');
+    expect(controller.attachments.value.single.name, 'a.txt');
+  });
 
   test('a delayed send consumes only its captured attachments', () async {
     final bridge = FakeBridge()..sendGate = Completer<void>();
@@ -304,7 +437,7 @@ void main() {
     await sent;
     expect(controller.attachments.value.map((file) => file.id), [b.id]);
     final user =
-        controller.rowNotifier(controller.visibleIds.value.last).value
+        controller.rowNotifier(controller.visibleIds.value.last)!.value
             as api.ChatRow_User;
     expect(user.attachments, [a]);
     await controller.send('second');
@@ -316,14 +449,12 @@ void main() {
     'reopened composers retain files, speed and a late upload under their owner',
     () async {
       final bridge = FakeBridge();
-      final choices = ComposerChoices();
       final pending = PendingSends();
       final first = ChatController(
         bridge: bridge,
         machineId: 'a',
         chatId: 7,
         pendingSends: pending,
-        choices: choices,
       );
       await first.open();
       final a = await bridge.uploadAttachment('a', 7, 'a.txt', 'text/plain', [
@@ -337,7 +468,6 @@ void main() {
         machineId: 'b',
         chatId: 7,
         pendingSends: pending,
-        choices: ComposerChoices(),
       );
       await other.open();
       expect(other.attachments.value, isEmpty);
@@ -351,7 +481,6 @@ void main() {
         machineId: 'a',
         chatId: 7,
         pendingSends: pending,
-        choices: choices,
       );
       await reopened.open();
       first.addAttachment(b);
@@ -396,7 +525,7 @@ void main() {
       await controller.open();
 
       // The earlier attempt was accepted; the chat now shows that run.
-      bridge.history = api.ChatHistory(
+      bridge.history = api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.user(
             steered: false,
@@ -417,24 +546,74 @@ void main() {
     },
   );
 
-  test(
-    'a save the runtime rejects is kept and saved once the revision moves on',
-    () async {
-      final bridge = FakeBridge();
-      final controller = controllerFor(bridge, PendingSends());
-      await controller.open();
+  testWidgets('a conflicting draft is kept until the user resolves it', (
+    tester,
+  ) async {
+    final bridge = FakeBridge();
+    final controller = controllerFor(bridge, PendingSends());
+    addTearDown(controller.dispose);
+    await controller.open();
 
-      // Another writer moves the draft, so the save from this screen is rejected.
-      bridge.draftRevision = 5;
-      controller.draftChanged('draft one');
-      await Future<void>.delayed(const Duration(milliseconds: 1400));
+    bridge.draftRevision = 5;
+    bridge.draftText = 'draft from another client';
+    controller.draftChanged('draft one');
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.pump(const Duration(milliseconds: 500));
 
-      expect(bridge.draftText, 'draft one');
-      expect(bridge.draftRevision, 6);
-      expect(bridge.saves.map((save) => save.expectedRevision), [0, 5]);
-      controller.dispose();
-    },
-  );
+    expect(bridge.draftText, 'draft from another client');
+    expect(bridge.saves.map((save) => save.expectedRevision), [0]);
+    final other = controller.draftConflict.value!;
+    expect(other.text, 'draft from another client');
+    expect(controller.resolveDraftConflict(other, keepMine: true), isTrue);
+    await tester.pump();
+
+    expect(bridge.draftText, 'draft one');
+    expect(bridge.draftRevision, 6);
+    expect(bridge.saves.map((save) => save.expectedRevision), [0, 5]);
+  });
+
+  test('a consumed draft waits for its lost send reply after reopening', () async {
+    final bridge = _LostSendReply();
+    final pending = PendingSends();
+    final first = controllerFor(bridge, pending);
+    await first.open();
+    first.draftChanged('Already sent');
+    expect(await first.send('Already sent'), isNull);
+    first.dispose();
+
+    final reopened = controllerFor(bridge, pending);
+    addTearDown(reopened.dispose);
+    expect((await reopened.open())?.text, 'Already sent');
+    expect((await reopened.send('Already sent'))?.draftConsumed, isTrue);
+    expect(reopened.draftConflict.value, isNull);
+    expect(bridge.draftText, isEmpty);
+    expect(bridge.attemptedRevisions, [0, 0]);
+    expect(bridge.sends, hasLength(1));
+  });
+
+  test('leaving during an unconfirmed send keeps the unsaved draft', () async {
+    final bridge = FakeBridge()
+      ..sendGate = Completer<void>()
+      ..failSends = 1
+      ..failSaves = 1;
+    final pending = PendingSends();
+    final controller = controllerFor(bridge, pending);
+    await controller.open();
+    controller.draftChanged('unsaved');
+    final sent = controller.send('unsaved');
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.sends.single.text, 'unsaved');
+    controller.dispose();
+    bridge.sendGate!.complete();
+    expect(await sent, isNull);
+    await Future<void>.delayed(Duration.zero);
+
+    final reopened = controllerFor(bridge, pending);
+    addTearDown(reopened.dispose);
+    expect((await reopened.open())?.text, 'unsaved');
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.draftText, 'unsaved');
+  });
 
   test(
     'a successful run drains one message, a failed run pauses the rest',
@@ -443,8 +622,8 @@ void main() {
       final controller = controllerFor(bridge, PendingSends());
       await controller.open();
       await controller.send('First');
-      controller.enqueue('Second');
-      controller.enqueue('Third');
+      expect(controller.enqueue('Second'), isTrue);
+      expect(controller.enqueue('Third'), isTrue);
       void finish(api.RunOutcome outcome) => bridge.runs.add(
         api.RunUpdate(
           runId: controller.status.value.runId!,
@@ -470,33 +649,100 @@ void main() {
   );
 
   test(
-    'Send now steers, or starts a run if there is nothing to steer',
+    'Send now steers the displayed run and retries an unconfirmed send there',
     () async {
       final bridge = FakeBridge();
       final controller = controllerFor(bridge, PendingSends());
       await controller.open();
       await controller.send('First');
-      controller.enqueue('While working');
+      expect(controller.enqueue('While working'), isTrue);
       await controller.sendQueued(
         controller.queue.value.messages.single,
         sendNow: true,
       );
       expect(bridge.queuedSends, isEmpty);
       expect(
-        controller.rowNotifier(controller.visibleIds.value.last).value,
+        controller.rowNotifier(controller.visibleIds.value.last)!.value,
         isA<api.ChatRow_User>().having((row) => row.steered, 'steered', true),
       );
-      bridge.steerAccepted = false;
+      bridge.steerReplies = false;
       controller.enqueue('Next run');
       await controller.sendQueued(
         controller.queue.value.messages.single,
         sendNow: true,
       );
       expect(bridge.steers, ['While working', 'Next run']);
-      expect(bridge.queuedSends, ['Next run']);
+      expect(bridge.queuedSends, isEmpty);
+      expect(controller.queue.value.messages.single.text, 'Next run');
+      expect(controller.queue.value.paused, isTrue);
+      final attempt = bridge.steerTargets.last;
+      controller.status.value = controller.status.value.copyWith(runId: 'run-b');
+      bridge.steerReplies = true;
+      await controller.sendQueued(
+        controller.queue.value.messages.single,
+        sendNow: true,
+      );
+      expect(bridge.steers, ['While working', 'Next run', 'Next run']);
+      expect(bridge.steerTargets.last, attempt);
+      expect(bridge.steerTargets.last.runId, 'run-sent');
+      expect(bridge.queuedSends, isEmpty);
+      expect(controller.queue.value.messages, isEmpty);
       controller.dispose();
     },
   );
+
+  test('an uncertain steer is retried as a steer after the run ends', () async {
+    final bridge = _UnconfirmedSteer();
+    final controller = controllerFor(bridge, PendingSends());
+    addTearDown(controller.dispose);
+    await controller.open();
+    await controller.send('First');
+    expect(controller.enqueue('Next'), isTrue);
+    final item = controller.queue.value.messages.single;
+    await controller.sendQueued(item, sendNow: true);
+    expect(controller.queue.value.paused, isTrue);
+
+    bridge.runs.add(
+      api.RunUpdate(
+        runId: controller.status.value.runId!,
+        lastSequence: 1,
+        status: const api.RunStatus.ended(outcome: api.RunOutcome.completed),
+        rows: [],
+        appends: [],
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await controller.sendQueued(item, sendNow: true);
+
+    expect(bridge.steers, ['Next', 'Next']);
+    expect(bridge.queuedSends, isEmpty);
+    expect(controller.queue.value.messages, isEmpty);
+  });
+
+  test('closing a reopening chat saves after the preceding close', () async {
+    final bridge = _BlockedFirstDraftSave()..draftRevision = 5;
+    final pending = PendingSends();
+    final first = controllerFor(bridge, pending);
+    await first.open();
+    first.draftChanged('first');
+    first.dispose();
+    await bridge.started.future;
+
+    final second = controllerFor(bridge, pending);
+    final reopening = second.open();
+    second.draftChanged('second');
+    second.dispose();
+
+    final third = controllerFor(bridge, pending);
+    addTearDown(third.dispose);
+    final reopened = third.open();
+    bridge.finish.complete();
+    expect(await reopening, isNull);
+
+    expect((await reopened)?.text, 'second');
+    expect(bridge.saves.map((save) => save.expectedRevision), [5, 6]);
+    expect(third.draftConflict.value, isNull);
+  });
 
   test('leaving the chat saves the newest text', () async {
     final bridge = FakeBridge();
@@ -508,5 +754,37 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 50));
 
     expect(bridge.draftText, 'draft two');
+  });
+
+  testWidgets('a background command is read again only while it runs', (
+    tester,
+  ) async {
+    final bridge = FakeBridge()
+      ..backgroundJobReads.addAll([
+        [
+          const api.PhoneBackgroundJob(
+            id: 'job-1',
+            state: api.PhoneJobState.running,
+          ),
+        ],
+        [
+          const api.PhoneBackgroundJob(
+            id: 'job-1',
+            state: api.PhoneJobState.done,
+          ),
+        ],
+      ]);
+    final controller = controllerFor(bridge, PendingSends());
+    controller.watchJob('job-1');
+    controller.watchJob('job-1');
+    await tester.pump();
+    expect(controller.jobStates.value, {'job-1': api.PhoneJobState.running});
+    expect(bridge.backgroundJobCalls, 1);
+
+    await tester.pump(const Duration(seconds: 3));
+    expect(controller.jobStates.value, {'job-1': api.PhoneJobState.done});
+    await tester.pump(const Duration(seconds: 6));
+    expect(bridge.backgroundJobCalls, 2);
+    controller.dispose();
   });
 }

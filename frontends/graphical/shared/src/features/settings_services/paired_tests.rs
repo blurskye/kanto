@@ -20,6 +20,7 @@ pub(crate) struct Transport {
     pub calls: Rc<RefCell<Vec<String>>>,
     gate: Rc<RefCell<Option<(String, futures_channel::oneshot::Receiver<()>)>>>,
     handler: Rc<dyn Fn(&str, serde_json::Value) -> Result<Vec<u8>, ClientError>>,
+    events: Option<Vec<u8>>,
 }
 impl Transport {
     pub fn new(
@@ -33,14 +34,25 @@ impl Transport {
             calls: Default::default(),
             gate: Default::default(),
             handler: Rc::new(handler),
+            events: None,
         }
+    }
+    pub fn with_events(mut self, events: Vec<u8>) -> Self {
+        self.events = Some(events);
+        self
     }
     fn endpoint(&self) -> InProcessConnection {
         let status = self.status.clone();
         let calls = self.calls.clone();
         let gate = self.gate.clone();
         let handler = self.handler.clone();
+        let events = self.events.clone();
         InProcessConnection::from_dispatch(move |path, body, streaming| {
+            if let Some(events) = events.as_ref().filter(|_| path == "/api/events") {
+                assert!(streaming);
+                let bytes = events.clone();
+                return Box::pin(async move { Ok(InProcessBody::from_bytes(bytes)) });
+            }
             assert!(!streaming);
             assert!(body.get("principal").is_none() && body.get("grants").is_none());
             calls.borrow_mut().push(path.into());
@@ -155,6 +167,30 @@ pub(crate) fn mount_panel(
     dom.rebuild_in_place();
     (dom, probe)
 }
+pub(crate) async fn pump_until(dom: &mut VirtualDom, ready: impl Fn(&VirtualDom) -> bool) {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        std::future::poll_fn(|cx| loop {
+            pump(dom);
+            if ready(dom) {
+                return Poll::Ready(());
+            }
+            // Polling can publish an unobserved test signal without dirtying a
+            // render scope. Check the result even when the scheduler is pending.
+            let work = std::pin::pin!(dom.wait_for_work()).poll(cx);
+            if work.is_pending() {
+                return if ready(dom) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                };
+            }
+        }),
+    )
+    .await
+    .expect("settings read did not finish");
+}
+
 pub(crate) fn pump(dom: &mut VirtualDom) {
     for _ in 0..8 {
         dom.render_immediate_to_vec();

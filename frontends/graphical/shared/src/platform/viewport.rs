@@ -1,5 +1,5 @@
-//! Window-owned logical dimensions. Native launchers inject renderer facts;
-//! browsers listen to Window/VisualViewport through Rust web-sys bindings.
+//! Window-owned logical dimensions. The browser listens to Window/VisualViewport
+//! through Rust web-sys bindings.
 use dioxus::prelude::*;
 
 #[derive(Clone, Copy)]
@@ -25,23 +25,6 @@ pub(crate) fn provide_viewport(scale: Memo<f64>) {
     use_context_provider(|| MeasuredViewport(measured));
     #[cfg(target_arch = "wasm32")]
     browser::observe(size);
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let window = use_context::<crate::platform::android::window::Window>();
-        let mut size = size;
-        use_effect(move || {
-            if let Some(facts) = (window.0)() {
-                let next = (facts.width, facts.height);
-                if valid_dimensions(next.0, next.1) && *size.peek() != Some(next) {
-                    size.set(Some(next));
-                }
-            }
-        });
-    }
 }
 
 fn valid_dimensions(width: f64, height: f64) -> bool {

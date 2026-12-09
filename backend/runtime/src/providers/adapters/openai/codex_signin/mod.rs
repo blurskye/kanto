@@ -36,16 +36,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
-};
+use tokio::net::TcpListener;
 
 const RESPONSES_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 // Media catalog entries carry these as their endpoints. The backend chooses the model.
+const IMAGE_MODEL_ID: &str = "gpt-image-2";
+const TRANSCRIPTION_MODEL_ID: &str = "chatgpt-transcribe";
 const IMAGES_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/images/generations";
 const TRANSCRIBE_ENDPOINT: &str = "https://chatgpt.com/backend-api/transcribe";
 const MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
@@ -65,6 +63,9 @@ const DEVICE_TOKEN_ENDPOINT: &str = "https://auth.openai.com/api/accounts/device
 const DEVICE_VERIFICATION_URI: &str = "https://auth.openai.com/codex/device";
 const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 const BROWSER_AUTHORIZATION_ENDPOINT: &str = "https://auth.openai.com/oauth/authorize";
+const BROWSER_CALLBACK_PATH: &str = "/auth/callback";
+const DEVICE_AUTHORIZATION_SECONDS: u64 = 900;
+const BROWSER_AUTHORIZATION_SECONDS: u64 = 300;
 const BROWSER_SCOPE: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
 
@@ -149,7 +150,14 @@ impl ProviderAdapter for OpenAICodexAdapter {
         fast::lower(model, request.speed_variant, &mut body)?;
         super::openai::cache_policy(request, &mut body);
         body["store"] = Value::Bool(false);
-        body["parallel_tool_calls"] = Value::Bool(true);
+        // Unadvertised support keeps the Responses API default.
+        body["parallel_tool_calls"] = Value::Bool(
+            model
+                .metadata
+                .get("supports_parallel_tool_calls")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        );
         body["include"] = serde_json::json!(["reasoning.encrypted_content"]);
         body["text"] = serde_json::json!({"verbosity":"low"});
         if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
@@ -249,19 +257,23 @@ impl ProviderAdapter for OpenAICodexAdapter {
                     finish_device_oauth(client, &authorization, state).await?
                 }
                 LoginState::Browser(state) => {
-                    let receiver = browser_callbacks()
+                    let (listener, deadline) = browser_callbacks()
                         .lock()
                         .map_err(|_| anyhow::anyhow!("OpenAI OAuth callback state is unavailable"))?
                         .remove(&state.state)
                         .ok_or_else(|| {
                             anyhow::anyhow!("OpenAI OAuth callback is no longer pending")
                         })?;
-                    let code = tokio::time::timeout(
-                        Duration::from_secs(authorization.expires_in_seconds),
-                        receiver,
+                    let code = tokio::time::timeout_at(
+                        deadline,
+                        crate::providers::oauth_callback::receive(
+                            listener,
+                            &state.state,
+                            BROWSER_CALLBACK_PATH,
+                        ),
                     )
                     .await
-                    .map_err(|_| anyhow::anyhow!("OpenAI browser authorization timed out"))??
+                    .map_err(|_| anyhow::anyhow!("OpenAI browser authorization timed out"))?
                     .map_err(anyhow::Error::msg)?;
                     exchange_browser_code(client, &state, &code).await?
                 }
@@ -390,6 +402,7 @@ async fn start_device_oauth(
         .json(&serde_json::json!({"client_id": CLIENT_ID}))
         .send()
         .await?;
+    let expires_at = SystemTime::now() + Duration::from_secs(DEVICE_AUTHORIZATION_SECONDS);
     let status = response.status();
     let raw = read_bounded_json(response).await?;
     if !status.is_success() {
@@ -398,16 +411,17 @@ async fn start_device_oauth(
     let state = DeviceState {
         device_auth_id: required_string(&raw, "device_auth_id")?,
         user_code: required_string(&raw, "user_code")?,
+        expires_at,
     };
     Ok(OAuthDeviceAuthorization {
         verification_uri: DEVICE_VERIFICATION_URI.to_owned(),
         user_code: state.user_code.clone(),
-        expires_in_seconds: 900,
+        expires_in_seconds: DEVICE_AUTHORIZATION_SECONDS,
         poll_interval_seconds: raw
             .get("interval")
             .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()))
             .unwrap_or(5)
-            .max(1),
+            .clamp(1, DEVICE_AUTHORIZATION_SECONDS),
         state: serde_json::to_string(&LoginState::Device(state))?,
         enterprise_domain: None,
     })
@@ -424,7 +438,7 @@ async fn start_browser_oauth(
         })?,
     };
     let port = listener.local_addr()?.port();
-    let redirect_uri = format!("http://localhost:{port}/auth/callback");
+    let redirect_uri = format!("http://localhost:{port}{BROWSER_CALLBACK_PATH}");
     let state = random_oauth_token(32);
     let verifier = random_oauth_token(48);
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -440,52 +454,25 @@ async fn start_browser_oauth(
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("state", &state)
         .append_pair("originator", CODEX_ORIGINATOR);
-    let (sender, receiver) = oneshot::channel();
-    browser_callbacks()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("OpenAI OAuth callback state is unavailable"))?
-        .insert(state.clone(), receiver);
-    let expected_state = state.clone();
-    tokio::spawn(async move {
-        let mut sender = sender;
-        let result = tokio::select! {
-            // The sign-in stopped waiting (replaced or ended): free the callback port.
-            _ = sender.closed() => {
-                tracing::info!("OpenAI browser sign-in stopped waiting for the callback");
-                return;
-            }
-            result = tokio::time::timeout(
-                Duration::from_secs(300),
-                receive_browser_callback(listener, &expected_state),
-            ) => match result {
-                Ok(result) => result,
-                Err(_) => {
-                    browser_callbacks().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .remove(&expected_state);
-                    Err("OpenAI browser authorization timed out".to_owned())
-                }
-            },
-        };
-        match &result {
-            Ok(_) => tracing::info!("OpenAI browser sign-in callback received"),
-            Err(error) => {
-                tracing::warn!(%error, "OpenAI browser sign-in callback ended without a code")
-            }
-        }
-        let _ = sender.send(result);
-    });
-    Ok(OAuthDeviceAuthorization {
+    let authorization = OAuthDeviceAuthorization {
         verification_uri: url.into(),
         user_code: String::new(),
-        expires_in_seconds: 300,
+        expires_in_seconds: BROWSER_AUTHORIZATION_SECONDS,
         poll_interval_seconds: 1,
         state: serde_json::to_string(&LoginState::Browser(BrowserState {
-            state,
+            state: state.clone(),
             verifier,
             redirect_uri,
         }))?,
         enterprise_domain: None,
-    })
+    };
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(BROWSER_AUTHORIZATION_SECONDS);
+    browser_callbacks()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("OpenAI OAuth callback state is unavailable"))?
+        .insert(state, (listener, deadline));
+    Ok(authorization)
 }
 
 async fn finish_device_oauth(
@@ -493,12 +480,18 @@ async fn finish_device_oauth(
     authorization: &OAuthDeviceAuthorization,
     state: DeviceState,
 ) -> anyhow::Result<StoredCredential> {
-    let deadline = Instant::now() + Duration::from_secs(authorization.expires_in_seconds);
+    let deadline = tokio::time::Instant::now()
+        + state
+            .expires_at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+    let interval = Duration::from_secs(authorization.poll_interval_seconds);
     let code = loop {
-        if Instant::now() >= deadline {
-            anyhow::bail!("OpenAI Codex device authorization expired")
-        }
-        tokio::time::sleep(Duration::from_secs(authorization.poll_interval_seconds)).await;
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + interval)).await;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "OpenAI Codex device authorization expired"
+        );
         let response = client
             .post(DEVICE_TOKEN_ENDPOINT)
             .header("accept", "application/json")
@@ -506,7 +499,7 @@ async fn finish_device_oauth(
                 "device_auth_id": state.device_auth_id,
                 "user_code": state.user_code,
             }))
-            .send()
+            .send_before(deadline, "OpenAI Codex device authorization expired")
             .await?;
         if matches!(response.status().as_u16(), 403 | 404) {
             continue;
@@ -529,107 +522,6 @@ async fn finish_device_oauth(
     exchange_code(client, code).await
 }
 
-/// Serves the callback port until a request carries this sign-in's `state`.
-/// Browsers also open idle connections and ask for /favicon.ico; those, and
-/// requests with another `state`, get a plain page and the sign-in keeps waiting.
-/// Open requests end with the sign-in: dropping the set stops them.
-async fn receive_browser_callback(
-    listener: TcpListener,
-    expected_state: &str,
-) -> Result<String, String> {
-    const MAX_OPEN_REQUESTS: usize = 32;
-    let mut requests = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|error| error.to_string())?;
-                if requests.len() < MAX_OPEN_REQUESTS {
-                    let expected = expected_state.to_owned();
-                    requests.spawn(async move { answer_callback_request(stream, &expected).await });
-                }
-            }
-            Some(finished) = requests.join_next() => {
-                if let Ok(Some(result)) = finished {
-                    return result;
-                }
-            }
-        }
-    }
-}
-
-/// Answers one connection. Returns the outcome only for a request with the
-/// expected `state`.
-async fn answer_callback_request(
-    mut stream: tokio::net::TcpStream,
-    expected_state: &str,
-) -> Option<Result<String, String>> {
-    let mut request = Vec::new();
-    let mut chunk = [0_u8; 4096];
-    let read = tokio::time::timeout(Duration::from_secs(10), async {
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") && request.len() < 16 * 1024 {
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(size) => request.extend_from_slice(&chunk[..size]),
-            }
-        }
-    })
-    .await;
-    let target = std::str::from_utf8(&request)
-        .ok()
-        .filter(|_| read.is_ok())
-        .and_then(|text| text.lines().next())
-        .and_then(|line| line.split_whitespace().nth(1));
-    let url = target.and_then(|target| url::Url::parse(&format!("http://localhost{target}")).ok());
-    let (status, body, ignored, outcome) = match url {
-        Some(url) if url.path() == "/auth/callback" => {
-            let query = url.query_pairs().collect::<HashMap<_, _>>();
-            if query.get("state").map(|value| value.as_ref()) != Some(expected_state) {
-                (
-                    "400 Bad Request",
-                    "This sign-in link does not match the pending sign-in.",
-                    "missing or different state",
-                    None,
-                )
-            } else if let Some(error) = query.get("error") {
-                (
-                    "200 OK",
-                    "OpenAI authorization failed. You can close this window.",
-                    "",
-                    Some(Err(format!("OpenAI authorization failed: {error}"))),
-                )
-            } else if let Some(code) = query.get("code") {
-                (
-                    "200 OK",
-                    "OpenAI authorization complete. You can close this window.",
-                    "",
-                    Some(Ok(code.to_string())),
-                )
-            } else {
-                (
-                    "400 Bad Request",
-                    "The sign-in callback has no authorization code.",
-                    "no authorization code",
-                    None,
-                )
-            }
-        }
-        Some(_) => ("404 Not Found", "Not found.", "not the callback path", None),
-        None => ("404 Not Found", "Not found.", "no complete request", None),
-    };
-    if outcome.is_none() {
-        tracing::info!(
-            reason = ignored,
-            "ignored a request to the OpenAI sign-in callback port"
-        );
-    }
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    outcome
-}
-
 fn browser_callbacks() -> &'static Mutex<HashMap<String, BrowserCallback>> {
     static CALLBACKS: OnceLock<Mutex<HashMap<String, BrowserCallback>>> = OnceLock::new();
     CALLBACKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -648,7 +540,7 @@ fn reject_custom_domain(domain: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-type BrowserCallback = oneshot::Receiver<Result<String, String>>;
+type BrowserCallback = (TcpListener, tokio::time::Instant);
 
 #[derive(Serialize, Deserialize)]
 enum LoginState {
@@ -660,6 +552,7 @@ enum LoginState {
 struct DeviceState {
     device_auth_id: String,
     user_code: String,
+    expires_at: SystemTime,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -772,6 +665,7 @@ async fn token_response(
         refresh_token: raw
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_owned)
             .or_else(|| previous.map(|credential| credential.refresh_token.clone()))
             .ok_or_else(|| anyhow::anyhow!("OpenAI Codex token response omitted refresh_token"))?,
@@ -863,13 +757,15 @@ async fn discover_remote(
     if let Some(account_id) = &credential.account_id {
         usage_request = usage_request.header("chatgpt-account-id", account_id);
     }
-    let parsed_usage = match usage_request.send().await {
-        Ok(response) if response.status().is_success() => read_bounded_json(response)
-            .await
-            .ok()
-            .and_then(|raw| quota::parse(&raw).ok()),
+    let usage = match usage_request.send().await {
+        Ok(response) if response.status().is_success() => read_bounded_json(response).await.ok(),
         _ => None,
     };
+    let codex_usage = usage.as_ref().map(|raw| crate::providers::adapter::CodexUsage {
+        observed_at_millis: crate::providers::usage_reporting::now_millis(),
+        verified: quota::verified_allowance(raw, credential.account_id.as_deref()),
+    });
+    let parsed_usage = usage.as_ref().and_then(|raw| quota::parse(raw).ok());
     let mut models = parse_models(&raw)?;
     enrich_model_metadata(
         client,
@@ -890,6 +786,7 @@ async fn discover_remote(
             .unwrap_or(super::payg::Status::Unavailable),
         account_label: credential.email.clone().filter(|value| !value.is_empty()),
         updated_credential: None,
+        codex_usage,
     })
 }
 
@@ -898,65 +795,66 @@ fn parse_models(raw: &Value) -> anyhow::Result<Vec<Model>> {
         .get("models")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow::anyhow!("OpenAI Codex catalog has no models array"))?;
-    let mut models = entries
+    let mut models = Vec::new();
+    // Codex ChatGPT OAuth includes subscription-only models. The API-key
+    // eligibility flag must not exclude them from this adapter.
+    for entry in entries
         .iter()
-        // Codex ChatGPT OAuth includes subscription-only models. The API-key
-        // eligibility flag must not exclude them from this adapter.
         .filter(|entry| entry.get("visibility").and_then(Value::as_str) != Some("hide"))
-        .map(|entry| -> anyhow::Result<Model> {
-            let id = entry
-                .get("slug")
-                .or_else(|| entry.get("id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty() && *id == id.trim())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("OpenAI Codex catalog contains an invalid model ID")
-                })?;
-            let name = entry
-                .get("display_name")
-                .and_then(Value::as_str)
-                .unwrap_or(id);
-            let mut capabilities =
-                capabilities_from_metadata(entry, ModelProtocol::OpenAiResponses);
-            fast::capabilities(entry, &mut capabilities);
-            let variants = capabilities
-                .reasoning
-                .value()
-                .map(|reasoning| {
-                    let mut variants = vec![ThinkingVariant::Default];
-                    variants.extend(reasoning.variants.iter().copied());
-                    variants
-                })
-                .unwrap_or_else(|| vec![ThinkingVariant::Default]);
-            Ok(Model {
-                name: name.to_owned(),
-                id: id.to_owned(),
-                endpoint: RESPONSES_ENDPOINT.to_owned(),
-                protocol: ModelProtocol::OpenAiResponses,
-                thinking_variants: variants,
-                supports_forced_tool_choice: entry
-                    .get("supports_parallel_tool_calls")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                operations: vec![super::ProviderOperation::Conversation],
-                capabilities,
-                metadata: entry.clone(),
+    {
+        let id = entry
+            .get("slug")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty() && *id == id.trim())
+            .ok_or_else(|| anyhow::anyhow!("OpenAI Codex catalog contains an invalid model ID"))?;
+        if matches!(id, IMAGE_MODEL_ID | TRANSCRIPTION_MODEL_ID) {
+            continue;
+        }
+        let name = entry
+            .get("display_name")
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        let mut capabilities = capabilities_from_metadata(entry, ModelProtocol::OpenAiResponses);
+        fast::capabilities(entry, &mut capabilities);
+        let variants = capabilities
+            .reasoning
+            .value()
+            .map(|reasoning| {
+                let mut variants = vec![ThinkingVariant::Default];
+                variants.extend(reasoning.variants.iter().copied());
+                variants
             })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
+            .unwrap_or_else(|| vec![ThinkingVariant::Default]);
+        models.push(Model {
+            name: name.to_owned(),
+            id: id.to_owned(),
+            endpoint: RESPONSES_ENDPOINT.to_owned(),
+            protocol: ModelProtocol::OpenAiResponses,
+            thinking_variants: variants,
+            // The Codex Responses route accepts "required" without a catalog flag.
+            supports_forced_tool_choice: entry
+                .get("supports_forced_tool_choice")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            operations: vec![super::ProviderOperation::Conversation],
+            capabilities,
+            metadata: entry.clone(),
+        });
+    }
     if models.is_empty() {
         anyhow::bail!("OpenAI Codex catalog returned no visible Codex models")
     }
     // Media operations are catalog entries too. Appended last so the first chat
     // model stays the provider default.
     models.push(media_model(
-        "gpt-image-2",
+        IMAGE_MODEL_ID,
         "GPT Image 2",
         IMAGES_ENDPOINT,
         super::ProviderOperation::ImageGeneration,
     ));
     models.push(media_model(
-        "chatgpt-transcribe",
+        TRANSCRIPTION_MODEL_ID,
         "ChatGPT Transcribe",
         TRANSCRIBE_ENDPOINT,
         super::ProviderOperation::Transcription,
@@ -1016,6 +914,7 @@ mod tests {
     }
     use crate::providers::{ChatMessage, ChatRequest, ChatRole, ToolChoice};
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn raw_request(port: u16, request: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1044,16 +943,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains_key(&state.state));
-            let listener = tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    match TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
-                        Ok(listener) => break listener,
-                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
-                    }
-                }
-            })
-            .await
-            .unwrap();
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap();
             drop(listener);
         }
     }
@@ -1062,14 +954,17 @@ mod tests {
     async fn the_callback_port_ignores_stray_requests_until_the_matching_state_arrives() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let mut serving =
-            tokio::spawn(async move { receive_browser_callback(listener, "right").await });
+        let mut serving = tokio::spawn(crate::providers::oauth_callback::receive(
+            listener,
+            "right",
+            BROWSER_CALLBACK_PATH,
+        ));
         // A pre-connect that sends nothing must not block or end the sign-in.
         let _idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
         for (request, status) in [
-            ("GET /favicon.ico HTTP/1.1\r\n\r\n", "404"),
+            ("GET /favicon.ico HTTP/1.1\r\n\r\n", "400"),
             ("GET /auth/callback HTTP/1.1\r\n\r\n", "400"),
             (
                 "GET /auth/callback?code=x&state=wrong HTTP/1.1\r\n\r\n",
@@ -1103,8 +998,11 @@ mod tests {
     async fn the_callback_port_reports_an_oauth_error_for_the_matching_state() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let serving =
-            tokio::spawn(async move { receive_browser_callback(listener, "right").await });
+        let serving = tokio::spawn(crate::providers::oauth_callback::receive(
+            listener,
+            "right",
+            BROWSER_CALLBACK_PATH,
+        ));
         raw_request(
             port,
             "GET /auth/callback?error=access_denied&state=right HTTP/1.1\r\n\r\n",
@@ -1116,7 +1014,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             result,
-            Err("OpenAI authorization failed: access_denied".to_owned())
+            Err("Provider authorization was rejected.".to_owned())
         );
     }
 
@@ -1184,8 +1082,8 @@ mod tests {
         }]}))
         .unwrap()
         .remove(0);
-        let request = ChatRequest {
-            model_settings: Default::default(),
+        let mut request = ChatRequest {
+            operation_output_budget: None,
             cache_key: Some("scoped-test-cache".into()),
             realtime_call: None,
             realtime_text_only: false,
@@ -1229,6 +1127,36 @@ mod tests {
         assert!(headers
             .iter()
             .any(|header| { header.name == "chatgpt-account-id" && header.value == "account" }));
+
+        request.tools.push(ToolDefinition {
+            name: "inspect".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type":"object","properties":{}}),
+        });
+        request.tool_choice = ToolChoice::Required;
+        for (parallel, forced) in [
+            (true, None),
+            (false, None),
+            (true, Some(false)),
+            (false, Some(true)),
+        ] {
+            let mut entry = json!({
+                "slug": request.model_id,
+                "supports_parallel_tool_calls": parallel,
+            });
+            if let Some(forced) = forced {
+                entry["supports_forced_tool_choice"] = Value::Bool(forced);
+            }
+            let model = parse_models(&json!({"models": [entry]})).unwrap().remove(0);
+            let prepared = OpenAICodexAdapter.prepare_request(&model, &request, true);
+            if forced == Some(false) {
+                assert!(prepared.is_err());
+            } else {
+                let body = prepared.unwrap().body;
+                assert_eq!(body["tool_choice"], "required");
+                assert_eq!(body["parallel_tool_calls"], parallel);
+            }
+        }
     }
 
     #[test]
@@ -1305,7 +1233,12 @@ mod tests {
     #[test]
     fn catalog_declares_media_operations_on_their_own_entries() {
         use crate::providers::ProviderOperation::{Conversation, ImageGeneration, Transcription};
-        let models = parse_models(&json!({"models":[{"slug":"gpt-test"}]})).unwrap();
+        let models = parse_models(&json!({"models": [
+            {"slug": "gpt-test"},
+            {"slug": "gpt-image-2"},
+            {"id": "chatgpt-transcribe"},
+        ]}))
+        .unwrap();
         let declared: Vec<_> = models
             .iter()
             .map(|model| (model.id.as_str(), model.operations.clone()))

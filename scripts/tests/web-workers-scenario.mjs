@@ -9,7 +9,11 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));
 export function configure(config) {
   const main=config.agents.find(a=>a.is_main_agent);
   config.preferences.subagents_enabled=true;
-  config.preferences.custom_instructions='FROZEN_COMMON_WORKER_RULES';
+  config.preferences.codemode='off';
+  config.preferences.prompts.agents[main.id] = { remind_every: 1, blocks: [{
+    id: 'personal-instructions', name: 'Personal instructions', kind: 'text', part: 'system',
+    on: true, body: 'FROZEN_COMMON_WORKER_RULES',
+  }] };
   main.prompt='PARENT_ONLY_ROLE';
   config.agents.push({...main,id:'fixture-worker',name:'Fixture worker',is_main_agent:false,is_subagent:true,provider:'custom',model:'goal-fixture',default_thinking_variant:'Default',prompt:'FROZEN_SELECTED_WORKER_ROLE. Perform only the delegated assignment and verify the actual result.'});
 }
@@ -36,7 +40,13 @@ export async function infer(body,res) {
     assert(!context.includes('ROOT_WORKER_FIXTURE'),'Parent transcript leaked into child');
     assert(body.tools.some(t=>t.function.name==='file_read'));
     assert(body.tools.some(t=>t.function.name==='file_patch'));
-    if(stop) { await pause(10000); delta={content:'This must not settle successfully after cancellation.'}; }
+    if(stop) {
+      await new Promise(resolve=>{
+        const timer=setTimeout(resolve,30000);
+        res.once('close',()=>{clearTimeout(timer);resolve();});
+      });
+      delta={content:'This must not settle successfully after cancellation.'};
+    }
     else if(results.length===0) delta=tool('file_read',{path:'input.txt'});
     else if(results.length===1) {
       assert(JSON.stringify(results[0]).includes('verified browser worker marker'));
@@ -59,11 +69,21 @@ export async function infer(body,res) {
     assert(context.includes('PARENT_ONLY_ROLE'),'Lead lost its own selected identity');
     if(users.some(m=>JSON.stringify(m.content).includes('BOT_WORKER_FIXTURE')))
       assert(context.includes('PARENT_ONLY_BOT_IDENTITY'),'Bot-created work lost its saved bot identity');
-    assert(body.tools.some(t=>t.function.name==='subagent_start'));
+    const tools=body.tools.map(t=>t.function.name);
+    assert(tools.includes('subagent_start') && !tools.includes('exec'),'Worker fixture needs direct tools, not Codemode');
     delta=tool('subagent_start',{agent_id:'fixture-worker',task:stop?'CHILD_ASSIGNMENT STOP_FIXTURE wait for cancellation':'CHILD_ASSIGNMENT read input.txt, write proof.txt, read it back, then run a command to check the result.'});
   } else {
     assert.equal(results.length,1);
-    if(!stop) assert(JSON.stringify(results[0]).includes('Worker verified the actual file.'));
+    if(stop) {
+      // The blocking start call returns its cancellation error, not a child ID.
+      const dispatch=body.messages.slice(boundary+1).flatMap(m=>m.tool_calls??[])
+        .find(call=>call.function.name==='subagent_start');
+      assert(dispatch,'Missing the stop turn delegation');
+      assert.equal(results[0].tool_call_id,dispatch.id);
+      assert.match(results[0].content,/\bRun cancelled\./);
+    } else {
+      assert(JSON.stringify(results[0]).includes('Worker verified the actual file.'));
+    }
     delta={content:stop?'Lead observed worker cancellation.':'Lead accepted verified worker result.'};
   }
   await pause(500);
@@ -72,24 +92,25 @@ export async function infer(body,res) {
   res.end(`data: ${JSON.stringify({choices:[{index:0,delta,finish_reason:null}]})}\n\ndata: ${JSON.stringify({choices:[{index:0,delta:{},finish_reason:finish}]})}\n\ndata: [DONE]\n\n`);
 }
 export async function run({page,ok,request,root,wait,hydrated}) {
+  const config=await ok('/api/app/configuration/load');
+  assert.equal(config.preferences.codemode,'off','The direct-tool fixture must disable Codemode before sending');
   const project=join(root,'project'); await mkdir(project); await writeFile(join(project,'input.txt'),marker);
   let chat=await ok('/api/app/chat/create',{title:'Native worker fixture'});
   await ok('/api/projects/open',{target:{Create:{title:'Worker fixture project',path:project}},chat_id:chat});
   let bot=null;
   if(process.env.KANTO_WORKER_BOT==='1') {
-    const config=await ok('/api/app/configuration/load');
     bot=await ok('/api/bots/create',{draft:{name:'Fixture lead',instructions:'PARENT_ONLY_BOT_IDENTITY',agent_id:config.default_runtime.agent_id,provider:'custom',model:'goal-fixture',thinking_variant:'Default'}});
   }
   const assignment=`ROOT_WORKER_FIXTURE ${bot?'BOT_WORKER_FIXTURE ':''}delegate the read, write and verification assignment.`;
   await page.reload(); await hydrated();
   await page.getByRole('tab',{name:'Projects',exact:true}).click();
   await page.getByRole('button',{name:'Worker fixture project',exact:true}).click();
-  const projectPane=page.locator('[data-sidebar-panel="projects"] .sidebar-project-view');
+  const projectPane=page.getByRole('tabpanel',{name:'Projects',exact:true}).locator('.sidebar-project-page[data-project-id]');
   await projectPane.waitFor();
   const projectBounds=await projectPane.boundingBox();
   await writeFile(join(root,'project-viewport.json'),JSON.stringify({bounds:projectBounds,viewport:page.viewportSize()},null,2));
   assert(projectBounds.height > page.viewportSize().height/2,'The dedicated Projects tab must not retain the old two-project preview height cap');
-  await page.locator(`[data-sidebar-panel="projects"] button[data-chat-id="${chat}"]`).first().click();
+  await projectPane.locator(`button[data-chat-id="${chat}"]`).click();
   if(bot) {
     await page.getByRole('tab',{name:'Bots',exact:true}).click();
     await page.getByRole('button',{name:'Open Fixture lead',exact:true}).click();
@@ -99,9 +120,29 @@ export async function run({page,ok,request,root,wait,hydrated}) {
   const composer=page.getByRole('textbox',{name:'Message Kanto Bot',exact:true});
   await composer.fill(assignment);
   await page.getByRole('button',{name:'Send message',exact:true}).click();
-  await page.getByRole('button',{name:'Workers',exact:true}).click();
-  const panel=page.locator('section[aria-label="Native workers"]');
-  await panel.getByText('Worker · Fixture worker',{exact:true}).waitFor({timeout:30000});
+  const button=name=>page.getByRole('button',{name,exact:true});
+  const panel=page.getByRole('region',{name:'Subagent activity',exact:true});
+  const openWorkspace=()=>page.getByRole('button',{name:/^Open workspace( sidebar)?$/}).click();
+  const openSubagents=async()=>{
+    if(await panel.isVisible()) return;
+    if(!await page.getByRole('button',{name:/^Close workspace( sidebar)?$/}).first().isVisible()) await openWorkspace();
+    const tab=page.getByRole('tab',{name:'Subagents',exact:true});
+    if(await tab.isVisible()) {
+      await tab.click();
+    } else {
+      const surface=page.getByRole('button',{name:/^Subagents\b/});
+      if(await surface.isVisible()) await surface.click();
+      else {
+        await button('New tab').click();
+        await page.getByRole('menuitem',{name:/^Subagents\b/}).click();
+      }
+    }
+    await panel.waitFor();
+  };
+  const row=run=>panel.locator(`button[id$="-subagent-${run}"]`);
+  const detail=run=>page.locator(`[role=tabpanel][id$="-worker-panel-${run}"]`);
+  await openSubagents();
+  await panel.getByRole('button',{name:/Fixture worker/}).waitFor({timeout:30000});
   await page.screenshot({path:join(root,'workers-live.png'),fullPage:true});
   await page.getByText('Lead accepted verified worker result.',{exact:true}).waitFor({timeout:30000});
   await page.getByRole('button',{name:'Stop generating',exact:true}).waitFor({state:'detached'});
@@ -116,40 +157,61 @@ export async function run({page,ok,request,root,wait,hydrated}) {
   assert.notEqual(worker.chat_id,chat);
   assert.equal(worker.bot_id,null,'Worker must not become the calling bot');
   assert.equal(tree.workers.find(w=>!w.parent_run_id).bot_id,bot?.id??null);
-  await panel.getByRole('textbox',{name:'Search workers'}).fill('no such worker');
-  await wait(150); assert.equal(await panel.locator('article').count(),0);
-  await panel.getByRole('textbox',{name:'Search workers'}).fill('');
+  await row(worker.run_id).click();
+  const first=detail(worker.run_id);
+  await first.getByText('Run details',{exact:true}).click();
+  const openConversation=first.getByRole('button',{name:'Open conversation',exact:true});
   await composer.fill('Retain this unsent parent draft');
-  const row=panel.locator('article').filter({has:page.getByText('Worker · Fixture worker',{exact:true})});
-  await row.getByRole('button',{name:'Open conversation'}).click();
-  await panel.getByText('Current draft kept. Finish or clear it before opening another conversation.',{exact:true}).waitFor();
+  await openConversation.click();
+  await first.getByRole('alert').getByText('Send or clear your draft before opening the subagent chat.',{exact:true}).waitFor();
   assert.equal(await composer.inputValue(),'Retain this unsent parent draft');
   await composer.fill(''); // Explicit fixture action, never an application-side discard.
-  await row.getByRole('button',{name:'Open conversation'}).click();
-  await page.getByText('Worker verified the actual file.',{exact:true}).waitFor();
-  assert.equal(await panel.getByText('Current draft kept. Finish or clear it before opening another conversation.',{exact:true}).count(),0);
-  assert.equal(await page.locator('.chat-message-column').getByText(assignment,{exact:true}).count(),0);
+  await openConversation.click();
+  const transcript=page.locator('.chat-message-column');
+  await transcript.getByText('Worker verified the actual file.',{exact:true}).waitFor();
+  assert.equal(await first.getByRole('alert').count(),0);
+  assert.equal(await transcript.getByText(assignment,{exact:true}).count(),0);
   await page.screenshot({path:join(root,'worker-conversation.png'),fullPage:true});
-  await panel.locator('article').filter({has:page.locator('strong').filter({hasText:/^Lead ·/})}).getByRole('button',{name:'Open conversation'}).click();
-  await page.getByText('Lead accepted verified worker result.',{exact:true}).waitFor();
+  await page.getByRole('tab',{name:bot?'Bots':'Chats',exact:true}).click();
+  if(bot) await button('Open Fixture lead').click();
+  else await page.getByRole('tabpanel',{name:'Chats',exact:true}).locator(`button[data-chat-id="${chat}"]`).click();
+  await transcript.getByText('Lead accepted verified worker result.',{exact:true}).waitFor();
+
   await composer.fill('STOP_FIXTURE delegate a worker that waits for cancellation.');
-  await page.getByRole('button',{name:'Send message',exact:true}).click();
-  await panel.getByRole('button',{name:'Refresh',exact:true}).click();
-  const stopping=panel.locator('article').filter({has:page.getByText('Worker · Fixture worker',{exact:true})});
-  await stopping.getByRole('button',{name:'Stop subtree',exact:true}).waitFor({timeout:30000});
-  await page.getByRole('button',{name:'Close workers',exact:true}).click();
-  await wait(200);
+  await button('Send message').click();
+  let stopping;
+  const deadline=Date.now()+15000;
+  while(!stopping) {
+    const current=await ok('/api/agent/workers',{chat_id:chat});
+    stopping=current.workers.find(w=>w.parent_run_id && w.root_run_id!==worker.root_run_id
+      && w.assignment.includes('CHILD_ASSIGNMENT STOP_FIXTURE') && w.status==='running');
+    assert(stopping || Date.now()<deadline,'The second root did not start its cancellation fixture worker');
+    if(!stopping) await wait(150);
+  }
+  const target=w=>w.root_run_id===stopping.root_run_id && w.run_id===stopping.run_id;
+  await openSubagents();
+  await row(stopping.run_id).waitFor({timeout:15000});
+  await page.getByRole('button',{name:/^Close workspace( sidebar)?$/}).first().click();
+  await panel.waitFor({state:'hidden'});
   const detached=await ok('/api/agent/workers',{chat_id:chat});
-  assert.equal(detached.workers.find(w=>w.parent_run_id).status,'running','Closing a view must not stop execution');
-  await page.getByRole('button',{name:'Workers',exact:true}).click();
-  await stopping.getByRole('button',{name:'Stop subtree',exact:true}).click();
-  await page.getByText('Lead observed worker cancellation.',{exact:true}).waitFor({timeout:30000});
-  await panel.getByRole('status').filter({hasText:'Stop requested. Worker status below reflects durable state.'}).waitFor();
+  assert.equal(detached.workers.find(target)?.status,'running','Closing a view must not stop execution');
+  await openSubagents();
+  await row(stopping.run_id).click();
+  const second=detail(stopping.run_id);
+  await second.getByText('Run details',{exact:true}).click();
+  const cancel=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/agent/run/cancel');
+  await second.getByRole('button',{name:'Stop subtree',exact:true}).click();
+  const cancelled=await cancel;
+  assert.equal(cancelled.request().postDataJSON().run_id,stopping.run_id);
+  assert.equal(cancelled.status(),200);
+  await transcript.getByText('Lead observed worker cancellation.',{exact:true}).waitFor({timeout:30000});
+  await second.locator('.kanto-subagent-heading').getByText('Stopped',{exact:true}).waitFor();
   await page.getByRole('button',{name:'Stop generating',exact:true}).waitFor({state:'detached'});
   tree=await ok('/api/agent/workers',{chat_id:chat});
   await writeFile(join(root,'workers-observed.json'),JSON.stringify({requests,tree,project,chat,botId:bot?.id??null},null,2));
-  assert.equal(tree.workers.find(w=>w.parent_run_id).status,'cancelled');
-  assert.equal(tree.workers.find(w=>w.parent_run_id).bot_id,null);
+  assert.equal(tree.workers.find(target)?.status,'cancelled');
+  assert.equal(tree.workers.find(target)?.bot_id,null);
+  assert.equal(tree.workers.find(w=>w.run_id===worker.run_id)?.status,'completed');
   if(bot) {
     const replacement=await ok('/api/bots/create',{draft:{name:'Replacement identity',agent_id:bot.agent_id,provider:'custom',model:'goal-fixture'}});
     const callsBefore=requests.length;
@@ -162,7 +224,7 @@ export async function run({page,ok,request,root,wait,hydrated}) {
     assert.deepEqual(await ok('/api/agent/workers',{chat_id:chat}),tree,'Rejected rebinding must not start another run');
     assert.equal(requests.length,callsBefore,'Rejected rebinding must not call inference');
   }
-  assert.equal(tree.workers.find(w=>!w.parent_run_id).bot_id,bot?.id??null,'Thread-derived bot identity must remain in frozen run provenance');
+  assert.equal(tree.workers.find(w=>w.run_id===stopping.root_run_id)?.bot_id,bot?.id??null,'Thread-derived bot identity must remain in frozen run provenance');
   assert.equal(requests.length,10,'One five-turn child with a command check, two parent turns, then one cancelled child and two parent turns');
   await page.screenshot({path:join(root,'worker-cancelled.png'),fullPage:true});
   await writeFile(join(root,'workers.json'),JSON.stringify({requests,tree,project,chat,botId:bot?.id??null},null,2));

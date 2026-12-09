@@ -4,17 +4,25 @@ use serde_json::json;
 #[test]
 fn query_bound_and_whole_words() {
     assert_eq!(
-        query(&json!({"query": "A".repeat(256)})).unwrap(),
+        Search::parse(&json!({"query": "A".repeat(256)}))
+            .unwrap()
+            .query,
         "a".repeat(256)
     );
-    // The bound counts characters, like the schema's maxLength, before lowercasing.
-    for accepted in ["雪".repeat(256), "İ".repeat(256)] {
-        query(&json!({"query": accepted})).unwrap();
+    for accepted in ["雪".repeat(85), "İ".repeat(128), String::new()] {
+        Search::parse(&json!({"query": accepted})).unwrap();
     }
-    for oversized in ["a".repeat(257), "é".repeat(257)] {
+    for invalid in [
+        json!({}),
+        json!({"query": 42}),
+        json!({"query": "", "offset": -1}),
+    ] {
+        assert!(Search::parse(&invalid).is_err());
+    }
+    for oversized in ["a".repeat(257), "é".repeat(129)] {
         let args = json!({"query": oversized});
         assert_eq!(
-            query(&args).unwrap_err().to_string(),
+            Search::parse(&args).unwrap_err().to_string(),
             "Tool-search query exceeds its bound."
         );
     }
@@ -108,35 +116,83 @@ fn exact_name_is_first_and_bm25_beats_name_order() {
 }
 
 #[test]
-fn captured_search_ranks_and_pages_without_returning_itself() {
+fn captured_search_ranks_and_pages_without_returning_reserved_tools() {
     let request = request();
+    let text_limit = 255 * 1024;
     let mut tools = vec![
         tool("a_weak", "File and many unrelated words"),
         tool("z_strong", "File file file"),
     ];
     tools.extend((0..8).map(|n| tool(&format!("other_{n}"), "File")));
     tools.push(tool("profile", "Profile"));
+    tools.push(tool("exec", "Run a script"));
     tools.push(crate::tools::registry::tool_search_definition(""));
-    let first: serde_json::Value =
-        serde_json::from_str(&search_captured(&tools, &json!({}), &request, "file").unwrap())
-            .unwrap();
+    let page = |offset, query| {
+        let text = search_captured(&tools, offset, &request, query, false, text_limit).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let first = page(0, "file");
     assert_eq!(first["total"], 10);
     assert_eq!(first["tools"].as_array().unwrap().len(), 8);
     assert_eq!(first["tools"][0]["name"], "z_strong");
     assert_eq!(first["next_offset"], 8);
-    let second: serde_json::Value = serde_json::from_str(
-        &search_captured(&tools, &json!({"offset":8}), &request, "file").unwrap(),
-    )
-    .unwrap();
+    let second = page(8, "file");
     assert_eq!(second["tools"].as_array().unwrap().len(), 2);
     assert_eq!(second["next_offset"], serde_json::Value::Null);
-    let all: serde_json::Value =
-        serde_json::from_str(&search_captured(&tools, &json!({}), &request, "").unwrap()).unwrap();
-    assert_eq!(all["total"], 11);
-    let exact: serde_json::Value =
-        serde_json::from_str(&search_captured(&tools, &json!({}), &request, "profile").unwrap())
-            .unwrap();
-    assert_eq!(exact["tools"][0]["name"], "profile");
+    assert_eq!(page(0, "")["total"], 11);
+    assert_eq!(page(0, "profile")["tools"][0]["name"], "profile");
+
+    // A schema that cannot fit on any page gets a marker. The inner JSON
+    // fits the other four definitions, but MCP text encoding fits only two.
+    let mut oversized = tool("large_0", "Oversized schema");
+    oversized.parameters["description"] = json!("x".repeat(text_limit));
+    let description = "\\".repeat(27 * 1024);
+    let mut large = vec![oversized];
+    large.extend((1..5).map(|n| tool(&format!("large_{n}"), &description)));
+    let mut offset = 0;
+    for expected_names in [["large_1", "large_2"], ["large_3", "large_4"]] {
+        let text = search_captured(&large, offset, &request, "", false, text_limit).unwrap();
+        assert!(serde_json::to_vec(&text).unwrap().len() < text_limit);
+        let page: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(page["total"], 5);
+        let mut matches = page["tools"].as_array().unwrap().as_slice();
+        if offset == 0 {
+            assert_eq!(
+                matches[0],
+                json!({"name": "large_0", "schema_omitted": true})
+            );
+            matches = &matches[1..];
+        }
+        assert_eq!(matches.len(), expected_names.len());
+        for (tool, expected_name) in matches.iter().zip(expected_names) {
+            assert_eq!(tool["name"], expected_name);
+            assert_eq!(tool["description"].as_str(), Some(description.as_str()));
+        }
+        if offset == 0 {
+            assert_eq!(page["next_offset"], 3);
+            offset = page["next_offset"].as_u64().unwrap() as usize;
+        } else {
+            assert!(page["next_offset"].is_null());
+        }
+    }
+    tools.extend((0..25).map(|n| tool(&format!("extra_{n}"), "File")));
+    let script_page = |offset| {
+        let output = catalog_page(
+            ranked(&tools, &request, ""),
+            offset,
+            MAX_MATCHES,
+            super::super::namespaces::call_line,
+        )
+        .unwrap();
+        serde_json::from_str::<serde_json::Value>(&output).unwrap()
+    };
+    let first = script_page(0);
+    assert_eq!(first["total"], 36);
+    assert_eq!(first["tools"].as_array().unwrap().len(), MAX_MATCHES);
+    assert_eq!(first["next_offset"], MAX_MATCHES);
+    let second = script_page(MAX_MATCHES);
+    assert_eq!(second["tools"].as_array().unwrap().len(), 11);
+    assert!(second["next_offset"].is_null());
 }
 
 #[test]
@@ -174,6 +230,10 @@ fn description_lists_only_deferred_sources_and_sdk_uses_the_same_list() {
         .description
         .starts_with("Find more tools. Only the common tools are loaded at first."));
     assert!(definition.description.ends_with(&list));
+    assert_eq!(
+        definition.parameters["properties"]["offset"]["type"],
+        "integer"
+    );
     assert!(source_list(&request, &[]).is_empty());
     assert_eq!(ranked(&deferred, &request, "formatter")[0].name, "wasm_one");
 }
@@ -204,35 +264,16 @@ fn source_list_is_bounded_in_count_and_line_length() {
 }
 
 #[tokio::test]
-async fn oversized_query_is_rejected_before_discovery_for_native_and_captured_search() {
-    let root = std::env::temp_dir().join(format!(
-        "kanto-search-bound-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::create_dir(&root).unwrap();
-    let store = crate::storage::installed::DurableStore::connect("sqlite::memory:")
-        .await
-        .unwrap();
-    let resources = crate::resources::RuntimeResources::from_store(store.clone(), &root).unwrap();
+async fn oversized_query_is_rejected_before_any_search() {
     let request = serde_json::from_value(
         json!({"chat_id":1,"prompt":"search","execution_principal":"owner"}),
     )
     .unwrap();
-    // Catalog discovery would need the database. A bound error must win over a
-    // closed-pool error, and no chat tools can be loaded into this pool.
-    store.database.sqlite_pool().unwrap().close().await;
     let arguments = json!({"query":"word ".repeat(52)});
     for captured in [false, true] {
-        let search = run(
-            &store.database,
-            &resources.credentials,
-            &resources.handles,
-            &request,
-            1,
-            &arguments,
-        );
+        let search = run(&request, &arguments, &[]);
         let result = if captured {
-            scope_captured(std::sync::Arc::new(Vec::new()), search).await
+            scope_captured(std::sync::Arc::new(Vec::new()), 255 * 1024, search).await
         } else {
             search.await
         };
@@ -241,7 +282,4 @@ async fn oversized_query_is_rejected_before_discovery_for_native_and_captured_se
             "Tool-search query exceeds its bound."
         );
     }
-    drop(resources);
-    drop(store);
-    std::fs::remove_dir_all(root).unwrap();
 }

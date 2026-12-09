@@ -1,59 +1,87 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
 import '../rust/api.dart' as api;
 
-/// Missing measurements stay gaps, not zeroes. A chart never combines currencies.
+typedef UsageCostSeries = (String, api.UsageCostBasis);
+
+String costSeriesLabel(UsageCostSeries series) {
+  final (currency, basis) = series;
+  final label = switch (basis) {
+    api.UsageCostBasis.providerBilled => 'Billed',
+    api.UsageCostBasis.estimatedApi => 'Estimated',
+    api.UsageCostBasis.subscriptionApiEquivalent => 'API-equivalent',
+  };
+  return '$currency · $label';
+}
+
+api.UsageCost? costFor(api.UsageBucket bucket, UsageCostSeries? series) {
+  for (final cost in bucket.costs) {
+    if ((cost.currency, cost.basis) == series) return cost;
+  }
+  return null;
+}
+
+/// Missing measurements stay gaps. Each cost line has one currency and basis.
 class UsageChart extends StatelessWidget {
   const UsageChart({
     super.key,
     required this.buckets,
     required this.tokens,
-    this.currency,
-    this.days = 30,
+    required this.from,
+    required this.until,
+    required this.granularity,
+    this.costSeries,
   });
+
   final List<api.UsageBucket> buckets;
   final bool tokens;
-  final String? currency;
-  final int days;
+  final int from;
+  final int until;
+  final api.UsageGranularity granularity;
+  final UsageCostSeries? costSeries;
 
   double? value(api.UsageBucket bucket) {
-    if (tokens) {
-      if (bucket.inputTokens == null || bucket.outputTokens == null) {
-        return null;
-      }
-      return (bucket.inputTokens! + bucket.outputTokens!).toDouble();
-    }
-    final costs = bucket.costs.where((cost) => cost.currency == currency);
-    return costs.isEmpty
-        ? null
-        : costs.fold<double>(0, (sum, cost) => sum + cost.millionths / 1000000);
+    if (tokens) return bucket.totalTokens?.toDouble();
+    final cost = costFor(bucket, costSeries);
+    return cost == null ? null : cost.millionths / 1000000;
   }
 
   @override
   Widget build(BuildContext context) {
     final points = [for (final bucket in buckets) value(bucket)];
     final colors = KantoColors.of(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    final series = costSeries;
     return Semantics(
       label: tokens
           ? 'Tokens over time. See the numbers below.'
-          : '${currency ?? ''} cost over time. See the numbers below.',
+          : series == null
+          ? 'Cost over time. See the numbers below.'
+          : '${costSeriesLabel(series)} cost over time. See the numbers below.',
       child: SizedBox(
-        height: 230,
+        height: 230 + math.max(0.0, scaler.scale(10) - 10) * 2,
         width: double.infinity,
         child: Stack(
           children: [
             Positioned.fill(
               child: CustomPaint(
                 painter: _UsageChartPainter(
-                  buckets: buckets,
+                  timestamps: [for (final bucket in buckets) bucket.startsAt],
                   points: points,
                   colors: colors,
                   tokens: tokens,
-                  currency: currency,
-                  days: days,
+                  currency: series?.$1,
+                  from: from,
+                  until: until,
+                  interval: switch (granularity) {
+                    api.UsageGranularity.hour => 3600,
+                    api.UsageGranularity.day => 86400,
+                  },
+                  scaler: scaler,
                 ),
               ),
             ),
@@ -77,19 +105,26 @@ class UsageChart extends StatelessWidget {
 
 class _UsageChartPainter extends CustomPainter {
   _UsageChartPainter({
-    required this.buckets,
+    required this.timestamps,
     required this.points,
     required this.colors,
     required this.tokens,
     required this.currency,
-    required this.days,
+    required this.from,
+    required this.until,
+    required this.interval,
+    required this.scaler,
   });
-  final List<api.UsageBucket> buckets;
+
+  final List<int> timestamps;
   final List<double?> points;
   final KantoColors colors;
   final bool tokens;
   final String? currency;
-  final int days;
+  final int from;
+  final int until;
+  final int interval;
+  final TextScaler scaler;
 
   String number(double value) {
     if (tokens) {
@@ -100,75 +135,78 @@ class _UsageChartPainter extends CustomPainter {
     return '${currency == 'USD' ? '\$' : '${currency ?? ''} '}${value.toStringAsFixed(value < 1 ? 2 : 0)}';
   }
 
-  void label(Canvas canvas, String text, Offset offset, {bool right = false}) {
-    final painter = TextPainter(
-      text: TextSpan(
-        text: text,
-        style: TextStyle(
-          color: colors.textMuted,
-          fontSize: 10,
-          fontFamily: 'Phone Sans',
-        ),
+  TextPainter label(String text, double maxWidth) => TextPainter(
+    text: TextSpan(
+      text: text,
+      style: TextStyle(
+        color: colors.textMuted,
+        fontSize: 10,
+        fontFamily: 'Phone Sans',
       ),
-      textDirection: TextDirection.ltr,
-    )..layout();
-    painter.paint(
-      canvas,
-      Offset(right ? offset.dx - painter.width : offset.dx, offset.dy),
-    );
-  }
+    ),
+    textDirection: TextDirection.ltr,
+    textScaler: scaler,
+    maxLines: 1,
+    ellipsis: '…',
+  )..layout(maxWidth: maxWidth);
 
   @override
   void paint(Canvas canvas, Size size) {
-    // Match the web's 690×230 SVG, including its horizontally scaled labels.
-    canvas.scale(size.width / 690, 216 / 230);
-    canvas.translate(0, 4);
-    const plot = Rect.fromLTRB(42, 20, 680, 200);
-    final maximum = points.whereType<double>().fold<double>(0, math.max);
+    if (size.width < 32) return;
+    final measurements = points.whereType<double>();
+    final maximum = measurements.fold<double>(0, math.max);
     final ceiling = maximum == 0 ? 1.0 : maximum * 1.1;
+    final ticks = [
+      for (var i = 0; i <= 2; i++)
+        label(
+          i == 0 ? '0' : (measurements.isEmpty ? '—' : number(ceiling * i / 2)),
+          size.width / 3,
+        ),
+    ];
+    final tickWidth = ticks.map((tick) => tick.width).reduce(math.max);
+    final tickHeight = ticks.first.height;
+    final plot = Rect.fromLTRB(
+      tickWidth + 8,
+      tickHeight / 2 + 8,
+      size.width - 8,
+      size.height - tickHeight - 17,
+    );
     final grid = Paint()
       ..color = colors.border
       ..strokeWidth = 1;
-    for (var i = 0; i <= 2; i++) {
+    for (var i = 0; i < ticks.length; i++) {
       final y = plot.bottom - plot.height * i / 2;
       canvas.drawLine(Offset(plot.left, y), Offset(plot.right, y), grid);
-      label(
+      final tick = ticks[i];
+      tick.paint(
         canvas,
-        i == 0
-            ? '0'
-            : (!points.any((point) => point != null)
-                  ? '—'
-                  : number(ceiling * i / 2)),
-        Offset(plot.left - 6, y - 5),
-        right: true,
+        Offset(plot.left - 6 - tick.width, y - tick.height / 2),
       );
+      tick.dispose();
     }
-    final until = DateTime.now().toUtc();
-    final first = buckets.isEmpty
-        ? until.subtract(Duration(days: days)).millisecondsSinceEpoch ~/ 1000
-        : buckets.first.startsAt;
-    final last = buckets.isEmpty
-        ? until.millisecondsSinceEpoch ~/ 1000
-        : buckets.last.startsAt;
-    final duration = math.max(1, last - first);
+
+    final duration = math.max(1, until - from);
     final path = Path();
-    bool started = false;
+    final pointPaint = Paint()..color = colors.link;
+    int? previous;
     for (var i = 0; i < points.length; i++) {
       final value = points[i];
       if (value == null) {
-        started = false;
+        previous = null;
         continue;
       }
+      final start = timestamps[i];
+      // The first bucket can start before the query if it is only partly covered.
       final x =
-          plot.left + (buckets[i].startsAt - first) / duration * plot.width;
+          plot.left + (math.max(start, from) - from) / duration * plot.width;
       final y = plot.bottom - value / ceiling * plot.height;
-      if (started) {
+      if (previous != null && start - previous == interval) {
         path.lineTo(x, y);
       } else {
         path.moveTo(x, y);
-        started = true;
       }
-      canvas.drawCircle(Offset(x, y), 1.5, Paint()..color = colors.link);
+      previous = start;
+      canvas.drawCircle(Offset(x, y), 1.5, pointPaint);
     }
     canvas.drawPath(
       path,
@@ -177,11 +215,8 @@ class _UsageChartPainter extends CustomPainter {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.5,
     );
-    for (final (time, right) in [(first, false), (last, true)]) {
-      final date = DateTime.fromMillisecondsSinceEpoch(
-        time * 1000,
-        isUtc: true,
-      );
+    for (final (time, right) in [(from, false), (until, true)]) {
+      final date = DateTime.fromMillisecondsSinceEpoch(time * 1000, isUtc: true);
       const months = [
         'JAN',
         'FEB',
@@ -196,19 +231,24 @@ class _UsageChartPainter extends CustomPainter {
         'NOV',
         'DEC',
       ];
-      label(
+      final tick = label('${months[date.month - 1]} ${date.day}', plot.width / 2);
+      tick.paint(
         canvas,
-        '${months[date.month - 1]} ${date.day}',
-        Offset(right ? plot.right : plot.left, plot.bottom + 9),
-        right: right,
+        Offset(right ? plot.right - tick.width : plot.left, plot.bottom + 9),
       );
+      tick.dispose();
     }
   }
 
   @override
   bool shouldRepaint(_UsageChartPainter oldDelegate) =>
-      oldDelegate.buckets != buckets ||
+      !listEquals(oldDelegate.timestamps, timestamps) ||
+      !listEquals(oldDelegate.points, points) ||
       oldDelegate.tokens != tokens ||
       oldDelegate.currency != currency ||
+      oldDelegate.from != from ||
+      oldDelegate.until != until ||
+      oldDelegate.interval != interval ||
+      oldDelegate.scaler != scaler ||
       oldDelegate.colors != colors;
 }

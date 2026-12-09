@@ -42,14 +42,8 @@ pub(in crate::hooks) async fn current(context: &HookContext, hook: &q::StoredHoo
         .await?,
         "Hook disabled, retired, changed test definition or revoked activation."
     );
-    let command = match &hook.definition.draft.action {
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => Some(command),
-        _ => None,
-    };
+    let action = &hook.definition.draft.action;
+    let command = action.command();
     if let Some(command) = command.filter(|command| !command.secrets.is_empty()) {
         let bindings: Vec<_> = command
             .secrets
@@ -70,29 +64,25 @@ pub(in crate::hooks) async fn current(context: &HookContext, hook: &q::StoredHoo
         )
         .authorize_environment(
             context.principal.user_id(),
-            Some(&command.directory_id),
+            context.command_project(&hook.definition.draft),
             kanto_contracts::secrets::SecretConsumerKind::HookEnvironment,
             &hook.definition.id,
             &bindings,
             crate::storage::unix_timestamp()? as i64,
         )
-        .await?;
+        .await
+        .map_err(|_| HookSetupError::NamedSecrets)?;
     }
-    let (project, path, program) = match &hook.definition.draft.action {
+    let project = action
+        .directory_id()
+        .or_else(|| context.command_project(&hook.definition.draft));
+    let path = match action {
         HookAction::Check {
-            check: HookCheck::FileExists { directory_id, path },
-        } => (Some(directory_id.as_str()), Some(path.as_str()), None),
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => (
-            Some(command.directory_id.as_str()),
-            None,
-            Some(command.executable.as_str()),
-        ),
-        _ => (context.capture.directory_id.as_deref(), None, None),
+            check: HookCheck::FileExists { path, .. },
+        } => Some(path.as_str()),
+        _ => None,
     };
+    let program = command.map(|command| command.executable.as_str());
     let measured = crate::policy::settings::MeasuredEffect {
         project,
         path,

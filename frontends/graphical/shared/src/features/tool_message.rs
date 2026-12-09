@@ -6,6 +6,7 @@ use crate::features::conversations::state::ToolStatus;
 use crate::features::conversations::transcript::captured_syntax::{
     self, EvidenceContext, PaintedLine, SyntaxNote, SyntaxPaint,
 };
+use crate::features::conversations::transcript::TranscriptDiffLayout;
 use crate::primitives::controls::{Button, Div, Header};
 use dioxus::prelude::*;
 use kanto_contracts::conversations::captured_syntax::{
@@ -14,7 +15,7 @@ use kanto_contracts::conversations::captured_syntax::{
 use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
 use kanto_frontend_shared::presentation::diffs::{line_diff, LineOp};
 pub(crate) use kanto_frontend_shared::presentation::tool_summary::tool_summary;
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 mod phone;
 
 #[component]
@@ -114,7 +115,10 @@ pub(crate) fn ToolOutput(tool: ToolCallDisplay) -> Element {
 }
 
 pub(crate) fn parse_tool_presentation(tool: &ToolCallDisplay) -> Option<ToolPresentation> {
-    serde_json::from_str(tool.presentation_json.as_deref()?).ok()
+    kanto_frontend_shared::presentation::tools::decode_presentation(
+        tool.presentation_json.as_deref()?,
+    )
+    .ok()
 }
 
 pub(crate) fn tool_status_label(status: ToolStatus) -> &'static str {
@@ -164,6 +168,13 @@ pub(crate) fn FileWriteMessage(
         visible(),
     );
     let syntax_failed = before_failed || after_failed;
+    let diff_cache = use_hook(|| Rc::new(RefCell::new(None::<(String, String, Rc<Vec<DiffRow>>)>)));
+    let transcript_layout = try_use_context::<TranscriptDiffLayout>();
+    let viewport = try_use_context::<crate::Viewport>();
+    let split_layout = transcript_layout.map_or_else(
+        || viewport.is_none_or(|size| size.0().0 > TranscriptDiffLayout::SPLIT_BREAKPOINT),
+        |layout| *layout.0.read(),
+    );
     let phone_layout =
         crate::routes::use_adaptive_layout()() == crate::routes::AdaptiveLayout::Mobile;
     let (expanded, toggle_expanded) = use_tool_toggle(open && !phone_layout, (epoch, false));
@@ -205,6 +216,7 @@ pub(crate) fn FileWriteMessage(
     };
     let before_lines = before.lines().count();
     let after_lines = after.lines().count();
+    let newline_note = newline_note(&before, &after);
     if before_lines.saturating_add(after_lines) > 4_000 {
         let copy_content = after.clone();
         return rsx! {
@@ -219,12 +231,25 @@ pub(crate) fn FileWriteMessage(
                 }
                 if embedded || phone_layout { phone::FileActions { content: after.clone(), path: path.clone() } }
                 p { class: "px-3 py-3 text-xs leading-[1.5] text-kanto-muted", "Too large to diff ({before_lines} → {after_lines} lines). The new file is shown below." }
+                if let Some(note) = newline_note {
+                    p { class: "px-3 pb-3 text-xs text-kanto-muted", "{note}" }
+                }
                 SyntaxNote { before: before_syntax.clone(), after: after_syntax.clone(), failed: syntax_failed }
                 SourceCode { content: after, syntax: after_syntax }
             }
         };
     }
-    let rows = build_diff_rows(&before, &after);
+    let rows = {
+        let mut cache = diff_cache.borrow_mut();
+        match cache.as_ref() {
+            Some((old, new, rows)) if old == &before && new == &after => rows.clone(),
+            _ => {
+                let rows = Rc::new(build_diff_rows(&before, &after));
+                *cache = Some((before.clone(), after.clone(), rows.clone()));
+                rows
+            }
+        }
+    };
     let added = rows
         .iter()
         .filter(|row| {
@@ -241,7 +266,6 @@ pub(crate) fn FileWriteMessage(
                 .is_some_and(|cell| cell.kind == DiffKind::Remove)
         })
         .count();
-    let newline_note = newline_note(&before, &after);
     let summary = if before.is_empty() {
         format!("Wrote {path} · +{added}")
     } else if added == 0 && removed == 0 && newline_note.is_some() {
@@ -324,8 +348,8 @@ pub(crate) fn FileWriteMessage(
                         }
                     }
                 }
-            } else if !single_side {
-                Div { class: "file-diff-split grid max-h-[420px] grid-cols-2 overflow-y-auto font-mono text-kanto-secondary max-[900px]:hidden", role: "code", aria_label: "Side-by-side file diff",
+            } else if !single_side && split_layout {
+                Div { class: "file-diff-split grid max-h-[420px] grid-cols-2 overflow-y-auto font-mono text-kanto-secondary", role: "code", aria_label: "Side-by-side file diff",
                     for before_side in [true, false] {
                         Div { class: "min-w-0 overflow-x-auto",
                             Div { class: "min-w-max",
@@ -349,7 +373,8 @@ pub(crate) fn FileWriteMessage(
                         }
                     }
                 }
-                Div { class: "tool-code hidden max-h-[420px] overflow-auto font-mono leading-[1.55] text-kanto-secondary max-[900px]:block", role: "code", aria_label: "Unified file diff",
+            } else if !single_side {
+                Div { class: "tool-code max-h-[420px] overflow-auto font-mono leading-[1.55] text-kanto-secondary", role: "code", aria_label: "Unified file diff",
                     for (index, row) in display_rows.iter().enumerate() {
                         Fragment { key: "{index}-{row.key()}",
                         if let Some(skipped) = row.skipped {
@@ -367,6 +392,8 @@ pub(crate) fn FileWriteMessage(
                         }
                     }
                 }
+            }
+            if !unchanged {
                 if let Some(note) = newline_note {
                     p { class: "border-t border-kanto-border px-3 py-1.5 font-mono text-[11px] text-kanto-muted", "\\ {note}" }
                 }
@@ -392,7 +419,7 @@ fn SourceCode(content: String, #[props(default)] syntax: Option<Rc<SyntaxPaint>>
             if shown() < total {
                 Div { key: "source-end-{shown}", class: "message-continuation",
                     onvisible: move |event: VisibleEvent| { if event.is_intersecting().unwrap_or(false) { shown.set((shown() + 256).min(total)); } },
-                    "Loading more captured source…"
+                    crate::components::shared::loading::Loading { label: "Loading more captured source" }
                 }
             }
         }

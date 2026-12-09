@@ -2,7 +2,7 @@
 //! model catalog; no model identity is bundled in Kanto Bot.
 
 use super::{
-    protocols::{body_for_model, extract_text, extract_tool_calls, ProtocolStreamParser},
+    protocols::{body_for_model, ProtocolStreamParser},
     ChatResponse, HeaderPair, Model, PreparedRequest, Provider, ProviderAdapter,
     ProviderCapability, ProviderStreamParser, ToolDefinition,
 };
@@ -16,6 +16,7 @@ use super::{
 };
 
 const GATEWAY: &str = "https://radius.pi.dev";
+const MESSAGES_ENDPOINT: &str = "https://radius.pi.dev/v1/messages";
 
 pub use kanto_contracts::providers::inventory::RADIUS as CONFIG;
 pub static ADAPTER: RadiusAdapter = RadiusAdapter;
@@ -48,6 +49,11 @@ impl ProviderAdapter for RadiusAdapter {
         if !stream {
             anyhow::bail!("Radius Pi Messages transport requires streaming")
         }
+        // A cached catalog may predate discovery's origin check.
+        anyhow::ensure!(
+            model.endpoint == MESSAGES_ENDPOINT,
+            "Radius inference endpoint is not supported; refresh the account catalog"
+        );
         Ok(PreparedRequest {
             endpoint: model.endpoint.clone(),
             body: body_for_model(model, request, self.connection_method(), true)?,
@@ -103,6 +109,7 @@ impl ProviderAdapter for RadiusAdapter {
                 payg: super::payg::Status::Unavailable,
                 account_label: None,
                 updated_credential: None,
+                codex_usage: None,
             })
         })
     }
@@ -120,10 +127,7 @@ fn parse_config(raw: &Value) -> anyhow::Result<Vec<Model>> {
         .get("baseUrl")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("Radius config omitted baseUrl"))?;
-    let parsed = reqwest::Url::parse(base_url)?;
-    if parsed.scheme() != "https" || parsed.host_str().is_none() {
-        anyhow::bail!("Radius returned an unsafe inference base URL")
-    }
+    let endpoint = messages_endpoint(base_url)?;
     let entries = raw
         .get("models")
         .and_then(Value::as_array)
@@ -153,7 +157,7 @@ fn parse_config(raw: &Value) -> anyhow::Result<Vec<Model>> {
                     .unwrap_or(id)
                     .to_owned(),
                 id: id.to_owned(),
-                endpoint: format!("{}/messages", base_url.trim_end_matches('/')),
+                endpoint: endpoint.clone(),
                 protocol: ModelProtocol::RadiusMessages,
                 thinking_variants,
                 supports_forced_tool_choice: false,
@@ -171,6 +175,25 @@ fn parse_config(raw: &Value) -> anyhow::Result<Vec<Model>> {
     Ok(models)
 }
 
+fn messages_endpoint(base_url: &str) -> anyhow::Result<String> {
+    let mut url = reqwest::Url::parse(base_url)
+        .map_err(|_| anyhow::anyhow!("Radius returned an invalid inference base URL"))?;
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(url.path(), "/v1" | "/v1/"),
+        "Radius returned an unsafe inference base URL"
+    );
+    url.set_path("/v1/messages");
+    anyhow::ensure!(
+        url.as_str() == MESSAGES_ENDPOINT,
+        "Radius returned an unsupported inference origin"
+    );
+    Ok(url.into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,10 +204,12 @@ mod tests {
         use crate::providers::wire::{
             ChatContentPart, ChatMessage, ChatRequest, ChatRole, ToolCall,
         };
-        let model =
-            parse_config(&json!({"baseUrl":"https://radius.test/v1", "models":[{"id":"future"}]}))
-                .unwrap()
-                .remove(0);
+        let model = parse_config(&json!({
+            "baseUrl": "https://radius.pi.dev/v1",
+            "models": [{"id": "future"}],
+        }))
+        .unwrap()
+        .remove(0);
         let mut user = ChatMessage::text(ChatRole::User, "Look");
         user.content_parts.push(ChatContentPart::Image {
             media_type: "image/png".into(),
@@ -230,11 +255,30 @@ mod tests {
     #[test]
     fn parses_live_gateway_shape() {
         let models = parse_config(&json!({
-            "baseUrl":"https://radius.test/v1",
+            "baseUrl":"https://radius.pi.dev/v1/",
             "models":[{"id":"future","name":"Future","enabled":true,"reasoning":true}]
         }))
         .unwrap();
         assert_eq!(models[0].id, "future");
-        assert_eq!(models[0].endpoint, "https://radius.test/v1/messages");
+        assert_eq!(models[0].endpoint, "https://radius.pi.dev/v1/messages");
+    }
+
+    #[test]
+    fn discovery_rejects_destinations_outside_the_public_radius_endpoint() {
+        for base_url in [
+            "https://other.example/v1",
+            "http://radius.pi.dev/v1",
+            "https://radius.pi.dev:444/v1",
+            "https://user@radius.pi.dev/v1",
+            "https://radius.pi.dev/v1?extra=1",
+            "https://radius.pi.dev/v1#fragment",
+            "https://radius.pi.dev/other",
+        ] {
+            assert!(parse_config(&json!({
+                "baseUrl": base_url,
+                "models": [{"id": "future"}]
+            }))
+            .is_err());
+        }
     }
 }

@@ -7,8 +7,15 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/settings/phone_settings_dropdown.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/extensions_mcp_page.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 
 import 'support/fake_bridge.dart';
+
+/// The text field under a label-above field.
+Finder field(String label) => find.descendant(
+  of: find.widgetWithText(PhoneField, label),
+  matching: find.byType(TextFormField),
+);
 
 Future<void> pump(WidgetTester tester, Widget page) async {
   await tester.pumpWidget(MaterialApp(home: page));
@@ -62,7 +69,7 @@ void main() {
 
     expect(find.text('Github helper'), findsOneWidget);
     expect(
-      find.textContaining('Plugin · Version 1.2.0 · 2 tools allowed'),
+      find.text('2 of 2 tools on · Version 1.2.0'),
       findsOneWidget,
     );
     expect(bridge.reads, 1);
@@ -72,7 +79,7 @@ void main() {
     await tester.pump();
     expect(bridge.reads, 2);
     expect(find.text('docs-server'), findsOneWidget);
-    expect(find.text('3 tools · 1 granted'), findsOneWidget);
+    expect(find.text('1 of 3 tools on'), findsOneWidget);
     expect(find.textContaining('Private discovery detail'), findsNothing);
     expect(find.text('Off'), findsOneWidget);
     expect(find.byType(Switch), findsNothing);
@@ -86,25 +93,21 @@ void main() {
         api.ProjectChoice(value: 'proj-42', label: 'Team docs'),
       ];
     await pump(tester, ExtensionsMcpPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('+ Add server'));
+    await tester.tap(find.text('Add server'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Remote'));
+    await tester.tap(find.text('New server'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Local command').last);
+    await tester.tap(find.text('Local command'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.widgetWithText(TextFormField, 'Name'), 'Docs');
-    await tester.enterText(
-      find.widgetWithText(TextFormField, 'Command'),
-      'docs',
-    );
+    await tester.enterText(field('Name'), 'Docs');
+    await tester.enterText(field('Command'), 'docs');
     await tester.ensureVisible(find.text('Advanced'));
+    await tester.pump();
     await tester.tap(find.text('Advanced'));
     await tester.pumpAndSettle();
-    final project = find.widgetWithText(
-      PhoneSettingsDropdown<String>,
-      'Project',
-    );
+    final project = find.byType(PhoneSettingsDropdown<String>);
     await tester.ensureVisible(project);
+    await tester.pump();
     await tester.tap(project);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Team docs').last);
@@ -114,7 +117,7 @@ void main() {
       'name': 'API_KEY',
       'secret': {'id': 'team-key', 'revision': 7},
     };
-    final secrets = find.widgetWithText(TextFormField, 'Secrets');
+    final secrets = field('Secrets');
     await tester.ensureVisible(secrets);
     await tester.enterText(secrets, jsonEncode([binding]));
     await tester.tap(find.text('Save'));
@@ -124,13 +127,55 @@ void main() {
     expect(saved['definition']['transport']['environment'], [binding]);
   });
 
+  testWidgets('a pasted MCP config is imported, a definition is saved', (
+    tester,
+  ) async {
+    final bridge = FakeBridge();
+    await pump(tester, ExtensionsMcpPage(bridge: bridge, machineId: 'desk'));
+    Future<void> paste(String json) async {
+      await tester.tap(find.text('Add server'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Import JSON…'));
+      await tester.pumpAndSettle();
+      expect(find.text('Import server'), findsOneWidget);
+      await tester.enterText(field('Server JSON'), json);
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+    }
+
+    const config =
+        '{"mcpServers":{"files":{"command":"npx",'
+        '"args":["-y","files"],"env":{"TOKEN":"value"}}}}';
+    await paste(config);
+    expect(bridge.importedMcpConfigs, [config]);
+    expect(bridge.savedMcpServers, isEmpty);
+    expect(find.text('Import server'), findsNothing);
+
+    const definition =
+        '{"id":"docs","label":"Docs","transport":'
+        '{"kind":"streamable_http","endpoint":"https://example.test/mcp",'
+        '"bearer":null}}';
+    await paste(definition);
+    final saved = jsonDecode(bridge.savedMcpServers.single);
+    expect(saved['definition'], jsonDecode(definition));
+    expect(bridge.importedMcpConfigs, hasLength(1));
+
+    await paste('not json');
+    expect(find.text("Couldn't read the JSON."), findsOneWidget);
+    expect(find.text('Import server'), findsOneWidget);
+    expect(bridge.savedMcpServers, hasLength(1));
+    await tester.pump(const Duration(seconds: 4));
+  });
+
   testWidgets('empty lists say so', (tester) async {
     await pump(
       tester,
       ExtensionsMcpPage(bridge: FakeBridge(), machineId: 'desk'),
     );
 
-    expect(find.text('Nothing installed'), findsOneWidget);
+    expect(find.text('No extensions yet'), findsOneWidget);
+    expect(find.text('Add extension'), findsOneWidget);
+    expect(find.text('Add server'), findsOneWidget);
     expect(find.text('No servers yet'), findsOneWidget);
   });
 }

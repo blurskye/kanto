@@ -4,32 +4,37 @@
 //! model, engine, project grants and secrets, answering the same user message under
 //! the authority that message was accepted with.
 use super::{prepare_follow_up, save_chat_run};
+use crate::configuration::service::Failure as ConfigurationFailure;
 use crate::identity::{IdentityService, Principal};
 use crate::runs::{context::AdmittedRunRequest, coordinator::RunContext};
 use crate::storage::db::queries::bots as queries;
 use kanto_contracts::runs::AgentChatIntent;
 
-/// Turns admitted per pass; one per chat, so a busy install is not starved.
+/// At most this many bots are prepared per dispatcher tick.
 const PASS: i64 = 8;
 
-/// Admit every bot turn that is ready and start it. Failures are logged; a turn that
-/// is refused (the bot lost its grant, the owner is gone) is dropped, any other fault
-/// leaves it queued for the next pass.
-pub(crate) async fn reconcile(context: &RunContext<'_>) {
+/// Admit one page of ready turns, returning the cursor for the next tick.
+/// Refusals are recorded and dropped; transient faults stay queued.
+pub(crate) async fn reconcile(context: &RunContext<'_>, mut after: i64) -> i64 {
     if context.handles.lifecycle.is_stopping() {
-        return;
+        return after;
     }
     if let Err(error) = queries::drop_dead_turns(context.database).await {
         tracing::warn!(%error, "Dropping stopped bot turns failed");
     }
-    let turns = match queries::ready_turns(context.database, PASS).await {
+    let turns = match queries::ready_turns(context.database, after, PASS).await {
         Ok(turns) => turns,
         Err(error) => {
             tracing::warn!(%error, "Bot turn discovery failed");
-            return;
+            return after;
         }
     };
+    let wrap = turns.len() < PASS as usize;
     for (turn, chat, bot, previous) in turns {
+        if context.handles.lifecycle.is_stopping() {
+            return after;
+        }
+        after = turn;
         match admit(context, chat, &bot, &previous).await {
             Ok(run) => {
                 if let Err(error) =
@@ -38,14 +43,37 @@ pub(crate) async fn reconcile(context: &RunContext<'_>) {
                     tracing::warn!(chat, %run, %error, "A bot's turn could not be started");
                 }
             }
+            Err(error)
+                if error.is::<super::ShuttingDown>()
+                    || matches!(
+                        error.downcast_ref::<ConfigurationFailure>(),
+                        Some(ConfigurationFailure::Conflict)
+                    ) =>
+            {
+                // Prepare again after restart or against the saved configuration.
+            }
             Err(error) if super::is_refusal(&error) => {
                 tracing::warn!(chat, %bot, %error, "A bot's turn was not admitted");
-                if let Err(error) = queries::discard_turn(context.database, turn).await {
+                let message = if error.is::<super::ModelUnavailable>() {
+                    "This bot couldn't reply because its model is unavailable."
+                } else {
+                    "This bot couldn't reply."
+                };
+                if let Err(error) =
+                    queries::discard_turn(context.database, turn, chat, &bot, message).await
+                {
                     tracing::warn!(%error, "Dropping a refused bot turn failed");
                 }
             }
-            Err(error) => tracing::warn!(chat, %bot, %error, "A bot's turn could not be admitted"),
+            Err(error) => {
+                tracing::warn!(chat, %bot, %error, "A bot's turn could not be admitted");
+            }
         }
+    }
+    if wrap {
+        0
+    } else {
+        after
     }
 }
 
@@ -60,7 +88,10 @@ async fn admit(
         crate::storage::db::queries::runs::agent_run_execution(context.database, previous)
             .await?
             .ok_or_else(|| anyhow::anyhow!("The run this turn follows is gone."))?;
-    let before = AdmittedRunRequest::decode_stored_snapshot(&stored)?;
+    // Decoding these already-read bytes cannot fail transiently. Do not expose
+    // malformed snapshot contents in logs or the chat.
+    let before = AdmittedRunRequest::decode_stored_snapshot(&stored)
+        .map_err(|_| anyhow::anyhow!("The previous bot run's saved context is invalid."))?;
     anyhow::ensure!(
         before.chat_id == chat
             && before.workflow.is_none()
@@ -97,7 +128,7 @@ async fn admit(
         codemode: before
             .configuration
             .as_ref()
-            .map(|configuration| configuration.preferences.codemode),
+            .map(|configuration| configuration.preferences.model_rules.all.codemode()),
         worktree: before.worktree.as_ref().map(|tree| tree.path.clone()),
     };
     let prepared = prepare_follow_up(context, &principal, intent, previous).await?;

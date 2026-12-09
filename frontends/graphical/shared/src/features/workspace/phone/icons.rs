@@ -22,6 +22,11 @@ pub(in crate::features::workspace) fn PhoneIcon(name: &'static str) -> Element {
             path { d: "m4 17 6-6-6-6" }
             path { d: "M12 19h8" }
         },
+        "desktop" => rsx! {
+            rect { x: "2", y: "3", width: "20", height: "14", rx: "2" }
+            path { d: "M8 21h8" }
+            path { d: "M12 17v4" }
+        },
         "code" => rsx! {
             path { d: "m16 18 6-6-6-6" }
             path { d: "m8 6-6 6 6 6" }
@@ -38,6 +43,12 @@ pub(in crate::features::workspace) fn PhoneIcon(name: &'static str) -> Element {
         },
         "chat" => rsx! {
             path { d: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" }
+        },
+        "folder" => rsx! {
+            path { d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" }
+        },
+        "activity" => rsx! {
+            path { d: "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" }
         },
         "back" => rsx! {
             path { d: "m12 19-7-7 7-7" }

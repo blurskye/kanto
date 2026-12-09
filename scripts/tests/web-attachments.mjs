@@ -114,7 +114,7 @@ try {
     assert.equal((await finished).status(), 200);
     await button(`Remove ${name}`).waitFor();
     assert.equal(await composer.inputValue(), `Preserve draft ${width}`);
-    const rows = await request('/api/attachments/list', {workspace_id: project});
+    const rows = await request('/api/attachments/list', {project_directory_id: project});
     assert.equal(rows.status, 200);
     const file = rows.value.find(a => a.file.name === name);
     assert(file);
@@ -124,7 +124,7 @@ try {
     await screen(`attached-${width}`);
     await button(`Remove ${name}`).click();
     assert.equal(await composer.inputValue(), `Preserve draft ${width}`);
-    assert((await request('/api/attachments/list', {workspace_id: project})).value.some(a => a.file.id === file.file.id));
+    assert((await request('/api/attachments/list', {project_directory_id: project})).value.some(a => a.file.id === file.file.id));
     // Delayed success belongs to the old draft, never a new conversation.
     pauseNext = true;
     const lateName = `late-${width}.bin`;
@@ -207,7 +207,7 @@ try {
     const cancelled = page.waitForResponse(r => r.url().endsWith('/api/attachments/cancel'));
     release(); release = undefined;
     assert.equal((await cancelled).status(), 200);
-    assert(!(await request('/api/attachments/list', {workspace_id: project})).value.some(a => a.file.name === cancelledName));
+    assert(!(await request('/api/attachments/list', {project_directory_id: project})).value.some(a => a.file.name === cancelledName));
     assert.equal(await composer.inputValue(), `Newer draft ${width}`);
     rejectNext = true;
     const rejectedName = `rejected-${width}.png`;
@@ -218,10 +218,10 @@ try {
     await screen(`image-error-${width}`);
     await button(`Remove ${rejectedName}`).click();
     await page.getByRole('status', {name: 'Upload failed', exact: true}).waitFor({state: 'hidden'});
-    assert(!(await request('/api/attachments/list', {workspace_id: project})).value.some(a => a.file.name === rejectedName));
+    assert(!(await request('/api/attachments/list', {project_directory_id: project})).value.some(a => a.file.name === rejectedName));
     // Reattach without a local Blob URL: use the authenticated, bounded raster
     // projection instead of assembling the original image in the renderer heap.
-    const savedImage = (await request('/api/attachments/list', {workspace_id: project})).value.find(a => a.file.name === imageNames[0]);
+    const savedImage = (await request('/api/attachments/list', {project_directory_id: project})).value.find(a => a.file.name === imageNames[0]);
     await button(width < 760 ? 'Composer and runtime controls' : 'Add files').click();
     await button('Saved files').click();
     const restored = page.waitForResponse(r => r.url().endsWith('/api/attachments/preview'));

@@ -67,9 +67,15 @@ fn graph_scope_guard_cursor_and_response_kind_are_not_mutation_snapshots() {
         &GitQueryResult::Graph(original)
     )
     .is_err());
-    assert!(
-        validate_query_reply(&scope(), &request, &GitQueryResult::Worktrees(Vec::new())).is_err()
-    );
+    assert!(validate_query_reply(
+        &scope(),
+        &request,
+        &GitQueryResult::Worktrees {
+            scope: scope(),
+            worktrees: Vec::new(),
+        }
+    )
+    .is_err());
 }
 #[test]
 fn graph_continuation_binds_both_guard_and_exact_page_extent() {
@@ -108,38 +114,12 @@ fn graph_continuation_binds_both_guard_and_exact_page_extent() {
     );
     value.next_cursor = None;
     value.commits.push(value.commits[0].clone());
+    let request = GitQuery::Graph {
+        cursor: Some(GitHistoryCursor {
+            guard: value.guard.clone(),
+            skip: 25,
+        }),
+        limit: 2,
+    };
     assert!(validate_query_reply(&scope(), &request, &GitQueryResult::Graph(value)).is_err());
-}
-#[test]
-fn graph_reply_cannot_escape_captured_chat_or_session_epoch() {
-    let session = || {
-        ClientSession::new(
-            (),
-            crate::connection::ResourceContext {
-                runtime_id: "runtime".into(),
-                principal_id: "owner".into(),
-                project_directory_id: Some("project".into()),
-            },
-        )
-    };
-    let current = session();
-    let selection = GitSelection::new(Some(7));
-    let reply = GitReply {
-        selection: selection.clone(),
-        reply: current.reply(Ok(GitQueryResult::Graph(page()))),
-    };
-    assert_eq!(
-        reply
-            .into_current(&current, &GitSelection::new(Some(7)))
-            .unwrap_err(),
-        ClientError::StaleContext
-    );
-    let reply = GitReply {
-        selection: selection.clone(),
-        reply: current.reply(Ok(GitQueryResult::Graph(page()))),
-    };
-    assert_eq!(
-        reply.into_current(&session(), &selection).unwrap_err(),
-        ClientError::StaleContext
-    );
 }

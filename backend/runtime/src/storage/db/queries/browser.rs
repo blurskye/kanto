@@ -4,47 +4,49 @@
 use crate::storage::db::{Database, Transaction};
 use kanto_contracts::{
     browser::{
-        valid_profile, BrowserDownloadState, BrowserGrant, BrowserProfiles, SavedBrowserProfile,
+        BrowserAdblock, BrowserDownloadState, BrowserGrant, BrowserProfiles, SavedBrowserProfile,
         DEFAULT_PROFILE,
     },
     events::{AppEvent, ChangeDomain},
 };
 
-pub(crate) async fn initialize_profiles(
-    database: &Database,
-    owner: &str,
-    roots: impl FnOnce() -> anyhow::Result<Vec<String>>,
-) -> anyhow::Result<()> {
-    let mut tx = database.write_transaction().await?;
-    let exists: bool = sqlx::query_scalar(
-        "select exists(select 1 from browser_profile_rosters where owner_id=$1)",
-    )
-    .bind(owner)
-    .fetch_one(&mut **tx.transaction_mut())
-    .await?;
-    if !exists {
-        let mut ids: Vec<String> = sqlx::query_scalar("select profile from browser_profile_grants where owner_id=$1 union select profile from browser_downloads where owner_id=$1")
-            .bind(owner).fetch_all(&mut **tx.transaction_mut()).await?;
-        ids.extend(roots()?);
-        ids.retain(|id| valid_profile(id) && id != DEFAULT_PROFILE);
-        ids.sort();
-        ids.dedup();
-        if ids.is_empty() {
-            ids.push("personal".to_owned());
-        }
-        for id in &ids {
-            sqlx::query(
-                "insert into browser_profiles(owner_id,id,name,state) values($1,$2,$2,'live')",
-            )
-            .bind(owner)
-            .bind(id)
-            .execute(&mut **tx.transaction_mut())
-            .await?;
-        }
-        sqlx::query("insert into browser_profile_rosters(owner_id,revision,default_profile) values($1,0,$2)")
-            .bind(owner).bind(&ids[0]).execute(&mut **tx.transaction_mut()).await?;
+pub(crate) async fn initialize_profiles(database: &Database, owner: &str) -> anyhow::Result<()> {
+    if sqlx::query_scalar::<_, bool>(ROSTER_EXISTS)
+        .bind(owner)
+        .fetch_one(database.pool())
+        .await?
+    {
+        return Ok(());
     }
+    let mut tx = database.write_transaction().await?;
+    initialize_profiles_in(&mut tx, owner).await?;
     tx.commit().await
+}
+
+const ROSTER_EXISTS: &str =
+    "select exists(select 1 from browser_profile_rosters where owner_id=$1)";
+
+pub(crate) async fn initialize_profiles_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+) -> anyhow::Result<()> {
+    if !sqlx::query_scalar::<_, bool>(ROSTER_EXISTS)
+        .bind(owner)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?
+    {
+        let id = format!("p{:030x}", rand::random::<u128>() & ((1u128 << 120) - 1));
+        sqlx::query(
+            "insert into browser_profiles(owner_id,id,name,state) values($1,$2,'personal','live')",
+        )
+        .bind(owner)
+        .bind(&id)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+        sqlx::query("insert into browser_profile_rosters(owner_id,revision,default_profile) values($1,0,$2)")
+            .bind(owner).bind(&id).execute(&mut **tx.transaction_mut()).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn profiles_in(
@@ -54,8 +56,10 @@ pub(crate) async fn profiles_in(
     let (revision, default_profile, agent_profile): (i64, String, Option<String>) = sqlx::query_as(
         "select revision, default_profile, agent_profile from browser_profile_rosters where owner_id=$1",
     ).bind(owner).fetch_one(&mut **tx.transaction_mut()).await?;
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "select id,name from browser_profiles where owner_id=$1 and state='live' order by id",
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "select p.id,p.name,g.grant_level from browser_profiles p
+         left join browser_profile_grants g on g.owner_id=p.owner_id and g.profile=p.id
+         where p.owner_id=$1 and p.state='live' order by p.id",
     )
     .bind(owner)
     .fetch_all(&mut **tx.transaction_mut())
@@ -64,12 +68,23 @@ pub(crate) async fn profiles_in(
         revision: u64::try_from(revision)?,
         profiles: rows
             .into_iter()
-            .map(|(id, name)| SavedBrowserProfile { id, name })
-            .collect(),
+            .map(|(id, name, grant)| {
+                let agent_grant = grant_from(grant, &id)?;
+                Ok(SavedBrowserProfile {
+                    folder_path: None,
+                    id,
+                    name,
+                    agent_grant,
+                })
+            })
+            .collect::<anyhow::Result<_>>()?,
         default_profile,
         agent_profile,
     })
 }
+
+const LIVE_PROFILE: &str =
+    "select exists(select 1 from browser_profiles where owner_id=$1 and id=$2 and state='live')";
 
 pub(crate) async fn live_profile(
     database: &Database,
@@ -79,8 +94,26 @@ pub(crate) async fn live_profile(
     if id == DEFAULT_PROFILE {
         return Ok(true);
     }
-    Ok(sqlx::query_scalar("select exists(select 1 from browser_profiles where owner_id=$1 and id=$2 and state='live')")
-        .bind(owner).bind(id).fetch_one(database.pool()).await?)
+    Ok(sqlx::query_scalar(LIVE_PROFILE)
+        .bind(owner)
+        .bind(id)
+        .fetch_one(database.pool())
+        .await?)
+}
+
+pub(crate) async fn live_profile_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    id: &str,
+) -> anyhow::Result<bool> {
+    if id == DEFAULT_PROFILE {
+        return Ok(true);
+    }
+    Ok(sqlx::query_scalar(LIVE_PROFILE)
+        .bind(owner)
+        .bind(id)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?)
 }
 
 pub(crate) async fn enabled_owner(tx: &mut Transaction<'_>, owner: &str) -> anyhow::Result<bool> {
@@ -118,30 +151,49 @@ pub(crate) async fn mark_profile_deleting(
     tx: &mut Transaction<'_>,
     owner: &str,
     id: &str,
-) -> anyhow::Result<()> {
-    sqlx::query(
-        "update browser_profiles set state='deleting' where owner_id=$1 and id=$2 and state='live'",
+) -> anyhow::Result<bool> {
+    let changed = sqlx::query(
+        "update browser_profiles set state='deleting' where owner_id=$1 and id=$2 and state='live'
+         and not exists(select 1 from browser_downloads where owner_id=$1 and profile=$2 and state in ('downloading','ready'))",
     )
     .bind(owner)
     .bind(id)
     .execute(&mut **tx.transaction_mut())
-    .await?;
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(false);
+    }
     sqlx::query("delete from browser_profile_grants where owner_id=$1 and profile=$2")
         .bind(owner)
         .bind(id)
         .execute(&mut **tx.transaction_mut())
         .await?;
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn deleting_profiles(
     database: &Database,
-) -> anyhow::Result<Vec<(String, String)>> {
-    Ok(
-        sqlx::query_as("select owner_id,id from browser_profiles where state='deleting'")
-            .fetch_all(database.pool())
-            .await?,
+) -> anyhow::Result<Vec<(String, String, bool)>> {
+    Ok(sqlx::query_as(
+        "select p.owner_id,p.id,exists(select 1 from browser_downloads d
+             where d.owner_id=p.owner_id and d.profile=p.id and (d.state in ('downloading','ready') or d.discard_pending=1))
+         from browser_profiles p where p.state='deleting'",
     )
+    .fetch_all(database.pool())
+    .await?)
+}
+
+pub(crate) async fn deleting_profiles_for_owner(
+    database: &Database,
+    owner: &str,
+) -> anyhow::Result<Vec<(String, bool)>> {
+    Ok(sqlx::query_as("select p.id,exists(select 1 from browser_downloads d
+         where d.owner_id=p.owner_id and d.profile=p.id and (d.state in ('downloading','ready') or d.discard_pending=1))
+         from browser_profiles p where p.owner_id=$1 and p.state='deleting'")
+        .bind(owner)
+        .fetch_all(database.pool())
+        .await?)
 }
 
 pub(crate) async fn finish_profile_delete(
@@ -149,9 +201,12 @@ pub(crate) async fn finish_profile_delete(
     owner: &str,
     id: &str,
 ) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
+    sqlx::query("delete from browser_downloads where owner_id=$1 and profile=$2 and exists(select 1 from browser_profiles where owner_id=$1 and id=$2 and state='deleting')")
+        .bind(owner).bind(id).execute(&mut **tx.transaction_mut()).await?;
     sqlx::query("update browser_profiles set state='deleted' where owner_id=$1 and id=$2 and state='deleting'")
-        .bind(owner).bind(id).execute(database.pool()).await?;
-    Ok(())
+        .bind(owner).bind(id).execute(&mut **tx.transaction_mut()).await?;
+    tx.commit().await
 }
 
 pub(crate) async fn save_choices(
@@ -171,20 +226,73 @@ pub(crate) async fn save_choices(
     Ok(())
 }
 
+/// The owner's ad blocking settings. An owner who never changed them has the defaults.
+pub async fn adblock(database: &Database, owner: &str) -> anyhow::Result<BrowserAdblock> {
+    read_adblock(database.pool(), owner).await
+}
+
+pub(crate) async fn adblock_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+) -> anyhow::Result<BrowserAdblock> {
+    read_adblock(&mut **tx.transaction_mut(), owner).await
+}
+
+async fn read_adblock<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    owner: &str,
+) -> anyhow::Result<BrowserAdblock> {
+    let stored: Option<(i64, String)> =
+        sqlx::query_as("select revision,settings from browser_adblock where owner_id=$1")
+            .bind(owner)
+            .fetch_optional(executor)
+            .await?;
+    let Some((revision, settings)) = stored else {
+        return Ok(BrowserAdblock::default());
+    };
+    let mut settings: BrowserAdblock = serde_json::from_str(&settings)?;
+    settings.revision = u64::try_from(revision)?;
+    anyhow::ensure!(
+        settings.is_valid(),
+        "Stored ad blocking settings are out of bounds."
+    );
+    Ok(settings)
+}
+
+/// Saves the settings as the next revision.
+pub(crate) async fn save_adblock_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    settings: &BrowserAdblock,
+) -> anyhow::Result<u64> {
+    let revision = settings.revision + 1;
+    let mut stored = settings.clone();
+    stored.revision = 0;
+    sqlx::query(
+        "insert into browser_adblock(owner_id,revision,settings) values($1,$2,$3)
+         on conflict(owner_id) do update set revision=excluded.revision,settings=excluded.settings",
+    )
+    .bind(owner)
+    .bind(i64::try_from(revision)?)
+    .bind(serde_json::to_string(&stored)?)
+    .execute(&mut **tx.transaction_mut())
+    .await?;
+    tx.publish(
+        owner,
+        AppEvent::DataChanged {
+            domain: ChangeDomain::All,
+        },
+    );
+    Ok(revision)
+}
+
 /// The owner's grant for one profile. A missing row grants nothing.
 pub async fn profile_grant(
     database: &Database,
     owner: &str,
     profile: &str,
 ) -> anyhow::Result<BrowserGrant> {
-    let stored: Option<String> = sqlx::query_scalar(
-        "select grant_level from browser_profile_grants where owner_id=$1 and profile=$2",
-    )
-    .bind(owner)
-    .bind(profile)
-    .fetch_optional(database.pool())
-    .await?;
-    grant_from(stored, profile)
+    read_profile_grant(database.pool(), owner, profile).await
 }
 
 /// The same grant, read inside the caller's write transaction.
@@ -193,12 +301,20 @@ pub async fn profile_grant_in(
     owner: &str,
     profile: &str,
 ) -> anyhow::Result<BrowserGrant> {
+    read_profile_grant(&mut **tx.transaction_mut(), owner, profile).await
+}
+
+async fn read_profile_grant<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    owner: &str,
+    profile: &str,
+) -> anyhow::Result<BrowserGrant> {
     let stored: Option<String> = sqlx::query_scalar(
         "select grant_level from browser_profile_grants where owner_id=$1 and profile=$2",
     )
     .bind(owner)
     .bind(profile)
-    .fetch_optional(&mut **tx.transaction_mut())
+    .fetch_optional(executor)
     .await?;
     grant_from(stored, profile)
 }
@@ -213,13 +329,12 @@ fn grant_from(stored: Option<String>, profile: &str) -> anyhow::Result<BrowserGr
     }
 }
 
-pub async fn set_profile_grant(
-    database: &Database,
+pub(crate) async fn set_profile_grant(
+    tx: &mut Transaction<'_>,
     owner: &str,
     profile: &str,
     grant: BrowserGrant,
 ) -> anyhow::Result<()> {
-    let mut tx = database.write_transaction().await?;
     sqlx::query(
         "insert into browser_profile_grants(owner_id,profile,grant_level,updated_at) values($1,$2,$3,$4)
          on conflict(owner_id,profile) do update set grant_level=excluded.grant_level,updated_at=excluded.updated_at",
@@ -236,13 +351,14 @@ pub async fn set_profile_grant(
             domain: ChangeDomain::All,
         },
     );
-    tx.commit().await
+    Ok(())
 }
 
 /// One download record. `size` and `sha256` are set once the file is ready.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadRecord {
     pub id: String,
+    pub profile: String,
     pub name: String,
     pub state: BrowserDownloadState,
     pub size: Option<u64>,
@@ -255,6 +371,7 @@ type DownloadRow = (
     String,
     String,
     String,
+    String,
     Option<i64>,
     Option<String>,
     Option<String>,
@@ -262,7 +379,7 @@ type DownloadRow = (
 );
 
 fn record_from_row(row: DownloadRow) -> anyhow::Result<DownloadRecord> {
-    let (id, name, state, size, sha256, detail, attachment_id) = row;
+    let (id, profile, name, state, size, sha256, detail, attachment_id) = row;
     let state = BrowserDownloadState::parse(&state)
         .ok_or_else(|| anyhow::anyhow!("Stored download state is not recognized."))?;
     let size = match size {
@@ -271,6 +388,7 @@ fn record_from_row(row: DownloadRow) -> anyhow::Result<DownloadRecord> {
     };
     Ok(DownloadRecord {
         id,
+        profile,
         name,
         state,
         size,
@@ -281,7 +399,7 @@ fn record_from_row(row: DownloadRow) -> anyhow::Result<DownloadRecord> {
 }
 
 /// Records a new download in progress. It is refused (false) when the owner already
-/// holds `max` unsaved downloads for this profile. Failed and saved ones do not count.
+/// holds `max` unsaved downloads for this profile, including pending file removals.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_download_in(
     tx: &mut Transaction<'_>,
@@ -293,7 +411,7 @@ pub async fn insert_download_in(
     now: i64,
     max: i64,
 ) -> anyhow::Result<bool> {
-    let inserted = sqlx::query("insert into browser_downloads(id,owner_id,profile,run_id,name,state,created_at,updated_at) select $1,$2,$3,$4,$5,'downloading',$6,$6 where (select count(*) from browser_downloads where owner_id=$2 and profile=$3 and state in ('downloading','ready'))<$7")
+    let inserted = sqlx::query("insert into browser_downloads(id,owner_id,profile,run_id,name,state,created_at,updated_at) select $1,$2,$3,$4,$5,'downloading',$6,$6 where not exists(select 1 from browser_profiles where owner_id=$2 and id=$3 and state<>'live') and (select count(*) from browser_downloads where owner_id=$2 and profile=$3 and (state in ('downloading','ready') or discard_pending=1))<$7")
         .bind(id)
         .bind(owner)
         .bind(profile)
@@ -339,16 +457,46 @@ pub async fn fail_download(
     detail: &str,
     now: i64,
 ) -> anyhow::Result<bool> {
+    let mut tx = database.write_transaction().await?;
     let changed = sqlx::query("update browser_downloads set state='failed',detail=$4,updated_at=$5 where owner_id=$1 and profile=$2 and id=$3 and state='downloading'")
         .bind(owner)
         .bind(profile)
         .bind(id)
         .bind(detail)
         .bind(now)
-        .execute(database.pool())
+        .execute(&mut **tx.transaction_mut())
         .await?
         .rows_affected();
+    if changed != 0 {
+        prune_download_history_in(&mut tx, owner, profile).await?;
+    }
+    tx.commit().await?;
     Ok(changed == 1)
+}
+
+/// A ready download whose retained file did not survive recovery.
+pub(crate) async fn fail_missing_download(
+    database: &Database,
+    owner: &str,
+    profile: &str,
+    id: &str,
+    detail: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
+    let changed = sqlx::query("update browser_downloads set state='failed',detail=$4,updated_at=$5 where owner_id=$1 and profile=$2 and id=$3 and state='ready'")
+        .bind(owner)
+        .bind(profile)
+        .bind(id)
+        .bind(detail)
+        .bind(now)
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
+    if changed != 0 {
+        prune_download_history_in(&mut tx, owner, profile).await?;
+    }
+    tx.commit().await
 }
 
 /// Fails every download of the profile still in progress. Used when the browser stops or
@@ -360,24 +508,38 @@ pub async fn fail_downloads_in_progress(
     detail: &str,
     now: i64,
 ) -> anyhow::Result<u64> {
-    Ok(sqlx::query("update browser_downloads set state='failed',detail=$3,updated_at=$4 where owner_id=$1 and profile=$2 and state='downloading'")
+    let mut tx = database.write_transaction().await?;
+    let changed = sqlx::query("update browser_downloads set state='failed',detail=$3,updated_at=$4 where owner_id=$1 and profile=$2 and state='downloading'")
         .bind(owner)
         .bind(profile)
         .bind(detail)
         .bind(now)
-        .execute(database.pool())
+        .execute(&mut **tx.transaction_mut())
         .await?
-        .rows_affected())
+        .rows_affected();
+    prune_download_history_in(&mut tx, owner, profile).await?;
+    tx.commit().await?;
+    Ok(changed)
 }
 
 /// A restarted daemon cannot resume any browser download.
 pub async fn fail_interrupted_downloads(database: &Database, detail: &str) -> anyhow::Result<()> {
+    let mut tx = database.write_transaction().await?;
     sqlx::query("update browser_downloads set state='failed',detail=$1,updated_at=$2 where state='downloading'")
         .bind(detail)
         .bind(crate::storage::unix_timestamp()? as i64)
-        .execute(database.pool())
+        .execute(&mut **tx.transaction_mut())
         .await?;
-    Ok(())
+    sqlx::query("delete from browser_downloads where state='failed' and discard_pending=0 and id in (
+            select id from (
+                select id,row_number() over (partition by owner_id,profile order by updated_at desc,id desc) as position
+                from browser_downloads where state in ('failed','saved') and discard_pending=0
+            ) where position > $1
+        )")
+        .bind(DOWNLOAD_HISTORY_LIMIT)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    tx.commit().await
 }
 
 pub async fn download(
@@ -386,13 +548,7 @@ pub async fn download(
     profile: &str,
     id: &str,
 ) -> anyhow::Result<Option<DownloadRecord>> {
-    let row: Option<DownloadRow> = sqlx::query_as("select id,name,state,size,sha256,detail,attachment_id from browser_downloads where owner_id=$1 and profile=$2 and id=$3")
-    .bind(owner)
-    .bind(profile)
-    .bind(id)
-    .fetch_optional(database.pool())
-    .await?;
-    row.map(record_from_row).transpose()
+    read_download(database.pool(), owner, profile, id).await
 }
 
 /// The same record, read inside the caller's write transaction.
@@ -402,40 +558,101 @@ pub async fn download_in(
     profile: &str,
     id: &str,
 ) -> anyhow::Result<Option<DownloadRecord>> {
-    let row: Option<DownloadRow> = sqlx::query_as("select id,name,state,size,sha256,detail,attachment_id from browser_downloads where owner_id=$1 and profile=$2 and id=$3")
+    read_download(&mut **tx.transaction_mut(), owner, profile, id).await
+}
+
+async fn read_download<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+    owner: &str,
+    profile: &str,
+    id: &str,
+) -> anyhow::Result<Option<DownloadRecord>> {
+    let row: Option<DownloadRow> = sqlx::query_as("select id,profile,name,state,size,sha256,detail,attachment_id from browser_downloads where owner_id=$1 and profile=$2 and id=$3")
     .bind(owner)
     .bind(profile)
     .bind(id)
-    .fetch_optional(&mut **tx.transaction_mut())
+    .fetch_optional(executor)
     .await?;
     row.map(record_from_row).transpose()
 }
 
-/// The profile's downloads: every unsaved one (downloading or ready) first, then at most
-/// `limit` failed or saved ones. Each part is newest first. Unsaved downloads are capped by
-/// the owner's slots, so a long run of failures cannot push a file the owner still holds
-/// out of the list. One statement keeps both parts from one snapshot.
+const DOWNLOAD_HISTORY_LIMIT: i64 = 64;
+
+/// Keep only visible failures. Saved records remain for as long as their attachments
+/// exist, so a retry of an old save cannot lose its mapping.
+async fn prune_download_history_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    profile: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("delete from browser_downloads where owner_id=$1 and profile=$2 and state='failed' and discard_pending=0
+        and (updated_at,id) <= (
+            select updated_at,id from browser_downloads where owner_id=$1 and profile=$2
+            and state in ('failed','saved') and discard_pending=0
+            order by updated_at desc,id desc limit 1 offset $3
+        )")
+        .bind(owner)
+        .bind(profile)
+        .bind(DOWNLOAD_HISTORY_LIMIT)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    Ok(())
+}
+
+/// The profile's downloads: unsaved ones and pending discards first, then at most
+/// 64 failed or saved ones. Each part is newest first. One statement keeps both
+/// parts from one snapshot.
 pub async fn list_downloads(
     database: &Database,
     owner: &str,
     profile: &str,
-    limit: i64,
 ) -> anyhow::Result<Vec<DownloadRecord>> {
     let rows: Vec<DownloadRow> = sqlx::query_as(
-        "select id,name,state,size,sha256,detail,attachment_id from browser_downloads
-         where owner_id=$1 and profile=$2 and (
-            state in ('downloading','ready')
-            or id in (select id from browser_downloads where owner_id=$3 and profile=$4 and state in ('failed','saved') order by updated_at desc,id desc limit $5))
-         order by state in ('failed','saved'),updated_at desc,id desc"
+        "with finished as (
+             select id,profile,name,state,size,sha256,detail,attachment_id,updated_at
+             from browser_downloads
+             where owner_id=$1 and profile=$2 and state in ('failed','saved') and discard_pending=0
+             order by updated_at desc,id desc limit $3
+         )
+         select id,profile,name,state,size,sha256,detail,attachment_id from (
+             select id,profile,name,state,size,sha256,detail,attachment_id,updated_at,0 as finished
+             from browser_downloads where owner_id=$1 and profile=$2 and (state in ('downloading','ready') or discard_pending=1)
+             union all
+             select id,profile,name,state,size,sha256,detail,attachment_id,updated_at,1 from finished
+         )
+         order by finished,updated_at desc,id desc",
     )
     .bind(owner)
     .bind(profile)
-    .bind(owner)
-    .bind(profile)
-    .bind(limit)
+    .bind(DOWNLOAD_HISTORY_LIMIT)
     .fetch_all(database.pool())
     .await?;
     rows.into_iter().map(record_from_row).collect()
+}
+
+/// Owner files left behind by an old roster or an interrupted profile deletion.
+pub(crate) async fn unlisted_ready_downloads(
+    database: &Database,
+    owner: &str,
+    profile: &str,
+) -> anyhow::Result<Vec<DownloadRecord>> {
+    let rows: Vec<DownloadRow> = sqlx::query_as(
+        "select d.id,d.profile,d.name,d.state,d.size,d.sha256,d.detail,d.attachment_id
+         from browser_downloads d
+         where d.owner_id=$1 and d.profile not in ($2,$3) and d.state='ready'
+         and not exists(select 1 from browser_profiles p where p.owner_id=d.owner_id
+                        and p.id=d.profile and p.state='live')
+         order by d.updated_at desc,d.id desc",
+    )
+    .bind(owner)
+    .bind(profile)
+    .bind(DEFAULT_PROFILE)
+    .fetch_all(database.pool())
+    .await?;
+    rows.into_iter()
+        .filter(|row| kanto_contracts::browser::valid_profile(&row.1))
+        .map(record_from_row)
+        .collect()
 }
 
 /// Ready downloads of the profile, for the start-up sweep that keeps only their files.
@@ -472,25 +689,57 @@ pub async fn mark_download_saved_in(
         .execute(&mut **tx.transaction_mut())
         .await?
         .rows_affected();
+    if changed != 0 {
+        prune_download_history_in(tx, owner, profile).await?;
+    }
     Ok(changed == 1)
 }
 
-/// Removes an unsaved download (ready or failed). Downloads in progress and saved
-/// downloads are never removed here.
-pub async fn delete_download(
-    database: &Database,
+/// Makes an unsaved download unavailable to save before its file is removed.
+pub(crate) async fn begin_discard_in(
+    tx: &mut Transaction<'_>,
     owner: &str,
     profile: &str,
     id: &str,
 ) -> anyhow::Result<bool> {
-    let deleted = sqlx::query("delete from browser_downloads where owner_id=$1 and profile=$2 and id=$3 and state in ('ready','failed')")
+    let changed = sqlx::query("update browser_downloads set state='failed',discard_pending=1 where owner_id=$1 and profile=$2 and id=$3 and state in ('ready','failed')")
+        .bind(owner)
+        .bind(profile)
+        .bind(id)
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
+    Ok(changed == 1)
+}
+
+pub(crate) async fn pending_discards(
+    database: &Database,
+    owner: &str,
+    profile: &str,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select id from browser_downloads where owner_id=$1 and profile=$2 and discard_pending=1",
+    )
+    .bind(owner)
+    .bind(profile)
+    .fetch_all(database.pool())
+    .await?)
+}
+
+/// Removes the record only after cleanup succeeds.
+pub(crate) async fn finish_discard(
+    database: &Database,
+    owner: &str,
+    profile: &str,
+    id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("delete from browser_downloads where owner_id=$1 and profile=$2 and id=$3 and discard_pending=1")
         .bind(owner)
         .bind(profile)
         .bind(id)
         .execute(database.pool())
-        .await?
-        .rows_affected();
-    Ok(deleted == 1)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -508,29 +757,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn imported_profile_ids_and_grants_survive_reinitialization() {
+    async fn initialization_keeps_one_default_and_does_not_import_old_profile_ids() {
         let db = database().await;
-        set_profile_grant(&db, "owner", "work", BrowserGrant::ReadOnly)
+        let mut tx = db.write_transaction().await.unwrap();
+        set_profile_grant(&mut tx, "owner", "work", BrowserGrant::ReadOnly)
             .await
             .unwrap();
+        tx.commit().await.unwrap();
         assert!(start(&db, "owner", "older", &id(1), 8).await);
-        initialize_profiles(&db, "owner", || Ok(vec!["local".into()]))
-            .await
-            .unwrap();
-        initialize_profiles(&db, "owner", || panic!("already imported"))
-            .await
-            .unwrap();
+        initialize_profiles(&db, "owner").await.unwrap();
         let mut tx = db.transaction().await.unwrap();
         let roster = profiles_in(&mut tx, "owner").await.unwrap();
         tx.commit().await.unwrap();
-        assert_eq!(
-            roster
-                .profiles
-                .iter()
-                .map(|p| p.id.as_str())
-                .collect::<Vec<_>>(),
-            ["local", "older", "work"]
-        );
+        initialize_profiles(&db, "owner").await.unwrap();
+        let mut tx = db.transaction().await.unwrap();
+        assert_eq!(roster, profiles_in(&mut tx, "owner").await.unwrap());
+        tx.commit().await.unwrap();
+        assert_eq!(roster.profiles.len(), 1);
+        assert_eq!(roster.profiles[0].id, roster.default_profile);
+        assert_eq!(roster.profiles[0].name, "personal");
+        assert_eq!(roster.profiles[0].agent_grant, BrowserGrant::None);
         assert_eq!(
             profile_grant(&db, "owner", "work").await.unwrap(),
             BrowserGrant::ReadOnly
@@ -577,20 +823,32 @@ mod tests {
     async fn only_unsaved_finished_downloads_can_be_deleted() {
         let database = database().await;
         assert!(start(&database, "a", "sandbox", &id(1), 8).await);
-        assert!(!delete_download(&database, "a", "sandbox", &id(1))
+        let mut tx = database.write_transaction().await.unwrap();
+        assert!(!begin_discard_in(&mut tx, "a", "sandbox", &id(1))
             .await
             .unwrap());
+        tx.commit().await.unwrap();
         assert!(
             finish_download(&database, "a", "sandbox", &id(1), 4, &"ab".repeat(32), 2)
                 .await
                 .unwrap()
         );
-        assert!(!delete_download(&database, "b", "sandbox", &id(1))
+        let mut tx = database.write_transaction().await.unwrap();
+        assert!(!begin_discard_in(&mut tx, "b", "sandbox", &id(1))
             .await
             .unwrap());
-        assert!(delete_download(&database, "a", "sandbox", &id(1))
+        assert!(begin_discard_in(&mut tx, "a", "sandbox", &id(1))
             .await
             .unwrap());
+        tx.commit().await.unwrap();
+        let pending = download(&database, "a", "sandbox", &id(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.state, BrowserDownloadState::Failed);
+        finish_discard(&database, "a", "sandbox", &id(1))
+            .await
+            .unwrap();
         assert!(download(&database, "a", "sandbox", &id(1))
             .await
             .unwrap()
@@ -668,8 +926,12 @@ mod tests {
             .await
             .unwrap();
         }
-        let listed = list_downloads(&database, "a", "sandbox", 64).await.unwrap();
+        let listed = list_downloads(&database, "a", "sandbox").await.unwrap();
         assert_eq!(listed.len(), 64);
+        assert!(download(&database, "a", "sandbox", &id(5))
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(listed[0].id, id(69));
         assert_eq!(listed[63].id, id(6));
         assert!(listed
@@ -699,7 +961,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let listed = list_downloads(&database, "a", "sandbox", 64).await.unwrap();
+        let listed = list_downloads(&database, "a", "sandbox").await.unwrap();
         assert_eq!(listed.len(), 65);
         assert_eq!(listed[0].id, id(100));
         assert_eq!(listed[0].state, BrowserDownloadState::Ready);
@@ -709,9 +971,11 @@ mod tests {
     #[tokio::test]
     async fn a_grant_read_in_the_writer_is_the_stored_grant() {
         let database = database().await;
-        set_profile_grant(&database, "a", "work", BrowserGrant::ReadOnly)
+        let mut tx = database.write_transaction().await.unwrap();
+        set_profile_grant(&mut tx, "a", "work", BrowserGrant::ReadOnly)
             .await
             .unwrap();
+        tx.commit().await.unwrap();
         let mut tx = database.write_transaction().await.unwrap();
         assert_eq!(
             profile_grant_in(&mut tx, "a", "work").await.unwrap(),

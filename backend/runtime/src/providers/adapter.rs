@@ -2,6 +2,7 @@
 //! Adapters own provider-specific protocol details; this module owns what every
 //! caller may rely on.
 use crate::configuration::media_settings::Failure;
+pub use crate::providers::adapters::openai::embeddings::EmbeddingInput;
 use crate::providers::data::AdapterClient;
 use crate::providers::operations::media::video::{VideoFile, VideoJob, VideoPoll};
 use crate::providers::operations::media::{OutputFile, RefreshLocks};
@@ -30,12 +31,51 @@ pub struct ExportedToolContext {
     pub tool_call_id: String,
 }
 
+/// A provider's dynamic tools and whether discovery stopped at the deadline.
+#[derive(Debug, Default)]
+pub struct ExportedToolDiscovery {
+    pub tools: Vec<ProviderExportedTool>,
+    pub timed_out: bool,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExportedToolResult {
     pub ok: bool,
     pub output: String,
     pub updated_credential: Option<String>,
     pub sources: Option<kanto_contracts::tools::ToolSources>,
+}
+
+impl ExportedToolResult {
+    /// Mask the actual request credential before returning external text or citations.
+    pub(crate) fn redact_credential(mut self, credential: &str) -> Self {
+        if credential.is_empty() {
+            return self;
+        }
+        let values = crate::credentials::scrub::provider_values(credential);
+        let scrub = crate::credentials::scrub::Scrubber::for_consumer(
+            values.iter().map(|value| ("", value.as_str())),
+        );
+        self = self.scrub_output(&scrub);
+        self
+    }
+
+    pub(crate) fn scrub_output(mut self, scrub: &crate::credentials::scrub::Scrubber) -> Self {
+        let redact = |text: &str| scrub.redact_output(text);
+        self.output = redact(&self.output);
+        if let Some(sources) = &mut self.sources {
+            for link in &mut sources.links {
+                link.title = redact(&link.title);
+                link.url = redact(&link.url);
+                link.excerpt = link.excerpt.as_deref().map(redact);
+            }
+        }
+        self
+    }
+}
+
+pub(crate) fn redact_exported_text(text: &str, credential: &str) -> String {
+    crate::credentials::scrub::Scrubber::for_consumer([("", credential)]).redact_output(text)
 }
 
 pub type ProviderFuture<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
@@ -52,6 +92,50 @@ pub struct OAuthDeviceAuthorization {
     pub enterprise_domain: Option<String>,
 }
 
+/// Read bounded device-code metadata before publishing the sign-in attempt.
+pub(super) fn device_code_field<'a>(
+    raw: &'a Value,
+    field: &str,
+    max_bytes: usize,
+) -> anyhow::Result<&'a str> {
+    raw.get(field)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty() && value.len() <= max_bytes)
+        .ok_or_else(|| anyhow::anyhow!("Invalid device authorization field: {field}"))
+}
+
+pub(super) fn device_verification_uri(raw: &Value, host: &str) -> anyhow::Result<String> {
+    let value = device_code_field(raw, "verification_uri", 2048)?;
+    let url =
+        url::Url::parse(value).map_err(|_| anyhow::anyhow!("Invalid device verification URL"))?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some(host)
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Invalid device verification URL"
+    );
+    Ok(url.into())
+}
+
+pub(super) fn device_code_timing(raw: &Value) -> anyhow::Result<(u64, u64)> {
+    fn seconds(raw: &Value, field: &str, default: u64, max: u64) -> anyhow::Result<u64> {
+        match raw.get(field) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .filter(|seconds| (1..=max).contains(seconds))
+                .ok_or_else(|| anyhow::anyhow!("Invalid device authorization field: {field}")),
+        }
+    }
+
+    // One approval window, not an indefinitely retained background sign-in.
+    let lifetime = seconds(raw, "expires_in", 900, 60 * 60)?;
+    let interval = seconds(raw, "interval", 5, 60)?;
+    Ok((lifetime, interval))
+}
+
 /// Live provider metadata fetched with the account credential.
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct ProviderRemoteState {
@@ -64,6 +148,21 @@ pub struct ProviderRemoteState {
     /// Rotated OAuth material produced while refreshing discovery metadata.
     #[serde(default)]
     pub updated_credential: Option<String>,
+    /// Time of the Codex usage read, independent of catalog enrichment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_usage: Option<CodexUsage>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CodexUsage {
+    pub observed_at_millis: i64,
+    pub verified: Option<VerifiedAllowance>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VerifiedAllowance {
+    pub subject: String,
+    pub allowed: bool,
 }
 
 /// Result of a completed OAuth login. Only the backend persists `credential`.
@@ -86,10 +185,6 @@ pub struct AuthenticatedRequest {
 
 /// Provider behavior. Adapters own provider-specific protocol details.
 pub trait ProviderAdapter: Sync {
-    fn thinking_controls(&self, _: &Model) -> crate::providers::model_settings::ThinkingControls {
-        Default::default()
-    }
-
     fn spec(&self) -> &'static Provider;
 
     /// The connection method this adapter serves. Empty means the company's default
@@ -139,8 +234,7 @@ pub trait ProviderAdapter: Sync {
     fn embed<'a>(
         &'a self,
         _call: MediaCall<'a>,
-        _texts: &'a [String],
-        _dimensions: usize,
+        _input: EmbeddingInput<'a>,
     ) -> MediaFuture<'a, EmbeddingOutput> {
         unsupported_media()
     }
@@ -236,12 +330,14 @@ pub trait ProviderAdapter: Sync {
         false
     }
 
+    /// Stop remote discovery at the catalog deadline, retaining completed services.
     fn discover_exported_tools<'a>(
         &'a self,
         _client: &'a crate::providers::data::AdapterClient,
         _stored_credential: &'a str,
-    ) -> ProviderFuture<'a, Vec<ProviderExportedTool>> {
-        Box::pin(async { Ok(Vec::new()) })
+        _deadline: tokio::time::Instant,
+    ) -> ProviderFuture<'a, ExportedToolDiscovery> {
+        Box::pin(async { Ok(ExportedToolDiscovery::default()) })
     }
 
     fn execute_exported_tool<'a>(
@@ -265,20 +361,13 @@ pub trait ProviderAdapter: Sync {
         )
     }
 
+    /// Starts a flow already checked against inventory by `accounts::service::oauth::start_oauth`.
     fn start_oauth_flow<'a>(
         &'a self,
         client: &'a crate::providers::data::AdapterClient,
         enterprise_domain: Option<&'a str>,
-        flow: OAuthFlow,
+        _flow: OAuthFlow,
     ) -> ProviderFuture<'a, OAuthDeviceAuthorization> {
-        let supported = self
-            .method_spec()
-            .is_some_and(|method| method.auth.supports_oauth_flow(flow));
-        if !supported {
-            return Box::pin(async move {
-                anyhow::bail!("{} does not support {}", self.spec().label, flow.label())
-            });
-        }
         self.start_oauth(client, enterprise_domain)
     }
 
@@ -411,11 +500,6 @@ pub trait ProviderAdapter: Sync {
             500..=504 => format!("{label} is unavailable (status {status})."),
             status => format!("{label} request failed with status {status}."),
         }
-    }
-
-    /// HTTP outcomes safe for the harness to retry before any model output.
-    fn retryable_status(&self, status: u16) -> bool {
-        matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
     }
 }
 

@@ -112,9 +112,10 @@ pub struct CodeArea {
 /// What prepaint shaped, for paint to draw.
 #[derive(Default)]
 pub struct Frame {
-    /// Painted under the text: the current line and the selection.
-    backdrop: Vec<PaintQuad>,
-    /// Line numbers and text, each with its origin.
+    current_line: Option<PaintQuad>,
+    numbers: Vec<(Point<Pixels>, ShapedLine)>,
+    text_bounds: Option<Bounds<Pixels>>,
+    selection: Vec<PaintQuad>,
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     /// The caret, painted over the text.
     caret: Option<PaintQuad>,
@@ -174,13 +175,13 @@ impl Element for CodeArea {
 
         let digits = buffer.line_count().to_string().len().max(MIN_DIGITS);
         let gutter = char_width * digits as f32 + px(2. * GUTTER_PAD);
-        let text_left = bounds.left() + gutter;
+        let text_left = (bounds.left() + gutter).min(bounds.right());
         let rows = (f32::from(bounds.size.height) / f32::from(line_height)).floor() as usize;
         let rows = rows.max(1);
-        let text_width = bounds.size.width - gutter;
+        let text_width = bounds.right() - text_left;
         let columns = (f32::from(text_width) / f32::from(char_width)).floor() as usize;
         let columns = columns.max(1);
-        editor.geometry.set(Some(Geometry {
+        let previous = editor.geometry.replace(Some(Geometry {
             bounds,
             text_left,
             char_width,
@@ -188,6 +189,18 @@ impl Element for CodeArea {
             rows,
             columns,
         }));
+        if previous.is_none_or(|old| old.bounds != bounds)
+            && (editor.completion_open()
+                || editor
+                    .active_language()
+                    .is_some_and(|language| language.hover.is_some()))
+        {
+            let editor = self.editor.downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = editor.update(cx, |_, cx| cx.notify());
+            });
+        }
+        let rows_changed = previous.is_none_or(|geometry| geometry.rows != rows);
 
         let top = buffer.view.top_line;
         let last = (top + rows + 1).min(buffer.line_count());
@@ -211,7 +224,13 @@ impl Element for CodeArea {
             ..theme.accent
         };
 
-        let mut frame = Frame::default();
+        let mut frame = Frame {
+            text_bounds: Some(Bounds::new(
+                point(text_left, bounds.top()),
+                size(text_width, bounds.size.height),
+            )),
+            ..Frame::default()
+        };
         let mut caret_rect = None;
         let language = editor.active_language();
         for line in top..last {
@@ -230,11 +249,9 @@ impl Element for CodeArea {
             }
 
             if caret_in_line {
-                frame.backdrop.push(fill(
-                    Bounds::new(
-                        point(bounds.left(), y),
-                        size(bounds.size.width, line_height),
-                    ),
+                // Only behind the text, as Monaco's 'line' highlight; the gutter stays plain.
+                frame.current_line = Some(fill(
+                    Bounds::new(point(text_left, y), size(text_width, line_height)),
                     theme.hover,
                 ));
                 let caret_byte = match &underline {
@@ -261,7 +278,7 @@ impl Element for CodeArea {
                     to += 1;
                 }
                 if to > from {
-                    frame.backdrop.push(fill(
+                    frame.selection.push(fill(
                         Bounds::new(
                             point(text_left + char_width * (from as f32 - left as f32), y),
                             size(char_width * (to - from) as f32, line_height),
@@ -277,7 +294,7 @@ impl Element for CodeArea {
                 theme.muted
             };
             let number = (line + 1).to_string();
-            let number_run = text_run(&font, number_color, number.len(), false);
+            let number_run = styled_run(&font, number_color, number.len(), None);
             let number_line = window.text_system().shape_line(
                 SharedString::from(number),
                 font_size,
@@ -285,7 +302,7 @@ impl Element for CodeArea {
                 None,
             );
             let number_x = text_left - px(GUTTER_PAD) - number_line.width;
-            frame.lines.push((point(number_x, y), number_line));
+            frame.numbers.push((point(number_x, y), number_line));
 
             // Syntax colours and squiggles follow the runtime's copy of the text. The line being
             // composed has text the runtime does not hold, so it keeps only its underline.
@@ -333,6 +350,12 @@ impl Element for CodeArea {
             }
         }
         editor.caret.set(caret_rect);
+        if rows_changed {
+            let editor = self.editor.downgrade();
+            cx.defer(move |cx| {
+                editor.update(cx, |tab, cx| tab.drive(cx)).ok();
+            });
+        }
         frame
     }
 
@@ -353,14 +376,24 @@ impl Element for CodeArea {
         );
         let line_height = px(LINE_HEIGHT);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for quad in frame.backdrop.drain(..) {
+            if let Some(quad) = frame.current_line.take() {
                 window.paint_quad(quad);
             }
-            for (origin, line) in &frame.lines {
+            for (origin, line) in &frame.numbers {
                 line.paint(*origin, line_height, window, cx).ok();
             }
-            if let Some(caret) = frame.caret.take() {
-                window.paint_quad(caret);
+            if let Some(bounds) = frame.text_bounds {
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for quad in frame.selection.drain(..) {
+                        window.paint_quad(quad);
+                    }
+                    for (origin, line) in &frame.lines {
+                        line.paint(*origin, line_height, window, cx).ok();
+                    }
+                    if let Some(caret) = frame.caret.take() {
+                        window.paint_quad(caret);
+                    }
+                });
             }
         });
     }
@@ -377,21 +410,6 @@ fn mono(theme: Theme) -> Font {
     }
 }
 
-fn text_run(font: &Font, color: Hsla, len: usize, underlined: bool) -> TextRun {
-    TextRun {
-        len,
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: underlined.then(|| UnderlineStyle {
-            thickness: px(1.),
-            color: Some(color),
-            wavy: false,
-        }),
-        strikethrough: None,
-    }
-}
-
 /// A style over a range of a line's text: a colour, and an underline, wavy for a squiggle.
 pub struct Styled {
     pub range: Range<usize>,
@@ -399,24 +417,19 @@ pub struct Styled {
     pub underline: Option<(Hsla, bool)>,
 }
 
-/// The colour of a syntax capture, from the theme's syntax tokens. A name takes the colour of its
-/// first part, so `keyword.control` is a keyword. Punctuation and operators keep the plain colour.
+/// The colour of a syntax capture, as the mock's Monaco theme paints it: keywords and the
+/// language's built-in names purple, strings and numbers orange, comments muted, and everything
+/// else in the plain text colour. A name takes the colour of its first part, so `keyword.control`
+/// is a keyword.
 fn capture_color(capture: &str, theme: Theme) -> Option<Hsla> {
-    let color = match capture {
-        "function.macro" => theme.syntax_macro,
-        _ => match capture.split('.').next()? {
-            "keyword" | "tag" => theme.syntax_keyword,
-            "string" => theme.syntax_string,
-            "escape" => theme.syntax_escape,
-            "number" => theme.syntax_number,
-            "constant" => theme.syntax_constant,
-            "type" | "constructor" | "module" => theme.syntax_type,
-            "function" => theme.syntax_function,
-            "macro" | "attribute" => theme.syntax_macro,
-            "comment" => theme.syntax_comment,
-            "variable" | "property" => theme.syntax_variable,
-            _ => return None,
-        },
+    if capture.ends_with(".builtin") {
+        return Some(theme.purple);
+    }
+    let color = match capture.split('.').next()? {
+        "keyword" => theme.purple,
+        "string" | "escape" | "number" => theme.warning,
+        "comment" => theme.muted,
+        _ => return None,
     };
     Some(color)
 }
@@ -472,7 +485,7 @@ fn styled_run(font: &Font, color: Hsla, len: usize, underline: Option<(Hsla, boo
 /// The width of one column: the advance of a run of zeros, divided by its length.
 pub(super) fn column_width(window: &mut Window, font: &Font, color: Hsla) -> Pixels {
     const SAMPLE: &str = "0000000000";
-    let run = text_run(font, color, SAMPLE.len(), false);
+    let run = styled_run(font, color, SAMPLE.len(), None);
     let line = window
         .text_system()
         .shape_line(SAMPLE.into(), px(FONT_SIZE), &[run], None);
@@ -493,46 +506,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_kind_of_token_has_its_colour_and_punctuation_stays_plain() {
-        let theme = Theme::dark();
-        assert_eq!(
-            capture_color("keyword.control", theme),
-            Some(theme.syntax_keyword)
-        );
-        assert_eq!(
-            capture_color("string.special", theme),
-            Some(theme.syntax_string)
-        );
-        assert_eq!(capture_color("escape", theme), Some(theme.syntax_escape));
-        assert_eq!(capture_color("number", theme), Some(theme.syntax_number));
-        assert_eq!(
-            capture_color("constant.builtin", theme),
-            Some(theme.syntax_constant)
-        );
-        assert_eq!(
-            capture_color("type.builtin", theme),
-            Some(theme.syntax_type)
-        );
-        assert_eq!(
-            capture_color("function.method", theme),
-            Some(theme.syntax_function)
-        );
-        assert_eq!(
-            capture_color("function.macro", theme),
-            Some(theme.syntax_macro)
-        );
+    fn tokens_take_the_mocks_editor_colours_and_the_rest_stays_plain() {
+        let theme = Theme::light();
+        assert_eq!(capture_color("keyword.control", theme), Some(theme.purple));
+        assert_eq!(capture_color("constant.builtin", theme), Some(theme.purple));
+        assert_eq!(capture_color("type.builtin", theme), Some(theme.purple));
+        assert_eq!(capture_color("function.builtin", theme), Some(theme.purple));
+        assert_eq!(capture_color("string.special", theme), Some(theme.warning));
+        assert_eq!(capture_color("escape", theme), Some(theme.warning));
+        assert_eq!(capture_color("number", theme), Some(theme.warning));
         assert_eq!(
             capture_color("comment.documentation", theme),
-            Some(theme.syntax_comment)
+            Some(theme.muted)
         );
-        assert_eq!(
-            capture_color("variable.parameter", theme),
-            Some(theme.syntax_variable)
-        );
-        assert_eq!(
-            capture_color("property", theme),
-            Some(theme.syntax_variable)
-        );
+        assert_eq!(capture_color("function.method", theme), None);
+        assert_eq!(capture_color("type", theme), None);
+        assert_eq!(capture_color("variable.parameter", theme), None);
         assert_eq!(capture_color("punctuation.bracket", theme), None);
         assert_eq!(capture_color("operator", theme), None);
     }

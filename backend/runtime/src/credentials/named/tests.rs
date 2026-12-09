@@ -9,7 +9,8 @@ impl Fixture {
     async fn new() -> Self {
         let root = std::env::temp_dir().join(format!("kanto-named-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let url = crate::storage::installed::local_sqlite_url(&root).unwrap();
+        let db = Database::connect(&url).await.unwrap();
         identity::migrate(&db).await.unwrap();
         crate::storage::db::queries::projects::migrate_workspaces(&db)
             .await
@@ -23,14 +24,18 @@ impl Fixture {
         crate::storage::db::migrations::projects::migrate(&db)
             .await
             .unwrap();
+        crate::storage::db::migrations::secret_lists::migrate(&db)
+            .await
+            .unwrap();
         named_secrets::migrate(&db).await.unwrap();
+        db.initialize_vault(false).await.unwrap();
+        crate::storage::db::queries::providers::create_provider_tables(&db)
+            .await
+            .unwrap();
         identity::create_initial_admin(&db, "owner", "owner", "hash", 1)
             .await
             .unwrap();
         let custody = CredentialCustody::open(&root, Default::default()).unwrap();
-        custody
-            .set_credential("provider.preserved", "provider-token-kept")
-            .unwrap();
         Self {
             root,
             secrets: NamedSecrets::new(db, custody),
@@ -42,8 +47,9 @@ impl Fixture {
             id: "named-id".into(),
             expected_revision: expected,
             definition: SecretDefinition {
+                owner: kanto_contracts::secrets::SecretOwner::You,
+                metadata: None,
                 name: "Service credential".into(),
-                project_id: None,
                 expires_at: None,
                 consumers: vec![consumer()],
             },
@@ -62,6 +68,457 @@ fn consumer() -> SecretConsumer {
         id: "hook-id".into(),
         slot: "SERVICE_TOKEN".into(),
     }
+}
+
+#[tokio::test]
+async fn ssh_import_keeps_values_off_the_wire_and_skips_duplicate_machine_names() {
+    let fixture = Fixture::new().await;
+    let ssh = fixture.root.join("test-ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let path = ssh.join("fixture-key");
+    let value = "-----BEGIN PRIVATE KEY-----\nSSH_IMPORT_FIXTURE_BODY\n-----END PRIVATE KEY-----\n";
+    std::fs::write(&path, value).unwrap();
+    let name = "TEST_SSH_KEY";
+    let selections = || {
+        vec![SshKeySelection {
+            path: path.canonicalize().unwrap().display().to_string(),
+            name: name.into(),
+        }]
+    };
+    assert!(!serde_json::to_string(&selections())
+        .unwrap()
+        .contains("SSH_IMPORT_FIXTURE_BODY"));
+    let result = fixture
+        .secrets
+        .import_from(&fixture.principal, ssh.clone(), selections(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        serde_json::json!({"imported":[name],"skipped":[]})
+    );
+    let result = fixture
+        .secrets
+        .import_from(&fixture.principal, ssh, selections(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        serde_json::json!({"imported":[],"skipped":[name]})
+    );
+    let page = fixture
+        .secrets
+        .list(&fixture.principal, None, None, 2)
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&page)
+        .unwrap()
+        .contains("SSH_IMPORT_FIXTURE_BODY"));
+    let mut tx = fixture.secrets.database.transaction().await.unwrap();
+    let records = queries::list_all(&mut tx, fixture.principal.user_id(), 2)
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        records[0].view.definition.metadata,
+        Some(SecretMetadata::Ssh)
+    );
+    assert_eq!(
+        queries::value(&mut tx, records[0].value_key.as_deref().unwrap())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(value)
+    );
+}
+
+#[tokio::test]
+async fn reached_project_secrets_and_namespaces_are_live_but_machine_secrets_need_ids() {
+    use crate::storage::db::queries::projects;
+    use kanto_contracts::bots::{BotProjects, NewBot, ProjectGrant, SecretGrant, UpdateBot};
+
+    let f = Fixture::new().await;
+    let db = &f.secrets.database;
+    crate::storage::db::migrations::canonical::migrate(db)
+        .await
+        .unwrap();
+    let mut tx = db.write_transaction().await.unwrap();
+    // Set up an owned, registered project in the same way as project admission.
+    let project =
+        projects::create_owned_project(&mut tx, "Space project", "/tmp/space-directory", "owner")
+            .await
+            .unwrap();
+    projects::upsert_workspace_in(
+        &mut tx,
+        "space-directory",
+        "owner",
+        "Here",
+        "/tmp/space-directory",
+        "1",
+        "2",
+    )
+    .await
+    .unwrap();
+    projects::bind_directory(&mut tx, "owner", project, "space-directory")
+        .await
+        .unwrap();
+    let space = queries::spaces::save(&mut tx, "owner", None, "Team".into(), "team")
+        .await
+        .unwrap();
+    queries::spaces::set_project_grants(&mut tx, "owner", project, std::slice::from_ref(&space.id))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let bot = crate::bots::create(
+        db,
+        &f.principal,
+        &NewBot {
+            name: "Helper".into(),
+            projects: BotProjects::chosen(vec![ProjectGrant::new("space-directory".into())]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let name = "SERVICE_TOKEN";
+    let names = [name.to_owned()];
+    // The grant predates all of these secrets; no bot or project resave is needed.
+    for (id, owner, value) in [
+        ("personal", SecretOwner::You, "personal-value"),
+        (
+            "in-space",
+            SecretOwner::Space {
+                id: space.id.clone(),
+            },
+            "team-value",
+        ),
+        (
+            "local-project",
+            SecretOwner::Project {
+                id: "space-directory".into(),
+            },
+            "project-value",
+        ),
+        (
+            "local-bot",
+            SecretOwner::Bot { id: bot.id.clone() },
+            "bot-value",
+        ),
+    ] {
+        let mut request = f.request(None, Some(value));
+        request.id = id.into();
+        request.definition.name = name.into();
+        request.definition.owner = owner;
+        request.definition.consumers = vec![SecretConsumer::shell()];
+        f.secrets.save(&f.principal, request, 1).await.unwrap();
+    }
+    let mut linked = f.request(None, Some("linked-value"));
+    linked.id = "linked".into();
+    linked.definition.name = "LINKED_TOKEN".into();
+    linked.definition.consumers = vec![SecretConsumer::shell()];
+    f.secrets.save(&f.principal, linked, 1).await.unwrap();
+    let mut tx = db.write_transaction().await.unwrap();
+    queries::set_project_grant(
+        &mut tx,
+        "owner",
+        &SetProjectSecretGrant {
+            reference: SecretRef {
+                id: "linked".into(),
+                revision: 1,
+            },
+            project: kanto_contracts::projects::SavedProjectIdentity {
+                project_id: project,
+                directory_id: "space-directory".into(),
+            },
+            granted: true,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let linked = f
+        .secrets
+        .command_environment_for(
+            "owner",
+            None,
+            Some(&bot.id),
+            &["LINKED_TOKEN".to_owned()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.values().next().unwrap().1, "linked-value");
+
+    let directory = Some("space-directory");
+    let value = |environment: SecretEnvironment| environment.values().next().unwrap().1.to_owned();
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment_for("owner", directory, Some(&bot.id), &names, Some(&[]))
+                .await
+                .unwrap()
+        ),
+        "bot-value"
+    );
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment("owner", directory, &names, Some(&[]))
+                .await
+                .unwrap()
+        ),
+        "project-value"
+    );
+    for id in ["local-bot", "local-project"] {
+        f.secrets
+            .revoke(
+                &f.principal,
+                &SecretRef {
+                    id: id.into(),
+                    revision: 1,
+                },
+                2,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment("owner", directory, &names, Some(&[]))
+                .await
+                .unwrap()
+        ),
+        "team-value"
+    );
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment("owner", None, &names, Some(&names))
+                .await
+                .unwrap()
+        ),
+        "personal-value"
+    );
+    assert_eq!(
+        f.secrets
+            .usable_names_for("owner", directory, Some(&bot.id), Some(&[]), 2)
+            .await
+            .unwrap(),
+        ["LINKED_TOKEN", name]
+    );
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment_for("owner", None, Some(&bot.id), &names, None)
+                .await
+                .unwrap()
+        ),
+        "team-value",
+        "reachable project namespaces are automatic, even outside a project chat"
+    );
+
+    let mut update = f.request(Some(1), Some("rotated-team-value"));
+    update.id = "in-space".into();
+    update.definition.name = name.into();
+    update.definition.owner = SecretOwner::Space {
+        id: space.id.clone(),
+    };
+    update.definition.consumers = vec![SecretConsumer::shell()];
+    f.secrets.save(&f.principal, update, 3).await.unwrap();
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment_for("owner", None, Some(&bot.id), &names, None)
+                .await
+                .unwrap()
+        ),
+        "rotated-team-value"
+    );
+
+    let mut tx = db.write_transaction().await.unwrap();
+    queries::spaces::delete(&mut tx, "owner", &space.id, 4)
+        .await
+        .unwrap();
+    assert!(queries::spaces::project_grants(&mut tx, "owner", directory)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(queries::spaces::list(&mut tx, "owner")
+        .await
+        .unwrap()
+        .is_empty());
+    let row = queries::record(&mut tx, "owner", "in-space", 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.deleted && row.value_key.is_none());
+    tx.commit().await.unwrap();
+    assert!(
+        f.secrets
+            .command_environment_for("owner", None, Some(&bot.id), &names, None)
+            .await
+            .is_err(),
+        "the ungranted machine secret stays hidden after namespace removal"
+    );
+    crate::bots::update(
+        db,
+        &f.principal,
+        &UpdateBot {
+            id: bot.id.clone(),
+            expected_revision: bot.revision,
+            draft: NewBot {
+                name: bot.name,
+                projects: bot.projects,
+                secrets: vec![SecretGrant {
+                    id: "personal".into(),
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        value(
+            f.secrets
+                .command_environment_for("owner", None, Some(&bot.id), &names, None)
+                .await
+                .unwrap()
+        ),
+        "personal-value"
+    );
+    let captured = projects::secret_names(db, project, "owner", "space-directory")
+        .await
+        .unwrap();
+    assert_eq!(captured, ["LINKED_TOKEN"]);
+    assert_eq!(
+        f.secrets
+            .usable_names("owner", directory, Some(&captured), 4)
+            .await
+            .unwrap(),
+        ["LINKED_TOKEN"]
+    );
+    assert!(f
+        .secrets
+        .usable_names("owner", directory, Some(&[]), 4)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn bot_owns_a_separate_shell_secret_and_deleting_bot_removes_only_its_value() {
+    let f = Fixture::new().await;
+    let db = &f.secrets.database;
+    crate::storage::db::migrations::canonical::migrate(db)
+        .await
+        .unwrap();
+    crate::storage::db::test_support::execute(
+        db,
+        "insert into bots(id,principal_id,name,icon,agent_id,created_at)
+         values('scout','owner','Scout','','default',1),('other','owner','Other','','default',1)",
+    )
+    .await
+    .unwrap();
+
+    let mut personal = f.request(None, Some("personal fixture"));
+    personal.definition.name = "SERVICE_TOKEN".into();
+    personal.definition.consumers = vec![SecretConsumer::shell()];
+    f.secrets.save(&f.principal, personal, 1).await.unwrap();
+
+    let mut own = f.request(None, Some("bot fixture"));
+    own.id = "bot-token".into();
+    own.definition.name = "SERVICE_TOKEN".into();
+    own.definition.owner = kanto_contracts::secrets::SecretOwner::Bot { id: "scout".into() };
+    own.definition.consumers = vec![SecretConsumer::shell()];
+    f.secrets.save(&f.principal, own, 2).await.unwrap();
+
+    let names = ["SERVICE_TOKEN".to_owned()];
+    assert!(
+        f.secrets
+            .command_environment_for("owner", None, Some("other"), &names, Some(&names))
+            .await
+            .is_err(),
+        "a frozen name is not a machine grant"
+    );
+    for (bot, value) in [(None, "personal fixture"), (Some("scout"), "bot fixture")] {
+        let env = f
+            .secrets
+            .command_environment_for("owner", None, bot, &names, Some(&names))
+            .await
+            .unwrap();
+        assert_eq!(env.values().next().unwrap().1, value);
+    }
+    assert_eq!(
+        f.secrets
+            .list(&f.principal, None, None, 2)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        f.secrets
+            .list_bot(&f.principal, "scout", None, 2)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        crate::storage::db::queries::bots::belongings(db, "owner", "scout")
+            .await
+            .unwrap()
+            .unwrap()
+            .secrets,
+        1
+    );
+    assert!(
+        crate::storage::db::queries::bots::delete(db, "owner", "scout", Default::default())
+            .await
+            .unwrap()
+    );
+    assert!(f
+        .secrets
+        .load(&f.principal, "bot-token", 3)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(f
+        .secrets
+        .load(&f.principal, "named-id", 3)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn secret_kind_survives_legacy_updates_without_exposing_values() {
+    let f = Fixture::new().await;
+    let mut request = f.request(None, Some("private password"));
+    let metadata = SecretMetadata::Account {
+        username: "release user".into(),
+        note: "Sign in to the release dashboard.".into(),
+    };
+    request.definition.metadata = Some(metadata.clone());
+    let saved = f.secrets.save(&f.principal, request, 1).await.unwrap();
+    let mut legacy = f.request(Some(saved.reference.revision), None);
+    legacy.definition.name = "Renamed credential".into();
+    f.secrets.save(&f.principal, legacy, 2).await.unwrap();
+    let latest = f
+        .secrets
+        .load(&f.principal, &saved.reference.id, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.definition.metadata, Some(metadata));
+    assert!(!serde_json::to_string(&latest)
+        .unwrap()
+        .contains("private password"));
 }
 
 #[tokio::test]
@@ -321,8 +778,9 @@ async fn exact_consumer_owner_and_revoked_references_deny_resolution() {
 #[tokio::test]
 async fn project_ownership_and_enabled_identity_are_current_not_captured() {
     let f = Fixture::new().await;
-    crate::storage::db::queries::projects::upsert_workspace(
-        &f.secrets.database,
+    let mut tx = f.secrets.database.write_transaction().await.unwrap();
+    crate::storage::db::queries::projects::upsert_workspace_in(
+        &mut tx,
         "directory",
         "owner",
         "Project",
@@ -332,8 +790,11 @@ async fn project_ownership_and_enabled_identity_are_current_not_captured() {
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     let mut request = f.request(None, Some("value"));
-    request.definition.project_id = Some("directory".into());
+    request.definition.owner = kanto_contracts::secrets::SecretOwner::Project {
+        id: "directory".into(),
+    };
     let view = f.secrets.save(&f.principal, request, 1).await.unwrap();
     assert_eq!(
         f.secrets
@@ -421,34 +882,6 @@ async fn environment_injects_only_exact_bound_slots_and_rejects_loader_control()
         .is_err());
 }
 #[tokio::test]
-async fn orphan_custody_write_is_reconciled_never_replayed_and_active_value_survives() {
-    let f = Fixture::new().await;
-    let view = f
-        .secrets
-        .save(&f.principal, f.request(None, Some("active")), 1)
-        .await
-        .unwrap();
-    let mut tx = f.secrets.database.write_transaction().await.unwrap();
-    queries::stage_value(&mut tx, "owner", "named-id", "named.crashed", 2)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    f.secrets
-        .custody
-        .set_credential("named.crashed", "never-published")
-        .unwrap();
-    assert_eq!(f.secrets.reconcile().await.unwrap(), 1);
-    assert_eq!(f.secrets.custody.credential("named.crashed").unwrap(), None);
-    assert_eq!(
-        f.secrets
-            .resolve_for_consumer("owner", None, &view.reference, &consumer(), 3)
-            .await
-            .unwrap()
-            .expose(),
-        "active"
-    );
-}
-#[tokio::test]
 async fn queued_resolution_checks_expiration_after_the_custody_wait() {
     let f = Fixture::new().await;
     let now = crate::storage::unix_timestamp().unwrap() as i64;
@@ -531,6 +964,12 @@ async fn missing_custody_value_is_unavailable_not_fake_configured() {
     let key = record.value_key.unwrap();
     tx.rollback().await.unwrap();
     f.secrets.custody.delete_credential(&key).unwrap();
+    let edited = f
+        .secrets
+        .save(&f.principal, f.request(Some(1), None), 3)
+        .await
+        .unwrap();
+    assert_eq!(edited.state, SecretState::Unavailable);
     assert_eq!(
         f.secrets
             .list(&f.principal, None, None, 2)
@@ -667,7 +1106,7 @@ fn json_redaction_masks_decoded_keys_and_values_with_quotes_and_newlines() {
     let secret = "private\"\nvalue";
     let environment = SecretEnvironment(vec![("TOKEN".into(), ResolvedSecret(secret.into()))]);
     let mut value = serde_json::json!({"properties":{secret:{"description":secret}}});
-    environment.redact_json(&mut value);
+    environment.redact_json(&mut value).unwrap();
     assert_eq!(
         value,
         serde_json::json!({"properties":{"[REDACTED]":{"description":"[REDACTED]"}}})
@@ -729,8 +1168,11 @@ mod hook_bindings {
         // Expiry is checked against the wall clock, so it must lie in the future.
         let expires = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap() + 3600;
         let definition = SecretDefinition {
+            owner: kanto_contracts::secrets::SecretOwner::Project {
+                id: "directory".into(),
+            },
+            metadata: None,
             name: "fixture-reference".into(),
-            project_id: Some("directory".into()),
             consumers: vec![SecretConsumer {
                 kind: SecretConsumerKind::HookEnvironment,
                 id: "hook".into(),
@@ -816,10 +1258,13 @@ async fn save_named(f: &Fixture, id: &str, name: &str, value: &str, project: Opt
                 id: id.into(),
                 expected_revision: None,
                 definition: SecretDefinition {
+                    owner: project.map_or(kanto_contracts::secrets::SecretOwner::You, |id| {
+                        kanto_contracts::secrets::SecretOwner::Project { id: id.to_owned() }
+                    }),
+                    metadata: None,
                     name: name.into(),
-                    project_id: project.map(str::to_owned),
                     expires_at: None,
-                    consumers: vec![consumer()],
+                    consumers: vec![SecretConsumer::shell()],
                 },
                 replacement: Some(SecretInput::new(value.into())),
             },
@@ -837,16 +1282,82 @@ fn resolved_count(page: &SecretAuditPage) -> usize {
 }
 
 #[tokio::test]
+async fn unconfined_bot_still_needs_a_machine_secret_grant() {
+    use kanto_contracts::bots::{NewBot, SecretGrant};
+
+    let f = Fixture::new().await;
+    let db = &f.secrets.database;
+    crate::storage::db::migrations::canonical::migrate(db)
+        .await
+        .unwrap();
+    let name = "MACHINE_TOKEN".to_owned();
+    save_named(&f, "machine", &name, "test-machine-value", None).await;
+    let names = [name];
+    let denied = crate::bots::create(
+        db,
+        &f.principal,
+        &NewBot {
+            name: "Denied".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let granted = crate::bots::create(
+        db,
+        &f.principal,
+        &NewBot {
+            name: "Granted".into(),
+            secrets: vec![SecretGrant {
+                id: "machine".into(),
+            }],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(f
+        .secrets
+        .command_environment_for("owner", None, Some(&denied.id), &names, None)
+        .await
+        .is_err());
+    assert!(
+        f.secrets
+            .command_environment_for("owner", None, Some(&denied.id), &names, Some(&names))
+            .await
+            .is_err(),
+        "a frozen name is not a live grant"
+    );
+    let selected = f
+        .secrets
+        .command_environment_for("owner", None, Some(&granted.id), &names, None)
+        .await
+        .unwrap();
+    assert_eq!(selected.names().collect::<Vec<_>>(), ["MACHINE_TOKEN"]);
+}
+
+#[tokio::test]
 async fn shell_secrets_inject_only_listed_names_and_audit_each_use() {
     let f = Fixture::new().await;
-    save_named(
-        &f,
-        "github-id",
-        "GITHUB_TOKEN",
-        "ghp_example_token_value",
-        None,
-    )
-    .await;
+    f.secrets
+        .save(
+            &f.principal,
+            SaveSecretRequest {
+                id: "github-id".into(),
+                expected_revision: None,
+                definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
+                    name: "GITHUB_TOKEN".into(),
+                    expires_at: None,
+                    consumers: vec![SecretConsumer::shell()],
+                },
+                replacement: Some(SecretInput::new("fixture-value".into())),
+            },
+            10,
+        )
+        .await
+        .unwrap();
     save_named(&f, "npm-id", "NPM_TOKEN", "npm_example_token_value", None).await;
     let allowed = vec!["GITHUB_TOKEN".to_owned()];
     let env = f
@@ -884,9 +1395,34 @@ async fn shell_secrets_inject_only_listed_names_and_audit_each_use() {
 }
 
 #[tokio::test]
-async fn unrestricted_shell_runs_may_use_any_saved_secret() {
+async fn unrestricted_shell_runs_still_need_the_shell_grant() {
     let f = Fixture::new().await;
-    save_named(&f, "npm-id", "NPM_TOKEN", "npm_example_token_value", None).await;
+    let mut request = f.request(None, Some("npm_example_token_value"));
+    request.definition.name = "NPM_TOKEN".into();
+    let view = f.secrets.save(&f.principal, request, 1).await.unwrap();
+    let names = ["NPM_TOKEN".to_owned()];
+    assert!(f
+        .secrets
+        .command_environment("owner", None, &names, None)
+        .await
+        .is_err());
+    assert!(f
+        .secrets
+        .usable_names("owner", None, None, 1)
+        .await
+        .unwrap()
+        .is_empty());
+    let audit = f
+        .secrets
+        .audit(&f.principal, "named-id", None)
+        .await
+        .unwrap();
+    assert_eq!(resolved_count(&audit), 0);
+
+    let mut request = f.request(Some(view.reference.revision), None);
+    request.definition = view.definition;
+    request.definition.consumers.push(SecretConsumer::shell());
+    f.secrets.save(&f.principal, request, 2).await.unwrap();
     let env = f
         .secrets
         .command_environment("owner", None, &["NPM_TOKEN".to_owned()], None)
@@ -898,8 +1434,9 @@ async fn unrestricted_shell_runs_may_use_any_saved_secret() {
 #[tokio::test]
 async fn project_scoped_secrets_are_usable_only_in_their_project() {
     let f = Fixture::new().await;
-    crate::storage::db::queries::projects::upsert_workspace(
-        &f.secrets.database,
+    let mut tx = f.secrets.database.write_transaction().await.unwrap();
+    crate::storage::db::queries::projects::upsert_workspace_in(
+        &mut tx,
         "dir-a",
         "owner",
         "A",
@@ -909,6 +1446,7 @@ async fn project_scoped_secrets_are_usable_only_in_their_project() {
     )
     .await
     .unwrap();
+    tx.commit().await.unwrap();
     save_named(
         &f,
         "deploy-id",
@@ -932,6 +1470,64 @@ async fn project_scoped_secrets_are_usable_only_in_their_project() {
         outside.to_string(),
         "There's no saved secret named DEPLOY_KEY. Add it in Secrets."
     );
+    let names = ["DEPLOY_KEY".to_owned()];
+    save_named(&f, "global-id", "DEPLOY_KEY", "global_example_value", None).await;
+    assert_eq!(
+        f.secrets
+            .usable_names("owner", Some("dir-a"), None, 20)
+            .await
+            .unwrap(),
+        names
+    );
+    let env = f
+        .secrets
+        .command_environment("owner", Some("dir-a"), &names, None)
+        .await
+        .unwrap();
+    assert_eq!(env.values().next().unwrap().1, "deploy_example_value");
+    // Duplicates within the same namespace are still refused.
+    save_named(
+        &f,
+        "duplicate",
+        "DEPLOY_KEY",
+        "duplicate-value",
+        Some("dir-a"),
+    )
+    .await;
+    assert!(f
+        .secrets
+        .usable_names("owner", Some("dir-a"), None, 20)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .secrets
+        .command_environment("owner", Some("dir-a"), &names, None)
+        .await
+        .is_err());
+    f.secrets
+        .revoke(
+            &f.principal,
+            &SecretRef {
+                id: "duplicate".into(),
+                revision: 1,
+            },
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.secrets
+            .usable_names("owner", Some("dir-a"), None, 20)
+            .await
+            .unwrap(),
+        names
+    );
+    assert!(f
+        .secrets
+        .command_environment("owner", Some("dir-a"), &names, None)
+        .await
+        .is_ok());
 }
 
 #[tokio::test]
@@ -946,14 +1542,10 @@ async fn redaction_and_listing_read_values_without_writing_audit_rows() {
     )
     .await;
     save_named(&f, "pin-id", "PIN_CODE", "1234", None).await;
-    let values = f
-        .secrets
-        .redaction_environment("owner", None, None, 20)
-        .await
-        .unwrap();
+    let values = Scrubber::load(&f.secrets.database).await.unwrap();
     assert_eq!(
         values.redact_named_output("token ghp_example_token_value and pin 1234"),
-        "token [secret GITHUB_TOKEN] and pin 1234"
+        "token [secret GITHUB_TOKEN] and pin [secret PIN_CODE]"
     );
     let allowed = vec!["GITHUB_TOKEN".to_owned()];
     let names = f
@@ -994,11 +1586,13 @@ fn tool_results_redact_text_file_diffs_and_the_stored_row() {
     use kanto_contracts::tools::ProjectToolResult;
     let values = SecretEnvironment::for_tests(&[
         ("GITHUB_TOKEN", "ghp_example_token_value"),
+        ("FIELD_NAME", "project_details"),
+        ("VARIANT_TAG", "file_edits"),
         ("PIN_CODE", "1234"),
     ]);
     let result = ProjectToolResult {
         ok: true,
-        output: "stdout: ghp_example_token_value pin 1234".into(),
+        output: "file_edits: ghp_example_token_value pin 1234".into(),
         sources: None,
         project_details: Some(ProjectToolDetails::FileEdits {
             files: vec![FileChange {
@@ -1010,10 +1604,19 @@ fn tool_results_redact_text_file_diffs_and_the_stored_row() {
             omitted_files: 0,
         }),
     };
-    let redacted = redact_result(&values, result);
-    assert_eq!(redacted.output, "stdout: [secret GITHUB_TOKEN] pin 1234");
+    let redacted = redact_result(&values.scrubber(), result);
+    assert!(redacted.ok);
+    assert!(matches!(
+        redacted.project_details.as_ref(),
+        Some(ProjectToolDetails::FileEdits { .. })
+    ));
+    assert_eq!(
+        redacted.output,
+        "[secret VARIANT_TAG]: [secret GITHUB_TOKEN] pin [secret PIN_CODE]"
+    );
     let stored = serde_json::to_string(&redacted).unwrap();
     assert!(!stored.contains("ghp_example_token_value"));
+    assert!(!stored.contains("1234"));
     assert!(stored.contains("token=[secret GITHUB_TOKEN]"));
 }
 
@@ -1028,10 +1631,11 @@ async fn a_secret_that_expires_while_queued_is_refused_at_resolution() {
                 id: "short-id".into(),
                 expected_revision: None,
                 definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
                     name: "SHORT_TOKEN".into(),
-                    project_id: None,
-                    expires_at: Some(now + 1),
-                    consumers: vec![consumer()],
+                    expires_at: Some(now + 2),
+                    consumers: vec![SecretConsumer::shell()],
                 },
                 replacement: Some(SecretInput::new("short_example_value".into())),
             },
@@ -1039,15 +1643,100 @@ async fn a_secret_that_expires_while_queued_is_refused_at_resolution() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
-    let refused = f
-        .secrets
-        .command_environment("owner", None, &["SHORT_TOKEN".to_owned()], None)
-        .await
-        .err()
-        .unwrap();
+    let held = f.secrets.custody.operations().lock().await;
+    let names = ["SHORT_TOKEN".to_owned()];
+    let resolution = f.secrets.command_environment("owner", None, &names, None);
+    tokio::pin!(resolution);
+    assert!(futures_util::poll!(&mut resolution).is_pending());
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    drop(held);
+    let refused = resolution.await.unwrap_err();
     assert_eq!(
         refused.to_string(),
         "The saved secret SHORT_TOKEN can't be used right now. Check it in Secrets."
     );
+}
+
+#[tokio::test]
+async fn draft_secret_is_hidden_until_its_bot_is_saved_or_the_secret_is_deleted() {
+    use kanto_contracts::bots::NewBot;
+    let f = Fixture::new().await;
+    let db = &f.secrets.database;
+    crate::storage::db::migrations::canonical::migrate(db)
+        .await
+        .unwrap();
+    let draft_id = format!("bot_{}", uuid::Uuid::new_v4().simple());
+    let name = "DRAFT_TOKEN".to_string();
+    let mut request = f.request(None, Some("draft secret value"));
+    request.definition.owner = kanto_contracts::secrets::SecretOwner::Bot {
+        id: draft_id.clone(),
+    };
+    request.definition.name = name.clone();
+    request.definition.consumers = vec![SecretConsumer::shell()];
+    let saved = f.secrets.save(&f.principal, request, 1).await.unwrap();
+    assert_eq!(
+        f.secrets
+            .list_bot(&f.principal, &draft_id, None, 1)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    let names = [name];
+    assert!(f
+        .secrets
+        .command_environment_for("owner", None, Some(&draft_id), &names, Some(&names))
+        .await
+        .is_err());
+    assert!(f
+        .secrets
+        .command_environment_for("owner", None, None, &names, Some(&names))
+        .await
+        .is_err());
+
+    let bot = crate::bots::create(
+        db,
+        &f.principal,
+        &NewBot {
+            id: Some(draft_id.clone()),
+            name: "Draft".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bot.id, draft_id);
+    assert!(bot.agent_id.is_empty());
+    assert_eq!(
+        f.secrets
+            .command_environment_for("owner", None, Some(&bot.id), &names, Some(&names))
+            .await
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .1,
+        "draft secret value"
+    );
+
+    let dropped_id = format!("bot_{}", uuid::Uuid::new_v4().simple());
+    let mut discarded = f.request(None, Some("discarded value"));
+    discarded.id = "discarded-secret".into();
+    discarded.definition = saved.definition;
+    discarded.definition.owner = kanto_contracts::secrets::SecretOwner::Bot {
+        id: dropped_id.clone(),
+    };
+    let discarded = f.secrets.save(&f.principal, discarded, 2).await.unwrap();
+    f.secrets
+        .delete(&f.principal, &discarded.reference, 3)
+        .await
+        .unwrap();
+    assert!(f
+        .secrets
+        .list_bot(&f.principal, &dropped_id, None, 3)
+        .await
+        .unwrap()
+        .items
+        .is_empty());
 }

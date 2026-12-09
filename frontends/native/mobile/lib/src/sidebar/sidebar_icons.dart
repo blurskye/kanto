@@ -23,19 +23,21 @@ enum SidebarGlyph {
   ),
   x('<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'),
   back('<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>'),
-  laptop(
+  machine(
     '<path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/>'
     '<path d="M20.054 15.987H3.946"/>',
   ),
-  monitor(
-    '<rect width="20" height="14" x="2" y="3" rx="2"/>'
-    '<line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/>',
-  ),
   updown('<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>'),
+  right('<path d="m9 18 6-6-6-6"/>'),
+  chevron('<path d="m6 9 6 6 6-6"/>'),
+  error(
+    '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
+  ),
   dashboard(
     '<rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/>'
     '<rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/>',
   ),
+  usage('<path d="M5 21v-6"/><path d="M12 21V3"/><path d="M19 21V9"/>'),
   trash(
     '<path d="M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7M14 10v7"/>',
   );

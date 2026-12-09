@@ -33,12 +33,6 @@ impl<T: Transport> EditorConnection for ServiceConnection<T> {
         Ok(file)
     }
     async fn save_file(&self, request: SaveFile) -> Result<SaveOutcome, ClientError> {
-        if !request.target.valid()
-            || !request.expected_revision.valid()
-            || request.content.len() > MAX_FILE_BYTES
-        {
-            return Err(ClientError::InvalidRequest);
-        }
         let result: SaveOutcome = self
             .json(
                 "/api/projects/editor/save",

@@ -17,10 +17,15 @@ pub(crate) async fn watch(machine_id: String, sink: StreamSink<MachineUpdate>) {
     let watched_machine = machine_id.clone();
     let mut events = subscribe(
         move || {
-            // A machine that is no longer paired will not come back on a retry.
-            machines_client::saved_connection(&machine_id).map_err(|error| ClientError::Refused {
-                status: 404,
-                message: describe(error),
+            machines_client::saved_connection(&machine_id).map_err(|error| {
+                if error.is::<machines_client::MachineNotPaired>() {
+                    ClientError::Refused {
+                        status: 404,
+                        message: describe(error),
+                    }
+                } else {
+                    ClientError::Offline
+                }
             })
         },
         tokio_sleeper(),
@@ -51,7 +56,7 @@ fn map(machine_id: &str, update: Update) -> Option<MachineUpdate> {
             status: status.as_str().to_owned(),
             step,
         },
-        Update::Event(AppEvent::RunSettled { run_id }) => MachineUpdate::RunSettled { run_id },
+        Update::Event(AppEvent::RunSettled { run_id, .. }) => MachineUpdate::RunSettled { run_id },
         // The client never hands a heartbeat on; it only proves the link is alive.
         Update::Event(AppEvent::Heartbeat) => return None,
         Update::Event(AppEvent::WorkersChanged { chat_id }) => {

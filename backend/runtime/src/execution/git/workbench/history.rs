@@ -9,12 +9,24 @@ const SKIP_LIMIT: u32 = 100_000;
 // runner's 256 KiB stdout limit. Individual objects retain the 128 KiB bound.
 const BATCH_LIMIT: usize = 160 * 1024;
 const BATCH_HEADER_LIMIT: usize = 128;
-const HISTORY_METADATA: [&str; 4] = [
-    ".git/HEAD",
-    ".git/config",
-    ".git/packed-refs",
-    ".git/shallow",
-];
+const HISTORY_METADATA: [&str; 4] = ["HEAD", "config", "packed-refs", "shallow"];
+
+#[derive(Debug)]
+pub enum HistoryError {
+    PageTooLarge,
+    StaleCursor,
+}
+
+impl std::fmt::Display for HistoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PageTooLarge => "Exact Git graph page exceeds its response bound; request a smaller page. No clipped result returned.",
+            Self::StaleCursor => "Git refs/HEAD/history metadata changed; discard the old graph cursor and refresh. No mixed-revision page returned.",
+        })
+    }
+}
+
+impl std::error::Error for HistoryError {}
 
 struct HistoryObservation {
     guard: GitHistoryGuard,
@@ -29,25 +41,36 @@ where
     A: Fn() -> F + Send + Sync + 'static,
     F: Future<Output = Result<()>> + Send,
 {
-    pub(super) async fn history(
+    async fn history(
         &self,
         skip: u32,
         limit: u16,
         head: Option<&str>,
-    ) -> Result<(Vec<GitCommit>, Option<u32>)> {
+    ) -> Result<(Vec<GitCommit>, bool)> {
         let args = revision_page_args(skip, limit, head)?;
-        let shallow = self.raw_metadata(".git/shallow")?;
+        let shallow = self.metadata_bytes("shallow")?;
         let output = self.git(&args).await?;
         let ids = parse_revision_page(&output, usize::from(limit) + 1)?;
         let commits = self
             .commits(&ids[..ids.len().min(usize::from(limit))])
             .await?;
         ensure!(
-            self.raw_metadata(".git/shallow")? == shallow,
+            self.metadata_bytes("shallow")? == shallow,
             "Shallow history changed while inspecting; no mixed traversal returned."
         );
-        let next_skip = continuation(skip, limit, ids.len() > usize::from(limit))?;
-        Ok((commits, next_skip))
+        let more = commits.len() < ids.len();
+        Ok((commits, more))
+    }
+
+    pub(super) async fn guarded_refs(&self) -> Result<GitRefs> {
+        let before = self.history_observation().await?;
+        let after = self.history_observation().await?;
+        require_history_guard(&before.guard, &after.guard)?;
+        Ok(GitRefs {
+            scope: self.scope.clone(),
+            head_ref: before.head_ref,
+            refs: before.refs,
+        })
     }
 
     pub(super) async fn graph(
@@ -70,25 +93,58 @@ where
         skip: u32,
         limit: u16,
     ) -> Result<GitHistoryPage> {
-        let (commits, next_skip) = self.history(skip, limit, before.head.as_deref()).await?;
+        let (commits, more) = self.history(skip, limit, before.head.as_deref()).await?;
         let after = self.history_observation().await?;
         require_history_guard(&before.guard, &after.guard)?;
-        let next_cursor = next_skip.map(|skip| GitHistoryCursor {
-            guard: before.guard.clone(),
-            skip,
-        });
-        let page = GitHistoryPage {
+        let mut page = GitHistoryPage {
             scope: self.scope.clone(),
             guard: before.guard,
             head: before.head,
             head_ref: before.head_ref,
             refs: before.refs,
             shallow: before.shallow,
-            commits,
-            next_cursor,
+            commits: Vec::new(),
+            next_cursor: None,
         };
-        ensure!(serde_json::to_vec(&GitQueryResult::Graph(page.clone()))?.len() <= EVIDENCE_LIMIT,
-            "Exact Git graph page exceeds its response bound; request a smaller page. No clipped result returned.");
+        // Grow the empty JSON page by whole entries and replace its null cursor
+        // only when this prefix leaves commits for the next page.
+        let mut bytes = serde_json::to_vec(&GitQueryResult::Graph(page.clone()))?.len();
+        if bytes > EVIDENCE_LIMIT {
+            return Err(HistoryError::PageTooLarge.into());
+        }
+        let mut keep = 0;
+        for (index, commit) in commits.iter().enumerate() {
+            bytes += serde_json::to_vec(commit)?.len() + if index == 0 { 0 } else { 1 };
+            if bytes > EVIDENCE_LIMIT {
+                break;
+            }
+            let count = index + 1;
+            let cursor_bytes = if more || count < commits.len() {
+                serde_json::to_vec(&GitHistoryCursor {
+                    guard: page.guard.clone(),
+                    skip: skip + u32::try_from(count)?,
+                })?
+                .len()
+                    - "null".len()
+            } else {
+                0
+            };
+            if bytes + cursor_bytes <= EVIDENCE_LIMIT {
+                keep = count;
+            }
+        }
+        if !commits.is_empty() && keep == 0 {
+            return Err(HistoryError::PageTooLarge.into());
+        }
+        let keep_count = u32::try_from(keep)?;
+        page.next_cursor =
+            continuation(skip, keep_count, more || keep < commits.len())?.map(|skip| {
+                GitHistoryCursor {
+                    guard: page.guard.clone(),
+                    skip,
+                }
+            });
+        page.commits = commits.into_iter().take(keep).collect();
         Ok(page)
     }
 
@@ -98,16 +154,9 @@ where
         let context_guard = self.context_guard_bytes()?;
         let captured = HISTORY_METADATA
             .iter()
-            .map(|path| self.raw_metadata(path))
+            .map(|path| self.metadata_bytes(path))
             .collect::<Result<Vec<_>>>()?;
-        let refs = parse_refs(
-            &self
-                .fixed(&[
-                    "for-each-ref",
-                    "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(upstream)",
-                ])
-                .await?,
-        )?;
+        let refs = self.refs().await?;
         let head_text =
             std::str::from_utf8(captured[0].as_deref().context("Git HEAD is unavailable")?)?;
         let (head_ref, head) = resolve_history_head(head_text, &refs, captured[2].as_deref())?;
@@ -122,7 +171,7 @@ where
         let shallow = parse_shallow(captured[3].as_deref())?;
         for (path, bytes) in HISTORY_METADATA.iter().zip(&captured) {
             ensure!(
-                self.raw_metadata(path)? == *bytes,
+                self.metadata_bytes(path)? == *bytes,
                 "Git history metadata changed during observation."
             );
         }
@@ -164,7 +213,7 @@ where
     }
 
     pub(super) async fn commits(&self, ids: &[String]) -> Result<Vec<GitCommit>> {
-        let input = batch_input(ids)?;
+        let mut input = batch_input(ids)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -176,6 +225,8 @@ where
             self.invocation(&["cat-file".into(), "--batch-check".into()])?
         ))?;
         let sizes = parse_batch_check(&self.command(check).await?, ids)?;
+        let ids = &ids[..sizes.len()];
+        input.truncate(ids.iter().map(|id| id.len() + 1).sum());
         let base64 = crate::execution::command::system_tool("base64")?;
         let command = self.pipeline(format!(
             "printf '%s' {} | {} | {}",
@@ -193,8 +244,8 @@ where
     }
 }
 
-fn continuation(skip: u32, limit: u16, more: bool) -> Result<Option<u32>> {
-    let next = more.then_some(skip + u32::from(limit));
+fn continuation(skip: u32, count: u32, more: bool) -> Result<Option<u32>> {
+    let next = more.then_some(skip + count);
     ensure!(next.is_none_or(|skip| skip <= SKIP_LIMIT), "History continuation exceeds the bounded traversal offset; no false end-of-history returned.");
     Ok(next)
 }
@@ -300,15 +351,10 @@ fn batch_header(header: &[u8], expected: &str) -> Result<usize> {
         "Invalid Git batch byte size."
     );
     let size: usize = fields[2].parse().context("Git batch byte size overflow")?;
-    ensure!(
-        size <= FILE_LIMIT,
-        "Commit object exceeds the 128 KiB exact inspection bound."
-    );
     Ok(size)
 }
 
 fn parse_batch_check(output: &str, ids: &[String]) -> Result<Vec<usize>> {
-    batch_input(ids)?;
     ensure!(
         output.is_empty() || output.ends_with('\n'),
         "Incomplete Git batch-check output."
@@ -319,21 +365,19 @@ fn parse_batch_check(output: &str, ids: &[String]) -> Result<Vec<usize>> {
         "Git batch-check record count differs from the request."
     );
     let mut total = 0usize;
-    headers
-        .iter()
-        .zip(ids)
-        .map(|(header, id)| {
-            let size = batch_header(header.as_bytes(), id)?;
-            total = total
-                .checked_add(header.len() + 1 + size + 1)
-                .context("Commit batch size overflow")?;
-            ensure!(
-                total <= BATCH_LIMIT,
-                "Commit batch exceeds its exact byte bound; request a smaller history page."
-            );
-            Ok(size)
-        })
-        .collect()
+    let mut sizes = Vec::new();
+    for (header, id) in headers.into_iter().zip(ids) {
+        let size = batch_header(header.as_bytes(), id)?;
+        if size > FILE_LIMIT || total + header.len() + 2 + size > BATCH_LIMIT {
+            if sizes.is_empty() {
+                return Err(HistoryError::PageTooLarge.into());
+            }
+            break;
+        }
+        total += header.len() + 2 + size;
+        sizes.push(size);
+    }
+    Ok(sizes)
 }
 
 fn decode_batch(encoded: &str) -> Result<Vec<u8>> {
@@ -356,7 +400,6 @@ fn decode_batch(encoded: &str) -> Result<Vec<u8>> {
 }
 
 fn parse_batch(bytes: &[u8], ids: &[String], sizes: &[usize]) -> Result<Vec<GitCommit>> {
-    batch_input(ids)?;
     ensure!(
         bytes.len() <= BATCH_LIMIT && sizes.len() == ids.len(),
         "Git batch evidence is out of bounds."
@@ -372,7 +415,7 @@ fn parse_batch(bytes: &[u8], ids: &[String], sizes: &[usize]) -> Result<Vec<GitC
             .context("Incomplete/oversized Git batch header")?;
         let size = batch_header(&rest[..header_size], id)?;
         ensure!(
-            size == *checked_size,
+            size == *checked_size && size <= FILE_LIMIT,
             "Git batch object size changed after preflight."
         );
         cursor += header_size + 1;
@@ -489,7 +532,9 @@ pub(super) fn parse_shallow(bytes: Option<&[u8]>) -> Result<Vec<String>> {
 }
 
 fn require_history_guard(expected: &GitHistoryGuard, current: &GitHistoryGuard) -> Result<()> {
-    ensure!(expected == current, "Git refs/HEAD/history metadata changed; discard the old graph cursor and refresh. No mixed-revision page returned.");
+    if expected != current {
+        return Err(HistoryError::StaleCursor.into());
+    }
     Ok(())
 }
 

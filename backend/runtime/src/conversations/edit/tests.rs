@@ -4,7 +4,6 @@ use crate::storage::{db::queries::conversations, installed::DurableStore};
 #[tokio::test]
 async fn ended_calls_and_voice_turns_do_not_block_deletion_but_active_calls_do() {
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.migrate().await.unwrap();
     let db = &store.database;
     crate::storage::db::test_support::seed_user(db, "owner").await;
     let owner = Principal::verified("owner".into(), "admin".into());
@@ -37,6 +36,13 @@ async fn ended_calls_and_voice_turns_do_not_block_deletion_but_active_calls_do()
             .await
             .unwrap();
             sqlx::query("insert into conversation_voice_turns(call_id,turn,sha256,duration_ms,run_id,steering,message_id) values($1,1,'hash',100,$2,0,$3)").bind(&call).bind(run).bind(message).execute(pool).await.unwrap();
+            sqlx::query(
+                "insert into messages(chat_id,role,content) values($1,'runtime_metrics','{}')",
+            )
+            .bind(chat)
+            .execute(pool)
+            .await
+            .unwrap();
             message
         } else {
             0
@@ -61,6 +67,14 @@ async fn ended_calls_and_voice_turns_do_not_block_deletion_but_active_calls_do()
                 .await
                 .unwrap();
         assert!(refusal.contains("deleted"));
+        let remaining: (i64, i64) = sqlx::query_as(
+            "select (select count(*) from conversation_calls where id=$1), (select count(*) from conversation_voice_turns where call_id=$1)",
+        )
+        .bind(&call)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(remaining, (0, 0));
         assert_eq!(conversations::list_chats(db).await.unwrap().len(), 1);
     }
     assert_eq!(
@@ -71,16 +85,12 @@ async fn ended_calls_and_voice_turns_do_not_block_deletion_but_active_calls_do()
 
 #[tokio::test]
 async fn deleting_finished_worker_chats_removes_applied_and_pending_steering_only() {
-    let data_dir =
-        std::env::temp_dir().join(format!("kanto-session-deletion-{}", uuid::Uuid::new_v4()));
+    let data_dir = crate::storage::db::test_support::TestDirectory::new();
     let store = DurableStore::connect_at("sqlite::memory:", &data_dir)
         .await
         .unwrap();
     let db = &store.database;
     let pool = db.sqlite_pool().unwrap();
-    crate::storage::db::migrations::runs::migrate_agent_runs(db)
-        .await
-        .unwrap();
     crate::storage::db::test_support::seed_user(db, "owner").await;
     let owner = Principal::verified("owner".into(), "admin".into());
     let parent = conversations::create_chat(db, "Parent").await.unwrap();
@@ -176,71 +186,14 @@ async fn deleting_finished_worker_chats_removes_applied_and_pending_steering_onl
         .join("provider-session-data")
         .join(uuid::Uuid::new_v4().to_string());
     tokio::fs::create_dir_all(&orphan).await.unwrap();
+    let foreign = data_dir
+        .join("provider-session-data")
+        .join("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA");
+    tokio::fs::create_dir_all(&foreign).await.unwrap();
     crate::providers::session::remove_orphan_data(db, &data_dir)
         .await
         .unwrap();
     assert!(!orphan.exists());
+    assert!(foreign.is_dir());
     assert!(sessions[2].exists());
-    tokio::fs::remove_dir_all(data_dir).await.unwrap();
-}
-
-#[tokio::test]
-async fn deletion_refuses_active_calls_and_removes_ended_calls_and_turns() {
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    let db = &store.database;
-    crate::storage::db::test_support::seed_user(db, "owner").await;
-    let owner = Principal::verified("owner".into(), "admin".into());
-    for with_turn in [false, true] {
-        let chat = conversations::create_chat(db, "Call").await.unwrap();
-        let call = format!("call-{chat}");
-        sqlx::query("insert into conversation_calls(id,chat_id,principal_id,view_json,intent_json,intent_hash,origin_hash,state,ends_at) values($1,$2,'owner','{}','{}','hash','origin','active',100)")
-            .bind(&call).bind(chat).execute(db.sqlite_pool().unwrap()).await.unwrap();
-        let mut request = ChatEdit {
-            chat_id: chat,
-            expected_title: "Call".into(),
-            expected_project_id: None,
-            action: ChatAction::Delete { last_message_id: 0 },
-        };
-        assert!(!apply(&store, &owner, &request).await.unwrap());
-        if with_turn {
-            let run = format!("run-{chat}");
-            crate::storage::db::queries::runs::submissions::fixture::insert_agent_run_with_parent(
-                db, &run, chat, "{}", None, &run, 0,
-            )
-            .await
-            .unwrap();
-            sqlx::query(
-                "update agent_runs set lifecycle_status='completed',status='completed' where id=$1",
-            )
-            .bind(&run)
-            .execute(db.sqlite_pool().unwrap())
-            .await
-            .unwrap();
-            let message: i64 = sqlx::query_scalar(
-                "insert into messages(chat_id,role,content) values($1,'user','voice') returning id",
-            )
-            .bind(chat)
-            .fetch_one(db.sqlite_pool().unwrap())
-            .await
-            .unwrap();
-            sqlx::query("insert into conversation_voice_turns(call_id,turn,sha256,duration_ms,run_id,steering,message_id) values($1,1,'hash',100,$2,0,$3)")
-                .bind(&call).bind(&run).bind(message).execute(db.sqlite_pool().unwrap()).await.unwrap();
-            request.action = ChatAction::Delete {
-                last_message_id: message,
-            };
-        }
-        sqlx::query("update conversation_calls set state='ended' where id=$1")
-            .bind(&call)
-            .execute(db.sqlite_pool().unwrap())
-            .await
-            .unwrap();
-        assert!(apply(&store, &owner, &request).await.unwrap());
-        let remaining: i64 =
-            sqlx::query_scalar("select count(*) from conversation_calls where id=$1")
-                .bind(&call)
-                .fetch_one(db.sqlite_pool().unwrap())
-                .await
-                .unwrap();
-        assert_eq!(remaining, 0);
-    }
 }

@@ -1,11 +1,16 @@
-//! Linux attach/start and protected native HTTP. No backend/store dependency.
-//! The Unix socket is a second ingress to the SAME router, not a local-admin bypass.
+//! Local daemon attach/start and protected native HTTP. No backend/store dependency.
+//! The private socket (a Unix socket, or a named pipe on Windows) is a second
+//! ingress to the SAME router, not a local-admin bypass.
 use kanto_platform::installation as files;
-#[cfg(all(test, feature = "local-client"))]
+#[cfg(all(test, unix, feature = "local-client"))]
 mod tests;
+
+use crate::http::valid_session_token;
 use anyhow::{ensure, Context, Result};
 pub(crate) use files::Directory;
-use kanto_contracts::daemon::{DaemonPrincipal, DaemonReady, API_VERSION, DEFAULT_PORT};
+use kanto_contracts::daemon::{
+    DaemonPrincipal, DaemonReady, API_VERSION, DEFAULT_PORT, SHUTDOWN_WRITER_TIMEOUT,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::TryLockError,
@@ -17,6 +22,9 @@ use std::{
 
 pub use kanto_platform::paths::default_data_dir;
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_PATH: &str = "/api/daemon/shutdown";
+
 /// Installed companion lookup, never PATH/CWD or a development build scan.
 pub fn daemon_executable() -> Result<std::path::PathBuf> {
     let path = if let Some(path) = std::env::var_os("KANTO_DAEMON_EXE") {
@@ -25,7 +33,7 @@ pub fn daemon_executable() -> Result<std::path::PathBuf> {
         std::env::current_exe()?
             .parent()
             .context("Executable has no installation directory.")?
-            .join("kanto-daemon")
+            .join(format!("kanto-daemon{}", std::env::consts::EXE_SUFFIX))
     };
     ensure!(
         path.is_absolute() && path.is_file(),
@@ -61,23 +69,65 @@ impl std::fmt::Display for DaemonStartFailure {
 
 impl std::error::Error for DaemonStartFailure {}
 
+fn daemon_locked(file: &std::fs::File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => {
+            file.unlock()?;
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The last line written to the log since `offset` that has a letter or a digit,
 /// so the block-character banner never counts as a reason.
-fn last_useful_line(log: &Path, offset: u64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
+fn last_useful_line(log: &std::fs::File, offset: u64) -> Option<String> {
     const TAIL: u64 = 64 * 1024;
-    let mut file = std::fs::File::open(log).ok()?;
-    let length = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(offset.max(length.saturating_sub(TAIL))))
-        .ok()?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
+    let length = log.metadata().ok()?.len();
+    let start = offset.max(length.saturating_sub(TAIL));
+    let mut bytes = vec![0; length.checked_sub(start)? as usize];
+    // Read at an explicit offset so diagnostics don't move the child's write cursor.
+    read_exact_at(log, &mut bytes, start).ok()?;
     String::from_utf8_lossy(&bytes)
         .lines()
         .map(str::trim)
         .rev()
         .find(|line| line.bytes().any(|byte| byte.is_ascii_alphanumeric()))
         .map(|line| line.chars().take(300).collect())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)
+}
+
+/// Windows offset reads move the handle's cursor. Put it back at the end, in
+/// case this handle is the one the child shares.
+#[cfg(windows)]
+fn read_exact_at(
+    file: &std::fs::File,
+    mut bytes: &mut [u8],
+    mut offset: u64,
+) -> std::io::Result<()> {
+    use std::{io::Seek, os::windows::fs::FileExt};
+    let mut file_cursor = file;
+    let result = loop {
+        if bytes.is_empty() {
+            break Ok(());
+        }
+        match file.seek_read(bytes, offset) {
+            Ok(0) => break Err(std::io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => {
+                bytes = &mut std::mem::take(&mut bytes)[read..];
+                offset += read as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    file_cursor.seek(std::io::SeekFrom::End(0))?;
+    result
 }
 
 pub async fn ensure_default_running() -> Result<LocalDaemon> {
@@ -108,17 +158,22 @@ struct SavedSession {
     user_id: String,
     token: String,
 }
+fn decode_saved_session(bytes: &[u8], installation_id: &str) -> Option<SavedSession> {
+    let saved: SavedSession = serde_json::from_slice(bytes).ok()?;
+    (saved.installation_id == installation_id
+        && !saved.user_id.is_empty()
+        && valid_session_token(&saved.token))
+    .then_some(saved)
+}
+
 impl LocalInstallation {
     pub fn open(path: &Path, port: u16) -> Result<Self> {
         ensure!(
             port != 0,
             "Managed daemon port must be explicit and nonzero."
         );
+        files::check_socket_path(path)?;
         let directory = Arc::new(Directory::open(path)?);
-        ensure!(
-            directory.socket_path().as_os_str().len() < 108,
-            "Installation path is too long for its Unix socket."
-        );
         Ok(Self { directory, port })
     }
     pub fn default_installation() -> Result<Self> {
@@ -133,18 +188,40 @@ impl LocalInstallation {
         Self::open(&default_data_dir()?, port)
     }
     pub fn origin(&self) -> String {
-        format!("http://localhost:{}", self.port)
+        url::Url::parse(&format!("http://localhost:{}", self.port))
+            .expect("fixed localhost URL and numeric port")
+            .origin()
+            .ascii_serialization()
     }
-    async fn attach(&self) -> Result<LocalDaemon> {
-        self.directory.check_socket()?;
-        let client = reqwest::Client::builder()
-            .unix_socket(self.directory.socket_path())
+    fn private_client(&self) -> Result<reqwest::Client> {
+        #[cfg(unix)]
+        let builder = {
+            self.directory.check_socket()?;
+            reqwest::Client::builder().unix_socket(self.directory.socket_path())
+        };
+        #[cfg(windows)]
+        let builder = reqwest::Client::builder().windows_named_pipe(self.directory.pipe_name()?);
+        Ok(builder
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             // No read timeout: a quiet run must not look offline (see `Deadline`).
             .connect_timeout(Duration::from_secs(1))
-            .build()?;
+            .build()?)
+    }
+    /// Request a first-owner pairing ticket without signing in or creating an owner.
+    pub async fn bootstrap_ticket(&self) -> Result<String> {
+        local_json(
+            &self.private_client()?,
+            &self.origin(),
+            "/api/daemon/bootstrap-ticket",
+            serde_json::json!({}),
+            None,
+        )
+        .await
+    }
+    async fn attach(&self) -> Result<LocalDaemon> {
+        let client = self.private_client()?;
         let ready: DaemonReady = local_json(
             &client,
             &self.origin(),
@@ -194,10 +271,37 @@ impl LocalInstallation {
     }
     /// The failure names the last useful line this start wrote to the log, or
     /// the fallback reason when the child wrote nothing useful.
-    fn startup_failure(&self, offset: u64, fallback: String) -> anyhow::Error {
-        let log = self.log_path();
-        let reason = last_useful_line(&log, offset).unwrap_or(fallback);
-        DaemonStartFailure::new(reason, log).into()
+    fn startup_failure(&self, log: &std::fs::File, offset: u64, fallback: String) -> anyhow::Error {
+        // A handle of its own, so reading never moves the child's write position.
+        #[cfg(windows)]
+        let reopened = self.directory.file("daemon.log", false).ok();
+        #[cfg(windows)]
+        let log = reopened.as_ref().unwrap_or(log);
+        let reason = last_useful_line(log, offset).unwrap_or(fallback);
+        DaemonStartFailure::new(reason, self.log_path()).into()
+    }
+
+    async fn wait_for_locked_daemon(
+        &self,
+        authority: &std::fs::File,
+        deadline: Instant,
+    ) -> Result<Option<LocalDaemon>> {
+        loop {
+            if let Ok(Ok(daemon)) =
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.attach())
+                    .await
+            {
+                return Ok(Some(daemon));
+            }
+            if !daemon_locked(authority)? {
+                return Ok(None);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "The locked daemon did not become compatible/ready; inspect daemon.log."
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
     async fn start_daemon(&self, executable: &Path) -> Result<LocalDaemon> {
         ensure!(
@@ -216,35 +320,38 @@ impl LocalInstallation {
             }
         }
         let authority = self.directory.file("daemon.lock", true)?;
-        match authority.try_lock() {
-            Err(TryLockError::WouldBlock) => {
-                // Do not spawn a competing worker just because readiness is slow.
-                loop {
-                    if let Ok(Ok(daemon)) = tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        self.attach(),
-                    )
-                    .await
-                    {
-                        return Ok(daemon);
-                    }
-                    ensure!(
-                        Instant::now() < deadline,
-                        "The locked daemon did not become compatible/ready; inspect daemon.log."
-                    );
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
+        if daemon_locked(&authority)? {
+            // Do not spawn a competing worker just because readiness is slow.
+            if let Some(daemon) = self.wait_for_locked_daemon(&authority, deadline).await? {
+                return Ok(daemon);
             }
-            Err(e) => return Err(e.into()),
-            Ok(()) => authority.unlock()?,
+            ensure!(
+                Instant::now() < deadline,
+                "The locked daemon did not become compatible/ready; inspect daemon.log."
+            );
         }
         // Never send a credential or readiness request to a foreign TCP listener.
-        // Reserve/check before spawn; the child performs the authoritative bind.
-        let reservation = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.port))
-            .context(
-            "Port is occupied. No process was stopped and no alternate port was selected.",
-        )?;
-        drop(reservation);
+        // Check before spawn; the child performs the authoritative bind.
+        if let Err(error) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, self.port))
+        {
+            if daemon_locked(&authority)? {
+                if let Some(daemon) = self.wait_for_locked_daemon(&authority, deadline).await? {
+                    return Ok(daemon);
+                }
+            }
+            return Err(error).context(
+                "Port is occupied. No process was stopped and no alternate port was selected.",
+            );
+        }
+        self.spawn_daemon(executable, deadline, &authority).await
+    }
+
+    async fn spawn_daemon(
+        &self,
+        executable: &Path,
+        deadline: Instant,
+        authority: &std::fs::File,
+    ) -> Result<LocalDaemon> {
         let log = self.directory.log()?;
         let offset = log.metadata()?.len();
         let mut command = Command::new(executable);
@@ -255,17 +362,38 @@ impl LocalInstallation {
             .current_dir(&self.directory.path)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log);
+            .stderr(log.try_clone()?);
         // Session independence without an unsafe pre_exec callback or shell daemonization.
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        // Its own process group, so the caller's Ctrl+C does not stop it, and no console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        }
         let mut child = command
             .spawn()
             .context("Could not spawn the installed daemon.")?;
         loop {
             if let Some(status) = child.try_wait()? {
-                return Err(self
-                    .startup_failure(offset, format!("Daemon exited during startup ({status}).")));
+                // Another starter's child can win the daemon lock after its caller was
+                // cancelled. Prefer attaching to that daemon over reporting our child's exit.
+                if daemon_locked(authority)? {
+                    if let Some(daemon) = self.wait_for_locked_daemon(authority, deadline).await? {
+                        return Ok(daemon);
+                    }
+                }
+                return Err(self.startup_failure(
+                    &log,
+                    offset,
+                    format!("Daemon exited during startup ({status})."),
+                ));
             }
             if let Ok(Ok(daemon)) =
                 tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), self.attach())
@@ -282,6 +410,7 @@ impl LocalInstallation {
                     let _ = child.wait();
                 });
                 return Err(self.startup_failure(
+                    &log,
                     offset,
                     "Daemon readiness timed out; no work was submitted.".into(),
                 ));
@@ -297,9 +426,16 @@ async fn local_json<T: serde::de::DeserializeOwned>(
     body: serde_json::Value,
     token: Option<&str>,
 ) -> Result<T> {
+    let shutdown = path == SHUTDOWN_PATH;
+    let timeout = if shutdown {
+        // Leave time outside the writer wait for authentication and the busy response.
+        SHUTDOWN_WRITER_TIMEOUT + REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT
+    };
     let mut request = client
         .post(format!("{origin}{path}"))
-        .timeout(Duration::from_secs(3))
+        .timeout(timeout)
         .header("origin", origin)
         .json(&body);
     if let Some(token) = token {
@@ -311,6 +447,9 @@ async fn local_json<T: serde::de::DeserializeOwned>(
         .send()
         .await
         .context("Protected daemon request failed.")?;
+    if shutdown && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        anyhow::bail!("Daemon is busy. Try shutting it down again.");
+    }
     ensure!(
         response.status().is_success(),
         "Daemon rejected the request (HTTP {}).",
@@ -374,7 +513,7 @@ impl LocalDaemon {
             None => self.local_sign_in().await,
         }
     }
-    /// Expired, revoked or replaced sessions return `None`, so the caller signs in again.
+    /// Unusable or rejected saved sessions return `None`, so the caller signs in again.
     pub async fn saved_connection(
         &self,
     ) -> Result<Option<(DaemonPrincipal, crate::http::HttpConnection)>> {
@@ -411,15 +550,12 @@ impl LocalDaemon {
         Ok(Some((principal, connection)))
     }
     fn saved_session(&self) -> Result<Option<SavedSession>> {
-        let Some(bytes) = self.directory.read("native-session.json")? else {
-            return Ok(None);
-        };
-        let saved: SavedSession = serde_json::from_slice(&bytes)?;
-        ensure!(
-            saved.installation_id == self.ready.installation_id,
-            "Saved session belongs to another installation."
-        );
-        Ok(Some(saved))
+        match self.directory.read("native-session.json") {
+            Ok(Some(bytes)) => Ok(decode_saved_session(&bytes, self.runtime_id())),
+            Ok(None) => Ok(None),
+            Err(error) if error.is::<files::FileTooLarge>() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
     /// Mints this computer's owner session over the private socket and saves it.
     async fn local_sign_in(&self) -> Result<(DaemonPrincipal, crate::http::HttpConnection)> {
@@ -519,14 +655,7 @@ impl LocalDaemon {
             .and_then(|v| v.strip_prefix("kanto_session="))
             .context("Login did not return a session.")?
             .to_owned();
-        ensure!(
-            token.len() <= 4096
-                && !token.is_empty()
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "Login session is invalid."
-        );
+        ensure!(valid_session_token(&token), "Login session is invalid.");
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
             ensure!(
@@ -565,7 +694,7 @@ impl LocalDaemon {
         local_json(
             &self.client,
             &self.ready.origin,
-            "/api/daemon/shutdown",
+            SHUTDOWN_PATH,
             serde_json::json!({}),
             Some(&saved.token),
         )

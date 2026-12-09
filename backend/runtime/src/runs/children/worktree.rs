@@ -1,9 +1,18 @@
 //! Optional Git checkout inside the already-authorized project directory.
+#[cfg(unix)]
+use crate::projects::{effect::LiveAuthority, Directory};
 use crate::{
-    projects::{effect::LiveAuthority, Directory},
     runs::{context::AdmittedRunRequest, coordinator::RunContext},
+    storage::db::Database,
 };
-use std::{os::fd::AsRawFd, path::PathBuf, sync::Arc};
+use kanto_contracts::runs::access::AccessScope;
+#[cfg(unix)]
+use std::{fs::File, path::PathBuf, sync::Arc, time::Duration};
+
+#[cfg(unix)]
+const GIT_TIMEOUT_SECONDS: u64 = 30;
+#[cfg(unix)]
+const PROJECT_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WorkerWorktree {
@@ -11,13 +20,43 @@ pub(crate) struct WorkerWorktree {
     pub branch: String,
     pub base: String,
     pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_identity: Option<(u64, u64)>,
 }
 
-async fn project(
-    context: &RunContext<'_>,
+#[cfg(unix)]
+impl WorkerWorktree {
+    pub(crate) fn open_in(&self, project: &Directory) -> anyhow::Result<Directory> {
+        // Old chat snapshots cannot prove which checkout supplied their frozen instructions.
+        anyhow::ensure!(
+            self.directory_identity.is_some() || !self.owner.starts_with("chat-"),
+            "The selected worktree wasn't recorded for this run. Pick it again and retry."
+        );
+        let checkout = project.subdirectory(&self.path, false)?;
+        if let Some(identity) = self.directory_identity {
+            anyhow::ensure!(
+                checkout.file_identity()? == identity,
+                "The selected worktree was replaced. Pick it again."
+            );
+        }
+        Ok(checkout)
+    }
+}
+
+pub(super) async fn require_live_project(
+    _database: &Database,
     request: &AdmittedRunRequest,
-) -> anyhow::Result<Directory> {
-    crate::projects::Projects::new(context.database.clone())
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        request.bot_id().is_none(),
+        "Isolated workers can't start from a bot's project."
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn project(database: &Database, request: &AdmittedRunRequest) -> anyhow::Result<Directory> {
+    crate::projects::Projects::new(database.clone())
         .open_frozen(
             request
                 .execution_principal
@@ -30,14 +69,52 @@ async fn project(
         .await
 }
 
+#[cfg(unix)]
 fn path(directory: &Directory) -> anyhow::Result<PathBuf> {
-    let file = directory.protection_root()?;
-    Ok(std::fs::read_link(format!(
-        "/proc/self/fd/{}",
-        file.as_raw_fd()
-    ))?)
+    crate::projects::files::descriptor_path(&directory.protection_root()?)
 }
 
+pub(super) fn require_full_access(request: &AdmittedRunRequest) -> anyhow::Result<()> {
+    // Repository-configured helpers run on the host, outside the command sandbox
+    // and without auto-review.
+    anyhow::ensure!(
+        crate::policy::access::captured(request)? == AccessScope::FullAccess,
+        "Isolated workers need Full access to prepare or clean up their checkout."
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn lock_project(
+    context: &RunContext<'_>,
+    directory: &Directory,
+    authority: &LiveAuthority,
+) -> anyhow::Result<File> {
+    tokio::time::timeout(PROJECT_WAIT, async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = context.handles.lifecycle.wait_for_stop() => {
+                    return Err(crate::runs::cancellation::RuntimeStopping.into());
+                }
+                result = authority() => result?,
+            }
+            match directory.mutation_lease() {
+                Err(error)
+                    if error.downcast_ref::<rustix::io::Errno>()
+                        == Some(&rustix::io::Errno::WOULDBLOCK) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Project is busy. No checkout operation started."))?
+}
+
+#[cfg(unix)]
 fn authority(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
@@ -62,26 +139,15 @@ fn authority(
             // Retain the actual run claim through the command owner's cleanup.
             let _owner = owner;
             crate::runs::cancellation::ensure_not_cancelled(&database, &run, &lifecycle).await?;
-            crate::policy::access::require_effect(
-                crate::policy::access::captured(&request)?,
-                crate::policy::access::Effect::HostCommand,
-            )?;
+            require_full_access(&request)?;
             crate::policy::access::require_bound(&database, &request, &run, request.chat_id)
                 .await?;
             if let Some(tool) = tool {
                 tool().await?;
             }
-            let principal =
-                crate::tools::dispatch::authorize(&database, &request, request.chat_id).await?;
-            let current = crate::projects::Projects::new(database.clone())
-                .open_frozen(
-                    principal,
-                    request
-                        .project_directory_id
-                        .as_deref()
-                        .ok_or_else(|| anyhow::anyhow!("Worker has no project authority."))?,
-                )
-                .await?;
+            crate::tools::dispatch::authorize(&database, &request, request.chat_id).await?;
+            require_live_project(&database, &request).await?;
+            let current = project(&database, &request).await?;
             anyhow::ensure!(
                 directory.same_directory(&current)?,
                 "Worktree project directory changed."
@@ -98,23 +164,23 @@ fn git_error(error: anyhow::Error) -> anyhow::Error {
     error.context(message)
 }
 
+#[cfg(unix)]
 async fn git(
     context: &RunContext<'_>,
-    directory: &Directory,
+    lease: &File,
     cwd: &str,
     args: &[&str],
     authority: &LiveAuthority,
 ) -> anyhow::Result<String> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (context, directory, cwd, args, authority);
+        let _ = (context, lease, cwd, args, authority);
         anyhow::bail!("Worktree isolation requires Linux command supervision.");
     }
     #[cfg(target_os = "linux")]
     {
-        use crate::execution::command::{run_authorized, system_tool};
+        use crate::execution::command::{run_authorized, system_tool, CheckedCommand};
         use kanto_contracts::tools::project::RunCommand;
-        use std::time::Duration;
 
         authority().await?;
         let executable = system_tool("git")?;
@@ -140,16 +206,18 @@ async fn git(
                 }
             }
         };
+        let request = CheckedCommand::new(RunCommand {
+            command,
+            cwd: cwd.into(),
+            timeout_seconds: Some(GIT_TIMEOUT_SECONDS),
+            background: false,
+            notify: None,
+        })
+        .map_err(git_error)?;
         let output = run_authorized(
             &context.handles.lifecycle,
-            directory.mutation_lease()?,
-            &RunCommand {
-                command,
-                cwd: cwd.into(),
-                timeout_seconds: Some(30),
-                background: false,
-                notify: None,
-            },
+            lease.try_clone()?,
+            &request,
             authority.clone(),
             crate::execution::engine::host(),
             stopped,
@@ -189,21 +257,32 @@ fn location(owner: &str) -> anyhow::Result<(String, String)> {
     ))
 }
 
+/// Probe only through the original authorized directory descriptor.
+/// A revoked grant cannot block settlement or authorize Git cleanup.
+#[cfg(unix)]
+async fn checkout_exists(database: &Database, request: &AdmittedRunRequest, path: &str) -> bool {
+    let Ok(directory) = project(database, request).await else {
+        return false;
+    };
+    directory.subdirectory(path, false).is_ok()
+}
+
+// No project folder opens here, so no checkout was ever made.
+#[cfg(not(unix))]
+async fn checkout_exists(_: &Database, _: &AdmittedRunRequest, _: &str) -> bool {
+    false
+}
+
 pub(crate) async fn interrupted_checkout(
-    context: &RunContext<'_>,
+    database: &Database,
     request: &AdmittedRunRequest,
     run: &str,
 ) -> anyhow::Result<String> {
-    let (path, branch) = match &request.worktree {
+    let (path, branch) = match request.worktree.as_ref().filter(|tree| tree.owner == run) {
         Some(tree) => (tree.path.clone(), tree.branch.clone()),
         None => {
             let (path, branch) = location(run)?;
-            // Probe only through the original authorized directory descriptor.
-            // A revoked grant cannot block settlement or authorize Git cleanup.
-            let Ok(directory) = project(context, request).await else {
-                return Ok(String::new());
-            };
-            if directory.subdirectory(&path, false).is_err() {
+            if !checkout_exists(database, request, &path).await {
                 return Ok(String::new());
             }
             (path, branch)
@@ -212,27 +291,20 @@ pub(crate) async fn interrupted_checkout(
     // No Git inspection is safe here: authority may have been revoked and its
     // configured programs must not run during settlement. Keep the deterministic
     // location inspectable even if the crash preceded snapshot attachment.
-    Ok(format!(" Checkout retained at {path} (branch {branch}) in the selected project; it was not replayed or removed during recovery."))
+    Ok(format!(
+        " Checkout retained at {path} (branch {branch}) in the selected project; it was not replayed or removed during recovery."
+    ))
 }
 
+#[cfg(unix)]
 pub(super) async fn create(
     context: &RunContext<'_>,
     parent: &AdmittedRunRequest,
     parent_run: &str,
     owner: &str,
     agent: &str,
+    previous_base: Option<&str>,
 ) -> anyhow::Result<WorkerWorktree> {
-    // A bot's folder can be its copy, which this checkout does not know about yet.
-    anyhow::ensure!(
-        parent.bot_id.is_none(),
-        "Isolated workers can't start from a bot yet."
-    );
-    // Git runs the checkout filters and fsmonitor named by the repository's own config.
-    // Those are programs, so only full-access runs may create an isolated checkout.
-    crate::policy::access::require_effect(
-        crate::policy::access::captured(parent)?,
-        crate::policy::access::Effect::HostCommand,
-    )?;
     let (relative, branch) = location(owner)?;
     crate::runs::events::append_event(
         context.database,
@@ -245,7 +317,7 @@ pub(super) async fn create(
         },
     )
     .await?;
-    let directory = Arc::new(project(context, parent).await?);
+    let directory = Arc::new(project(context.database, parent).await?);
     let parent_authority = authority(context, parent, parent_run, directory.clone());
     let database = context.database.clone();
     let lifecycle = context.handles.lifecycle.clone();
@@ -260,18 +332,36 @@ pub(super) async fn create(
             crate::runs::cancellation::ensure_not_cancelled(&database, &child, &lifecycle).await
         })
     });
+    let lease = lock_project(context, &directory, &authority).await?;
     let root = path(&directory)?;
-    let base = git(
-        context,
-        &directory,
-        parent
-            .worktree
-            .as_ref()
-            .map_or(".", |tree| tree.path.as_str()),
-        &["rev-parse", "--verify", "HEAD"],
-        &authority,
-    )
-    .await?;
+    let base = if let Some(base) = previous_base {
+        let commit = format!("{base}^{{commit}}");
+        git(
+            context,
+            &lease,
+            ".",
+            &["rev-parse", "--verify", "--end-of-options", &commit],
+            &authority,
+        )
+        .await
+        .map_err(|error| {
+            let message =
+                format!("The worker's original base {base} could not be opened: {error:#}");
+            error.context(message)
+        })?
+    } else {
+        git(
+            context,
+            &lease,
+            parent
+                .worktree
+                .as_ref()
+                .map_or(".", |tree| tree.path.as_str()),
+            &["rev-parse", "--verify", "HEAD"],
+            &authority,
+        )
+        .await?
+    };
     authority().await?;
     directory.subdirectory(".kanto/worktrees", true)?;
     let target = root.join(&relative);
@@ -280,7 +370,7 @@ pub(super) async fn create(
         .ok_or_else(|| anyhow::anyhow!("Project path is not UTF-8."))?;
     let common = git(
         context,
-        &directory,
+        &lease,
         ".",
         &["rev-parse", "--git-common-dir"],
         &authority,
@@ -289,7 +379,6 @@ pub(super) async fn create(
     let common = root.join(common);
     // Exclude updates share the project directory lock with other file mutations.
     authority().await?;
-    let lease = directory.mutation_lease()?;
     let relative_common = common.strip_prefix(&root).map_err(|_| anyhow::anyhow!("Git metadata is outside the authorized project. Select the repository root for worktree isolation."))?;
     let metadata = directory.subdirectory(
         relative_common
@@ -297,19 +386,19 @@ pub(super) async fn create(
             .ok_or_else(|| anyhow::anyhow!("Git metadata path is not UTF-8."))?,
         false,
     )?;
-    let mut content = metadata.read_optional("info/exclude")?.unwrap_or_default();
-    if !content.lines().any(|line| line == ".kanto/worktrees/") {
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(".kanto/worktrees/\n");
-        metadata.write_locked("info/exclude", &content, crate::projects::ExpectedFile::Any)?;
-    }
-    drop(lease);
+    crate::projects::effect::mutate_with_lease(
+        context.handles.lifecycle.clone(),
+        Some(owner.to_owned()),
+        metadata,
+        lease.try_clone()?,
+        authority.clone(),
+        Directory::exclude_worktrees,
+    )
+    .await?;
     // The base captured above is the commit the isolation check and the baseline use.
     git(
         context,
-        &directory,
+        &lease,
         ".",
         &["worktree", "add", "-b", &branch, target, &base],
         &authority,
@@ -326,15 +415,17 @@ pub(super) async fn create(
         branch,
         base,
         owner: owner.to_owned(),
+        directory_identity: None,
     })
 }
 
+#[cfg(unix)]
 pub(super) async fn exists(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
     tree: &WorkerWorktree,
 ) -> anyhow::Result<bool> {
-    let directory = project(context, request).await?;
+    let directory = project(context.database, request).await?;
     match directory.subdirectory(&tree.path, false) {
         Ok(_) => Ok(true),
         Err(error)
@@ -346,16 +437,14 @@ pub(super) async fn exists(
     }
 }
 
+#[cfg(unix)]
 pub(super) async fn finish(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
     tree: &WorkerWorktree,
 ) -> anyhow::Result<String> {
-    crate::policy::access::require_effect(
-        crate::policy::access::captured(request)?,
-        crate::policy::access::Effect::HostCommand,
-    )?;
-    let directory = Arc::new(project(context, request).await?);
+    require_full_access(request)?;
+    let directory = Arc::new(project(context.database, request).await?);
     let authority: LiveAuthority = if request.worktree.as_ref() == Some(tree) {
         authority(context, request, &tree.owner, directory.clone())
     } else {
@@ -376,12 +465,12 @@ pub(super) async fn finish(
     };
     // A stopped/revoked worker leaves its checkout for inspection. Cleanup must
     // not start fresh repository programs under the old authority.
-    authority().await?;
+    let lease = lock_project(context, &directory, &authority).await?;
     let checkout = directory.subdirectory(&tree.path, false)?;
     let target = path(&checkout)?;
     let changed = !git(
         context,
-        &directory,
+        &lease,
         &tree.path,
         &[
             "status",
@@ -395,7 +484,7 @@ pub(super) async fn finish(
     .is_empty()
         || git(
             context,
-            &directory,
+            &lease,
             &tree.path,
             &["rev-parse", "HEAD"],
             &authority,
@@ -417,7 +506,7 @@ pub(super) async fn finish(
     }
     git(
         context,
-        &directory,
+        &lease,
         ".",
         &[
             "worktree",
@@ -431,7 +520,7 @@ pub(super) async fn finish(
     .await?;
     if let Err(error) = git(
         context,
-        &directory,
+        &lease,
         ".",
         &["branch", "-d", &tree.branch],
         &authority,
@@ -445,6 +534,37 @@ pub(super) async fn finish(
         ));
     }
     Ok(String::new())
+}
+
+// Worker checkouts live in project folders, which don't open here yet.
+#[cfg(not(unix))]
+pub(super) async fn create(
+    _context: &RunContext<'_>,
+    _parent: &AdmittedRunRequest,
+    _parent_run: &str,
+    _owner: &str,
+    _agent: &str,
+    _previous_base: Option<&str>,
+) -> anyhow::Result<WorkerWorktree> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
+}
+
+#[cfg(not(unix))]
+pub(super) async fn exists(
+    _context: &RunContext<'_>,
+    _request: &AdmittedRunRequest,
+    _tree: &WorkerWorktree,
+) -> anyhow::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+pub(super) async fn finish(
+    _context: &RunContext<'_>,
+    _request: &AdmittedRunRequest,
+    _tree: &WorkerWorktree,
+) -> anyhow::Result<String> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,7 +1,30 @@
 use super::*;
 
 #[test]
+fn anthropic_accepts_failed_tool_results_in_history() {
+    let messages = json!([
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Not found", "is_error": true}
+        ]}
+    ]);
+    let lowered = anthropic::lower_anthropic_messages(messages.as_array().unwrap()).unwrap();
+    assert_eq!(lowered[1].role, ChatRole::Tool);
+    assert_eq!(lowered[1].tool_call_id.as_deref(), Some("toolu_1"));
+    assert_eq!(lowered[1].content, "Not found");
+    assert_eq!(lowered[1].tool_result_is_error, Some(true));
+
+    let mut malformed = messages;
+    malformed[1]["content"][0]["is_error"] = json!("true");
+    let error = anthropic::lower_anthropic_messages(malformed.as_array().unwrap()).unwrap_err();
+    assert_eq!(error.0, StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn gemini_requires_exactly_one_candidate() {
+    let contents = json!([{"parts":[{"text":"Hello"}]}]);
     for count in [
         json!(2),
         json!(0),
@@ -10,13 +33,21 @@ fn gemini_requires_exactly_one_candidate() {
         json!("1"),
         Value::Null,
     ] {
-        let error = gemini::lower_gemini(&json!({"generationConfig":{"candidateCount":count}}))
-            .err()
-            .unwrap();
+        let error = gemini::lower_gemini(&json!({
+            "contents":contents,
+            "generationConfig":{"candidateCount":count}
+        }))
+        .err()
+        .unwrap();
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
     }
-    assert!(gemini::lower_gemini(&json!({"generationConfig":{"candidateCount":1}})).is_ok());
-    assert!(gemini::lower_gemini(&json!({})).is_ok());
+    assert!(gemini::lower_gemini(&json!({
+        "contents":contents,
+        "generationConfig":{"candidateCount":1}
+    }))
+    .is_ok());
+    assert!(gemini::lower_gemini(&json!({"contents":contents})).is_ok());
+    assert!(gemini::lower_gemini(&json!({})).is_err());
 }
 
 #[test]

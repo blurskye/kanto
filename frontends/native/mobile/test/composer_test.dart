@@ -341,6 +341,10 @@ void main() {
     expect(text.value.composing, const TextRange(start: 0, end: 3));
     await tester.testTextInput.receiveAction(TextInputAction.send);
     expect(sent, 0);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('send-button')));
+    expect(sent, 0);
+    expect(text.value.composing, const TextRange(start: 0, end: 3));
   });
 
   testWidgets('normal text keeps newline input and has no suggestions', (

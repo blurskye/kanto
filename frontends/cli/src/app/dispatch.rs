@@ -20,6 +20,7 @@ pub(super) async fn run_with_io<I, R, W, E>(
     mut input: R,
     mut output: W,
     mut error: E,
+    output_is_terminal: bool,
 ) -> anyhow::Result<()>
 where
     I: IntoIterator<Item = String>,
@@ -27,7 +28,16 @@ where
     W: Write,
     E: Write,
 {
-    let cli = Cli::parse_from_args(args)?;
+    let mut cli = Cli::parse_from_args(args)?;
+    if matches!(
+        &cli.command,
+        Some(Command::Attachments { read: Some(_), .. })
+    ) {
+        anyhow::ensure!(
+            !output_is_terminal,
+            "Redirect the attachment to a file, for example: kanto attachments --read ID > attachment"
+        );
+    }
     // Questions are answered only from a terminal; anything else stops and says how.
     let interactive = std::io::stdin().is_terminal();
     let files = crate::attachments::capture(&cli.attachments)?;
@@ -90,28 +100,11 @@ where
             connection::attached(&daemon).await?
         }
     };
-    if let Some(prompt) = cli.run_prompt {
-        let thinking = cli
-            .run
-            .thinking
-            .as_deref()
-            .map(parse_thinking)
-            .transpose()?;
+    if let Some(options) = take_prompt_options(&mut cli, files)? {
         let result = run_prompt(
             &session,
-            PromptOptions {
-                prompt,
-                chat_id: cli.run.chat.unwrap_or_default(),
-                agent: cli.run.agent,
-                provider: cli.run.provider,
-                model: cli.run.model,
-                account: cli.run.account,
-                thinking,
-                access: cli.access,
-                codemode: cli.codemode.unwrap_or_default(),
-                json: cli.json,
-                files,
-            },
+            &target,
+            options,
             &mut output,
             &mut error,
             interactive.then_some(Answers::Terminal),
@@ -120,6 +113,7 @@ where
         return original::inspect_unconfirmed(
             result,
             &session,
+            &target,
             &mut input,
             interactive,
             &mut output,
@@ -164,11 +158,16 @@ where
         Some(Command::Configuration { save }) => {
             use kanto_client::configuration::ConfigurationConnection;
             let value = if let Some(path) = save {
+                const LIMIT: u64 = 1024 * 1024;
                 let mut bytes = Vec::new();
-                std::fs::File::open(path)?
-                    .take(1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)?;
-                anyhow::ensure!(bytes.len() <= 1024 * 1024, "Configuration exceeds 1 MiB.");
+                if path == std::path::Path::new("-") {
+                    input.by_ref().take(LIMIT + 1).read_to_end(&mut bytes)?;
+                } else {
+                    kanto_platform::native_files::open_regular_file(&path)?
+                        .take(LIMIT + 1)
+                        .read_to_end(&mut bytes)?;
+                }
+                anyhow::ensure!(bytes.len() as u64 <= LIMIT, "Configuration exceeds 1 MiB.");
                 let value = serde_json::from_slice(&bytes)?;
                 session.connection().save_configuration(value).await?
             } else {
@@ -178,13 +177,7 @@ where
             Ok(())
         }
         None | Some(Command::Chat | Command::Tui) => {
-            let extension_count = session
-                .connection()
-                .list_installed_extensions()
-                .await?
-                .len();
             let state = crate::tui::TuiState {
-                extension_count,
                 connection: session,
                 runtime: Some(tokio::runtime::Handle::current()),
                 no_color: cli.no_color || std::env::var_os("NO_COLOR").is_some(),
@@ -201,50 +194,6 @@ where
                 }
             }
         }
-        Some(Command::Run {
-            json,
-            selection,
-            message,
-        }) => {
-            let RunSelection {
-                chat,
-                agent,
-                provider,
-                model,
-                account,
-                thinking,
-            } = selection;
-            let thinking = thinking.as_deref().map(parse_thinking).transpose()?;
-            let result = run_prompt(
-                &session,
-                PromptOptions {
-                    prompt: message.join(" "),
-                    chat_id: chat.unwrap_or_default(),
-                    agent,
-                    provider,
-                    model,
-                    account,
-                    thinking,
-                    access: cli.access,
-                    codemode: cli.codemode.unwrap_or_default(),
-                    json,
-                    files,
-                },
-                &mut output,
-                &mut error,
-                interactive.then_some(Answers::Terminal),
-            )
-            .await;
-            original::inspect_unconfirmed(
-                result,
-                &session,
-                &mut input,
-                interactive,
-                &mut output,
-                &mut error,
-            )
-            .await
-        }
         Some(Command::Resume { chat, json }) => {
             let active = session
                 .active_run(chat)
@@ -253,6 +202,7 @@ where
                 .ok_or_else(|| anyhow::anyhow!("Chat {chat} has no active run."))?;
             consume_run(
                 &session,
+                &target,
                 &active.run_id,
                 chat,
                 json,
@@ -316,7 +266,7 @@ where
             Ok(())
         }
         Some(Command::Resets { redeem, check }) => {
-            super::resets::run(&session, redeem, check, &mut output).await
+            super::resets::run(&session, &target, redeem, check, &mut output).await
         }
         Some(Command::Models { provider, account }) => {
             use kanto_client::providers::ProviderCatalogConnection;
@@ -344,6 +294,7 @@ where
         Some(Command::Goal { chat, clear, value }) => {
             let result = run_goal(
                 &session,
+                &target,
                 chat,
                 clear,
                 value,
@@ -355,6 +306,7 @@ where
             original::inspect_unconfirmed(
                 result,
                 &session,
+                &target,
                 &mut input,
                 interactive,
                 &mut output,
@@ -434,10 +386,54 @@ where
             .await
         }
         Some(Command::Sessions) => list_sessions(&session, &mut output).await,
-        Some(Command::Doctor | Command::Login { .. } | Command::Machines { .. } | Command::Web) => {
-            unreachable!("handled before authentication")
-        }
+        Some(
+            Command::Doctor
+            | Command::Login { .. }
+            | Command::Machines { .. }
+            | Command::Web
+            | Command::Run { .. },
+        ) => unreachable!("handled before command dispatch"),
     }
+}
+
+pub(super) fn take_prompt_options(
+    cli: &mut Cli,
+    files: Vec<kanto_platform::native_files::SelectedFile>,
+) -> anyhow::Result<Option<PromptOptions>> {
+    let (prompt, selection, json) = if let Some(prompt) = cli.run_prompt.take() {
+        (prompt, std::mem::take(&mut cli.run), cli.json)
+    } else if let Some(Command::Run {
+        json,
+        selection,
+        message,
+    }) = &mut cli.command
+    {
+        (message.join(" "), std::mem::take(selection), *json)
+    } else {
+        return Ok(None);
+    };
+    let RunSelection {
+        chat,
+        agent,
+        provider,
+        model,
+        account,
+        thinking,
+    } = selection;
+    let thinking = thinking.as_deref().map(parse_thinking).transpose()?;
+    Ok(Some(PromptOptions {
+        prompt,
+        chat_id: chat.unwrap_or_default(),
+        agent,
+        provider,
+        model,
+        account,
+        thinking,
+        access: cli.access,
+        codemode: cli.codemode.unwrap_or_default(),
+        json,
+        files,
+    }))
 }
 
 pub(super) async fn list_sessions(
@@ -489,7 +485,9 @@ pub(super) async fn refresh_account(
     account: String,
     output: &mut impl Write,
 ) -> anyhow::Result<()> {
-    use kanto_client::providers::{ProviderAccountsConnection, ProviderCatalogConnection};
+    use anyhow::Context;
+    use kanto_client::providers::{self, ProviderAccountsConnection, ProviderCatalogConnection};
+    use kanto_contracts::providers::accounts::AccountOperationKind;
     use std::time::Duration;
     let rows = session
         .connection()
@@ -527,7 +525,12 @@ pub(super) async fn refresh_account(
             .refresh_provider_account(request.clone()),
     )
     .await;
-    if !matches!(refreshed, Ok(Ok(_))) {
+    let observe = match refreshed {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) if providers::refresh_was_rejected(&error) => return Err(error.into()),
+        Ok(Err(_)) | Err(_) => true,
+    };
+    if observe {
         loop {
             let receipt = tokio::time::timeout_at(
                 deadline,
@@ -540,7 +543,8 @@ pub(super) async fn refresh_account(
             )
             .await;
             if let Ok(Ok(receipt)) = receipt {
-                if receipt.provider_id == provider
+                if receipt.kind == AccountOperationKind::ObservationRefresh
+                    && receipt.provider_id == provider
                     && receipt.account_id.as_deref() == Some(account.as_str())
                 {
                     match receipt.status.as_str() {
@@ -559,14 +563,12 @@ pub(super) async fn refresh_account(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
-    let catalog = tokio::time::timeout_at(
-        deadline,
-        session
-            .connection()
-            .list_provider_models(provider.into(), account),
-    )
-    .await
-    .map_err(|_| unconfirmed())??;
-    writeln!(output, "Refreshed: {} models", catalog.models.len())?;
+    writeln!(output, "Refresh complete.")?;
+    let catalog = session
+        .connection()
+        .list_provider_models(provider.into(), account)
+        .await
+        .context("Couldn't load the model list")?;
+    writeln!(output, "{} models", catalog.models.len())?;
     Ok(())
 }

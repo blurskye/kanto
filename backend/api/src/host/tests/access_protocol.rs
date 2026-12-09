@@ -11,64 +11,16 @@ use std::sync::{Arc, Mutex};
 
 #[test]
 fn access_protocol_registered_admission_in_owned_process() {
-    if std::env::var_os("KANTO_ACCESS_PROTOCOL_FIXTURE").is_some() {
-        tokio::runtime::Runtime::new().unwrap().block_on(check());
-        return;
-    }
-    use std::os::unix::fs::DirBuilderExt;
-    let root = std::env::temp_dir().join(format!(
-        "kanto-access-protocol-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.env_clear();
-    for key in [
-        "PATH",
-        "LD_LIBRARY_PATH",
-        "SSL_CERT_FILE",
-        "NIX_SSL_CERT_FILE",
-        "LANG",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    for key in [
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "KANTO_DATA_DIR",
-    ] {
-        command.env(key, &root);
-    }
-    let output = command
-        .args([
-            "--exact",
-            "host::tests::access_protocol::access_protocol_registered_admission_in_owned_process",
-            "--nocapture",
-        ])
-        .env("KANTO_ACCESS_PROTOCOL_FIXTURE", "1")
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "access protocol fixture failed at {}:\n{}\n{}",
-        root.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    crate::test_directory::run_in_child(
+        "KANTO_ACCESS_PROTOCOL_FIXTURE",
+        "host::tests::access_protocol::access_protocol_registered_admission_in_owned_process",
+        &[],
+        |root| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check(root))
+        },
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
-        "the exact child filter must execute one test, never zero"
-    );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn intent(scope: AccessScope, mode: AgentRunMode) -> AgentChatIntent {
@@ -105,10 +57,9 @@ async fn counts(store: &DurableStore) -> (i64, i64, i64) {
     )
 }
 
-async fn check() {
+async fn check(root: &std::path::Path) {
     use axum::routing::post;
     use kanto_contracts::providers::accounts::ConnectProviderAccountRequest;
-    let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
     let recorded = calls.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -122,10 +73,13 @@ async fn check() {
     let peer = tokio::spawn(async move {
         axum::serve(listener, provider).await.unwrap();
     });
-    let store = DurableStore::connect(&format!(
-        "sqlite://{}",
-        root.join("protocol.sqlite3").display()
-    ))
+    // The isolated config root can hold the fallback vault, outside installation data.
+    let data_dir = root.join("data");
+    std::fs::create_dir(&data_dir).unwrap();
+    let store = DurableStore::connect_at(
+        &format!("sqlite://{}", data_dir.join("protocol.sqlite3").display()),
+        &data_dir,
+    )
     .await
     .unwrap();
     store
@@ -146,8 +100,7 @@ async fn check() {
         .await
         .unwrap()
         .unwrap();
-    let resources =
-        RuntimeResources::from_store(store.clone(), &root.join("installation")).unwrap();
+    let resources = RuntimeResources::from_store(store.clone(), &data_dir).unwrap();
     let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
         resources.clone(),
         token.clone(),
@@ -180,11 +133,11 @@ async fn check() {
     }, &caller).await.unwrap();
     let endpoint = "a".repeat(64);
     let invite = "invite_ACCESSAAAAAAAAAAAA";
-    let device = "device_ACCESSAAAAAAAAAAAA";
+    let device = "dev_ACCESSAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            &principal,
+            &caller,
             invite,
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -292,6 +245,7 @@ async fn check() {
         "/api/agent/run/start?legacy=1",
         "/api/tasks/submit?legacy=1",
         "/api/v2/not-registered",
+        "/api/app/message/save",
     ] {
         assert_eq!(
             app.clone()
@@ -488,13 +442,14 @@ async fn check_device_rpc(store: &DurableStore, app: Router, owner: &Principal) 
     };
     use std::sync::OnceLock;
     let now = crate::auth::http::now().unwrap();
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(store).await;
     let endpoint = SecretKey::from_bytes(&[4; 32]).public();
-    let id = "device_AAAAAAAAAAAAAAAAAAAA";
+    let id = "dev_AAAAAAAAAAAAAAAAAAAA";
     let invite = "invite_AAAAAAAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            owner,
+            &pairing_caller,
             invite,
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             now + 60,
@@ -515,6 +470,19 @@ async fn check_device_rpc(store: &DurableStore, app: Router, owner: &Principal) 
         )
         .await
         .unwrap();
+    let start_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = app.layer(axum::middleware::from_fn({
+        let start_requests = start_requests.clone();
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let start_requests = start_requests.clone();
+            async move {
+                if request.uri().path() == admission::START_RUN {
+                    start_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                next.run(request).await
+            }
+        }
+    }));
     let rpc = ApplicationRpc::new(
         app,
         MachineIngress {
@@ -580,9 +548,27 @@ async fn check_device_rpc(store: &DurableStore, app: Router, owner: &Principal) 
             404
         );
     }
-    let mut oversized = call(admission::START_RUN, json!({}));
-    oversized.body = vec![b' '; kanto_iroh_transport::application::MAX_REQUEST_BYTES + 1];
-    assert_eq!(rpc.handle(endpoint, oversized).await.head.status, 400);
+    let mut input =
+        serde_json::to_value(intent(AccessScope::ReadOnly, AgentRunMode::Plan)).unwrap();
+    input["preferred_model_id"] = json!(" ");
+    let limit = kanto_contracts::daemon::MAX_APPLICATION_BODY;
+    for (size, routed) in [(limit, 1), (limit + 1, 0)] {
+        let start_count = start_requests.load(std::sync::atomic::Ordering::Relaxed);
+        let mut padded = call(
+            admission::START_RUN,
+            body(admission::START_RUN, input.clone()),
+        );
+        padded.body.resize(size, b' ');
+        assert_eq!(
+            rpc.handle(endpoint, padded).await.head.status,
+            if routed == 1 { 400 } else { 413 },
+        );
+        assert_eq!(
+            start_requests.load(std::sync::atomic::Ordering::Relaxed),
+            start_count + routed,
+            "{size} bytes: {routed} request(s) should reach the router"
+        );
+    }
     assert_eq!(counts(store).await, before);
     for path in [admission::START_RUN, admission::SUBMIT_TASK] {
         let mode = if path == admission::START_RUN {
@@ -624,18 +610,18 @@ async fn check_device_rpc(store: &DurableStore, app: Router, owner: &Principal) 
             .await
             .head
             .status,
-        403
+        401
     );
     let mut forged = call(admission::SUBMIT_TASK, json!({}));
     forged.auth.device_id = format!("{id} ");
     assert_eq!(
         rpc.handle(endpoint, forged).await.head.status,
-        403,
+        401,
         "device principal parsing remains exact"
     );
     store
         .machines()
-        .revoke_device(owner, id, now)
+        .revoke_device(&pairing_caller, id)
         .await
         .unwrap();
     assert_eq!(
@@ -643,7 +629,7 @@ async fn check_device_rpc(store: &DurableStore, app: Router, owner: &Principal) 
             .await
             .head
             .status,
-        403
+        401
     );
     assert_eq!(counts(store).await, after_valid);
 }
@@ -665,5 +651,5 @@ fn access_protocol_route_literals_match_shared_client_constants() {
         assert!(source.contains(&format!("#[post(\"{path}\", principal:")));
         assert!(!source.contains(&format!("#[post(\"{legacy}\"")));
     }
-    assert_eq!(kanto_contracts::daemon::API_VERSION, 2);
+    assert_eq!(kanto_contracts::daemon::API_VERSION, 3);
 }

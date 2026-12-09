@@ -1,6 +1,6 @@
 use super::{validation, HookInstallation};
 use crate::{
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{queries::hooks as q, Database, Transaction},
 };
 use anyhow::{ensure, Result};
@@ -14,30 +14,19 @@ pub(crate) async fn authority(
 ) -> Result<()> {
     ensure!(
         principal.is_admin() && q::scope_authorized(tx, principal.user_id(), &draft.scope).await?,
-        "Hook scope is no longer authorized."
+        HookWriteError::Invalid("Hook scope is no longer authorized.")
     );
-    let directory = match &draft.action {
-        HookAction::Command { command }
-        | HookAction::ManagedFormatter { command }
-        | HookAction::Check {
-            check: HookCheck::Command { command },
-        } => Some(&command.directory_id),
-        HookAction::Check {
-            check: HookCheck::FileExists { directory_id, .. },
-        } => Some(directory_id),
-        _ => None,
-    };
-    if let Some(directory) = directory {
+    if let Some(directory) = draft.action.directory_id() {
         ensure!(
             q::scope_authorized(
                 tx,
                 principal.user_id(),
                 &HookScope::Project {
-                    directory_id: directory.clone()
+                    directory_id: directory.to_owned()
                 }
             )
             .await?,
-            "Hook action project is no longer authorized."
+            HookWriteError::Invalid("Hook action project is no longer authorized.")
         );
     }
     if let HookAction::ConnectorNotification { bot_id, .. } = &draft.action {
@@ -50,7 +39,7 @@ pub(crate) async fn authority(
                 }
             )
             .await?,
-            "Notification Bot is no longer authorized."
+            HookWriteError::Invalid("Notification Bot is no longer authorized.")
         );
     }
     Ok(())
@@ -65,51 +54,71 @@ fn revision(value: i64) -> Result<()> {
 fn hash<T: serde::Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::HEXLOWER.encode(&Sha256::digest(serde_json::to_vec(value)?)))
 }
-async fn admin(database: &Database, principal: &Principal) -> Result<()> {
+pub async fn require_admin(database: &Database, principal: &Principal) -> Result<()> {
     ensure!(
         principal.is_admin() && q::authorized(database, principal.user_id()).await?,
         "Hooks require current administrator authority."
     );
     Ok(())
 }
-pub async fn list(database: &Database, principal: &Principal) -> Result<Vec<HookDefinition>> {
-    admin(database, principal).await?;
-    let definitions = q::list(database, principal.user_id()).await?;
+pub async fn list(
+    database: &Database,
+    principal: &Principal,
+    after: Option<&str>,
+) -> Result<Vec<HookDefinition>> {
+    require_admin(database, principal).await?;
+    if let Some(after) = after {
+        validation::id(after)?;
+    }
     // Keep definitions visible even after their project/Bot is unavailable; they
     // remain disabled/unusable, never rebound to another identically named scope.
-    Ok(definitions)
+    q::list(database, principal.user_id(), after.unwrap_or_default()).await
 }
+fn require_support(draft: &HookDraft, installation: &HookInstallation) -> Result<()> {
+    let support = validation::support(draft, installation);
+    ensure!(support.available, "{}", support.reason);
+    Ok(())
+}
+
 async fn save_in(
     tx: &mut Transaction<'_>,
     principal: &Principal,
     request: &HookSaveRequest,
+    installation: &HookInstallation,
 ) -> Result<HookDefinition> {
-    validation::id(&request.id)?;
-    validation::id(&request.mutation_id)?;
-    revision(request.expected_revision)?;
-    validation::validate(&request.draft)?;
-    authority(tx, principal, &request.draft).await?;
+    validation::id(&request.id)
+        .and_then(|()| validation::id(&request.mutation_id))
+        .and_then(|()| revision(request.expected_revision))
+        .and_then(|()| validation::validate(&request.draft))
+        .map_err(|_| HookWriteError::Invalid("Check the hook configuration."))?;
     let fingerprint = hash(&("save", request))?;
     if let Some(result) =
         q::mutation(tx, principal.user_id(), &request.mutation_id, &fingerprint).await?
     {
+        // Losing scope access can prevent returning a previous result, but it
+        // does not mean the original write was rejected.
+        authority(tx, principal, &request.draft)
+            .await
+            .map_err(|_| anyhow::anyhow!("Hook mutation result is unavailable."))?;
         return result
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("Invalid mutation result."));
     }
+    authority(tx, principal, &request.draft).await?;
     let existing = q::load(tx, principal.user_id(), &request.id).await?;
     ensure!(
         existing.as_ref().map_or(0, |v| v.definition.revision) == request.expected_revision,
-        "Hook changed; retained edits were not saved."
+        HookWriteError::Conflict
     );
-    if let Some(existing) = &existing {
-        authority(tx, principal, &existing.definition.draft).await?;
+    let enabled = existing.is_some_and(|v| v.definition.enabled);
+    if enabled {
+        require_support(&request.draft, installation)?;
     }
     let definition = HookDefinition {
         id: request.id.clone(),
         revision: request.expected_revision + 1,
-        enabled: existing.is_some_and(|v| v.definition.enabled),
+        enabled,
         draft: request.draft.clone(),
     };
     ensure!(
@@ -120,7 +129,7 @@ async fn save_in(
             request.expected_revision
         )
         .await?,
-        "Hook save conflict or hook limit reached; no changes saved."
+        HookWriteError::Invalid("Hook save was refused or the hook limit was reached.")
     );
     q::record_mutation(
         tx,
@@ -132,49 +141,91 @@ async fn save_in(
     .await?;
     Ok(definition)
 }
+/// A confirmed rejection of a hook configuration write.
+#[derive(Debug)]
+pub enum HookWriteError {
+    Conflict,
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for HookWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Conflict => "Hook changed or the mutation ID was used for a different change.",
+            Self::Invalid(message) => message,
+        })
+    }
+}
+
+impl std::error::Error for HookWriteError {}
+
 pub async fn save(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     request: HookSaveRequest,
+    installation: &HookInstallation,
 ) -> Result<HookDefinition> {
-    admin(database, principal).await?;
-    let mut tx = database.write_transaction().await?;
-    let result = save_in(&mut tx, principal, &request).await?;
+    let principal = caller.principal();
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    let result = save_in(&mut tx, principal, &request, installation).await?;
     tx.commit().await?;
     Ok(result)
 }
+/// A hook write reached commit, but the caller cannot assume its result.
 pub async fn import(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     request: HookImportRequest,
 ) -> Result<Vec<HookDefinition>> {
-    admin(database, principal).await?;
+    let principal = caller.principal();
     ensure!(
         !request.definitions.is_empty() && request.definitions.len() <= 32,
-        "Import 1–32 reviewed hook definitions."
+        HookWriteError::Invalid("Import 1–32 reviewed hook definitions.")
     );
     let mut ids = std::collections::HashSet::new();
     let mut mutations = std::collections::HashSet::new();
-    ensure!(request.definitions.iter().all(|d| d.expected_revision == 0 && ids.insert(&d.id) && mutations.insert(&d.mutation_id)), "Import needs fresh unique definitions and mutation identities; no existing hook is overwritten.");
-    let mut tx = database.write_transaction().await?;
+    ensure!(
+        request.definitions.iter().all(|d| {
+            d.expected_revision == 0 && ids.insert(&d.id) && mutations.insert(&d.mutation_id)
+        }),
+        HookWriteError::Invalid("Import needs fresh hook and mutation IDs.")
+    );
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
     let mut definitions = Vec::new();
+    // Import only accepts fresh definitions, which always start disabled.
+    let installation = HookInstallation::default();
     for request in request.definitions {
-        definitions.push(save_in(&mut tx, principal, &request).await?);
+        definitions.push(save_in(&mut tx, principal, &request, &installation).await?);
     }
     tx.commit().await?;
     Ok(definitions)
 }
 pub async fn enable(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     request: HookEnableRequest,
     installation: &HookInstallation,
 ) -> Result<HookDefinition> {
-    admin(database, principal).await?;
+    let principal = caller.principal();
     validation::id(&request.id)?;
     validation::id(&request.mutation_id)?;
     revision(request.expected_revision)?;
-    let mut tx = database.write_transaction().await?;
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
     let fingerprint = hash(&("enable", &request))?;
     if let Some(result) = q::mutation(
         &mut tx,
@@ -200,8 +251,7 @@ pub async fn enable(
     if request.enabled {
         authority(&mut tx, principal, &stored.definition.draft).await?;
         validation::validate(&stored.definition.draft)?;
-        let support = validation::support(&stored.definition.draft, installation);
-        ensure!(support.available, "{}", support.reason);
+        require_support(&stored.definition.draft, installation)?;
     }
     ensure!(
         q::enable(
@@ -227,12 +277,8 @@ pub async fn enable(
     tx.commit().await?;
     Ok(stored.definition)
 }
-pub async fn delete(
-    database: &Database,
-    principal: &Principal,
-    request: HookDeleteRequest,
-) -> Result<()> {
-    admin(database, principal).await?;
+pub async fn delete(caller: &AuthenticatedCaller, request: HookDeleteRequest) -> Result<()> {
+    let principal = caller.principal();
     validation::id(&request.id)?;
     validation::id(&request.mutation_id)?;
     revision(request.expected_revision)?;
@@ -240,7 +286,13 @@ pub async fn delete(
         request.confirmed,
         "Confirm removal on this machine; existing invocation history is retained."
     );
-    let mut tx = database.write_transaction().await?;
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
     let fingerprint = hash(&("delete", &request))?;
     if q::mutation(
         &mut tx,
@@ -273,16 +325,22 @@ pub async fn delete(
     .await?;
     tx.commit().await
 }
+/// A hook duplicate request was rejected before writing a new definition.
 pub async fn duplicate(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     request: HookDuplicateRequest,
 ) -> Result<HookDefinition> {
-    admin(database, principal).await?;
+    let principal = caller.principal();
     validation::id(&request.source_id)?;
     validation::id(&request.new_id)?;
     validation::id(&request.mutation_id)?;
-    let mut tx = database.write_transaction().await?;
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
     let fingerprint = hash(&("duplicate", &request))?;
     if let Some(result) = q::mutation(
         &mut tx,
@@ -299,10 +357,10 @@ pub async fn duplicate(
     }
     let stored = q::load(&mut tx, principal.user_id(), &request.source_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Hook unavailable."))?;
+        .ok_or(HookWriteError::Invalid("Hook unavailable."))?;
     ensure!(
         stored.definition.revision == request.expected_revision,
-        "Source hook changed; duplication was not applied."
+        HookWriteError::Invalid("Source hook changed; duplication was not applied.")
     );
     let mut draft = stored.definition.draft;
     match &mut draft.action {
@@ -313,7 +371,20 @@ pub async fn duplicate(
         } => command.secrets.clear(),
         _ => {}
     }
-    authority(&mut tx, principal, &draft).await?;
+    authority(&mut tx, principal, &draft)
+        .await
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<HookWriteError>(),
+                Some(HookWriteError::Invalid(_))
+            ) {
+                error.context(HookWriteError::Invalid(
+                    "Hook scope is no longer authorized.",
+                ))
+            } else {
+                error
+            }
+        })?;
     let definition = HookDefinition {
         id: request.new_id,
         revision: 1,
@@ -322,7 +393,7 @@ pub async fn duplicate(
     };
     ensure!(
         q::save(&mut tx, principal.user_id(), &definition, 0).await?,
-        "Duplicate identity already exists or hook limit reached."
+        HookWriteError::Invalid("Duplicate identity already exists or hook limit reached.")
     );
     q::record_mutation(
         &mut tx,
@@ -340,7 +411,7 @@ pub async fn activity(
     principal: &Principal,
     request: HookActivityRequest,
 ) -> Result<HookActivityPage> {
-    admin(database, principal).await?;
+    require_admin(database, principal).await?;
     ensure!(
         (1..=100).contains(&request.limit) && request.before_sequence.is_none_or(|n| n > 0),
         "Invalid hook activity page."
@@ -357,7 +428,7 @@ pub async fn preview_test(
     expected_revision: i64,
     installation: &HookInstallation,
 ) -> Result<HookTestPreview> {
-    admin(database, principal).await?;
+    require_admin(database, principal).await?;
     validation::id(&id)?;
     let mut tx = database.transaction().await?;
     let stored = q::load(&mut tx, principal.user_id(), &id)
@@ -368,21 +439,23 @@ pub async fn preview_test(
         "Hook changed; inspect the latest test preview."
     );
     authority(&mut tx, principal, &stored.definition.draft).await?;
-    let mut support = validation::support(&stored.definition.draft, installation);
-    if matches!(
-        stored.definition.draft.action,
-        HookAction::ManagedFormatter { .. }
-            | HookAction::ConnectorNotification { .. }
-            | HookAction::Check {
-                check: HookCheck::FileRevisionUnchanged
-            }
-    ) {
-        if support.available {
-            support = HookSupport {
-                available: false,
-                reason: "This hook can't be tested from Settings.".into(),
-            };
+    let draft = &stored.definition.draft;
+    let support = validation::test_support(draft, installation);
+    let consequence = if !support.available {
+        ""
+    } else if matches!(
+        draft.action,
+        HookAction::Check {
+            check: HookCheck::FileExists { .. }
         }
-    }
-    Ok(HookTestPreview { definition: stored.definition, support, consequence: "Test is an explicit authorized action, not a safety guarantee. Commands may change files or use network; notifications send externally. No inference, new grant or automatic retry. File-event tests require captured targets and are unavailable from this generic Settings test.".into() })
+    ) {
+        "Checks whether the saved project file exists."
+    } else {
+        "Runs the saved command without a sandbox. It may change files or use the network."
+    };
+    Ok(HookTestPreview {
+        definition: stored.definition,
+        support,
+        consequence: consequence.into(),
+    })
 }

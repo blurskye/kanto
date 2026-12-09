@@ -9,7 +9,7 @@ use kanto_contracts::{
     mcp_settings::McpTransport,
     secrets::{
         ChangeSecretRequest, SaveSecretRequest, SecretConsumer, SecretConsumerKind, SecretRef,
-        SecretView,
+        SecretView, SetProjectSecretGrant,
     },
 };
 use kanto_frontend_shared::presentation::secrets::state_label;
@@ -21,14 +21,58 @@ pub(crate) async fn list(machine_id: String) -> Result<Vec<SecretRow>, String> {
 
 pub(crate) async fn list_project(
     machine_id: String,
-    project_id: Option<i64>,
+    project_directory_id: Option<String>,
 ) -> Result<Vec<SecretRow>, String> {
     let connection = machines::connection(&machine_id)?;
     let mut after = None;
     let mut rows = Vec::new();
     loop {
         let page = connection
-            .list_secrets(project_id.map(|id| id.to_string()), after)
+            .list_secrets(project_directory_id.clone(), after)
+            .await
+            .map_err(describe)?;
+        for secret in page.items {
+            rows.push(row(secret)?);
+        }
+        after = page.next_after;
+        if after.is_none() {
+            return Ok(rows);
+        }
+    }
+}
+
+pub(crate) async fn set_project_grant(
+    machine_id: String,
+    secret_id: String,
+    revision: i64,
+    project_id: i64,
+    directory_id: String,
+    granted: bool,
+) -> Result<(), String> {
+    machines::connection(&machine_id)?
+        .set_project_secret_grant(SetProjectSecretGrant {
+            reference: SecretRef {
+                id: secret_id,
+                revision,
+            },
+            project: kanto_contracts::projects::SavedProjectIdentity {
+                project_id,
+                directory_id,
+            },
+            granted,
+        })
+        .await
+        .map_err(describe)?;
+    Ok(())
+}
+
+pub(crate) async fn list_bot(machine_id: String, bot_id: String) -> Result<Vec<SecretRow>, String> {
+    let connection = machines::connection(&machine_id)?;
+    let mut after = None;
+    let mut rows = Vec::new();
+    loop {
+        let page = connection
+            .list_bot_secrets(bot_id.clone(), after)
             .await
             .map_err(describe)?;
         for secret in page.items {
@@ -79,6 +123,14 @@ pub(crate) async fn candidates(
 ) -> Result<String, String> {
     let connection = machines::connection(&machine_id)?;
     let mut items = Vec::new();
+    if after.is_none() {
+        items.push(json!({
+            "consumer": SecretConsumer::shell(),
+            "label": "Shell commands",
+            "project_directory_id": project_directory_id,
+            "machine_only": false,
+        }));
+    }
     // Proxies are machine-wide and cannot use a project secret. Their inventory
     // is bounded by NetworkSettings and appears only on the first page.
     if after.is_none() && project_directory_id.is_none() {
@@ -88,6 +140,7 @@ pub(crate) async fn candidates(
                 "consumer": SecretConsumer { kind: SecretConsumerKind::ProxyPassword, id: proxy.id, slot: "password".into() },
                 "label": proxy.label,
                 "project_directory_id": null,
+                "machine_only": true,
             }));
         }
     }
@@ -96,8 +149,9 @@ pub(crate) async fn candidates(
         .await
         .map_err(describe)?;
     for server in page.items {
-        let (directory, slots) = match server.definition.transport {
-            McpTransport::StreamableHttp { .. } => (None, vec!["BEARER_TOKEN".to_owned()]),
+        // An HTTP bearer is machine-wide: a project's or a bot's secret can't fill it.
+        let (directory, slots, machine_only) = match server.definition.transport {
+            McpTransport::StreamableHttp { .. } => (None, vec!["BEARER_TOKEN".to_owned()], true),
             McpTransport::Stdio {
                 project_id,
                 environment,
@@ -108,6 +162,7 @@ pub(crate) async fn candidates(
                     .into_iter()
                     .map(|binding| binding.name)
                     .collect(),
+                false,
             ),
         };
         if project_directory_id.is_some() && directory != project_directory_id {
@@ -118,44 +173,18 @@ pub(crate) async fn candidates(
                 "consumer": SecretConsumer { kind: SecretConsumerKind::McpEnvironment, id: server.reference.id.clone(), slot },
                 "label": server.definition.label,
                 "project_directory_id": directory,
+                "machine_only": machine_only,
             }));
         }
     }
     Ok(json!({"items": items, "next_after": page.next_after}).to_string())
 }
 
-async fn save_consumer_change(
-    connection: &impl SecretsConnection,
-    selected: SecretRow,
-    consumers: String,
-) -> Result<SecretRow, String> {
-    let mut definition: kanto_contracts::secrets::SecretDefinition =
-        serde_json::from_str(&selected.definition).map_err(describe)?;
-    definition.consumers = serde_json::from_str(&consumers).map_err(describe)?;
-    let request = SaveSecretRequest {
-        id: selected.id,
-        expected_revision: Some(selected.revision),
-        definition,
-        replacement: None,
-    };
-    row(connection.save_secret(request).await.map_err(describe)?)
-}
-
-pub(crate) async fn save_consumers(
-    machine_id: String,
-    selected: SecretRow,
-    consumers: String,
-) -> Result<SecretRow, String> {
-    let connection = machines::connection(&machine_id)?;
-    save_consumer_change(&connection, selected, consumers).await
-}
-
-pub(crate) async fn save(machine_id: String, request: String) -> Result<(), String> {
+pub(crate) async fn save(machine_id: String, request: String) -> Result<SecretRow, String> {
     let request: SaveSecretRequest =
         serde_json::from_str(&request).map_err(|_| "Invalid secret details.".to_owned())?;
     let connection = machines::connection(&machine_id)?;
-    connection.save_secret(request).await.map_err(describe)?;
-    Ok(())
+    row(connection.save_secret(request).await.map_err(describe)?)
 }
 
 pub(crate) async fn revoke(machine_id: String, id: String, revision: i64) -> Result<(), String> {
@@ -214,39 +243,5 @@ mod tests {
         assert!(audit_page(&connection, "other".into(), Some(17))
             .await
             .is_err());
-    }
-
-    #[tokio::test]
-    async fn removing_a_consumer_keeps_the_selected_definition_and_never_sends_a_value() {
-        let consumer = json!({"kind": "proxy_password", "id": "keep", "slot": "password"});
-        let original = json!({"name": "Key", "project_id": null, "expires_at": 99, "consumers": [
-            consumer, {"kind": "proxy_password", "id": "remove", "slot": "password"}
-        ]});
-        let kept = json!([consumer]);
-        let mut definition = original.clone();
-        definition["consumers"] = kept.clone();
-        let connection = InProcessConnection::from_dispatch(move |path, body, _| {
-            assert_eq!(path, "/api/settings/secrets/save");
-            assert_eq!(
-                body["request"],
-                json!({
-                    "id": "selected", "expected_revision": 7, "definition": definition, "replacement": null
-                })
-            );
-            let reply = json!({"reference": {"id": "selected", "revision": 8},
-                "definition": definition, "state": "configured", "source": "stored", "updated_at": 1});
-            Box::pin(async move { Ok(InProcessBody::from_bytes(reply.to_string().into_bytes())) })
-        });
-        let selected = SecretRow {
-            id: "selected".into(),
-            revision: 7,
-            definition: original.to_string(),
-            name: "Key".into(),
-            state: "Configured".into(),
-        };
-        let saved = save_consumer_change(&connection, selected, kept.to_string())
-            .await
-            .unwrap();
-        assert_eq!((saved.id.as_str(), saved.revision), ("selected", 8));
     }
 }

@@ -38,8 +38,20 @@ pub fn tool_summary(
         (ToolPresentationKind::Edit, false) => "Edited",
         (ToolPresentationKind::Write, true) => "Writing",
         (ToolPresentationKind::Write, false) => "Wrote",
-        (ToolPresentationKind::Command, true) => "Running",
-        (ToolPresentationKind::Command, false) => "Ran",
+        (ToolPresentationKind::Command, _) => match (tool.name.as_str(), running) {
+            ("command_run", true) => "Running",
+            ("command_run", false) => "Ran",
+            ("command_list", true) => "Listing background commands",
+            ("command_list", false) => "Listed background commands",
+            ("command_output", true) => "Reading background output",
+            ("command_output", false) => "Read background output",
+            ("command_stop", true) => "Stopping background command",
+            ("command_stop", false) => "Stopped background command",
+            _ => presentation
+                .map(|p| p.title.as_str())
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&tool.title),
+        },
         (ToolPresentationKind::Search, _) => "Search",
         (ToolPresentationKind::Fetch, true) => "Fetching",
         (ToolPresentationKind::Fetch, false) => "Fetched",
@@ -68,8 +80,12 @@ pub fn tool_summary(
                 .unwrap_or(&tool.title)
                 .to_owned()
         }
-        (ToolPresentationKind::Todo, true) => "Updating todo list",
-        (ToolPresentationKind::Todo, false) => "Updated todo list",
+        (ToolPresentationKind::Todo, _) => match (tool.name.as_str(), running) {
+            ("todo_list", true) => "Reading todo list",
+            ("todo_list", false) => "Read todo list",
+            (_, true) => "Updating todo list",
+            (_, false) => "Updated todo list",
+        },
         (ToolPresentationKind::Other, _) => {
             return presentation
                 .map(|value| value.title.as_str())

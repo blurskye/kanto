@@ -1,5 +1,6 @@
 //! Revisioned MCP settings, protected credentials and shared tool validation for HTTP and stdio.
 use super::{streamable_http::Session, DispatchGuard};
+use crate::credentials::scrub::{RedactionCollision, Scrubber};
 pub use crate::storage::db::queries::mcp_settings::RevisionConflict;
 use crate::{
     configuration::network::{CapturedHttpClient, NetworkSettings, NetworkTarget},
@@ -7,18 +8,42 @@ use crate::{
         named::{NamedSecrets, SecretEnvironment},
         CredentialCustody,
     },
-    identity::Principal,
+    identity::{caller::AuthenticatedCaller, Principal},
     storage::db::{
         queries::{credentials::named as authority, mcp_settings as q},
-        Database,
+        Database, Transaction,
     },
 };
 use kanto_contracts::{
     mcp::{McpResult, McpToolSummary},
     mcp_settings::*,
     network_settings::NetworkScope,
-    secrets::SecretConsumerKind,
+    secrets::{SecretConsumerKind, SecretRef},
 };
+use std::time::Duration;
+
+mod import;
+
+#[derive(Debug)]
+pub enum Failure {
+    Invalid,
+    Forbidden,
+    Unconfirmed,
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "Invalid MCP settings.",
+            Self::Forbidden => "MCP settings are not authorized.",
+            Self::Unconfirmed => {
+                "Couldn't confirm discovery. Check its status before trying again."
+            }
+        })
+    }
+}
+
+impl std::error::Error for Failure {}
 
 #[derive(Clone)]
 pub struct McpSettings {
@@ -51,76 +76,139 @@ impl McpSettings {
         );
     }
 
+    async fn commit_settings(
+        &self,
+        tx: Transaction<'_>,
+        principal: &str,
+        retire: Option<(&str, i64)>,
+    ) -> anyhow::Result<()> {
+        let Some((id, revision)) = retire else {
+            return tx.commit().await;
+        };
+        let settings = self.stdio.settings_commit.lock().await;
+        tx.commit().await?;
+        let stop = self.stdio.remove(principal, id, revision);
+        drop(settings);
+        stop.await;
+        Ok(())
+    }
+
     pub async fn list(&self, p: &Principal, after: Option<&str>) -> anyhow::Result<McpPage> {
         let mut tx = self.database.transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), None, true).await?;
+        authorize_settings(&mut tx, p.user_id(), None).await?;
         let page = q::list(&mut tx, p.user_id(), after.unwrap_or("")).await?;
         tx.commit().await?;
         Ok(page)
     }
-    pub async fn save(&self, p: &Principal, r: SaveMcpServer) -> anyhow::Result<McpServerView> {
-        validate(&r.definition)?;
+    pub async fn save(
+        &self,
+        caller: &AuthenticatedCaller,
+        r: SaveMcpServer,
+    ) -> anyhow::Result<McpServerView> {
+        validate(&r.definition).map_err(|_| Failure::Invalid)?;
+        anyhow::ensure!(q::definition_fits_page(&r.definition)?, Failure::Invalid);
+        let p = caller.principal();
+        caller.require_resources(&self.database, p.user_id(), &self.custody)?;
+        caller.verify().await?;
         let mut tx = self.database.write_transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), project(&r.definition), true).await?;
+        caller.verify_in_transaction(&mut tx).await?;
+        authorize_settings(&mut tx, p.user_id(), project(&r.definition)).await?;
         let view = q::save(&mut tx, p.user_id(), &r).await?;
-        Self::changed(&mut tx, p);
-        tx.commit().await?;
-        self.stdio.remove(p.user_id(), &r.definition.id).await;
-        Ok(view)
+        let retired = r
+            .expected_revision
+            .filter(|rev| *rev != view.reference.revision);
+        if retired.is_some() || r.expected_revision.is_none() {
+            Self::changed(&mut tx, p);
+        }
+        self.commit_settings(
+            tx,
+            p.user_id(),
+            retired.map(|rev| (r.definition.id.as_str(), rev)),
+        )
+        .await?;
+        q::settings_view(view)
     }
     pub async fn configure(
         &self,
-        p: &Principal,
+        caller: &AuthenticatedCaller,
         r: ConfigureMcpServer,
     ) -> anyhow::Result<McpServerView> {
+        let p = caller.principal();
+        caller.require_resources(&self.database, p.user_id(), &self.custody)?;
         let mut tx = self.database.write_transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), None, true).await?;
+        caller.verify_in_transaction(&mut tx).await?;
+        authorize_settings(&mut tx, p.user_id(), None).await?;
         let row = q::load(&mut tx, p.user_id(), &r.reference.id)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("MCP missing."))?;
+            .ok_or(RevisionConflict)?;
         anyhow::ensure!(
-            r.granted_tools.len() <= 256
-                && r.granted_tools
-                    .iter()
-                    .all(|t| row.tools.iter().any(|known| known.name == *t))
-                && (r.granted_tools.is_empty() || row.discovery == DiscoveryState::Confirmed),
-            "Only confirmed discovered tools can be explicitly granted."
+            row.reference == r.reference
+                && r.expected_discovery
+                    .is_none_or(|state| state == row.discovery),
+            RevisionConflict
         );
+        let mut seen = std::collections::BTreeSet::new();
+        anyhow::ensure!(
+            r.allowed_tools.len() <= 256
+                && r.allowed_tools
+                    .iter()
+                    .all(|t| seen.insert(t) && row.tools.iter().any(|known| known.name == *t))
+                && (row.discovery == DiscoveryState::Confirmed
+                    || r.allowed_tools
+                        .iter()
+                        .all(|t| row.allowed_tools.contains(t))),
+            Failure::Invalid
+        );
+        let policy =
+            crate::storage::db::queries::tool_policy_settings::load(&mut tx, p.user_id()).await?;
+        anyhow::ensure!(policy.revision == r.policy_revision, RevisionConflict);
+        let before = crate::tools::installed::enabled_count(&mut tx, p.user_id()).await?;
+        crate::tools::installed::set_selection(
+            &mut tx,
+            p.user_id(),
+            policy,
+            row.tools.iter().map(|tool| {
+                (
+                    r.reference.tool_policy_key(&tool.name),
+                    r.allowed_tools.contains(&tool.name),
+                )
+            }),
+        )
+        .await?;
         let view = q::configure(&mut tx, p.user_id(), &r).await?;
-        let mcp_count: usize = q::enabled_servers(&mut tx, p.user_id())
-            .await?
-            .iter()
-            .map(|server| server.granted_tools.len())
-            .sum();
-        let extension_count: usize =
-            crate::storage::db::queries::extension_settings::enabled_bundles(&mut tx, p.user_id())
-                .await?
-                .iter()
-                .map(|(_, _, grants)| grants.len())
-                .sum();
-        anyhow::ensure!(mcp_count + extension_count <= 256, "Installed tools exceed the total limit of 256; reduce grants before enabling this server.");
+        crate::tools::installed::check_limits(&mut tx, p.user_id(), before).await?;
         Self::changed(&mut tx, p);
-        tx.commit().await?;
-        if !view.enabled {
-            self.stdio.remove(p.user_id(), &r.reference.id).await;
-        }
-        Ok(view)
+        self.commit_settings(
+            tx,
+            p.user_id(),
+            (!view.enabled).then_some((r.reference.id.as_str(), r.reference.revision)),
+        )
+        .await?;
+        q::settings_view(view)
     }
-    pub async fn remove(&self, p: &Principal, r: McpRef) -> anyhow::Result<()> {
+    pub async fn remove(&self, caller: &AuthenticatedCaller, r: McpRef) -> anyhow::Result<()> {
+        let p = caller.principal();
+        caller.require_resources(&self.database, p.user_id(), &self.custody)?;
+        caller.verify().await?;
         let mut tx = self.database.write_transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), None, true).await?;
+        caller.verify_in_transaction(&mut tx).await?;
+        authorize_settings(&mut tx, p.user_id(), None).await?;
         q::remove(&mut tx, p.user_id(), &r).await?;
         Self::changed(&mut tx, p);
-        tx.commit().await?;
-        self.stdio.remove(p.user_id(), &r.id).await;
+        self.commit_settings(tx, p.user_id(), Some((r.id.as_str(), r.revision)))
+            .await?;
         Ok(())
     }
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         q::reconcile(&self.database).await
     }
-    pub async fn discovery(&self, p: &Principal, id: &str) -> anyhow::Result<McpDiscoveryView> {
+    pub async fn discovery(
+        &self,
+        p: &Principal,
+        id: &str,
+    ) -> anyhow::Result<Option<McpDiscoveryView>> {
         let mut tx = self.database.transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), None, true).await?;
+        authorize_settings(&mut tx, p.user_id(), None).await?;
         let view = q::discovery(&mut tx, p.user_id(), id).await?;
         tx.commit().await?;
         Ok(view)
@@ -128,47 +216,110 @@ impl McpSettings {
     /// Explicit external metadata effect. Accepted operation ID precedes initialize/discovery.
     pub async fn discover(
         &self,
-        caller: &crate::identity::caller::AuthenticatedCaller,
+        caller: &AuthenticatedCaller,
+        r: DiscoverMcpTools,
+    ) -> anyhow::Result<McpServerView> {
+        caller.require_resources(&self.database, caller.principal().user_id(), &self.custody)?;
+        anyhow::ensure!(
+            crate::policy::settings::safe_id(&r.operation_id),
+            Failure::Invalid
+        );
+        let settings = self.clone();
+        let captured = caller.clone();
+        // An accepted discovery still records its outcome if the API waiter disconnects.
+        caller
+            .owner()
+            .spawn(crate::resources::OwnedWork::Effect, None, async move {
+                settings.discover_owned(&captured, r).await
+            })
+            .ok_or_else(|| anyhow::anyhow!("Runtime is stopping."))?
+            .await?
+    }
+
+    async fn discover_owned(
+        &self,
+        caller: &AuthenticatedCaller,
         r: DiscoverMcpTools,
     ) -> anyhow::Result<McpServerView> {
         let p = caller.principal();
-        caller.require_resources(&self.database, p.user_id(), &self.custody)?;
         caller.verify().await?;
-        anyhow::ensure!(
-            crate::policy::settings::safe_id(&r.operation_id),
-            "Invalid discovery identity."
-        );
         let row = {
             let mut tx = self.database.write_transaction().await?;
-            authority::authorize(&mut tx, p.user_id(), None, true).await?;
+            caller
+                .verify_in_transaction(&mut tx)
+                .await
+                .map_err(settings_authority_error)?;
+            authorize_settings(&mut tx, p.user_id(), None).await?;
             let row = q::load(&mut tx, p.user_id(), &r.reference.id)
                 .await?
-                .ok_or_else(|| anyhow::anyhow!("MCP missing."))?;
+                .ok_or(RevisionConflict)?;
             anyhow::ensure!(
                 row.reference == r.reference && row.enabled,
-                "MCP configuration changed or disabled."
+                RevisionConflict
             );
             q::claim_discovery(&mut tx, p.user_id(), &r).await?;
             Self::changed(&mut tx, p);
             tx.commit().await?;
             row
         };
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.discover_tools(caller, &row),
-        )
-        .await;
-        let result = result
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP discovery timed out; outcome unknown.")));
-        let tools = result.as_ref().ok();
+        let result = tokio::select! {
+            _ = caller.owner().wait_for_stop() => Err(anyhow::anyhow!("Runtime is stopping.")),
+            result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                self.discover_tools(caller, &row),
+            ) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("MCP discovery timed out; outcome unknown."))),
+        };
+        let view = match self
+            .settle_discovery(caller, &r, result.as_deref().ok())
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                let mut delay = Duration::from_millis(250);
+                loop {
+                    tokio::select! {
+                        _ = caller.owner().wait_for_stop() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    tokio::select! {
+                        _ = caller.owner().wait_for_stop() => break,
+                        settled = self.settle_discovery(caller, &r, None) => {
+                            if settled.is_ok() {
+                                break;
+                            }
+                        }
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                }
+                return Err(error);
+            }
+        };
+        result?;
+        caller.verify().await?;
+        view
+    }
+
+    async fn settle_discovery(
+        &self,
+        caller: &AuthenticatedCaller,
+        r: &DiscoverMcpTools,
+        tools: Option<&[McpToolSummary]>,
+    ) -> anyhow::Result<anyhow::Result<McpServerView>> {
+        let p = caller.principal();
         let mut tx = self.database.write_transaction().await?;
-        // Settlement records actual unknown even if authority was revoked. Publication still requires authority.
-        q::settle_discovery(&mut tx, p.user_id(), &r, tools.map(Vec::as_slice)).await?;
+        // Record unknown after denial, without letting a revoked caller publish metadata.
+        let result = match tools {
+            Some(tools) => caller.verify_in_transaction(&mut tx).await.map(|()| tools),
+            None => Err(anyhow::anyhow!("Discovery outcome is unknown.")),
+        };
+        q::settle_discovery(&mut tx, p.user_id(), &r, result.ok()).await?;
         Self::changed(&mut tx, p);
         // Read the settled operation and its result together, not an unrelated
         // edit that might commit after discovery.
         let view = async {
-            let operation = q::discovery(&mut tx, p.user_id(), &r.operation_id).await?;
+            let operation = q::discovery(&mut tx, p.user_id(), &r.operation_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Discovery operation missing."))?;
             anyhow::ensure!(
                 operation.reference == r.reference && operation.state == DiscoveryState::Confirmed,
                 RevisionConflict
@@ -178,21 +329,30 @@ impl McpSettings {
                 .ok_or_else(|| anyhow::anyhow!(RevisionConflict))
         }
         .await;
-        tx.commit().await?;
-        let mut tx = self.database.transaction().await?;
-        authority::authorize(&mut tx, p.user_id(), None, true).await?;
-        tx.commit().await?;
-        result?;
-        view
+        let retire = view.as_ref().is_ok_and(|view| {
+            view.reference.revision > r.reference.revision
+                && matches!(view.definition.transport, McpTransport::Stdio { .. })
+        });
+        self.commit_settings(
+            tx,
+            p.user_id(),
+            retire.then_some((r.reference.id.as_str(), r.reference.revision)),
+        )
+        .await?;
+        Ok(view)
     }
+
     async fn discover_tools(
         &self,
-        caller: &crate::identity::caller::AuthenticatedCaller,
+        caller: &AuthenticatedCaller,
         row: &McpServerView,
     ) -> anyhow::Result<Vec<McpToolSummary>> {
         let principal = caller.principal().user_id();
         let capture = self.capture(principal, row).await?;
+        let bindings = secret_bindings(&row.definition.transport);
+        let secrets = self.secrets(principal, row, None, &bindings).await?;
         let guard = Guard {
+            bindings,
             owner: self.clone(),
             principal: principal.to_owned(),
             reference: row.reference.clone(),
@@ -202,7 +362,6 @@ impl McpSettings {
             tool: None,
             authority: None,
         };
-        let secrets = self.secrets(principal, row).await?;
         let result = async {
             match &row.definition.transport {
                 McpTransport::StreamableHttp { endpoint, .. } => {
@@ -226,13 +385,14 @@ impl McpSettings {
                 }
                 McpTransport::Stdio { .. } => {
                     let cwd = self
-                        .working_directory(principal, project(&row.definition), None)
+                        .working_directory(principal, project(&row.definition))
                         .await?;
                     let session = self
                         .stdio
                         .connect(
                             principal,
                             &row.definition,
+                            row.reference.revision,
                             &cwd,
                             &secrets
                                 .values()
@@ -246,41 +406,27 @@ impl McpSettings {
             }
         }
         .await;
-        let raw = result.map_err(|e| anyhow::anyhow!(secrets.redact_output(&format!("{e:#}"))))?;
-        let mut names = std::collections::BTreeSet::new();
-        let mut tools = vec![];
-        for mut value in raw {
-            // Defensive exact-value masking, not a claim to stop malicious exfiltration.
-            // Masking decoded strings keeps a secret with quotes or newlines intact.
-            secrets.redact_json(&mut value);
-            let name = value
-                .get("name")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("MCP tool omitted identity."))?;
+        let scrub = Scrubber::load(&self.database)
+            .await?
+            .combined(&secrets.scrubber());
+        let raw = result.map_err(|e| anyhow::anyhow!(scrub.redact_output(&format!("{e:#}"))))?;
+        let mut tools = Vec::with_capacity(raw.len());
+        for mut tool in raw {
             anyhow::ensure!(
-                crate::policy::settings::safe_id(name) && names.insert(name.to_owned()),
-                "Invalid or duplicate MCP tool."
+                !scrub.contains(&tool.name)
+                    && mask_schema_annotations(&scrub, &mut tool.input_schema),
+                "MCP tool identity or schema contains a configured secret."
             );
-            let schema = value
-                .get("inputSchema")
-                .filter(|v| v.is_object())
-                .ok_or_else(|| anyhow::anyhow!("MCP tool omitted object schema."))?;
-            anyhow::ensure!(
-                serde_json::to_vec(&value)?.len() <= 64 * 1024,
-                "MCP tool metadata exceeds bound."
-            );
+            let description = scrub.redact_output(&tool.description);
             tools.push(McpToolSummary {
                 server_id: row.reference.id.clone(),
-                name: name.into(),
-                description: value
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .into(),
-                input_schema: schema.clone(),
+                name: tool.name,
+                description,
+                input_schema: tool.input_schema,
             });
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
+        q::check_discovery_size(row, &tools)?;
         Ok(tools)
     }
     /// Existing run dispatcher must persist tool intent first and settle failures/unknown; no public raw-call route.
@@ -328,7 +474,7 @@ impl McpSettings {
             row.reference == *r
                 && row.enabled
                 && row.discovery == DiscoveryState::Confirmed
-                && row.granted_tools.iter().any(|t| t == tool),
+                && row.allowed_tools.iter().any(|t| t == tool),
             "MCP changed, disabled or tool not granted."
         );
         if matches!(row.definition.transport, McpTransport::Stdio { .. }) {
@@ -350,7 +496,22 @@ impl McpSettings {
             );
         }
         let capture = self.capture(principal, &row).await?;
+        let bot = if matches!(row.definition.transport, McpTransport::Stdio { .. }) {
+            crate::runs::bot_asks::current_bot(&self.database, &request).await?
+        } else {
+            None
+        };
+        let bindings = self.bindings_for_bot(principal, &row, bot.as_ref()).await?;
+        let secrets = self
+            .secrets(
+                principal,
+                &row,
+                bot.as_ref().map(|bot| bot.id.as_str()),
+                &bindings,
+            )
+            .await?;
         let guard = Guard {
+            bindings,
             owner: self.clone(),
             principal: principal.to_owned(),
             reference: r.clone(),
@@ -364,7 +525,6 @@ impl McpSettings {
             )),
             authority: crate::tools::dispatch::current_effect_authority(),
         };
-        let secrets = self.secrets(principal, &row).await?;
         let effect = async {
             let response = match &row.definition.transport {
                 McpTransport::StreamableHttp { endpoint, .. } => {
@@ -387,18 +547,14 @@ impl McpSettings {
                     called?
                 }
                 McpTransport::Stdio { .. } => {
-                    let cwd = self
-                        .working_directory(
-                            principal,
-                            request.project_directory_id.as_deref(),
-                            request.worktree.as_ref(),
-                        )
-                        .await?;
+                    let cwd =
+                        self.run_working_directory(request.project_directory_id.as_deref())?;
                     let session = self
                         .stdio
                         .connect(
                             principal,
                             &row.definition,
+                            row.reference.revision,
                             &cwd,
                             &secrets
                                 .values()
@@ -420,42 +576,64 @@ impl McpSettings {
                     && response.get("isError").is_none_or(|v| v.is_boolean()),
                 "MCP returned an invalid tool result; outcome unknown."
             );
-            // Decoded values first: a secret with quotes or newlines is escaped in JSON.
-            let mut response = response;
-            secrets.redact_json(&mut response);
-            let output = super::stringify_mcp_response(&response);
-            let output = secrets.redact_output(&output);
-            Ok::<_, anyhow::Error>(McpResult {
-                ok: !response
-                    .get("isError")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false),
-                output,
-            })
+            let ok = !response["isError"].as_bool().unwrap_or(false);
+            let scrub = Scrubber::load(&self.database)
+                .await?
+                .combined(&secrets.scrubber());
+            scrub.check_json_keys(&response)?;
+            let mut output = scrub.redact_output(&super::stringify_mcp_response(response));
+            output.truncate(output.floor_char_boundary(output.len().min(96 * 1024)));
+            Ok::<_, anyhow::Error>(McpResult { ok, output })
         };
+        let errors = Scrubber::load(&self.database)
+            .await?
+            .combined(&secrets.scrubber());
         tokio::time::timeout(std::time::Duration::from_secs(30), effect)
             .await
             .map_err(|_| anyhow::anyhow!("MCP outcome unknown after timeout; do not replay."))?
             // Model-facing errors. HTTP errors can carry URLs, so only local command output is shown.
             .map_err(|e| {
-                if matches!(row.definition.transport, McpTransport::Stdio { .. }) {
-                    anyhow::anyhow!(secrets.redact_output(&format!("{e:#}")))
+                if e.is::<RedactionCollision>() {
+                    e
+                } else if matches!(row.definition.transport, McpTransport::Stdio { .. }) {
+                    anyhow::anyhow!(errors.redact_output(&format!("{e:#}")))
                 } else {
                     anyhow::anyhow!("MCP operation failed or outcome unknown.")
                 }
             })
     }
+    fn run_working_directory(
+        &self,
+        project: Option<&str>,
+    ) -> anyhow::Result<super::stdio::WorkingDirectory> {
+        #[cfg(unix)]
+        {
+            let selected = crate::projects::lease::selected_id()?;
+            anyhow::ensure!(
+                project.is_none() || project == selected.as_deref(),
+                "Run project does not match the pinned directory."
+            );
+            if selected.is_some() {
+                crate::projects::lease::with_project(super::stdio::WorkingDirectory::new)
+            } else {
+                super::stdio::WorkingDirectory::new(&crate::projects::Directory::at(
+                    &self.data_dir,
+                )?)
+            }
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("Local MCP servers are not available on this system yet.")
+    }
+
     async fn working_directory(
         &self,
         principal: &str,
         project: Option<&str>,
-        worktree: Option<&crate::runs::children::worktree::WorkerWorktree>,
     ) -> anyhow::Result<super::stdio::WorkingDirectory> {
         #[cfg(unix)]
         {
             let Some(project) = project else {
-                anyhow::ensure!(worktree.is_none(), "Isolated MCP work requires a project.");
-                return super::stdio::WorkingDirectory::new(crate::projects::Directory::at(
+                return super::stdio::WorkingDirectory::new(&crate::projects::Directory::at(
                     &self.data_dir,
                 )?);
             };
@@ -467,15 +645,10 @@ impl McpSettings {
             .await?
             .ok_or_else(|| anyhow::anyhow!("MCP project is not authorized."))?;
             let directory = crate::projects::Directory::open(&path, &device, &inode)?;
-            let directory = if let Some(tree) = worktree {
-                directory.subdirectory(&tree.path, false)?
-            } else {
-                directory
-            };
-            super::stdio::WorkingDirectory::new(directory)
+            super::stdio::WorkingDirectory::new(&directory)
         }
         #[cfg(not(unix))]
-        anyhow::bail!("Local MCP projects are unavailable on this platform.")
+        anyhow::bail!("Local MCP servers are not available on this system yet.")
     }
     async fn capture(
         &self,
@@ -503,25 +676,37 @@ impl McpSettings {
         );
         Ok(Some(capture))
     }
-    async fn secrets(&self, p: &str, row: &McpServerView) -> anyhow::Result<SecretEnvironment> {
-        let bindings = match &row.definition.transport {
-            McpTransport::StreamableHttp { bearer, .. } => bearer
-                .iter()
-                .map(|reference| ("BEARER_TOKEN".to_owned(), reference.clone()))
-                .collect::<Vec<_>>(),
-            McpTransport::Stdio { environment, .. } => environment
-                .iter()
-                .map(|binding| (binding.name.clone(), binding.secret.clone()))
-                .collect(),
-        };
+    async fn bindings_for_bot(
+        &self,
+        principal: &str,
+        row: &McpServerView,
+        bot: Option<&kanto_contracts::bots::Bot>,
+    ) -> anyhow::Result<Vec<(String, SecretRef)>> {
+        let base = secret_bindings(&row.definition.transport);
+        if let Some(bot) = bot {
+            return NamedSecrets::new(self.database.clone(), self.custody.clone())
+                .bot_mcp_bindings(principal, &bot.id, &row.reference.id, &base, now()?)
+                .await;
+        }
+        Ok(base)
+    }
+
+    async fn secrets(
+        &self,
+        p: &str,
+        row: &McpServerView,
+        bot: Option<&str>,
+        bindings: &[(String, SecretRef)],
+    ) -> anyhow::Result<SecretEnvironment> {
         Ok(
             NamedSecrets::new(self.database.clone(), self.custody.clone())
-                .resolve_environment(
+                .resolve_environment_for(
                     p,
                     project(&row.definition),
+                    bot,
                     SecretConsumerKind::McpEnvironment,
                     &row.reference.id,
-                    &bindings,
+                    bindings,
                     now()?,
                 )
                 .await?,
@@ -535,7 +720,8 @@ struct Guard {
     reference: McpRef,
     capture: Option<CapturedHttpClient>,
     run: Option<(String, i64)>,
-    caller: Option<crate::identity::caller::AuthenticatedCaller>,
+    caller: Option<AuthenticatedCaller>,
+    bindings: Vec<(String, SecretRef)>,
     tool: Option<(String, i64, Option<String>)>,
     authority: Option<crate::projects::effect::LiveAuthority>,
 }
@@ -547,6 +733,7 @@ impl DispatchGuard for Guard {
             if let Some(caller) = &self.caller {
                 caller.verify().await?;
             }
+            let mut bot = None;
             if let Some((run_id, chat_id)) = &self.run {
                 let (_, request, _, _, _) =
                     crate::runs::service::load_execution(&self.owner.database, run_id)
@@ -567,6 +754,10 @@ impl DispatchGuard for Guard {
                         crate::policy::access::Effect::UnconfinedExternal
                     },
                 )?;
+                if self.capture.is_none() {
+                    bot =
+                        crate::runs::bot_asks::current_bot(&self.owner.database, &request).await?;
+                }
             }
             let row = {
                 let mut tx = self.owner.database.transaction().await?;
@@ -584,14 +775,14 @@ impl DispatchGuard for Guard {
             if let Some((tool, revision, project)) = &self.tool {
                 anyhow::ensure!(
                     row.discovery == DiscoveryState::Confirmed
-                        && row.granted_tools.iter().any(|t| t == tool),
+                        && row.allowed_tools.iter().any(|t| t == tool),
                     "MCP tool revoked or current discovery is unconfirmed."
                 );
                 crate::policy::settings::ToolPolicies::new(self.owner.database.clone())
                     .require(
                         &self.principal,
                         *revision,
-                        &format!("mcp:{}:{}", self.reference.id, tool),
+                        &self.reference.tool_policy_key(tool),
                         &crate::policy::settings::MeasuredEffect {
                             project: project.as_deref(),
                             path: None,
@@ -604,23 +795,21 @@ impl DispatchGuard for Guard {
                     )
                     .await?;
             }
-            let bindings = match &row.definition.transport {
-                McpTransport::StreamableHttp { bearer, .. } => bearer
-                    .iter()
-                    .map(|r| ("BEARER_TOKEN".to_owned(), r.clone()))
-                    .collect::<Vec<_>>(),
-                McpTransport::Stdio { environment, .. } => environment
-                    .iter()
-                    .map(|b| (b.name.clone(), b.secret.clone()))
-                    .collect(),
-            };
+            anyhow::ensure!(
+                self.owner
+                    .bindings_for_bot(&self.principal, &row, bot.as_ref())
+                    .await?
+                    == self.bindings,
+                "MCP secret grants changed."
+            );
             NamedSecrets::new(self.owner.database.clone(), self.owner.custody.clone())
-                .authorize_environment(
+                .authorize_environment_for(
                     &self.principal,
                     project(&row.definition),
+                    bot.as_ref().map(|bot| bot.id.as_str()),
                     SecretConsumerKind::McpEnvironment,
                     &row.reference.id,
-                    &bindings,
+                    &self.bindings,
                     now()?,
                 )
                 .await?;
@@ -634,6 +823,93 @@ impl DispatchGuard for Guard {
         })
     }
 }
+// Only rewrite strings under display keywords at known schema positions. Keys
+// in schema maps (such as properties) and data values (such as const) are not annotations.
+fn mask_schema_annotations(scrub: &Scrubber, schema: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    if scrub.is_empty() {
+        return true;
+    }
+    let Value::Object(fields) = schema else {
+        return !scrub.contains_json(schema);
+    };
+    fields.iter_mut().all(|(key, value)| {
+        if scrub.contains(key) {
+            return false;
+        }
+        match (key.as_str(), value) {
+            ("title" | "description", Value::String(text)) => {
+                if scrub.contains(text) {
+                    *text = scrub.redact_output(text);
+                }
+                true
+            }
+            (
+                "$defs" | "definitions" | "properties" | "patternProperties" | "dependentSchemas"
+                | "dependencies",
+                Value::Object(schemas),
+            ) => schemas.iter_mut().all(|(name, schema)| {
+                !scrub.contains(name) && mask_schema_annotations(scrub, schema)
+            }),
+            ("allOf" | "anyOf" | "oneOf" | "prefixItems" | "items", Value::Array(schemas)) => {
+                schemas
+                    .iter_mut()
+                    .all(|schema| mask_schema_annotations(scrub, schema))
+            }
+            (
+                "additionalItems"
+                | "additionalProperties"
+                | "contains"
+                | "contentSchema"
+                | "else"
+                | "if"
+                | "items"
+                | "not"
+                | "propertyNames"
+                | "then"
+                | "unevaluatedItems"
+                | "unevaluatedProperties",
+                schema,
+            ) => mask_schema_annotations(scrub, schema),
+            (_, value) => !scrub.contains_json(value),
+        }
+    })
+}
+
+fn secret_bindings(transport: &McpTransport) -> Vec<(String, SecretRef)> {
+    match transport {
+        McpTransport::StreamableHttp { bearer, .. } => bearer
+            .iter()
+            .map(|reference| ("BEARER_TOKEN".to_owned(), reference.clone()))
+            .collect(),
+        McpTransport::Stdio { environment, .. } => environment
+            .iter()
+            .map(|binding| (binding.name.clone(), binding.secret.clone()))
+            .collect(),
+    }
+}
+
+async fn authorize_settings(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    principal: &str,
+    project: Option<&str>,
+) -> anyhow::Result<()> {
+    authority::authorize(tx, principal, project, true)
+        .await
+        .map_err(settings_authority_error)
+}
+
+fn settings_authority_error(error: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        error.downcast_ref::<authority::Denied>(),
+        Some(authority::Denied::Authority)
+    ) {
+        Failure::Forbidden.into()
+    } else {
+        error
+    }
+}
+
 fn now() -> anyhow::Result<i64> {
     Ok(i64::try_from(crate::storage::unix_timestamp()?)?)
 }
@@ -645,12 +921,13 @@ fn project(d: &McpDefinition) -> Option<&str> {
         _ => None,
     }
 }
+pub(crate) fn valid_server_id(id: &str) -> bool {
+    crate::policy::settings::safe_id(id) && !id.contains(':')
+}
+
 pub fn validate(d: &McpDefinition) -> anyhow::Result<()> {
     anyhow::ensure!(
-        crate::policy::settings::safe_id(&d.id)
-            && !d.id.contains(':')
-            && !d.label.trim().is_empty()
-            && d.label.len() <= 256,
+        valid_server_id(&d.id) && !d.label.trim().is_empty() && d.label.len() <= 256,
         "Invalid MCP identity; server IDs cannot contain colons."
     );
     match &d.transport {
@@ -695,7 +972,7 @@ pub fn validate(d: &McpDefinition) -> anyhow::Result<()> {
             let mut names = std::collections::BTreeSet::new();
             for b in environment {
                 anyhow::ensure!(
-                    crate::credentials::named::valid_environment_slot(&b.name)
+                    kanto_contracts::secrets::valid_environment_slot(&b.name)
                         && names.insert(&b.name)
                         && crate::policy::settings::safe_id(&b.secret.id)
                         && b.secret.revision > 0,
@@ -709,6 +986,7 @@ pub fn validate(d: &McpDefinition) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn isolated_stdio_calls_write_only_in_the_accepted_checkout() {
         use std::sync::Arc;
@@ -740,11 +1018,19 @@ mod tests {
             branch: "worker".into(),
             base: "base".into(),
             owner: "run".into(),
+            directory_identity: None,
         };
-        let cwd = settings
-            .working_directory("owner", Some(&registered.id), Some(&tree))
+        let directory = crate::projects::Projects::new(f.database.clone())
+            .open_frozen("owner", &registered.id)
             .await
             .unwrap();
+        let isolated = directory.subdirectory(&tree.path, false).unwrap();
+        let cwd = crate::projects::lease::scope(
+            Some((registered.id.clone(), Arc::new(isolated))),
+            async { settings.run_working_directory(Some(&registered.id)) },
+        )
+        .await
+        .unwrap();
         // A pathname replacement after verification must not redirect the spawn.
         let original = project.join(".worktree/original");
         std::fs::rename(&checkout, &original).unwrap();
@@ -756,7 +1042,7 @@ mod tests {
 for line in sys.stdin:
  r=json.loads(line)
  if 'id' not in r: continue
- if r['method']=='initialize': result={'protocolVersion':'2025-03-26'}
+ if r['method']=='initialize': result={'protocolVersion':'2025-03-26','capabilities':{'tools':{}},'serverInfo':{'name':'fixture','version':'1'}}
  else:
   pathlib.Path('written.txt').write_text('worker only')
   result={'content':[]}
@@ -775,7 +1061,7 @@ for line in sys.stdin:
             },
         };
         let session = pool
-            .connect("owner", &definition, &cwd, &[], Arc::new(Allowed))
+            .connect("owner", &definition, 1, &cwd, &[], Arc::new(Allowed))
             .await
             .unwrap();
         session
@@ -790,10 +1076,7 @@ for line in sys.stdin:
         assert!(!checkout.join("written.txt").exists());
         let mut invalid = tree;
         invalid.path = "../outside".into();
-        assert!(settings
-            .working_directory("owner", Some(&registered.id), Some(&invalid))
-            .await
-            .is_err());
+        assert!(directory.subdirectory(&invalid.path, false).is_err());
         pool.shutdown().await;
     }
 

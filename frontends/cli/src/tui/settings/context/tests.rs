@@ -24,7 +24,7 @@ fn config(policy: Option<OrdinaryChatBudget>) -> Configuration {
         machine_name: Some("Fixture machine".into()),
         ..Default::default()
     };
-    value.preferences.custom_instructions = "disabled/retained 原文 e\u{301}\r\n\r👩‍💻\n".into();
+    value.set_primary_agent_prompt_text("disabled/retained 原文 e\u{301}\r\n\r👩‍💻\n".into());
     value.preferences.subagents_enabled = false;
     value.preferences.chat_budget = policy;
     value
@@ -86,7 +86,7 @@ pub(in crate::tui) fn dump_context_scene(dir: &std::path::Path, app: &mut crate:
             elapsed_seconds: 120,
         }))
     };
-    saved.preferences.codemode = Codemode::Only;
+    saved.preferences.model_rules.all.codemode = Some(Codemode::Only);
     assert!(owner.accept(Outcome {
         ticket: review.ticket,
         saving: false,
@@ -344,7 +344,7 @@ fn stale_review_is_quiet_and_the_next_read_keeps_draft_and_undo() {
         revision: 10,
         ..config(None)
     };
-    saved.preferences.codemode = Codemode::Only;
+    saved.preferences.model_rules.all.codemode = Some(Codemode::Only);
     let read = owner.review(ticket(&session, 3)).unwrap();
     assert!(owner.accept(Outcome {
         ticket: read.ticket,
@@ -391,7 +391,7 @@ fn a_rejected_save_leaves_edits_and_shows_one_retry_line() {
         result: Err(ClientError::Forbidden)
     }));
     let form = owner.form.as_ref().unwrap();
-    assert_eq!(form.status, "Couldn't save. Try again.");
+    assert_eq!(form.status, "Couldn't save.");
     assert!(form.pending.is_none() && form.dirty());
     assert_eq!(form.fields[0].text(), "2");
     owner.save(ticket(&session, 3)).unwrap();
@@ -400,36 +400,82 @@ fn a_rejected_save_leaves_edits_and_shows_one_retry_line() {
 
 #[test]
 fn conflict_review_keeps_raw_edits_and_adopts_all_actual_unrelated_latest_settings() {
-    let (mut owner, session) = loaded(None);
-    raw(&mut owner, true, ["0002", "0", "60"]);
-    let job = owner.save(ticket(&session, 2)).unwrap();
-    assert!(owner.accept(Outcome {
-        ticket: job.ticket,
-        saving: true,
-        result: Err(ClientError::Conflict)
-    }));
-    let review = owner.review(ticket(&session, 3)).unwrap();
-    let mut latest = config(None);
-    latest.revision = 11;
-    latest
-        .preferences
-        .custom_instructions
-        .push_str("new unrelated\r\n");
-    owner.accept(Outcome {
-        ticket: review.ticket,
-        saving: false,
-        result: Ok(latest.clone()),
-    });
-    key(&mut owner, KeyCode::Char('k'), KeyModifiers::CONTROL);
-    let save = owner.save(ticket(&session, 4)).unwrap();
-    let mut expected = latest;
-    expected.preferences.chat_budget = Some(OrdinaryChatBudget {
-        model_attempts: 2,
+    let original_budget = OrdinaryChatBudget {
+        model_attempts: 1,
         tool_calls: 0,
         elapsed_seconds: 60,
-    });
-    assert_eq!(save.request.unwrap(), expected);
-    assert_eq!(owner.form.as_ref().unwrap().fields[0].text(), "0002");
+    };
+    let updated_budget = OrdinaryChatBudget {
+        model_attempts: 3,
+        tool_calls: 5,
+        elapsed_seconds: 90,
+    };
+    for (latest_budget, discard, reenable) in [
+        (Some(updated_budget), false, false),
+        (None, false, false),
+        (None, true, false),
+        (None, false, true),
+    ] {
+        let (mut owner, session) = loaded(Some(original_budget));
+        raw(&mut owner, true, ["0002", "0", "60"]);
+        let job = owner.save(ticket(&session, 2)).unwrap();
+        assert!(owner.accept(Outcome {
+            ticket: job.ticket,
+            saving: true,
+            result: Err(ClientError::Conflict)
+        }));
+        let review = owner.review(ticket(&session, 3)).unwrap();
+        let mut latest = config(latest_budget);
+        latest.revision = 11;
+        latest.preferences.model_rules.all.codemode = Some(Codemode::On);
+        latest.set_primary_agent_prompt_text({
+            let mut text = latest.primary_agent_prompt_text().to_owned();
+            text.push_str("new unrelated\r\n");
+            text
+        });
+        owner.accept(Outcome {
+            ticket: review.ticket,
+            saving: false,
+            result: Ok(latest.clone()),
+        });
+        key(&mut owner, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        if latest_budget.is_none() {
+            assert!(matches!(
+                owner.save(ticket(&session, 4)),
+                Err(ClientError::Conflict)
+            ));
+            if discard {
+                key(&mut owner, KeyCode::Char('d'), KeyModifiers::CONTROL);
+                assert!(!owner.blockers().dirty);
+                assert_eq!(owner.config(), Some(&latest));
+                continue;
+            }
+            if reenable {
+                assert!(matches!(
+                    key(&mut owner, KeyCode::F(5), KeyModifiers::NONE),
+                    Some(Action::Review)
+                ));
+                let review = owner.review(ticket(&session, 5)).unwrap();
+                latest.revision += 1;
+                latest.preferences.chat_budget = Some(updated_budget);
+                assert!(owner.accept(Outcome {
+                    ticket: review.ticket,
+                    saving: false,
+                    result: Ok(latest.clone()),
+                }));
+                key(&mut owner, KeyCode::Char('k'), KeyModifiers::CONTROL);
+            }
+            key(&mut owner, KeyCode::Char('b'), KeyModifiers::CONTROL);
+        }
+        let save = owner.save(ticket(&session, 6)).unwrap();
+        let mut expected = latest;
+        expected.preferences.chat_budget = Some(OrdinaryChatBudget {
+            model_attempts: 2,
+            ..expected.preferences.chat_budget.unwrap_or(original_budget)
+        });
+        assert_eq!(save.request.unwrap(), expected);
+        assert_eq!(owner.form.as_ref().unwrap().fields[0].text(), "0002");
+    }
 }
 #[test]
 fn runtime_principal_session_aba_and_navigation_reject_stale_reads_and_receipts() {
@@ -504,7 +550,7 @@ fn scripting_mode_cycles_off_on_only_and_saves_with_the_other_settings_untouched
     assert!(owner.blockers().dirty);
     let job = owner.save(ticket(&session, 2)).unwrap();
     let mut expected = config(None);
-    expected.preferences.codemode = Codemode::Off;
+    expected.preferences.model_rules.all.codemode = Some(Codemode::Off);
     assert_eq!(job.request.unwrap(), expected);
     owner.accept(Outcome {
         ticket: job.ticket,
@@ -536,7 +582,7 @@ fn hub_common_instructions_open_read_and_save_use_the_observed_document() {
         match path {
             "/api/app/configuration/load" => assert_eq!(*body, serde_json::json!({})),
             "/api/app/configuration/save" => {
-                expected.preferences.custom_instructions = draft.into();
+                expected.set_primary_agent_prompt_text(draft.into());
                 let submitted: Configuration =
                     serde_json::from_value(body["configuration"].clone()).unwrap();
                 assert_eq!(submitted, expected);
@@ -573,7 +619,7 @@ fn hub_common_instructions_open_read_and_save_use_the_observed_document() {
             .as_ref()
             .unwrap()
             .text(),
-        config(None).preferences.custom_instructions
+        config(None).primary_agent_prompt_text()
     );
     app.handle_key(crossterm::event::KeyEvent::new(
         KeyCode::Char('u'),
@@ -586,7 +632,7 @@ fn hub_common_instructions_open_read_and_save_use_the_observed_document() {
             .unwrap();
     }
     pump(&mut app, |app| form(app).unwrap().revision == 10);
-    assert_eq!(form(&app).unwrap().preferences.custom_instructions, draft);
+    assert_eq!(form(&app).unwrap().primary_agent_prompt_text(), draft);
     assert!(!app.selected().transcript.settings.context.blockers().dirty);
     assert_eq!(app.selected().editor.text(), "composer draft");
     assert_eq!(daemon.requests.lock().unwrap().len(), 2);
@@ -628,7 +674,7 @@ fn stale_read_and_cancel_leave_the_common_instructions_draft_and_saved_value_int
     assert!(key(&mut owner, KeyCode::Enter, KeyModifiers::NONE).is_none());
     assert_eq!(
         owner.form.as_ref().unwrap().instructions,
-        config(None).preferences.custom_instructions
+        config(None).primary_agent_prompt_text()
     );
     assert!(owner.form.as_ref().unwrap().editing.is_none());
     assert!(!owner.blockers().dirty);

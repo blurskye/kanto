@@ -73,9 +73,14 @@ pub async fn needs_you(
     let context = HookContext {
         background_job: false,
         checkout: None,
+        #[cfg(unix)]
+        project_copy: None,
+        #[cfg(unix)]
+        run_sandbox: None,
         resources: resources.clone(),
         principal: principal.clone(),
-        capture,
+        file_directory_id: None,
+        capture: Arc::new(capture),
         tool_policy_revision,
         live,
         reserve: Arc::new(|seconds| {
@@ -90,12 +95,13 @@ pub async fn needs_you(
     let event = HookEvent {
         id: format!("needs-you-{}", &digest[..32]),
         kind: HookEventKind::NeedsYou,
-        origin: HookOrigin::Native,
         tool_kind: None,
+        command: None,
         file: None,
         file_target: None,
         intent_fingerprint: None,
         file_targets_observable: false,
+        file_absent: false,
         original_outcome: None,
         needs_you: Some(payload),
     };

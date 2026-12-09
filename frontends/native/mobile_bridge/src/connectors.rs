@@ -6,7 +6,7 @@ use crate::machines::{self, describe};
 use kanto_client::{connection::ClientError, connectors::ConnectorConnection, machines_client};
 use kanto_contracts::connectors::*;
 use kanto_frontend_shared::presentation::connectors::status_label;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 fn parse<T: DeserializeOwned>(request: &str) -> Result<T, String> {
@@ -39,7 +39,7 @@ pub(crate) async fn save(
     machine_id: String,
     request: String,
 ) -> Result<PhoneConnectorDetail, String> {
-    let request = parse(&request)?;
+    let request = parse(&request).map_err(|_| "connector_refused".to_owned())?;
     let connection = machines::connection(&machine_id)?;
     save_on(&connection, request).await
 }
@@ -52,7 +52,13 @@ async fn save_on(
     let view = connection
         .save_connector(request)
         .await
-        .map_err(action_error)?;
+        .map_err(|error| match error {
+            ClientError::Conflict => "connector_conflict".into(),
+            ClientError::InvalidRequest | ClientError::Refused { status: 400, .. } => {
+                "connector_refused".into()
+            }
+            other => action_error(other),
+        })?;
     if view.definition.draft != draft || view.binding.bot_id != draft.bot_id {
         return Err(describe(ClientError::InvalidResponse));
     }
@@ -80,20 +86,22 @@ pub(crate) async fn detail(
     connection_id: String,
 ) -> Result<PhoneConnectorDetail, String> {
     let connection = machines::connection(&machine_id)?;
-    detail_view(selected(&connection, &connection_id).await?)
+    let view = selected(&connection, &connection_id)
+        .await?
+        .ok_or_else(|| "connector_removed".to_owned())?;
+    detail_view(view)
 }
 
 async fn selected(
     connection: &impl ConnectorConnection,
     id: &str,
-) -> Result<ConnectorView, String> {
-    connection
+) -> Result<Option<ConnectorView>, String> {
+    Ok(connection
         .connectors()
         .await
         .map_err(describe)?
         .into_iter()
-        .find(|view| view.definition.id == id)
-        .ok_or_else(|| "That connector no longer exists.".to_owned())
+        .find(|view| view.definition.id == id))
 }
 
 pub(crate) async fn test_message(
@@ -288,11 +296,137 @@ pub(crate) async fn list(machine_id: String) -> Result<Vec<ConnectorRow>, String
         .collect())
 }
 
+pub(crate) async fn check(machine_id: String, request: String) -> Result<String, String> {
+    let request: ConnectorRevision = parse(&request)?;
+    let check = machines::connection(&machine_id)?
+        .check_connector(request)
+        .await
+        .map_err(action_error)?;
+    Ok(check.identity)
+}
+
+pub(crate) async fn activate(machine_id: String, request: String) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Activation {
+        Reconnect(ConnectorRevision),
+        Switch(SwitchConnector),
+    }
+
+    let request: Activation = parse(&request)?;
+    let connection = machines::connection(&machine_id)?;
+    match request {
+        Activation::Reconnect(request) => connection
+            .connector_lifecycle(ConnectorLifecycle {
+                id: request.id,
+                expected_revision: request.expected_revision,
+                action: LifecycleAction::Reconnect,
+            })
+            .await
+            .map_err(action_error),
+        Activation::Switch(request) => {
+            let (Some(id), Some(expected_revision), Some(previous)) = (
+                request.connection_id.as_ref(),
+                request.expected_connection_revision,
+                request.expected_connection_id.as_ref(),
+            ) else {
+                return Err(describe(ClientError::InvalidRequest));
+            };
+            if id == previous {
+                return Err(describe(ClientError::InvalidRequest));
+            }
+            connection
+                .check_connector(ConnectorRevision {
+                    id: id.clone(),
+                    expected_revision,
+                })
+                .await
+                .map_err(action_error)?;
+            connection
+                .switch_connector(request)
+                .await
+                .map(|_| ())
+                .map_err(action_error)
+        }
+    }
+}
+
+pub(crate) async fn pair_code(
+    machine_id: String,
+    id: String,
+    expected_revision: i64,
+) -> Result<ConnectorPairCodeView, String> {
+    let code = machines::connection(&machine_id)?
+        .issue_connector_pair_code(ConnectorRevision {
+            id,
+            expected_revision,
+        })
+        .await
+        .map_err(action_error)?;
+    Ok(ConnectorPairCodeView {
+        code: code.code,
+        expires_at: code.expires_at,
+    })
+}
+
+pub(crate) async fn pair_candidates(
+    machine_id: String,
+    id: String,
+    expected_revision: i64,
+) -> Result<Vec<PhoneConnectorPairCandidate>, String> {
+    pair_candidates_on(
+        &machines::connection(&machine_id)?,
+        ConnectorRevision {
+            id,
+            expected_revision,
+        },
+    )
+    .await
+}
+
+async fn pair_candidates_on(
+    connection: &impl ConnectorConnection,
+    request: ConnectorRevision,
+) -> Result<Vec<PhoneConnectorPairCandidate>, String> {
+    Ok(connection
+        .connector_pair_candidates(request)
+        .await
+        .map_err(action_error)?
+        .into_iter()
+        .map(|row| PhoneConnectorPairCandidate {
+            sender_id: row.sender_id,
+            destination: PhoneConnectorDestination {
+                source_id: row.destination.source_id,
+                conversation_id: row.destination.conversation_id,
+                thread_id: row.destination.thread_id,
+                direct: row.destination.direct,
+            },
+        })
+        .collect())
+}
+
+pub(crate) async fn remove(
+    machine_id: String,
+    id: String,
+    expected_revision: i64,
+) -> Result<(), String> {
+    machines::connection(&machine_id)?
+        .connector_lifecycle(ConnectorLifecycle {
+            id,
+            expected_revision,
+            action: LifecycleAction::Remove,
+        })
+        .await
+        .map_err(action_error)
+}
+
 /// Reconnects a connector that gave up. Its revision is read first; an edit made
 /// meanwhile makes the machine refuse, and the refusal is what the row shows.
 pub(crate) async fn reconnect(machine_id: String, connection_id: String) -> Result<(), String> {
     let connection = machines::connection(&machine_id)?;
-    let view = selected(&connection, &connection_id).await?;
+    let view = selected(&connection, &connection_id)
+        .await?
+        .ok_or_else(|| "That connector no longer exists.".to_owned())?;
     connection
         .connector_lifecycle(ConnectorLifecycle {
             id: connection_id,
@@ -397,6 +531,38 @@ mod tests {
                 .await
                 .unwrap()
                 .has_more
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_candidates_keep_the_exact_sender_and_chat() {
+        let connection = InProcessConnection::from_dispatch(|path, body, _| {
+            assert_eq!(path, "/api/connectors/pair/candidates");
+            assert_eq!(body["request"], json!({"id":"saved","expected_revision":3}));
+            let result = json!([{"sender_id":"812","destination":{
+                "source_id":"812","conversation_id":"812","thread_id":null,"direct":true}}]);
+            Box::pin(async move { Ok(InProcessBody::from_bytes(result.to_string().into_bytes())) })
+        });
+        let rows = pair_candidates_on(
+            &connection,
+            ConnectorRevision {
+                id: "saved".into(),
+                expected_revision: 3,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![PhoneConnectorPairCandidate {
+                sender_id: "812".into(),
+                destination: PhoneConnectorDestination {
+                    source_id: "812".into(),
+                    conversation_id: "812".into(),
+                    thread_id: None,
+                    direct: true,
+                },
+            }]
         );
     }
 }

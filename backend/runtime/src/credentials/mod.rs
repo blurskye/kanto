@@ -5,29 +5,18 @@
 //! It does not choose models or send provider requests; those jobs belong to `providers`.
 
 pub mod named;
+mod outbound;
+pub(crate) mod output;
+pub(crate) mod scrub;
 pub mod service;
 pub mod store;
+pub(crate) mod vault;
 
 use crate::credentials::store::CredentialStore;
 use crate::storage::db::Database;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Weak};
-
-/// Whether two paths name the same real file or directory. Symlinked,
-/// relative and `..`-aliased spellings of one path must share a single owner
-/// and file lock, so `canonicalize` is the authority whenever both paths
-/// exist. Distinct real files stay distinct even when their lexical spelling
-/// is similar.
-pub fn same_real_file(left: &Path, right: &Path) -> bool {
-    if left == right {
-        return true;
-    }
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
-    }
-}
 
 /// Account-refresh and OAuth-scope locks. A lock exists only while a guard
 /// holds it, so idle accounts and sign-ins cost nothing.
@@ -59,12 +48,8 @@ impl<K: Eq + std::hash::Hash> CredentialLocks<K> {
 
 /// The installation's provider-credential custody.
 ///
-/// Configuration/effective settings and provider secrets are allowed to live in
-/// different real files: an installation may keep its configuration at root A
-/// while a SQLite database at root B owns the provider secrets beside it (the
-/// legacy custody rule). Composition resolves the custody root once and this
-/// owner binds it to the runtime's single credential-operation mutex, so no
-/// credential path ever reopens the file with an independent lock.
+/// Installed composition opens custody on the canonical SQLite database and
+/// shares its credential-operation lock across all users of that handle.
 #[derive(Clone)]
 pub struct CredentialCustody {
     store: CredentialStore,
@@ -143,31 +128,38 @@ impl CredentialCustody {
         .map_err(|_| anyhow::anyhow!("The previous sign-in is still closing. Try again."))
     }
 
-    /// Remove connector values left by an interrupted publication at startup.
+    /// Remove unreferenced connector and named secret values.
     pub(crate) async fn sweep_unreferenced(&self, database: &Database) -> anyhow::Result<usize> {
         let _operation = self.operations.lock().await;
-        let referenced =
-            crate::storage::db::queries::connectors::credential_references(database).await?;
-        let unused: Vec<_> = self
-            .store
-            .credential_keys("connector.")?
-            .into_iter()
-            .filter(|key| !referenced.contains(key))
-            .collect();
-        self.store.remove_credentials(&unused)?;
-        Ok(unused.len())
+        self.remove_unreferenced(database).await
+    }
+
+    /// Skip this sweep if another credential operation holds the lock.
+    pub(crate) async fn try_sweep_unreferenced(&self, database: &Database) -> anyhow::Result<()> {
+        let Ok(_operation) = self.operations.try_lock() else {
+            return Ok(());
+        };
+        self.remove_unreferenced(database).await?;
+        Ok(())
+    }
+
+    async fn remove_unreferenced(&self, database: &Database) -> anyhow::Result<usize> {
+        use crate::storage::db::queries::{
+            connectors,
+            credentials::{named, values},
+        };
+
+        let mut tx = database.write_transaction().await?;
+        let referenced = connectors::credential_references_in(&mut tx).await?;
+        values::sweep_connector_credentials(&mut tx, &referenced).await?;
+        let removed = usize::try_from(named::sweep_unused_values(&mut tx).await?)?;
+        tx.commit().await?;
+        Ok(removed)
     }
 
     /// The real credential file path.
     pub fn path(&self) -> &Path {
         self.store.path()
-    }
-
-    /// Whether this custody handle is the same physical file as the given
-    /// configuration handle (and therefore shares its file lock). Symlinked or
-    /// `..`-aliased spellings of one file are the same real file.
-    pub fn is_same_file_as(&self, configuration: &CredentialStore) -> bool {
-        same_real_file(self.store.path(), configuration.path())
     }
 }
 
@@ -259,37 +251,5 @@ mod tests {
             1,
             "idle scopes are not retained"
         );
-    }
-
-    /// A symlinked or `..`-dotted path is the same real file, while a sibling
-    /// file stays distinct.
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_and_dotted_aliases_are_one_real_file() {
-        let real = std::env::temp_dir().join(format!(
-            "kanto-custody-alias-{:032x}",
-            rand::random::<u128>()
-        ));
-        let link_parent = std::env::temp_dir().join(format!(
-            "kanto-custody-link-{:032x}",
-            rand::random::<u128>()
-        ));
-        std::fs::create_dir_all(&real).unwrap();
-        std::fs::create_dir_all(&link_parent).unwrap();
-        let link = link_parent.join("installation");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let dotted = real.join("..").join(real.file_name().unwrap());
-
-        assert!(same_real_file(&real, &link));
-        assert!(same_real_file(&real, &dotted));
-        assert!(!same_real_file(&real, &link_parent));
-        assert!(!same_real_file(
-            &real.join("bootstrap.json"),
-            &link.join("other.json")
-        ));
-
-        let _ = std::fs::remove_file(&link);
-        std::fs::remove_dir_all(link_parent).unwrap();
-        std::fs::remove_dir_all(real).unwrap();
     }
 }

@@ -30,6 +30,7 @@ pub(super) async fn check_media(
     );
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap();
     let get = |url: String, credential: &str| {
@@ -45,9 +46,10 @@ pub(super) async fn check_media(
     assert_eq!(first.headers()["cache-control"], "private, no-store");
     assert_eq!(first.headers()["content-type"], "video/mp4");
     assert_eq!(
-        first.bytes().await.unwrap().as_ref(),
-        &bytes[..ATTACHMENT_CHUNK_BYTES]
+        first.headers()["content-range"].to_str().unwrap(),
+        format!("bytes 0-{}/{}", bytes.len() - 1, bytes.len())
     );
+    assert_eq!(first.bytes().await.unwrap().as_ref(), bytes.as_slice());
     let seek = get(url.clone(), token)
         .header("range", "bytes=270000-270127")
         .send()
@@ -55,14 +57,25 @@ pub(super) async fn check_media(
         .unwrap();
     assert_eq!(seek.status(), 206);
     assert_eq!(seek.bytes().await.unwrap().as_ref(), &bytes[270000..270128]);
+    let suffix = ATTACHMENT_CHUNK_BYTES + 137;
     let tail = get(url.clone(), token)
-        .header("range", "bytes=-137")
+        .header("range", format!("bytes=-{suffix}"))
         .send()
         .await
         .unwrap();
+    assert_eq!(tail.status(), 206);
+    assert_eq!(
+        tail.headers()["content-range"].to_str().unwrap(),
+        format!(
+            "bytes {}-{}/{}",
+            bytes.len() - suffix,
+            bytes.len() - 1,
+            bytes.len()
+        )
+    );
     assert_eq!(
         tail.bytes().await.unwrap().as_ref(),
-        &bytes[bytes.len() - 137..]
+        &bytes[bytes.len() - suffix..]
     );
     let whole = get(url.clone(), token).send().await.unwrap();
     assert_eq!(whole.status(), 200);

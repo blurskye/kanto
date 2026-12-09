@@ -1,7 +1,8 @@
 //! Device-local binding editor; validation and dispatch share the web's binding map.
 use super::{
     layout::{
-        card, icon_button, note, row, row_text, section_title, shortcut_feedback, ShortcutFeedback,
+        add_row, card, chevron, icon_button, note, row, row_text, section_title, shortcut_feedback,
+        ShortcutFeedback,
     },
     prefs,
 };
@@ -14,54 +15,227 @@ use gpui::{
     anchored, div, point, prelude::*, AnchoredPositionMode, AnyElement, Bounds, ClickEvent,
     Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Pixels, Render, Window,
 };
-use kanto_client::shortcut_bindings::{
-    available_while_typing, editable, Bindings, Chord, Resolution, ShortcutSequence, MAX_BINDINGS,
+use kanto_frontend_shared::commands::shortcut_bindings::{
+    available_while_typing, canonical_named_key, editable, Bindings, Chord, Resolution,
+    ShortcutSequence, MAX_BINDINGS, MAX_BINDINGS_BYTES,
 };
 use kanto_frontend_shared::commands::shortcuts::{
-    shortcut_spec, EffectiveBinding, ShortcutAction, ShortcutContext, ShortcutPlatform, SHORTCUTS,
+    shortcut_catalog, shortcut_spec, EffectiveBinding, ShortcutAction, ShortcutContext,
+    ShortcutPlatform, NAVIGATION_SHORTCUTS,
 };
 use std::{
     cell::Cell,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
     rc::Rc,
-    sync::{OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
-const SAVE_FAILURE: &str = "Couldn't save the shortcut. Try again.";
+const SAVE_FAILURE: &str = "Couldn't save the shortcut.";
 const PLATFORM: ShortcutPlatform = ShortcutPlatform::WindowsLinux;
-static BINDINGS: OnceLock<RwLock<Result<Bindings, String>>> = OnceLock::new();
-fn store() -> &'static RwLock<Result<Bindings, String>> {
-    BINDINGS.get_or_init(|| {
-        RwLock::new((|| {
-            let path = prefs::file()
-                .ok_or("Couldn't locate device shortcuts.")?
-                .with_file_name("desktop-shortcuts.json");
-            match std::fs::read_to_string(path) {
-                Ok(raw) => Bindings::parse(&raw, PLATFORM),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(Bindings::default())
-                }
-                Err(error) => Err(format!("Couldn't load device shortcuts: {error}")),
+pub(super) const CHANGED: &str = "Keyboard shortcuts changed.";
+const NO_FILE: &str = "Couldn't locate device shortcuts.";
+
+type ShortcutSnapshot = Result<Bindings, LoadError>;
+
+#[derive(Clone, PartialEq, Eq)]
+enum LoadError {
+    Invalid(String),
+    Unreadable {
+        message: String,
+        file: Option<FileStamp>,
+    },
+}
+
+impl LoadError {
+    fn message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::Unreadable { message, .. } => message,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    readonly: bool,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            readonly: metadata.permissions().readonly(),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        })
+    }
+}
+
+struct ShortcutStore {
+    path: Result<Option<PathBuf>, &'static str>,
+    current: RwLock<ShortcutSnapshot>,
+}
+
+impl ShortcutStore {
+    fn new(path: Result<Option<PathBuf>, &'static str>) -> Self {
+        let current = match &path {
+            Ok(Some(path)) => read_snapshot(path),
+            Ok(None) => Ok(Bindings::default()),
+            Err(error) => Err(LoadError::Invalid((*error).to_owned())),
+        };
+        Self {
+            path,
+            current: RwLock::new(current),
+        }
+    }
+
+    fn bindings(&self) -> Result<Bindings, String> {
+        self.snapshot().map_err(LoadError::message)
+    }
+
+    fn snapshot(&self) -> ShortcutSnapshot {
+        self.current.read().expect("shortcut store lock").clone()
+    }
+
+    fn save(&self, expected: ShortcutSnapshot, next: Bindings) -> Result<(), String> {
+        next.validate(PLATFORM)?;
+        let raw = serde_json::to_vec(&next).map_err(|error| error.to_string())?;
+        if raw.len() > MAX_BINDINGS_BYTES {
+            return Err("Saved shortcuts exceed 4 KiB.".into());
+        }
+        let Some(path) = self.path.as_ref().map_err(|error| *error)? else {
+            let mut current = self.current.write().expect("shortcut store lock");
+            if *current != expected {
+                return Err(CHANGED.into());
             }
-        })())
+            *current = Ok(next);
+            return Ok(());
+        };
+        fs::create_dir_all(path.parent().ok_or(NO_FILE)?).map_err(save_error)?;
+        // Lock a separate, stable file: the keymap itself is replaced by rename.
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))
+            .map_err(save_error)?;
+        lock.lock().map_err(save_error)?;
+        let current = read_snapshot(path);
+        if current != expected {
+            *self.current.write().expect("shortcut store lock") = current;
+            return Err(CHANGED.into());
+        }
+        // A reset can replace a still-unreadable file only if we can compare its metadata.
+        if let Err(LoadError::Unreadable {
+            message,
+            file: None,
+        }) = current
+        {
+            return Err(message);
+        }
+        write_bindings(path, &raw).map_err(save_error)?;
+        *self.current.write().expect("shortcut store lock") = Ok(next);
+        Ok(())
+    }
+}
+
+fn read_snapshot(path: &Path) -> ShortcutSnapshot {
+    match read_bindings(path) {
+        Ok(result) => result.map_err(LoadError::Invalid),
+        Err(error) => Err(LoadError::Unreadable {
+            message: format!("Couldn't load device shortcuts: {error}"),
+            file: FileStamp::read(path),
+        }),
+    }
+}
+
+fn save_error(error: io::Error) -> String {
+    format!("Couldn't save device shortcuts: {error}")
+}
+
+fn read_bindings(path: &Path) -> io::Result<Result<Bindings, String>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(Ok(Bindings::default()));
+        }
+        Err(error) => return Err(error),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BINDINGS_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BINDINGS_BYTES {
+        return Ok(Err("Saved shortcuts exceed 4 KiB.".into()));
+    }
+    Ok(std::str::from_utf8(&bytes)
+        .map_err(|_| "Saved shortcuts are not valid UTF-8.".to_owned())
+        .and_then(|raw| Bindings::parse(raw, PLATFORM)))
+}
+
+fn write_bindings(path: &Path, raw: &[u8]) -> io::Result<()> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), now.as_nanos()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let result = file.write_all(raw).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn store() -> &'static Arc<ShortcutStore> {
+    static STORE: OnceLock<Arc<ShortcutStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Arc::new(ShortcutStore::new(
+            prefs::file()
+                .map(|path| Some(path.with_file_name("desktop-shortcuts.json")))
+                .ok_or(NO_FILE),
+        ))
     })
 }
+
 pub(super) fn bindings() -> Result<Bindings, String> {
-    store().read().unwrap().clone()
+    store().bindings()
 }
-pub(super) fn save(next: Bindings) -> Result<(), String> {
-    next.validate(PLATFORM)?;
-    let path = prefs::file()
-        .ok_or("Couldn't locate device shortcuts.")?
-        .with_file_name("desktop-shortcuts.json");
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    let raw = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, raw)
-        .and_then(|_| std::fs::rename(&temporary, path))
-        .map_err(|e| format!("Couldn't save device shortcuts: {e}"))?;
-    *store().write().unwrap() = Ok(next);
-    Ok(())
+
+pub(super) fn save(expected: Bindings, next: Bindings) -> Result<(), String> {
+    store().save(Ok(expected), next)
 }
+pub(crate) fn shortcut_label(action: ShortcutAction) -> Option<String> {
+    let bindings = bindings().unwrap_or_default();
+    bindings.label(action, PLATFORM).or_else(|| {
+        let key = action.leader_key()?;
+        let leader = bindings.label(ShortcutAction::Leader, PLATFORM)?;
+        Some(format!("{leader} then {key}"))
+    })
+}
+
 pub(crate) fn resolve_sequence(
     sequence: &mut ShortcutSequence,
     event: &KeyDownEvent,
@@ -77,7 +251,6 @@ fn resolve_with(
     event: &KeyDownEvent,
     context: ShortcutContext,
 ) -> Resolution {
-    use ShortcutAction::*;
     let stroke = &event.keystroke;
     let m = stroke.modifiers;
     let key = match (stroke.key.as_str(), m.shift) {
@@ -101,25 +274,18 @@ fn resolve_with(
         alt: m.alt,
         shift: m.shift,
     };
-    let available =
-        |action| action == Leader || crate::navigation::Command::from_shortcut(action).is_some();
     // Workspace cancels on changes to the actual GPUI focus handle.
     let context = if map
         .resolve(
             PLATFORM,
             ShortcutContext::default(),
-            &physical,
-            m.control,
-            m.platform,
-            m.alt,
-            m.shift,
+            EffectiveBinding {
+                key: &physical,
+                ..chord
+            },
         )
-        .is_some_and(|action| {
-            matches!(
-                action,
-                SelectModel | SelectMainAgent | SelectThinking | ToggleReasoning
-            )
-        }) {
+        .is_some_and(uses_composer_keys)
+    {
         ShortcutContext {
             editable: false,
             ..context
@@ -127,14 +293,49 @@ fn resolve_with(
     } else {
         context
     };
-    sequence.resolve(map, PLATFORM, context, 0, chord, available)
+    sequence.resolve(map, PLATFORM, context, 0, chord, dispatches)
 }
 
 pub(crate) fn resolve(event: &KeyDownEvent, context: ShortcutContext) -> Resolution {
     resolve_sequence(&mut ShortcutSequence::default(), event, context)
 }
 
+fn dispatches(action: ShortcutAction) -> bool {
+    action == ShortcutAction::Leader || crate::navigation::Command::from_shortcut(action).is_some()
+}
+
+fn uses_composer_keys(action: ShortcutAction) -> bool {
+    use ShortcutAction::*;
+    matches!(
+        action,
+        SelectModel | SelectMainAgent | SelectThinking | ToggleReasoning
+    )
+}
+
+fn desktop_actions() -> impl Iterator<Item = ShortcutAction> {
+    shortcut_catalog()
+        .map(|spec| spec.action)
+        .filter(|action| *action != ShortcutAction::Leader)
+        .filter(|action| *action == ShortcutAction::SurfaceClose || dispatches(*action))
+}
+
+/// The mock's desktop groups, in its order, after the Leader key.
+const GROUPS: &[&str] = &[
+    "General",
+    "Navigation",
+    "Chat",
+    "Transcript",
+    "Focus",
+    "Tabs",
+    "Website",
+    "Editor",
+    "Subagents",
+];
+
 fn key_name(key: &str) -> String {
+    if let Some(name) = canonical_named_key(key) {
+        return name.into();
+    }
     match key {
         "escape" => "Escape",
         "space" => " ",
@@ -142,17 +343,10 @@ fn key_name(key: &str) -> String {
         "alt" => "Alt",
         "shift" => "Shift",
         "meta" | "super" => "Meta",
-        "enter" => "Enter",
-        "backspace" => "Backspace",
-        "delete" => "Delete",
         "up" => "ArrowUp",
         "down" => "ArrowDown",
         "left" => "ArrowLeft",
         "right" => "ArrowRight",
-        "home" => "Home",
-        "end" => "End",
-        "pageup" => "PageUp",
-        "pagedown" => "PageDown",
         _ => {
             return if key.starts_with('f') && key[1..].parse::<u8>().is_ok() {
                 key.to_uppercase()
@@ -166,14 +360,14 @@ fn key_name(key: &str) -> String {
 struct Editor {
     action: ShortcutAction,
     index: Option<usize>,
-    candidate: Option<Chord>,
+    base: Bindings,
     adding: bool,
     commands_open: bool,
     picked: bool,
     draft: Vec<Chord>,
-    original: Vec<Chord>,
 }
 pub struct ShortcutsPage {
+    store: Arc<ShortcutStore>,
     search: Entity<TextInput>,
     command_search: Entity<TextInput>,
     command_trigger: FocusHandle,
@@ -182,7 +376,7 @@ pub struct ShortcutsPage {
     command_focus_pending: bool,
     command_turn: crate::motion::Transition,
     editor: Option<Editor>,
-    resetting: bool,
+    resetting: Option<ShortcutSnapshot>,
     error: Option<String>,
     recorder: FocusHandle,
     focus_pending: bool,
@@ -190,11 +384,16 @@ pub struct ShortcutsPage {
 }
 impl ShortcutsPage {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        Self::with_store(store().clone(), cx)
+    }
+
+    fn with_store(store: Arc<ShortcutStore>, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| TextInput::new(cx, "Search keybindings", false, false));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
-        let command_search = cx.new(|cx| TextInput::new(cx, "Search command…", false, false));
+        let command_search =
+            cx.new(|cx| TextInput::new(cx, "Search command…", false, false).tab_stop());
         cx.subscribe(&command_search, |this, _, event: &InputEvent, cx| {
-            let map = bindings().unwrap_or_default();
+            let map = this.store.bindings().unwrap_or_default();
             let options = command_options(&map, this.command_search.read(cx).text());
             match event {
                 InputEvent::Changed => this.command_highlight = 0,
@@ -213,25 +412,29 @@ impl ShortcutsPage {
         })
         .detach();
         Self {
+            store,
             search,
             command_search,
-            command_trigger: cx.focus_handle(),
+            command_trigger: cx.focus_handle().tab_stop(true),
             command_bounds: Rc::new(Cell::new(None)),
             command_highlight: 0,
             command_focus_pending: false,
             command_turn: crate::motion::Transition::new(0., crate::motion::FAST),
             editor: None,
-            resetting: false,
-            error: bindings().err(),
-            recorder: cx.focus_handle(),
+            resetting: None,
+            error: None,
+            recorder: cx.focus_handle().tab_stop(true),
             focus_pending: false,
             saving: false,
         }
     }
     fn open(&mut self, action: ShortcutAction, adding: bool, cx: &mut Context<Self>) {
-        let draft = bindings()
-            .map(|b| b.chords(action, PLATFORM))
-            .unwrap_or_default();
+        let current = self.store.bindings();
+        if self.saving || (editable(action) && current.is_err()) {
+            return;
+        }
+        let base = current.unwrap_or_default();
+        let draft = base.chords(action, PLATFORM);
         self.editor = Some(Editor {
             action,
             index: if adding || draft.is_empty() {
@@ -239,11 +442,10 @@ impl ShortcutsPage {
             } else {
                 Some(0)
             },
-            candidate: None,
+            base,
             adding,
             commands_open: false,
             picked: !adding,
-            original: draft.clone(),
             draft,
         });
         self.error = None;
@@ -251,7 +453,7 @@ impl ShortcutsPage {
         cx.notify();
     }
     pub(super) fn dismiss_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.editor.is_some() || self.resetting;
+        let open = self.editor.is_some() || self.resetting.is_some();
         if self.editor.as_ref().is_some_and(|e| e.commands_open) {
             self.close_commands(cx);
         } else if open {
@@ -289,7 +491,7 @@ impl ShortcutsPage {
         }
         self.editor = None;
         self.command_focus_pending = false;
-        self.resetting = false;
+        self.resetting = None;
         self.error = None;
         cx.notify();
     }
@@ -298,35 +500,44 @@ impl ShortcutsPage {
             return;
         }
         let Some(editor) = &self.editor else { return };
-        let result = bindings().and_then(|map| {
-            if map.chords(editor.action, PLATFORM) != editor.original {
-                return Err(SAVE_FAILURE.into());
-            }
-            draft_map(&map, editor, editor.candidate.clone())
-        });
-        self.persist(result, cx);
+        let expected = Ok(editor.base.clone());
+        let result = editor
+            .base
+            .with_chords(editor.action, editor.draft.clone(), PLATFORM);
+        self.persist(expected, result, cx);
     }
 
     fn can_save(&self) -> bool {
         !self.saving
-            && self
-                .editor
-                .as_ref()
-                .is_some_and(|editor| editor.candidate.is_some() || editor.draft != editor.original)
+            && self.editor.as_ref().is_some_and(|editor| {
+                editor.picked && editor.draft != editor.base.chords(editor.action, PLATFORM)
+            })
     }
 
-    fn persist(&mut self, result: Result<Bindings, String>, cx: &mut Context<Self>) {
+    fn persist(
+        &mut self,
+        expected: ShortcutSnapshot,
+        result: Result<Bindings, String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.saving {
             return;
         }
-        let Ok(map) = result else {
-            self.saved(Err(SAVE_FAILURE.into()), cx);
-            return;
+        let map = match result {
+            Ok(map) => map,
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
         };
         self.saving = true;
         self.error = None;
         cx.notify();
-        let save = cx.background_executor().spawn(async move { save(map) });
+        let store = self.store.clone();
+        let save = cx
+            .background_executor()
+            .spawn(async move { store.save(expected, map) });
         cx.spawn(async move |this, cx| {
             let result = save.await;
             this.update(cx, |page, cx| page.saved(result, cx)).ok();
@@ -337,9 +548,16 @@ impl ShortcutsPage {
     fn saved(&mut self, result: Result<(), String>, cx: &mut Context<Self>) {
         self.saving = false;
         match result {
-            Ok(()) => self.close(cx),
-            Err(_) => {
-                self.error = Some(SAVE_FAILURE.into());
+            Ok(()) => {
+                self.close(cx);
+                cx.refresh_windows();
+            }
+            Err(error) => {
+                if error == CHANGED {
+                    crate::toast::show(format!("{error} Open them again."), cx);
+                } else {
+                    crate::toast::show(SAVE_FAILURE, cx);
+                }
                 cx.notify();
             }
         }
@@ -512,67 +730,53 @@ impl ShortcutsPage {
             alt: modifiers.alt,
             shift: modifiers.shift,
         };
-        match bindings().and_then(|map| draft_map(&map, editor, Some(chord.clone()))) {
+        let mut draft = editor.draft.clone();
+        let index = editor.index.unwrap_or(draft.len());
+        if index == draft.len() {
+            draft.push(chord);
+        } else {
+            draft[index] = chord;
+        }
+        match editor
+            .base
+            .with_chords(editor.action, draft.clone(), PLATFORM)
+        {
             Ok(_) => {
-                editor.candidate = Some(chord);
+                editor.index = Some(index);
+                editor.draft = draft;
                 self.error = None;
             }
-            Err(error) => {
-                editor.candidate = None;
-                self.error = Some(error);
-            }
+            Err(error) => self.error = Some(error),
         }
         cx.stop_propagation();
         cx.notify();
     }
 }
+
 fn command_options(map: &Bindings, query: &str) -> Vec<ShortcutAction> {
     let query = query.trim().to_lowercase();
-    ["General", "Navigation", "Chat", "Transcript"]
-        .into_iter()
-        .flat_map(|heading| {
-            SHORTCUTS
-                .iter()
-                .filter(move |spec| group(spec.action) == heading)
-        })
-        .filter(|spec| {
-            editable(spec.action)
-                && map.chords(spec.action, PLATFORM).len() < MAX_BINDINGS
-                && format!("{} {}", title(spec.action), group(spec.action))
+    GROUPS
+        .iter()
+        .flat_map(|&heading| desktop_actions().filter(move |&action| group(action) == heading))
+        .filter(|&action| {
+            editable(action)
+                && map.chords(action, PLATFORM).len() < MAX_BINDINGS
+                && format!("{} {}", title(action), group(action))
                     .to_lowercase()
                     .contains(&query)
         })
-        .map(|spec| spec.action)
         .collect()
 }
-fn draft_map(
-    map: &Bindings,
-    editor: &Editor,
-    candidate: Option<Chord>,
-) -> Result<Bindings, String> {
-    let mut draft = editor.draft.clone();
-    if let Some(chord) = candidate {
-        if let Some(index) = editor.index {
-            draft[index] = chord;
-        } else {
-            draft.push(chord);
-        }
-    }
-    let mut value = serde_json::to_value(map).map_err(|_| "Couldn't save".to_owned())?;
-    value[editor.action.id()] =
-        serde_json::to_value(draft).map_err(|_| "Couldn't save".to_owned())?;
-    Bindings::parse(&value.to_string(), PLATFORM)
-}
+
 fn group(action: ShortcutAction) -> &'static str {
     match action {
         ShortcutAction::CommandPalette
         | ShortcutAction::NewChat
+        | ShortcutAction::AddProject
         | ShortcutAction::ToggleSidebar
         | ShortcutAction::OpenSettings
         | ShortcutAction::ShowShortcuts => "General",
-        ShortcutAction::SelectModel
-        | ShortcutAction::SelectMainAgent
-        | ShortcutAction::SelectThinking => "Chat",
+        _ if shortcut_spec(action).category == "Runtime" => "Chat",
         _ => shortcut_spec(action).category,
     }
 }
@@ -584,19 +788,44 @@ fn title(action: ShortcutAction) -> &'static str {
         ShortcutAction::ShowShortcuts => "All shortcuts",
         ShortcutAction::SurfaceClose => "Close",
         ShortcutAction::SelectMainAgent => "Choose main agent",
+        ShortcutAction::SelectThinking => "Choose effort",
+        ShortcutAction::ToggleReasoning => "Show thinking",
         ShortcutAction::ToggleTools => "Cycle tool view",
         _ => shortcut_spec(action).title,
     }
 }
 fn when(action: ShortcutAction) -> &'static str {
     match action {
-        ShortcutAction::SurfaceClose
-        | ShortcutAction::SelectModel
-        | ShortcutAction::SelectMainAgent
-        | ShortcutAction::SelectThinking => "",
+        ShortcutAction::SurfaceClose => "",
         ShortcutAction::RunStop => "A run is going",
-        _ if available_while_typing(action) => "",
-        _ => "Not typing",
+        _ if uses_composer_keys(action)
+            || available_while_typing(action)
+            || NAVIGATION_SHORTCUTS
+                .iter()
+                .any(|spec| spec.action == action) =>
+        {
+            ""
+        }
+        _ => "When not typing",
+    }
+}
+/// The second line a row shows: none when the row reads "leader then key", as the mock.
+fn when_shown(action: ShortcutAction, by_leader: bool) -> &'static str {
+    if by_leader {
+        ""
+    } else {
+        when(action)
+    }
+}
+/// A leader key as caps: a letter shows as its capital, and a capital is Shift plus the letter.
+fn leader_keys(key: &str) -> Vec<String> {
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) if letter.is_ascii_uppercase() => {
+            vec!["Shift".to_owned(), letter.to_string()]
+        }
+        (Some(letter), None) => vec![letter.to_ascii_uppercase().to_string()],
+        _ => vec![key.to_owned()],
     }
 }
 fn matches(action: ShortcutAction, map: &Bindings, query: &str) -> bool {
@@ -617,7 +846,9 @@ fn matches(action: ShortcutAction, map: &Bindings, query: &str) -> bool {
 }
 fn button(id: impl Into<gpui::ElementId>, label: &str, theme: Theme) -> ShortcutFeedback {
     shortcut_feedback(
-        icon_button(id, "", label, theme),
+        icon_button(id, "", label, theme)
+            .tab_index(0)
+            .focus(move |style| style.border_color(theme.secondary)),
         gpui::transparent_black(),
         theme.hover,
     )
@@ -627,22 +858,21 @@ fn caps(chord: &Chord, theme: Theme) -> gpui::Div {
 }
 
 fn key_caps<'a>(labels: impl IntoIterator<Item = &'a str>, theme: Theme) -> gpui::Div {
-    let mut keys = div().flex().items_center().gap(px(2.));
+    let mut keys = div().flex().items_center().gap(px(3.));
     for key in labels {
         keys = keys.child(
             div()
                 .min_w(px(20.))
                 .h(px(20.))
-                .px(px(5.))
-                .border_1()
-                .border_color(theme.line_strong)
-                .rounded(px(4.))
+                .px(px(6.))
+                // The mock's keycaps inside a settings card: a soft fill, no border.
+                .bg(theme.text.opacity(0.09))
+                .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(theme.mono)
+                .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_size(px(10.5))
                 .text_color(theme.secondary)
                 .child(key.to_owned()),
         );
@@ -670,78 +900,58 @@ impl Render for ShortcutsPage {
         let command_turn =
             self.command_turn
                 .draw(if commands_open { 0.5 } else { 0. }, theme.motion, window);
-        let map = bindings().unwrap_or_default();
+        let current = self.store.bindings();
+        let map = current.as_ref().cloned().unwrap_or_default();
         let query = self.search.read(cx).text().to_owned();
-        let can_add = SHORTCUTS
-            .iter()
-            .any(|s| editable(s.action) && map.chords(s.action, PLATFORM).len() < MAX_BINDINGS);
+        let can_add = current
+            .as_ref()
+            .is_ok_and(|map| !command_options(map, "").is_empty());
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
+        // Like the mock: one full-width search; Add keybinding closes the last card and
+        // Restore defaults is its own row at the end.
         let mut page = div().flex().flex_col().gap(px(32.)).child(
             div()
+                .w_full()
+                .h(px(32.))
+                .px(px(10.))
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(28.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .border_1()
-                        .border_color(if search_focused {
-                            theme.secondary
-                        } else {
-                            theme.line_strong
-                        })
-                        .rounded(px(6.))
-                        .bg(theme.input)
-                        .text_size(px(13.))
-                        .child(crate::icons::icon(
-                            crate::icons::KIT_SEARCH,
-                            px(14.),
-                            theme.muted,
-                        ))
-                        .child(self.search.clone()),
-                )
-                .child(
-                    shortcut_feedback(
-                        icon_button(
-                            "shortcut-add",
-                            crate::icons::KIT_PLUS,
-                            "Add keybinding",
-                            theme,
-                        ),
-                        gpui::transparent_black(),
-                        theme.hover,
-                    )
-                    .when(!can_add, |s| s.disabled().opacity(0.5))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Some(spec) = SHORTCUTS.iter().find(|s| {
-                            editable(s.action)
-                                && bindings().is_ok_and(|b| {
-                                    b.chords(s.action, PLATFORM).len() < MAX_BINDINGS
-                                })
-                        }) {
-                            this.open(spec.action, true, cx);
-                        }
-                    })),
-                )
-                .child(
-                    shortcut_feedback(
-                        icon_button("shortcut-reset", crate::icons::KIT_REFRESH, "", theme),
-                        gpui::transparent_black(),
-                        theme.hover,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.resetting = true;
-                        this.error = None;
-                        cx.notify();
-                    })),
-                ),
+                .border_1()
+                .border_color(if search_focused {
+                    theme.secondary
+                } else {
+                    theme.line_strong
+                })
+                .rounded(px(6.))
+                .bg(theme.input)
+                .text_size(px(13.))
+                .child(crate::icons::icon(
+                    crate::icons::KIT_SEARCH,
+                    px(14.),
+                    theme.muted,
+                ))
+                .child(div().flex_1().min_w_0().child(self.search.clone())),
         );
+        if let Err(error) = &current {
+            page = page.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(note(error.clone(), theme))
+                    .child(
+                        button("shortcut-recover", "Restore defaults", theme).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.resetting = Some(this.store.snapshot());
+                                this.error = None;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            );
+        }
+
         let leader = ShortcutAction::Leader;
         let mut found = matches(leader, &map, &query);
         if found {
@@ -754,67 +964,37 @@ impl Render for ShortcutsPage {
                 keys = keys.child(caps(chord, theme));
             }
             if chords.is_empty() {
-                keys = keys.child(note("Unassigned", theme).text_size(px(11.)));
+                keys = keys.child(note("Unassigned", theme).text_size(px(12.)));
             }
+            let leader_card = card(theme).child(
+                shortcut_feedback(
+                    row(theme, true)
+                        .id(leader.id())
+                        .child(row_text("Leader key", "", theme))
+                        .child(keys)
+                        .child(chevron(theme)),
+                    gpui::transparent_black(),
+                    theme.hover,
+                )
+                .when(current.is_err(), |s| s.disabled().opacity(0.5))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open(ShortcutAction::Leader, false, cx);
+                })),
+            );
             page = page.child(
-                card(theme).child(
-                    shortcut_feedback(
-                        row(theme, true)
-                            .id(leader.id())
-                            .child(row_text("Leader key", "", theme))
-                            .child(keys),
-                        gpui::transparent_black(),
-                        theme.hover,
-                    )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open(ShortcutAction::Leader, false, cx);
-                    })),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(section_title("Leader key", theme))
+                    .child(leader_card),
             );
         }
-        // The order is the desktop mock's, not the shared command registry's order.
-        for (heading, actions) in [
-            (
-                "General",
-                &[
-                    ShortcutAction::CommandPalette,
-                    ShortcutAction::NewChat,
-                    ShortcutAction::ToggleSidebar,
-                    ShortcutAction::OpenSettings,
-                    ShortcutAction::ShowShortcuts,
-                ][..],
-            ),
-            (
-                "Navigation",
-                &[
-                    ShortcutAction::SurfaceClose,
-                    ShortcutAction::SearchChats,
-                    ShortcutAction::SearchProjects,
-                ][..],
-            ),
-            (
-                "Chat",
-                &[
-                    ShortcutAction::RunStop,
-                    ShortcutAction::FocusComposer,
-                    ShortcutAction::SelectModel,
-                    ShortcutAction::SelectMainAgent,
-                    ShortcutAction::SelectThinking,
-                ][..],
-            ),
-            (
-                "Transcript",
-                &[
-                    ShortcutAction::ToggleTools,
-                    ShortcutAction::ToggleReasoning,
-                    ShortcutAction::CopyLastResponse,
-                ][..],
-            ),
-        ] {
-            let actions: Vec<_> = actions
-                .iter()
-                .copied()
-                .filter(|a| matches(*a, &map, &query))
+        let leader_chord = map.chords(leader, PLATFORM).first().cloned();
+        let mut sections: Vec<(&str, gpui::Div)> = Vec::new();
+        for &heading in GROUPS {
+            let actions: Vec<_> = desktop_actions()
+                .filter(|&action| group(action) == heading && matches(action, &map, &query))
                 .collect();
             use crate::chat::markdown::{ADD_KEYS, ADD_TO_CHAT};
             let needle = query.trim().to_lowercase();
@@ -835,23 +1015,42 @@ impl Render for ShortcutsPage {
                     }
                     keys = keys.child(caps(chord, theme));
                 }
-                if chords.is_empty() {
-                    keys = keys.child(note("Unassigned", theme).text_size(px(11.)));
+                let by_leader = chords
+                    .is_empty()
+                    .then(|| action.leader_key().zip(leader_chord.as_ref()))
+                    .flatten();
+                if let Some((key, leader)) = by_leader {
+                    keys = keys
+                        .child(caps(leader, theme))
+                        .child(note("then", theme).text_size(px(12.)))
+                        .child(key_caps(leader_keys(key).iter().map(String::as_str), theme));
+                } else if chords.is_empty() {
+                    keys = keys.child(note("Unassigned", theme).text_size(px(12.)));
                 }
                 if !editable(action) {
-                    keys = keys.child(note("Built-in", theme).text_size(px(11.)).ml(px(6.)));
+                    keys = keys.child(note("Default", theme).text_size(px(12.)).ml(px(6.)));
                 }
                 rows =
                     rows.child(
                         shortcut_feedback(
                             row(theme, position + 1 == actions.len() && !add_selection)
                                 .id(action.id())
-                                .when(!when(action).is_empty(), |s| s.min_h(px(56.)))
-                                .child(row_text(title(action), when(action), theme))
-                                .child(keys),
+                                .when(!when_shown(action, by_leader.is_some()).is_empty(), |s| {
+                                    s.min_h(px(56.))
+                                })
+                                .child(row_text(
+                                    title(action),
+                                    when_shown(action, by_leader.is_some()),
+                                    theme,
+                                ))
+                                .child(keys)
+                                .child(chevron(theme)),
                             gpui::transparent_black(),
                             theme.hover,
                         )
+                        .when(current.is_err() && editable(action), |s| {
+                            s.disabled().opacity(0.5)
+                        })
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| this.open(action, false, cx),
                         )),
@@ -867,18 +1066,11 @@ impl Render for ShortcutsPage {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(key_caps(ADD_KEYS.split('+'), theme))
-                                .child(note("Built-in", theme).text_size(px(11.))),
+                                .child(note("Default", theme).text_size(px(12.))),
                         ),
                 );
             }
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(section_title(heading, theme))
-                    .child(rows),
-            );
+            sections.push((heading, rows));
         }
         let composer_keys: Vec<_> = [
             ("Mention a file or agent", "In the composer", "@"),
@@ -907,8 +1099,27 @@ impl Render for ShortcutsPage {
                                 .items_center()
                                 .gap(px(6.))
                                 .child(key_caps([key], theme))
-                                .child(note("Built-in", theme).text_size(px(11.))),
+                                .child(note("Default", theme).text_size(px(12.))),
                         ),
+                );
+            }
+            sections.push(("Composer", rows));
+        }
+        let last = sections.len();
+        for (index, (heading, mut rows)) in sections.into_iter().enumerate() {
+            if index + 1 == last {
+                rows = rows.child(
+                    add_row("shortcut-add", "Add keybinding", theme)
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .when(!can_add, |s| s.opacity(0.5).cursor_default())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Ok(map) = this.store.bindings() {
+                                if let Some(action) = command_options(&map, "").first() {
+                                    this.open(*action, true, cx);
+                                }
+                            }
+                        })),
                 );
             }
             page = page.child(
@@ -916,13 +1127,33 @@ impl Render for ShortcutsPage {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(section_title("Composer", theme))
+                    .child(section_title(heading, theme))
                     .child(rows),
             );
         }
         if !found {
             page = page.child(note("No matching shortcuts.", theme));
         }
+        page = page.child(
+            card(theme).child(
+                row(theme, true)
+                    .id("shortcut-reset")
+                    .min_h(px(56.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.hover))
+                    .child(row_text(
+                        "Restore defaults",
+                        "Put every shortcut back the way it shipped",
+                        theme,
+                    ))
+                    .child(chevron(theme))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.resetting = Some(this.store.snapshot());
+                        this.error = None;
+                        cx.notify();
+                    })),
+            ),
+        );
         if let Some(editor) = &self.editor {
             let action = editor.action;
             let built_in = !editable(action);
@@ -931,6 +1162,7 @@ impl Render for ShortcutsPage {
                 let trigger = div()
                     .id("shortcut-command")
                     .track_focus(&self.command_trigger)
+                    .focus(move |style| style.border_color(theme.secondary))
                     .relative()
                     .w_full()
                     .h(px(28.))
@@ -1029,7 +1261,7 @@ impl Render for ShortcutsPage {
                                 .text_color(theme.secondary)
                                 .child(chord.label(PLATFORM))
                         }))
-                        .child(note("Built-in", theme).text_size(px(11.))),
+                        .child(note("Default", theme).text_size(px(12.))),
                 );
             } else {
                 let mut list = div().flex().flex_col().gap(px(16.));
@@ -1052,7 +1284,6 @@ impl Render for ShortcutsPage {
                                     move |this, _: &ClickEvent, _, cx| {
                                         if let Some(e) = &mut this.editor {
                                             e.index = Some(position);
-                                            e.candidate = None;
                                         }
                                         this.error = None;
                                         this.focus_pending = true;
@@ -1075,7 +1306,6 @@ impl Render for ShortcutsPage {
                                             e.draft.remove(position);
                                             e.index =
                                                 if e.draft.is_empty() { None } else { Some(0) };
-                                            e.candidate = None;
                                         }
                                         this.error = None;
                                         this.focus_pending = true;
@@ -1089,7 +1319,6 @@ impl Render for ShortcutsPage {
                         cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(e) = &mut this.editor {
                                 e.index = None;
-                                e.candidate = None;
                             }
                             this.error = None;
                             this.focus_pending = true;
@@ -1100,23 +1329,23 @@ impl Render for ShortcutsPage {
                 body = body.child(list);
             }
             if !built_in {
-                let label = editor
-                    .candidate
-                    .as_ref()
-                    .map(|c| c.label(PLATFORM))
-                    .unwrap_or_else(|| {
-                        if editor.index.is_none() {
-                            "Press keys to add…"
-                        } else {
-                            "Press keys to replace…"
-                        }
-                        .into()
-                    });
+                let captured = editor
+                    .index
+                    .filter(|_| editor.adding)
+                    .and_then(|index| editor.draft.get(index));
+                let label = if let Some(chord) = captured {
+                    chord.label(PLATFORM)
+                } else if editor.index.is_none() {
+                    "Press keys to add…".into()
+                } else {
+                    "Press keys to replace…".into()
+                };
                 body = body.child(
                     shortcut_feedback(
                         div()
                             .id("shortcut-recorder")
                             .track_focus(&self.recorder)
+                            .focus(move |style| style.border_color(theme.secondary))
                             .on_key_down(cx.listener(Self::capture))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.focus_pending = true;
@@ -1153,7 +1382,7 @@ impl Render for ShortcutsPage {
             }
             let mut footer = div().flex().items_center().gap(px(8.));
             if !editor.adding && !built_in {
-                let custom = map.is_custom(action);
+                let custom = editor.base.is_custom(action);
                 footer = footer.child(
                     button("shortcut-restore", "Restore default", theme)
                         .when(!custom || self.saving, |s| s.disabled().opacity(0.5))
@@ -1161,8 +1390,11 @@ impl Render for ShortcutsPage {
                             if !custom {
                                 return;
                             }
-                            let result = bindings().and_then(|b| b.restored(action, PLATFORM));
-                            this.persist(result, cx);
+                            if let Some(editor) = &this.editor {
+                                let expected = Ok(editor.base.clone());
+                                let result = editor.base.restored(action, PLATFORM);
+                                this.persist(expected, result, cx);
+                            }
                         })),
                 );
             }
@@ -1203,6 +1435,10 @@ impl Render for ShortcutsPage {
                                 gpui::transparent_black()
                             },
                         )
+                        .when(can_save, |s| {
+                            s.tab_index(0)
+                                .focus(move |style| style.border_color(theme.secondary))
+                        })
                         .when(!can_save, |s| s.disabled())
                         .on_click(cx.listener(
                             move |this, _: &ClickEvent, _, cx| {
@@ -1231,7 +1467,7 @@ impl Render for ShortcutsPage {
                 Self::close,
             ));
         }
-        if self.resetting {
+        if self.resetting.is_some() {
             let footer = div()
                 .flex()
                 .justify_end()
@@ -1246,13 +1482,10 @@ impl Render for ShortcutsPage {
                         .min_w(px(64.))
                         .text_color(theme.danger)
                         .border_color(gpui::transparent_black())
+                        .when(self.saving, |s| s.disabled())
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            match save(Bindings::default()) {
-                                Ok(()) => this.close(cx),
-                                Err(_) => {
-                                    this.error = Some("Couldn't save".into());
-                                    cx.notify();
-                                }
+                            if let Some(expected) = this.resetting.clone() {
+                                this.persist(expected, Ok(Bindings::default()), cx);
                             }
                         })),
                 );
@@ -1278,6 +1511,10 @@ impl Render for ShortcutsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_page(cx: &mut Context<ShortcutsPage>) -> ShortcutsPage {
+        ShortcutsPage::with_store(Arc::new(ShortcutStore::new(Ok(None))), cx)
+    }
     #[test]
     fn editor_uses_shared_titles_context_and_default_keys() {
         assert_eq!(group(ShortcutAction::CommandPalette), "General");
@@ -1297,10 +1534,8 @@ mod tests {
     #[test]
     fn search_filters_rows() {
         let map = Bindings::default();
-        let found: Vec<_> = SHORTCUTS
-            .iter()
-            .filter(|s| matches(s.action, &map, "  SEARCH CHATS  "))
-            .map(|s| s.action)
+        let found: Vec<_> = desktop_actions()
+            .filter(|&action| matches(action, &map, "  SEARCH CHATS  "))
             .collect();
         assert_eq!(found, [ShortcutAction::SearchChats]);
     }
@@ -1337,14 +1572,18 @@ mod tests {
         );
         assert_eq!(
             command_options(&map, "Navigation"),
-            [ShortcutAction::SearchChats, ShortcutAction::SearchProjects]
+            [ShortcutAction::SearchChats, ShortcutAction::OpenDashboard]
         );
-        assert!(command_options(&map, "Close").is_empty());
+        // As in the mock's command picker, which searches labels and their group.
+        assert_eq!(
+            command_options(&map, "Close"),
+            [ShortcutAction::CloseTab, ShortcutAction::CloseFile]
+        );
     }
     #[gpui::test]
     fn command_picker_types_and_enter_selects(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.bind_keys(crate::composer::input::key_bindings()));
-        let (page, cx) = cx.add_window_view(|_, cx| ShortcutsPage::new(cx));
+        let (page, cx) = cx.add_window_view(|_, cx| test_page(cx));
         page.update(cx, |page, cx| page.open(ShortcutAction::NewChat, true, cx));
         cx.run_until_parked();
         cx.update(|window, cx| {
@@ -1357,7 +1596,7 @@ mod tests {
         page.read_with(cx, |page, cx| {
             assert_eq!(page.command_search.read(cx).text(), "model");
             assert_eq!(
-                command_options(&Bindings::default(), "model"),
+                command_options(&page.store.bindings().unwrap(), "model"),
                 [ShortcutAction::SelectModel]
             );
         });
@@ -1372,7 +1611,10 @@ mod tests {
     fn leader_editor_keeps_changes_on_failure_and_locks_save_while_pending(
         cx: &mut gpui::TestAppContext,
     ) {
-        let page = cx.new(|cx| ShortcutsPage::new(cx));
+        cx.update(|cx| {
+            crate::toast::install(cx);
+        });
+        let page = cx.new(test_page);
         page.update(cx, |page, cx| {
             let action = ShortcutAction::Leader;
             page.open(action, false, cx);
@@ -1383,14 +1625,13 @@ mod tests {
                 meta: false,
                 shift: false,
             };
-            page.editor.as_mut().unwrap().candidate = Some(chord.clone());
+            page.editor.as_mut().unwrap().draft = vec![chord];
             assert!(page.can_save());
-            let map = draft_map(
-                &Bindings::default(),
-                page.editor.as_ref().unwrap(),
-                Some(chord),
-            )
-            .unwrap();
+            let editor = page.editor.as_ref().unwrap();
+            let map = editor
+                .base
+                .with_chords(action, editor.draft.clone(), PLATFORM)
+                .unwrap();
             let map = Bindings::parse(&serde_json::to_string(&map).unwrap(), PLATFORM).unwrap();
             let evt = |keys| KeyDownEvent {
                 keystroke: gpui::Keystroke::parse(keys).unwrap(),
@@ -1405,7 +1646,8 @@ mod tests {
             page.saving = true;
             assert!(!page.can_save());
             page.saved(Err("private I/O error".into()), cx);
-            assert_eq!(page.error.as_deref(), Some(SAVE_FAILURE));
+            assert_eq!(page.error, None);
+            assert_eq!(crate::toast::shown(cx).as_deref(), Some(SAVE_FAILURE));
             assert!(page.can_save());
             page.saved(Ok(()), cx);
             assert!(page.editor.is_none());
@@ -1414,7 +1656,7 @@ mod tests {
 
     #[gpui::test]
     fn list_and_recorder_render(cx: &mut gpui::TestAppContext) {
-        let page = cx.add_window(|_, cx| ShortcutsPage::new(cx));
+        let page = cx.add_window(|_, cx| test_page(cx));
         page.update(cx, |page, window, cx| {
             let _ = page.render(window, cx);
             page.open(ShortcutAction::NewChat, false, cx);

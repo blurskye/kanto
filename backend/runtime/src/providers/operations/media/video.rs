@@ -3,7 +3,11 @@ use super::{now, Failure, MediaEffects, OutputFile, RefreshLocks};
 use crate::{
     configuration::network::{CapturedHttpClient, HttpDispatchEffect, HttpDispatchGuard},
     identity::Principal,
-    providers::{adapter::MediaCall, data::AdapterClient, inference::attempt::AttemptControl},
+    providers::{
+        adapter::{MediaCall, ProviderAdapter},
+        data::AdapterClient,
+        inference::attempt::AttemptControl,
+    },
     resources::RuntimeLifecycle,
     storage::db::{
         queries::{media_remote_jobs as remote_queries, media_settings as settings_queries},
@@ -153,7 +157,7 @@ impl MediaEffects {
             }
             if at < poll_after {
                 tokio::select! {
-                    () = tokio::time::sleep(STOP_CHECK) => {}
+                    () = tokio::time::sleep_until((at + STOP_CHECK).min(deadline)) => {}
                     () = lifecycle.wait_for_stop() => return Ok(view),
                 }
                 continue;
@@ -161,8 +165,10 @@ impl MediaEffects {
             // Polls and downloads are read-only. Stop waiting on them promptly;
             // the acknowledged generation POST is never dropped or retried here.
             let polled = tokio::select! {
-                result = self.poll_remote(principal, &view, &job, transport, &control) => result,
+                biased;
                 () = control.cancelled() => return self.stop_following(principal, view, CANCELLED).await,
+                () = tokio::time::sleep_until(deadline) => return self.stop_following(principal, view, DEADLINE).await,
+                result = self.poll_remote(principal, &view, &job, transport, &control) => result,
             };
             match polled {
                 Ok(VideoPoll::Running) => {
@@ -181,8 +187,10 @@ impl MediaEffects {
                 }
                 Ok(VideoPoll::Done(file)) => {
                     let downloaded = tokio::select! {
-                        result = self.download_remote(principal, &view, transport, &control, &file) => result,
+                        biased;
                         () = control.cancelled() => return self.stop_following(principal, view, CANCELLED).await,
+                        () = tokio::time::sleep_until(deadline) => return self.stop_following(principal, view, DEADLINE).await,
+                        result = self.download_remote(principal, &view, transport, &control, &file) => result,
                     };
                     let output = match downloaded {
                         Ok(output) => output,
@@ -249,14 +257,7 @@ impl MediaEffects {
         transport: &CapturedHttpClient,
         control: &Arc<AttemptControl>,
     ) -> Result<VideoPoll, Failure> {
-        let adapter = crate::providers::adapters::account_adapter(
-            &self.database,
-            &view.provider_id,
-            Some(&view.account_id),
-        )
-        .await
-        .map_err(|_| Failure::Unsupported)?;
-        let (client, model, credential) = self
+        let (adapter, client, model, credential) = self
             .remote_request(principal, view, transport, control)
             .await?;
         let locks = RefreshLocks::default();
@@ -281,14 +282,7 @@ impl MediaEffects {
         control: &Arc<AttemptControl>,
         file: &VideoFile,
     ) -> Result<OutputFile, Failure> {
-        let adapter = crate::providers::adapters::account_adapter(
-            &self.database,
-            &view.provider_id,
-            Some(&view.account_id),
-        )
-        .await
-        .map_err(|_| Failure::Unsupported)?;
-        let (client, model, credential) = self
+        let (adapter, client, model, credential) = self
             .remote_request(principal, view, transport, control)
             .await?;
         let locks = RefreshLocks::default();
@@ -301,8 +295,8 @@ impl MediaEffects {
         adapter.download_video(call, file).await
     }
 
-    /// The adapter client over the captured egress, the model the operation was admitted
-    /// for, and the account's current credential. Polls and downloads take no refresh
+    /// The adapter and its client over the captured egress, the admitted model,
+    /// and the account's current credential. Polls and downloads take no refresh
     /// lock: Gemini API-key authentication never rotates a token.
     async fn remote_request(
         &self,
@@ -310,7 +304,7 @@ impl MediaEffects {
         view: &MediaOperationView,
         transport: &CapturedHttpClient,
         control: &Arc<AttemptControl>,
-    ) -> Result<(AdapterClient, Model, String), Failure> {
+    ) -> Result<(&'static dyn ProviderAdapter, AdapterClient, Model, String), Failure> {
         self.authorize_account(principal, &view.provider_id, &view.account_id)
             .await?;
         let (_, observation) = crate::providers::accounts::scoped::account_observation(
@@ -360,7 +354,7 @@ impl MediaEffects {
                     self.custody.store(),
                     Some(view.account_id.as_str()),
                 ));
-        Ok((client, model, credential))
+        Ok((adapter, client, model, credential))
     }
 }
 

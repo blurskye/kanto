@@ -2,7 +2,7 @@
 
 use super::AgentTurn;
 
-const MAX_TOOL_CONTEXT_CHARS: usize = 24_000;
+pub(crate) const MAX_TOOL_CONTEXT_CHARS: usize = 24_000;
 
 /// Bound the model-facing tool output without cutting a UTF-8 boundary.
 pub fn bounded(output: &str) -> String {

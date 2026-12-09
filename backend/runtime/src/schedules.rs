@@ -9,17 +9,19 @@ pub mod dispatch;
 #[cfg(test)]
 mod tests;
 
-use crate::runs::lifecycle::TerminalStatus;
 use crate::storage::db::queries::schedules as q;
 use crate::{
-    identity::Principal,
-    storage::{db::Database, unix_timestamp},
+    identity::{caller::AuthenticatedCaller, Principal},
+    storage::{
+        db::{Database, Transaction},
+        unix_timestamp,
+    },
 };
+use anyhow::ensure;
 #[cfg(test)]
 use calendar::FixedCalendar;
 use calendar::{iana::IanaCalendar, Calendar};
 use kanto_contracts::{
-    hooks::HookOriginalOutcome,
     runs::{AgentChatIntent, AgentRunMode},
     schedules::*,
     tasks::SubmitTask,
@@ -29,11 +31,9 @@ pub const POOL_UNAVAILABLE: &str = "The schedule's pool isn't available.";
 pub const IANA_UNAVAILABLE: &str =
     "Unknown timezone. Use a name like Europe/London, UTC or UTC±HH:MM.";
 const BOT_UNAVAILABLE: &str = "The schedule's bot isn't available to you.";
+const DIRECT_UNAVAILABLE: &str = "The schedule's model or account isn't available.";
 
-/// Argument name that an admitted project-work snapshot uses for its triggering run.
-const TRIGGER_ARG: &str = "trigger";
-/// Includes the generated run identity and outcome added only to an occurrence.
-const TRIGGER_RESERVE_BYTES: usize = 512;
+/// Bound on saved definitions and the occurrence snapshots copied from them.
 pub(crate) const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 #[derive(Debug)]
 pub enum Failure {
@@ -73,9 +73,9 @@ pub fn support_reason(
     definition: &ScheduleDefinition,
 ) -> Option<&'static str> {
     let timezone = match &definition.timing {
-        ScheduleTiming::Daily { timezone, .. } | ScheduleTiming::Once { timezone, .. } => timezone,
-        // A project-work trigger has no calendar time to resolve.
-        ScheduleTiming::AfterProjectWork { .. } => return None,
+        ScheduleTiming::Daily { timezone, .. }
+        | ScheduleTiming::Weekly { timezone, .. }
+        | ScheduleTiming::Once { timezone, .. } => timezone,
     };
     if !calendar.supports(timezone) {
         return Some(IANA_UNAVAILABLE);
@@ -107,12 +107,15 @@ pub async fn resolve_time(
     request: ResolveScheduleTime,
 ) -> anyhow::Result<ResolvedScheduleTime> {
     authority(database, principal).await?;
-    anyhow::ensure!(
-        IanaCalendar.supports(&request.timezone),
-        Failure::Unsupported("Choose a recognized IANA timezone, UTC or UTC±HH:MM.")
-    );
-    let at = calendar::resolve_time(&IanaCalendar, &request)
-        .map_err(|_| Failure::Invalid("Choose a valid local date/time and supported timezone."))?;
+    let at = calendar::resolve_time(&IanaCalendar, &request).map_err(|error| {
+        if error.downcast_ref::<calendar::iana::CalendarError>()
+            == Some(&calendar::iana::CalendarError::UnknownTimezone)
+        {
+            Failure::Unsupported("Choose a recognized IANA timezone, UTC or UTC±HH:MM.")
+        } else {
+            Failure::Invalid("Choose a valid local date/time and supported timezone.")
+        }
+    })?;
     Ok(ResolvedScheduleTime { request, at })
 }
 pub async fn allocate_id(database: &Database, principal: &Principal) -> anyhow::Result<String> {
@@ -135,8 +138,10 @@ pub async fn load(
 }
 pub fn validate(definition: &ScheduleDefinition) -> anyhow::Result<()> {
     let invalid = |message| anyhow::Error::new(Failure::Invalid(message));
-    anyhow::ensure!(serde_json::to_vec(definition)?.len() <= MAX_SNAPSHOT_BYTES,
-        Failure::Invalid("Schedule arguments are too large. Leave room for the saved settings and triggering run."));
+    anyhow::ensure!(
+        serde_json::to_vec(definition)?.len() <= MAX_SNAPSHOT_BYTES,
+        Failure::Invalid("Schedule arguments are too large. Leave room for the saved settings.")
+    );
     if definition.name.trim().is_empty()
         || definition.name.len() > 256
         || definition.prompt.trim().is_empty()
@@ -174,21 +179,18 @@ pub fn validate(definition: &ScheduleDefinition) -> anyhow::Result<()> {
         _ => {
             return Err(invalid(
                 "Choose an exact model/account or an explicitly saved pool alias.",
-            ))
+            ));
         }
     }
-    if let ScheduleTiming::AfterProjectWork { outcomes } = &definition.timing {
-        anyhow::ensure!(
-            !outcomes.is_empty()
-                && definition.project_directory_id.is_some()
-                && definition
-                    .workflow
-                    .as_ref()
-                    .is_some_and(|pin| pin.args.is_object()),
-            Failure::Invalid(
-                "A project-work trigger needs a saved workflow with object arguments, an explicit project and at least one outcome."
-            )
-        );
+    if definition.target_chat_id.is_some_and(|id| id <= 0)
+        || (definition.target_chat_id.is_some() && definition.workflow.is_some())
+    {
+        return Err(invalid("Choose an existing chat for a prompt schedule."));
+    }
+    if definition.approval == ScheduleApproval::RunByItself
+        && definition.access_scope != kanto_contracts::runs::access::AccessScope::AutoReview
+    {
+        return Err(invalid("Runs by itself only with Auto-review."));
     }
     match &definition.timing {
         ScheduleTiming::Once { at, timezone }
@@ -201,21 +203,22 @@ pub fn validate(definition: &ScheduleDefinition) -> anyhow::Result<()> {
             minute,
             ..
         } if valid_ref(timezone) && *hour < 24 && *minute < 60 => {}
-        ScheduleTiming::AfterProjectWork { .. } => {}
-        _ => {
-            return Err(invalid(
-                "Choose a valid UTC timestamp or daily timezone/time.",
-            ))
-        }
-    }
-    let tolerance = match definition.missed {
-        MissedPolicy::Skip { grace_seconds } => grace_seconds,
-        MissedPolicy::Latest { within_seconds } => within_seconds,
-    };
-    if tolerance > 7 * 86400 {
-        return Err(invalid(
-            "Missed-occurrence tolerance must not exceed seven days.",
-        ));
+        ScheduleTiming::Weekly {
+            timezone,
+            hour,
+            minute,
+            days,
+            ..
+        } if valid_ref(timezone)
+            && *hour < 24
+            && *minute < 60
+            && !days.is_empty()
+            && days.len() <= 7
+            && days
+                .iter()
+                .enumerate()
+                .all(|(i, day)| !days[..i].contains(day)) => {}
+        _ => return Err(invalid("Choose valid schedule days, time and timezone.")),
     }
     if definition.limits.model_attempts == 0 || definition.limits.elapsed_seconds == 0 {
         return Err(invalid(
@@ -225,13 +228,10 @@ pub fn validate(definition: &ScheduleDefinition) -> anyhow::Result<()> {
     Ok(())
 }
 fn validate_saved_size(definition: &ScheduleDefinition) -> anyhow::Result<()> {
-    let reserve = if matches!(definition.timing, ScheduleTiming::AfterProjectWork { .. }) {
-        TRIGGER_RESERVE_BYTES
-    } else {
-        0
-    };
-    anyhow::ensure!(serde_json::to_vec(definition)?.len() <= MAX_SNAPSHOT_BYTES - reserve,
-        Failure::Invalid("Schedule arguments are too large. Leave room for the saved settings and triggering run."));
+    anyhow::ensure!(
+        serde_json::to_vec(definition)?.len() <= MAX_SNAPSHOT_BYTES,
+        Failure::Invalid("Schedule arguments are too large. Leave room for the saved settings.")
+    );
     Ok(())
 }
 fn identifier(id: &str) -> anyhow::Result<()> {
@@ -251,15 +251,28 @@ fn mutation(target: &ScheduleMutation) -> anyhow::Result<()> {
 }
 fn operation(id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+        kanto_contracts::operation_id::valid(id),
         Failure::Invalid("Invalid stable operation identity.")
     );
     Ok(())
 }
+fn admit_mutation(caller: &AuthenticatedCaller) -> anyhow::Result<crate::resources::Admission> {
+    caller
+        .owner()
+        .try_admit()
+        .ok_or_else(|| Failure::Unavailable.into())
+}
+
+async fn verify_mutation(
+    caller: &AuthenticatedCaller,
+    tx: &mut crate::storage::db::Transaction<'_>,
+) -> anyhow::Result<()> {
+    caller
+        .verify_in_transaction(tx)
+        .await
+        .map_err(|_| Failure::Unavailable.into())
+}
+
 async fn authority(database: &Database, principal: &Principal) -> anyhow::Result<()> {
     let mut tx = database.transaction().await?;
     anyhow::ensure!(
@@ -281,13 +294,7 @@ async fn projection(
         .next()
         .map(|(_, view)| view);
     let bot = current_bot_reason(database, principal, &row.definition).await?;
-    let selection = if matches!(row.definition.selection, ScheduleSelection::Pool { .. })
-        && !selection_reference_current(database, principal, &row.definition.selection).await?
-    {
-        Some(POOL_UNAVAILABLE)
-    } else {
-        None
-    };
+    let selection = selection_reason(database, principal, &row.definition.selection).await?;
     let mut view = projected(calendar, row, last);
     if view.support_reason.is_none() {
         view.support_reason = selection.or(bot).map(str::to_owned);
@@ -315,25 +322,148 @@ fn projected(
         support_reason,
     }
 }
+/// The next active schedules for the owner, earliest first.
+pub async fn upcoming(
+    database: &Database,
+    principal: &Principal,
+) -> anyhow::Result<Vec<UpcomingSchedule>> {
+    authority(database, principal).await?;
+    let now = unix_timestamp()? as i64;
+    q::upcoming(database, principal.user_id(), now, now + 86_400).await
+}
+
 pub async fn list(
     database: &Database,
     principal: &Principal,
     after: Option<String>,
+    filter: Option<ScheduleListFilter>,
 ) -> anyhow::Result<SchedulePage> {
     authority(database, principal).await?;
-    if let Some(id) = &after {
-        identifier(id)?;
-    }
-    let mut rows = q::list(database, principal.user_id(), after.as_deref()).await?;
-    let more = rows.len() > PAGE_SIZE;
-    rows.truncate(PAGE_SIZE);
-    let next_after = if more {
-        rows.last().map(|r| r.id.clone())
+    let active = filter == Some(ScheduleListFilter::ActivePrompts);
+    let mut listed = if active {
+        let after = if let Some(cursor) = after {
+            anyhow::ensure!(
+                cursor.len() <= 256,
+                Failure::Invalid("Invalid schedule cursor.")
+            );
+            let key: (bool, i64, String) = serde_json::from_str(&cursor)
+                .map_err(|_| Failure::Invalid("Invalid schedule cursor."))?;
+            identifier(&key.2)?;
+            Some(key)
+        } else {
+            None
+        };
+        q::list_active_prompts(database, principal.user_id(), after).await?
     } else {
-        None
+        if let Some(id) = &after {
+            identifier(id)?;
+        }
+        q::list(
+            database,
+            principal.user_id(),
+            after.as_deref(),
+            filter == Some(ScheduleListFilter::RemovedPrompts),
+        )
+        .await?
     };
+    let more = listed.len() > PAGE_SIZE;
+    listed.truncate(PAGE_SIZE);
+    let next_after = match listed.last().filter(|_| more) {
+        Some(q::ListedSchedule::Ready(row)) if active => {
+            let next_at = if row.definition.paused {
+                i64::MAX
+            } else {
+                row.next_at.unwrap_or(i64::MAX)
+            };
+            Some(serde_json::to_string(&(
+                row.definition.paused,
+                next_at,
+                &row.id,
+            ))?)
+        }
+        Some(row) => Some(row.id().to_owned()),
+        None => None,
+    };
+    let mut rows = Vec::new();
+    let mut unavailable = Vec::new();
+    for entry in listed {
+        match entry {
+            q::ListedSchedule::Ready(row) => rows.push(row),
+            q::ListedSchedule::Unreadable {
+                id,
+                revision,
+                retired,
+            } => {
+                unavailable.push(kanto_contracts::schedules::UnavailableSchedule {
+                    id,
+                    revision,
+                    retired,
+                    reason: q::DEFINITION_UNAVAILABLE.into(),
+                    last: None,
+                });
+            }
+        }
+    }
+    let ids = unavailable
+        .iter()
+        .map(|row| row.id.clone())
+        .collect::<Vec<_>>();
+    if !ids.is_empty() {
+        let mut last = q::last_for_schedules(database, principal.user_id(), &ids, false).await?;
+        for row in &mut unavailable {
+            row.last = last.remove(&row.id);
+        }
+    }
+    let schedules = list_views(database, principal, rows).await?;
+    Ok(SchedulePage {
+        schedules,
+        unavailable,
+        next_after,
+    })
+}
+
+pub(crate) async fn attention_candidates(
+    database: &Database,
+    principal: &Principal,
+    after: Option<String>,
+) -> anyhow::Result<SchedulePage> {
+    let user = principal.user_id();
+    let (rows, next_after) = q::attention_candidates(database, user, after.as_deref()).await?;
+    let ids = rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>();
+    let mut last = q::last_for_schedules(database, user, &ids, true).await?;
+    let mut schedules = Vec::new();
+    if !rows.is_empty() {
+        let mut tx = database.transaction().await?;
+        for row in rows {
+            let activity = last.remove(&row.id);
+            let id = row.id.clone();
+            match attention_view(&mut tx, user, row, activity).await {
+                Ok(view) => schedules.push(view),
+                Err(error) => {
+                    tracing::warn!(
+                        schedule = %id,
+                        %error,
+                        "Schedule dependencies could not be read for attention"
+                    );
+                }
+            }
+        }
+        tx.commit().await?;
+    }
+    Ok(SchedulePage {
+        schedules,
+        unavailable: Vec::new(),
+        next_after,
+    })
+}
+
+async fn list_views(
+    database: &Database,
+    principal: &Principal,
+    rows: Vec<q::Record>,
+) -> anyhow::Result<Vec<ScheduleView>> {
     let ids = rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
-    let mut last = q::last_for_schedules(database, principal.user_id(), &ids).await?;
+    let mut last = q::last_for_schedules(database, principal.user_id(), &ids, false).await?;
     let bots = if rows.iter().any(|row| row.definition.bot_id.is_some()) {
         crate::bots::list(database, principal).await?
     } else {
@@ -361,12 +491,11 @@ pub async fn list(
             .as_ref()
             .filter(|id| !bots.iter().any(|bot| &bot.id == *id))
             .map(|_| BOT_UNAVAILABLE);
-        let selection = if matches!(row.definition.selection, ScheduleSelection::Pool { .. })
-            && !current_pools.contains(&row.id)
-        {
-            Some(POOL_UNAVAILABLE)
-        } else {
-            None
+        let selection = match &row.definition.selection {
+            ScheduleSelection::Pool { .. } => {
+                (!current_pools.contains(&row.id)).then_some(POOL_UNAVAILABLE)
+            }
+            direct => direct_selection_reason(database, principal, direct).await,
         };
         let mut view = projected(&IanaCalendar, row, activity);
         if view.support_reason.is_none() {
@@ -374,62 +503,101 @@ pub async fn list(
         }
         schedules.push(view);
     }
-    Ok(SchedulePage {
-        schedules,
-        next_after,
-    })
+    Ok(schedules)
 }
+
+async fn attention_view(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    row: q::Record,
+    last: Option<OccurrenceView>,
+) -> anyhow::Result<ScheduleView> {
+    let mut view = projected(&IanaCalendar, row, last);
+    if !view.definition.paused && view.support_reason.is_none() {
+        if let ScheduleSelection::Pool {
+            pool_id,
+            alias_id,
+            revision,
+        } = &view.definition.selection
+        {
+            let reference = (
+                view.id.clone(),
+                pool_id.clone(),
+                alias_id.clone(),
+                *revision,
+            );
+            if !q::current_pool_reference_in(tx, principal, reference).await? {
+                view.support_reason = Some(POOL_UNAVAILABLE.to_owned());
+            }
+        }
+        if view.support_reason.is_none() {
+            if let Some(id) = &view.definition.bot_id {
+                if crate::storage::db::queries::bots::by_id_in(tx, principal, id)
+                    .await?
+                    .is_none()
+                {
+                    view.support_reason = Some(BOT_UNAVAILABLE.to_owned());
+                }
+            }
+        }
+    }
+    Ok(view)
+}
+
 pub async fn save(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     input: SaveSchedule,
 ) -> anyhow::Result<ScheduleView> {
-    save_with_calendar(
-        database,
-        principal,
-        input,
-        &IanaCalendar,
-        unix_timestamp()? as i64,
-    )
-    .await
+    save_with_calendar(caller, input, &IanaCalendar, unix_timestamp()? as i64).await
 }
-pub async fn save_with_calendar(
-    database: &Database,
-    principal: &Principal,
+async fn save_with_calendar(
+    caller: &AuthenticatedCaller,
     input: SaveSchedule,
     calendar: &dyn Calendar,
     now: i64,
 ) -> anyhow::Result<ScheduleView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
     identifier(&input.id)?;
     validate(&input.definition)?;
     validate_saved_size(&input.definition)?;
-    reserve_trigger_key(&input.definition)?;
     anyhow::ensure!(
         input.expected_revision >= 0 && input.expected_revision < i64::MAX && now >= 0,
         Failure::Invalid("Invalid schedule revision/time.")
     );
-    authority(database, principal).await?;
+    let _admission = admit_mutation(caller)?;
     // Reconcile a lost configuration ACK before today's resource availability.
     // This is an owned read, never a fresh grant or another timer activation.
     let mut read = database.transaction().await?;
+    verify_mutation(caller, &mut read).await?;
     let receipt = q::load(&mut read, principal.user_id(), &input.id).await?;
-    read.commit().await?;
-    if let Some(existing) = receipt {
+    if let Some(existing) = &receipt {
         if existing.revision == input.expected_revision + 1
             && existing.definition == input.definition
             && !existing.retired
         {
-            return projection(database, calendar, principal, existing).await;
+            caller
+                .verify_in_transaction(&mut read)
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            read.commit().await?;
+            return projection(database, calendar, principal, existing.clone()).await;
         }
+    }
+    read.commit().await?;
+    if !input.definition.paused
+        || receipt
+            .as_ref()
+            .is_none_or(|row| row.definition.selection != input.definition.selection)
+    {
+        validate_direct_model(database, principal, &input.definition.selection).await?;
     }
     // Disabled definitions may retain unavailable/retired pool and timezone refs;
     // they remain inspectable and never fall back or acquire new grants.
-    let unavailable_selection =
-        if !selection_reference_current(database, principal, &input.definition.selection).await? {
-            Some(POOL_UNAVAILABLE)
-        } else {
-            None
-        };
+    let unavailable_selection = match &input.definition.selection {
+        ScheduleSelection::Direct { .. } if !input.definition.paused => None,
+        selection => selection_reason(database, principal, selection).await?,
+    };
     let unsupported = support_reason(calendar, &input.definition).or(unavailable_selection);
     if !input.definition.paused {
         if let Some(reason) = unsupported {
@@ -437,7 +605,7 @@ pub async fn save_with_calendar(
         }
     }
     if !input.definition.paused {
-        validate_selection(database, principal, &input.definition.selection).await?;
+        check_run(database, principal, &input.definition).await?;
     }
     if !input.definition.paused {
         if let Some(pin) = &input.definition.workflow {
@@ -451,30 +619,16 @@ pub async fn save_with_calendar(
                 .await?;
         }
     }
-    if !input.definition.paused {
-        if let Some(reason) = current_bot_reason(database, principal, &input.definition).await? {
-            return Err(Failure::Unsupported(reason).into());
-        }
-    }
-    if !input.definition.paused {
-        if let Some(agent) = &input.definition.agent_id {
-            let config =
-                crate::storage::db::queries::configuration::load_configuration(database).await?;
-            anyhow::ensure!(
-                config
-                    .agents
-                    .iter()
-                    .any(|a| &a.id == agent && a.is_main_agent),
-                Failure::Invalid("Selected agent is unavailable for main work.")
-            );
-        }
-    }
     let mut next = if unsupported.is_some() {
         None
     } else {
         calendar::first(calendar, &input.definition.timing, now)?
     };
     let mut tx = database.write_transaction().await?;
+    verify_mutation(caller, &mut tx).await?;
+    if !input.definition.paused {
+        check_run_in(&mut tx, principal, &input.definition).await?;
+    }
     // An identical save with a lost ACK returns the durable version; different
     // local intent at the same expected revision remains a real CAS conflict.
     if let Some(existing) = q::load(&mut tx, principal.user_id(), &input.id).await? {
@@ -506,6 +660,9 @@ pub async fn save_with_calendar(
             }
         }
     }
+    if !input.definition.paused {
+        check_run_in(&mut tx, principal, &input.definition).await?;
+    }
     anyhow::ensure!(
         q::save(&mut tx, principal.user_id(), &input, next, now).await?,
         Failure::Conflict
@@ -517,21 +674,21 @@ pub async fn save_with_calendar(
     projection(database, calendar, principal, row).await
 }
 pub async fn pause(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     input: PauseSchedule,
 ) -> anyhow::Result<ScheduleView> {
+    let database = &caller.resources().store.database;
     mutation(&input.target)?;
     let mut tx = database.transaction().await?;
-    let row = q::load(&mut tx, principal.user_id(), &input.target.id)
+    verify_mutation(caller, &mut tx).await?;
+    let row = q::load(&mut tx, caller.principal().user_id(), &input.target.id)
         .await?
         .ok_or(Failure::Unavailable)?;
     tx.commit().await?;
     let mut definition = row.definition;
     definition.paused = input.paused;
     save(
-        database,
-        principal,
+        caller,
         SaveSchedule {
             id: input.target.id,
             expected_revision: input.target.expected_revision,
@@ -541,13 +698,15 @@ pub async fn pause(
     .await
 }
 pub async fn retire(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     input: ScheduleMutation,
 ) -> anyhow::Result<ScheduleView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
     mutation(&input)?;
-    authority(database, principal).await?;
+    let _admission = admit_mutation(caller)?;
     let mut tx = database.write_transaction().await?;
+    verify_mutation(caller, &mut tx).await?;
     let row = q::load(&mut tx, principal.user_id(), &input.id)
         .await?
         .ok_or(Failure::Unavailable)?;
@@ -599,25 +758,30 @@ fn stable_id(schedule: &str, revision: i64, key: &str) -> String {
 }
 /// Run-now queues a new manual occurrence for normal admission.
 pub async fn run_now(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     input: RunScheduleNow,
 ) -> anyhow::Result<OccurrenceView> {
-    run_now_at(database, principal, input, unix_timestamp()? as i64).await
+    run_now_at(caller, input, unix_timestamp()? as i64).await
 }
 pub(crate) async fn run_now_at(
-    database: &Database,
-    principal: &Principal,
+    caller: &AuthenticatedCaller,
     input: RunScheduleNow,
     now: i64,
 ) -> anyhow::Result<OccurrenceView> {
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
     mutation(&input.target)?;
     operation(&input.operation_id)?;
-    authority(database, principal).await?;
+    let _admission = admit_mutation(caller)?;
     let mut read = database.transaction().await?;
+    verify_mutation(caller, &mut read).await?;
     if let Some(existing) =
         q::manual_existing(&mut read, principal.user_id(), &input.operation_id).await?
     {
+        caller
+            .verify_in_transaction(&mut read)
+            .await
+            .map_err(|_| Failure::Unavailable)?;
         read.commit().await?;
         return manual_receipt(database, principal, &input, existing).await;
     }
@@ -632,12 +796,9 @@ pub(crate) async fn run_now_at(
     if let Some(reason) = support_reason(&IanaCalendar, &observed.definition) {
         return Err(Failure::Unsupported(reason).into());
     }
-    validate_selection(database, principal, &observed.definition.selection).await?;
-    // Check the bot exists here; admission checks its live policy in the writer.
-    if let Some(reason) = current_bot_reason(database, principal, &observed.definition).await? {
-        return Err(Failure::Unsupported(reason).into());
-    }
+    check_run(database, principal, &observed.definition).await?;
     let mut tx = database.write_transaction().await?;
+    verify_mutation(caller, &mut tx).await?;
     if let Some(existing) =
         q::manual_existing(&mut tx, principal.user_id(), &input.operation_id).await?
     {
@@ -651,13 +812,7 @@ pub(crate) async fn run_now_at(
         !row.retired && row.revision == observed.revision && row.definition == observed.definition,
         Failure::Conflict
     );
-    anyhow::ensure!(
-        !matches!(
-            row.definition.timing,
-            ScheduleTiming::AfterProjectWork { .. }
-        ),
-        Failure::Invalid("This schedule runs after project work.")
-    );
+    check_run_in(&mut tx, principal, &row.definition).await?;
     let id = stable_id(
         &row.id,
         row.revision,
@@ -679,7 +834,6 @@ pub(crate) async fn run_now_at(
             state,
             reason,
             manual_key: Some(&input.operation_id),
-            source_run: None,
         },
     )
     .await?;
@@ -702,6 +856,14 @@ async fn manual_receipt(
             && existing.view.manual,
         Failure::Conflict
     );
+    occurrence_receipt(database, principal, &existing).await
+}
+
+async fn occurrence_receipt(
+    database: &Database,
+    principal: &Principal,
+    existing: &q::Occurrence,
+) -> anyhow::Result<OccurrenceView> {
     let before = existing
         .sequence
         .checked_add(1)
@@ -709,7 +871,7 @@ async fn manual_receipt(
     q::activity_page(
         database,
         principal.user_id(),
-        &input.target.id,
+        &existing.view.schedule_id,
         Some(before),
     )
     .await?
@@ -728,14 +890,63 @@ async fn overlap(
             Some("A run is already waiting to start."),
         ));
     }
-    if q::active(tx, &row.id).await? && row.definition.overlap == OverlapPolicy::SkipWhileActive {
+    if row.definition.overlap == OverlapPolicy::SkipWhileActive && q::active(tx, &row.id).await? {
         return Ok((
             OccurrenceState::Skipped,
             Some("Skipped: the previous run is still going."),
         ));
     }
-    Ok((OccurrenceState::Queued, None))
+    let state = match row.definition.approval {
+        ScheduleApproval::AskEachTime => OccurrenceState::PendingConfirmation,
+        ScheduleApproval::RunByItself => OccurrenceState::Queued,
+    };
+    Ok((state, None))
 }
+/// Settle a pending decision once, without doing inference in the API request.
+pub async fn decide_occurrence(
+    caller: &AuthenticatedCaller,
+    input: DecideScheduleOccurrence,
+) -> anyhow::Result<OccurrenceView> {
+    mutation(&input.target)?;
+    identifier(&input.occurrence_id)?;
+    let database = &caller.resources().store.database;
+    let principal = caller.principal();
+    let _admission = admit_mutation(caller)?;
+    let mut tx = database.write_transaction().await?;
+    verify_mutation(caller, &mut tx).await?;
+    let occurrence = q::find_occurrence(&mut tx, principal.user_id(), &input.occurrence_id)
+        .await?
+        .ok_or(Failure::Unavailable)?;
+    let view = &occurrence.view;
+    anyhow::ensure!(
+        view.schedule_id == input.target.id
+            && view.schedule_revision == input.target.expected_revision,
+        Failure::Conflict
+    );
+    if view.state != OccurrenceState::PendingConfirmation {
+        anyhow::ensure!(
+            q::has_decision(&mut tx, &occurrence, input.decision).await?,
+            Failure::Conflict
+        );
+    } else {
+        let row = q::load(&mut tx, principal.user_id(), &input.target.id)
+            .await?
+            .ok_or(Failure::Unavailable)?;
+        anyhow::ensure!(
+            row.revision == view.schedule_revision
+                && !row.retired
+                && (!row.definition.paused || view.manual),
+            Failure::Conflict
+        );
+        if input.decision == ScheduleDecision::Confirm {
+            check_run_in(&mut tx, principal, &occurrence.definition).await?;
+        }
+        q::decide(&mut tx, &occurrence, input.decision).await?;
+    }
+    tx.commit().await?;
+    occurrence_receipt(database, principal, &occurrence).await
+}
+
 /// Atomic stable occurrence claim and next cursor. Only one competing dispatcher
 /// can advance the current revision/cursor and accept its occurrence.
 pub(crate) async fn claim_due(
@@ -743,6 +954,7 @@ pub(crate) async fn claim_due(
     calendar: &dyn Calendar,
     row: &q::Record,
     now: i64,
+    online_since: i64,
 ) -> anyhow::Result<bool> {
     let cursor = row.next_at.ok_or(Failure::Unavailable)?;
     let plan = calendar::due(
@@ -751,10 +963,19 @@ pub(crate) async fn claim_due(
         row.definition.missed,
         cursor,
         now,
+        online_since,
     )?;
     let id = stable_id(&row.id, row.revision, &format!("timed/{cursor}"));
     let operation = format!("schedule-{id}");
     let mut tx = database.write_transaction().await?;
+    // An unsettled admission may be absent or already finished. Leave this
+    // cursor in place rather than using it as evidence of an active run.
+    if plan.admit
+        && row.definition.overlap == OverlapPolicy::SkipWhileActive
+        && q::unresolved_admission(&mut tx, &row.id).await?
+    {
+        return Ok(false);
+    }
     if !q::advance(&mut tx, row, plan.next).await? {
         return Ok(false);
     }
@@ -781,7 +1002,6 @@ pub(crate) async fn claim_due(
                 state,
                 reason,
                 manual_key: None,
-                source_run: None,
             }
         )
         .await?,
@@ -790,140 +1010,87 @@ pub(crate) async fn claim_due(
     tx.commit().await?;
     Ok(true)
 }
-/// Canonical root settlement calls this in the same writer as the winning terminal
-/// row, so a trigger exists only for an outcome that persisted. Children, workers
-/// and hook actions never reach it. Each matching schedule records one occurrence
-/// keyed by its revision and this run; a repeated or lost settlement records nothing.
-pub(crate) async fn record_run_finished_in(
-    tx: &mut crate::storage::db::Transaction<'_>,
-    run: &str,
-    status: TerminalStatus,
-) -> anyhow::Result<()> {
-    let Some((principal, project)) = q::root_run_scope_in(tx, run).await? else {
-        return Ok(());
-    };
-    let outcome = event_outcome(status);
-    let mut matching = Vec::new();
-    for row in q::event_candidates_in(tx, &principal, &project).await? {
-        let listed = match &row.definition.timing {
-            ScheduleTiming::AfterProjectWork { outcomes } => outcomes.contains(&outcome),
-            _ => false,
-        };
-        if listed {
-            matching.push(row);
-        }
-    }
-    // Work that a trigger admitted, or that started from one, never starts another.
-    if matching.is_empty() || q::event_origin_in(tx, run).await? {
-        return Ok(());
-    }
-    for row in &matching {
-        record_event_occurrence(tx, row, run, outcome).await?;
-    }
-    Ok(())
-}
-async fn record_event_occurrence(
-    tx: &mut crate::storage::db::Transaction<'_>,
-    row: &q::Record,
-    run: &str,
-    outcome: HookOriginalOutcome,
-) -> anyhow::Result<()> {
-    if q::event_recorded_in(tx, &row.id, row.revision, run).await? {
-        return Ok(());
-    }
-    let mut snapshot = row.clone();
-    add_trigger(&mut snapshot.definition, run, outcome)?;
-    let id = stable_id(&row.id, row.revision, &format!("event/run/{run}"));
-    let operation = format!("schedule-{id}");
-    let (state, reason) = overlap(tx, row).await?;
-    let hash = request_hash(&snapshot.definition)?;
-    let now = unix_timestamp()? as i64;
-    anyhow::ensure!(
-        q::insert_occurrence(
-            tx,
-            &snapshot,
-            &q::NewOccurrence {
-                id: &id,
-                operation: &operation,
-                intent_hash: &hash,
-                due: now,
-                now,
-                omitted: 0,
-                state,
-                reason,
-                manual_key: None,
-                source_run: Some(run),
-            },
-        )
-        .await?,
-        "Project-work occurrence identity already exists."
-    );
-    Ok(())
-}
-/// The admitted snapshot names the source run and its outcome in the pinned
-/// arguments. The saved definition itself never gains this key.
-fn add_trigger(
-    definition: &mut ScheduleDefinition,
-    run: &str,
-    outcome: HookOriginalOutcome,
-) -> anyhow::Result<()> {
-    let pin = definition.workflow.as_mut().ok_or(Failure::Invalid(
-        "A project-work trigger needs a saved workflow.",
-    ))?;
-    let args = pin.args.as_object_mut().ok_or(Failure::Invalid(
-        "Workflow arguments must be a JSON object.",
-    ))?;
-    args.insert(
-        TRIGGER_ARG.to_owned(),
-        serde_json::json!({"run_id": run, "outcome": outcome}),
-    );
-    Ok(())
-}
-/// The saved definition an occurrence snapshot was copied from. An event snapshot
-/// differs only by the trigger argument, so admission compares against that form.
-pub(crate) fn saved_definition(snapshot: &ScheduleDefinition, event: bool) -> ScheduleDefinition {
-    let mut saved = snapshot.clone();
-    if event {
-        if let Some(args) = saved
-            .workflow
-            .as_mut()
-            .and_then(|pin| pin.args.as_object_mut())
-        {
-            args.remove(TRIGGER_ARG);
-        }
-    }
-    saved
-}
-/// Saved arguments belong to the user. The trigger name is reserved for the
-/// per-occurrence snapshot, so a saved value can never pose as a run.
-fn reserve_trigger_key(definition: &ScheduleDefinition) -> anyhow::Result<()> {
-    if matches!(definition.timing, ScheduleTiming::AfterProjectWork { .. }) {
-        let reserved = definition
-            .workflow
-            .as_ref()
-            .is_some_and(|pin| pin.args.get(TRIGGER_ARG).is_some());
-        anyhow::ensure!(
-            !reserved,
-            Failure::Invalid("The workflow argument name trigger is reserved for project-work triggers. Rename it before saving.")
-        );
-    }
-    Ok(())
-}
-/// Settled root outcomes as the saved filter names them. Interrupted work may already
-/// have produced its effect, so it reads as unknown rather than as success.
-fn event_outcome(status: TerminalStatus) -> HookOriginalOutcome {
-    match status {
-        TerminalStatus::Completed => HookOriginalOutcome::Succeeded,
-        TerminalStatus::Failed => HookOriginalOutcome::Failed,
-        TerminalStatus::Cancelled => HookOriginalOutcome::Cancelled,
-        TerminalStatus::Interrupted => HookOriginalOutcome::Unknown,
-    }
-}
 fn task_intent(occurrence: &q::Occurrence) -> anyhow::Result<SubmitTask> {
     let definition = &occurrence.definition;
     validate(definition)?;
     request_from_definition(definition, &occurrence.operation)
 }
+async fn selection_reason(
+    database: &Database,
+    principal: &Principal,
+    selection: &ScheduleSelection,
+) -> anyhow::Result<Option<&'static str>> {
+    match selection {
+        ScheduleSelection::Pool { .. } => {
+            let current = selection_reference_current(database, principal, selection).await?;
+            Ok((!current).then_some(POOL_UNAVAILABLE))
+        }
+        direct => Ok(direct_selection_reason(database, principal, direct).await),
+    }
+}
+
+async fn direct_selection_reason(
+    database: &Database,
+    principal: &Principal,
+    selection: &ScheduleSelection,
+) -> Option<&'static str> {
+    let Ok(mut tx) = database.transaction().await else {
+        return Some(DIRECT_UNAVAILABLE);
+    };
+    if !q::enabled(&mut tx, principal.user_id())
+        .await
+        .unwrap_or(false)
+    {
+        return Some(DIRECT_UNAVAILABLE);
+    }
+    direct_selection_reason_in(&mut tx, principal, selection)
+        .await
+        .unwrap_or(Some(DIRECT_UNAVAILABLE))
+}
+
+async fn direct_selection_reason_in(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    selection: &ScheduleSelection,
+) -> anyhow::Result<Option<&'static str>> {
+    use crate::providers::{accounts::observation::Observation, adapters, ProviderOperation};
+    use crate::storage::db::queries::providers::pools::account_snapshot;
+
+    let ScheduleSelection::Direct {
+        provider_id,
+        account_id,
+        model_id,
+    } = selection
+    else {
+        return Ok(None);
+    };
+    let Some(account) = account_snapshot(tx, principal.user_id(), account_id, true)
+        .await?
+        .filter(|account| account.provider_id == *provider_id && account.enabled && account.valid)
+    else {
+        return Ok(Some(DIRECT_UNAVAILABLE));
+    };
+    let Some(adapter) = adapters::find_adapter(provider_id, &account.method) else {
+        return Ok(Some(DIRECT_UNAVAILABLE));
+    };
+    if adapter.requires_credential() && !account.credential_present {
+        return Ok(Some(DIRECT_UNAVAILABLE));
+    }
+    let available = account
+        .observation
+        .as_deref()
+        .filter(|payload| payload.len() <= 4 * 1024 * 1024)
+        .and_then(|payload| serde_json::from_str::<Observation>(payload).ok())
+        .is_some_and(|observation| {
+            observation.models.iter().any(|model| {
+                model.id == *model_id
+                    && model.is_selectable()
+                    && model.supports(ProviderOperation::Conversation)
+            })
+        });
+    Ok((!available).then_some(DIRECT_UNAVAILABLE))
+}
+
 async fn selection_reference_current(
     database: &Database,
     principal: &Principal,
@@ -952,6 +1119,108 @@ async fn selection_reference_current(
                 .any(|a| a.id.as_ref() == Some(alias_id))
     }))
 }
+const AGENT_UNAVAILABLE: &str = "The schedule's agent is off or unavailable.";
+const TARGET_UNAVAILABLE: &str = "The schedule's chat or its project isn't available.";
+
+async fn check_run(
+    database: &Database,
+    principal: &Principal,
+    definition: &ScheduleDefinition,
+) -> anyhow::Result<()> {
+    validate(definition)?;
+    validate_selection(database, principal, &definition.selection).await?;
+    let mut tx = database.transaction().await?;
+    check_run_in(&mut tx, principal, definition).await
+}
+
+async fn check_run_in(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    definition: &ScheduleDefinition,
+) -> anyhow::Result<()> {
+    let bot = match &definition.bot_id {
+        Some(id) => Some(
+            crate::storage::db::queries::bots::by_id_in(tx, principal.user_id(), id)
+                .await?
+                .ok_or(Failure::Unsupported(BOT_UNAVAILABLE))?,
+        ),
+        None => None,
+    };
+    // Model-free workflows do not need a main agent. Explicit IDs still must be current.
+    if definition.workflow.is_none() || definition.agent_id.is_some() || bot.is_some() {
+        let config = crate::storage::db::queries::configuration::load_configuration_in(tx).await?;
+        let id = definition.agent_id.as_deref().or_else(|| {
+            bot.as_ref()
+                .map(|bot| bot.agent_id.as_str())
+                .filter(|id| !id.is_empty())
+        });
+        anyhow::ensure!(
+            config
+                .agents
+                .iter()
+                .any(|agent| agent.is_main_agent && id.is_none_or(|id| agent.id == id)),
+            Failure::Unsupported(AGENT_UNAVAILABLE)
+        );
+    }
+    if let Some(reason) = direct_selection_reason_in(tx, principal, &definition.selection).await? {
+        return Err(Failure::Unsupported(reason).into());
+    }
+    if let Some(chat) = definition.target_chat_id {
+        check_target_in(tx, principal, definition, chat).await?;
+    }
+    Ok(())
+}
+
+async fn check_target_in(
+    tx: &mut Transaction<'_>,
+    principal: &Principal,
+    definition: &ScheduleDefinition,
+    chat: i64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        q::target_available(
+            tx,
+            principal.user_id(),
+            chat,
+            definition.project_directory_id.as_deref(),
+            definition.bot_id.as_deref()
+        )
+        .await?,
+        Failure::Unsupported(TARGET_UNAVAILABLE)
+    );
+    Ok(())
+}
+
+async fn validate_direct_model(
+    database: &Database,
+    principal: &Principal,
+    selection: &ScheduleSelection,
+) -> anyhow::Result<()> {
+    if let ScheduleSelection::Direct {
+        provider_id,
+        account_id,
+        model_id,
+    } = selection
+    {
+        // Reject known non-conversation models without requiring an available
+        // catalog for every stored pin.
+        let non_conversation = crate::providers::accounts::scoped::known_non_conversation_model(
+            database,
+            principal.user_id(),
+            provider_id,
+            account_id,
+            model_id,
+        )
+        .await
+        .unwrap_or(false);
+        anyhow::ensure!(
+            !non_conversation,
+            Failure::Invalid("Choose a model that supports conversation.")
+        );
+    }
+    Ok(())
+}
+
 async fn validate_selection(
     database: &Database,
     principal: &Principal,
@@ -973,14 +1242,22 @@ async fn validate_selection(
             },
             crate::providers::pools::EngineRouting::NativePerOperation,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.is::<crate::providers::pools::Failure>() {
+                Failure::Unsupported(POOL_UNAVAILABLE).into()
+            } else {
+                error
+            }
+        })?;
         anyhow::ensure!(accepted.is_pool(), Failure::Unsupported(POOL_UNAVAILABLE));
     }
     Ok(())
 }
 pub(crate) fn request_hash(definition: &ScheduleDefinition) -> anyhow::Result<String> {
     let request = request_from_definition(definition, "schedule-hash")?;
-    crate::tasks::intent_hash_for_workflow(
+    crate::tasks::validate(&request)?;
+    crate::tasks::hash_validated_intent(
         &request,
         definition
             .workflow
@@ -1022,7 +1299,7 @@ fn request_from_definition(
     };
     Ok(SubmitTask {operation_id:operation.to_owned(),request:AgentChatIntent {
         codemode: None,
-        chat_id:0,model_selection,bot_id:definition.bot_id.clone(),prompt:definition.prompt.clone(),mode:AgentRunMode::Build,
+        chat_id:definition.target_chat_id.unwrap_or_default(),model_selection,bot_id:definition.bot_id.clone(),prompt:definition.prompt.clone(),mode:AgentRunMode::Build,
         access_scope:definition.access_scope,agent_id:definition.agent_id.clone(),project_directory_id:definition.project_directory_id.clone(),
         preferred_provider_id:provider,preferred_model_id:model,preferred_account_id:account,
         thinking_variant:None,speed_variant:None,attachment_ids:Vec::new(),

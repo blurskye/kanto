@@ -3,30 +3,34 @@ resolver = "2"
 members = [
     "frontends/cli",
     "frontends/client",
+    "frontends/live",
     "frontends/shared",
+    "frontends/video",
     "shared/contracts",
     "shared/platform",
     "backend/runtime",
+    "backend/browser-input",
     "backend/api",
     "backend/daemon",
     "frontends/graphical/shared",
     "frontends/graphical/web",
-    "frontends/graphical/desktop",
-    "frontends/graphical/desktop/webkit-extension",
-    "frontends/graphical/mobile",
     "frontends/native/desktop",
+    "frontends/native/browser-latency",
     "frontends/native/mobile_bridge",
     "shared/transport/iroh",
+    "agentfox",
+    "vendor/gpui",
 ]
+# Built by the AgentFox engine build with its own lock file.
+exclude = ["agentfox/engine/adblock"]
 
 [workspace.dependencies]
 dioxus = { version = "=0.7.10" }
-dioxus-desktop = { version = "=0.7.10", default-features = false }
-arboard = { version = "3.6.1", default-features = false }
 anyhow = "1.0.104"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
+lz4_flex = { version = "0.14.0", default-features = false, features = ["alloc", "safe-decode", "checked-decode"] }
 data-encoding = "2.11.1"
 rand = "0.10.2"
 regex = "1.12.3"
@@ -45,6 +49,7 @@ gpui = "=0.2.1"
 futures-timer = { version = "3.0.4", features = ["wasm-bindgen"] }
 pulldown-cmark = "0.13.4"
 ratatui = "0.30.2"
+jsonschema = { version = "=0.59.0", default-features = false }
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "form", "query", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
@@ -62,7 +67,9 @@ web-sys = "0.3.105"
 wasm-bindgen-futures = "=0.4.78"
 zstd = "0.14.0"
 qdrant-edge = "0.8.0"
-fastembed = "6.0.3"
+# fastembed's defaults, on rustls instead of native-tls: OpenSSL is not in the glibc 2.31
+# sysroot the Linux daemon builds against, and every other HTTP client here uses rustls.
+fastembed = { version = "6.0.3", default-features = false, features = ["ort-download-binaries-rustls-tls", "hf-hub-rustls-tls", "image-models"] }
 uuid = { version = "1.26.0", features = ["v5"] }
 iroh = "1.1.0"
 iroh-tickets = "1.0.0"
@@ -70,19 +77,21 @@ postcard = { version = "1.1.3", features = ["use-std"] }
 
 # workspace
 kanto-runtime = { path = "backend/runtime" }
+kanto-browser-input = { path = "backend/browser-input" }
 kanto-contracts = { path = "shared/contracts" }
 kanto-platform = { path = "shared/platform" }
 kanto-client = { path = "frontends/client" }
+kanto-live = { path = "frontends/live" }
+kanto-video = { path = "frontends/video" }
 kanto-frontend-shared = { path = "frontends/shared" }
 kanto-ui = { path = "frontends/graphical/shared" }
-kanto-webkit-extension = { path = "frontends/graphical/desktop/webkit-extension" }
 kanto-api = { path = "backend/api" }
 kanto-daemon = { path = "backend/daemon" }
 kanto-iroh-transport = { path = "shared/transport/iroh" }
 
 # Production daemon/web builds: no debug loader or dev websocket, bounded link cost.
 # Development builds keep full debug info out of linked binaries: the Android
-# Rust library alone is ~750 MB unstripped, and debug builds stay usable with
+# bridge library alone is ~750 MB unstripped, and debug builds stay usable with
 # symbol names in backtraces. Override locally if line-level debugging is needed.
 [profile.dev]
 strip = "debuginfo"
@@ -99,9 +108,8 @@ panic = "unwind"
 
 # Size-first release for shipped binaries (docs G-77). dx passes these exact
 # profile names (dioxus-cli platform.rs `profile_name`: wasm-release,
-# android-release, desktop-release, server-release), and only uses its adhoc
-# defaults when a profile is NOT defined here; declaring them makes dx build
-# with these settings.
+# server-release), and only uses its adhoc defaults when a profile is NOT
+# defined here; declaring them makes dx build with these settings.
 [profile.release]
 opt-level = "z"
 debug = false
@@ -114,17 +122,15 @@ incremental = false
 [profile.wasm-release]
 inherits = "release"
 
-# Shipped phone builds prioritize latency, not iteration speed or binary size.
-# Thin LTO retains cross-crate optimization without fat LTO's peak memory cost.
+# The Flutter phone bridge (frontends/native/mobile/tool/build-apk.sh) prioritizes
+# latency, not iteration speed or binary size. Thin LTO retains cross-crate
+# optimization without fat LTO's peak memory cost.
 [profile.android-release]
 inherits = "release"
 opt-level = 3
 lto = "thin"
 codegen-units = 16
 incremental = false
-
-[profile.desktop-release]
-inherits = "release"
 
 # The fullstack server keeps unwinding for the same reason as the daemon.
 [profile.server-release]
@@ -134,7 +140,10 @@ panic = "unwind"
 [patch.crates-io]
 # Current-render volatile attributes; Rust-only native editor reconciliation.
 dioxus-core = { path = "vendor/dioxus-core" }
-# Android asset-handler lifetime and custom-protocol timeout fixes; see vendor READMEs.
-dioxus-desktop = { path = "vendor/dioxus-desktop" }
-wry = { path = "vendor/wry" }
 qdrant-edge = { path = "vendor/qdrant-edge" }
+# Text truncation that keeps every run's weight and colour.
+gpui = { path = "vendor/gpui" }
+# Draws the VA-API decoder's pictures straight from their dmabufs (Vulkan dmabuf import).
+blade-graphics = { path = "vendor/blade-graphics" }
+# adblock's serialized engines hash like the AgentFox engine's (rustc-hash 2).
+rustc-hash = { path = "agentfox/engine/adblock/rustc-hash" }

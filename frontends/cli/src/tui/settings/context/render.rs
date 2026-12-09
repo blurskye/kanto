@@ -124,15 +124,20 @@ pub(in crate::tui) fn draw(
         "Edit"
     };
     let show_status = |rows: &mut SettingsRows<'_>| {
-        let tone = theme::action_notice_color(&form.status, theme::MUTED);
-        if form.status.width() > usize::from(area.width.saturating_sub(2)) {
-            if let Some((first, rest)) = form.status.split_once(". ") {
+        let status = if form.budget_conflict.is_some() {
+            "Limits were turned off. Ctrl+B re-enables them; Ctrl+D discards edits."
+        } else {
+            form.status.as_str()
+        };
+        let tone = theme::action_notice_color(status, theme::MUTED);
+        if status.width() > usize::from(area.width.saturating_sub(2)) {
+            if let Some((first, rest)) = status.split_once(". ") {
                 rows.notice_with_tone(&format!("{first}."), tone);
                 rows.notice_with_tone(rest, tone);
                 return;
             }
         }
-        rows.notice_with_tone(&form.status, tone);
+        rows.notice_with_tone(status, tone);
     };
     rows.row(
         label,
@@ -202,17 +207,21 @@ pub(in crate::tui) fn draw(
         });
     }
     let mut hints = Vec::new();
-    if form.enabled {
-        hints.push(("↑↓ move", 0));
+    if form.base.is_none() {
+        hints.push(("F5 reload", 0));
+    } else {
+        if form.enabled {
+            hints.push(("↑↓ move", 0));
+        }
+        if form.selected == 0 {
+            hints.push(("Enter edit", 1));
+        }
+        hints.extend([("Ctrl+B limits", 1), ("Ctrl+T codemode", 2)]);
     }
-    if form.selected == 0 {
-        hints.push(("Enter edit", 1));
-    }
-    hints.extend([("Ctrl+B limits", 1), ("Ctrl+T codemode", 2)]);
     if form.reviewed.is_some() && form.dirty() {
         hints.push(("Ctrl+K keep edits", 0));
     }
-    if form.dirty() {
+    if form.dirty() && form.budget_conflict.is_none() {
         hints.push(("Ctrl+S save", 0));
     }
     hints.push(("Esc back", 0));

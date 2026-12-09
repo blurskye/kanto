@@ -7,7 +7,12 @@ use crate::{
     },
     resources::RuntimeResources,
     runs::admission::{self, AdmissionScope},
-    storage::db::{queries::conversations::calls as queries, Database},
+    storage::db::{
+        queries::{
+            conversations::calls as queries, runs::provider_sessions::IncompatibleSelection,
+        },
+        Database,
+    },
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::{
@@ -25,6 +30,16 @@ pub(crate) struct VoiceInput {
     pub duration_ms: u32,
     pub sha256: String,
 }
+
+impl VoiceInput {
+    pub(crate) fn label(duration_ms: u32) -> String {
+        format!(
+            "Voice message ({:.1} s) · not transcribed",
+            f64::from(duration_ms) / 1000.0
+        )
+    }
+}
+
 fn sessions(resources: &RuntimeResources) -> &Sessions {
     &resources.handles.provider_sessions.1
 }
@@ -77,6 +92,56 @@ impl std::error::Error for CallRefusal {}
 fn refusal(message: impl Into<String>) -> anyhow::Error {
     CallRefusal(message.into()).into()
 }
+const REALTIME_PIN: &str = "Check the realtime account and model in Media settings.";
+const TRANSCRIPTION_PIN: &str = "Check the transcription account and model in Media settings.";
+
+fn media_preflight(error: anyhow::Error, correction: &str) -> anyhow::Error {
+    use crate::providers::{
+        accounts::scoped::{AccountUnavailable, ScopeDenied},
+        inference::client::ModelUnavailable,
+    };
+    if error.is::<AccountUnavailable>()
+        || error.is::<ScopeDenied>()
+        || error.is::<ModelUnavailable>()
+    {
+        refusal(correction)
+    } else {
+        error
+    }
+}
+
+async fn call_model(
+    resources: &RuntimeResources,
+    caller: &AuthenticatedCaller,
+    provider: &str,
+    account: &str,
+    model: &str,
+    correction: &str,
+) -> anyhow::Result<kanto_contracts::providers::metadata::Model> {
+    crate::providers::inference::client::selected_model(
+        &resources.store.database,
+        &ChatRequest {
+            operation_output_budget: None,
+            cache_key: None,
+            realtime_text_only: false,
+            realtime_call: None,
+            provider_id: provider.to_owned(),
+            model_id: model.to_owned(),
+            account_id: Some(account.to_owned()),
+            api_key: String::new(),
+            messages: vec![],
+            thinking_variant: None,
+            speed_variant: None,
+            tools: vec![],
+            tool_choice: Default::default(),
+        },
+        caller.principal().user_id(),
+        None,
+    )
+    .await
+    .map_err(|error| media_preflight(error, correction))
+}
+
 fn require(condition: bool, message: &str) -> anyhow::Result<()> {
     if !condition {
         return Err(refusal(message));
@@ -84,7 +149,10 @@ fn require(condition: bool, message: &str) -> anyhow::Result<()> {
     Ok(())
 }
 fn validate_id(id: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(!id.is_empty() && id.len()<=128 && id.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')),"Choose a stable call operation ID containing 1–128 letters, digits, hyphens or underscores.");
+    anyhow::ensure!(
+        valid_call_id(id),
+        "Choose a stable call operation ID containing 1–128 letters, digits, hyphens or underscores."
+    );
     Ok(())
 }
 fn reconcile(
@@ -227,6 +295,15 @@ async fn accept_and_open(
         provider == "openai" && realtime::supported(&model),
         "Choose gpt-realtime or gpt-realtime-2025-08-28 on an OpenAI API-key account.",
     )?;
+    let selected = call_model(
+        resources,
+        &caller,
+        &provider,
+        &account,
+        &model,
+        REALTIME_PIN,
+    )
+    .await?;
     let transcription = if intent.transcribe {
         let (p, a, m) = match settings.selections.transcription.as_ref() {
             Some(ModelSelection::Direct { provider_id, account_id, model_id, .. }) => (provider_id, account_id, model_id),
@@ -236,38 +313,7 @@ async fn accept_and_open(
             p == &provider && a == &account,
             "Input transcription must use the same exact account.",
         )?;
-        let observed = crate::providers::accounts::observation::owned_account(
-            &resources.store.database,
-            caller.principal().user_id(),
-            p,
-            a,
-        )
-        .await?;
-        require(
-            observed.enabled,
-            "Enable the transcription account before calling.",
-        )?;
-        let asr = crate::providers::inference::client::selected_model(
-            &resources.store.database,
-            &ChatRequest {
-                model_settings: Default::default(),
-                cache_key: None,
-                realtime_text_only: false,
-                realtime_call: None,
-                provider_id: p.clone(),
-                model_id: m.clone(),
-                account_id: Some(a.clone()),
-                api_key: String::new(),
-                messages: vec![],
-                thinking_variant: None,
-                speed_variant: None,
-                tools: vec![],
-                tool_choice: Default::default(),
-            },
-            caller.principal().user_id(),
-            None,
-        )
-        .await?;
+        let asr = call_model(resources, &caller, p, a, m, TRANSCRIPTION_PIN).await?;
         require(
             asr.supports(crate::providers::ProviderOperation::Transcription),
             "This model can't transcribe calls. Choose another in Media & voice settings.",
@@ -285,10 +331,21 @@ async fn accept_and_open(
         &resources.credentials,
         &resources.handles,
         caller.principal(),
-        make_intent(&intent, selection, "Voice call".into()),
+        make_intent(&intent, selection.clone(), "Voice call".into()),
         AdmissionScope::Conversation,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        if error.is::<admission::AgentUnavailable>() || error.is::<admission::ModelUnavailable>() {
+            refusal(error.to_string())
+        } else if error.is::<IncompatibleSelection>() {
+            refusal(
+                "This chat's protected history can't be used in a call. Start a new chat to call.",
+            )
+        } else {
+            media_preflight(error, REALTIME_PIN)
+        }
+    })?;
     let unused = (intent.chat_id == 0 && intent.project_directory_id.is_none())
         .then(|| prepared.request.project_directory_id.clone())
         .flatten();
@@ -297,28 +354,15 @@ async fn accept_and_open(
             .run_context()
             .with_authenticated_admission(caller.clone());
         let request = &prepared.request;
+        require_call_selection(request, &selection)?;
         intent.project_directory_id = request.project_directory_id.clone();
-        let tool_set = crate::tools::registry::declared_tools(
-            &resources.store.database,
-            &resources.credentials,
-            &resources.handles.provider_operations,
-            request,
-        )
-        .await?;
-        let mut base = tool_set.direct;
-        if crate::policy::access::permits_agent_tool(request, "ask_user") {
-            base.push(crate::tools::ask_user::definition());
-        }
-        if crate::policy::access::permits_agent_tool(request, "show") {
-            base.push(crate::tools::show::definition());
-        }
-        let (_, tools) = crate::runs::coordinator::native::turn_tools(
-            &context,
-            request,
-            &base,
-            &tool_set.deferred,
-        )
-        .await?;
+        let tool_set =
+            crate::runs::coordinator::native::base_tool_catalog(&context, request, 0).await?;
+        let mode = crate::tools::codemode::available_mode(context.database, request).await?;
+        // The call's runs carry its ID; check the same tool list they send.
+        let mut voice = request.clone();
+        voice.voice_call = Some(intent.operation_id.clone());
+        let (_, tools) = crate::runs::coordinator::native::fixed_tools(&voice, mode, tool_set);
         let messages = crate::runs::context::preview(
             &resources.store.database,
             &resources.data_dir,
@@ -327,7 +371,7 @@ async fn accept_and_open(
         )
         .await?;
         let preflight = ChatRequest {
-            model_settings: request.model_settings.clone(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_text_only: false,
             realtime_call: None,
@@ -342,17 +386,10 @@ async fn accept_and_open(
             tool_choice: Default::default(),
         };
         // Full available native context/tools must fit before opening a paid channel.
-        realtime::response(&preflight, false, |_, _| {
+        realtime::check_response(&preflight, true, |_, _| {
             anyhow::bail!("Audio is unavailable in a new call.")
         })
         .map_err(|error| refusal(error.to_string()))?;
-        let selected = crate::providers::inference::client::selected_model(
-            &resources.store.database,
-            &preflight,
-            caller.principal().user_id(),
-            None,
-        )
-        .await?;
         let mut view = CallView {
             id: intent.operation_id.clone(),
             chat_id: intent.chat_id,
@@ -362,7 +399,10 @@ async fn accept_and_open(
             model,
             voice: settings.realtime.voice,
             transcription_model: transcription,
-            capture_limit_seconds: settings.privacy.capture_limit_seconds,
+            capture_limit_seconds: settings
+                .privacy
+                .capture_limit_seconds
+                .min(realtime::MAX_CAPTURE_SECONDS),
             ends_at: now()?
                 .checked_add(3600)
                 .ok_or_else(|| anyhow::anyhow!("Call deadline overflow."))?,
@@ -394,30 +434,27 @@ async fn accept_and_open(
                 "You no longer have access to this project."
             );
         }
-        let snapshots = crate::storage::db::queries::providers::pools::account_snapshots(
+        let snapshot = crate::storage::db::queries::providers::pools::account_snapshot(
             &mut tx,
             caller.principal().user_id(),
+            &view.account_id,
+            true,
         )
-        .await?;
-        let snapshot = snapshots
-            .iter()
-            .find(|account| {
-                account.account_id == view.account_id
-                    && account.provider_id == view.provider_id
-                    && account.enabled
-                    && account.valid
-            })
-            .ok_or_else(|| anyhow::anyhow!("Realtime account changed before call acceptance."))?;
-        let observed: crate::providers::accounts::observation::Observation = serde_json::from_str(
+        .await?
+        .filter(|account| {
+            account.provider_id == view.provider_id && account.enabled && account.valid
+        })
+        .ok_or_else(|| refusal(REALTIME_PIN))?;
+        let observed = crate::providers::accounts::observation::Observation::from_persisted(
             snapshot
                 .observation
                 .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Realtime model observation is unavailable."))?,
+                .ok_or_else(|| refusal(REALTIME_PIN))?,
         )?;
-        anyhow::ensure!(
+        require(
             observed.models.iter().any(|model| model == &selected),
-            "Realtime model changed before call acceptance."
-        );
+            REALTIME_PIN,
+        )?;
         if intent.chat_id == 0 {
             view.chat_id =
                 chat_admission::insert_chat(&mut tx, "Voice call", prepared.project_record).await?;
@@ -436,18 +473,7 @@ async fn accept_and_open(
             .await?;
             chat_admission::save_access_scope(&mut tx, view.chat_id, intent.access_scope).await?;
         } else {
-            anyhow::ensure!(
-                !crate::storage::db::queries::runs::connector_admission::chat_is_connector(
-                    &mut tx,
-                    intent.chat_id
-                )
-                .await?,
-                "External connector conversations require isolated delegated admission."
-            );
-            anyhow::ensure!(
-                chat_admission::lock_chat(&mut tx, intent.chat_id).await?,
-                "Chat was not found."
-            );
+            admission::lock_local_chat(&mut tx, caller.principal(), intent.chat_id).await?;
         }
         require(
             !chat_admission::active_root_run_exists(&mut tx, view.chat_id).await?,
@@ -502,6 +528,16 @@ async fn accept_and_open(
     }
     result
 }
+fn require_call_selection(
+    request: &crate::runs::context::AdmittedRunRequest,
+    selection: &ModelSelection,
+) -> anyhow::Result<()> {
+    require(
+        request.model_selection.as_ref() == Some(selection),
+        "This chat's model doesn't match the call model. Choose a matching model in Media settings or use another chat.",
+    )
+}
+
 fn make_intent(call: &StartCall, selection: ModelSelection, prompt: String) -> AgentChatIntent {
     AgentChatIntent {
         codemode: None,
@@ -531,6 +567,7 @@ async fn authorized(
         caller.runtime_matches(resources),
         "Call belongs to another runtime."
     );
+    validate_id(id)?;
     let session = sessions(resources).get(id, caller.principal().user_id())?;
     session.authorize(caller).await?;
     Ok(session)
@@ -578,18 +615,44 @@ pub async fn turn(
     upload: VoiceTurnUpload,
 ) -> anyhow::Result<VoiceTurnReceipt> {
     let session = authorized(resources, &caller, &upload.call_id).await?;
-    let _admission = caller
+    let admission = caller
         .admit_for(
             &resources.store.database,
             caller.principal().user_id(),
             &resources.credentials,
         )
         .await?;
-    let _gate = session.admission.lock().await;
+    let gate = session.admission.clone().lock_owned().await;
+    let owned = resources.clone();
+    let task = resources
+        .handles
+        .lifecycle
+        .spawn(crate::resources::OwnedWork::Effect, None, async move {
+            let _admission = admission;
+            let _gate = gate;
+            // Once preparation owns the upload, dropping the HTTP waiter must
+            // not skip its acceptance check or leave unaccepted audio behind.
+            turn_owned(&owned, caller, session, upload).await
+        })
+        .ok_or_else(|| anyhow::anyhow!("Runtime stopped before voice input was admitted."))?;
+    task.await.map_err(|_| {
+        anyhow::anyhow!("Voice input outcome is unknown; check the call before retrying.")
+    })?
+}
+
+async fn turn_owned(
+    resources: &RuntimeResources,
+    caller: AuthenticatedCaller,
+    session: Arc<Session>,
+    upload: VoiceTurnUpload,
+) -> anyhow::Result<VoiceTurnReceipt> {
     let view = session.snapshot()?;
+    let capture_limit = usize::from(
+        view.capture_limit_seconds
+            .min(realtime::MAX_CAPTURE_SECONDS),
+    );
     anyhow::ensure!(
-        upload.turn > 0
-            && upload.pcm16_b64.len() <= usize::from(view.capture_limit_seconds) * 64000 + 4,
+        upload.turn > 0 && upload.pcm16_b64.len() <= capture_limit * 64_000,
         "Voice upload exceeds capture bounds."
     );
     let pcm = STANDARD
@@ -598,7 +661,7 @@ pub async fn turn(
     anyhow::ensure!(
         pcm.len() >= kanto_contracts::conversations::calls::MIN_TURN_BYTES
             && pcm.len() % 2 == 0
-            && pcm.len() <= usize::from(view.capture_limit_seconds) * 48000,
+            && pcm.len() <= capture_limit * 48_000,
         "Voice input must be PCM16 mono 24kHz within the capture limit."
     );
     let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(&pcm));
@@ -635,9 +698,10 @@ pub async fn turn(
     };
     sessions(resources).add_pcm(&session, input.turn, Arc::from(pcm))?;
     let result = async {
-        if let Some((run, binding)) =
+        if let Some((run, binding, status)) =
             queries::active_run(&resources.store.database, view.chat_id).await?
         {
+            anyhow::ensure!(status != "cancelling", "This chat is stopping. Try again.");
             anyhow::ensure!(
                 binding.as_deref() == Some(view.id.as_str()),
                 "This chat is busy with a typed run. Use Stop before sending voice."
@@ -662,7 +726,7 @@ pub async fn turn(
         let selected = crate::providers::inference::client::selected_model(
             &resources.store.database,
             &ChatRequest {
-                model_settings: Default::default(),
+                operation_output_budget: None,
                 cache_key: None,
                 realtime_text_only: false,
                 realtime_call: Some(view.id.clone()),
@@ -698,15 +762,13 @@ pub async fn turn(
             caller.principal(),
             make_intent(
                 &session.intent,
-                selection,
-                format!(
-                    "Voice message ({:.1} s) · not transcribed",
-                    f64::from(input.duration_ms) / 1000.0
-                ),
+                selection.clone(),
+                VoiceInput::label(input.duration_ms),
             ),
             AdmissionScope::Conversation,
         )
         .await?;
+        require_call_selection(&prepared.request, &selection)?;
         prepared.request.voice_call = Some(view.id.clone());
         prepared.request.voice_input = Some(input.clone());
         session.release(input.turn);
@@ -718,20 +780,22 @@ pub async fn turn(
         })
     }
     .await;
-    if result.is_err()
-        && !queries::turn_accepted(
+    if result.is_err() {
+        session.release(input.turn);
+        if !queries::turn_accepted(
             &resources.store.database,
             caller.principal().user_id(),
             &view.id,
             input.turn,
         )
         .await?
-    {
-        session
-            .turns
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Voice audio unavailable."))?
-            .remove(&input.turn);
+        {
+            session
+                .turns
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Voice audio unavailable."))?
+                .remove(&input.turn);
+        }
     }
     result
 }
@@ -754,6 +818,7 @@ pub async fn release(
     turn: u32,
 ) -> anyhow::Result<CallView> {
     anyhow::ensure!(turn > 0, "Voice press must name its turn.");
+    validate_id(id)?;
     anyhow::ensure!(
         caller.runtime_matches(resources),
         "Call belongs to another runtime."
@@ -801,6 +866,7 @@ pub async fn end(
     caller: &AuthenticatedCaller,
     id: &str,
 ) -> anyhow::Result<CallView> {
+    validate_id(id)?;
     anyhow::ensure!(
         caller.runtime_matches(resources),
         "Call belongs to another runtime."
@@ -857,14 +923,16 @@ impl Subscription {
                 return None;
             }
             if self.session.caller.verify().await.is_err() {
-                let _ = self.session.finish(CallEndReason::AuthorityRevoked).await;
-                self.ended = true;
-                return Some(CallStreamEvent::Ended {
-                    reason: CallEndReason::AuthorityRevoked,
-                });
+                return Some(self.revoke().await);
             }
             match tokio::time::timeout(Duration::from_secs(1), self.rx.recv()).await {
                 Ok(event) => {
+                    // Revocation can commit while the receiver is waiting.
+                    if matches!(event, Some(CallStreamEvent::Audio { .. }))
+                        && self.session.caller.verify().await.is_err()
+                    {
+                        return Some(self.revoke().await);
+                    }
                     if matches!(event, Some(CallStreamEvent::Ended { .. })) {
                         self.ended = true;
                     }
@@ -873,6 +941,14 @@ impl Subscription {
                 Err(_) if !self.session.is_live() => return None,
                 Err(_) => {}
             }
+        }
+    }
+
+    async fn revoke(&mut self) -> CallStreamEvent {
+        let _ = self.session.finish(CallEndReason::AuthorityRevoked).await;
+        self.ended = true;
+        CallStreamEvent::Ended {
+            reason: CallEndReason::AuthorityRevoked,
         }
     }
 }
@@ -894,27 +970,37 @@ pub async fn recover(database: &Database) -> anyhow::Result<()> {
     let mut tx = database.write_transaction().await?;
     for (call, turn, principal) in queries::pending_transcriptions(&mut tx).await? {
         let operation = format!("voice-asr-{}-{}", call, turn);
-        let mut attempt = crate::storage::db::queries::providers::usage_reporting::attempt_in(
-            &mut tx, &principal, &operation,
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Accepted input transcription has no usage owner."))?;
-        let revision = attempt.revision;
-        attempt.revision = revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("ASR usage revision overflow."))?;
-        attempt.observed_at = crate::providers::usage_reporting::now();
-        attempt.outcome = kanto_contracts::providers::usage::reporting::Outcome::Unknown;
-        crate::providers::usage_reporting::UsageReporting::settle_attempt_in(
-            &mut tx,
-            &crate::providers::usage_reporting::AttemptObservation {
-                principal_id: principal,
-                attempt,
-            },
-            revision,
-        )
-        .await?;
-        queries::settle_transcription(&mut tx, &call, u32::try_from(turn)?, None).await?;
+        let turn = u32::try_from(turn)?;
+        let attempt =
+            crate::storage::db::queries::providers::usage_reporting::recoverable_attempt_in(
+                &mut tx, &principal, &operation,
+            )
+            .await?
+            .and_then(|mut attempt| {
+                let revision = attempt.revision;
+                attempt.revision += 1;
+                attempt.observed_at =
+                    crate::providers::usage_reporting::now().max(attempt.observed_at);
+                attempt.outcome = kanto_contracts::providers::usage::reporting::Outcome::Unknown;
+                crate::providers::usage_reporting::validate_attempt(&attempt)
+                    .ok()
+                    .map(|()| (attempt, revision))
+            });
+        if let Some((attempt, revision)) = attempt {
+            crate::providers::usage_reporting::UsageReporting::settle_attempt_in(
+                &mut tx,
+                &crate::providers::usage_reporting::AttemptObservation {
+                    principal_id: principal,
+                    attempt,
+                },
+                revision,
+            )
+            .await?;
+        } else {
+            tracing::warn!(call_id = %call, turn, "Closed a transcription without a usable usage attempt");
+        }
+        queries::settle_transcription(&mut tx, &call, turn, queries::TranscriptionOutcome::Unknown)
+            .await?;
     }
     tx.commit().await
 }

@@ -1,6 +1,13 @@
 //! Safe identity views and owner initialization input. Sessions remain in adapters.
 use serde::{Deserialize, Serialize};
 
+pub const PASSWORD_LENGTH_MESSAGE: &str = "Use a password of 10 to 1024 bytes.";
+
+/// Whether a new password fits the allowed UTF-8 byte length.
+pub fn valid_password_length(password: &str) -> bool {
+    (10..=1024).contains(&password.len())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub setup_required: bool,
@@ -16,6 +23,11 @@ pub struct AuthStatus {
     pub has_password: bool,
 }
 
+/// The stored installation identity, preserving the case of its hexadecimal digits.
+pub fn valid_runtime_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Public expectations, never bearer credentials. Authentication is still required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,8 +38,7 @@ pub struct SessionBinding {
 }
 impl SessionBinding {
     pub fn is_valid(&self) -> bool {
-        self.runtime_id.len() == 32
-            && self.runtime_id.bytes().all(|b| b.is_ascii_hexdigit())
+        valid_runtime_id(&self.runtime_id)
             && !self.principal_id.is_empty()
             && self.principal_id.len() <= 256
             && self.session_id.len() == 64

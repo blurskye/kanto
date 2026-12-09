@@ -1,7 +1,7 @@
 use super::submissions::fixture::{insert_agent_run, insert_agent_run_with_parent};
 use super::*;
 use crate::runs::lifecycle::{ActiveStatus, TerminalStatus};
-use crate::storage::db::migrations::runs::{create_context_usage_table, migrate_agent_runs};
+use crate::storage::db::migrations::runs::migrate_agent_runs;
 use crate::storage::db::Database;
 
 /// Minimal schema for run-query tests; lifecycle columns arrive in migration 14.
@@ -10,6 +10,7 @@ async fn base_schema() -> Database {
     let pool = database.sqlite_pool().expect("fixture is sqlite");
     for statement in [
         "create table canonical_schema_migrations(version integer primary key,name text not null,applied_at integer not null)",
+        "create table users(id text primary key)",
         "create table chats(id integer primary key,title text not null)",
         "insert into chats(id,title) values(1,'fixture')",
         "create table chat_runtime_selections(chat_id integer primary key,agent_id text not null,provider_id text not null,model_id text not null,thinking_variant text not null,updated_at text not null default current_timestamp)",
@@ -24,7 +25,6 @@ async fn base_schema() -> Database {
     ] {
         sqlx::query(statement).execute(pool).await.unwrap();
     }
-    create_context_usage_table(&database).await.unwrap();
     database
 }
 
@@ -34,6 +34,9 @@ async fn base() -> Database {
     migrate_agent_runs(&database).await.unwrap();
     crate::tasks::migrate(&database).await.unwrap();
     crate::storage::db::migrations::runs::migrate_agent_runs(&database)
+        .await
+        .unwrap();
+    crate::storage::db::migrations::schedules::migrate(&database)
         .await
         .unwrap();
     database
@@ -100,14 +103,19 @@ async fn events_keep_dense_sequences_and_count_only_completed_turns() {
         1
     );
     assert_eq!(count_completed_turns(&database, 1).await.unwrap(), 1);
-    // Child runs and error bubbles are not completed turns.
-    insert_agent_run_with_parent(&database, "child", 1, "{}", Some("run_1"), "run_1", 1)
+    // The worker's completed turn belongs to its own chat.
+    sqlx::query("insert into chats(id,title) values(2,'worker')")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    insert_agent_run_with_parent(&database, "child", 2, "{}", Some("run_1"), "run_1", 1)
         .await
         .unwrap();
     append_agent_event(&database, "child", "{\"type\":\"turn_completed\"}")
         .await
         .unwrap();
     assert_eq!(count_completed_turns(&database, 1).await.unwrap(), 1);
+    assert_eq!(count_completed_turns(&database, 2).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -266,10 +274,9 @@ async fn cancellation_marks_the_whole_subtree_and_records_its_event() {
         descendant_agent_runs(&database, "root").await.unwrap(),
         vec!["child".to_owned()]
     );
-    let affected =
-        request_agent_run_cancellation(&database, "root", "{\"type\":\"cancellation_requested\"}")
-            .await
-            .unwrap();
+    let affected = crate::runs::cancellation::request_cancellation_count(&database, "root", None)
+        .await
+        .unwrap();
     assert_eq!(affected, 2);
     assert_eq!(
         agent_run_status(&database, "root")
@@ -314,19 +321,19 @@ async fn latest_active_run_reports_progress_after_a_completed_turn() {
     append_agent_event(
         &database,
         "run",
-        "{\"type\":\"assistant_message_completed\"}",
+        "{\"type\": \"assistant_message_completed\"}",
     )
     .await
     .unwrap();
-    let latest = latest_active_agent_run(&database, 1)
+    let latest = crate::runs::service::latest_active(&database, 1)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(latest.0, "run");
-    assert_eq!(latest.1, 1);
-    assert_eq!(latest.2, "running");
-    assert_eq!(latest.3, 2, "event sequence");
-    assert_eq!(latest.5, 2, "assistant completion sequence");
+    assert_eq!(latest.run_id, "run");
+    assert_eq!(latest.chat_id, 1);
+    assert_eq!(latest.status.as_str(), "running");
+    assert_eq!(latest.snapshot_sequence, 2, "event sequence");
+    assert_eq!(latest.replay_after, 2, "assistant completion sequence");
 }
 
 #[tokio::test]

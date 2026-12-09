@@ -391,7 +391,6 @@ fn an_unknown_presentation_stays_unknown_across_a_projection_round_trip() {
         presentation_json: None,
         arguments_json: String::new(),
         details: String::new(),
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: None,
     };

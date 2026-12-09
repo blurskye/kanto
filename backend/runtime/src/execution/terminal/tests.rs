@@ -57,8 +57,10 @@ fn input_retries_cannot_double_send_or_change_payload_and_sequences_are_ordered(
         },
         1,
     );
+    let revision = state.revision;
     assert_eq!(state.admit(&input), Ok(true));
-    assert_eq!(state.admit(&input), Ok(false));
+    assert_eq!(state.status_snapshot().next_sequence, 1);
+    assert_eq!(state.admit(&input), Err(TerminalError::Unavailable));
     let changed = command(
         TerminalAction::Input {
             text: "another".into(),
@@ -71,16 +73,26 @@ fn input_retries_cannot_double_send_or_change_payload_and_sequences_are_ordered(
         state.admit(&command(TerminalAction::Close, 3)),
         Err(TerminalError::SequenceConflict)
     );
-    // A failed physical send still consumes its sequence and remains retry-safe.
-    state.phase(TerminalPhase::Failed, Some("partial input"));
+    state.complete(1, Ok(()));
+    let read = state.snapshot(Some(revision), 0);
+    assert_eq!(read.next_sequence, 2);
+    assert!(read.screen.is_none());
     assert_eq!(state.admit(&input), Ok(false));
+
+    // A failed physical send still consumes its sequence, but replay reports failure.
+    let partial = command(input.action.clone(), 2);
+    assert_eq!(state.admit(&partial), Ok(true));
+    state.phase(TerminalPhase::Failed, Some("partial input"));
+    state.complete(2, Err(TerminalError::Unavailable));
+    assert_eq!(state.admit(&partial), Err(TerminalError::Unavailable));
+    assert_eq!(state.status_snapshot().next_sequence, 3);
     assert_eq!(
         state.admit(&command(
             TerminalAction::Input {
                 text: "x".into(),
                 paste: false
             },
-            2
+            3
         )),
         Err(TerminalError::NotRunning)
     );
@@ -123,6 +135,7 @@ fn unchanged_reads_do_not_retransmit_grid_and_eof_never_fabricates_exit() {
     state.phase(TerminalPhase::Eof, None);
     let snapshot = state.snapshot(Some(state.revision), 0);
     assert!(snapshot.screen.is_none());
+    assert!(state.snapshot(Some(state.revision), 1).screen.is_some());
     assert_eq!(snapshot.status.exit_code, None);
     assert!(!snapshot.status.cleanup_confirmed);
     let mut entry = Entry {
@@ -182,8 +195,9 @@ async fn unverified_unknown_or_removed_admin_fails_before_pty_and_each_effect() 
                 scope: request().scope,
                 session_id: "session".into(),
                 after_revision: None,
-                scrollback: 0
-            }
+                scrollback: 0,
+            },
+            authority(),
         )
         .await,
         Err(TerminalError::Unauthorized)
@@ -218,9 +232,7 @@ async fn authorized_start_still_requires_explicit_host_acknowledgement_and_valid
         .await
         .unwrap();
     let principal = Principal::verified("fixture-admin".into(), "admin".into());
-    let goal = crate::conversations::goals::create_chat_goal(&database, "fixture")
-        .await
-        .unwrap();
+    let chat = store.create_chat("fixture").await.unwrap();
     let selected = selection::select(
         &database,
         &principal,
@@ -228,13 +240,13 @@ async fn authorized_start_still_requires_explicit_host_acknowledgement_and_valid
             title: "Disposable terminal".into(),
             path: root.to_str().unwrap().into(),
         },
-        Some(goal.chat_id),
+        Some(chat),
     )
     .await
     .unwrap();
     let mut intent = request();
     intent.scope.project_directory_id = selected.directory.unwrap().id;
-    intent.scope.chat_id = goal.chat_id;
+    intent.scope.chat_id = chat;
     intent.acknowledgement = None;
     let pool = TerminalPool::default();
     let lifecycle = RuntimeLifecycle::new_shared();
@@ -267,14 +279,9 @@ async fn authorized_start_still_requires_explicit_host_acknowledgement_and_valid
     assert!(pool.entries.lock().unwrap().is_empty());
     assert_eq!(lifecycle.outstanding(), 0);
     // A copied old Principal object cannot substitute for current grants.
-    selection::select(
-        &database,
-        &principal,
-        ProjectTarget::Default,
-        Some(goal.chat_id),
-    )
-    .await
-    .unwrap();
+    selection::select(&database, &principal, ProjectTarget::Default, Some(chat))
+        .await
+        .unwrap();
     assert_eq!(
         authorize(&database, &principal, &intent.scope, "runtime-a").await,
         Err(TerminalError::StaleScope)
@@ -321,21 +328,18 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
     )
     .await
     .unwrap();
-    // create_goal is an ordinary isolated chat operation; it uses this supplied DB.
-    let goal = crate::conversations::goals::create_chat_goal(&database, "fixture")
-        .await
-        .unwrap();
+    let chat = store.create_chat("fixture").await.unwrap();
     selection::select(
         &database,
         &principal,
         ProjectTarget::Saved(selected.record.as_ref().unwrap().id),
-        Some(goal.chat_id),
+        Some(chat),
     )
     .await
     .unwrap();
     let mut intent = request();
     intent.scope.project_directory_id = selected.directory.unwrap().id;
-    intent.scope.chat_id = goal.chat_id;
+    intent.scope.chat_id = chat;
     let pool = TerminalPool::default();
     let lifecycle = RuntimeLifecycle::new_shared();
     let first = pool
@@ -370,7 +374,13 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
     let bound = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let value = pool
-            .read(&database, &principal, "runtime-a", read.clone())
+            .read(
+                &database,
+                &principal,
+                "runtime-a",
+                read.clone(),
+                authority(),
+            )
             .await
             .unwrap();
         if value.status.phase == TerminalPhase::Running {
@@ -396,13 +406,25 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
             },
         },
     };
+    let resized = pool
+        .command(&database, &principal, "runtime-a", resize, authority())
+        .await
+        .unwrap();
+    assert!(resized.screen.is_none());
+    assert_eq!(resized.next_sequence, 2);
     assert_eq!(
-        pool.command(&database, &principal, "runtime-a", resize, authority())
-            .await
-            .unwrap()
-            .screen
-            .unwrap()
-            .size,
+        pool.read(
+            &database,
+            &principal,
+            "runtime-a",
+            read.clone(),
+            authority(),
+        )
+        .await
+        .unwrap()
+        .screen
+        .unwrap()
+        .size,
         TerminalSize {
             rows: 30,
             cols: 100
@@ -418,18 +440,22 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
             paste: false,
         },
     };
-    pool.command(
-        &database,
-        &principal,
-        "runtime-a",
-        input.clone(),
-        authority(),
-    )
-    .await
-    .unwrap();
-    pool.command(&database, &principal, "runtime-a", input, authority())
+    let accepted = pool
+        .command(
+            &database,
+            &principal,
+            "runtime-a",
+            input.clone(),
+            authority(),
+        )
         .await
         .unwrap();
+    assert!(accepted.screen.is_none());
+    let replayed = pool
+        .command(&database, &principal, "runtime-a", input, authority())
+        .await
+        .unwrap();
+    assert!(replayed.screen.is_none());
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(
         std::fs::read(root.join("project/exactly-once")).unwrap(),
@@ -449,7 +475,13 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
         .unwrap();
     loop {
         let value = pool
-            .read(&database, &principal, "runtime-a", read.clone())
+            .read(
+                &database,
+                &principal,
+                "runtime-a",
+                read.clone(),
+                authority(),
+            )
             .await
             .unwrap();
         if value.status.cleanup_confirmed {
@@ -458,6 +490,29 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
         }
         assert!(tokio::time::Instant::now() < bound);
         tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    async fn wait_for_phase(pool: &TerminalPool, session: &str, phase: TerminalPhase) {
+        let bound = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = {
+                let entries = pool.entries.lock().unwrap();
+                let state = entries[session].state.lock().unwrap();
+                state.status.clone()
+            };
+            let ready = if phase == TerminalPhase::Running {
+                status.output_bytes > 0
+            } else {
+                status.cleanup_confirmed
+            };
+            if status.phase == phase && ready {
+                return;
+            }
+            assert!(
+                !status.cleanup_confirmed && tokio::time::Instant::now() < bound,
+                "expected {phase:?}, got {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     intent.operation_id = "second-terminal".into();
     let second = pool
@@ -471,6 +526,7 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
         )
         .await
         .unwrap();
+    wait_for_phase(&pool, &second.session_id, TerminalPhase::Running).await;
     // Changing project membership invalidates the captured session; no A→B
     // request may write to the old project after revocation.
     let other = selection::select(
@@ -480,23 +536,26 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
             title: "Other".into(),
             path: root.join("other").to_str().unwrap().into(),
         },
-        Some(goal.chat_id),
+        Some(chat),
     )
     .await
     .unwrap();
-    assert_eq!(
-        pool.read(
+    let revoked_read = ReadTerminal {
+        session_id: second.session_id.clone(),
+        ..read
+    };
+    let revoked = pool
+        .read(
             &database,
             &principal,
             "runtime-a",
-            ReadTerminal {
-                session_id: second.session_id,
-                ..read
-            }
+            revoked_read.clone(),
+            authority(),
         )
-        .await,
-        Err(TerminalError::StaleScope)
-    );
+        .await
+        .unwrap();
+    assert_eq!(revoked.status.phase, TerminalPhase::Revoked);
+    assert!(revoked.screen.is_none());
     intent.operation_id = "explicit-close".into();
     intent.scope.project_directory_id = other.directory.unwrap().id;
     let third = pool
@@ -528,17 +587,31 @@ async fn real_pty_resize_duplicate_input_project_revocation_exit_and_shutdown() 
     assert!(closed.status.cleanup_confirmed);
     assert_eq!(closed.status.phase, TerminalPhase::Closed);
     intent.operation_id = "shutdown-detached-session".into();
-    pool.start(
-        database.clone(),
-        principal.clone(),
-        authority(),
-        "runtime-a",
-        lifecycle.clone(),
-        intent,
-    )
-    .await
-    .unwrap();
+    let final_session = pool
+        .start(
+            database.clone(),
+            principal.clone(),
+            authority(),
+            "runtime-a",
+            lifecycle.clone(),
+            intent,
+        )
+        .await
+        .unwrap();
+    wait_for_phase(&pool, &final_session.session_id, TerminalPhase::Running).await;
     assert!(lifecycle.shutdown(Duration::from_secs(6)).await.clean());
+    let revoked = pool
+        .read(
+            &database,
+            &principal,
+            "runtime-a",
+            revoked_read,
+            authority(),
+        )
+        .await
+        .unwrap();
+    assert!(revoked.status.cleanup_confirmed);
+    assert!(revoked.screen.is_none());
     assert!(pool.entries.lock().unwrap().values().all(|e| e
         .state
         .lock()

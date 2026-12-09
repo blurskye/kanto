@@ -1,11 +1,18 @@
-//! Retained sender authority form; only safe saved intent crosses the wire.
-//! Runtime seals verified session/device/resource epochs. No tokens in this view.
+//! Who can start work: each person's permission to start work from a chat,
+//! with one exact model, an optional project, file tools and limits. Runtime
+//! seals verified session/device/resource epochs. No tokens in this view.
 mod state;
-use super::{ACTION, CONTROL};
+use super::desktop::destination_name;
 use crate::{
-    features::run_view,
+    components::shared::dropdown::{Dropdown, DropdownOption},
+    features::{
+        dialogs::{ConfirmSettingsActionDialog, SettingsDialog},
+        provider_catalog::{selection::use_ready_catalogs, state::ProviderAccountStatus},
+        run_view,
+        settings::kit::{SkAddRow, SkCard, SkRow, SkSection, SkSwitch},
+    },
     models::AppState,
-    primitives::controls::{Button, Div, Fieldset, Input, Select},
+    primitives::controls::{Button, Fieldset, Input},
 };
 use dioxus::prelude::*;
 use kanto_client::connectors::ConnectorConnection;
@@ -16,12 +23,61 @@ enum Confirmation {
     Save(SaveSenderGrant),
     Revoke(SenderGrantView, run_view::Source, ConnectorRevision),
     Select(GrantDraft, ConnectorRevision, run_view::Source),
+    Discard,
+}
+
+/// The file tools a person may be given; nothing else runs from a chat.
+const TOOLS: [(ConnectorTool, &str, &str); 4] = [
+    (ConnectorTool::Glob, "Find files", "folder"),
+    (ConnectorTool::Grep, "Search files", "search"),
+    (ConnectorTool::FileRead, "Read files", "file"),
+    (ConnectorTool::FilePatch, "Edit files", "edit"),
+];
+
+fn model_value(provider_id: &str, account_id: &str, model_id: &str) -> String {
+    serde_json::to_string(&(provider_id, account_id, model_id)).unwrap_or_default()
+}
+
+/// Each signed-in account's chat models: "Model · Provider · Account".
+fn model_options(app: &AppState) -> Vec<DropdownOption> {
+    let ready = app
+        .auth
+        .accounts
+        .iter()
+        .filter(|account| account.status == ProviderAccountStatus::Ready)
+        .collect::<Vec<_>>();
+    let mut options = Vec::new();
+    for catalog in app.account_catalogs.values() {
+        let Some(account) = ready.iter().find(|account| {
+            account.provider_id == catalog.provider_id && account.id == catalog.account_id
+        }) else {
+            continue;
+        };
+        let from = format!(
+            "{} · {}",
+            crate::features::quota_usage::provider_name(&catalog.provider_id),
+            account.label
+        );
+        for model in catalog
+            .models
+            .iter()
+            .filter(|model| model.is_conversation())
+        {
+            options.push(DropdownOption {
+                value: model_value(&catalog.provider_id, &catalog.account_id, &model.id),
+                label: format!("{} · {from}", model.label),
+            });
+        }
+    }
+    options
 }
 
 #[component]
 pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: bool) -> Element {
+    let wide = crate::routes::use_wide_layout();
     let mut state = use_signal(GrantState::default);
     let mut confirmation = use_signal(|| None::<Confirmation>);
+    use_ready_catalogs(app, active);
     use_effect(move || {
         let app = app.read();
         let _ = (&app.runtime.selection_epoch, &app.auth.selection_epoch);
@@ -126,7 +182,7 @@ pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: b
                         s.after = page.next_after;
                         s.more = page.has_more;
                     }
-                    Err(e) => s.notice = Some(format!("Couldn't load sender permissions: {e}")),
+                    Err(_) => s.notice = Some("Couldn't load permissions.".into()),
                 }
             });
         }
@@ -162,12 +218,20 @@ pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: b
         let Some(action) = confirmation.take() else {
             return;
         };
+        if let Confirmation::Discard = action {
+            let mut s = state.write();
+            s.draft = None;
+            s.baseline = None;
+            s.connection = None;
+            s.source = None;
+            s.uncertain = None;
+            s.notice = None;
+            s.generation = s.generation.wrapping_add(1);
+            return;
+        }
         if let Confirmation::Select(draft, connection, source) = action {
             if !source.runtime_current() || connection != confirm_target {
-                state.write().notice = Some(
-                    "This permission is from another machine or connection, so it wasn't applied."
-                        .into(),
-                );
+                crate::features::notice::show(app, "The connection changed. Nothing was replaced.");
                 return;
             }
             let mut s = state.write();
@@ -183,8 +247,10 @@ pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: b
         let source = match &action {
             Confirmation::Revoke(_, source, connection) => {
                 if connection != &confirm_target {
-                    state.write().notice =
-                        Some("The connection changed. Nothing was revoked.".into());
+                    crate::features::notice::show(
+                        app,
+                        "The connection changed. Nothing was revoked.",
+                    );
                     return;
                 }
                 source.clone()
@@ -197,8 +263,10 @@ pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: b
             }
         };
         if !source.runtime_current() {
-            state.write().notice =
-                Some("This form is from an earlier session. It wasn't applied.".into());
+            crate::features::notice::show(
+                app,
+                "This is from an earlier session. Nothing was saved.",
+            );
             return;
         }
         let source = source;
@@ -212,93 +280,331 @@ pub(super) fn SenderGrants(app: Signal<AppState>, view: ConnectorView, active: b
             s.pending = true;
             s.pending_source = Some(source.clone());
         }
-        if let Confirmation::Save(request) = &action {
+        let saving = if let Confirmation::Save(request) = &action {
             state.write().uncertain = Some(request.clone());
-        }
+            true
+        } else {
+            false
+        };
         source.clone().spawn(async move {
             let result = match action {
                 Confirmation::Save(request) => endpoint.save_sender_grant(request).await.map(Some),
-                Confirmation::Revoke(row, _, _) => endpoint.revoke_sender_grant(RevokeSenderGrant { id: row.id, expected_revision: row.revision, confirmed: true }).await.map(|_| None),
-                Confirmation::Select(_, _, _) => return,
+                Confirmation::Revoke(row, _, _) => endpoint
+                    .revoke_sender_grant(RevokeSenderGrant {
+                        id: row.id,
+                        expected_revision: row.revision,
+                        confirmed: true,
+                    })
+                    .await
+                    .map(|_| None),
+                Confirmation::Select(_, _, _) | Confirmation::Discard => return,
             };
-            if !source.runtime_current() { return; } let Ok(mut s) = state.try_write() else { return; };
-            if s.generation != generation { return; } s.pending = false;
+            if !source.runtime_current() {
+                return;
+            }
+            let Ok(mut s) = state.try_write() else {
+                return;
+            };
+            if s.generation != generation {
+                return;
+            }
+            s.pending = false;
             let refresh = result.is_ok();
-            if refresh { s.invalidate_rows(); }
+            if refresh {
+                s.invalidate_rows();
+            }
             match result {
-                Ok(Some(receipt)) => { if s.acknowledge(receipt, generation, &edit) { s.notice = Some("Sender permission saved.".into()); } else { s.notice = Some("Saved, but your later changes weren't included. Review before changing anything.".into()); } },
-                Ok(None) => { s.notice = Some("Permission revoked.".into()); },
+                Ok(Some(receipt)) => {
+                    if s.acknowledge(receipt, generation, &edit) {
+                        s.draft = None;
+                        s.baseline = None;
+                        s.notice = None;
+                    } else {
+                        crate::features::notice::show(app, "Saved, without your later changes.");
+                    }
+                }
+                Ok(None) => s.notice = None,
                 Err(e) => {
-                    if crate::features::settings_services::write_settled::<()>(&Err(e.clone())) { s.uncertain = None; }
-                    s.notice = Some(format!("Couldn't confirm the change: {e}. Check the saved permissions."));
-                },
+                    if saving
+                        && crate::features::settings_services::write_settled::<()>(&Err(e.clone()))
+                    {
+                        s.uncertain = None;
+                    }
+                    crate::features::notice::show(
+                        app,
+                        "Couldn't confirm the change. Check the list before trying again.",
+                    );
+                }
             }
             drop(s);
-            if refresh { load.call(false); }
+            if refresh {
+                load.call(false);
+            }
         });
     });
+    // Opening the tab, or a new connection version, loads its list.
+    let key = (view.definition.id.clone(), view.definition.revision);
+    use_effect(use_reactive!(|active, key| {
+        let _ = &key;
+        if active {
+            load.call(false);
+        }
+    }));
+    let models = model_options(&app.read());
+    let (projects, project_ids) = {
+        let state = app.read();
+        let registered = &state.projects.registered;
+        (
+            std::iter::once(DropdownOption {
+                value: String::new(),
+                label: "No project".into(),
+            })
+            .chain(registered.iter().map(|project| DropdownOption {
+                value: project.id.clone(),
+                label: project.label.clone(),
+            }))
+            .collect::<Vec<_>>(),
+            registered
+                .iter()
+                .map(|project| project.id.clone())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let model_name = {
+        let models = models.clone();
+        move |inference: &ExactInference| {
+            let value = model_value(
+                &inference.provider_id,
+                &inference.account_id,
+                &inference.model_id,
+            );
+            models
+                .iter()
+                .find(|option| option.value == value)
+                .and_then(|option| option.label.split(" · ").next().map(str::to_owned))
+                .unwrap_or_else(|| inference.model_id.clone())
+        }
+    };
+    let destinations = view.definition.draft.access.destinations.clone();
+    let first_chat = destinations.first().cloned();
+    let no_chat = first_chat.is_none();
+    let busy = !active || pending || composing;
+    let uncertain = state.read().uncertain.is_some();
+    let dialog = draft.clone().map(|draft| {
+        let saved = draft.revision.is_some();
+        let title = if draft.restrictions.sender_id.is_empty() {
+            "Add person".to_owned()
+        } else {
+            draft.restrictions.sender_id.clone()
+        };
+        let inference = &draft.restrictions.inference;
+        let chosen = model_value(&inference.provider_id, &inference.account_id, &inference.model_id);
+        let mut model_choices = models.clone();
+        if !inference.model_id.is_empty() && !model_choices.iter().any(|option| option.value == chosen) {
+            model_choices.push(DropdownOption {
+                value: chosen.clone(),
+                label: format!("{} · Unavailable", inference.model_id),
+            });
+        }
+        let project = draft.restrictions.project_directory_id.clone().unwrap_or_default();
+        let mut project_choices = projects.clone();
+        if !project.is_empty() && !project_ids.contains(&project) {
+            project_choices.push(DropdownOption { value: project.clone(), label: "A removed project".into() });
+        }
+        let mut chat_choices = destinations
+            .iter()
+            .enumerate()
+            .map(|(index, destination)| DropdownOption { value: index.to_string(), label: destination_name(destination) })
+            .collect::<Vec<_>>();
+        let chat = destinations
+            .iter()
+            .position(|destination| destination == &draft.restrictions.destination)
+            .map(|index| index.to_string())
+            .unwrap_or_default();
+        if chat.is_empty() {
+            chat_choices.push(DropdownOption { value: String::new(), label: destination_name(&draft.restrictions.destination) });
+        }
+        let mut close = move |_: ()| {
+            if state.peek().pending {
+                return;
+            }
+            if state.peek().dirty() || state.peek().uncertain.is_some() {
+                confirmation.set(Some(Confirmation::Discard));
+            } else {
+                let mut s = state.write();
+                s.draft = None;
+                s.baseline = None;
+                s.notice = None;
+            }
+        };
+        let save_target = target.clone();
+        let footer = rsx! {
+            span { class: "grow" }
+            Button { r#type: "button", class: "sk-btn ghost", disabled: pending, onclick: move |_| close(()), "Cancel" }
+            Button { r#type: "button", class: "sk-btn primary", disabled: composing || stale || (!dirty && !saved && !uncertain),
+                onclick: move |_| {
+                    let request = state.peek().uncertain.clone().map(Ok).unwrap_or_else(|| {
+                        let s = state.peek();
+                        s.draft.as_ref().ok_or_else(|| "Close and open it again.".to_owned()).and_then(|d| d.request(save_target.clone()))
+                    });
+                    match request {
+                        Ok(request) => confirmation.set(Some(Confirmation::Save(request))),
+                        Err(e) => crate::features::notice::show(app, e),
+                    }
+                },
+                if uncertain { "Check save" } else { "Save" } }
+        };
+        rsx! {
+            SettingsDialog { title, desktop: wide, sheet: !wide, blocked: pending, footer, on_close: move |_| close(()),
+                if stale { p { class: "sk-note", role: "status", "The connection changed. Close and reopen to edit." } }
+                Fieldset { class: "sk-form", disabled: busy || stale,
+                    oncompositionstart: move |_| state.write().activity.composition(true),
+                    oncompositionend: move |_| state.write().activity.composition(false),
+                    div { class: "sk-grid",
+                        label { class: "sk-field", span { "User ID" }
+                            Input { class: "sk-input mono", disabled: saved, value: draft.restrictions.sender_id.clone(),
+                                oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.sender_id = e.value()) }
+                        }
+                        div { class: "sk-field", span { "Chat" }
+                            Dropdown { aria_label: "Chat", value: chat, options: chat_choices, disabled: saved || busy,
+                                on_change: {
+                                    let destinations = destinations.clone();
+                                    move |index: String| {
+                                        if let Some(destination) = index.parse::<usize>().ok().and_then(|index| destinations.get(index)) {
+                                            state.write().edited(|d| d.restrictions.destination = destination.clone());
+                                        }
+                                    }
+                                } }
+                        }
+                        div { class: "sk-field", span { "Model" }
+                            Dropdown { aria_label: "Model", value: chosen, options: model_choices, searchable: true, disabled: busy,
+                                on_change: move |value: String| {
+                                    if let Ok((provider_id, account_id, model_id)) = serde_json::from_str::<(String, String, String)>(&value) {
+                                        state.write().edited(|d| d.restrictions.inference = ExactInference { provider_id, account_id, model_id });
+                                    }
+                                } }
+                        }
+                        div { class: "sk-field", span { "Project" }
+                            Dropdown { aria_label: "Project", value: project, options: project_choices, disabled: busy,
+                                on_change: move |id: String| state.write().edited(|d| d.restrictions.project_directory_id = (!id.is_empty()).then_some(id)) }
+                        }
+                    }
+                    div { class: "sk-field", span { "Tools" }
+                        SkCard {
+                            for (tool, label, icon) in TOOLS {
+                                SkRow { key: "{label}", title: label, icon: icon.to_owned(), meta: if wide { String::new() } else { tool.name().to_owned() },
+                                    end: rsx! { SkSwitch { label, value: draft.restrictions.tools.contains(&tool), disabled: busy || stale,
+                                        on_change: move |on: bool| state.write().edited(|d| {
+                                            d.restrictions.tools.remove(&tool);
+                                            if on { d.restrictions.tools.insert(tool); }
+                                        }) } } }
+                            }
+                        }
+                    }
+                    div { class: "sk-grid",
+                        for (index, name) in ["Model calls", "Tool calls", if wide { "Time limit" } else { "Seconds" }].into_iter().enumerate() {
+                            label { key: "{index}", class: "sk-field", span { "{name}" }
+                                if wide && index == 2 {
+                                    span { class: "sk-suffix",
+                                        Input { class: "sk-input", inputmode: "numeric", value: draft.limits[index].clone(),
+                                            oninput: move |e: FormEvent| state.write().edited(|d| d.limits[index] = e.value()) }
+                                        small { "s" }
+                                    }
+                                } else {
+                                    Input { class: "sk-input", inputmode: "numeric", value: draft.limits[index].clone(),
+                                        oninput: move |e: FormEvent| state.write().edited(|d| d.limits[index] = e.value()) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let confirm_text = confirmation().map(|action| match action {
+        Confirmation::Save(r) => {
+            let tools = r.restrictions.tools.len();
+            (
+                "Allow this person to start work?",
+                format!(
+                    "{} can use {}{}, up to {} model calls per message.",
+                    r.restrictions.sender_id,
+                    model_name(&r.restrictions.inference),
+                    if tools > 0 {
+                        format!(" with {tools} file tools")
+                    } else {
+                        String::new()
+                    },
+                    r.restrictions.limits.model_attempts,
+                ),
+                "Allow",
+            )
+        }
+        Confirmation::Revoke(row, _, _) => (
+            "Revoke sender permission?",
+            format!(
+                "{} can no longer start work from this chat.",
+                row.restrictions.sender_id
+            ),
+            "Revoke",
+        ),
+        Confirmation::Select(_, _, _) => (
+            "Replace your edits?",
+            "Your changes to this permission are lost.".to_owned(),
+            "Replace",
+        ),
+        Confirmation::Discard => (
+            "Discard these changes?",
+            "Your changes to this permission are lost.".to_owned(),
+            "Discard",
+        ),
+    });
+    let rows_empty = rows.is_empty();
+    let list = rows
+        .into_iter()
+        .map(|row| {
+            let meta = [
+                destination_name(&row.restrictions.destination),
+                model_name(&row.restrictions.inference),
+                row.explanation.clone(),
+            ]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            (row, meta)
+        })
+        .collect::<Vec<_>>();
     rsx! {
-        Div { class: "space-y-3 border-t border-kanto-border pt-3", inert: (!active).then_some("true"),
-            h3 { class: "text-base font-semibold", "Sender permissions" }
-            p { class: "text-sm text-kanto-secondary", "Each sender and destination needs its own permission." }
-            Button { class: ACTION, disabled: !active || pending, onclick: move |_| load.call(false), "Load saved sender permissions" }
-            if loaded && rows.is_empty() { p { "No sender permissions yet." } }
-            if !loaded { p { "Sender permissions haven't loaded." } }
-            if let Some(notice) = notice { p { role: "status", "{notice}" } }
-            for row in rows {
-                Div { key: "{row.id}", class: "flex flex-wrap gap-2 border-b border-kanto-border py-2",
-                    span { "Sender {row.restrictions.sender_id} · {row.restrictions.destination.conversation_id} · version {row.revision}" }
-                    span { "{row.explanation}" }
-                    Button { class: ACTION, disabled: !active || pending || composing, onclick: { let row = row.clone(); let target = target.clone(); move |_| select.call((GrantDraft::saved(&row), target.clone())) }, "Edit or reconfirm" }
-                    Button { class: ACTION, disabled: !active || pending || composing || !row.enabled, onclick: { let row = row.clone(); let target = target.clone(); move |_| {
-                        // Revoke is a new verified current-origin administrative operation.
-                        confirmation.set(Some(Confirmation::Revoke(row.clone(), run_view::capture(app), target.clone())));
-                    } }, "Revoke" }
-                }
-            }
-            if more { Button { class: ACTION, disabled: !active || pending, onclick: move |_| load.call(true), "More sender permissions" } }
-            Button { class: ACTION, disabled: !active || pending || composing || view.definition.draft.access.destinations.is_empty(), onclick: { let target = target.clone(); let destination = view.definition.draft.access.destinations.first().cloned(); move |_| if let Some(d) = &destination { select.call((GrantDraft::new(d.clone()), target.clone())); } }, "Add sender permission" }
-            if let Some(draft) = draft {
-                if stale { p { role: "status", "This permission is out of date. Reload and select it again." } }
-                Fieldset { class: "space-y-3 border-0 p-0", disabled: !active || pending || stale,
-                    oncompositionstart: move |_| state.write().activity.composition(true), oncompositionend: move |_| state.write().activity.composition(false),
-                    legend { "Sender permission" }
-                    label { "Sender ID", Input { class: CONTROL, disabled: draft.revision.is_some(), value: draft.restrictions.sender_id, oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.sender_id = e.value()) } }
-                    label { "Permitted destination", Select { class: CONTROL, disabled: draft.revision.is_some(), value: view.definition.draft.access.destinations.iter().position(|d| d == &draft.restrictions.destination).map(|n| n.to_string()).unwrap_or("saved".into()),
-                        onchange: { let destinations = view.definition.draft.access.destinations.clone(); move |e: FormEvent| if let Ok(i) = e.value().parse::<usize>() { if let Some(destination) = destinations.get(i) { state.write().edited(|d| d.restrictions.destination = destination.clone()); } } },
-                        option { value: "saved", disabled: true, "Saved destination (or choose an allowed one)" }
-                        for (i, d) in view.definition.draft.access.destinations.iter().enumerate() { option { value: "{i}", "{d.source_id} / {d.conversation_id} / {d.thread_id:?}" } }
-                    } }
-                    if draft.revision.is_some() { p { class: "text-xs text-kanto-secondary", "To change the sender or destination, revoke this permission and add a new one." } }
-                    label { "Provider ID", Input { class: CONTROL, value: draft.restrictions.inference.provider_id, oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.inference.provider_id = e.value()) } }
-                    label { "Account ID", Input { class: CONTROL, value: draft.restrictions.inference.account_id, oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.inference.account_id = e.value()) } }
-                    label { "Model ID (no pool or fallback)", Input { class: CONTROL, value: draft.restrictions.inference.model_id, oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.inference.model_id = e.value()) } }
-                    label { "Project directory ID (optional without tools)", Input { class: CONTROL, value: draft.restrictions.project_directory_id.unwrap_or_default(), oninput: move |e: FormEvent| state.write().edited(|d| d.restrictions.project_directory_id = (!e.value().is_empty()).then(|| e.value())) } }
-                    for tool in [ConnectorTool::Glob, ConnectorTool::Grep, ConnectorTool::FileRead, ConnectorTool::FilePatch] {
-                        label { class: "flex min-h-11 items-center gap-2", Input { r#type: "checkbox", checked: draft.restrictions.tools.contains(&tool), onchange: move |e: FormEvent| state.write().edited(|d| { d.restrictions.tools.remove(&tool); if e.checked() { d.restrictions.tools.insert(tool); } }) }, "{tool.name()}" }
+        div { inert: (!active).then_some("true"),
+            SkSection { title: "Who can start work",
+                if let Some(notice) = notice.clone().filter(|_| draft.is_none()) { p { class: "sk-note", role: "status", "{notice}" } }
+                SkCard {
+                    for (row, meta) in list {
+                        SkRow { key: "{row.id}", title: row.restrictions.sender_id.clone(), icon: "users", meta,
+                            onclick: (!busy).then(|| EventHandler::new({ let row = row.clone(); let target = target.clone(); move |_: ()| select.call((GrantDraft::saved(&row), target.clone())) })),
+                            end: rsx! { Button { r#type: "button", class: "sk-btn danger", disabled: busy || !row.enabled,
+                                onclick: { let row = row.clone(); let target = target.clone(); move |_| {
+                                    // Revoke is a new verified current-origin administrative operation.
+                                    confirmation.set(Some(Confirmation::Revoke(row.clone(), run_view::capture(app), target.clone())));
+                                } },
+                                if row.enabled { "Revoke" } else { "Revoked" } } } }
                     }
-                    p { class: "text-xs text-kanto-secondary", "File access covers the whole directory, with no shell, secrets or subtasks." }
-                    for (i, label) in ["Model attempts", "Tool operations", "Elapsed seconds"].iter().enumerate() { label { "{label}", Input { class: CONTROL, inputmode: "numeric", value: draft.limits[i].clone(), oninput: move |e: FormEvent| state.write().edited(|d| d.limits[i] = e.value()) } } }
-                    Button { class: ACTION, disabled: !dirty || composing || state.peek().uncertain.is_some(), onclick: move |_| { let baseline = state.peek().baseline.clone(); state.write().draft = baseline; state.write().activity.edited(); }, "Discard grant edits" }
-                    Button { class: ACTION, disabled: composing || (!dirty && draft.revision.is_none() && state.peek().uncertain.is_none()), onclick: move |_| {
-                        let request = state.peek().uncertain.clone().map(Ok).unwrap_or_else(|| { let s = state.peek(); s.draft.as_ref().ok_or("Permission draft unavailable.".into()).and_then(|d| d.request(target.clone())) });
-                        match request { Ok(request) => confirmation.set(Some(Confirmation::Save(request))), Err(e) => state.write().notice = Some(e) }
-                    }, if state.peek().uncertain.is_some() { "Review the unconfirmed permission" } else { "Review and save sender permission" } }
-                }
-            }
-            if active {
-                crate::primitives::motion::Presented { open: confirmation().is_some(),
-                if let Some(action) = confirmation() {
-                    crate::features::dialogs::ConfirmSettingsActionDialog {
-                        title: match &action { Confirmation::Save(_) => "Allow this sender to use Kanto?", Confirmation::Revoke(_, _, _) => "Revoke sender permission?", Confirmation::Select(_, _, _) => "Replace your permission edits?" }.to_owned(),
-                        description: match &action {
-                            Confirmation::Save(r) => format!("Connection {} (version {}): sender {} in {} may use {}/{}/{} with up to {} model attempts, {} tool calls and {} seconds. File tools: {:?}.", r.connection.id, r.connection.expected_revision, r.restrictions.sender_id, r.restrictions.destination.conversation_id, r.restrictions.inference.provider_id, r.restrictions.inference.account_id, r.restrictions.inference.model_id, r.restrictions.limits.model_attempts, r.restrictions.limits.tool_calls, r.restrictions.limits.elapsed_seconds, r.restrictions.tools),
-                            Confirmation::Revoke(r, _, c) => format!("Connection {} (version {}): revoke sender {}'s permission (version {})? Actions already taken can't be undone.", c.id, c.expected_revision, r.restrictions.sender_id, r.revision),
-                            Confirmation::Select(_, _, _) => "Your permission edits will be discarded.".into(),
-                        },
-                        action: "Confirm change".to_owned(), on_cancel: move |_| confirmation.set(None), on_confirm: move |_| confirm.call(()),
+                    if rows_empty {
+                        if !loaded && pending { crate::components::shared::loading::Loading { label: "Loading" } } else { p { class: "sk-empty-line", "No one yet" } }
                     }
+                    SkAddRow { label: "Add person", disabled: busy || no_chat,
+                        on_click: { let target = target.clone(); move |_| if let Some(chat) = &first_chat { select.call((GrantDraft::new(chat.clone()), target.clone())); } } }
                 }
+                if more { Button { r#type: "button", class: "sk-btn ghost", disabled: busy, onclick: move |_| load.call(true), "Show more" } }
+            }
+        }
+        {dialog}
+        if active {
+            crate::primitives::motion::Presented { open: confirm_text.is_some(),
+                if let Some((title, description, action)) = confirm_text {
+                    ConfirmSettingsActionDialog { title: title.to_owned(), description, action: action.to_owned(),
+                        on_cancel: move |_| confirmation.set(None), on_confirm: move |_| confirm.call(()) }
                 }
             }
         }

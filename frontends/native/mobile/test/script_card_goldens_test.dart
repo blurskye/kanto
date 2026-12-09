@@ -21,7 +21,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       final bridge =
           FakeBridge(
-              history: api.ChatHistory(
+              history: api.ChatHistory(writers: [], times: [],
                 rows: [
                   api.ChatRow.tool(
                     id: 'script',
@@ -62,7 +62,6 @@ void main() {
               machineId: 'm1',
               chatId: 3,
               title: 'Sample-size guard review',
-              onNewChat: () {},
               pendingSends: PendingSends(),
             ),
           ),
@@ -71,8 +70,9 @@ void main() {
       await tester.pumpAndSettle();
       final semantics = tester.ensureSemantics();
       expect(find.byType(ScriptCard), findsOneWidget);
-      expect(find.bySemanticsLabel('Script'), findsOneWidget);
-      expect(find.text('Script'), findsNothing);
+      expect(find.bySemanticsLabel(RegExp(r'^Script, 4 calls')), findsOneWidget);
+      // The code stays folded until the head is tapped.
+      expect(find.byKey(const ValueKey('script-code-block')), findsNothing);
       semantics.dispose();
       final scroll = tester.state<ScrollableState>(
         find.byType(Scrollable).first,

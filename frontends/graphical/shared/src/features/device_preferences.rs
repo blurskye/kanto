@@ -9,8 +9,6 @@ use dioxus::{
 };
 use kanto_contracts::device_preferences::*;
 
-pub(crate) mod startup;
-
 /// Assembly advertises only callsites actually wired to the gate helpers below.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DeviceConsumers {
@@ -32,6 +30,7 @@ pub(crate) struct DeviceExperience {
     pub saving: Signal<bool>,
     pub error: Signal<Option<String>>,
     pub failed_setting: Signal<Option<DeviceSetting>>,
+    pub(crate) load_failure: Signal<Option<LoadFailure>>,
     raw: Signal<Option<String>>,
     owner: ScopeId,
     acquisition_permits: Signal<Vec<crate::platform::notifications::Permit>>,
@@ -41,14 +40,13 @@ pub(crate) struct DeviceExperience {
 pub(crate) enum Change {
     General(GeneralPreferences),
     Chat(ChatPreferences),
-    PhoneReasoning(ChatPreferences),
     Notifications(NotificationPreferences),
 }
 impl Change {
     fn apply(self, value: &mut DevicePreferences) {
         match self {
             Self::General(v) => value.general = v,
-            Self::Chat(v) | Self::PhoneReasoning(v) => value.chat = v,
+            Self::Chat(v) => value.chat = v,
             Self::Notifications(v) => value.notifications = v,
         }
     }
@@ -58,7 +56,6 @@ pub(crate) enum DeviceSetting {
     StartupMachine,
     SendShortcut,
     ToolCalls,
-    PhoneReasoning,
     Thinking,
     CodemodeCalls,
     PasteAttachments,
@@ -157,24 +154,41 @@ pub(crate) fn read_is_current(app: Option<Signal<AppState>>) -> impl Fn() -> boo
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum LoadFailure {
+    Unavailable,
+    Invalid(String),
+}
+
 async fn load_saved(
     current: &impl Fn() -> bool,
-) -> Result<(DevicePreferences, Option<String>), ()> {
-    super::appearance::retry_device_read(|| async {
+) -> Result<(DevicePreferences, Option<String>), LoadFailure> {
+    // Retry storage errors, not bytes we already read and know are invalid.
+    let raw = super::appearance::retry_device_read(|| async {
         if !current() {
-            return Err(());
+            return Err(LoadFailure::Unavailable);
         }
-        let raw = store::load(Record::Preferences).await.map_err(|_| ())?;
-        let value: DevicePreferences = raw
-            .as_deref()
-            .map(DevicePreferences::from_saved_json)
-            .transpose()
-            .map_err(|_| ())?
-            .unwrap_or_default();
-        value.validate().map_err(|_| ())?;
-        Ok((value, raw))
+        store::load(Record::Preferences)
+            .await
+            .map_err(|_| LoadFailure::Unavailable)
     })
-    .await
+    .await;
+    decode_saved(raw)
+}
+
+pub(crate) fn decode_saved(
+    raw: Result<Option<String>, LoadFailure>,
+) -> Result<(DevicePreferences, Option<String>), LoadFailure> {
+    let Some(saved) = raw? else {
+        return Ok((DevicePreferences::default(), None));
+    };
+    let Ok(value) = serde_json::from_str::<DevicePreferences>(&saved) else {
+        return Err(LoadFailure::Invalid(saved));
+    };
+    if value.validate().is_err() {
+        return Err(LoadFailure::Invalid(saved));
+    }
+    Ok((value, Some(saved)))
 }
 
 fn use_device_state() -> DeviceExperience {
@@ -185,6 +199,7 @@ fn use_device_state() -> DeviceExperience {
         saving: Signal::new(false),
         error: Signal::new(None),
         failed_setting: Signal::new(None),
+        load_failure: Signal::new(None),
         raw: Signal::new(None),
         owner: current_scope_id(),
         acquisition_permits: Signal::new(Vec::new()),
@@ -194,6 +209,23 @@ fn use_device_state() -> DeviceExperience {
 pub(crate) fn provide(app: Signal<AppState>) -> DeviceExperience {
     let device = use_device_state();
     use_drop(move || device.revoke_acquisitions());
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut changed = use_signal(|| false);
+        let mut listener = use_signal(|| None);
+        use_effect(move || {
+            listener.set(store::observe_preferences(move || changed.set(true)));
+        });
+        use_effect(move || {
+            // Leave the change queued if a local save or read is still finishing.
+            if changed() && !(device.saving)() {
+                changed.set(false);
+                let raw =
+                    store::load_browser(Record::Preferences).map_err(|_| LoadFailure::Unavailable);
+                device.accept_read(app, decode_saved(raw));
+            }
+        });
+    }
     let selection = use_read_selection(Some(app));
     use_effect(move || {
         let _ = selection();
@@ -214,16 +246,21 @@ impl DeviceExperience {
     fn accept_read(
         mut self,
         mut app: Signal<AppState>,
-        result: Result<(DevicePreferences, Option<String>), ()>,
+        result: Result<(DevicePreferences, Option<String>), LoadFailure>,
     ) {
-        if let Ok((value, raw)) = result {
-            self.revoke_acquisitions();
-            apply_chat_defaults(&mut app.write(), value.chat);
-            self.value.set(value);
-            self.raw.set(raw);
-            self.ready.set(true);
-            self.error.set(None);
-            self.failed_setting.set(None);
+        self.revoke_acquisitions();
+        match result {
+            Ok((value, raw)) => {
+                apply_chat_defaults(&mut app.write(), value.chat);
+                self.value.set(value);
+                self.raw.set(raw);
+                self.ready.set(true);
+                self.load_failure.set(None);
+            }
+            Err(failure) => {
+                self.ready.set(false);
+                self.load_failure.set(Some(failure));
+            }
         }
     }
 
@@ -259,30 +296,29 @@ impl DeviceExperience {
         self.acquisition_permits.write().push(permit.clone());
         Some(permit)
     }
-    pub(crate) fn paste_permit(self) -> Option<crate::platform::notifications::Permit> {
-        if !self.value.peek().chat.paste_attachments {
-            return None;
-        }
-        self.effect_permit()
-    }
     pub(crate) fn change(self, app: Signal<AppState>, expected_revision: u64, change: Change) {
+        self.change_after_save(app, expected_revision, change, || {});
+    }
+
+    pub(crate) fn change_after_save(
+        self,
+        app: Signal<AppState>,
+        expected_revision: u64,
+        change: Change,
+        saved: impl FnOnce() + 'static,
+    ) {
         let mut next = self.value.peek().clone();
         if !*self.ready.peek() || *self.saving.peek() || next.revision != expected_revision {
             return;
         }
-        let setting =
-            matches!(&change, Change::PhoneReasoning(_)).then_some(DeviceSetting::PhoneReasoning);
         change.apply(&mut next);
         if next == *self.value.peek() {
             return;
         }
-        let Some(revision) = next.revision.checked_add(1) else {
-            return;
-        };
-        next.revision = revision;
+        next.revision = next_revision(next.revision);
         let previous = self.raw.peek().clone();
         let encoded = serde_json::to_string(&next);
-        self.persist_at(app, next, setting, async move {
+        self.persist_at(app, next, None, saved, async move {
             let encoded = encoded.map_err(|_| "Device choices could not be encoded.".to_owned())?;
             store::save(Record::Preferences, previous, encoded).await
         });
@@ -294,7 +330,7 @@ impl DeviceExperience {
         next: DevicePreferences,
         write: impl std::future::Future<Output = Result<(), String>> + 'static,
     ) {
-        self.persist_at(app, next, None, write);
+        self.persist_at(app, next, None, || {}, write);
     }
 
     fn persist_at(
@@ -302,11 +338,12 @@ impl DeviceExperience {
         mut app: Signal<AppState>,
         next: DevicePreferences,
         setting: Option<DeviceSetting>,
+        saved: impl FnOnce() + 'static,
         write: impl std::future::Future<Output = Result<(), String>> + 'static,
     ) {
         if !*self.ready.peek()
             || *self.saving.peek()
-            || self.value.peek().revision.checked_add(1) != Some(next.revision)
+            || next_revision(self.value.peek().revision) != next.revision
         {
             return;
         }
@@ -314,11 +351,13 @@ impl DeviceExperience {
         if let Err(e) = next.validate() {
             self.failed_setting.set(setting);
             self.error.set(Some(e.into()));
+            crate::features::notice::show(app, crate::features::appearance::SAVE_ERROR);
             return;
         }
         self.saving.set(true);
         self.error.set(None);
         self.failed_setting.set(None);
+        crate::features::notice::withdraw(app, crate::features::appearance::SAVE_ERROR);
         let revision = self.value.peek().revision;
         Runtime::current().spawn(self.owner, async move {
             let result = write.await;
@@ -332,18 +371,48 @@ impl DeviceExperience {
                     apply_chat_defaults(&mut app.write(), next.chat);
                     self.raw.set(serde_json::to_string(&next).ok());
                     self.value.set(next);
+                    saved();
                 }
                 Err(e) => {
                     self.revoke_acquisitions();
                     self.error.set(Some(e));
                     self.failed_setting.set(setting);
                     self.ready.set(false);
+                    crate::features::notice::show(app, crate::features::appearance::SAVE_ERROR);
                 }
             }
         });
     }
-    /// Read only after a failed/unknown local save or a changed saved record.
-    /// Never repeats the write.
+    /// A user-confirmed reset may replace only the exact invalid saved record.
+    pub(crate) fn reset_invalid(mut self, app: Signal<AppState>) {
+        if *self.ready.peek() || *self.saving.peek() {
+            return;
+        }
+        let Some(LoadFailure::Invalid(previous)) = self.load_failure.peek().clone() else {
+            return;
+        };
+        let current = read_is_current(Some(app));
+        if !current() {
+            return;
+        }
+        self.saving.set(true);
+        Runtime::current().spawn(self.owner, async move {
+            let value = DevicePreferences::default();
+            let result = match serde_json::to_string(&value) {
+                Ok(raw) => store::save(Record::Preferences, Some(previous), raw.clone())
+                    .await
+                    .map(|()| (value, Some(raw)))
+                    .map_err(|_| LoadFailure::Unavailable),
+                Err(_) => Err(LoadFailure::Unavailable),
+            };
+            self.saving.set(false);
+            if current() {
+                self.accept_read(app, result);
+            }
+        });
+    }
+
+    /// Read again after a failed load or an unconfirmed save. Never repeats a write.
     pub(crate) fn reconcile(mut self, app: Signal<AppState>, view: Option<Signal<()>>) {
         if *self.saving.peek() {
             return;
@@ -356,11 +425,22 @@ impl DeviceExperience {
             let result = load_saved(&current).await;
             self.saving.set(false);
             if current() {
+                // A background refresh must not dismiss a local save failure.
+                if view.is_some() && result.is_ok() {
+                    self.error.set(None);
+                    self.failed_setting.set(None);
+                }
                 self.accept_read(app, result);
             }
         });
     }
 }
+
+fn next_revision(revision: u64) -> u64 {
+    // The exact saved bytes still guard the write when the revision rolls over.
+    revision.checked_add(1).unwrap_or(1)
+}
+
 fn apply_chat_defaults(state: &mut AppState, choices: ChatPreferences) {
     state.chat.thinking = choices.thinking;
     state.chat.codemode_calls = choices.codemode_calls;
@@ -378,18 +458,11 @@ pub(crate) fn reset_tool_disclosure(chat: &mut crate::features::conversations::s
 /// Composer callsites use this before preventing the platform's newline. Does
 /// not mutate input or emulate editing; IME and native Undo stay authoritative.
 pub(crate) fn submit_key(event: &KeyboardEvent, choices: ChatPreferences) -> bool {
-    use dioxus::prelude::{Key, Modifiers, ModifiersInteraction};
-    if event.is_composing() || event.is_auto_repeating() || event.key() != Key::Enter {
-        return false;
-    }
-    let modifiers = event.modifiers();
-    if modifiers.intersects(Modifiers::SHIFT | Modifiers::ALT | Modifiers::META) {
-        return false;
-    }
-    match choices.send_shortcut {
-        SendShortcut::Enter => !modifiers.contains(Modifiers::CONTROL),
-        SendShortcut::ControlEnter => modifiers.contains(Modifiers::CONTROL),
-    }
+    let modifiers = match choices.send_shortcut {
+        SendShortcut::Enter => Modifiers::empty(),
+        SendShortcut::ControlEnter => Modifiers::CONTROL,
+    };
+    super::draft::enter_key(event, modifiers)
 }
 /// An unconfirmed saved send preference cannot turn Enter into an accidental
 /// submission. Leave native newline editing alone until this root has loaded.
@@ -415,42 +488,31 @@ pub(crate) fn clipboard_copy_allowed() -> bool {
     try_consume_context::<DeviceExperience>()
         .is_some_and(|v| *v.ready.peek() && v.value.peek().chat.clipboard_copy)
 }
-/// Bootstrap only: an unavailable saved machine is an explicit error, never a
-/// silent substitute. Caller supplies its verified eligible installed profiles.
-pub(crate) fn startup_machine<'a>(
-    choices: &'a GeneralPreferences,
-    eligible_ids: &[&str],
-) -> Result<Option<&'a str>, &'static str> {
-    match &choices.startup_machine {
-        StartupMachine::PlatformDefault => Ok(None),
-        StartupMachine::Pinned(id) if eligible_ids.contains(&id.as_str()) => Ok(Some(id)),
-        StartupMachine::Pinned(_) => Err("Your startup machine isn't available. Choose a machine."),
-    }
-}
 #[cfg(test)]
 mod lifecycle_tests;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    any(feature = "webview", feature = "device-store"),
-    not(feature = "server")
-))]
-mod native_fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn failed_read_keeps_the_last_choices_without_feedback() {
+    fn failed_read_keeps_the_last_choices_and_records_the_load_failure() {
         fn scene() -> Element {
             let app = use_signal(AppState::default);
             let mut device = use_device_state();
             let mut saved = DevicePreferences::default();
             saved.general.startup_machine = StartupMachine::Pinned("saved".into());
             device.value.set(saved.clone());
-            device.accept_read(app, Err(()));
+            device.accept_read(app, Err(LoadFailure::Unavailable));
             assert_eq!(*device.value.peek(), saved);
             assert!(!*device.ready.peek());
+            assert!(matches!(
+                device.load_failure.peek().as_ref(),
+                Some(LoadFailure::Unavailable)
+            ));
             assert!(device.error.peek().is_none() && device.failed_setting.peek().is_none());
+            assert!(matches!(
+                &*device.load_failure.peek(),
+                Some(LoadFailure::Unavailable)
+            ));
             rsx! {}
         }
         VirtualDom::new(scene).rebuild_in_place();
@@ -502,17 +564,6 @@ mod tests {
         assert_eq!(state.chat.tool_calls, ToolCallView::Compressed);
         assert!(state.chat.tool_overrides.is_empty() && state.chat.opened_tool_runs.is_empty());
         assert_eq!(state.chat.tool_toggle_epoch, 1);
-    }
-    #[test]
-    fn pinned_startup_never_falls_back_or_changes_selected_runtime() {
-        let choices = GeneralPreferences {
-            startup_machine: StartupMachine::Pinned("paired-a".into()),
-        };
-        assert!(startup_machine(&choices, &["paired-b"]).is_err());
-        assert_eq!(
-            startup_machine(&choices, &["paired-a"]).unwrap(),
-            Some("paired-a")
-        );
     }
     #[test]
     fn section_changes_cannot_overwrite_unrelated_sections() {

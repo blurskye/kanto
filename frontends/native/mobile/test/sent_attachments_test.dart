@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -11,37 +12,52 @@ import 'package:kanto/src/theme.dart';
 
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
+import 'support/pump_until.dart';
+
+final _thumbnail = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwaDgAAAKEAYEml6crAAAAAElFTkSuQmCC',
+);
+final _fullImage = base64Decode(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGNwaDgARAwQCgAoDgYBQzpj2gAAAABJRU5ErkJggg==',
+);
+const _thumbnailRead = ('machine-1', 'image-1', false);
+const _fullRead = ('machine-1', 'image-1', true);
 
 class _PreviewBridge extends FakeBridge {
-  _PreviewBridge({super.history});
+  _PreviewBridge({super.history, this.recovery});
 
-  final reads = <bool>[];
+  final Completer<Uint8List?>? recovery;
+  final reads = <(String, String, bool)>[];
 
   @override
   Future<Uint8List?> attachmentPreview(
     String machineId,
-    int chatId,
     String id,
     bool expanded,
   ) async {
-    expect((machineId, chatId, id), ('machine-1', 7, 'image-1'));
-    reads.add(expanded);
-    if (reads.length == 1 || expanded) {
-      throw StateError('private preview detail');
+    reads.add((machineId, id, expanded));
+    if (recovery != null) {
+      if (reads.length == 1 || expanded) {
+        throw StateError('private preview detail');
+      }
+      if (reads.length == 2) return Uint8List.fromList([1, 2, 3]);
+      return recovery!.future;
     }
-    return Uint8List.fromList([1, 2, 3]);
+    return expanded ? _fullImage : _thumbnail;
   }
 }
 
 void main() {
   setUpAll(loadPhoneFonts);
 
-  Future<void> decode(WidgetTester tester) async {
-    // The engine decodes outside the widget test's virtual clock.
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 80)),
+  Future<RawImage> renderedImage(WidgetTester tester, Finder owner) async {
+    final image = find.descendant(of: owner, matching: find.byType(RawImage));
+    await pumpUntil(
+      tester,
+      () => image.evaluate().length == 1 &&
+          tester.widget<RawImage>(image).image != null,
     );
-    await tester.pumpAndSettle();
+    return tester.widget<RawImage>(image);
   }
 
   final image = api.AttachmentInfo(
@@ -49,12 +65,14 @@ void main() {
     name: '研究.png',
     contentType: 'image/png',
     size: BigInt.from(42),
+    sizeLabel: '1 KB',
   );
   final document = api.AttachmentInfo(
     id: 'doc-1',
     name: 'notes.txt',
     contentType: 'text/plain',
     size: BigInt.from(12),
+    sizeLabel: '1 KB',
   );
 
   Future<void> pumpHistory(WidgetTester tester, FakeBridge bridge) async {
@@ -75,14 +93,14 @@ void main() {
       ),
     );
     await tester.pump();
-    await decode(tester);
+    await tester.pump();
   }
 
   testWidgets('file-only history wraps files without draft remove controls', (
     tester,
   ) async {
     final bridge = FakeBridge(
-      history: api.ChatHistory(
+      history: api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.user(
             steered: false,
@@ -95,12 +113,14 @@ void main() {
                 name: 'other.txt',
                 contentType: 'text/plain',
                 size: BigInt.one,
+                sizeLabel: '1 KB',
               ),
               api.AttachmentInfo(
                 id: 'doc-3',
                 name: 'third.txt',
                 contentType: 'text/plain',
                 size: BigInt.one,
+                sizeLabel: '1 KB',
               ),
             ],
           ),
@@ -123,31 +143,31 @@ void main() {
   testWidgets('restored images show a thumbnail and open an expanded preview', (
     tester,
   ) async {
-    final bridge =
-        FakeBridge(
-            history: api.ChatHistory(
-              rows: [
-                api.ChatRow.user(
-                  steered: false,
-                  id: 'm:7',
-                  text: 'Look at this',
-                  attachments: [image],
-                ),
-              ],
-              nextBefore: null,
-              activeRun: null,
-            ),
-          )
-          ..previewBytes = base64Decode(
-            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
-          );
+    final bridge = _PreviewBridge(
+      history: api.ChatHistory(writers: [], times: [],
+        rows: [
+          api.ChatRow.user(
+            steered: false,
+            id: 'm:7',
+            text: 'Look at this',
+            attachments: [image],
+          ),
+        ],
+        nextBefore: null,
+        activeRun: null,
+      ),
+    );
     await pumpHistory(tester, bridge);
     expect(find.text('Look at this'), findsOneWidget);
-    expect(find.byType(Image), findsOneWidget);
+    final thumbnail = await renderedImage(tester, find.byType(SentAttachments));
+    expect(thumbnail.image!.width, 1);
+    expect(bridge.reads, [_thumbnailRead]);
     await tester.tap(find.text('研究.png'));
     await tester.pump();
-    await decode(tester);
-    expect(find.byType(InteractiveViewer), findsOneWidget);
+    final fullImage = await renderedImage(tester, find.byType(InteractiveViewer));
+    expect(fullImage.image!.width, 2);
+    expect(bridge.reads, [_thumbnailRead, _fullRead]);
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Close preview'));
     await tester.pumpAndSettle();
     expect(find.byType(SentAttachments), findsOneWidget);
@@ -162,26 +182,52 @@ void main() {
       name: 'photo.png',
       contentType: image.contentType,
       size: image.size,
+      sizeLabel: image.sizeLabel,
     );
-    final bridge = _PreviewBridge(
-      history: api.ChatHistory(
-        rows: [
-          api.ChatRow.user(
-            steered: false,
-            id: 'm:7',
-            text: '',
-            attachments: [photo],
-          ),
-        ],
-        nextBefore: null,
-        activeRun: null,
-      ),
+    final history = api.ChatHistory(writers: [], times: [],
+      rows: [
+        api.ChatRow.user(
+          steered: false,
+          id: 'm:7',
+          text: '',
+          attachments: [photo],
+        ),
+      ],
+      nextBefore: null,
+      activeRun: null,
     );
+    final recovery = Completer<Uint8List?>();
+    final bridge = _PreviewBridge(history: history, recovery: recovery);
     await pumpHistory(tester, bridge);
-    expect(bridge.reads, [false]);
+    await tester.pumpAndSettle();
+    expect(bridge.reads, [_thumbnailRead]);
+
     await tester.pump(const Duration(seconds: 1));
-    await decode(tester);
-    expect(bridge.reads, [false, false]);
+    expect(bridge.reads, [_thumbnailRead, _thumbnailRead]);
+    // The third read proves the corrupt second response finished decoding and
+    // scheduled another retry. Keep its reply pending to inspect the fallback.
+    await pumpUntil(
+      tester,
+      () => bridge.reads.length >= 3,
+      step: const Duration(seconds: 2),
+    );
+    expect(bridge.reads, [_thumbnailRead, _thumbnailRead, _thumbnailRead]);
+    final tile = find.byType(SentAttachments);
+    expect(
+      find.descendant(
+        of: tile,
+        matching: find.byIcon(Icons.insert_drive_file_outlined),
+      ),
+      findsOneWidget,
+    );
+    expect(find.descendant(of: tile, matching: find.byType(Image)), findsNothing);
+    expect(
+      find.descendant(
+        of: tile,
+        matching: find.byType(CircularProgressIndicator),
+      ),
+      findsNothing,
+    );
     expect(find.text('photo.png'), findsOneWidget);
     expect(find.text('Preview unavailable'), findsNothing);
     expect(find.text('Retry preview'), findsNothing);
@@ -192,16 +238,32 @@ void main() {
         matchesGoldenFile('goldens/quiet_attachment.png'),
       );
     }
+    recovery.complete(_thumbnail);
+    final restored = await renderedImage(tester, tile);
+    expect(restored.image!.width, 1);
     await tester.tap(find.text('photo.png'));
     await tester.pumpAndSettle();
-    expect(bridge.reads, [false, false, true]);
-    expect(find.text("Couldn't open the preview. Try again."), findsOneWidget);
+    expect(bridge.reads, [
+      _thumbnailRead,
+      _thumbnailRead,
+      _thumbnailRead,
+      _fullRead,
+    ]);
+    expect(find.text("Couldn't open the preview."), findsOneWidget);
     expect(find.textContaining('private preview detail'), findsNothing);
     await tester.tap(find.byTooltip('Close preview'));
     await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
+    final dismissed = _PreviewBridge(
+      history: history,
+      recovery: Completer<Uint8List?>(),
+    );
+    await pumpHistory(tester, dismissed);
+    await tester.pumpAndSettle();
+    expect(dismissed.reads, [_thumbnailRead]);
+    await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump(const Duration(seconds: 8));
-    expect(bridge.reads, [false, false, true]);
+    expect(dismissed.reads, [_thumbnailRead]);
     expect(tester.takeException(), isNull);
   });
 }

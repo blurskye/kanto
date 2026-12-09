@@ -21,6 +21,7 @@ pub mod project;
 pub mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod reviewer;
+pub(crate) mod schedule_outcome;
 pub(crate) mod search;
 pub(crate) mod show;
 pub mod web_fetch;

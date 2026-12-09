@@ -1,34 +1,32 @@
 //! Authenticated browser session routes. The verified principal owns every session, and
 //! the verified session credential or paired device names the client that holds or views
 //! it. These handlers decode requests and call the runtime's browser service, which checks
-//! grants, input ownership and bounds. Chromium sends media directly to viewers;
-//! the stream carries state and silent fallback pictures.
-#[cfg(all(feature = "server", target_os = "linux"))]
-use crate::auth::http::ContinuationAuthority;
+//! grants, input ownership and bounds. The AgentFox engine streams its own pictures, which
+//! the runtime relays to viewers; the stream carries state and silent fallback pictures.
 #[cfg(feature = "server")]
-use crate::auth::http::{HttpState, VerifiedDevice};
+use crate::auth::http::ContinuationAuthority;
 use dioxus::fullstack::JsonStream;
 #[cfg(feature = "server")]
 use dioxus::prelude::dioxus_server;
 use dioxus::prelude::{dioxus_fullstack, post, ServerFnError};
 #[cfg(feature = "server")]
-use dioxus::server::axum::{http::HeaderMap, Extension};
+use dioxus::server::axum::Extension;
 use kanto_contracts::attachments::Attachment;
 use kanto_contracts::browser::*;
 #[cfg(feature = "server")]
 use kanto_runtime::identity::caller::AuthenticatedCaller;
 #[cfg(feature = "server")]
 use kanto_runtime::identity::Principal;
-#[cfg(all(feature = "server", target_os = "linux"))]
+#[cfg(feature = "server")]
 use kanto_runtime::projects::effect::LiveAuthority;
-#[cfg(all(feature = "server", target_os = "linux"))]
+#[cfg(feature = "server")]
 use std::sync::Arc;
 
-#[post("/api/browser/session", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/session", principal: Extension<Principal>, caller: Extension<AuthenticatedCaller>, continuation: Extension<ContinuationAuthority>)]
 pub async fn browser_session(
     request: BrowserSessionRequest,
 ) -> Result<BrowserResult<BrowserSessionView>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         use kanto_runtime::browser::service;
         let resources = runtime_resources()?;
@@ -37,38 +35,34 @@ pub async fn browser_session(
         let data_dir = &resources.data_dir;
         let owner = principal.user_id();
         let profile = &request.profile;
-        Ok(match request.action {
+        let client = continuation.browser_client();
+        let result = match request.action {
             BrowserSessionAction::Open => {
                 service::open_human(
-                    database,
-                    handles,
-                    data_dir,
-                    owner,
+                    &resources,
+                    &caller.0,
                     (!profile.is_empty()).then_some(profile.as_str()),
                 )
                 .await
             }
             BrowserSessionAction::View => service::view(database, handles, owner, profile).await,
             BrowserSessionAction::Close => {
-                let authority = person_authority(
-                    state.0,
-                    headers,
-                    principal.0.clone(),
-                    device.map(|device| device.0),
-                );
+                let authority = person_authority(continuation.0);
                 service::close(handles, owner, profile, authority).await
             }
             action => {
-                let Some(client) = client_of(&headers, device.as_ref().map(|device| &device.0))
-                else {
+                let Some(client) = client.as_deref() else {
                     return Ok(Err(BrowserError::Unauthorized));
                 };
-                let authority = person_authority(
-                    state.0,
-                    headers,
-                    principal.0.clone(),
-                    device.map(|device| device.0),
-                );
+                let upload_caller = matches!(
+                    &action,
+                    BrowserSessionAction::Input {
+                        command: BrowserCommand::ChooseFiles { .. },
+                        ..
+                    }
+                )
+                .then(|| caller.0.clone());
+                let authority = person_authority(continuation.0);
                 match action {
                     BrowserSessionAction::Input { lease, command } => {
                         service::person_command(
@@ -77,8 +71,9 @@ pub async fn browser_session(
                             handles,
                             &principal.0,
                             profile,
-                            &client,
+                            client,
                             authority,
+                            upload_caller,
                             lease,
                             command,
                         )
@@ -93,7 +88,7 @@ pub async fn browser_session(
                             handles,
                             owner,
                             profile,
-                            &client,
+                            client,
                             authority,
                             BrowserCommand::Resize {
                                 width,
@@ -104,38 +99,37 @@ pub async fn browser_session(
                         .await
                     }
                     BrowserSessionAction::Control { control } => {
-                        service::control(handles, owner, profile, &client, authority, control).await
+                        service::control(handles, owner, profile, client, authority, control).await
+                    }
+                    BrowserSessionAction::KeyPicture => {
+                        service::key_picture(handles, owner, profile, client, authority).await
                     }
                     _ => unreachable!(),
                 }
             }
-        })
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, request, headers, device);
-        Ok(Err(unsupported()))
+        };
+        Ok(result.map(|mut view| {
+            if let Some(client) = client.as_deref() {
+                service::show_client_input(handles, owner, client, &mut view);
+            }
+            view
+        }))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
-#[post("/api/browser/session/selection", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/session/selection", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn browser_selection(
     request: BrowserSelectionRequest,
 ) -> Result<BrowserResult<Option<String>>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
-        let Some(client) = client_of(&headers, device.as_ref().map(|device| &device.0)) else {
+        let Some(client) = continuation.browser_client() else {
             return Ok(Err(BrowserError::Unauthorized));
         };
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
+        let authority = person_authority(continuation.0);
         Ok(kanto_runtime::browser::service::selection(
             &resources.handles,
             principal.user_id(),
@@ -145,151 +139,141 @@ pub async fn browser_selection(
         )
         .await)
     }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, headers, device, request);
-        Ok(Err(unsupported()))
-    }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
 /// Live input for a session over WebRTC. The body is the viewer's complete input offer.
 /// While it is connected, the session stream carries the live picture and sound.
-#[post("/api/browser/session/webrtc", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/session/webrtc", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn browser_session_video(
     request: BrowserVideoRequest,
 ) -> Result<BrowserResult<BrowserVideoAnswer>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
-        let Some(client) = client_of(&headers, device.as_ref().map(|device| &device.0)) else {
+        let Some(client) = continuation.browser_client() else {
             return Ok(Err(BrowserError::Unauthorized));
         };
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
+        let authority = person_authority(continuation.0);
         Ok(kanto_runtime::browser::service::video(
             &resources.handles,
             principal.user_id(),
-            &request.profile,
             &client,
             authority,
-            &request.input_offer,
+            &request,
         )
         .await)
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, request, headers, device);
-        Ok(Err(unsupported()))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
-#[post("/api/browser/profiles", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/profiles", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn browser_profiles() -> Result<BrowserResult<BrowserProfiles>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
+        let authority = person_authority(continuation.0);
         Ok(kanto_runtime::browser::service::browser_profiles(
-            &resources.store.database,
-            &resources.data_dir,
-            &principal.0,
-            authority,
-        )
-        .await)
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, headers, device);
-        Ok(Err(unsupported()))
-    }
-    #[cfg(not(feature = "server"))]
-    unreachable!("client calls verified browser ingress")
-}
-
-#[post("/api/browser/profiles/change", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
-pub async fn change_browser_profiles(
-    request: ChangeBrowserProfiles,
-) -> Result<BrowserResult<BrowserProfiles>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
-    {
-        let resources = runtime_resources()?;
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
-        Ok(kanto_runtime::browser::service::change_browser_profiles(
             &resources.store.database,
             &resources.handles,
             &resources.data_dir,
             &principal.0,
+            authority,
+        )
+        .await)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("client calls verified browser ingress")
+}
+
+#[post("/api/browser/adblock", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
+pub async fn browser_adblock() -> Result<BrowserResult<BrowserAdblock>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let resources = runtime_resources()?;
+        let authority = person_authority(continuation.0);
+        Ok(kanto_runtime::browser::adblock::browser_adblock(
+            &resources.store.database,
+            &principal.0,
+            authority,
+        )
+        .await)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("client calls verified browser ingress")
+}
+
+#[post("/api/browser/adblock/change", caller: Extension<AuthenticatedCaller>)]
+pub async fn change_browser_adblock(
+    request: ChangeBrowserAdblock,
+) -> Result<BrowserResult<BrowserAdblockSaved>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        Ok(kanto_runtime::browser::adblock::change_browser_adblock(caller.0, request).await)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("client calls verified browser ingress")
+}
+
+/// What the ad blocker stopped on the page a tab shows, for the address box's shield.
+#[post("/api/browser/session/shields", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
+pub async fn browser_page_shields(
+    request: BrowserPageShieldsRequest,
+) -> Result<BrowserResult<BrowserPageShields>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let resources = runtime_resources()?;
+        let Some(client) = continuation.browser_client() else {
+            return Ok(Err(BrowserError::Unauthorized));
+        };
+        let authority = person_authority(continuation.0);
+        Ok(kanto_runtime::browser::adblock::page_shields(
+            &resources.handles,
+            principal.user_id(),
+            &client,
             authority,
             request,
         )
         .await)
     }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
+    #[cfg(not(feature = "server"))]
+    unreachable!("client calls verified browser ingress")
+}
+
+#[post("/api/browser/profiles/change", caller: Extension<AuthenticatedCaller>)]
+pub async fn change_browser_profiles(
+    request: ChangeBrowserProfiles,
+) -> Result<BrowserResult<BrowserProfiles>, ServerFnError> {
+    #[cfg(feature = "server")]
     {
-        let _ = (principal, state, headers, device, request);
-        Ok(Err(unsupported()))
+        Ok(kanto_runtime::browser::service::change_browser_profiles(caller.0, request).await)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
-#[post("/api/browser/session/grant", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/data/clear", caller: Extension<AuthenticatedCaller>)]
+pub async fn clear_browsing_data() -> Result<BrowserResult<ClearedBrowsingData>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        Ok(kanto_runtime::browser::service::clear_browsing_data(caller.0).await)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("client calls verified browser ingress")
+}
+
+#[post("/api/browser/session/grant", caller: Extension<AuthenticatedCaller>)]
 pub async fn set_browser_grant(
     request: BrowserGrantRequest,
 ) -> Result<BrowserResult<BrowserGrant>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
-        let resources = runtime_resources()?;
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
-        if !principal.is_admin() || authority().await.is_err() {
-            return Ok(Err(BrowserError::Unauthorized));
-        }
-        if let Err(error) = kanto_runtime::browser::service::resolve_human_profile(
-            &resources.store.database,
-            &resources.data_dir,
-            principal.user_id(),
-            &request.profile,
+        Ok(
+            kanto_runtime::browser::service::set_grant(&caller.0, &request.profile, request.grant)
+                .await,
         )
-        .await
-        {
-            return Ok(Err(error));
-        }
-        Ok(kanto_runtime::browser::service::set_grant(
-            &resources.store.database,
-            &resources.handles,
-            principal.user_id(),
-            &request.profile,
-            request.grant,
-        )
-        .await)
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, headers, device, request);
-        Ok(Err(unsupported()))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
@@ -300,7 +284,7 @@ pub async fn set_browser_grant(
 pub async fn list_browser_downloads(
     request: BrowserProfileRef,
 ) -> Result<BrowserResult<Vec<BrowserDownload>>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
         Ok(kanto_runtime::browser::service::list_downloads(
@@ -309,11 +293,6 @@ pub async fn list_browser_downloads(
             &request.profile,
         )
         .await)
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, request);
-        Ok(Err(unsupported()))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
@@ -324,7 +303,7 @@ pub async fn list_browser_downloads(
 pub async fn save_browser_download(
     request: BrowserDownloadSaveRequest,
 ) -> Result<BrowserResult<Attachment>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
         Ok(kanto_runtime::browser::service::save_download(
@@ -337,36 +316,23 @@ pub async fn save_browser_download(
         )
         .await)
     }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, caller, request);
-        Ok(Err(unsupported()))
-    }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
 /// Removes one of the owner's unsaved downloads and its file.
-#[post("/api/browser/downloads/discard", principal: Extension<Principal>)]
+#[post("/api/browser/downloads/discard", caller: Extension<AuthenticatedCaller>)]
 pub async fn discard_browser_download(
     request: BrowserDownloadRef,
 ) -> Result<BrowserResult<()>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
-        let resources = runtime_resources()?;
         Ok(kanto_runtime::browser::service::discard_download(
-            &resources.store.database,
-            &resources.data_dir,
-            principal.user_id(),
+            &caller.0,
             &request.profile,
             &request.id,
         )
         .await)
-    }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, request);
-        Ok(Err(unsupported()))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
@@ -375,14 +341,14 @@ pub async fn discard_browser_download(
 /// Live frames, audio and state for one session. Starting or viewing never depends on
 /// this stream: closing it does not stop the browser, though it ends any input this
 /// client holds.
-#[post("/api/browser/session/stream", principal: Extension<Principal>, state: Extension<HttpState>, headers: HeaderMap, device: Option<Extension<VerifiedDevice>>)]
+#[post("/api/browser/session/stream", principal: Extension<Principal>, continuation: Extension<ContinuationAuthority>)]
 pub async fn browser_session_stream(
     request: BrowserProfileRef,
 ) -> Result<JsonStream<BrowserStreamEvent>, ServerFnError> {
-    #[cfg(all(feature = "server", target_os = "linux"))]
+    #[cfg(feature = "server")]
     {
         let resources = runtime_resources()?;
-        let subscription = match client_of(&headers, device.as_ref().map(|device| &device.0)) {
+        let subscription = match continuation.browser_client() {
             Some(client) => kanto_runtime::browser::service::subscribe(
                 &resources.handles,
                 principal.user_id(),
@@ -391,12 +357,7 @@ pub async fn browser_session_stream(
             ),
             None => Err(BrowserError::Unauthorized),
         };
-        let authority = person_authority(
-            state.0,
-            headers,
-            principal.0.clone(),
-            device.map(|device| device.0),
-        );
+        let authority = person_authority(continuation.0);
         let lifecycle = resources.handles.lifecycle.clone();
         let events: futures_util::stream::BoxStream<'static, BrowserStreamEvent> =
             match subscription {
@@ -445,42 +406,13 @@ pub async fn browser_session_stream(
             };
         Ok(JsonStream::new(events))
     }
-    #[cfg(all(feature = "server", not(target_os = "linux")))]
-    {
-        let _ = (principal, state, request, headers, device);
-        Ok(JsonStream::new(futures_util::stream::once(async {
-            BrowserStreamEvent::Ended {
-                detail: unsupported().to_string(),
-            }
-        })))
-    }
     #[cfg(not(feature = "server"))]
     unreachable!("client calls verified browser ingress")
 }
 
-/// The client that holds or views a session. A paired device is its own client, so two
-/// devices of one owner have separate input clients; browser tabs share a session credential.
-/// Each Take replaces the control token, and any client of the owner can release it.
-/// Nothing in the request body can name the client.
-#[cfg(all(feature = "server", target_os = "linux"))]
-fn client_of(headers: &HeaderMap, device: Option<&VerifiedDevice>) -> Option<String> {
-    match device {
-        Some(device) => device.device_binding(),
-        None => crate::auth::http::session_client(headers),
-    }
-}
-
-/// Captures the HTTP session or paired device behind a person's request. The runtime
-/// rechecks it right before each take and input effect, so a session revoked while the
-/// request waited cannot still act.
-#[cfg(all(feature = "server", target_os = "linux"))]
-fn person_authority(
-    state: HttpState,
-    headers: HeaderMap,
-    principal: Principal,
-    device: Option<VerifiedDevice>,
-) -> LiveAuthority {
-    let captured = ContinuationAuthority::capture(state, headers, principal, device);
+/// Rechecks the caller right before each browser effect.
+#[cfg(feature = "server")]
+fn person_authority(captured: ContinuationAuthority) -> LiveAuthority {
     let authority: LiveAuthority = Arc::new(move || {
         let captured = captured.clone();
         Box::pin(async move { captured.revalidate().await })
@@ -488,14 +420,7 @@ fn person_authority(
     authority
 }
 
-#[cfg(all(feature = "server", target_os = "linux"))]
+#[cfg(feature = "server")]
 fn runtime_resources() -> Result<kanto_runtime::resources::RuntimeResources, ServerFnError> {
     crate::resources::current().map_err(|_| ServerFnError::new("Runtime resources unavailable."))
-}
-
-#[cfg(all(feature = "server", not(target_os = "linux")))]
-fn unsupported() -> BrowserError {
-    BrowserError::Unavailable {
-        detail: "Browser automation runs on Linux runtimes only.".into(),
-    }
 }

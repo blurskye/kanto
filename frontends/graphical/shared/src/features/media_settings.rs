@@ -49,10 +49,19 @@ pub(crate) fn MediaSettingsPanel(
     let mut error = use_signal(|| None::<String>);
     let mut pending = use_signal(|| false);
     let mut options = use_signal(|| None::<MediaKind>);
-    let mut options_before = use_signal(|| None::<MediaSettings>);
+    let mut options_before = use_signal(|| None::<MediaSettingsView>);
     let cancel_options = EventHandler::new(move |()| {
-        if let Some(before) = options_before() {
-            mutate(draft, |d| d.view.settings = before);
+        let before = options_before.write().take();
+        if !pending() {
+            if let Some(before) = before.filter(|before| {
+                draft.peek().as_ref().is_some_and(|d| {
+                    d.source.current()
+                        && d.view.revision == before.revision
+                        && d.view.settings != before.settings
+                })
+            }) {
+                mutate(draft, |d| d.view.settings = before.settings);
+            }
         }
         options.set(None);
     });
@@ -153,9 +162,7 @@ pub(crate) fn MediaSettingsPanel(
         }
         let input_supported = media_audio::device_selection_supported(true);
         let output_supported = media_audio::device_selection_supported(false);
-        if !media_audio::native_supported() {
-            web_audio.set((input_supported, output_supported));
-        }
+        web_audio.set((input_supported, output_supported));
         spawn(async move {
             if input_supported {
                 if let Ok(value) = media_audio::devices(true).await {
@@ -181,7 +188,7 @@ pub(crate) fn MediaSettingsPanel(
         let Some(d) = draft.peek().clone() else {
             return;
         };
-        if pending() || !d.dirty() || !d.accepts(&d.activity.edit) {
+        if pending() || options.peek().is_some() || !d.dirty() || !d.accepts(&d.activity.edit) {
             return;
         }
         let token = Edit::default();
@@ -216,24 +223,40 @@ pub(crate) fn MediaSettingsPanel(
                 }
                 Err(e) => Err(e),
             };
-            if source.revalidate().await.is_err() || !source.current() || !unchanged() {
+            let current = source.revalidate().await.is_ok() && source.current();
+            if *flight.peek() != token {
                 return;
             }
             if super::settings_services::write_settled(&result) {
                 pending.set(false);
             }
+            if !current {
+                return;
+            }
+            let unchanged = unchanged();
             match result {
                 Ok(view) => {
                     saved.set(Some(view.clone()));
+                    {
+                        let mut app = app;
+                        app.write().ui.media_revision += 1;
+                    }
                     if let Some(current) = draft.write().as_mut() {
-                        current.view = view.clone();
+                        if unchanged {
+                            current.view = view.clone();
+                        } else {
+                            current.view.revision = view.revision;
+                        }
                         current.baseline = view.settings;
                     }
                     error.set(None);
                 }
-                Err(e) => error.set(Some(format!(
-                    "{e} Your changes are kept. Reload the saved settings before saving again."
-                ))),
+                Err(e) => crate::features::notice::show(
+                    app,
+                    format!(
+                        "{e} Your changes are kept. Reload the saved settings before saving again."
+                    ),
+                ),
             }
         });
     };
@@ -241,6 +264,7 @@ pub(crate) fn MediaSettingsPanel(
     // Desktop saves as you change a row. Each edit is tried once, so a refused
     // save waits for the next change or a reload instead of retrying in a loop.
     let mut tried = use_signal(|| None::<Edit>);
+    let mut autosave = save_now;
     use_effect(move || {
         if compact || pending() || options().is_some() {
             return;
@@ -251,14 +275,14 @@ pub(crate) fn MediaSettingsPanel(
         });
         if let Some(edit) = edit.filter(|edit| tried.peek().as_ref() != Some(edit)) {
             tried.set(Some(edit));
-            spawn(async move { save_now() });
+            autosave();
         }
     });
     if !compact {
         return rsx! {
             style { dangerous_inner_html: include_str!("../../assets/settings-ai-context-media.css") }
             desktop::DesktopMedia {
-                active, draft, saved, choices, error, pending, options, options_before,
+                active, draft, saved, choices, error, pending, options, options_before, cancel_options,
                 device_preferences, inputs, outputs, web_audio: web_audio(), timestamps_supported,
                 on_reload: move |_| { if pending() { return; } flight.set(Default::default()); generation.set(Default::default()); draft.set(None); saved.set(None); refresh += 1; },
             }
@@ -275,8 +299,9 @@ pub(crate) fn MediaSettingsPanel(
                 for kind in MediaKind::ALL {
                     SelectionRow { key:"{kind:?}",kind,compact,selection:d.view.settings.selections.get(kind).clone(),summary:output_summary(kind, &d.view.settings),choices:choices().map(|v|v.choices).unwrap_or_default(),disabled:blocked,
                         on_options: move |_| {
-                            if let Some(d) = draft.peek().as_ref() {
-                                options_before.set(Some(d.view.settings.clone()));
+                            if pending() { return; }
+                            if let Some(d) = draft.peek().as_ref().filter(|d| d.source.current()) {
+                                options_before.set(Some(d.view.clone()));
                                 options.set(Some(kind));
                             }
                         },
@@ -290,7 +315,7 @@ pub(crate) fn MediaSettingsPanel(
                     on_close: cancel_options,
                     footer: rsx! {
                         Button { class: "settings-release-action", onclick: move |_| cancel_options.call(()), "Cancel" }
-                        Button { class: "settings-release-action settings-primary", onclick: move |_| options.set(None), "Done" }
+                        Button { class: "settings-release-action settings-primary", onclick: move |_| { options_before.set(None); options.set(None); }, "Done" }
                     },
                 div { class: "settings-media-options", hidden: options() != Some(MediaKind::Image),
                 div { class: "settings-form-grid",
@@ -356,14 +381,14 @@ pub(crate) fn MediaSettingsPanel(
                 }
                 }
             } else if error().is_some() { Button { class:"kanto-button",onclick:move |_|refresh+=1,"Try again" } }
-            if media_audio::native_supported() || web_audio().0 || web_audio().1 {
+            if web_audio().0 || web_audio().1 {
                 section { class: "settings-release-section", h2 { "Audio devices" }
                     div { class: "settings-card",
-                        if media_audio::native_supported() || web_audio().0 {
+                        if web_audio().0 {
                             DeviceField { label: "Microphone", selected: device_preferences().capture.clone(), devices: inputs(),
                                 on_change: move |value| device_preferences.write().capture = value }
                         }
-                        if media_audio::native_supported() || web_audio().1 {
+                        if web_audio().1 {
                             DeviceField { label: "Speaker", selected: device_preferences().playback.clone(), devices: outputs(),
                                 on_change: move |value| device_preferences.write().playback = value }
                         }
@@ -530,19 +555,7 @@ fn mutate(mut draft: Signal<Option<Draft>>, update: impl FnOnce(&mut Draft)) {
         d.activity.edited();
     }
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests {

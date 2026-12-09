@@ -24,6 +24,23 @@ pub async fn agent_run_execution(
     })
 }
 
+pub(crate) async fn running_request_in(
+    tx: &mut Transaction<'_>,
+    run: &str,
+    chat: i64,
+) -> anyhow::Result<crate::runs::context::AdmittedRunRequest> {
+    let raw: Option<String> = sqlx::query_scalar(
+        "select request_json from agent_runs where id=$1 and chat_id=$2 \
+         and lifecycle_status='running' and cancel_requested_at is null",
+    )
+    .bind(run)
+    .bind(chat)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?;
+    let raw = raw.ok_or_else(|| anyhow::anyhow!("The run has stopped or is unavailable."))?;
+    crate::runs::context::AdmittedRunRequest::decode_stored_snapshot(&raw)
+}
+
 /// Bind a chosen project to a still-queued run exactly once, with authorization
 /// predicates evaluated in the same statement. Callers execute this inside the
 /// project-selection transaction.

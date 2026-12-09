@@ -8,16 +8,12 @@ pub(super) enum Encoding {
     Utf16,
     Utf32,
 }
-impl Encoding {
-    pub fn negotiate(value: Option<&str>) -> Result<Self> {
-        match value.unwrap_or("utf-16") {
-            "utf-8" => Ok(Self::Utf8),
-            "utf-16" => Ok(Self::Utf16),
-            "utf-32" => Ok(Self::Utf32),
-            _ => anyhow::bail!("Server selected an unadvertised position encoding."),
-        }
-    }
-    pub fn position(self, text: &str, offset: u32) -> Result<Value> {
+pub(super) struct Position {
+    line: usize,
+    column: std::ops::Range<usize>,
+}
+impl Position {
+    pub fn at(text: &str, offset: u32) -> Result<Self> {
         let offset = offset as usize;
         ensure!(
             offset <= text.len() && text.is_char_boundary(offset),
@@ -33,37 +29,63 @@ impl Encoding {
             ensure!(offset >= start, "Position is inside a CRLF line ending.");
             line += 1;
         }
-        let column_text = &text[start..offset];
+        Ok(Self {
+            line,
+            column: start..offset,
+        })
+    }
+}
+impl Encoding {
+    pub fn negotiate(value: Option<&str>) -> Result<Self> {
+        match value.unwrap_or("utf-16") {
+            "utf-8" => Ok(Self::Utf8),
+            "utf-16" => Ok(Self::Utf16),
+            "utf-32" => Ok(Self::Utf32),
+            _ => anyhow::bail!("Server selected an unadvertised position encoding."),
+        }
+    }
+    pub fn position(self, text: &str, position: Position) -> Value {
+        let Position { line, column } = position;
+        let column_text = &text[column];
         let character = match self {
             Self::Utf8 => column_text.len(),
             Self::Utf16 => column_text.encode_utf16().count(),
             Self::Utf32 => column_text.chars().count(),
         };
-        Ok(json!({"line":line,"character":character}))
+        json!({"line":line,"character":character})
     }
-    pub fn offset(self, text: &str, position: &Value) -> Result<u32> {
-        let line: usize = position
-            .get("line")
-            .and_then(Value::as_u64)
-            .context("Invalid LSP line.")?
-            .try_into()
-            .context("LSP line overflow.")?;
-        let character: usize = position
-            .get("character")
-            .and_then(Value::as_u64)
-            .context("Invalid LSP character.")?
-            .try_into()
-            .context("LSP character overflow.")?;
-        ensure!(line <= text.len(), "LSP position exceeds buffer.");
+}
+
+pub(super) struct Lines<'a> {
+    text: &'a str,
+    bounds: Vec<(usize, usize)>,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let mut bounds = Vec::new();
         let mut start = 0;
-        for _ in 0..line {
-            start = line_end(text, start)
-                .1
-                .context("LSP line exceeds buffer.")?;
+        loop {
+            let (end, next) = line_end(text, start);
+            bounds.push((start, end));
+            let Some(next) = next else { break };
+            start = next;
         }
-        let content = &text[start..line_end(text, start).0];
-        let byte = match self {
-            Self::Utf8 => {
+        Self { text, bounds }
+    }
+
+    pub fn line(&self, index: usize) -> Option<(usize, &'a str)> {
+        let &(start, end) = self.bounds.get(index)?;
+        Some((start, &self.text[start..end]))
+    }
+
+    pub fn offset(&self, encoding: Encoding, position: &Value) -> Result<u32> {
+        let line = wire_index(position, "line")? as usize;
+        let character = wire_index(position, "character")? as usize;
+        let &(start, end) = self.bounds.get(line).context("LSP line exceeds buffer.")?;
+        let content = &self.text[start..end];
+        let byte = match encoding {
+            Encoding::Utf8 => {
                 let character = character.min(content.len());
                 ensure!(
                     content.is_char_boundary(character),
@@ -71,7 +93,7 @@ impl Encoding {
                 );
                 character
             }
-            Self::Utf16 | Self::Utf32 => {
+            Encoding::Utf16 | Encoding::Utf32 => {
                 let mut units = 0;
                 let mut found = None;
                 for (byte, ch) in content.char_indices() {
@@ -79,8 +101,8 @@ impl Encoding {
                         found = Some(byte);
                         break;
                     }
-                    units += match self {
-                        Self::Utf16 => ch.len_utf16(),
+                    units += match encoding {
+                        Encoding::Utf16 => ch.len_utf16(),
                         _ => 1,
                     };
                 }
@@ -92,9 +114,9 @@ impl Encoding {
         };
         Ok((start + byte) as u32)
     }
-    pub fn range(self, text: &str, range: &Value) -> Result<ByteRange> {
-        let start = self.offset(text, &range["start"])?;
-        let end = self.offset(text, &range["end"])?;
+    pub fn range(&self, encoding: Encoding, range: &Value) -> Result<ByteRange> {
+        let start = self.offset(encoding, &range["start"])?;
+        let end = self.offset(encoding, &range["end"])?;
         ensure!(start <= end, "Reversed LSP range.");
         Ok(ByteRange { start, end })
     }
@@ -137,13 +159,11 @@ pub(crate) fn offset_at(text: &str, line: u32, column: u32) -> Result<u32> {
         .with_context(|| format!("Line {line} is shorter than column {column}."))?;
     Ok((start + byte) as u32)
 }
-/// Returns a zero-based logical line using the same endings as wire positions.
-pub(super) fn line_text(text: &str, line: u32) -> Option<&str> {
-    let mut start = 0;
-    for _ in 0..line {
-        start = line_end(text, start).1?;
-    }
-    Some(&text[start..line_end(text, start).0])
+pub(super) fn wire_index(position: &Value, key: &str) -> Result<u32> {
+    position[key]
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .context("Invalid LSP position.")
 }
 
 // LSP recognizes LF, CRLF and CR line endings. The bytes between CR and
@@ -165,25 +185,29 @@ mod tests {
     #[test]
     fn bare_cr_and_mixed_line_endings_remain_exact() {
         let text = "é\r🙂\r\n字\n";
+        let lines = Lines::new(text);
         for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
             for byte in [0, 2, 3, 7, 9, 12, 13] {
                 assert_eq!(
-                    encoding
-                        .offset(text, &encoding.position(text, byte).unwrap())
+                    lines
+                        .offset(
+                            encoding,
+                            &encoding.position(text, Position::at(text, byte).unwrap())
+                        )
                         .unwrap(),
                     byte
                 );
             }
-            assert!(encoding.position(text, 8).is_err());
+            assert!(Position::at(text, 8).is_err());
             assert_eq!(
-                encoding
-                    .offset(text, &json!({"line":1,"character":2147483647}))
+                lines
+                    .offset(encoding, &json!({"line":1,"character":2147483647}))
                     .unwrap(),
                 7
             );
             assert_eq!(
-                encoding
-                    .offset(text, &json!({"line":3,"character":2147483647}))
+                lines
+                    .offset(encoding, &json!({"line":3,"character":2147483647}))
                     .unwrap(),
                 13
             );
@@ -212,24 +236,28 @@ mod tests {
     #[test]
     fn unicode_and_crlf_roundtrip() {
         let text = "é🙂\r\n字x\n";
+        let lines = Lines::new(text);
         for encoding in [Encoding::Utf8, Encoding::Utf16, Encoding::Utf32] {
             for byte in [0, 2, 6, 8, 11, 12, 13] {
                 assert_eq!(
-                    encoding
-                        .offset(text, &encoding.position(text, byte).unwrap())
+                    lines
+                        .offset(
+                            encoding,
+                            &encoding.position(text, Position::at(text, byte).unwrap())
+                        )
                         .unwrap(),
                     byte
                 );
             }
         }
-        assert!(Encoding::Utf16
-            .offset(text, &json!({"line":0,"character":2}))
+        assert!(lines
+            .offset(Encoding::Utf16, &json!({"line":0,"character":2}))
             .is_err());
-        assert!(Encoding::Utf8
-            .offset(text, &json!({"line":0,"character":1}))
+        assert!(lines
+            .offset(Encoding::Utf8, &json!({"line":0,"character":1}))
             .is_err());
-        assert!(Encoding::Utf16
-            .offset(text, &json!({"line":12,"character":0}))
+        assert!(lines
+            .offset(Encoding::Utf16, &json!({"line":12,"character":0}))
             .is_err());
     }
 }

@@ -37,6 +37,37 @@ pub(crate) async fn capture(
         })
 }
 
+/// Bound finite provider bodies before waiting for bytes, and again while reading.
+pub(in crate::providers) async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    limit: usize,
+    idle_timeout: Option<std::time::Duration>,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        response
+            .content_length()
+            .is_none_or(|length| length <= limit as u64),
+        "Provider response exceeds {limit} bytes"
+    );
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = match idle_timeout {
+            Some(idle) => tokio::time::timeout(idle, response.chunk())
+                .await
+                .map_err(|_| super::ProviderTimeout::TransportIdle)?,
+            None => response.chunk().await,
+        }?;
+        let Some(chunk) = chunk else {
+            return Ok(bytes);
+        };
+        anyhow::ensure!(
+            chunk.len() <= limit - bytes.len(),
+            "Provider response exceeds {limit} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+}
+
 pub(super) fn now() -> anyhow::Result<i64> {
     i64::try_from(crate::storage::unix_timestamp()?)
         .map_err(|_| anyhow::anyhow!("Provider egress clock is unavailable."))

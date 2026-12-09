@@ -86,7 +86,14 @@ async fn staged_cas_uses_same_writer_and_explicit_or_dropped_rollback_preserves_
         revision: 1,
         machine_name: Some("Exact machine".into()),
         preferences: AppPreferences {
-            custom_instructions: " 日本 e\u{301}\r\n\r\n末\n".into(),
+            prompts: {
+                let mut prompts = kanto_contracts::prompts::PromptSettings::default();
+                prompts.set_personal_text(
+                    kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                    " 日本 e\u{301}\r\n\r\n末\n".into(),
+                );
+                prompts
+            },
             ..Default::default()
         },
         ..Default::default()

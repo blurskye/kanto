@@ -10,6 +10,16 @@ use kanto_contracts::conversations::captured_syntax::*;
 use kanto_contracts::projects::language::{ByteRange, SyntaxSupport};
 use ratatui::text::Span;
 
+pub(super) fn captured_metadata(raw: Option<&str>) -> CapturedMetadata {
+    let mut metadata: CapturedMetadata = raw
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    if metadata.captured_evidence.len() > MAX_EVIDENCE {
+        metadata.captured_evidence.clear();
+    }
+    metadata
+}
+
 pub(crate) struct SyntaxTicket {
     pub target: ToolTarget,
     pub request: CapturedSyntaxRequest,
@@ -54,23 +64,19 @@ impl Transcript {
                 || tool.state == ToolState::Succeeded,
             "Requested change (not confirmed)"
         );
-        let raw = block
-            .snapshot
-            .as_ref()
-            .and_then(|e| e.message.tool_presentation_json.as_deref())
-            .ok_or_else(|| anyhow::anyhow!("Plain text (highlighting unavailable)"))?;
-        let metadata: CapturedMetadata = serde_json::from_str(raw)?;
         let (file, side) = evidence_selection(source)?;
         let text = self.tool_source(target, source)?;
-        let evidence = metadata
+        let evidence = block
+            .captured
             .captured_evidence
-            .into_iter()
+            .iter()
             .find(|e| {
                 e.chat_id == target.chat_id
                     && Some(e.message_id) == target.message_id
                     && e.file == file
                     && e.side == side
             })
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("Plain text (highlighting unavailable)"))?;
         anyhow::ensure!(
             text.len() == evidence.source_bytes as usize
@@ -145,7 +151,7 @@ impl Transcript {
         let raw = self.tool_source(target, source)?;
         let b = self.block(target.block).unwrap();
         let evidence = evidence_selection(source).ok();
-        let mut highlights = b
+        let highlights = b
             .syntax
             .iter()
             .filter(|view| {
@@ -154,52 +160,31 @@ impl Transcript {
                         view.request.evidence.file == file && view.request.evidence.side == side
                     })
             })
-            .flat_map(|view| view.highlights.iter())
-            .collect::<Vec<_>>();
-        highlights.sort_by_key(|s| s.range.start);
+            .flat_map(|view| view.highlights.iter());
+        let parts =
+            kanto_frontend_shared::presentation::syntax::captured_parts(raw, 0, highlights, []);
         let mut start = 0usize;
-        let mut first_highlight = 0;
+        let mut parts = parts.into_iter().peekable();
         let mut lines = Vec::new();
         for (line, text) in raw.split('\n').enumerate() {
             let end = start + text.len();
-            while first_highlight < highlights.len()
-                && highlights[first_highlight].range.end as usize <= start
-            {
-                first_highlight += 1;
-            }
-            // Highlights are sorted by start; only those touching this line matter.
-            let touching: Vec<_> = highlights[first_highlight..]
-                .iter()
-                .take_while(|s| (s.range.start as usize) < end)
-                .collect();
-            let mut cuts = vec![start, end];
-            for highlight in &touching {
-                let from = (highlight.range.start as usize).max(start);
-                let to = (highlight.range.end as usize).min(end);
-                if from < to && raw.is_char_boundary(from) && raw.is_char_boundary(to) {
-                    cuts.extend([from, to]);
-                }
-            }
-            cuts.sort_unstable();
-            cuts.dedup();
             let mut spans = Vec::new();
-            for pair in cuts.windows(2) {
-                let (from, to) = (pair[0], pair[1]);
-                // Match the graphical painter: narrower captures win, then name.
-                let capture = touching
-                    .iter()
-                    .filter(|s| s.range.start as usize <= from && s.range.end as usize >= to)
-                    .min_by(|a, b| {
-                        (a.range.end - a.range.start, &a.capture)
-                            .cmp(&(b.range.end - b.range.start, &b.capture))
-                    });
-                spans.push(Span::styled(
-                    display_text(&raw[from..to]),
-                    style(
-                        capture.map_or(TEXT, |s| capture_color(&s.capture)),
-                        self.no_color,
-                    ),
-                ));
+            while let Some((range, capture)) = parts.peek() {
+                if range.start >= end {
+                    break;
+                }
+                let from = range.start.max(start);
+                let to = range.end.min(end);
+                if from < to {
+                    spans.push(Span::styled(
+                        display_text(&raw[from..to]),
+                        style(capture.map_or(TEXT, capture_color), self.no_color),
+                    ));
+                }
+                if range.end > end {
+                    break;
+                }
+                parts.next();
             }
             if spans.is_empty() {
                 spans.push(Span::styled("", style(TEXT, self.no_color)));

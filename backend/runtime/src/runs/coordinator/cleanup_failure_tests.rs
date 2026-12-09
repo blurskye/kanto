@@ -2,18 +2,27 @@
 //! leave the run nonterminal so recovery retries it, then close the call once.
 use super::http_fixture::{request as http_request, tool as tool_stream};
 use super::*;
+use crate::conversations::StoredMessage;
 use crate::runs::{admission::original_authority::tests as original, lifecycle, service};
 use crate::storage::db::queries::{conversations, conversations::tool_receipt_fault, runs as repo};
 use futures_util::FutureExt;
-use kanto_contracts::conversations::sessions::StoredMessage;
 use kanto_contracts::providers::usage::reporting::{AttemptView, Granularity, UsageQuery};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
 
 const WAIT: Duration = Duration::from_secs(10);
+// Fresh schema and password hashing compete with parallel builder fixtures.
+// Keep the protocol waits short; give setup a separate budget.
+const SETUP_WAIT: Duration = Duration::from_secs(60);
+// The scenario includes account/project admission, two peer requests, and
+// several serial owner retirements. Keep the shorter individual waits; the
+// outer watchdog is only for hangs between those checkpoints.
+const SCENARIO_WAIT: Duration = Duration::from_secs(90);
+const CLEANUP_ROOT_RUN: &str = "cleanup-root-native-error";
 const ACCOUNT: &str = "cleanup-script-account";
 const READ_CALL: &str = "cleanup-read";
 const WRITE_CALL: &str = "cleanup-write";
@@ -71,7 +80,8 @@ impl NativeFixture {
         let mut pinned = crate::configuration::service::load(&store.database, caller.principal())
             .await
             .unwrap();
-        pinned.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        pinned.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         crate::configuration::service::save_verified(&resources, &caller, pinned)
             .await
             .unwrap();
@@ -346,11 +356,12 @@ async fn reservations(database: &Database) -> Vec<(AttemptView, (i64, String))> 
         cursor: None,
         page_size: 10,
     };
-    let rows = crate::storage::db::queries::providers::usage_reporting::report_rows(
+    let (rows, truncated) = crate::storage::db::queries::providers::usage_reporting::report_rows(
         database, "owner", &query,
     )
     .await
     .unwrap();
+    assert!(!truncated);
     let mut retained = Vec::new();
     for row in rows {
         let reservation =
@@ -416,8 +427,8 @@ fn assert_received_evidence(log: &[AgentEvent], transcript: &[StoredMessage]) {
             .collect::<Vec<_>>();
         assert_eq!(
             deltas.len(),
-            2,
-            "Arguments must have traversed real streamed frames."
+            1,
+            "A secret-bearing run only publishes complete, redacted arguments."
         );
         assert_eq!(deltas.concat().as_bytes(), arguments.to_string().as_bytes());
         let starts = log
@@ -475,7 +486,11 @@ fn assert_received_evidence(log: &[AgentEvent], transcript: &[StoredMessage]) {
 }
 
 #[cfg(unix)]
-async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut ScriptedProvider) {
+async fn spawned_root_failure_scenario(
+    f: &NativeFixture,
+    provider: &mut ScriptedProvider,
+    stage: &Cell<&'static str>,
+) {
     let database = &f.resources.store.database;
     // Compose the scripted account BEFORE preparation; never rewrite an
     // accepted credential/catalog/model or shortcut the native provider path.
@@ -509,7 +524,7 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
         .await
         .unwrap();
     assert!(
-        !memory.settings.mode.enabled(),
+        !memory.settings.layers.agent,
         "The fixture must not opt in to memory."
     );
 
@@ -536,7 +551,7 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
     let accepted = crate::configuration::chat_budget::queue_saved_chat_fixture(
         &context,
         intent,
-        "cleanup-root-native-error",
+        CLEANUP_ROOT_RUN,
     )
     .await
     .unwrap();
@@ -576,7 +591,9 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
 
     // This is the production entrypoint that spawns and owns the root, not
     // direct run(), synthetic running state, helper cleanup or MCP issuance.
+    stage.set("starting the original run");
     ensure_run_started(&context, run).await.unwrap();
+    stage.set("waiting for the second provider request");
     let request = tokio::time::timeout(WAIT, provider.write_request.take().unwrap())
         .await
         .unwrap()
@@ -605,12 +622,15 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
         .unwrap()
         .contains(run));
     assert!(!output.exists());
+    stage.set("installing the tool receipt fault");
     tool_receipt_fault::install(database, accepted.chat_id)
         .await
         .unwrap();
     provider.release_write.notify_one();
+    stage.set("waiting for the original failed execution to retire");
     wait_retired(f, run).await;
 
+    stage.set("checking the retained tool evidence");
     // Physical writes and canonical start evidence survive a refused result.
     assert_eq!(std::fs::read(&output).unwrap(), WRITTEN.as_bytes());
     assert_eq!(std::fs::read(&input).unwrap(), INPUT.as_bytes());
@@ -674,11 +694,11 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
         "No terminal/Done may hide the pending tool evidence."
     );
     assert_eq!(
-        repo::latest_active_agent_run(database, accepted.chat_id)
+        crate::runs::service::latest_active(database, accepted.chat_id)
             .await
             .unwrap()
             .unwrap()
-            .0,
+            .run_id,
         *run
     );
     let pending_events = repo::agent_events_after(database, run, 0).await.unwrap();
@@ -686,6 +706,7 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
 
     // Legitimate recovery after ORIGINAL physical/task retirement must attempt
     // the same evidence write, fail honestly and leave the entire prefix intact.
+    stage.set("retrying cleanup with the fault active");
     let error = ensure_run_started(&context, run).await.expect_err(
         "Active tool receipt fault must reject recovery, not manufacture terminal success.",
     );
@@ -711,6 +732,7 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
 
     // Clear ONLY the fault. Do not requeue, replace context, reauthenticate,
     // reserve/refund, cancel or claim a fresh fake execution owner in the test.
+    stage.set("settling after clearing the fault");
     tool_receipt_fault::clear(database).await.unwrap();
     ensure_run_started(&context, run).await.unwrap();
     wait_retired(f, run).await;
@@ -779,6 +801,7 @@ async fn spawned_root_failure_scenario(f: &NativeFixture, provider: &mut Scripte
 
     // Terminal recovery is idempotent: the closed call is not closed again and
     // its historical starts/arguments are never rewritten.
+    stage.set("checking idempotent terminal recovery");
     ensure_run_started(&context, run).await.unwrap();
     wait_retired(f, run).await;
     assert_eq!(
@@ -843,7 +866,7 @@ async fn spawned_native_root_error_keeps_failed_tool_cleanup_retryable_until_ori
     };
     std::fs::create_dir(&root.path).unwrap();
     // Setup owns no background peers/tasks; bound it like the scenario waits.
-    let f = tokio::time::timeout(WAIT, Box::pin(NativeFixture::at(&root.path)))
+    let f = tokio::time::timeout(SETUP_WAIT, Box::pin(NativeFixture::at(&root.path)))
         .await
         .unwrap();
     root.remove_on_drop = false;
@@ -852,12 +875,22 @@ async fn spawned_native_root_error_keeps_failed_tool_cleanup_retryable_until_ori
         .unwrap();
     // Assertion failure must still release the held peer response and join
     // all original owners before fixture disposal.
+    let stage = Cell::new("preparing and admitting the run");
     let result = AssertUnwindSafe(tokio::time::timeout(
-        WAIT,
-        Box::pin(spawned_root_failure_scenario(&f, &mut provider)),
+        SCENARIO_WAIT,
+        Box::pin(spawned_root_failure_scenario(&f, &mut provider, &stage)),
     ))
     .catch_unwind()
     .await;
+    let calls = provider.calls.load(Ordering::SeqCst);
+    let owned_work = f.resources.handles.lifecycle.outstanding();
+    let registered = f
+        .resources
+        .handles
+        .running_runs
+        .lock()
+        .unwrap()
+        .contains(CLEANUP_ROOT_RUN);
     provider.release_write.notify_one();
     let peer = provider.close().await;
     let shutdown = tokio::time::timeout(
@@ -872,7 +905,12 @@ async fn spawned_native_root_error_keeps_failed_tool_cleanup_retryable_until_ori
         "Original execution, provider and physical effect owners must join cleanly, including after assertion failure.");
     match result {
         Err(panic) => std::panic::resume_unwind(panic),
-        Ok(result) => result.expect("Native cleanup scenario exceeded its ten-second bound."),
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => panic!(
+            "Native cleanup exceeded {SCENARIO_WAIT:?} for {CLEANUP_ROOT_RUN} while {}; \
+             provider calls={calls}, outstanding work={owned_work}, registered={registered}",
+            stage.get(),
+        ),
     }
 }
 
@@ -985,7 +1023,7 @@ async fn a_refused_native_result_event_leaves_no_result_row_for_recovery_to_doub
         remove_on_drop: true,
     };
     std::fs::create_dir(&root.path).unwrap();
-    let f = tokio::time::timeout(WAIT, NativeFixture::at(&root.path))
+    let f = tokio::time::timeout(SETUP_WAIT, NativeFixture::at(&root.path))
         .await
         .unwrap();
     root.remove_on_drop = false;

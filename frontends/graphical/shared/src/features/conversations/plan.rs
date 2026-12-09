@@ -1,11 +1,11 @@
 //! Plan documents in the transcript: classification and rendering.
 use crate::components::shared::copy_button::CopyButton;
-use crate::features::conversations::state::ChatMessage;
-use crate::features::conversations::state::MessageRole;
+use crate::features::conversations::state::{ChatMessage, MessageRole, ToolStatus};
 use crate::features::conversations::transcript::Markdown;
 use crate::models::AppState;
 use crate::primitives::controls::{Button, Div, Header, Section};
 use dioxus::prelude::*;
+use kanto_client::conversations::ConversationConnection;
 use std::collections::HashSet;
 
 #[component]
@@ -78,18 +78,26 @@ pub(crate) fn IconExecutePlan() -> Element {
         }
     }
 }
+// Successful proposals count even when the page only carries their tool metadata.
+fn is_plan(message: &ChatMessage) -> bool {
+    message.role == MessageRole::Tool
+        && message
+            .tool
+            .as_ref()
+            .is_some_and(|tool| tool.name == "propose_plan" && tool.status == ToolStatus::Succeeded)
+}
+
 pub(crate) fn plan_tool_content(message: &ChatMessage) -> Option<String> {
-    if message.role != MessageRole::Tool {
+    if !is_plan(message) {
         return None;
     }
     let tool = message.tool.as_ref()?;
-    if tool.name != "propose_plan"
-        || tool.status != crate::features::conversations::state::ToolStatus::Succeeded
-    {
-        return None;
-    }
+    plan_content(tool.presentation_json.as_deref(), &tool.arguments_json)
+}
+
+fn plan_content(presentation: Option<&str>, arguments: &str) -> Option<String> {
     let nonempty = |value: &str| (!value.trim().is_empty()).then(|| value.to_owned());
-    if let Some(raw) = tool.presentation_json.as_deref() {
+    if let Some(raw) = presentation {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Some(plan) = value
                 .get("after")
@@ -108,7 +116,7 @@ pub(crate) fn plan_tool_content(message: &ChatMessage) -> Option<String> {
             }
         }
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&tool.arguments_json) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(arguments) {
         if let Some(plan) = value
             .get("plan")
             .and_then(|v| v.as_str())
@@ -119,6 +127,39 @@ pub(crate) fn plan_tool_content(message: &ChatMessage) -> Option<String> {
     }
     None
 }
+#[component]
+pub(super) fn DeferredPlan(
+    app: Signal<AppState>,
+    message_id: usize,
+    history_epoch: u64,
+    actionable: bool,
+    fallback: Element,
+) -> Element {
+    let plan = use_resource(move || {
+        let source = crate::features::run_view::capture(app);
+        async move {
+            let raw = source
+                .endpoint()
+                .ok()?
+                .tool_presentation(source.chat_id, message_id as i64)
+                .await
+                .ok()??;
+            if !source.current() || app.peek().chat.history.epoch != history_epoch {
+                return None;
+            }
+            plan_content(Some(&raw), "")
+        }
+    });
+    let plan = plan.read().as_ref().and_then(|plan| plan.clone());
+    rsx! {
+        if let Some(plan) = plan {
+            PlanDocument { app, content: plan.clone(), copy_content: plan, drafting: false, actionable }
+        } else {
+            {fallback}
+        }
+    }
+}
+
 pub(crate) fn classify_plan_documents(messages: &[ChatMessage]) -> (HashSet<usize>, Option<usize>) {
     let mut documents = HashSet::new();
     let mut awaiting_approval = None;
@@ -130,7 +171,7 @@ pub(crate) fn classify_plan_documents(messages: &[ChatMessage]) -> (HashSet<usiz
                 documents.insert(id);
             }
         }
-        if plan_tool_content(message).is_some() {
+        if is_plan(message) {
             if let Some(id) = awaiting_approval.take() {
                 documents.insert(id);
             }

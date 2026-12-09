@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::providers::payg::{finite_number, Budget, Snapshot, SpendPeriod};
 
+pub(super) const MONTHLY_QUOTA: &str = "monthly-spend-usd";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct AccountRef {
     pub id: String,
@@ -37,6 +39,7 @@ pub(super) fn parse_single_account(raw: &Value) -> anyhow::Result<AccountRef> {
         .and_then(|name| name.strip_prefix("accounts/"))
         .filter(|id| {
             !id.is_empty()
+                && !matches!(*id, "." | "..")
                 && id
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
@@ -44,9 +47,13 @@ pub(super) fn parse_single_account(raw: &Value) -> anyhow::Result<AccountRef> {
         .ok_or_else(|| anyhow::anyhow!("Fireworks account has an invalid resource name"))?;
     let label = ["displayName", "email"]
         .into_iter()
-        .find_map(|key| account.get(key).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+        .find_map(|key| {
+            account
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .map(str::to_owned);
     Ok(AccountRef {
         id: name.to_owned(),
@@ -54,21 +61,12 @@ pub(super) fn parse_single_account(raw: &Value) -> anyhow::Result<AccountRef> {
     })
 }
 
-pub(super) fn parse_quotas(raw: &Value) -> anyhow::Result<Snapshot> {
-    let quotas = raw
-        .get("quotas")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("Fireworks quota response has no quotas array"))?;
-    let quota = quotas
-        .iter()
-        .find(|quota| {
-            quota
-                .get("name")
-                .and_then(Value::as_str)
-                .and_then(|name| name.rsplit('/').next())
-                == Some("monthly-spend-usd")
-        })
-        .ok_or_else(|| anyhow::anyhow!("Fireworks response has no monthly spend quota"))?;
+pub(super) fn parse_monthly_quota(quota: &Value, account_id: &str) -> anyhow::Result<Snapshot> {
+    let name = format!("accounts/{account_id}/quotas/{MONTHLY_QUOTA}");
+    anyhow::ensure!(
+        quota.get("name").and_then(Value::as_str) == Some(name.as_str()),
+        "Fireworks response did not identify the requested monthly spend quota"
+    );
     let limit = quota
         .get("value")
         .and_then(finite_number)
@@ -83,7 +81,7 @@ pub(super) fn parse_quotas(raw: &Value) -> anyhow::Result<Snapshot> {
         balances: Vec::new(),
         spend: Vec::new(),
         budgets: vec![Budget {
-            id: "monthly-spend-usd".to_owned(),
+            id: MONTHLY_QUOTA.to_owned(),
             label: "Monthly spend limit".to_owned(),
             currency: "USD".to_owned(),
             limit,
@@ -115,13 +113,10 @@ mod tests {
         assert_eq!(account.id, "acme-team");
         assert_eq!(account.label.as_deref(), Some("Acme Team"));
 
-        let snapshot = parse_quotas(&json!({
-            "quotas": [
-                {"name":"accounts/acme-team/quotas/account-rpm", "value":"6000", "usage":12},
-                {"name":"accounts/acme-team/quotas/monthly-spend-usd", "value":"200", "maxValue":"500", "usage":72.25},
-                {"name":"accounts/acme-team/quotas/h100-us-iowa-1", "value":"8", "usage":2}
-            ]
-        }))
+        let snapshot = parse_monthly_quota(
+            &json!({"name":"accounts/acme-team/quotas/monthly-spend-usd", "value":"200", "maxValue":"500", "usage":72.25}),
+            &account.id,
+        )
         .unwrap();
         assert!(snapshot.balances.is_empty());
         assert!(snapshot.spend.is_empty());
@@ -145,9 +140,10 @@ mod tests {
             "nextPageToken": "more"
         }))
         .is_err());
-        assert!(parse_quotas(&json!({
-            "quotas": [{"name":"accounts/a/quotas/account-rpm", "value":"6000", "usage":1}]
-        }))
+        assert!(parse_monthly_quota(
+            &json!({"name":"accounts/a/quotas/account-rpm", "value":"6000", "usage":1}),
+            "a",
+        )
         .is_err());
     }
 }

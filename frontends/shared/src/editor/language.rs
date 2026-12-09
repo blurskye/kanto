@@ -1,5 +1,4 @@
-//! Backend language ids and incremental document edits shared by every client,
-//! so one project file reaches the language services with the same id everywhere.
+//! Editor grammar IDs and incremental document edits shared by every client.
 use kanto_contracts::projects::language::{ByteRange, TextEdit};
 
 pub use kanto_contracts::projects::language::language_id;
@@ -67,9 +66,20 @@ mod tests {
             ("src/数据.rs", "rust"),
             ("ünïcödé.jsx", "javascript"),
             ("notes.txt", "plaintext"),
+            ("rs", "plaintext"),
             ("Makefile", "plaintext"),
+            ("ts", "plaintext"),
         ] {
             assert_eq!(language_id(path), expected, "{path}");
+        }
+        for (path, expected) in [
+            ("view.jsx", "javascriptreact"),
+            ("view.tsx", "typescriptreact"),
+        ] {
+            assert_eq!(
+                kanto_contracts::projects::language::lsp_language(language_id(path), path),
+                expected
+            );
         }
     }
 }

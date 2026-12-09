@@ -4,7 +4,8 @@ use crate::providers::accounts::{ConnectionAttempt, ProviderAccount};
 #[tokio::test]
 async fn account_and_oauth_requests_recheck_original_session_after_transport_wait() {
     for oauth in [false, true] {
-        let (resources, caller, token) = super::super::late_authorization_tests::fixture().await;
+        let (_root, resources, caller, token) =
+            super::super::late_authorization_tests::fixture().await;
         let database = &resources.store.database;
         let adapter = crate::providers::adapters::find_adapter("custom", "").unwrap();
         queries::reserve_account(
@@ -39,6 +40,7 @@ async fn account_and_oauth_requests_recheck_original_session_after_transport_wai
                 error: None,
             },
             super::super::now(),
+            &caller,
         )
         .await
         .unwrap();
@@ -46,8 +48,10 @@ async fn account_and_oauth_requests_recheck_original_session_after_transport_wai
             Arc::new(OAuthDispatch {
                 database: database.clone(),
                 principal: "owner".into(),
-                provider: "custom".into(),
-                attempt: "attempt".into(),
+                attempt: queries::connection_attempt(database, "attempt")
+                    .await
+                    .unwrap()
+                    .unwrap(),
                 caller: caller.clone(),
             })
         } else {
@@ -95,10 +99,8 @@ async fn account_and_oauth_requests_recheck_original_session_after_transport_wai
             .shutdown(std::time::Duration::from_secs(1))
             .await
             .clean());
-        let root = resources.data_dir.clone();
         drop(caller);
         drop(capture);
         drop(resources);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

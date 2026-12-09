@@ -1,6 +1,7 @@
 //! Mounted production owner/observation/dispatch with controlled transport I/O.
 use super::*;
 use crate::primitives::controls::Div;
+use kanto_contracts::events::{AppEvent, ChangeDomain};
 use tokio::sync::oneshot;
 
 type Completion = oneshot::Sender<Result<ChatGoal, ClientError>>;
@@ -48,6 +49,7 @@ struct Control {
     show: Option<Signal<bool>>,
     child: Option<ScopeId>,
     services: Option<Services<Controlled>>,
+    live: Option<crate::features::attention::Live>,
 }
 fn root(control: Rc<RefCell<Control>>) -> Element {
     let retained = control.borrow().initial.is_some();
@@ -69,12 +71,20 @@ fn root(control: Rc<RefCell<Control>>) -> Element {
         },
     );
     use_context_provider(|| services.clone());
+    // Wire the real Sidebar event handler to the reader's controlled transport.
+    use_context_provider(|| Services::<Endpoint> {
+        session: Rc::new(RefCell::new(Err(ClientError::Forbidden))),
+        owner: services.owner,
+        refresh: services.refresh,
+    });
+    let live = crate::features::attention::provide(app);
     use_context_provider(|| app);
     use_hook(|| {
         let mut c = control.borrow_mut();
         c.app = Some(app);
         c.show = Some(show);
         c.services = Some(services);
+        c.live = Some(live);
     });
     rsx! {
         if retained { crate::features::chat_sessions::MessageEditors { app, class: "goal-owner-fixture", placeholder: "Message" } }
@@ -283,7 +293,7 @@ fn goal_creation_with_pending_uploads_keeps_custody_without_dispatching() {
     assert_eq!(f.app.peek().chat.attachment_uploads, 1);
     assert_eq!(f.app.peek().chat.input, "/goal Submitted 雪");
     assert!(f.app.peek().chat.goal_pending.is_none());
-    assert!(f.app.peek().chat.goal_status.as_ref().unwrap().1.is_err());
+    assert_eq!(f.app.peek().ui.notice.text(), Some(WAIT_UPLOADS));
 }
 
 #[test]
@@ -300,10 +310,7 @@ fn goal_creation_without_a_verified_retained_owner_never_dispatches() {
     f.apply(GoalCommand::Set("unsent".into()));
     assert_eq!(f.endpoint.count(), 1);
     assert_eq!(f.app.peek().chat.input, "/goal unsent");
-    assert_eq!(
-        f.app.peek().ui.shortcut_status.as_deref(),
-        Some(SAVE_FAILURE)
-    );
+    assert_eq!(f.app.peek().ui.notice.text(), Some(SAVE_FAILURE));
 }
 
 #[test]
@@ -398,21 +405,49 @@ fn read_remount_does_not_settle_or_cancel_command_and_old_read_cannot_replace_ac
         "overlap must not dispatch another command"
     );
     assert_eq!(f.app.peek().chat.input, "/goal overlapping draft");
+
+    // A competing revision is pushed after the local save commits, but before
+    // its reply arrives. Process that push while the local command is pending.
+    let (live, refresh) = {
+        let control = f.control.borrow();
+        (
+            control.live.unwrap(),
+            control.services.as_ref().unwrap().refresh,
+        )
+    };
+    let before = *refresh.peek();
+    live.changed(AppEvent::DataChanged {
+        domain: ChangeDomain::Sidebar,
+    });
+    assert_eq!(*refresh.peek(), before + 1);
+    f.pump();
+    assert!(f.app.peek().chat.goal_pending.is_some());
+    assert_eq!(f.endpoint.count(), 2, "the push must wait for settlement");
+
     f.endpoint.finish(1, Ok(goal(7, 2, "saved")));
     f.pump();
     assert!(f.app.peek().chat.goal_pending.is_none());
     assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 2);
+    assert_eq!(f.endpoint.count(), 3, "settlement must refresh the goal");
+    assert_eq!(f.endpoint.0.borrow()[2].0, "read 7");
+    let newer = goal(7, 3, "competing");
+    f.endpoint.finish(2, Ok(newer.clone()));
+    f.pump();
+    assert_eq!(f.app.peek().chat.goal.as_ref(), Some(&newer));
 
     // Start another observation, then complete its newer command first.
     f.show(false);
     f.show(true);
     f.apply(GoalCommand::Set("newest".into()));
-    f.endpoint.finish(3, Ok(goal(7, 3, "newest")));
+    f.endpoint.finish(4, Ok(goal(7, 4, "newest")));
     f.pump();
-    f.endpoint.finish(2, Err(ClientError::Unauthorized));
+    // The saved goal then sends its `/plan` follow-up, which this fixture has
+    // no access store for. Only the stale read below is under test.
+    f.app.write().ui.notice.dismiss();
+    f.endpoint.finish(3, Err(ClientError::Unauthorized));
     f.pump();
-    assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 3);
-    assert!(f.app.peek().chat.goal_status.is_none());
+    assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 4);
+    assert_eq!(f.app.peek().ui.notice.text(), None);
 }
 #[test]
 fn rejected_commands_keep_the_composer_draft_through_remounts() {
@@ -436,10 +471,7 @@ fn rejected_commands_keep_the_composer_draft_through_remounts() {
         assert_eq!(f.app.peek().chat.input, "/goal Keep this draft");
         assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 1);
         assert!(f.app.peek().chat.goal_pending.is_none());
-        assert_eq!(
-            f.app.peek().chat.goal_status.as_ref().unwrap().1,
-            Err(SAVE_FAILURE.into())
-        );
+        assert_eq!(f.app.peek().ui.notice.text(), Some(SAVE_FAILURE));
     }
 }
 
@@ -453,7 +485,7 @@ fn failed_observation_keeps_the_goal_without_feedback() {
     f.endpoint.finish(1, Err(ClientError::Offline));
     f.pump();
     assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 1);
-    assert!(f.app.peek().chat.goal_status.is_none());
+    assert_eq!(f.app.peek().ui.notice.text(), None);
 }
 
 #[test]
@@ -546,7 +578,7 @@ fn chat_project_aba_and_stale_command_errors_refresh_without_wrong_view_publicat
             "stale result never publishes"
         );
         assert!(f.app.peek().chat.goal_pending.is_none());
-        assert!(f.app.peek().chat.goal_status.is_none());
+        assert_eq!(f.app.peek().ui.notice.text(), None);
         assert_eq!(
             f.endpoint.count(),
             4,
@@ -571,10 +603,7 @@ fn failed_commands_retain_accepted_goal_and_failed_creation_does_not_project_cha
             .finish(f.endpoint.count() - 1, Err(error.clone()));
         f.pump();
         assert_eq!(f.app.peek().chat.goal.as_ref().unwrap().revision, 1);
-        assert_eq!(
-            f.app.peek().chat.goal_status.as_ref().unwrap().1,
-            Err(SAVE_FAILURE.into())
-        );
+        assert_eq!(f.app.peek().ui.notice.text(), Some(SAVE_FAILURE));
         assert!(f.app.peek().chat.goal_pending.is_none());
     }
     f.app.with_mut(|s| {
@@ -679,7 +708,6 @@ fn idle_goal_fixture() -> Element {
         GoalStrip {
             phase: GoalPhase::Idle,
             value: Some("type hello 10 times".to_owned()),
-            status: None,
             elapsed: 0,
             on_clear: |_| {},
         }
@@ -690,7 +718,6 @@ fn active_goal_fixture() -> Element {
         GoalStrip {
             phase: GoalPhase::Pursuing,
             value: Some("type hello 10 times".to_owned()),
-            status: Some(SAVE_FAILURE.to_owned()),
             elapsed: 14,
             on_clear: |_| {},
         }
@@ -716,7 +743,7 @@ fn goal_renders_as_a_compact_strip_above_the_composer() {
         !active.contains("Goal applies to subsequent runs."),
         "{active}"
     );
-    assert_eq!(active.matches("save the goal. Try again.").count(), 1);
+    assert!(!active.contains("role=\"alert\""), "{active}");
 }
 #[test]
 fn strip_clear_keeps_an_unrelated_composer_draft() {
@@ -751,10 +778,7 @@ fn root_disposal_drops_continuation_but_transient_child_disposal_does_not() {
     f.show(false);
     f.endpoint.finish(1, Err(ClientError::Forbidden));
     f.pump();
-    assert_eq!(
-        f.app.peek().chat.goal_status.as_ref().unwrap().1,
-        Err(SAVE_FAILURE.into())
-    );
+    assert_eq!(f.app.peek().ui.notice.text(), Some(SAVE_FAILURE));
     f.show(true);
     f.endpoint.finish(2, Ok(goal(7, 1, "accepted")));
     f.pump();

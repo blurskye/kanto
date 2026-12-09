@@ -2,6 +2,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_PAGE_ENTRIES: u16 = 128;
+/// Even with 255-byte names that double when JSON-escaped, the response fits 4 MiB.
+pub const BULK_PAGE_ENTRIES: u16 = 7500;
 pub const MAX_SCAN_ENTRIES: usize = 8192;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,15 +15,8 @@ pub struct DirectoryTarget {
 }
 impl DirectoryTarget {
     pub fn valid(&self) -> bool {
-        !self.project_directory_id.is_empty()
-            && self.project_directory_id.len() <= 256
-            && !self.project_directory_id.chars().any(char::is_control)
-            && (self.path.is_empty()
-                || crate::projects::editor::FileTarget {
-                    project_directory_id: self.project_directory_id.clone(),
-                    path: self.path.clone(),
-                }
-                .valid())
+        valid_project_directory_id(&self.project_directory_id)
+            && (self.path.is_empty() || valid_relative_path(&self.path))
     }
     pub fn child(&self, name: &str) -> Option<String> {
         if !valid_name(name) {
@@ -35,6 +30,14 @@ impl DirectoryTarget {
         (path.len() <= 4096).then_some(path)
     }
 }
+pub(super) fn valid_project_directory_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
+pub(super) fn valid_relative_path(path: &str) -> bool {
+    path.len() <= 4096 && path.split('/').all(valid_name)
+}
+
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
@@ -71,7 +74,7 @@ pub struct ListDirectory {
 impl ListDirectory {
     pub fn valid(&self) -> bool {
         self.target.valid()
-            && (1..=MAX_PAGE_ENTRIES).contains(&self.limit)
+            && ((1..=MAX_PAGE_ENTRIES).contains(&self.limit) || self.limit == BULK_PAGE_ENTRIES)
             && self.cursor.as_ref().is_none_or(|c| {
                 c.target == self.target && c.revision.valid() && valid_name(&c.after)
             })
@@ -113,6 +116,8 @@ pub struct DirectoryPage {
     rename_all = "snake_case",
     deny_unknown_fields
 )]
+// Nearly every listing is a page, so a box would add an allocation to almost every one.
+#[allow(clippy::large_enum_variant)]
 pub enum DirectoryListing {
     Page(DirectoryPage),
     StaleCursor,

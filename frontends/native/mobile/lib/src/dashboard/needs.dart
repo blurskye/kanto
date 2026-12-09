@@ -4,10 +4,10 @@
 // The same rules and words as the web's `features/attention/needs.rs` and
 // `features/workspace/dashboard/today.rs`.
 import '../rust/api.dart' as api;
-import 'timeline.dart' show runActive;
+import 'timeline.dart' show localDay, localTime, runActive;
 
 /// Bands in list order. Inside a band the row that has waited longest is on top.
-enum Band { waiting, broken, results, changes, upkeep }
+enum Band { waiting, broken, changes, upkeep }
 
 /// Who a row is about: a bot (its face), a group chat (its bots' faces), an
 /// agent run (its name is in the row, so nothing is drawn), or an icon.
@@ -34,8 +34,19 @@ class GroupActor extends Actor {
   int get hashCode => ids.join('\n').hashCode;
 }
 
-class AgentActor extends Actor {
-  const AgentActor();
+/// An agent asks: the kind's mark, never a face (agents are names only).
+class AskActor extends Actor {
+  const AskActor();
+}
+
+/// An agent wants to run something.
+class ApprovalActor extends Actor {
+  const ApprovalActor();
+}
+
+/// An agent hands the browser over.
+class BrowserActor extends Actor {
+  const BrowserActor();
 }
 
 class ErrorActor extends Actor {
@@ -44,6 +55,11 @@ class ErrorActor extends Actor {
 
 class KeyActor extends Actor {
   const KeyActor();
+}
+
+/// A schedule of your own, with no bot behind it.
+class CalendarActor extends Actor {
+  const CalendarActor();
 }
 
 /// A provider's mark, as the adapter ships it.
@@ -59,18 +75,44 @@ sealed class Act {
 
 /// Allow or Deny one bot request.
 class BotAskAct extends Act {
-  const BotAskAct(this.askId, this.bot, this.action, this.command);
+  const BotAskAct(
+    this.askId,
+    this.bot,
+    this.action,
+    this.command,
+    this.scope, {
+    this.commandTruncated = false,
+  });
   final String askId;
   final String bot;
   final String action;
   final String? command;
+  final String scope;
+
+  final bool commandTruncated;
+
+  bool get isProjectFile =>
+      scope.startsWith('project:') && action == 'change project files';
+
+  bool get needsPreview => !(scope == 'messages' && action == 'post a message');
+
+  bool get canAllow =>
+      !commandTruncated &&
+      (!needsPreview || (command?.trim().isNotEmpty ?? false));
+  bool get hasRedactions => command?.contains('[secret ') ?? false;
 }
 
 /// A question with one pick: an option each, and Other… when typing is allowed.
 class ChoiceAct extends Act {
-  const ChoiceAct(this.questionId, this.options, {required this.other});
+  const ChoiceAct(
+    this.questionId,
+    this.options,
+    this.optionDescriptions, {
+    required this.other,
+  });
   final String questionId;
   final List<String> options;
+  final List<String> optionDescriptions;
   final bool other;
 }
 
@@ -90,22 +132,36 @@ class ConnectorAct extends Act {
 }
 
 class BlockedAct extends Act {
-  const BlockedAct(this.scheduleId);
+  const BlockedAct(this.scheduleId, this.revision);
   final String scheduleId;
+  final int revision;
 }
 
-class ResultAct extends Act {
-  const ResultAct(this.eventId);
-  final String eventId;
+/// Run or skip an occurrence of a schedule set to ask each time.
+class ConfirmAct extends Act {
+  const ConfirmAct(this.scheduleId, this.revision, this.occurrenceId);
+  final String scheduleId;
+  final int revision;
+  final String occurrenceId;
 }
 
 class ChangesAct extends Act {
-  const ChangesAct(this.botId, this.projectId, {required this.merge});
+  const ChangesAct(this.botId, this.projectId, {
+    required this.merge,
+    required this.revision,
+  });
   final String botId;
   final String projectId;
 
+  /// Older machines do not support reviewed discard.
+  final String? revision;
+
   /// Only a worktree copy merges; a plain copy is reviewed or discarded.
   final bool merge;
+}
+
+class CopyFaultAct extends Act {
+  const CopyFaultAct();
 }
 
 class SecretAct extends Act {
@@ -118,6 +174,12 @@ class SignInAct extends Act {
 
 class QuotaAct extends Act {
   const QuotaAct();
+}
+
+/// A page an agent asked you to take over: Open shows it beside its chat,
+/// and Hand back there settles the row.
+class TakeoverAct extends Act {
+  const TakeoverAct();
 }
 
 class ResetAct extends Act {
@@ -194,7 +256,7 @@ class Names {
 
   /// Unix seconds.
   final int now;
-  final int offsetMinutes;
+  final int? offsetMinutes;
 
   String project(String? id) => id == null ? '' : projects[id] ?? '';
   String? bot(String? id) => id == null ? null : bots[id] ?? id;
@@ -204,17 +266,16 @@ class Names {
 List<Need> needs(
   String machineId,
   api.AttentionFeed feed,
-  List<api.BotChangeInfo> changes,
   Names names,
 ) {
-  final rows = [
-    for (final row in feed.rows)
-      // Actions need the detailed copy list, which also works on older runtimes.
-      if (row.kind is! api.AttentionKind_Changes &&
-          !(row.seen && informational(row.kind)))
-        _need(machineId, row, names),
-    for (final change in changes) _copy(machineId, change, names),
-  ];
+  final rows = <Need>[];
+  for (final row in feed.rows) {
+    if (row.kind case final api.AttentionKind_Changes change) {
+      rows.add(_copy(machineId, row.since, row.chatId, change, names));
+    } else if (!(row.seen && informational(row.kind))) {
+      rows.add(_need(machineId, row, names));
+    }
+  }
   rows.sort(compareNeeds);
   return rows;
 }
@@ -231,7 +292,6 @@ int compareNeeds(Need a, Need b) {
 /// Rows that report rather than wait leave once seen on any device.
 bool informational(api.AttentionKind kind) =>
     kind is api.AttentionKind_FailedRun ||
-    kind is api.AttentionKind_ScheduleResult ||
     kind is api.AttentionKind_ResetExpiring;
 
 /// Rows shown before the rest fold behind "n more".
@@ -262,17 +322,22 @@ Need _need(String machineId, api.AttentionRow row, Names names) {
       :final botName,
       :final action,
       :final command,
+      :final scope,
+      :final commandTruncated,
     ) =>
       (
         Band.waiting,
-        face(const AgentActor()),
+        face(const ApprovalActor()),
         '$botName wants to $action',
         command ?? '',
-        BotAskAct(askId, botName, action, command),
+        BotAskAct(
+          askId, botName, action, command, scope,
+          commandTruncated: commandTruncated,
+        ),
       ),
     api.AttentionKind_Question(:final questionId, :final prompts) => (
       Band.waiting,
-      face(const AgentActor()),
+      face(const AskActor()),
       who(),
       prompts.map((p) => p.text).join(' · '),
       _choice(questionId, prompts) ?? const AnswerAct(),
@@ -293,19 +358,35 @@ Need _need(String machineId, api.AttentionRow row, Names names) {
       'Needs sign-in',
       ConnectorAct(connectionId),
     ),
-    api.AttentionKind_ScheduleBlocked(:final scheduleId, :final title) => (
+    api.AttentionKind_ScheduleBlocked(
+      :final scheduleId,
+      :final revision,
+      :final title,
+    ) => (
       Band.broken,
       face(const ErrorActor()),
       title,
       'Blocked',
-      BlockedAct(scheduleId),
+      BlockedAct(scheduleId, revision),
     ),
-    api.AttentionKind_ScheduleResult(:final title) => (
-      Band.results,
-      face(const AgentActor()),
+    api.AttentionKind_ScheduleConfirm(
+      :final scheduleId,
+      :final revision,
+      :final occurrenceId,
+      :final title,
+    ) => (
+      Band.waiting,
+      face(const CalendarActor()),
       title,
-      'Finished and left a report.',
-      ResultAct(row.eventId),
+      'Was due at ${clock(row.since, names.offsetMinutes)}. Run it now?',
+      ConfirmAct(scheduleId, revision, occurrenceId),
+    ),
+    api.AttentionKind_BrowserTakeover(:final reason) => (
+      Band.waiting,
+      face(const BrowserActor()),
+      who(),
+      reason,
+      const TakeoverAct(),
     ),
     api.AttentionKind_SecretExpiring(
       :final name,
@@ -364,28 +445,39 @@ Need _need(String machineId, api.AttentionRow row, Names names) {
 }
 
 /// A bot set to copy that finished in its own copy, not merged yet.
-Need _copy(String machineId, api.BotChangeInfo change, Names names) {
+Need _copy(
+  String machineId,
+  int since,
+  int? chatId,
+  api.AttentionKind_Changes change,
+  Names names,
+) {
   final files = '${change.files} file${change.files == 1 ? '' : 's'}';
-  final group = change.chatId == null ? null : names.groups[change.chatId];
+  final group = chatId == null ? null : names.groups[chatId];
+  final branch = change.branch;
+  final scanFault = change.scanFault;
+  final worktree = branch != null;
   return Need(
     id: 'changes:${change.botId}:${change.projectId}',
     machineId: machineId,
-    band: Band.changes,
+    band: scanFault == null ? Band.changes : Band.broken,
     actor: group != null ? GroupActor(group) : BotActor(change.botId),
     botId: change.botId,
     headline: names.bot(change.botId)!,
     meta: names.project(change.projectId),
-    detail: change.branch != null
-        ? '$files on ${change.branch}'
-        : '$files in its copy',
-    diff: (change.added, change.removed),
-    since: change.updatedAt,
-    chatId: change.chatId,
-    act: ChangesAct(
-      change.botId,
-      change.projectId,
-      merge: change.worktree && change.branch != null,
-    ),
+    detail: scanFault ??
+        (worktree ? '$files on $branch' : '$files differ from the project'),
+    diff: scanFault == null ? (change.added, change.removed) : null,
+    since: since,
+    chatId: chatId,
+    act: scanFault != null
+        ? const CopyFaultAct()
+        : ChangesAct(
+            change.botId,
+            change.projectId,
+            merge: worktree,
+            revision: change.revision,
+          ),
   );
 }
 
@@ -398,7 +490,12 @@ ChoiceAct? _choice(String questionId, List<api.QuestionPrompt> prompts) {
       only.options.isEmpty) {
     return null;
   }
-  return ChoiceAct(questionId, only.options, other: only.allowOther);
+  return ChoiceAct(
+    questionId,
+    only.options,
+    only.optionDescriptions,
+    other: only.allowOther,
+  );
 }
 
 String _join(String provider, String account) =>
@@ -442,29 +539,24 @@ String duration(int seconds) {
 }
 
 /// Local wall-clock time, 24-hour: "14:30".
-String clock(int at, int offsetMinutes) {
-  final local = (at + offsetMinutes * 60) % _day;
+String clock(int at, int? offsetMinutes) {
+  final local = localTime(at * 1000, offsetMinutes);
   String two(int n) => n.toString().padLeft(2, '0');
-  return '${two(local ~/ 3600)}:${two(local % 3600 ~/ 60)}';
+  return '${two(local.hour)}:${two(local.minute)}';
 }
 
-/// Unix seconds of the local midnight before `at`.
-int dayStart(int at, int offsetMinutes) {
-  final shift = offsetMinutes * 60;
-  return ((at + shift) / _day).floor() * _day - shift;
-}
+/// Unix seconds of the local midnight before the given instant.
+int dayStart(int at, int? offsetMinutes) => localDay(at, 0, offsetMinutes);
 
-const _weekdays = ['Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed'];
+const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
-String weekday(int at, int offsetMinutes) =>
-    _weekdays[((at + offsetMinutes * 60) / _day).floor() % 7];
+String weekday(int at, int? offsetMinutes) =>
+    _weekdays[localTime(at * 1000, offsetMinutes).weekday - 1];
 
 /// "today", "tomorrow", or the weekday.
-String whenDay(int at, int now, int offsetMinutes) {
-  final days =
-      (dayStart(at, offsetMinutes) - dayStart(now, offsetMinutes)) ~/ _day;
-  if (days <= 0) return 'today';
-  if (days == 1) return 'tomorrow';
+String whenDay(int at, int now, int? offsetMinutes) {
+  if (at < localDay(now, 1, offsetMinutes)) return 'today';
+  if (at < localDay(now, 2, offsetMinutes)) return 'tomorrow';
   return weekday(at, offsetMinutes);
 }
 
@@ -483,29 +575,38 @@ List<T> running<T>(List<T> runs, api.RunHistoryRow Function(T) of) =>
     runs.where((r) => _root(of(r)) && runActive(of(r).state)).toList()
       ..sort((a, b) => of(a).createdAt.compareTo(of(b).createdAt));
 
-bool _settled(api.RunHistoryRow run, int from) {
+bool _settled(api.RunHistoryRow run, int from, int to) {
   final at = run.settledAt;
   return _root(run) &&
       !runActive(run.state) &&
       at != null &&
       at >= from &&
-      at < from + _day;
+      at < to;
 }
 
 /// The Done feed's runs: settled that day, failures left to Needs you.
-List<T> finished<T>(List<T> runs, int from, api.RunHistoryRow Function(T) of) =>
-    runs
-        .where(
-          (r) =>
-              _settled(of(r), from) &&
-              of(r).state != api.RunHistoryState.failed,
-        )
-        .toList()
-      ..sort((a, b) => of(b).settledAt!.compareTo(of(a).settledAt!));
-
-int failed<T>(List<T> runs, int from, api.RunHistoryRow Function(T) of) => runs
+List<T> finished<T>(
+  List<T> runs,
+  int from,
+  int to,
+  api.RunHistoryRow Function(T) of,
+) => runs
     .where(
-      (r) => _settled(of(r), from) && of(r).state == api.RunHistoryState.failed,
+      (r) => _settled(of(r), from, to) &&
+          of(r).state != api.RunHistoryState.failed,
+    )
+    .toList()
+  ..sort((a, b) => of(b).settledAt!.compareTo(of(a).settledAt!));
+
+int failed<T>(
+  List<T> runs,
+  int from,
+  int to,
+  api.RunHistoryRow Function(T) of,
+) => runs
+    .where(
+      (r) => _settled(of(r), from, to) &&
+          of(r).state == api.RunHistoryState.failed,
     )
     .length;
 
@@ -522,23 +623,20 @@ class Group<T> {
 List<Group<T>> groups<T>(
   List<T> runs,
   api.RunHistoryRow Function(T) of,
+  String Function(T) machine,
   String? Function(T) project,
-  String Function(String) bot,
+  String Function(T, String) bot,
 ) {
-  final groups = <Group<T>>[];
+  final bySource = <(String, String?, String?), Group<T>>{};
   for (final item in runs) {
     final run = of(item);
-    final name =
-        project(item) ??
-        (run.botId == null ? null : bot(run.botId!)) ??
-        'Other';
-    final group = groups.firstWhere(
-      (group) => group.name == name,
-      orElse: () {
-        final group = Group<T>(name);
-        groups.add(group);
-        return group;
-      },
+    final projectId = run.projectId;
+    final botId = projectId == null ? run.botId : null;
+    final group = bySource.putIfAbsent(
+      (machine(item), projectId, botId),
+      () => Group<T>(
+        project(item) ?? projectId ?? (botId == null ? 'Other' : bot(item, botId)),
+      ),
     );
     if (stopped(run)) {
       group.stopped += 1;
@@ -548,6 +646,7 @@ List<Group<T>> groups<T>(
     group.rows.add(item);
   }
   // A stable sort keeps first-seen order among groups of the same size.
+  final groups = bySource.values.toList();
   final order = [for (var i = 0; i < groups.length; i++) i]
     ..sort((a, b) {
       final size = groups[b].rows.length.compareTo(groups[a].rows.length);
@@ -574,18 +673,28 @@ String _counts(List<(int, String)> parts) => [
 ].join(' · ');
 
 /// A running run's meta line: who runs it, for how long, and its workers.
-String runMeta(api.RunHistoryRow run, String agent, int now) {
+/// A running run's one meta line, as the mock's Running row: who asked, the
+/// current step and its subagents. The elapsed time sits at the row's end.
+String runMeta(api.RunHistoryRow run, String agent) {
   final who = run.kind == api.RunHistoryKind.workflow ? 'Workflow' : agent;
   final workers = switch (run.workerCount) {
     0 => '',
-    1 => '+1 worker',
-    final count => '+$count workers',
+    1 => '1 subagent',
+    final count => '$count subagents',
   };
   return [
     who,
-    duration(now - run.createdAt),
+    run.step ?? '',
     workers,
   ].where((part) => part.isNotEmpty).join(' · ');
+}
+
+/// The mock's short elapsed time: "4s", "38m", "2h".
+String shortElapsed(int seconds) {
+  if (seconds < 0) seconds = 0;
+  if (seconds < 60) return '${seconds}s';
+  if (seconds < 3600) return '${seconds ~/ 60}m';
+  return '${seconds ~/ 3600}h';
 }
 
 /// The Done row's second line.

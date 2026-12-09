@@ -86,6 +86,7 @@ pub(super) fn start_thinking(mut app: Signal<AppState>) {
             content: String::new(),
             tool: None,
             persisted: false,
+            reminder_names: Vec::new(),
         });
         state.chat.pending_run_chat_id = Some(state.chat.selected_chat as i64);
         id
@@ -124,7 +125,11 @@ fn reasoning_entry(
         .take(kanto_contracts::conversations::transcript::CONTENT_CHARS as usize)
         .collect();
     kanto_contracts::conversations::transcript::TranscriptEntry {
-        message: kanto_contracts::conversations::sessions::StoredMessage {
+        signed_out: None,
+        message: kanto_contracts::conversations::transcript::TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -137,7 +142,6 @@ fn reasoning_entry(
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         },
         content_chars: body.chars().count() as u64,
         tool_call_id: None,
@@ -170,7 +174,11 @@ pub(super) fn settle_thinking(mut app: Signal<AppState>) {
         crate::features::conversations::history::replace(
             state,
             kanto_contracts::conversations::transcript::TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 entries: vec![entry],
                 next_before: None,
             },
@@ -203,7 +211,11 @@ pub(super) fn reload_thinking(mut app: Signal<AppState>) {
         crate::features::conversations::history::replace(
             state,
             kanto_contracts::conversations::transcript::TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 entries: vec![entry],
                 next_before: None,
             },

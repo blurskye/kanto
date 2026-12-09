@@ -10,5 +10,12 @@ pub(crate) async fn migrate(database: &Database) -> anyhow::Result<()> {
     ] {
         add_column(&mut tx, table, "forgotten", statement).await?;
     }
+    add_column(
+        &mut tx,
+        "projects",
+        "made_by",
+        "alter table projects add column made_by text",
+    )
+    .await?;
     tx.commit().await
 }

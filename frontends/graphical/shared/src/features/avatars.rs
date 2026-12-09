@@ -6,8 +6,9 @@ use crate::{
 };
 use dioxus::prelude::*;
 
+/// An uploaded picture, else a plain outline icon: never initials or a tile.
 #[component]
-pub(crate) fn Avatar(value: String, #[props(default)] fallback: String) -> Element {
+pub(crate) fn Avatar(value: String, #[props(default = "agent")] icon: &'static str) -> Element {
     let mut broken = use_signal(|| false);
     use_effect(use_reactive!(|value| {
         let _ = value;
@@ -16,8 +17,7 @@ pub(crate) fn Avatar(value: String, #[props(default)] fallback: String) -> Eleme
     rsx! {span {class:"profile-avatar",aria_hidden:"true",
         if kanto_contracts::avatars::raster(&value) && !broken() {
             img {src:value,alt:"",draggable:"false",onerror:move |_|broken.set(true)}
-        } else if !fallback.is_empty() { "{fallback}" }
-        else {crate::components::shared::icons::MatchIcon {name:"agent"}}
+        } else {crate::components::shared::icons::MatchIcon {name:icon.to_string()}}
     }}
 }
 
@@ -39,18 +39,17 @@ pub(crate) fn AvatarEditor(
     value: String,
     on_change: EventHandler<String>,
     #[props(default)] disabled: bool,
-    #[props(default)] fallback: String,
+    /// The outline icon while there is no picture: a bot, or a laptop for this device.
+    #[props(default = "agent")]
+    icon: &'static str,
     #[props(default)] preview_class: String,
     #[props(default)] on_busy: EventHandler<bool>,
-    /// Shown instead of the default icon while there is no picture (a bot's face).
-    #[props(default)]
-    placeholder: Option<Element>,
     /// A rounded square instead of a circle.
     #[props(default)]
     square: bool,
-    /// Offers New look on the other corner while there is no picture.
+    /// Shown while there is no picture, instead of the outline icon (a bot's face).
     #[props(default)]
-    on_shuffle: Option<EventHandler<()>>,
+    placeholder: Option<Element>,
 ) -> Element {
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| false);
@@ -64,29 +63,6 @@ pub(crate) fn AvatarEditor(
             on_busy.call(false);
         }
     });
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    let picker = rsx! {Button {class:"avatar-upload",aria_label:"Change avatar",aria_busy:busy(),disabled:disabled || busy(),onclick:move |_| {
-        if blocked() || busy() {return;}
-        ticket.set(Default::default());
-        let selection = Selection { source:super::run_view::capture(app), before:current(), ticket:ticket() };
-        busy.set(true);error.set(false);on_busy.call(true);
-        spawn(async move {
-            let result=crate::platform::files::avatar().await;
-            if !ticket.try_peek().is_ok_and(|now| *now == selection.ticket) {return;}
-            busy.set(false);on_busy.call(false);
-            if !selection.current(&current(), &ticket(), blocked()) {return;}
-            match result {Ok(Some(value))=>on_change.call(value),Ok(None)=>{},Err(_)=>error.set(true)}
-        });
-    }, AvatarEditPreview {value:value.clone(),fallback,preview_class,placeholder}}};
-    #[cfg(not(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )))]
     let picker = {
         // Reuse the attachment owner's actual native/browser return correlation.
         // The avatar owner captures its own profile draft BEFORE default click
@@ -104,7 +80,7 @@ pub(crate) fn AvatarEditor(
         rsx! {Form {class:"contents",onsubmit:move |event:FormEvent|event.prevent_default(),
             input {r#type:"hidden",name:RETURN_TICKET,value:name()}
             label {class:"avatar-upload",aria_busy:busy(),
-                AvatarEditPreview {value:value.clone(),fallback,preview_class,placeholder}
+                AvatarEditPreview {value:value.clone(),icon,preview_class,placeholder:placeholder.clone()}
                 Input {key:"{change_name:?}",r#type:"file",name:name(),accept:"image/*,.svg",aria_label:"Change avatar",disabled:disabled || busy() || name().is_none(),
                     onclick:move |event:MouseEvent| {
                         if blocked() || busy() || name.peek().is_none() {event.prevent_default();return;}
@@ -155,37 +131,27 @@ pub(crate) fn AvatarEditor(
             }
         }}
     };
-    let pictured = kanto_contracts::avatars::raster(&value);
     rsx! {Div {class:if square {"avatar-editor square"} else {"avatar-editor"},aria_label:"Avatar",
         {picker}
-        if let Some(shuffle) = on_shuffle.filter(|_| !pictured) {
-            Button {class:"avatar-shuffle",r#type:"button",aria_label:"New look",title:"New look",disabled:disabled || busy(),onclick:move |_|shuffle.call(()),
-                svg {view_box:"0 0 24 24",style:"fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round",
-                    rect {"width":"12","height":"12","x":"2","y":"10","rx":"2","ry":"2"}
-                    path {d:"m17.92 14 3.5-3.5a2.24 2.24 0 0 0 0-3l-5-4.92a2.24 2.24 0 0 0-3 0L10 6"}
-                    path {d:"M6 18h.01"} path {d:"M10 14h.01"} path {d:"M15 6h.01"} path {d:"M18 9h.01"}
-                }
-            }
-        }
         if kanto_contracts::avatars::raster(&value) {
             Button {class:"avatar-remove",disabled:disabled || busy(),onclick:move |_|{ticket.set(Default::default());error.set(false);on_change.call("agent".into());},"Remove avatar"}
         }
-        if busy(){span {class:"text-xs text-kanto-muted",role:"status","Opening image…"}}
-        if error(){p {class:"text-xs text-kanto-danger",role:"alert","Couldn’t open this image. Try another photo or SVG."}}
+        if busy(){crate::components::shared::loading::LoadingMark { label: "Opening image" }}
+        if error(){p {class:"text-xs text-kanto-danger",role:"alert","Couldn’t open this image."}}
     }}
 }
 
 #[component]
 fn AvatarEditPreview(
     value: String,
-    fallback: String,
+    icon: &'static str,
     preview_class: String,
     placeholder: Option<Element>,
 ) -> Element {
-    let face = placeholder.filter(|_| !kanto_contracts::avatars::raster(&value));
+    let picture = kanto_contracts::avatars::raster(&value);
     rsx! {
         span {class:"avatar-editor-preview {preview_class}",
-            if let Some(face) = face {{face}} else {Avatar {value,fallback}}
+            if let Some(placeholder) = placeholder.filter(|_| !picture) {{placeholder}} else {Avatar {value,icon}}
         }
         span {class:"avatar-camera",aria_hidden:"true",
             svg {view_box:"0 0 24 24",style:crate::components::shared::icons::OUTLINE_ICON_STYLE,
@@ -227,13 +193,17 @@ mod tests {
     fn initial_picker_output_has_no_process_nonce_or_enabled_ssr_acquisition() {
         fn fixture() -> Element {
             let app = use_signal(AppState::default);
-            rsx! {AvatarEditor {app,value:"agent",fallback:"MP",on_change:|_|{}}}
+            rsx! {AvatarEditor {app,value:"agent",icon:"laptop",on_change:|_|{}}}
         }
         let mut dom = VirtualDom::new(fixture);
         dom.rebuild_in_place();
         let html = dioxus::ssr::render(&dom);
         assert!(html.contains("Change avatar"));
-        assert!(html.contains("MP"));
+        assert!(!html.contains(">MP<"), "no initials");
+        assert!(
+            html.contains("M20.054 15.987H3.946"),
+            "a device without a picture is a laptop"
+        );
         assert!(!html.contains("kanto-attachment-picker-"));
         assert!(!html.contains("Remove avatar"));
     }

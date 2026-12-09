@@ -48,7 +48,7 @@ impl<T: crate::service::Transport> PermissionsSettingsConnection
     }
 }
 fn validate(view: &ToolPolicyView) -> Result<(), ClientError> {
-    if view.revision < 0 || view.policy.rules.len() > 256 {
+    if view.revision < 0 || view.policy.rules.len() > MAX_TOOL_RULES {
         Err(ClientError::InvalidResponse)
     } else {
         Ok(())

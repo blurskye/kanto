@@ -4,6 +4,24 @@ import '../bridge.dart';
 import '../rust/api.dart' as api;
 import 'phone_settings_detail.dart';
 
+/// A machine's platform as people write it.
+String machinePlatformLabel(String platform) => switch (platform) {
+  'linux' => 'Linux',
+  'macos' => 'macOS',
+  'windows' => 'Windows',
+  _ => platform,
+};
+
+/// A machine row's meta line: "Linux · 1 device".
+String machineMeta(api.MachineDetails details) {
+  final platform = details.platform?.trim();
+  final count = details.pairedDeviceCount;
+  final devices = '$count ${count == 1 ? 'device' : 'devices'}';
+  return platform == null || platform.isEmpty
+      ? devices
+      : '${machinePlatformLabel(platform)} · $devices';
+}
+
 /// A look at the selected machine, not at the device rendering this sheet.
 class MachineDetailsView extends StatefulWidget {
   const MachineDetailsView({
@@ -78,20 +96,15 @@ class _MachineDetailsViewState extends State<MachineDetailsView> {
     return PhoneSettingsCard(
       children: [
         if (name != null && name.isNotEmpty)
-          PhoneSettingsTile(title: 'Machine name', subtitle: name),
+          PhoneSettingsTile(title: 'Machine name', value: name),
         if (platform != null && platform.isNotEmpty)
           PhoneSettingsTile(
             title: 'Platform',
-            subtitle: switch (platform) {
-              'linux' => 'Linux',
-              'macos' => 'macOS',
-              'windows' => 'Windows',
-              _ => platform,
-            },
+            value: machinePlatformLabel(platform),
           ),
         PhoneSettingsTile(
           title: 'Paired devices',
-          subtitle: '${details.pairedDeviceCount}',
+          value: '${details.pairedDeviceCount}',
         ),
       ],
     );

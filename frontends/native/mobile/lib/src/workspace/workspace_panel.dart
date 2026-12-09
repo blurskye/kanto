@@ -5,13 +5,18 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../bridge.dart';
+import '../chat/pending_sends.dart';
 import '../color_tokens.dart';
 import '../grabber_sheet.dart';
 import '../icons.dart';
+import '../loading_spinner.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
 import '../phone_focus.dart';
 import '../rust/api.dart' as api;
 import 'browser.dart';
+import 'command_output.dart';
+import 'desktop.dart';
 import 'editor.dart';
 import 'subagents.dart';
 import 'terminal.dart';
@@ -22,11 +27,20 @@ Future<void> showWorkspace(
   required KantoBridge bridge,
   required String machineId,
   required int chatId,
+  required PendingSends pendingSends,
+  PhoneTool? tool,
+  CommandJob? job,
 }) => Navigator.of(context).push<void>(
   phonePanelRoute(
     context,
-    builder: (_) =>
-        WorkspacePanel(bridge: bridge, machineId: machineId, chatId: chatId),
+    builder: (_) => WorkspacePanel(
+      bridge: bridge,
+      machineId: machineId,
+      chatId: chatId,
+      pendingSends: pendingSends,
+      tool: tool,
+      job: job,
+    ),
   ),
 );
 
@@ -43,9 +57,20 @@ class WorkspacePanel extends StatefulWidget {
     required this.bridge,
     required this.machineId,
     required this.chatId,
+    required this.pendingSends,
+    this.tool,
+    this.job,
   });
 
   final KantoBridge bridge;
+  final PendingSends pendingSends;
+
+  /// The tool open when the panel opens, as a takeover's Open asks.
+  final PhoneTool? tool;
+
+  /// A background command whose output opens in its own tab, as its chat
+  /// row's open asks.
+  final CommandJob? job;
   final String machineId;
   final int chatId;
 
@@ -53,42 +78,60 @@ class WorkspacePanel extends StatefulWidget {
   State<WorkspacePanel> createState() => _WorkspacePanelState();
 }
 
-/// What the New tab page and the sheet's new row open, in design order.
+/// What a panel tab shows.
 enum PhoneTool {
   browser('Browser', ToolGlyph.globe),
   terminal('Terminal', ToolGlyph.terminal),
   editor('Editor', ToolGlyph.code),
-  subagents('Subagents', ToolGlyph.users);
+  desktop('Desktop', ToolGlyph.desktop),
+  subagents('Subagents', ToolGlyph.users),
+
+  /// A background command's output, opened from its chat row only.
+  output('Output', ToolGlyph.terminal);
 
   const PhoneTool(this.label, this.glyph);
   final String label;
   final ToolGlyph glyph;
+
+  /// What the New tab page and the Tools sheet open, in design order.
+  static const newTab = [browser, terminal, editor, desktop, subagents];
+
+  /// A list opened by name, not a tool you start: the sheet offers it only
+  /// while it is closed, without "New" and +.
+  bool get single => this == desktop || this == subagents;
 }
 
 /// Why Terminal and Editor are greyed out.
-const _needsProject = 'Open a project to use the terminal and editor.';
+const _needsProject = 'Pick a project first';
+
+/// Why Subagents is greyed out: it is never an empty tab.
+const _noSubagents = 'No subagents in this chat';
+
+enum _ProjectAvailability { checking, unavailable, absent, available }
 
 class _ToolTab {
-  _ToolTab(this.tool, this.number);
+  _ToolTab(this.tool, this.number, {this.job});
   final PhoneTool tool;
   final int number;
+
+  /// The command an Output tab shows.
+  final CommandJob? job;
   final terminal = GlobalKey<PhoneTerminalState>();
+  var editor = GlobalKey<PhoneEditorState>();
   bool dirty = false;
 
   /// The Editor's file on screen.
   String? file;
-  String get label => number == 1 ? tool.label : '${tool.label} $number';
+  String get label =>
+      job?.command ?? (number == 1 ? tool.label : '${tool.label} $number');
 }
 
 /// One open tool as the Tools sheet lists it: a tab, or one page of the
 /// browser.
 class _Row {
-  const _Row(this.tab, this.name, this.detail, {this.page, this.current});
+  const _Row(this.tab, this.name, {this.page, this.current});
   final _ToolTab tab;
   final String name;
-
-  /// One quiet line under the name: where a page or file is.
-  final String detail;
   final api.PhoneBrowserTab? page;
   final bool? current;
 }
@@ -99,16 +142,30 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
 
   /// Bumped on every change, so open sheets redraw with the panel.
   final _revision = ValueNotifier(0);
-  bool? _projectAvailable;
+  _ProjectAvailability _project = _ProjectAvailability.checking;
+
+  /// Whether the chat has subagents; null until read, or when the read
+  /// failed (then Subagents stays open to try).
+  bool? _hasSubagents;
+  StreamSubscription<api.MachineUpdate>? _workers;
+  bool _checkingOut = false;
+  bool _removing = false;
   Timer? _projectRetry;
   int _projectRead = 0;
   _ToolTab? _active;
   bool _allowExit = false;
+  bool _checkoutUnconfirmed = false;
 
   @override
   void initState() {
     super.initState();
+    if (widget.job case final job?) {
+      _open.add(_active = _ToolTab(PhoneTool.output, 1, job: job));
+    } else if (widget.tool case final tool? when _available(tool)) {
+      _open.add(_active = _ToolTab(tool, 1));
+    }
     _loadProject();
+    _followSubagents();
   }
 
   @override
@@ -118,13 +175,49 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
         oldWidget.machineId != widget.machineId ||
         oldWidget.chatId != widget.chatId) {
       _projectRetry?.cancel();
-      _projectAvailable = null;
+      _project = _ProjectAvailability.checking;
       _loadProject();
+      unawaited(_workers?.cancel());
+      _hasSubagents = null;
+      _followSubagents();
     }
+  }
+
+  /// Reads whether the chat has subagents, and reads again on a workers
+  /// change while it has none, so the row turns on when the first starts.
+  void _followSubagents() {
+    final bridge = widget.bridge;
+    final machineId = widget.machineId;
+    final chatId = widget.chatId;
+    bool current() =>
+        mounted &&
+        widget.bridge == bridge &&
+        widget.machineId == machineId &&
+        widget.chatId == chatId;
+    Future<void> read() async {
+      try {
+        final result = await bridge.phoneSubagents(machineId, chatId);
+        if (!current()) return;
+        _update(
+          () => _hasSubagents = result == null
+              ? null
+              : result.workers.isNotEmpty || result.more,
+        );
+      } catch (_) {
+        if (current()) _update(() => _hasSubagents = null);
+      }
+    }
+
+    _workers = bridge.watchMachine(machineId).listen((update) {
+      if (_hasSubagents != false) return;
+      if (update case api.MachineUpdate_WorkersChanged()) unawaited(read());
+    }, onError: (Object _) {});
+    unawaited(read());
   }
 
   @override
   void dispose() {
+    unawaited(_workers?.cancel());
     _projectRetry?.cancel();
     _revision.dispose();
     super.dispose();
@@ -136,20 +229,22 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
   }
 
   Future<void> _loadProject([int delaySeconds = 1]) async {
+    _projectRetry?.cancel();
     final read = ++_projectRead;
-    final chat = widget.chatId;
     try {
-      final groups = await widget.bridge.listChats(widget.machineId);
+      final available = await widget.bridge.workspaceReady(
+        widget.machineId,
+        widget.chatId,
+      );
       if (!mounted || read != _projectRead) return;
       _update(() {
-        _projectAvailable = groups.any(
-          (group) =>
-              group.projectId != null &&
-              group.chats.any((item) => item.id == chat),
-        );
+        _project = available
+            ? _ProjectAvailability.available
+            : _ProjectAvailability.absent;
       });
     } catch (_) {
       if (!mounted || read != _projectRead) return;
+      _update(() => _project = _ProjectAvailability.unavailable);
       _projectRetry = Timer(
         Duration(seconds: delaySeconds),
         () => _loadProject(delaySeconds < 16 ? delaySeconds * 2 : 16),
@@ -157,31 +252,119 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
     }
   }
 
-  bool _available(PhoneTool tool) =>
-      tool == PhoneTool.browser ||
-      tool == PhoneTool.subagents ||
-      _projectAvailable == true;
+  void _retryProject() {
+    if (_project != _ProjectAvailability.unavailable) return;
+    _update(() => _project = _ProjectAvailability.checking);
+    unawaited(_loadProject());
+  }
 
-  Future<void> _beforeCheckout() async {
-    if (_editorDirty) {
-      throw StateError(
-        'Save or close changed files before switching branch or worktree.',
+  Widget _projectStatus() => switch (_project) {
+    _ProjectAvailability.checking => const LoadingSpinner('Checking project'),
+    _ProjectAvailability.unavailable => Row(
+      children: [
+        const Expanded(child: Text("Couldn't check the project.")),
+        TextButton(onPressed: _retryProject, child: const Text('Retry')),
+      ],
+    ),
+    _ => const SizedBox.shrink(),
+  };
+
+  bool get _missingProject => _project == _ProjectAvailability.absent;
+
+  bool get _tabsLocked => _checkingOut || _removing;
+
+  bool _available(PhoneTool tool) => switch (tool) {
+    PhoneTool.browser || PhoneTool.desktop => true,
+    PhoneTool.subagents => _hasSubagents != false,
+    _ => _project == _ProjectAvailability.available,
+  };
+
+  /// Why a greyed-out tool can't open, in its row; null while the project
+  /// is still being checked (its status line says so).
+  String? _reason(PhoneTool tool) => switch (tool) {
+    PhoneTool.subagents => _noSubagents,
+    PhoneTool.terminal || PhoneTool.editor when _missingProject =>
+      _needsProject,
+    _ => null,
+  };
+
+  Future<bool> _applyCheckout({
+    required String directoryId,
+    api.PhoneBranch? branch,
+    String? worktree,
+    required bool stash,
+  }) async {
+    if (_checkingOut ||
+        _checkoutUnconfirmed ||
+        _editorDirty ||
+        _open.any(
+          (tab) => tab.editor.currentState?.hasPendingFileAction == true,
+        )) {
+      throw StateError('An editor is busy or has unsaved changes.');
+    }
+    final bridge = widget.bridge;
+    final machineId = widget.machineId;
+    final chatId = widget.chatId;
+    bool current() =>
+        mounted &&
+        widget.bridge == bridge &&
+        widget.machineId == machineId &&
+        widget.chatId == chatId;
+    _update(() => _checkingOut = true);
+    try {
+      final terminals = _open
+          .where((tab) => tab.tool == PhoneTool.terminal)
+          .toList();
+      for (final tab in terminals) {
+        await tab.terminal.currentState?.closeSession();
+        if (!current()) return false;
+        _forgetTab(tab);
+      }
+      final notice = await bridge.phoneSelectCheckout(
+        machineId,
+        chatId,
+        directoryId: directoryId,
+        branch: branch,
+        worktree: worktree,
+        stash: stash,
       );
-    }
-    for (final tab in _open.where((tab) => tab.tool == PhoneTool.terminal)) {
-      await tab.terminal.currentState?.closeSession();
-    }
-    if (mounted) {
+      if (!current()) return false;
+      if (!mounted) return false;
+      if (notice != null) {
+        final message = notice.message.trim().split('\n').first;
+        if (message.isNotEmpty) showPhoneBanner(context, message);
+        if (!notice.uncertain && !notice.confirmed) return false;
+      }
       _update(() {
-        _open.removeWhere((tab) => tab.tool == PhoneTool.terminal);
-        if (!_open.contains(_active)) _active = _open.lastOrNull;
+        for (final tab in _open.where((tab) => tab.tool == PhoneTool.editor)) {
+          // Drop the old buffers and listing without closing the pane.
+          tab.editor = GlobalKey<PhoneEditorState>();
+          tab.file = null;
+        }
       });
+      if (notice?.uncertain == true) {
+        // The operation may still be in flight; block writes and discard stale buffers.
+        _update(() => _checkoutUnconfirmed = true);
+        return false;
+      }
+      return true;
+    } finally {
+      if (mounted) _update(() => _checkingOut = false);
     }
   }
 
   bool get _editorDirty => _open.any((tab) => tab.dirty);
 
   Future<void> _leave() async {
+    if (_tabsLocked) return;
+    final pending = _open
+        .where((tab) => tab.terminal.currentState?.hasPendingStart == true)
+        .firstOrNull;
+    if (pending != null) {
+      _update(() => _active = pending);
+      showPhoneBanner(context, "Terminal opening isn't confirmed yet.");
+      return;
+    }
     if (_editorDirty) {
       final discard = await showPhoneDialog<bool>(
         context: context,
@@ -210,9 +393,13 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
   }
 
   void _select(PhoneTool tool, {bool create = false}) {
+    if (_tabsLocked || !_available(tool)) return;
     final existing = _open.where((tab) => tab.tool == tool).lastOrNull;
     if (existing != null &&
-        (!create || tool == PhoneTool.browser || tool == PhoneTool.subagents)) {
+        (!create ||
+            tool == PhoneTool.browser ||
+            tool == PhoneTool.desktop ||
+            tool == PhoneTool.subagents)) {
       _update(() => _active = existing);
       if (create && tool == PhoneTool.browser) _browser.currentState?.newTab();
       return;
@@ -229,6 +416,10 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
   }
 
   Future<void> _close(_ToolTab tab) async {
+    if (_checkingOut &&
+        (tab.tool == PhoneTool.editor || tab.tool == PhoneTool.terminal)) {
+      return;
+    }
     // Editors own their unsaved text; closing is explicit, never a switch side effect.
     if (tab.dirty) {
       final discard = await showPhoneDialog<bool>(
@@ -250,6 +441,17 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
       );
       if (discard != true || !mounted) return;
     }
+    try {
+      await tab.terminal.currentState?.closeSession();
+      if (mounted) _forgetTab(tab);
+    } catch (_) {
+      if (mounted) {
+        showPhoneBanner(context, "Couldn't confirm Terminal closed.");
+      }
+    }
+  }
+
+  void _forgetTab(_ToolTab tab) {
     _update(() {
       _open.remove(tab);
       if (_active == tab) _active = _open.lastOrNull;
@@ -258,12 +460,22 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
 
   /// Closes one row: a browser page, or the browser with its last page.
   Future<void> _remove(_Row row) async {
-    final page = row.page;
-    final pages = _browser.currentState?.tabs ?? const [];
-    if (page != null && pages.length > 1) {
-      await _browser.currentState?.closeTab(page.id);
-    } else {
-      await _close(row.tab);
+    if (_tabsLocked || !_open.contains(row.tab)) return;
+    _update(() => _removing = true);
+    try {
+      final page = row.page;
+      final pages = _browser.currentState?.tabs ?? const [];
+      if (page != null && pages.length > 1) {
+        await _browser.currentState?.closeTab(page.id);
+      } else {
+        await _close(row.tab);
+      }
+    } catch (_) {
+      if (mounted) {
+        showPhoneBanner(context, "Couldn't confirm the tab closed.");
+      }
+    } finally {
+      if (mounted) _update(() => _removing = false);
     }
   }
 
@@ -276,19 +488,13 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
           _Row(
             tab,
             _pageName(page),
-            _blank(page.url) ? '' : shownUrl(page.url),
             page: page,
             current: _active == tab && page.active,
           )
       else if (tab.tool == PhoneTool.browser)
         _browserRow(tab)
       else
-        _Row(
-          tab,
-          tab.label,
-          tab.tool == PhoneTool.editor ? tab.file ?? '' : '',
-          current: _active == tab,
-        ),
+        _Row(tab, tab.label, current: _active == tab),
   ];
 
   /// The browser before it lists its pages: the one page on screen.
@@ -300,7 +506,6 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
       _pageName(
         api.PhoneBrowserTab(id: 0, url: url, title: title, active: true),
       ),
-      _blank(url) ? '' : shownUrl(url),
       current: _active == tab,
     );
   }
@@ -313,54 +518,79 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
       ? page.title
       : shownUrl(page.url);
 
-  Future<void> _tools() => showGrabberSheet<void>(
-    context,
-    tools: true,
-    builder: (sheet) => Theme(
-      data: toolTheme(context),
-      child: ValueListenableBuilder(
-        valueListenable: _revision,
-        builder: (context, _, _) {
-          final rows = _rows();
-          return PhoneFocusRegion(
-            child: GrabberSheetBody(
-              tools: true,
-              children: [
-                for (final (index, row) in rows.indexed) ...[
-                  if (index > 0) const SizedBox(height: 5.4),
-                  _ToolCard(
-                    key: ValueKey(
-                      '${identityHashCode(row.tab)}-${row.page?.id ?? 0}',
-                    ),
-                    row: row,
-                    onSelect: () {
-                      Navigator.pop(sheet);
-                      _update(() => _active = row.tab);
-                      final page = row.page;
-                      if (page != null && !page.active) {
-                        _browser.currentState?.selectTab(page.id);
-                      }
-                    },
-                    onRemove: () => _remove(row),
+  Future<void> _tools() {
+    if (_tabsLocked) return Future.value();
+    return showGrabberSheet<void>(
+      context,
+      tools: true,
+      builder: (sheet) => Theme(
+        data: toolTheme(context),
+        child: ValueListenableBuilder(
+          valueListenable: _revision,
+          builder: (context, _, _) {
+            final rows = _rows();
+            final open = {for (final tab in _open) tab.tool};
+            return PhoneFocusRegion(
+              child: GrabberSheetBody(
+                tools: true,
+                children: [
+                  // On the rows' text column.
+                  const Padding(
+                    padding: EdgeInsets.only(left: 10.8),
+                    child: PhoneSheetTitle('Tools'),
                   ),
+                  for (final row in rows)
+                    _ToolCard(
+                      key: ValueKey(
+                        '${identityHashCode(row.tab)}-${row.page?.id ?? 0}',
+                      ),
+                      row: row,
+                      onSelect: () {
+                        if (_tabsLocked || !_open.contains(row.tab)) return;
+                        Navigator.pop(sheet);
+                        _update(() => _active = row.tab);
+                        final page = row.page;
+                        if (page != null && !page.active) {
+                          _browser.currentState?.selectTab(page.id);
+                        }
+                      },
+                      onRemove: () => _remove(row),
+                    ),
+                  if (rows.isNotEmpty) const _Divider(),
+                  Semantics(
+                    container: true,
+                    label: 'Open a new tool',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final tool in PhoneTool.newTab)
+                          if (!tool.single || !open.contains(tool))
+                            _NewTool(
+                              tool: tool,
+                              reason: _available(tool) ? null : _reason(tool),
+                              onTap: _available(tool)
+                                  ? () {
+                                      if (_tabsLocked) return;
+                                      Navigator.pop(sheet);
+                                      _select(tool, create: true);
+                                    }
+                                  : null,
+                            ),
+                      ],
+                    ),
+                  ),
+                  _projectStatus(),
                 ],
-                _NewTools(
-                  divided: rows.isNotEmpty,
-                  available: _available,
-                  onOpen: (tool) {
-                    Navigator.pop(sheet);
-                    _select(tool, create: true);
-                  },
-                ),
-              ],
-            ),
-          );
-        },
+              ),
+            );
+          },
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Future<void> _more() {
+    if (_tabsLocked) return Future.value();
     final tab = _active;
     if (tab == null) return Future.value();
     final browser = tab.tool == PhoneTool.browser
@@ -393,10 +623,18 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
           child: ValueListenableBuilder(
             valueListenable: _revision,
             builder: (context, _, _) {
+              final terminal = tab.terminal.currentState;
               final page = browser?.tabs
                   .where((page) => page.active)
                   .firstOrNull;
               final url = browser?.url;
+              final uri = url == null ? null : Uri.tryParse(url);
+              final webUrl =
+                  uri != null &&
+                      (uri.scheme == 'https' || uri.scheme == 'http') &&
+                      uri.host.isNotEmpty
+                  ? uri
+                  : null;
               return GrabberSheetBody(
                 tools: true,
                 children: [
@@ -409,49 +647,74 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
                       onTap: onTap,
                     ),
                   ),
+                  if (terminal?.canPaste == true)
+                    _Action(
+                      glyph: ToolGlyph.copy,
+                      label: 'Paste',
+                      onTap: () {
+                        Navigator.pop(sheet);
+                        unawaited(terminal!.pasteClipboard());
+                      },
+                    ),
                   if (url != null && !_blank(url)) ...[
                     _Action(
                       glyph: ToolGlyph.copy,
                       label: 'Copy link',
                       onTap: () async {
                         Navigator.pop(sheet);
-                        final messenger = ScaffoldMessenger.of(context);
+                        String message;
                         try {
                           await Clipboard.setData(ClipboardData(text: url));
-                          messenger.showSnackBar(
-                            const SnackBar(content: Text('Link copied')),
-                          );
+                          message = 'Link copied';
                         } catch (_) {
-                          messenger.showSnackBar(
-                            const SnackBar(
-                              content: Text("Couldn't copy the link."),
-                            ),
-                          );
+                          message = "Couldn't copy the link.";
                         }
+                        if (mounted) showPhoneBanner(this.context, message);
                       },
                     ),
                     _Action(
                       glyph: ToolGlyph.externalLink,
                       label: 'Open in system browser',
-                      onTap: () async {
-                        Navigator.pop(sheet);
-                        try {
-                          await launchUrl(
-                            Uri.parse(url),
-                            mode: LaunchMode.externalApplication,
-                          );
-                        } catch (_) {
-                          // The mock has no permanent launch-error slot.
-                        }
-                      },
+                      onTap: webUrl == null
+                          ? null
+                          : () async {
+                              Navigator.pop(sheet);
+                              try {
+                                if (await launchUrl(
+                                  webUrl,
+                                  mode: LaunchMode.externalApplication,
+                                )) {
+                                  return;
+                                }
+                              } catch (_) {
+                                // A missing handler also reports false.
+                              }
+                              if (mounted) {
+                                showPhoneBanner(
+                                  this.context,
+                                  "Couldn't open the link.",
+                                );
+                              }
+                            },
                     ),
                   ],
+                  if (tab.tool == PhoneTool.terminal)
+                    _Action(
+                      glyph: ToolGlyph.paste,
+                      label: 'Paste',
+                      onTap: terminal?.canPaste != true
+                          ? null
+                          : () {
+                              Navigator.pop(sheet);
+                              unawaited(terminal!.pasteClipboard());
+                            },
+                    ),
                   _Action(
                     glyph: ToolGlyph.x,
                     label: browser == null ? 'Close ${tab.label}' : 'Close tab',
                     onTap: () {
                       Navigator.pop(sheet);
-                      _remove(_Row(tab, '', '', page: page));
+                      _remove(_Row(tab, '', page: page));
                     },
                   ),
                   if (browser?.hasPageKeyboard == true)
@@ -475,6 +738,7 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
 
   Widget _body(_ToolTab tab) {
     final bridge = widget.bridge;
+    final editor = tab.editor;
     return switch (tab.tool) {
       PhoneTool.browser => PhoneBrowser(
         key: _browser,
@@ -487,22 +751,43 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
       ),
       PhoneTool.terminal => PhoneTerminal(
         key: tab.terminal,
+        visible: _active == tab,
         bridge: bridge,
         machineId: widget.machineId,
         chatId: widget.chatId,
       ),
       PhoneTool.editor => PhoneEditor(
+        key: editor,
         bridge: bridge,
         machineId: widget.machineId,
         chatId: widget.chatId,
-        beforeCheckout: _beforeCheckout,
-        onDirtyChanged: (dirty) => _update(() => tab.dirty = dirty),
-        onFileChanged: (file) => _update(() => tab.file = file),
+        checkoutBlocked: () =>
+            _checkingOut || _checkoutUnconfirmed || tab.editor != editor,
+        applyCheckout: _applyCheckout,
+        onDirtyChanged: (dirty) {
+          if (tab.editor == editor) _update(() => tab.dirty = dirty);
+        },
+        onFileChanged: (file) {
+          if (tab.editor == editor) _update(() => tab.file = file);
+        },
+      ),
+      PhoneTool.desktop => PhoneDesktop(
+        visible: _active == tab,
+        bridge: bridge,
+        machineId: widget.machineId,
+        chatId: widget.chatId,
       ),
       PhoneTool.subagents => PhoneSubagents(
         bridge: bridge,
         machineId: widget.machineId,
         chatId: widget.chatId,
+        pendingSends: widget.pendingSends,
+      ),
+      PhoneTool.output => PhoneCommandOutput(
+        bridge: bridge,
+        machineId: widget.machineId,
+        chatId: widget.chatId,
+        job: tab.job!,
       ),
     };
   }
@@ -511,11 +796,11 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
   Widget? _top() {
     final tab = _active;
     return switch (tab?.tool) {
-      null => const ToolTitle('Open a tool'),
-      PhoneTool.terminal => ToolTitle(
-        tab!.label,
-      ),
-      PhoneTool.subagents => ToolTitle(tab!.label),
+      null => ToolTitle('Open a tool', onBack: _leave),
+      PhoneTool.terminal ||
+      PhoneTool.desktop ||
+      PhoneTool.subagents ||
+      PhoneTool.output => ToolTitle(tab!.label, onBack: _leave),
       PhoneTool.browser || PhoneTool.editor => null,
     };
   }
@@ -530,7 +815,7 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
     return Theme(
       data: toolTheme(context),
       child: PopScope(
-        canPop: !_editorDirty || _allowExit,
+        canPop: !_tabsLocked && (!_editorDirty || _allowExit),
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) _leave();
         },
@@ -547,7 +832,12 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
                   child: PhoneFocusRegion(
                     autofocus: true,
                     child: _active == null
-                        ? _Chooser(available: _available, onOpen: _select)
+                        ? _Chooser(
+                            available: _available,
+                            reason: _reason,
+                            projectStatus: _projectStatus(),
+                            onOpen: _select,
+                          )
                         : IndexedStack(
                             index: _open.indexOf(_active!),
                             children: [
@@ -570,8 +860,8 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
                     onChat: _leave,
                     onBack: browser?.back,
                     onForward: browser?.forward,
-                    onTools: _tools,
-                    onMore: _more,
+                    onTools: _tabsLocked ? null : _tools,
+                    onMore: _tabsLocked ? null : _more,
                   ),
                 ),
               ],
@@ -585,7 +875,15 @@ class _WorkspacePanelState extends State<WorkspacePanel> {
 
 /// The New tab page: what to open. Nothing starts until a choice is made.
 class _Chooser extends StatelessWidget {
-  const _Chooser({required this.available, required this.onOpen});
+  const _Chooser({
+    required this.available,
+    required this.reason,
+    required this.projectStatus,
+    required this.onOpen,
+  });
+
+  final String? Function(PhoneTool) reason;
+  final Widget projectStatus;
 
   final bool Function(PhoneTool) available;
   final ValueChanged<PhoneTool> onOpen;
@@ -593,14 +891,15 @@ class _Chooser extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    return ListView(
-      padding: const EdgeInsets.symmetric(horizontal: 10.8, vertical: 7.2),
-      children: [
-        for (final (index, tool) in PhoneTool.values.indexed) ...[
-          if (index > 0) const SizedBox(height: 1.8),
-          _Unavailable(
-            available: available(tool),
-            child: InkWell(
+    return Semantics(
+      container: true,
+      label: 'New tab',
+      child: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 10.8, vertical: 7.2),
+        children: [
+          for (final (index, tool) in PhoneTool.newTab.indexed) ...[
+            if (index > 0) const SizedBox(height: 1.8),
+            InkWell(
               onTap: available(tool) ? () => onOpen(tool) : null,
               borderRadius: BorderRadius.circular(7.2),
               splashFactory: NoSplash.splashFactory,
@@ -629,38 +928,27 @@ class _Chooser extends StatelessWidget {
                           ),
                         ),
                       ),
+                      // A tool that can't open here says why in its row.
+                      if (!available(tool))
+                        if (reason(tool) case final why?)
+                          Text(why, style: toolText(colors.textMuted, size: 12)),
                     ],
                   ),
                 ),
               ),
             ),
-          ),
+          ],
+          projectStatus,
         ],
-      ],
+      ),
     );
   }
 }
 
-/// A greyed-out tool says why when tapped.
-class _Unavailable extends StatelessWidget {
-  const _Unavailable({required this.available, required this.child});
-
-  final bool available;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => available
-      ? child
-      : Tooltip(
-          message: _needsProject,
-          triggerMode: TooltipTriggerMode.tap,
-          child: child,
-        );
-}
-
-/// The bottom bar on every tool, in fixed places so a thumb learns them: the
-/// chat, Back and Forward on a website, the open tools with their count, and
-/// More.
+/// The bottom bar on every tool, in equal slots so a thumb learns them: the
+/// chat, Back and Forward on a website, the tools (their count, or the grid
+/// with none open), and More while something is open. Five slots on a
+/// website, three elsewhere.
 class _ToolBar extends StatelessWidget {
   const _ToolBar({
     required this.web,
@@ -682,8 +970,8 @@ class _ToolBar extends StatelessWidget {
   final VoidCallback onChat;
   final VoidCallback? onBack;
   final VoidCallback? onForward;
-  final VoidCallback onTools;
-  final VoidCallback onMore;
+  final VoidCallback? onTools;
+  final VoidCallback? onMore;
 
   @override
   Widget build(BuildContext context) {
@@ -704,18 +992,16 @@ class _ToolBar extends StatelessWidget {
       if (web) ...[
         button('Back', icon(ToolGlyph.back), backReady ? onBack : null),
         button('Forward', icon(ToolGlyph.forward), forwardReady ? onForward : null),
-      ] else ...[
-        null,
-        null,
       ],
-      if (count > 0) ...[
+      if (count == 0)
+        button('Tools', icon(ToolGlyph.grid), onTools)
+      else
         button(
           count == 1 ? 'Tools, 1 open' : 'Tools, $count open',
           _Count(count),
           onTools,
         ),
-        button('More', icon(ToolGlyph.more), onMore),
-      ],
+      if (count > 0) button('More', icon(ToolGlyph.more), onMore) else null,
     ];
     return Material(
       color: toolCanvas(context),
@@ -729,12 +1015,7 @@ class _ToolBar extends StatelessWidget {
         ),
         child: Row(
           children: [
-            for (var index = 0; index < 5; index++)
-              Expanded(
-                child: Center(
-                  child: index < cells.length ? cells[index] : null,
-                ),
-              ),
+            for (final cell in cells) Expanded(child: Center(child: cell)),
           ],
         ),
       ),
@@ -855,88 +1136,64 @@ class _ToolCardState extends State<_ToolCard>
               );
             },
             child: Material(
-              color: colors.raised,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12.6),
-                side: BorderSide(
-                  width: 1.35,
-                  color: row.current == true
-                      ? colors.textPrimary.withValues(alpha: .55)
-                      : Colors.transparent,
-                ),
-              ),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 56),
+              type: MaterialType.transparency,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 10.8),
                 child: Row(
                   children: [
                     Expanded(
                       child: Semantics(
                         selected: row.current == true,
+                        button: true,
                         child: InkWell(
                           onTap: widget.onSelect,
                           borderRadius: BorderRadius.circular(12.6),
                           splashFactory: NoSplash.splashFactory,
                           highlightColor: colors.hover,
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(
-                              10.8,
-                              7.2,
-                              3.6,
-                              7.2,
-                            ),
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(minHeight: 44),
                             child: Row(
                               children: [
-                                _IconBox(
-                                  glyph: row.tab.tool.glyph,
-                                  background: toolCanvas(context),
+                                ToolIcon(
+                                  row.tab.tool.glyph,
+                                  size: 16.2,
+                                  color: colors.textSecondary,
                                 ),
                                 const SizedBox(width: 10.8),
                                 Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        row.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: toolText(
-                                          colors.textPrimary,
-                                          weight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      if (row.detail.isNotEmpty) ...[
-                                        const SizedBox(height: 1.8),
-                                        Text(
-                                          row.detail,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: toolText(
-                                            colors.textMuted,
-                                            size: 11.7,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
+                                  child: Text(
+                                    row.name,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: toolText(
+                                      colors.textPrimary,
+                                      size: 13.5,
+                                    ),
                                   ),
                                 ),
+                                if (row.current == true)
+                                  SizedBox(
+                                    width: 18,
+                                    child: ToolIcon(
+                                      ToolGlyph.check,
+                                      size: 14.4,
+                                      color: colors.textPrimary,
+                                    ),
+                                  ),
                               ],
                             ),
                           ),
                         ),
                       ),
                     ),
-                    Padding(
-                      padding: const EdgeInsets.only(right: 3.6),
-                      child: ToolPress(
-                        label: 'Close ${row.name}',
-                        size: 48,
-                        onTap: _leaving ? null : widget.onRemove,
-                        child: ToolIcon(
-                          ToolGlyph.x,
-                          stroke: 1.8,
-                          color: colors.textMuted,
-                        ),
+                    ToolPress(
+                      label: 'Close ${row.name}',
+                      radius: 12.6,
+                      onTap: _leaving ? null : widget.onRemove,
+                      child: ToolIcon(
+                        ToolGlyph.x,
+                        size: 14.4,
+                        color: colors.textMuted,
                       ),
                     ),
                   ],
@@ -950,119 +1207,104 @@ class _ToolCardState extends State<_ToolCard>
   }
 }
 
-class _IconBox extends StatelessWidget {
-  const _IconBox({
-    required this.glyph,
-    required this.background,
-    this.size = 32.4,
-    this.radius = 9,
-    this.icon = 16.2,
-    this.color,
-  });
-
-  final ToolGlyph glyph;
-  final Color background;
-  final double size;
-  final double radius;
-  final double icon;
-  final Color? color;
+/// `.ps-divider`: the line between the open tools and the new ones.
+class _Divider extends StatelessWidget {
+  const _Divider();
 
   @override
   Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    alignment: Alignment.center,
-    decoration: BoxDecoration(
-      color: background,
-      borderRadius: BorderRadius.circular(radius),
-    ),
-    child: ToolIcon(
-      glyph,
-      size: icon,
-      color: color ?? KantoColors.of(context).textSecondary,
-    ),
+    height: 1,
+    margin: const EdgeInsets.symmetric(horizontal: 10.8, vertical: 5.4),
+    color: KantoColors.of(context).border,
   );
 }
 
-/// The four kinds in one compact row, under the open tools.
-class _NewTools extends StatelessWidget {
-  const _NewTools({
-    required this.divided,
-    required this.available,
-    required this.onOpen,
-  });
+/// A tool the Tools sheet can open: "New browser" with a + for one you
+/// start, the name alone for a list. Greyed out, it says why on a line under.
+class _NewTool extends StatelessWidget {
+  const _NewTool({required this.tool, required this.reason, this.onTap});
 
-  final bool divided;
-  final bool Function(PhoneTool) available;
-  final ValueChanged<PhoneTool> onOpen;
+  final PhoneTool tool;
+  final String? reason;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    return Semantics(
-      container: true,
-      label: 'Open a new tool',
-      child: Container(
-        margin: EdgeInsets.only(top: divided ? 12.6 : 0),
-        padding: EdgeInsets.only(top: divided ? 10.8 : 0),
-        decoration: BoxDecoration(
-          border: divided
-              ? Border(top: BorderSide(color: colors.border))
-              : null,
-        ),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            for (final (index, tool) in PhoneTool.values.indexed) ...[
-              if (index > 0) const SizedBox(width: 3.6),
-              Expanded(
-                child: Opacity(
-                  opacity: available(tool) ? 1 : .4,
-                  child: _Unavailable(
-                    available: available(tool),
-                    child: InkWell(
-                      onTap: available(tool) ? () => onOpen(tool) : null,
-                      borderRadius: BorderRadius.circular(10.8),
-                      splashFactory: NoSplash.splashFactory,
-                      highlightColor: colors.hover,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 76),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 1.8,
-                            vertical: 5.4,
+    final starts = tool != PhoneTool.subagents;
+    final label = starts ? 'New ${tool.label.toLowerCase()}' : tool.label;
+    return Opacity(
+      opacity: onTap == null ? .45 : 1,
+      child: Semantics(
+        button: true,
+        enabled: onTap != null,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12.6),
+          splashFactory: NoSplash.splashFactory,
+          highlightColor: colors.hover,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 44),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                10.8,
+                reason == null ? 5.4 : 7.2,
+                starts ? 0 : 10.8,
+                reason == null ? 5.4 : 7.2,
+              ),
+              child: Row(
+                children: [
+                  ToolIcon(
+                    tool.glyph,
+                    size: 16.2,
+                    color: colors.textSecondary,
+                  ),
+                  const SizedBox(width: 10.8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: toolText(
+                            onTap == null
+                                ? colors.textMuted
+                                : colors.textPrimary,
+                            size: 13.5,
                           ),
-                          child: Column(
-                            children: [
-                              _IconBox(
-                                glyph: tool.glyph,
-                                background: colors.raised,
-                                size: 39.6,
-                                radius: 10.8,
-                                icon: 18,
-                                color: colors.textPrimary,
-                              ),
-                              const SizedBox(height: 5.4),
-                              Text(
-                                tool.label,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: toolText(
-                                  colors.textSecondary,
-                                  size: 10.8,
-                                  weight: FontWeight.w500,
-                                ),
-                              ),
-                            ],
+                        ),
+                        if (reason case final reason?) ...[
+                          const SizedBox(height: 1.8),
+                          Text(
+                            reason,
+                            style: toolText(
+                              colors.textMuted,
+                              size: 12,
+                              height: 1.3,
+                            ),
                           ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (starts)
+                    SizedBox.square(
+                      dimension: toolTouch,
+                      child: Center(
+                        child: ToolIcon(
+                          ToolGlyph.plus,
+                          size: 14.4,
+                          color: colors.textMuted,
                         ),
                       ),
                     ),
-                  ),
-                ),
+                ],
               ),
-            ],
-          ],
+            ),
+          ),
         ),
       ),
     );

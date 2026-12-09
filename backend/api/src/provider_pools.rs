@@ -11,7 +11,9 @@ pub async fn list_provider_pools(request: ListPools) -> Result<PoolPage, ServerF
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(public_error)?;
-        list_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::list(&store.database, principal.user_id(), request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -24,7 +26,9 @@ pub async fn load_provider_pool(pool_id: String) -> Result<PoolView, ServerFnErr
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(public_error)?;
-        load_for(&store.database, &principal, &pool_id).await
+        kanto_runtime::providers::pools::load(&store.database, principal.user_id(), &pool_id)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -32,12 +36,13 @@ pub async fn load_provider_pool(pool_id: String) -> Result<PoolView, ServerFnErr
         unreachable!("generated authenticated transport")
     }
 }
-#[post("/api/provider/pools/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/provider/pools/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_provider_pool(request: SavePool) -> Result<PoolView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(public_error)?;
-        save_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::save(&caller, request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -45,12 +50,13 @@ pub async fn save_provider_pool(request: SavePool) -> Result<PoolView, ServerFnE
         unreachable!("generated authenticated transport")
     }
 }
-#[post("/api/provider/pools/retire", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/provider/pools/retire", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn retire_provider_pool(request: PoolRevision) -> Result<PoolView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(public_error)?;
-        retire_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::retire(&caller, request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -58,12 +64,13 @@ pub async fn retire_provider_pool(request: PoolRevision) -> Result<PoolView, Ser
         unreachable!("generated authenticated transport")
     }
 }
-#[post("/api/provider/pools/duplicate", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/provider/pools/duplicate", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn duplicate_provider_pool(request: DuplicatePool) -> Result<PoolView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let store = crate::resources::store().await.map_err(public_error)?;
-        duplicate_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::duplicate(&caller, request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -78,7 +85,9 @@ pub async fn preflight_provider_pool(
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(public_error)?;
-        preflight_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::preflight(&store.database, principal.user_id(), request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -94,7 +103,9 @@ pub async fn provider_pool_activity(
     #[cfg(feature = "server")]
     {
         let store = crate::resources::store().await.map_err(public_error)?;
-        activity_for(&store.database, &principal, request).await
+        kanto_runtime::providers::pools::activity(&store.database, principal.user_id(), request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -131,36 +142,6 @@ pub(crate) async fn load_for(
     pool: &str,
 ) -> Result<PoolView, ServerFnError> {
     kanto_runtime::providers::pools::load(db, principal.user_id(), pool)
-        .await
-        .map_err(public_error)
-}
-#[cfg(feature = "server")]
-pub(crate) async fn save_for(
-    db: &kanto_runtime::storage::db::Database,
-    principal: &kanto_runtime::identity::Principal,
-    request: SavePool,
-) -> Result<PoolView, ServerFnError> {
-    kanto_runtime::providers::pools::save(db, principal.user_id(), request)
-        .await
-        .map_err(public_error)
-}
-#[cfg(feature = "server")]
-pub(crate) async fn retire_for(
-    db: &kanto_runtime::storage::db::Database,
-    principal: &kanto_runtime::identity::Principal,
-    request: PoolRevision,
-) -> Result<PoolView, ServerFnError> {
-    kanto_runtime::providers::pools::retire(db, principal.user_id(), request)
-        .await
-        .map_err(public_error)
-}
-#[cfg(feature = "server")]
-pub(crate) async fn duplicate_for(
-    db: &kanto_runtime::storage::db::Database,
-    principal: &kanto_runtime::identity::Principal,
-    request: DuplicatePool,
-) -> Result<PoolView, ServerFnError> {
-    kanto_runtime::providers::pools::duplicate(db, principal.user_id(), request)
         .await
         .map_err(public_error)
 }

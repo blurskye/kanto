@@ -35,18 +35,26 @@ impl Panel {
             .is_some_and(|hook| self.uncertain_tests.contains_key(&hook.id))
     }
 }
+#[derive(Clone, Default)]
+struct ActivityRead {
+    page: Option<HookActivityPage>,
+    error: Option<String>,
+    loading: bool,
+}
+
 /// The panel's state and actions, handed to the wide layout.
 #[derive(Clone, Copy, PartialEq)]
 struct Ctl {
     state: Signal<Panel>,
     confirmation: Signal<Option<Confirmation>>,
     preview: Signal<Option<HookTestPreview>>,
-    activity: Signal<Option<HookActivityPage>>,
+    activity: Signal<ActivityRead>,
     test_result: Signal<Option<HookGateView>>,
     source: Signal<run_view::Source>,
     reload: Callback<()>,
     create: Callback<Option<usize>>,
     inspect: Callback<HookDefinition>,
+    read_activity: Callback<Option<i64>>,
     toggle: Callback<HookDefinition>,
     reorder: Callback<(HookDefinition, i32)>,
     begin_test: Callback<()>,
@@ -68,7 +76,7 @@ pub(crate) fn HooksSettingsPanel(
     let mut state = use_signal(Panel::default);
     let mut confirmation = use_signal(|| None::<Confirmation>);
     let mut preview = use_signal(|| None::<HookTestPreview>);
-    let mut activity = use_signal(|| None::<HookActivityPage>);
+    let mut activity = use_signal(ActivityRead::default);
     let mut test_result = use_signal(|| None::<HookGateView>);
     let reload = use_callback(move |()| {
         let captured = source();
@@ -178,7 +186,74 @@ pub(crate) fn HooksSettingsPanel(
             s.busy = false;
             match result {
                 Ok(id) => s.editor = Some(form::template_editor(id, project, template)),
-                Err(e) => s.error = Some(e.to_string()),
+                Err(e) => crate::features::notice::show(app, e.to_string()),
+            }
+        });
+    });
+    let read_activity = use_callback(move |before_sequence: Option<i64>| {
+        let Some(hook) = state.peek().inspection.clone() else {
+            return;
+        };
+        if let Some(before) = before_sequence {
+            let current = activity.peek();
+            let available = current
+                .page
+                .as_ref()
+                .is_some_and(|page| page.next_before == Some(before));
+            if !available || current.loading || state.peek().busy {
+                return;
+            }
+        }
+        let generation = state.peek().inspection_generation.clone();
+        let captured = source();
+        if !captured.runtime_current() {
+            return;
+        }
+        {
+            let mut current = activity.write();
+            if before_sequence.is_none() {
+                current.page = None;
+            }
+            current.error = None;
+            current.loading = true;
+        }
+        captured.clone().spawn(async move {
+            let id = hook.id;
+            let result = match captured.connection.endpoint.as_ref() {
+                Ok(endpoint) => {
+                    endpoint
+                        .hook_activity(HookActivityRequest {
+                            hook_id: Some(id.clone()),
+                            before_sequence,
+                            limit: 50,
+                        })
+                        .await
+                }
+                Err(e) => Err(e.clone()),
+            };
+            if !captured.runtime_current()
+                || !state.try_peek().is_ok_and(|s| {
+                    s.inspection_generation == generation
+                        && s.inspection.as_ref().is_some_and(|v| v.id == id)
+                })
+            {
+                return;
+            }
+            if let Ok(page) = &result {
+                // An empty page does not prove an unacknowledged test never started.
+                if page.invocations.iter().any(|v| {
+                    v.is_test
+                        && Some(&v.event_id) == state.peek().uncertain_tests.get(&id)
+                        && !unsettled(v.state)
+                }) {
+                    state.write().uncertain_tests.remove(&id);
+                }
+            }
+            let mut current = activity.write();
+            current.loading = false;
+            match result {
+                Ok(page) => current.page = Some(page),
+                Err(error) => current.error = Some(error.to_string()),
             }
         });
     });
@@ -193,45 +268,13 @@ pub(crate) fn HooksSettingsPanel(
             s.inspection_generation = generation.clone();
         }
         preview.set(None);
-        activity.set(None);
         test_result.set(None);
         let captured = source();
-        let id = definition.id.clone();
+        let id = definition.id;
         let revision = definition.revision;
-        let preview_generation = generation.clone();
         captured.clone().spawn(async move {
             let result = match captured.connection.endpoint.as_ref() {
                 Ok(endpoint) => endpoint.preview_hook_test(id.clone(), revision).await,
-                Err(e) => Err(e.clone()),
-            };
-            if !captured.runtime_current()
-                || !state.try_peek().is_ok_and(|s| {
-                    s.inspection_generation == preview_generation
-                        && s.inspection
-                            .as_ref()
-                            .is_some_and(|v| v.id == id && v.revision == revision)
-                })
-            {
-                return;
-            }
-            match result {
-                Ok(value) => preview.set(Some(value)),
-                Err(e) => state.write().error = Some(e.to_string()),
-            }
-        });
-        let captured = source();
-        let id = definition.id;
-        captured.clone().spawn(async move {
-            let result = match captured.connection.endpoint.as_ref() {
-                Ok(endpoint) => {
-                    endpoint
-                        .hook_activity(HookActivityRequest {
-                            hook_id: Some(id.clone()),
-                            before_sequence: None,
-                            limit: 50,
-                        })
-                        .await
-                }
                 Err(e) => Err(e.clone()),
             };
             if !captured.runtime_current()
@@ -245,26 +288,11 @@ pub(crate) fn HooksSettingsPanel(
                 return;
             }
             match result {
-                Ok(page) => {
-                    // An empty page is NOT evidence that an unacknowledged test never
-                    // started. Clear uncertainty only after observing recorded facts.
-                    if page.invocations.iter().any(|v| {
-                        Some(&v.event_id) == state.peek().uncertain_tests.get(&id)
-                            && !matches!(
-                                v.state,
-                                HookInvocationState::Pending
-                                    | HookInvocationState::Running
-                                    | HookInvocationState::Unknown
-                            )
-                    }) {
-                        let mut s = state.write();
-                        s.uncertain_tests.remove(&id);
-                    }
-                    activity.set(Some(page));
-                }
-                Err(e) => state.write().error = Some(e.to_string()),
+                Ok(value) => preview.set(Some(value)),
+                Err(e) => crate::features::notice::show(app, e.to_string()),
             }
         });
+        read_activity.call(None);
     });
     let mutate_enable = use_callback(move |definition: HookDefinition| {
         if !enabled {
@@ -299,12 +327,13 @@ pub(crate) fn HooksSettingsPanel(
             s.busy = false;
             match result {
                 Ok(value) => replace(&mut s.rows, value),
-                Err(e) => {
-                    s.error = Some(format!(
+                Err(e) => crate::features::notice::show(
+                    app,
+                    format!(
                         "{} Inspect current support/activity before a new action.",
                         e
-                    ))
-                }
+                    ),
+                ),
             }
         });
     });
@@ -343,11 +372,10 @@ pub(crate) fn HooksSettingsPanel(
             s.busy = false;
             match result {
                 Ok(value) => replace(&mut s.rows, value),
-                Err(e) => {
-                    s.error = Some(format!(
-                        "Couldn't confirm the order change: {e}. Refresh before trying again."
-                    ))
-                }
+                Err(e) => crate::features::notice::show(
+                    app,
+                    format!("Couldn't confirm the order change: {e}. Refresh before trying again."),
+                ),
             }
         });
     });
@@ -397,7 +425,7 @@ pub(crate) fn HooksSettingsPanel(
                     replace(&mut s.rows, value.clone());
                     s.editor = Some(form::Editor::new(value.id, value.revision, value.draft));
                 }
-                Err(e) => s.error = Some(e.to_string()),
+                Err(e) => crate::features::notice::show(app, e.to_string()),
             }
         });
     });
@@ -409,6 +437,13 @@ pub(crate) fn HooksSettingsPanel(
             return;
         };
         if let Confirmation::Test(preview, id) = &action {
+            if activity.peek().loading
+                || state.peek().test_uncertain()
+                || !test_ready(activity.peek().page.as_ref())
+            {
+                return;
+            }
+            test_result.set(None);
             state
                 .write()
                 .uncertain_tests
@@ -447,6 +482,7 @@ pub(crate) fn HooksSettingsPanel(
                 }
                 Confirmation::Test(preview, operation_id) => {
                     let hook_id = preview.definition.id.clone();
+                    let revision = preview.definition.revision;
                     let result = async {
                         let endpoint = endpoint?;
                         endpoint
@@ -462,34 +498,27 @@ pub(crate) fn HooksSettingsPanel(
                     if !captured.runtime_current() || state.try_peek().is_err() {
                         return;
                     }
-                    match result {
-                        Ok(value) => {
-                            {
-                                let mut s = state.write();
-                                let uncertain = value.invocations.iter().any(|v| {
-                                    matches!(
-                                        v.state,
-                                        HookInvocationState::Unknown
-                                            | HookInvocationState::Pending
-                                            | HookInvocationState::Running
-                                    )
-                                });
-                                if !uncertain {
-                                    s.uncertain_tests.remove(&hook_id);
-                                }
-                            }
-                            test_result.set(Some(value));
-                            Ok(())
-                        }
-                        Err(error) => {
-                            if crate::features::settings_services::write_settled::<()>(&Err(
-                                error.clone()
-                            )) {
-                                state.write().uncertain_tests.remove(&hook_id);
-                            }
-                            Err(error)
-                        }
+                    let inspected = state
+                        .peek()
+                        .inspection
+                        .as_ref()
+                        .is_some_and(|hook| hook.id == hook_id && hook.revision == revision);
+                    let settled = match &result {
+                        Ok(value) => !value.invocations.iter().any(|v| unsettled(v.state)),
+                        Err(error) => crate::features::settings_services::write_settled::<()>(
+                            &Err(error.clone()),
+                        ),
+                    };
+                    if settled {
+                        state.write().uncertain_tests.remove(&hook_id);
                     }
+                    if inspected {
+                        if let Ok(value) = &result {
+                            test_result.set(Some(value.clone()));
+                        }
+                        read_activity.call(None);
+                    }
+                    result.map(|_| ())
                 }
             };
             let Ok(mut s) = state.try_write() else {
@@ -497,32 +526,43 @@ pub(crate) fn HooksSettingsPanel(
             };
             s.busy = false;
             if let Err(error) = result {
-                s.error = Some(format!(
-                    "{} Outcome may be unknown; inspect activity. No automatic effect retry.",
-                    error
-                ));
+                crate::features::notice::show(
+                    app,
+                    format!(
+                        "{} Outcome may be unknown; inspect activity. No automatic effect retry.",
+                        error
+                    ),
+                );
             }
         });
     });
     let begin_test = use_callback(move |()| {
+        let current = activity.peek();
+        let page = current.page.clone();
         if !enabled
-            || state().test_uncertain()
-            || activity().as_ref().is_none_or(|p| {
-                p.invocations.iter().any(|v| {
-                    matches!(
-                        v.state,
-                        HookInvocationState::Pending
-                            | HookInvocationState::Running
-                            | HookInvocationState::Unknown
-                    )
-                })
-            })
+            || state.peek().test_uncertain()
+            || current.loading
+            || !test_ready(page.as_ref())
         {
             return;
         }
-        let Some(value) = preview().filter(|v| v.support.available) else {
+        let Some(mut value) = preview().filter(|v| v.support.available) else {
             return;
         };
+        let unknown_test =
+            |v: &HookInvocationView| v.is_test && v.state == HookInvocationState::Unknown;
+        if page
+            .as_ref()
+            .is_some_and(|p| p.invocations.iter().any(unknown_test))
+            || test_result
+                .read()
+                .as_ref()
+                .is_some_and(|result| result.invocations.iter().any(unknown_test))
+        {
+            value.consequence.push_str(
+                " An earlier test may already have taken effect. This starts a new test.",
+            );
+        }
         let captured = source();
         let definition = value.definition.clone();
         let generation = state().inspection_generation;
@@ -543,7 +583,7 @@ pub(crate) fn HooksSettingsPanel(
             }
             match result {
                 Ok(id) => confirmation.set(Some(Confirmation::Test(value, id))),
-                Err(error) => state.write().error = Some(error.to_string()),
+                Err(error) => crate::features::notice::show(app, error.to_string()),
             }
         });
     });
@@ -551,42 +591,42 @@ pub(crate) fn HooksSettingsPanel(
         if !enabled {
             return;
         }
-        let Some(definitions) = state().import_preview else {
+        let Some(definitions) = state.peek().import_preview.clone() else {
             return;
         };
-        state.write().busy = true;
-        let captured = source();
-        let generation = state().generation;
-        captured.clone().spawn(async move {
-            let result = async {
-                let endpoint = captured
-                    .connection
-                    .endpoint
-                    .as_ref()
-                    .map_err(Clone::clone)?;
-                let retained = state.peek().import_request.clone();
-                let request = if let Some(request) = retained {
-                    request
-                } else {
-                    let mut requests = Vec::new();
-                    for draft in definitions {
-                        let id = endpoint.hook_identity().await?;
-                        requests.push(HookSaveRequest {
-                            id: id.clone(),
-                            expected_revision: 0,
-                            mutation_id: id,
-                            draft,
-                        });
-                    }
-                    let request = HookImportRequest {
-                        definitions: requests,
-                    };
-                    state.write().import_request = Some(request.clone());
-                    request
+        let retained = state.peek().import_request.clone();
+        let request = if let Some(request) = retained {
+            request
+        } else {
+            let mut requests = Vec::with_capacity(definitions.len());
+            for draft in definitions {
+                let Some(id) = crate::platform::submission_identity::opaque_id() else {
+                    crate::features::notice::show(app, "Couldn't prepare hook import.");
+                    return;
                 };
-                endpoint.import_hooks(request).await
+                requests.push(HookSaveRequest {
+                    id: id.clone(),
+                    expected_revision: 0,
+                    mutation_id: id,
+                    draft,
+                });
             }
-            .await;
+            HookImportRequest {
+                definitions: requests,
+            }
+        };
+        let captured = source();
+        let generation = state.peek().generation.clone();
+        {
+            let mut panel = state.write();
+            panel.busy = true;
+            panel.import_request = Some(request.clone());
+        }
+        captured.clone().spawn(async move {
+            let result = match captured.connection.endpoint.as_ref() {
+                Ok(endpoint) => endpoint.import_hooks(request).await,
+                Err(error) => Err(error.clone()),
+            };
             if !captured.runtime_current()
                 || !state.try_peek().is_ok_and(|s| s.generation == generation)
             {
@@ -605,7 +645,7 @@ pub(crate) fn HooksSettingsPanel(
                     s.import_preview = None;
                     s.import_open = false;
                 }
-                Err(e) => s.error = Some(e.to_string()),
+                Err(e) => crate::features::notice::show(app, e.to_string()),
             }
         });
     });
@@ -632,6 +672,7 @@ pub(crate) fn HooksSettingsPanel(
             reload,
             create,
             inspect,
+            read_activity,
             toggle: mutate_enable,
             reorder,
             begin_test,
@@ -641,12 +682,14 @@ pub(crate) fn HooksSettingsPanel(
     }
     let content = state();
     let test_uncertain = content.test_uncertain();
+    let activity = activity();
     rsx! {
         style { {include_str!("hooks/hooks.css")} }
         Section { class: "hooks-settings", inert: (!active).then_some("true"), aria_hidden: !active,
             if stale { p { role: "alert", "The machine or session changed. Your edits weren't applied." } }
             if let Some(error) = content.error { p { role: "alert", "{error}" } }
             if let Some(editor) = content.editor {
+
                 HookEditor { key: "{editor.id}", initial: editor, source, active: active && !stale, compact,
                     projects: projects.clone(), bots: bots.clone(),
                     on_back: move |_| state.write().editor = None,
@@ -659,7 +702,7 @@ pub(crate) fn HooksSettingsPanel(
                     oninput: move |e: FormEvent| { let mut s = state.write(); s.import_text = e.value(); s.import_preview = None; s.generation = Edit::default(); } }
                 Button { disabled: !enabled, onclick: move |_| {
                     let result = serde_json::from_str::<Vec<HookDraft>>(&state().import_text);
-                    let mut s = state.write(); match result { Ok(drafts) if !drafts.is_empty() && drafts.len() <= 32 => s.import_preview = Some(drafts), _ => s.error = Some("Paste a JSON array of 1–32 hooks.".into()) }
+                    let mut s = state.write(); match result { Ok(drafts) if !drafts.is_empty() && drafts.len() <= 32 => s.import_preview = Some(drafts), _ => crate::features::notice::show(app, "Paste a JSON array of 1–32 hooks.") }
                 }, "Preview definitions" }
                 if let Some(drafts) = content.import_preview { for draft in drafts { details { summary { "{draft.name} · {draft.event.label()} · {draft.action.label()} · disabled after import" }
                         pre { class: "whitespace-pre-wrap break-words text-xs", {serde_json::to_string_pretty(&draft).unwrap_or_else(|_| "Preview unavailable; do not import.".into())} }
@@ -675,12 +718,12 @@ pub(crate) fn HooksSettingsPanel(
             } else if let Some(definition) = content.inspection {
                 Div { class: "flex flex-wrap items-center gap-3", Button { onclick: move |_| state.write().inspection = None, "Back" }, h3 { "{definition.draft.name}" } }
                 if let Some(preview) = preview() { p { "{preview.support.reason}" } p { class: "text-sm text-kanto-muted", "{preview.consequence}" }
-                    Button { disabled: !enabled || !preview.support.available || test_uncertain || activity().as_ref().is_none_or(|p| p.invocations.iter().any(|v| matches!(v.state, HookInvocationState::Pending | HookInvocationState::Running | HookInvocationState::Unknown))), onclick: move |_| begin_test.call(()), "Test saved action…" }
-                    if test_uncertain { p { role: "status", "Couldn't get the test result. Check Activity before testing again." } }
+                    Button { disabled: !enabled || !preview.support.available || test_uncertain || activity.loading || !test_ready(activity.page.as_ref()), onclick: move |_| begin_test.call(()), "Test saved action…" }
                 }
                 if let Some(result) = test_result() { p { role: "status", "{result.explanation}" } for invocation in result.invocations { p { "{invocation.state.label()} · {invocation.summary}" } } }
                 Button { disabled: !enabled, onclick: move |_| inspect.call(definition.clone()), "Refresh activity and support" }
-                if let Some(page) = activity() {
+                if let Some(error) = activity.error { p { role: "alert", "{error}" } }
+                if let Some(page) = activity.page {
                     if page.invocations.is_empty() { p { "No recorded invocations in this page." } }
                     for invocation in page.invocations {
                         Div { class: "border-b border-kanto-border py-3", p { "{invocation.event.label()} · {invocation.state.label()}" }
@@ -691,13 +734,7 @@ pub(crate) fn HooksSettingsPanel(
                         }
                     }
                     if let Some(before) = page.next_before {
-                        Button { disabled: !enabled, onclick: move |_| {
-                            let captured = source(); let id = state().inspection.map(|v| v.id); let generation = state().inspection_generation; captured.clone().spawn(async move {
-                                let result = match captured.connection.endpoint.as_ref() { Ok(endpoint) => endpoint.hook_activity(HookActivityRequest { hook_id: id.clone(), before_sequence: Some(before), limit: 50 }).await, Err(e) => Err(e.clone()) };
-                                if !captured.runtime_current() || !state.try_peek().is_ok_and(|s| s.inspection_generation == generation && s.inspection.as_ref().map(|v| v.id.clone()) == id) { return; }
-                                match result { Ok(page) => activity.set(Some(page)), Err(e) => state.write().error = Some(e.to_string()) }
-                            });
-                        }, "Older activity" }
+                        Button { disabled: !enabled || activity.loading, onclick: move |_| read_activity.call(Some(before)), "Older activity" }
                     }
                 }
             } else {
@@ -741,6 +778,24 @@ pub(crate) fn HooksSettingsPanel(
         }
     }
 }
+fn test_ready(page: Option<&HookActivityPage>) -> bool {
+    page.is_some_and(|page| {
+        !page.invocations.iter().any(|row| {
+            matches!(
+                row.state,
+                HookInvocationState::Pending | HookInvocationState::Running
+            )
+        })
+    })
+}
+
+fn unsettled(state: HookInvocationState) -> bool {
+    matches!(
+        state,
+        HookInvocationState::Pending | HookInvocationState::Running | HookInvocationState::Unknown
+    )
+}
+
 fn replace(rows: &mut Option<Vec<HookDefinition>>, value: HookDefinition) {
     let Some(rows) = rows.as_mut() else {
         return;
@@ -811,7 +866,8 @@ fn HookEditor(
     on_saved: EventHandler<HookDefinition>,
 ) -> Element {
     let mut editor = use_signal(move || initial);
-    let mut discard = use_signal(|| false);
+    let notices = crate::features::notice::use_notices();
+    let mut discard = use_signal(|| None::<EventHandler<()>>);
     let mut comparison = use_signal(|| None::<HookDefinition>);
     let compare = use_callback(move |()| {
         if !active || editor.peek().pending || editor.peek().activity.composing {
@@ -835,34 +891,53 @@ fn HookEditor(
             match result {
                 Ok(rows) => match rows.into_iter().find(|row| row.id == id) {
                     Some(latest) => comparison.set(Some(latest)),
-                    None => {
-                        editor.write().error =
-                            Some("This hook no longer exists. Your edits are kept.".into())
-                    }
+                    None => notices.show("This hook no longer exists. Your edits are kept."),
                 },
-                Err(error) => editor.write().error = Some(error.to_string()),
+                Err(error) => notices.show(error.to_string()),
             }
         });
     });
-    let back = use_callback(move |()| {
-        if editor().pending || editor().activity.composing {
+    let back = use_callback(move |destination: EventHandler<()>| {
+        if !active || editor.peek().pending || editor.peek().activity.composing {
             return;
         }
-        // The wide page closes without asking, as the design does.
-        if editor().dirty() && compact {
-            discard.set(true);
+        if editor.peek().has_unsaved_changes() {
+            discard.set(Some(destination));
         } else {
-            on_back.call(());
+            destination.call(());
+        }
+    });
+    let settings = try_consume_context::<crate::features::settings::kit::DesktopSettingsState>();
+    let scope = dioxus::core::current_scope_id();
+    use_effect(use_reactive!(|active, compact| {
+        if let Some(settings) = settings {
+            let mut slot = settings.detail_back;
+            if active && !compact {
+                slot.set(Some((scope, back)));
+            } else if slot.peek().is_some_and(|(owner, _)| owner == scope) {
+                slot.set(None);
+            }
+        }
+    }));
+    use_drop(move || {
+        if let Some(settings) = settings {
+            let mut slot = settings.detail_back;
+            let owns_back = slot
+                .try_peek()
+                .is_ok_and(|entry| entry.is_some_and(|(owner, _)| owner == scope));
+            if owns_back {
+                slot.set(None);
+            }
         }
     });
     crate::features::back::use_back_handler(move || {
         if !active {
             return false;
         }
-        if discard() {
-            discard.set(false);
+        if discard.peek().is_some() {
+            discard.set(None);
         } else {
-            back.call(());
+            back.call(on_back);
         }
         true
     });
@@ -874,7 +949,7 @@ fn HookEditor(
         let draft = match editor().value() {
             Ok(draft) => draft,
             Err(error) => {
-                editor.write().error = Some(error);
+                notices.show(error);
                 return;
             }
         };
@@ -921,11 +996,11 @@ fn HookEditor(
                     e.expected_revision = definition.revision;
                     e.baseline = definition.draft.clone();
                     e.uncertain = None;
-                    if e.accepts(&edit) {
-                        e.error = None;
-                    } else {
-                        e.error = Some("Saved. Edits made since then were kept.".into());
+                    e.save_failed = false;
+                    if !e.accepts(&edit) {
+                        notices.show("Saved. Edits made since then were kept.");
                     }
+                    e.saved_edit = edit;
                     drop(e);
                     on_saved.call(definition);
                 }
@@ -933,8 +1008,11 @@ fn HookEditor(
                     // A definite refusal changed nothing, so the save is no longer uncertain.
                     if settled {
                         e.uncertain = None;
+                        notices.show(error.to_string());
+                    } else {
+                        notices.show("Couldn't confirm the save. Check the saved hooks before changing anything.");
                     }
-                    e.error = Some(error.to_string());
+                    e.save_failed = true;
                 }
             }
         });
@@ -953,35 +1031,43 @@ fn HookEditor(
                     e.baseline = latest.draft;
                     e.uncertain = None;
                     e.activity.edited();
-                    e.error = None;
+                    e.save_failed = false;
                 },
             }
         } }
     };
+    let discard_dialog = rsx! {
+        crate::primitives::motion::Presented { open: active && discard().is_some(),
+            if active && discard().is_some() {
+                crate::features::dialogs::ConfirmSettingsActionDialog {
+                    title: "Discard hook edits?",
+                    description: "Discard your changes to this hook?",
+                    action: "Discard and return",
+                    on_cancel: move |_| discard.set(None),
+                    on_confirm: move |_| {
+                        if let Some(destination) = discard.take() {
+                            destination.call(());
+                        }
+                    }
+                }
+            }
+        }
+    };
     if !compact {
         return rsx! {
             desktop::HookPage { editor, active, projects, bots, activity, on_remove,
-                on_save: move |_| save.call(()), on_close: move |_| back.call(()), on_compare: move |_| compare.call(()) }
+                on_save: move |_| save.call(()), on_close: move |_| back.call(on_back), on_compare: move |_| compare.call(()) }
             {compare_dialog}
+            {discard_dialog}
         };
     }
-    let footer = rsx! { form::HookActions { editor, active, compact, on_save: move |_| save.call(()), on_back: move |_| back.call(()) } };
-    let content = rsx! { form::HookForm { editor, active, compact, projects, bots, on_back: move |_| back.call(()) }
+    rsx! {
+        form::HookForm { editor, active, compact, projects, bots, on_back: move |_| back.call(on_back) }
         if editor().expected_revision > 0 {
             Button { disabled: !active || editor().pending || editor().activity.composing, onclick: move |_| compare.call(()), "Read and compare saved hook" }
         }
         {compare_dialog}
-        crate::primitives::motion::Presented { open: active && discard(),
-        if active && discard() { crate::features::dialogs::ConfirmSettingsActionDialog { title: "Discard hook edits?", description: "Discard your changes to this hook?", action: "Discard and return", on_cancel: move |_| discard.set(false), on_confirm: move |_| { discard.set(false); on_back.call(()); } } }
-        }
-    };
-    if compact {
-        rsx! { {content} {footer} }
-    } else {
-        rsx! { crate::features::dialogs::SettingsDialog {
-            title: editor().name, desktop: true, blocked: editor().pending || editor().activity.composing,
-            on_close: move |_| back.call(()), footer: Some(footer),
-            {content}
-        } }
+        {discard_dialog}
+        form::HookActions { editor, active, compact, on_save: move |_| save.call(()), on_back: move |_| back.call(on_back) }
     }
 }

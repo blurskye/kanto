@@ -6,10 +6,8 @@ use crate::{
     hooks::{HookNotificationDispatch, NotificationAdapter},
     integrations::communication::ConnectorRuntime,
 };
-use kanto_contracts::{
-    connectors::{ConnectorDeliveryRequest, DeliveryState},
-    hooks::{HookEventKind, HookOriginalOutcome},
-};
+use kanto_contracts::connectors::DeliveryState;
+use kanto_contracts::hooks::{HookEventKind, HookOriginalOutcome};
 
 /// Install only after ConnectorRuntime's actual pre-send eligibility check is wired to
 /// `hooks::require_notification_effect(resources, invocation_id)`. The outbox must retain
@@ -41,40 +39,59 @@ async fn notify(
             && dispatch.binding.principal_id == dispatch.principal.user_id(),
         "Notification lacks its captured permitted work binding."
     );
-    (dispatch.authority)().await?;
-    let message = text(dispatch.event, dispatch.outcome)?;
-    let receipt = connector
-        .enqueue_notification(&dispatch.invocation_id, &dispatch.binding, message)
-        .await?;
+    // The deadline bounds enqueue and how long we wait for the receipt.
+    // Any accepted delivery remains owned by the outbox.
+    if tokio::time::Instant::now() >= dispatch.deadline {
+        return Ok(HookEffectResult::Unknown);
+    }
+    let receipt = match tokio::time::timeout_at(dispatch.deadline, async {
+        (dispatch.authority)().await?;
+        let message = text(dispatch.event, dispatch.outcome)?;
+        connector
+            .enqueue_notification(&dispatch.invocation_id, &dispatch.binding, message)
+            .await
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => return Ok(HookEffectResult::Unknown),
+    };
     if let Some(result) = classify(receipt.state) {
         return Ok(result);
     }
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(u64::from(dispatch.timeout_seconds));
-    loop {
-        // Only enqueue/inspection has occurred here, never a dropped external
-        // send future. If it remains pending after stop/deadline, keep Unknown;
-        // ConnectorRuntime must reconcile its durable delivery, never replay it.
-        if (dispatch.authority)().await.is_err() {
-            return Ok(HookEffectResult::Unknown);
+    match tokio::time::timeout_at(dispatch.deadline, async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Some(result) = read_receipt(connector, &dispatch, &receipt.id).await? {
+                return Ok(result);
+            }
         }
-        let receipt = connector
-            .inspect_delivery(
-                &dispatch.principal,
-                ConnectorDeliveryRequest {
-                    operation_id: dispatch.invocation_id.clone(),
-                },
-            )
-            .await?;
-        if let Some(result) = receipt.and_then(|view| classify(view.state)) {
-            return Ok(result);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Ok(HookEffectResult::Unknown);
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    })
+    .await
+    {
+        Ok(result) => result,
+        // The outbox may have settled since the last poll. Read once without
+        // waiting for another poll or starting any new delivery.
+        Err(_) => Ok(read_receipt(connector, &dispatch, &receipt.id)
+            .await?
+            .unwrap_or(HookEffectResult::Unknown)),
     }
 }
+
+async fn read_receipt(
+    connector: &ConnectorRuntime,
+    dispatch: &HookNotificationDispatch,
+    id: &str,
+) -> Result<Option<HookEffectResult>> {
+    if (dispatch.authority)().await.is_err() {
+        return Ok(Some(HookEffectResult::Unknown));
+    }
+    Ok(connector
+        .delivery_by_id(&dispatch.principal, id)
+        .await?
+        .and_then(|view| classify(view.state)))
+}
+
 fn classify(state: DeliveryState) -> Option<HookEffectResult> {
     match state {
         DeliveryState::Sent => Some(HookEffectResult::Passed),

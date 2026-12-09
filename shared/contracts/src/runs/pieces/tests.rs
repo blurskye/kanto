@@ -1,4 +1,5 @@
 use super::*;
+use crate::runs::questions::MAX_OPTIONS;
 use serde_json::{json, Value};
 
 fn piece(value: Value) -> Result<Piece, String> {
@@ -20,7 +21,7 @@ fn every_kind_parses_and_validates() {
             {"label":"Name","type":"text"},{"label":"Age","type":"number"},
             {"label":"Plan","type":"select","options":["Free","Pro"]},{"label":"News","type":"checkbox"}]}),
         json!({"kind":"card","title":"Docs","body":"Read **this**","link":{"url":"https://example.com","label":"Open"}}),
-        json!({"kind":"progress","label":"Upload","value":40}),
+        json!({"kind":"progress","label":"Upload","value":40.5}),
         json!({"kind":"chart","type":"line","labels":["a","b"],"series":[{"name":"s","values":[1,2.5]}]}),
     ];
     let kinds: Vec<_> = all.into_iter().map(|v| piece(v).unwrap()).collect();
@@ -111,7 +112,11 @@ fn bad_descriptions_get_clear_errors() {
     assert!(
         err(json!({"kind":"choices","question":"q","options":options})).contains("2 to 8 options")
     );
-    assert!(err(json!({"kind":"form","fields":[]})).contains("1 to 8 fields"));
+    assert!(err(json!({"kind":"form","fields":[]})).contains("one and eight questions"));
+    assert!(err(json!({"kind":"choices","question":"q","options":[
+        {"label":"A","description":"x".repeat(2001)},{"label":"B"}
+    ]}))
+    .contains("option descriptions"));
     assert!(err(
         json!({"kind":"form","fields":[{"label":"p","type":"select","options":["only"]}]})
     )

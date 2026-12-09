@@ -12,20 +12,35 @@ spec.loader.exec_module(gate)
 
 
 class FrontendBoundaryTest(unittest.TestCase):
-    def test_desktop_and_mobile_are_guarded_as_remote_only(self):
-        for name in ("desktop", "mobile"):
-            self.assertIn(f"frontends/graphical/{name}/Cargo.toml", gate.CLEAN)
-            self.assertEqual(gate.SOURCE_SCAN[f"frontends/graphical/{name}/src"], gate.BACKEND)
-            self.assertNotIn(f"frontends/graphical/{name}/Cargo.toml", gate.ENTRY)
+    def test_desktop_and_mobile_are_guarded_as_client_only(self):
+        for name in ("native/desktop", "native/mobile_bridge"):
+            self.assertIn(f"frontends/{name}/Cargo.toml", gate.CLEAN)
+            self.assertEqual(gate.SOURCE_SCAN[f"frontends/{name}/src"], gate.BACKEND)
+            self.assertNotIn(f"frontends/{name}/Cargo.toml", gate.ENTRY)
 
     def test_dependency_aliases_and_target_build_deps_cannot_hide_backend(self):
         manifest = {
             "dependencies": {"hidden": {"package": "kanto-api"}},
             "dev-dependencies": {"kanto-client": {}},
-            "target": {"cfg(unix)": {"build-dependencies": {"helper": {"package": "kanto-runtime"}}}},
+            "target": {"cfg(unix)": {"build-dependencies": {
+                "helper": {"package": "kanto-runtime"},
+                "db": {"workspace": True},
+            }}},
         }
-        self.assertEqual(gate.direct_dependencies(manifest), {"kanto-api", "kanto-client", "kanto-runtime"})
-        self.assertEqual(gate.direct_dependencies(manifest, production_only=True), {"kanto-api", "kanto-runtime"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text(
+                '[workspace.dependencies.db]\npackage = "rusqlite"\nversion = "0.39"\n'
+            )
+            with patch.object(gate, "ROOT", root):
+                self.assertEqual(
+                    gate.direct_dependencies(manifest),
+                    {"kanto-api", "kanto-client", "kanto-runtime", "rusqlite"},
+                )
+                self.assertEqual(
+                    gate.direct_dependencies(manifest, production_only=True),
+                    {"kanto-api", "kanto-runtime", "rusqlite"},
+                )
 
     def scan_ingress(self, manifest):
         with tempfile.TemporaryDirectory() as directory:

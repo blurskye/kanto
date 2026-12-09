@@ -1,18 +1,34 @@
 //! Read a bounded tree from canonical runs, never from a UI's event cache.
 use crate::runs::context::AdmittedRunRequest;
 use crate::storage::db::{queries::runs as run_queries, Database};
-use kanto_contracts::runs::workers::{Worker, WorkerTree};
+use kanto_contracts::{
+    configuration::StoredAgent,
+    runs::workers::{Worker, WorkerTree},
+};
+use serde::Deserialize;
 
 pub fn list_definition() -> kanto_contracts::providers::wire::ToolDefinition {
-    crate::tools::registry::tool("subagent_list", "List your delegated workers and their descendants, active workers first. Use next_offset to inspect older workers. Background results arrive automatically; use this for inspection, not polling.", serde_json::json!({"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":false}))
+    crate::tools::registry::tool(
+        "subagent_list",
+        "List your delegated workers and their descendants, active workers first. Use next_offset to inspect older workers. Background results arrive automatically; use this for inspection, not polling.",
+        serde_json::json!({"type":"object","properties":{"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
+    )
 }
 
 pub fn stop_definition() -> kanto_contracts::providers::wire::ToolDefinition {
-    crate::tools::registry::tool("subagent_stop", "Stop one of your workers and all of its children. Waits for their final status. You cannot stop yourself, your parent or another agent's workers.", serde_json::json!({"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"],"additionalProperties":false}))
+    crate::tools::registry::tool(
+        "subagent_stop",
+        "Stop one of your workers and all of its children. Waits for their final status. You cannot stop yourself, your parent or another agent's workers.",
+        serde_json::json!({"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"],"additionalProperties":false}),
+    )
 }
 
 pub fn message_definition() -> kanto_contracts::providers::wire::ToolDefinition {
-    crate::tools::registry::tool("subagent_message", "Send instructions to one of your workers. A running worker reads them at its next safe boundary. A finished worker continues with its own history in a new linked attempt; wait for its result, or set background to receive a handle and an automatic report later.", serde_json::json!({"type":"object","properties":{"run_id":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":8192},"background":{"type":"boolean"}},"required":["run_id","message"],"additionalProperties":false}))
+    crate::tools::registry::tool(
+        "subagent_message",
+        "Send instructions to one of your workers. A running worker reads them at its next safe boundary. A finished worker continues with its own history in a new linked attempt; wait for its result, or set background to receive a handle and an automatic report later.",
+        serde_json::json!({"type":"object","properties":{"run_id":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":8192},"background":{"type":"boolean"}},"required":["run_id","message"],"additionalProperties":false}),
+    )
 }
 
 pub(crate) async fn require_descendant(
@@ -44,7 +60,24 @@ pub(crate) async fn require_descendant(
 /// JSON inside the tool output limit; `omitted` says how many were left out.
 const LIST_LIMIT: usize = 32;
 
-pub(crate) async fn list(database: &Database, caller: &str, offset: i64) -> anyhow::Result<String> {
+pub(crate) async fn list(
+    database: &Database,
+    caller: &str,
+    arguments: &serde_json::Value,
+) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Arguments {
+        #[serde(default)]
+        offset: i64,
+    }
+
+    anyhow::ensure!(
+        arguments.is_object(),
+        "Worker list arguments must be an object."
+    );
+    let Arguments { offset } = Arguments::deserialize(arguments)
+        .map_err(|error| anyhow::anyhow!("Invalid worker list arguments: {error}"))?;
     anyhow::ensure!(offset >= 0, "Worker offset must be nonnegative.");
     let rows =
         run_queries::workers::descendants(database, caller, LIST_LIMIT as i64, offset).await?;
@@ -89,7 +122,8 @@ mod tests {
     #[test]
     fn worker_uses_its_profile_then_the_main_agent_but_memory_has_its_own_name() {
         let configuration = serde_json::from_value(serde_json::json!({
-            "revision": 1, "preferences": kanto_contracts::configuration::AppPreferences::default(),
+            "revision": 1, "machine_name": null,
+            "preferences": kanto_contracts::configuration::AppPreferences::default(),
             "agents": [
                 {"id": "coding", "name": "Lead", "is_main_agent": true, "description": "",
                  "icon": "", "provider": "", "model": "", "default_thinking_variant": "", "prompt": ""},
@@ -152,7 +186,7 @@ pub(crate) async fn stop(
     super::cancellation::request_cancellation(context.database, worker).await?;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
-            crate::execution::command::jobs::settle_subtree(context.database, &context.handles, worker, true).await?;
+            crate::execution::settle_command_jobs(context.database, &context.handles, worker, true).await?;
             let runs = run_queries::cancellation::linked_agent_runs(context.database, worker).await?;
             let mut finished = true;
             for run in runs {
@@ -182,7 +216,10 @@ pub(crate) async fn message(
     background: bool,
 ) -> anyhow::Result<String> {
     let target = require_descendant(context.database, caller, worker).await?;
-    anyhow::ensure!(target.workflow.is_none(), "Workflow scripts cannot consume worker messages or resume. Use stop and inspect retained results.");
+    anyhow::ensure!(
+        target.workflow.is_none(),
+        "Workflow scripts cannot consume worker messages or resume. Use stop and inspect retained results."
+    );
     anyhow::ensure!(
         !message.trim().is_empty() && message.len() <= 8192,
         "A worker message requires 1–8192 bytes."
@@ -212,43 +249,69 @@ pub(super) fn name(request: &AdmittedRunRequest) -> &str {
     request
         .configuration
         .as_ref()
-        .and_then(|configuration| {
-            let agents = &configuration.agents;
-            let profile = request
-                .agent_id()
-                .and_then(|id| agents.iter().find(|agent| agent.id == id));
-            profile.or_else(|| {
-                let id = kanto_contracts::configuration::default_main_agent_id(
-                    agents
-                        .iter()
-                        .map(|agent| (agent.id.as_str(), agent.is_main_agent)),
-                )?;
-                agents.iter().find(|agent| agent.id == id)
-            })
+        .and_then(|configuration| profile_name(&configuration.agents, request.agent_id()))
+        .unwrap_or("Agent")
+}
+
+pub(crate) fn profile_name<'a>(
+    agents: &'a [StoredAgent],
+    agent_id: Option<&str>,
+) -> Option<&'a str> {
+    let profile = agent_id.and_then(|id| agents.iter().find(|agent| agent.id == id));
+    profile
+        .or_else(|| {
+            let id = kanto_contracts::configuration::default_main_agent_id(
+                agents
+                    .iter()
+                    .map(|agent| (agent.id.as_str(), agent.is_main_agent)),
+            )?;
+            agents.iter().find(|agent| agent.id == id)
         })
-        .map_or("Agent", |agent| agent.name.as_str())
+        .map(|agent| agent.name.as_str())
+}
+
+#[derive(Debug)]
+pub enum InspectError {
+    InvalidChat,
+    Forbidden,
+    Unavailable,
 }
 
 pub async fn inspect(
     database: &Database,
     principal: &str,
     chat: i64,
-) -> anyhow::Result<WorkerTree> {
-    anyhow::ensure!(chat > 0, "Choose a conversation first.");
-    let Some(root) = run_queries::latest_root_run(database, chat).await? else {
+) -> Result<WorkerTree, InspectError> {
+    if chat <= 0 {
+        return Err(InspectError::InvalidChat);
+    }
+    let unavailable = |_: anyhow::Error| InspectError::Unavailable;
+    let Some(root) = run_queries::latest_root_run(database, chat)
+        .await
+        .map_err(unavailable)?
+    else {
         return Ok(WorkerTree::default());
     };
     let (_, owner, _, _, _) = super::service::load_execution(database, &root)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Worker root is unavailable."))?;
-    anyhow::ensure!(
-        owner.execution_principal.as_deref() == Some(principal),
-        "Worker access is not authorized."
-    );
-    crate::tools::dispatch::authorize(database, &owner, owner.chat_id).await?;
-    let mut rows = run_queries::worker_rows(database, &root).await?;
-    let more = rows.len() > 256;
-    rows.truncate(256);
+        .await
+        .map_err(unavailable)?
+        .ok_or(InspectError::Unavailable)?;
+    if owner.execution_principal.as_deref() != Some(principal) {
+        return Err(InspectError::Forbidden);
+    }
+    let authorization_error = |error: anyhow::Error| {
+        if error.chain().any(crate::storage::db::is_driver_fault) {
+            InspectError::Unavailable
+        } else {
+            InspectError::Forbidden
+        }
+    };
+    crate::tools::dispatch::authorize(database, &owner, owner.chat_id)
+        .await
+        .map_err(authorization_error)?;
+    let (rows, more) = run_queries::worker_rows(database, &root)
+        .await
+        .map_err(unavailable)?;
     let mut workers = Vec::with_capacity(rows.len());
     // A current root does not confer access to any other attempt.
     // Check each historical root once before including any of its workers.
@@ -269,13 +332,21 @@ pub async fn inspect(
     ) in rows
     {
         if !allowed_roots.contains_key(&root_run_id) {
-            let allowed = match super::service::load_execution(database, &root_run_id).await? {
+            let allowed = match super::service::load_execution(database, &root_run_id)
+                .await
+                .map_err(unavailable)?
+            {
                 Some((_, owner, _, _, _))
                     if owner.execution_principal.as_deref() == Some(principal) =>
                 {
-                    crate::tools::dispatch::authorize(database, &owner, owner.chat_id)
+                    match crate::tools::dispatch::authorize(database, &owner, owner.chat_id)
                         .await
-                        .is_ok()
+                        .map_err(authorization_error)
+                    {
+                        Ok(_) => true,
+                        Err(InspectError::Forbidden) => false,
+                        Err(error) => return Err(error),
+                    }
                 }
                 _ => false,
             };
@@ -284,13 +355,12 @@ pub async fn inspect(
         if !allowed_roots[&root_run_id] {
             continue;
         }
-        let request = AdmittedRunRequest::decode_stored_snapshot(&json)?;
-        anyhow::ensure!(
-            request.execution_principal.as_deref() == Some(principal),
-            "Worker authority is inconsistent."
-        );
-        let status = super::lifecycle::parse_status(&status)?;
-        let phase = <kanto_contracts::runs::RunPhase as std::str::FromStr>::from_str(&phase)?;
+        let request = AdmittedRunRequest::decode_stored_snapshot(&json).map_err(unavailable)?;
+        if request.execution_principal.as_deref() != Some(principal) {
+            return Err(InspectError::Forbidden);
+        }
+        let status = super::lifecycle::parse_status(&status).map_err(unavailable)?;
+        let phase = phase.parse().map_err(|_| InspectError::Unavailable)?;
         let name = name(&request).to_owned();
         workers.push(Worker {
             run_id,
@@ -324,6 +394,7 @@ pub async fn inspect(
     }
     Ok(WorkerTree {
         root_run_id: Some(root),
+        root_chat_id: Some(owner.chat_id),
         workers,
         more,
     })
@@ -352,7 +423,9 @@ pub fn delegation_tool(
         .join("; ");
     Some(crate::tools::registry::tool(
         "subagent_start",
-        &format!("Delegate focused work to a configured subagent and wait for its result. Set background to start long, independent work instead: the call returns a worker handle at once, the worker keeps running if you finish your turn, and its final report reaches you automatically as a later message, so never poll for it. Use subagent_list to inspect your workers, subagent_message to redirect or continue one, and subagent_stop to stop its subtree. Set isolation to worktree to work in a separate Git checkout inside the project; unchanged checkouts are removed, while changes or commits keep the checkout and branch in the result. {guidance}"),
+        &format!(
+            "Delegate focused work to a configured subagent and wait for its result. Set background to start long, independent work instead: the call returns a worker handle at once, the worker keeps running if you finish your turn, and its final report reaches you automatically as a later message, so never poll for it. Use subagent_list to inspect your workers, subagent_message to redirect or continue one, and subagent_stop to stop its subtree. Set isolation to worktree to work in a separate Git checkout inside the project; unchanged checkouts are removed, while changes or commits keep the checkout and branch in the result. {guidance}"
+        ),
         serde_json::json!({
             "type": "object",
             "properties": {

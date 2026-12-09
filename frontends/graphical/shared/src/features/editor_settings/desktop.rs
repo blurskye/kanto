@@ -1,13 +1,14 @@
-//! Wide Editor & terminal page: rows that save as soon as they change, and
-//! dialogs for a custom program and for one language's server.
+//! Wide Editor & terminal page: everything saves as soon as it changes;
+//! one language's server opens as its own page.
 use super::*;
 use crate::{
     components::shared::dropdown::{Dropdown, DropdownOption},
-    features::{
-        settings::kit::{SkCard, SkIcon, SkPage, SkRow, SkSection, SkSwitch},
-        settings_controls::SettingsModal,
+    features::settings::kit::{
+        DetailAction, DetailPage, SkAddRow, SkCard, SkField, SkIcon, SkPage, SkRow, SkSaved,
+        SkSection, SkSwitch,
     },
 };
+use kanto_contracts::configuration::same_application_language;
 
 /// Editors offered by name. The known graphical ones open with `--wait`, so
 /// Kanto waits for the file to close.
@@ -65,48 +66,79 @@ fn usual_server(id: &str) -> Option<&'static str> {
 
 /// Which editor menu entry the saved editor is.
 pub(super) fn editor_kind(editor: Option<&EditorCommand>) -> &'static str {
-    match editor.map(|command| command.executable.as_str()) {
+    match editor {
         None => "builtin",
-        Some("code") => "code",
-        Some("zed") => "zed",
+        Some(command) if matches!(command.arguments.as_slice(), [arg] if arg == "--wait") => {
+            match command.executable.as_str() {
+                "code" => "code",
+                "zed" => "zed",
+                _ => "custom",
+            }
+        }
         Some(_) => "custom",
     }
 }
 
-fn one_line(command: &EditorCommand) -> String {
-    std::iter::once(command.executable.as_str())
-        .chain(command.arguments.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Arguments as one line; saved back split on spaces.
+fn args_line(command: Option<&EditorCommand>) -> String {
+    command.map(|c| c.arguments.join(" ")).unwrap_or_default()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Program {
-    Editor,
-    Shell,
+fn to_args(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
 }
+
+/// The program with the arguments it had. An empty program clears it.
+fn with_program(was: Option<&EditorCommand>, program: String) -> Option<EditorCommand> {
+    (!program.is_empty()).then(|| EditorCommand {
+        executable: program,
+        arguments: was.map(|c| c.arguments.clone()).unwrap_or_default(),
+    })
+}
+
+type Edit = Box<dyn FnOnce(&mut EditorPreferences)>;
 
 #[component]
 pub(super) fn EditorPage(
-    app: Signal<AppState>,
     draft: Signal<Option<Draft>>,
-    error: Signal<Option<String>>,
     current: bool,
+    servers: Servers,
+    on_setup: Callback<KnownLspServer>,
     // Saves the form; `Some` saves only the Vim switch.
     on_save: Callback<Option<bool>>,
     actions: Element,
     show_actions: bool,
 ) -> Element {
     let mut draft = draft;
-    let mut program = use_signal(|| None::<Program>);
     let mut language = use_signal(|| None::<usize>);
+    let mut tick = use_signal(|| false);
+    let mut seen = use_signal(|| None::<i64>);
+    let notices = crate::features::notice::use_notices();
+    // A quiet Saved tick each time a save lands.
+    use_effect(move || {
+        let Some(revision) = draft.read().as_ref().map(|d| d.base.revision) else {
+            return;
+        };
+        let before = *seen.peek();
+        if before == Some(revision) {
+            return;
+        }
+        seen.set(Some(revision));
+        if before.is_some_and(|before| before < revision) {
+            tick.set(true);
+            spawn(async move {
+                futures_timer::Delay::new(std::time::Duration::from_millis(1600)).await;
+                tick.set(false);
+            });
+        }
+    });
     let Some(value) = draft() else {
         return rsx! {};
     };
     let blocked = !current || value.pending || value.composing;
     let saved = value.base.preferences.editor.clone();
     let kind = editor_kind(saved.external_editor.as_ref());
-    let mut edit = move |change: Box<dyn FnOnce(&mut EditorPreferences)>| {
+    let mut edit = move |change: Edit| {
         draft.with_mut(|d| {
             if let Some(d) = d {
                 change(&mut d.value);
@@ -115,6 +147,17 @@ pub(super) fn EditorPage(
         });
         on_save.call(None);
     };
+    if let Some(index) = language() {
+        return rsx! {
+            style { dangerous_inner_html: crate::features::permissions_settings::TOOLS_CSS }
+            LanguagePage { key: "{index}", index, blocked, rows: value.value.language_servers.clone(), saved: tick(),
+                on_close: move |_| language.set(None),
+                on_save: move |(rows, close): (Vec<LanguageServerChoice>, bool)| {
+                    if close { language.set(None); }
+                    edit(Box::new(move |v| v.language_servers = rows));
+                } }
+        };
+    }
     let options: Vec<DropdownOption> = EDITORS
         .iter()
         .map(|(value, label)| DropdownOption {
@@ -122,33 +165,39 @@ pub(super) fn EditorPage(
             label: (*label).to_owned(),
         })
         .collect();
-    let custom = saved
+    let program = saved
         .external_editor
         .as_ref()
-        .map(one_line)
+        .map(|c| c.executable.clone())
         .unwrap_or_default();
+    let editor_args = args_line(saved.external_editor.as_ref());
+    let editor_was = saved.external_editor.clone();
     let shell = saved
         .shell
         .as_ref()
-        .map(|command| command.executable.clone())
-        .unwrap_or_else(|| "System default".to_owned());
+        .map(|c| c.executable.clone())
+        .unwrap_or_default();
+    let shell_args = args_line(saved.shell.as_ref());
+    let shell_was = saved.shell.clone();
+    let no_shell = saved.shell.is_none();
     let vim = saved.vim_mode;
     let count = value.value.language_servers.len();
     rsx! {
         style { dangerous_inner_html: crate::features::permissions_settings::TOOLS_CSS }
         SkPage { label: "Editor and terminal",
             if !current { p { class: "sk-alert", role: "alert", "The machine changed. Your edits weren't applied." } }
-            if let Some(message) = error() { p { class: "sk-alert", role: "alert", "{message}" } }
             if show_actions { div { {actions} } }
-            SkSection { title: "Editor",
+            SkSection { title: "Editor", actions: rsx! { SkSaved { on: tick() } },
                 SkCard {
-                    SkRow { title: "Editor",
+                    SkRow { title: "Editor", icon: "edit",
                         end: rsx! { div { class: "sk-control-narrow",
-                            Dropdown { aria_label: "Editor", value: kind.to_owned(), options,
+                            Dropdown { aria_label: "Editor", value: kind.to_owned(), options, disabled: blocked,
                                 on_change: move |picked: String| {
                                     if blocked { return; }
                                     match picked.as_str() {
-                                        "custom" => program.set(Some(Program::Editor)),
+                                        "custom" => if kind != "custom" {
+                                            edit(Box::new(|v| v.external_editor = Some(EditorCommand { executable: "editor".into(), arguments: Vec::new() })));
+                                        },
                                         "builtin" => edit(Box::new(|v| v.external_editor = None)),
                                         name => {
                                             let name = name.to_owned();
@@ -158,114 +207,101 @@ pub(super) fn EditorPage(
                                 } }
                         } }
                     }
-                    if kind == "custom" {
-                        SkRow { title: "Command", meta: custom, onclick: move |_| if !blocked { program.set(Some(Program::Editor)) } }
-                    }
-                    SkRow { title: "Vim keys",
+                    SkRow { title: "Vim keys", icon: "keyboard",
                         end: rsx! { SkSwitch { label: "Vim keys", value: vim, disabled: blocked, on_change: move |on: bool| on_save.call(Some(on)) } }
+                    }
+                }
+                if kind == "custom" {
+                    div { class: "sk-form",
+                        SkField { label: "Program",
+                            SaveInput { key: "{program}", label: "Editor program", placeholder: "code", value: program.clone(), disabled: blocked,
+                                on_save: move |next: String| {
+                                    let command = with_program(editor_was.as_ref(), next);
+                                    if command.as_ref().is_some_and(|c| !c.valid()) { notices.show("That program can't be used."); return; }
+                                    edit(Box::new(move |v| v.external_editor = command));
+                                } }
+                        }
+                        SkField { label: "Arguments", hint: "Graphical editors need a wait option",
+                            SaveInput { key: "{editor_args}", label: "Editor arguments", placeholder: "--wait", value: editor_args.clone(), disabled: blocked,
+                                on_save: move |next: String| {
+                                    let args = to_args(&next);
+                                    if args.len() > 32 { notices.show("Use at most 32 arguments."); return; }
+                                    edit(Box::new(move |v| if let Some(c) = v.external_editor.as_mut() { c.arguments = args; }));
+                                } }
+                        }
                     }
                 }
             }
             SkSection { title: "Terminal",
-                SkCard {
-                    SkRow { title: "Shell", meta: shell, onclick: move |_| if !blocked { program.set(Some(Program::Shell)) } }
+                div { class: "sk-form",
+                    SkField { label: "Shell",
+                        SaveInput { key: "{shell}", label: "Shell", placeholder: "System default", value: shell.clone(), disabled: blocked,
+                            on_save: move |next: String| {
+                                let command = with_program(shell_was.as_ref(), next);
+                                if command.as_ref().is_some_and(|c| !c.valid()) { notices.show("That shell can't be used."); return; }
+                                edit(Box::new(move |v| v.shell = command));
+                            } }
+                    }
+                    SkField { label: "Arguments",
+                        SaveInput { key: "{shell_args}", label: "Shell arguments", placeholder: "-l", value: shell_args.clone(), disabled: blocked || no_shell,
+                            on_save: move |next: String| {
+                                let args = to_args(&next);
+                                if args.len() > 32 { notices.show("Use at most 32 arguments."); return; }
+                                edit(Box::new(move |v| if let Some(c) = v.shell.as_mut() { c.arguments = args; }));
+                            } }
+                    }
                 }
             }
             SkSection { title: "Language servers",
-                actions: rsx! {
-                    Button { r#type: "button", class: "sk-btn", disabled: blocked || count >= 32,
-                        onclick: move |_| language.set(Some(count)),
-                        SkIcon { name: "plus", size: 14 } "Add language" }
-                },
                 SkCard {
                     for (index, row) in value.value.language_servers.iter().enumerate() {
-                        SkRow { key: "{row.language}", title: language_name(&row.language), meta: row.server_id.clone().unwrap_or_default(),
-                            onclick: move |_| if !blocked { language.set(Some(index)) },
-                            end: rsx! {
-                                if row.server_id.is_none() { span { class: "sk-chip", "Off" } }
-                                SkIcon { name: "right", size: 15 }
-                            }
-                        }
+                        SkRow { key: "{row.language}", title: language_name(&row.language), icon: "code",
+                            meta: row.server_id.clone().unwrap_or_else(|| "Off".to_owned()),
+                            onclick: move |_| if !blocked { language.set(Some(index)) } }
                     }
-                    if value.value.language_servers.is_empty() { div { class: "sk-empty", "No overrides" } }
-                    FoundServers { app, draft, error }
+                    if value.value.language_servers.is_empty() { p { class: "sk-empty-line", "Using the defaults" } }
+                    FoundServers { servers, draft, current, on_setup }
+                    SkAddRow { label: "Add language", disabled: blocked || count >= 32, on_click: move |_| language.set(Some(count)) }
                 }
             }
             SkSection { title: "Agent",
                 SkCard {
-                    SkRow { title: "Code tools for the agent",
+                    SkRow { title: "Code tools for the agent", icon: "code",
                         end: rsx! { SkSwitch { label: "Code tools for the agent", value: saved.code_tools, disabled: blocked,
                             on_change: move |on: bool| edit(Box::new(move |v| v.code_tools = on)) } }
                     }
-                    SkRow { title: "Format files after agent edits",
+                    SkRow { title: "Format files after agent edits", icon: "file",
                         end: rsx! { SkSwitch { label: "Format files after agent edits", value: saved.format_after_edits, disabled: blocked,
                             on_change: move |on: bool| edit(Box::new(move |v| v.format_after_edits = on)) } }
                     }
                 }
             }
         }
-        if let Some(kind) = program() {
-            ProgramModal { kind, blocked, value: if kind == Program::Editor { saved.external_editor.clone() } else { saved.shell.clone() },
-                on_close: move |_| program.set(None),
-                on_save: move |next: Option<EditorCommand>| {
-                    program.set(None);
-                    edit(Box::new(move |v| if kind == Program::Editor { v.external_editor = next } else { v.shell = next }));
-                } }
-        }
-        if let Some(index) = language() {
-            LanguageModal { index, blocked, rows: value.value.language_servers.clone(),
-                on_close: move |_| language.set(None),
-                on_save: move |rows: Vec<LanguageServerChoice>| {
-                    language.set(None);
-                    edit(Box::new(move |v| v.language_servers = rows));
-                } }
-        }
     }
 }
 
+/// A one-line text field that saves when typing ends (blur or Enter).
+/// Keyed by its saved value, so a save elsewhere resets it.
 #[component]
-fn ProgramModal(
-    kind: Program,
-    blocked: bool,
-    value: Option<EditorCommand>,
-    on_close: EventHandler<()>,
-    on_save: EventHandler<Option<EditorCommand>>,
+fn SaveInput(
+    label: String,
+    placeholder: String,
+    value: String,
+    #[props(default)] disabled: bool,
+    on_save: EventHandler<String>,
 ) -> Element {
-    let initial = value.clone();
-    let mut name = use_signal(|| {
-        initial
-            .as_ref()
-            .map(|c| c.executable.clone())
-            .unwrap_or_default()
-    });
-    let mut arguments = use_signal(|| {
-        value
-            .as_ref()
-            .map(|c| c.arguments.join(" "))
-            .unwrap_or_default()
-    });
-    let editor = kind == Program::Editor;
-    rsx! {
-        SettingsModal { title: if editor { "Custom editor" } else { "Shell" }, open: true, on_close: move |_| on_close.call(()),
-            footer: rsx! {
-                span { class: "settings-modal-grow" }
-                Button { r#type: "button", class: "sk-btn", onclick: move |_| on_close.call(()), "Cancel" }
-                Button { r#type: "button", class: "sk-btn primary", disabled: blocked,
-                    onclick: move |_| {
-                        let executable = name().trim().to_owned();
-                        on_save.call((!executable.is_empty()).then(|| EditorCommand {
-                            executable,
-                            arguments: arguments().split_whitespace().map(str::to_owned).collect(),
-                        }));
-                    }, "Save" }
-            },
-            div { class: "sk-form",
-                label { class: "sk-field", span { "Program" }
-                    Input { class: "sk-input mono", placeholder: if editor { "code" } else { "/bin/zsh" }, autofocus: true, value: name(), oninput: move |e: FormEvent| name.set(e.value()) } }
-                label { class: "sk-field", span { "Arguments" }
-                    Input { class: "sk-input mono", placeholder: if editor { "--wait" } else { "-l" }, value: arguments(), oninput: move |e: FormEvent| arguments.set(e.value()) } }
-            }
+    let mut text = use_signal(|| value.clone());
+    let commit = use_callback(move |_: ()| {
+        let next = text.peek().trim().to_owned();
+        if next != value.trim() {
+            on_save.call(next);
         }
+    });
+    rsx! {
+        Input { class: "sk-input mono", aria_label: label, placeholder, disabled, value: text(),
+            oninput: move |event: FormEvent| text.set(event.value()),
+            onblur: move |_| commit.call(()),
+            onkeydown: move |event: KeyboardEvent| if event.key() == Key::Enter { commit.call(()) } }
     }
 }
 
@@ -289,7 +325,10 @@ pub(super) fn language_options(
             LANGUAGES
                 .iter()
                 .filter(|(id, _, _)| {
-                    !adding || !rows.iter().any(|row| row.language.eq_ignore_ascii_case(id))
+                    !adding
+                        || !rows
+                            .iter()
+                            .any(|row| same_application_language(&row.language, id))
                 })
                 .map(|(id, name, _)| DropdownOption {
                     value: (*id).to_owned(),
@@ -299,13 +338,47 @@ pub(super) fn language_options(
         .collect()
 }
 
+/// The rows with `row` put at `index` (added past the end), or what is wrong with it.
+pub(super) fn place_language(
+    rows: &[LanguageServerChoice],
+    index: usize,
+    row: &LanguageServerChoice,
+) -> Result<Vec<LanguageServerChoice>, &'static str> {
+    let mut next = row.clone();
+    next.language = next.language.trim().to_owned();
+    next.server_id = next
+        .server_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if next.language.is_empty() {
+        return Err("Choose a language.");
+    }
+    if rows
+        .iter()
+        .enumerate()
+        .any(|(at, r)| at != index && same_application_language(&r.language, &next.language))
+    {
+        return Err("That language is already set up.");
+    }
+    let mut rows = rows.to_vec();
+    if index < rows.len() {
+        rows[index] = next;
+    } else {
+        rows.push(next);
+    }
+    Ok(rows)
+}
+
+/// One language's server. A saved language saves each change at once; a new
+/// one is added from the footer.
 #[component]
-fn LanguageModal(
+fn LanguagePage(
     index: usize,
     blocked: bool,
     rows: Vec<LanguageServerChoice>,
+    saved: bool,
     on_close: EventHandler<()>,
-    on_save: EventHandler<Vec<LanguageServerChoice>>,
+    on_save: EventHandler<(Vec<LanguageServerChoice>, bool)>,
 ) -> Element {
     let existing = rows.get(index).cloned();
     let adding = existing.is_none();
@@ -317,124 +390,140 @@ fn LanguageModal(
             diagnostics: true,
         })
     });
-    let mut problem = use_signal(|| None::<&'static str>);
-    let options = language_options(&rows, index, &row().language);
+    let mut error = use_signal(String::new);
+    let current = row();
+    let problem = place_language(&rows, index, &current).err().unwrap_or("");
+    let options = language_options(&rows, index, &current.language);
+    let commit = {
+        let rows = rows.clone();
+        use_callback(
+            move |close: bool| match place_language(&rows, index, &row.peek()) {
+                Ok(next) => {
+                    error.set(String::new());
+                    on_save.call((next, close));
+                }
+                Err(message) => error.set(message.to_owned()),
+            },
+        )
+    };
+    // A saved language: every change saves.
+    let mut change = move |apply: Box<dyn FnOnce(&mut LanguageServerChoice)>| {
+        row.with_mut(|r| apply(r));
+        if !adding && !blocked {
+            commit.call(false);
+        }
+    };
     let title = existing
         .as_ref()
         .map(|r| language_name(&r.language))
-        .unwrap_or_else(|| "Add language".to_owned());
-    let save_rows = rows.clone();
-    let remove_rows = rows.clone();
+        .unwrap_or_else(|| "New language".to_owned());
+    let menu = if adding {
+        Vec::new()
+    } else {
+        let name = title.clone();
+        let rows = rows.clone();
+        vec![DetailAction::new(
+            format!("Delete {name}"),
+            EventHandler::new(move |_| {
+                let mut next = rows.clone();
+                next.remove(index);
+                on_save.call((next, true));
+            }),
+        )
+        .icon("trash")
+        .danger(
+            format!("Delete {name}?"),
+            "Kanto falls back to its default for it.",
+            "Delete",
+        )]
+    };
+    let alert = if !error().is_empty() {
+        error()
+    } else if !adding {
+        problem.to_owned()
+    } else {
+        String::new()
+    };
     rsx! {
-        SettingsModal { title, open: true, on_close: move |_| on_close.call(()),
-            footer: rsx! {
-                if !adding {
-                    Button { r#type: "button", class: "sk-btn danger", disabled: blocked,
-                        onclick: move |_| { let mut rows = remove_rows.clone(); rows.remove(index); on_save.call(rows); }, "Remove" }
-                }
-                span { class: "settings-modal-grow" }
+        DetailPage { title, saved, menu,
+            lead: rsx! { span { class: "sk-hero-icon", SkIcon { name: "code", size: 20 } } },
+            on_close: move |_| on_close.call(()),
+            footer: adding.then(|| rsx! {
+                span { class: "grow" }
                 Button { r#type: "button", class: "sk-btn", onclick: move |_| on_close.call(()), "Cancel" }
-                Button { r#type: "button", class: "sk-btn primary", disabled: blocked,
-                    onclick: move |_| {
-                        let mut next = row();
-                        next.language = next.language.trim().to_owned();
-                        next.server_id = next.server_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-                        if next.language.is_empty() { problem.set(Some("Choose a language.")); return; }
-                        if save_rows.iter().enumerate().any(|(at, r)| at != index && r.language.eq_ignore_ascii_case(&next.language)) {
-                            problem.set(Some("That language is already set up.")); return;
-                        }
-                        let mut rows = save_rows.clone();
-                        if index < rows.len() { rows[index] = next; } else { rows.push(next); }
-                        on_save.call(rows);
-                    }, if adding { "Add" } else { "Save" } }
-            },
-            div { class: "sk-form",
-                div { class: "sk-grid",
-                    div { class: "sk-field", span { "Language" }
-                        Dropdown { aria_label: "Language", searchable: true, placeholder: "Choose", value: row().language, options,
-                            on_change: move |picked: String| {
-                                let was = usual_server(&row.peek().language);
-                                let mut next = row();
-                                let keep = next.server_id.as_deref().is_some_and(|s| !s.is_empty() && Some(s) != was);
-                                if adding && !keep { next.server_id = usual_server(&picked).map(str::to_owned); }
-                                next.language = picked;
-                                row.set(next);
-                            } }
+                Button { r#type: "button", class: "sk-btn primary", disabled: blocked, onclick: move |_| commit.call(true), "Add language" }
+            }),
+            section { aria_label: "Server",
+                Div { class: "sk-section-head", h2 { "Server" } }
+                SkCard {
+                    SkRow { title: "Language", icon: "code",
+                        end: rsx! { div { class: "sk-control-narrow",
+                            Dropdown { aria_label: "Language", searchable: true, placeholder: "Choose", value: current.language.clone(), options, disabled: blocked,
+                                on_change: move |picked: String| {
+                                    let was = usual_server(&row.peek().language);
+                                    change(Box::new(move |r| {
+                                        let keep = r.server_id.as_deref().is_some_and(|s| !s.is_empty() && Some(s) != was);
+                                        if adding && !keep { r.server_id = usual_server(&picked).map(str::to_owned); }
+                                        r.language = picked;
+                                    }));
+                                } }
+                        } }
                     }
-                    label { class: "sk-field", span { "Server" }
-                        Input { class: "sk-input mono", placeholder: "Off if empty", value: row().server_id.unwrap_or_default(),
-                            oninput: move |e: FormEvent| row.write().server_id = Some(e.value()) }
+                    SkRow { title: "Formatting", icon: "file",
+                        end: rsx! { SkSwitch { label: "Formatting", value: current.formatting, disabled: blocked,
+                            on_change: move |on: bool| change(Box::new(move |r| r.formatting = on)) } }
+                    }
+                    SkRow { title: "Diagnostics", icon: "error",
+                        end: rsx! { SkSwitch { label: "Diagnostics", value: current.diagnostics, disabled: blocked,
+                            on_change: move |on: bool| change(Box::new(move |r| r.diagnostics = on)) } }
                     }
                 }
-                div { class: "sk-inline", span { "Formatting" }
-                    SkSwitch { label: "Formatting", value: row().formatting, on_change: move |on: bool| row.write().formatting = on } }
-                div { class: "sk-inline", span { "Diagnostics" }
-                    SkSwitch { label: "Diagnostics", value: row().diagnostics, on_change: move |on: bool| row.write().diagnostics = on } }
-                if let Some(message) = problem() { p { class: "sk-alert", role: "alert", "{message}" } }
+                div { class: "sk-form",
+                    SkField { label: "Server", hint: "Off if empty",
+                        Input { class: "sk-input mono", placeholder: "rust-analyzer", disabled: blocked, value: current.server_id.clone().unwrap_or_default(),
+                            oninput: move |e: FormEvent| row.write().server_id = Some(e.value()),
+                            onblur: move |_| if !adding && !blocked { commit.call(false) } }
+                    }
+                }
             }
+            if !alert.is_empty() { p { class: "sk-alert", role: "alert", "{alert}" } }
         }
     }
 }
 
-/// Servers found on the computer Kanto runs on that are not set up yet. Kanto
-/// only runs a server after it is set up, so each gets a Set up button.
 #[component]
 fn FoundServers(
-    app: Signal<AppState>,
+    servers: Servers,
     draft: Signal<Option<Draft>>,
-    error: Signal<Option<String>>,
+    current: bool,
+    on_setup: Callback<KnownLspServer>,
 ) -> Element {
-    let source = use_hook(move || {
-        super::super::settings_services::RequestOwner::runtime(run_view::capture(app))
-    });
-    let trusted = use_signal(Vec::<TrustedServerView>::new);
-    let mut found = use_signal(Vec::<KnownLspServer>::new);
-    let status = use_signal(|| None::<String>);
-    let busy = use_signal(|| false);
-    let signals = TrustSignals {
-        app,
-        draft,
-        error,
-        trusted,
-        status,
-        busy,
+    let Some(draft) = draft() else {
+        return rsx! {};
     };
-    let load_source = source.clone();
-    use_effect(move || {
-        let source = load_source.clone();
-        spawn(async move {
-            let listed = async {
-                source.revalidate().await?;
-                let endpoint = source.endpoint()?;
-                let servers = endpoint.trusted_language_servers().await?;
-                let known = endpoint.known_language_servers().await?;
-                Ok::<_, kanto_client::connection::ClientError>((servers, known))
-            }
-            .await;
-            if let Ok((servers, known)) = listed {
-                let mut trusted = signals.trusted;
-                trusted.set(servers);
-                found.set(known);
-            }
-        });
-    });
-    let current = source.current();
-    let waiting: Vec<KnownLspServer> = found()
-        .into_iter()
-        .filter(|server| {
-            server.path.is_some() && !trusted().iter().any(|view| view.id == server.id)
-        })
-        .collect();
+    let waiting = (servers.found)().unwrap_or_default();
     rsx! {
-        for server in waiting {
-            SkRow { key: "found-{server.id}", title: server.id.clone(), meta: format!("Found for {}", language_name(&server.language_id)),
-                end: rsx! {
-                    Button { r#type: "button", class: "sk-btn", disabled: !current || busy(),
-                        onclick: { let source = source.clone(); let server = server.clone(); move |_| set_up(signals, source.clone(), server.clone()) },
-                        "Set up" }
-                } }
+        for (server, registration) in waiting.into_iter().map(|server| {
+            let registration = servers.registration(&server);
+            (server, registration)
+        }) {
+            if (registration == Registration::Compatible && !saved_server(&draft, &server))
+                || (registration == Registration::Missing && server.path.is_some())
+            {
+                SkRow { key: "found-{server.id}", title: server.id.clone(),
+                    meta: if registration == Registration::Compatible {
+                        "Registered".to_owned()
+                    } else {
+                        format!("Found for {}", language_name(&server.language_id))
+                    },
+                    end: rsx! {
+                        Button { r#type: "button", class: "sk-btn", disabled: !current || setup_request(&draft, &server).is_none(),
+                            onclick: { let server = server.clone(); move |_| on_setup.call(server.clone()) },
+                            if registration == Registration::Compatible { "Enable" } else { "Set up" } }
+                    } }
+            }
         }
-        if let Some(message) = status() { p { class: "sk-note", role: "status", "{message}" } }
+        ServerDiscoveryError { servers }
     }
 }
 
@@ -444,11 +533,16 @@ mod tests {
 
     fn page(configuration: Configuration) -> String {
         fn scene(configuration: Configuration) -> Element {
-            let app = use_signal(AppState::default);
             let draft = use_signal(|| Some(Draft::new(configuration.clone())));
-            let error = use_signal(|| None::<String>);
+            let servers = Servers {
+                found: use_signal(|| None),
+                registered: use_signal(Default::default),
+                error: use_signal(|| None),
+                retry: use_signal(|| ()),
+            };
+            let on_setup = use_callback(|_: KnownLspServer| {});
             let on_save = use_callback(|_: Option<bool>| {});
-            rsx! { EditorPage { app, draft, error, current: true, on_save, actions: rsx! {}, show_actions: false } }
+            rsx! { EditorPage { draft, current: true, servers, on_setup, on_save, actions: rsx! {}, show_actions: false } }
         }
         let mut dom = VirtualDom::new_with_props(scene, configuration);
         dom.rebuild_in_place();
@@ -494,20 +588,20 @@ mod tests {
             assert!(html.contains(text), "missing {text}: {html}");
         }
         assert_eq!(html.matches(">Off<").count(), 1, "{html}");
-        assert!(!html.contains("<select") && !html.contains("No overrides"));
+        assert!(!html.contains("<select") && !html.contains("Using the defaults"));
         assert!(!html.contains(">Command<"));
     }
 
     #[test]
-    fn editor_settings_custom_editor_shows_its_command_row() {
+    fn editor_settings_custom_editor_shows_program_and_arguments() {
         let mut configuration = Configuration::default();
         configuration.preferences.editor.external_editor = Some(EditorCommand {
             executable: "nvim-qt".into(),
             arguments: vec!["--nofork".into()],
         });
         let html = page(configuration);
-        assert!(html.contains(">Command<") && html.contains("nvim-qt --nofork"));
-        assert!(html.contains("No overrides"));
+        assert!(html.contains("Program") && html.contains("nvim-qt") && html.contains("--nofork"));
+        assert!(html.contains("Using the defaults"));
     }
 
     #[test]
@@ -518,12 +612,22 @@ mod tests {
         };
         assert_eq!(editor_kind(None), "builtin");
         assert_eq!(editor_kind(Some(&code)), "code");
-        let rows = vec![LanguageServerChoice {
+        assert_eq!(
+            editor_kind(Some(&EditorCommand {
+                arguments: vec!["--new-window".into()],
+                ..code
+            })),
+            "custom"
+        );
+        let mut rows = vec![LanguageServerChoice {
             language: "rust".into(),
             server_id: None,
             formatting: true,
             diagnostics: true,
         }];
+        let adding = language_options(&rows, 1, "");
+        assert!(!adding.iter().any(|o| o.value == "rust"));
+        rows[0].language = "Rust".into();
         let adding = language_options(&rows, 1, "");
         assert!(!adding.iter().any(|o| o.value == "rust"));
         assert!(adding.iter().any(|o| o.value == "cpp" && o.label == "C++"));
@@ -533,5 +637,26 @@ mod tests {
         assert_eq!(own[0].value, "nix");
         assert_eq!(language_name("nix"), "nix");
         assert_eq!(language_name("csharp"), "C#");
+        let row = |language: &str| LanguageServerChoice {
+            language: language.into(),
+            server_id: Some("  ".into()),
+            formatting: true,
+            diagnostics: true,
+        };
+        assert_eq!(
+            place_language(&rows, 1, &row(" ")),
+            Err("Choose a language.")
+        );
+        assert_eq!(
+            place_language(&rows, 1, &row("rust")),
+            Err("That language is already set up.")
+        );
+        let added = place_language(&rows, 1, &row(" go ")).unwrap();
+        assert_eq!(
+            (added[1].language.as_str(), added[1].server_id.clone()),
+            ("go", None)
+        );
+        assert_eq!(place_language(&rows, 0, &row("rust")).unwrap().len(), 1);
+        assert_eq!(to_args(" --wait  -n "), vec!["--wait", "-n"]);
     }
 }

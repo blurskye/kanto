@@ -1,13 +1,14 @@
 //! Explicit optional ASR is a separately reserved/accounted native effect.
 //! It finishes before the realtime generation reservation, so an account with
 //! concurrency one cannot deadlock against its own response slot.
+use super::session::MediaEnded;
 use crate::{
     providers::{
         operations::media::dispatch::{Reservation, ReservedDispatch},
         pools,
         usage_reporting::{AttemptObservation, UsageReporting},
     },
-    runs::{context::AdmittedRunRequest, coordinator::RunContext, execution::dispatch},
+    runs::{context::AdmittedRunRequest, coordinator::RunContext},
     storage::db::queries::conversations::calls as queries,
 };
 use kanto_contracts::{
@@ -51,12 +52,16 @@ pub(crate) async fn pending(
             && request.preferred_account_id.as_deref() == Some(view.account_id.as_str()),
         "Voice run exact route changed."
     );
+    let Some(model) = view.transcription_model.as_deref() else {
+        return Ok(());
+    };
+    // Hang-up never opens a fresh ASR effect. The text dial validates its own
+    // frame, which may have to replace retained audio with text.
+    let Some(session) = retained.filter(|session| session.is_live()) else {
+        return Ok(());
+    };
     let preflight = ChatRequest {
-        model_settings: if text_only {
-            Default::default()
-        } else {
-            request.model_settings.clone()
-        },
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: Some(call.into()),
         realtime_text_only: text_only,
@@ -71,20 +76,10 @@ pub(crate) async fn pending(
         tool_choice: Default::default(),
     };
     // Check this actual native turn before ASR can incur its separate cost.
-    super::response(&preflight, false, |id, turn| {
+    super::check_response(&preflight, !text_only, |id, turn| {
         anyhow::ensure!(id == call, "Voice input belongs to another call.");
-        retained
-            .as_ref()
-            .map_or(Ok(None), |session| session.pcm_optional(turn))
+        session.pcm_optional(turn)
     })?;
-    let Some(model) = view.transcription_model.as_deref() else {
-        return Ok(());
-    };
-    // Hang-up never opens a fresh ASR effect. Native inference still gets the
-    // already admitted PCM on a text-only exact realtime socket.
-    let Some(session) = retained.filter(|session| session.is_live()) else {
-        return Ok(());
-    };
     for part in messages.iter().flat_map(|m| &m.content_parts) {
         let ChatContentPart::VoiceInput { call_id, turn, .. } = part else {
             continue;
@@ -96,7 +91,7 @@ pub(crate) async fn pending(
             .await?
             .as_deref()
         {
-            None | Some("completed") => continue,
+            None | Some("completed" | "not_sent") => continue,
             Some("not_started") => {}
             _ => anyhow::bail!(
                 "Input transcription outcome is unknown; original audio was not replayed."
@@ -106,7 +101,7 @@ pub(crate) async fn pending(
         let asr = crate::providers::inference::client::selected_model(
             context.database,
             &kanto_contracts::providers::wire::ChatRequest {
-                model_settings: Default::default(),
+                operation_output_budget: None,
                 cache_key: None,
                 realtime_call: None,
                 realtime_text_only: true,
@@ -142,10 +137,6 @@ pub(crate) async fn pending(
             )
             .await?,
         );
-        if let Err(error) = dispatch::reserve_model(context, run).await {
-            reservation.settle(None, None).await;
-            return Err(error);
-        }
         let prepared = async {
             let mut tx = context.database.write_transaction().await?;
             session.caller.verify_in_transaction(&mut tx).await?;
@@ -194,6 +185,7 @@ pub(crate) async fn pending(
                     generation_ms: None,
                     tokens: Tokens::default(),
                     costs: vec![],
+                    cost_parts: None,
                     failover_reason: None,
                 },
             };
@@ -215,8 +207,18 @@ pub(crate) async fn pending(
         ));
         let started = std::time::Instant::now();
         let result = session
-            .transcribe(*turn, guard, Box::new(context.capture_provider_context()))
+            .transcribe(
+                *turn,
+                run,
+                request,
+                guard,
+                reservation.clone(),
+                Box::new(context.capture_provider_context()),
+            )
             .await;
+        let dispatched = reservation.dispatch_started().await;
+        let ended_before_dispatch =
+            !dispatched && result.as_ref().is_err_and(|error| error.is::<MediaEnded>());
         reservation
             .settle(result.as_ref().ok().map(|_| MediaState::Completed), None)
             .await;
@@ -239,7 +241,13 @@ pub(crate) async fn pending(
                 if publication.is_ok() {
                     queries::fill_transcript(&mut tx, call, *turn, text).await?;
                 }
-                queries::settle_transcription(&mut tx, call, *turn, Some(usage)).await?;
+                queries::settle_transcription(
+                    &mut tx,
+                    call,
+                    *turn,
+                    queries::TranscriptionOutcome::Completed(usage),
+                )
+                .await?;
                 observation.attempt.outcome = Outcome::Succeeded;
                 observation.attempt.tokens.input = usage["input_tokens"].as_u64();
                 observation.attempt.tokens.output = usage["output_tokens"].as_u64();
@@ -254,13 +262,23 @@ pub(crate) async fn pending(
                 };
             }
             Err(_) => {
-                queries::settle_transcription(&mut tx, call, *turn, None).await?;
-                observation.attempt.outcome = Outcome::Unknown;
+                let (state, outcome) = if dispatched {
+                    (queries::TranscriptionOutcome::Unknown, Outcome::Unknown)
+                } else if ended_before_dispatch {
+                    (queries::TranscriptionOutcome::NotSent, Outcome::Cancelled)
+                } else {
+                    (queries::TranscriptionOutcome::NotSent, Outcome::Failed)
+                };
+                queries::settle_transcription(&mut tx, call, *turn, state).await?;
+                observation.attempt.outcome = outcome;
             }
         }
         UsageReporting::settle_attempt_in(&mut tx, &observation, 0).await?;
         tx.commit().await?;
         publication?;
+        if ended_before_dispatch {
+            return Ok(());
+        }
         result?;
     }
     Ok(())

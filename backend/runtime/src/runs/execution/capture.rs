@@ -17,11 +17,25 @@ mod tests {
         let lifecycle = crate::resources::RuntimeLifecycle::new_shared();
         let capture = AttemptCapture::new(false, None, lifecycle, None);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        capture.publish(&fixture.database, "unused", ChatStreamEvent::Error {
-            message: "Incorrect API key provided: sk-proj-fixture-secret123 Bearer fixture-bearer-secret".into(),
-            retryable: false,
-        }, &tx).await.unwrap();
-        let ChatStreamEvent::Error { message, .. } = rx.recv().await.unwrap() else {
+        let credentials = [crate::providers::HeaderPair {
+            name: "authorization".into(),
+            value: "Bearer fixture-bearer-secret".into(),
+        }];
+        let event = crate::providers::inference::public_stream_event(
+            ChatStreamEvent::Error {
+                message: "Incorrect API key provided: sk-proj-fixture-secret123 Bearer fixture-bearer-secret".into(),
+                retryable: false,
+            },
+            &credentials,
+        );
+        let expected = event.clone();
+        capture
+            .publish(&fixture.database, "unused", event, &tx)
+            .await
+            .unwrap();
+        let event = rx.recv().await.unwrap();
+        assert_eq!(event, expected);
+        let ChatStreamEvent::Error { message, .. } = event else {
             panic!("expected error");
         };
         assert!(!message.contains("sk-proj-fixture-secret123"));
@@ -94,15 +108,9 @@ impl AttemptCapture {
         &self,
         database: &Database,
         run_id: &str,
-        mut event: ChatStreamEvent,
+        event: ChatStreamEvent,
         public: &Sender<ChatStreamEvent>,
     ) -> anyhow::Result<()> {
-        if let ChatStreamEvent::Error { message, .. } = &mut event {
-            *message = crate::providers::inference::provider_error_detail(
-                &serde_json::json!({"message": message}),
-            )
-            .unwrap_or_else(|| "Couldn't finish.".into());
-        }
         if let Some(operation) = &self.operation {
             operation.observe(&event);
         }

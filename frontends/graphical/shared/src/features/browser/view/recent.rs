@@ -24,7 +24,7 @@ impl Key {
     }
 }
 
-fn page_url(url: &str) -> Option<url::Url> {
+pub(crate) fn page_url(url: &str) -> Option<url::Url> {
     if url.len() > kanto_contracts::browser::MAX_URL || url.chars().any(char::is_control) {
         return None;
     }
@@ -34,6 +34,13 @@ fn page_url(url: &str) -> Option<url::Url> {
             && url.username().is_empty()
             && url.password().is_none()
     })
+}
+
+fn recent_url(url: &str) -> Option<String> {
+    let mut url = page_url(url)?;
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,7 +53,7 @@ impl Record {
         if raw.len() > MAX_BYTES {
             return None;
         }
-        let record: Self = serde_json::from_str(raw).ok()?;
+        let mut record: Self = serde_json::from_str(raw).ok()?;
         if record.entries.len() > OWNERS
             || record.entries.iter().enumerate().any(|(i, (key, pages))| {
                 !key.valid()
@@ -60,6 +67,15 @@ impl Record {
         {
             return None;
         }
+        for (_, pages) in &mut record.entries {
+            let mut clean = Vec::new();
+            for url in pages.drain(..).filter_map(|url| recent_url(&url)) {
+                if !clean.contains(&url) {
+                    clean.push(url);
+                }
+            }
+            *pages = clean;
+        }
         Some(record)
     }
     fn pages(&self, key: &Key) -> Vec<String> {
@@ -70,9 +86,12 @@ impl Record {
             .unwrap_or_default()
     }
     fn remember(&mut self, key: Key, url: String) -> bool {
-        if !key.valid() || page_url(&url).is_none() {
+        if !key.valid() {
             return false;
         }
+        let Some(url) = recent_url(&url) else {
+            return false;
+        };
         let mut pages = self.pages(&key);
         if pages.first() == Some(&url) {
             return false;
@@ -90,17 +109,30 @@ impl Record {
     }
 }
 
+/// A write to the saved record, applied in order.
+enum Write {
+    Remember(Key, String),
+    /// Settings → Clear browsing data: one person's pages on one machine.
+    Forget {
+        machine: String,
+        principal: String,
+    },
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct Store {
+pub(in crate::features::browser) struct Store {
     record: Signal<Record>,
-    writer: Coroutine<(Key, String)>,
+    writer: Coroutine<Write>,
 }
 impl Store {
     pub(super) fn pages(self, key: &Key) -> Vec<String> {
         self.record.read().pages(key)
     }
     pub(super) fn remember(self, key: Key, url: String) {
-        self.writer.send((key, url));
+        self.writer.send(Write::Remember(key, url));
+    }
+    pub(in crate::features::browser) fn forget(self, machine: String, principal: String) {
+        self.writer.send(Write::Forget { machine, principal });
     }
 }
 
@@ -108,28 +140,43 @@ impl Store {
 /// queues visits during the initial read, and serializes all writes without polling.
 pub(crate) fn provide() {
     let mut record = use_signal(Record::default);
-    let writer = use_coroutine(
-        move |mut visits: UnboundedReceiver<(Key, String)>| async move {
-            if let Ok(Some(raw)) = preferences::load(Preference::RecentPages).await {
-                if let Some(saved) = Record::decode(&raw) {
-                    record.set(saved);
-                }
-            }
-            while let Some((key, url)) = visits.next().await {
-                let mut next = record.peek().clone();
-                if next.remember(key, url) {
-                    let raw = serde_json::to_string(&next);
-                    record.set(next);
-                    if let Ok(raw) = raw {
-                        let _ = preferences::save(Preference::RecentPages, raw).await;
+    let writer = use_coroutine(move |mut visits: UnboundedReceiver<Write>| async move {
+        if let Ok(Some(raw)) = preferences::load(Preference::RecentPages).await {
+            if let Some(saved) = Record::decode(&raw) {
+                let clean = serde_json::to_string(&saved);
+                record.set(saved);
+                if let Ok(clean) = clean {
+                    if clean != raw {
+                        let _ = preferences::save(Preference::RecentPages, clean).await;
                     }
                 }
             }
-        },
-    );
+        }
+        while let Some(write) = visits.next().await {
+            let mut next = record.peek().clone();
+            let changed = match write {
+                Write::Remember(key, url) => next.remember(key, url),
+                Write::Forget { machine, principal } => {
+                    let before = next.entries.len();
+                    next.entries
+                        .retain(|(key, _)| key.machine != machine || key.principal != principal);
+                    next.entries.len() != before
+                }
+            };
+            if changed {
+                let raw = serde_json::to_string(&next);
+                record.set(next);
+                if let Ok(raw) = raw {
+                    let _ = preferences::save(Preference::RecentPages, raw).await;
+                }
+            }
+        }
+    });
     use_context_provider(|| Store { record, writer });
 }
 
+/// The phone's new tab page, as the mock: recent pages in one card of rows,
+/// or nothing. Settings → Browser → Clear browsing data empties it.
 #[component]
 pub(super) fn Recent(
     pages: Vec<String>,
@@ -140,7 +187,7 @@ pub(super) fn Recent(
         div { class: "phone-new-tab", onwheel: move |event: WheelEvent| event.stop_propagation(),
             if !pages.is_empty() {
                 h2 { "Recent" }
-                ul { aria_label: "Recent pages",
+                ul { class: "phone-new-tab-card", aria_label: "Recent pages",
                     for url in pages {
                         li { key: "{url}",
                             button { r#type: "button", disabled,
@@ -230,7 +277,11 @@ mod tests {
         ] {
             assert!(!record.remember(key("sandbox"), url.into()));
         }
-        record.remember(key("sandbox"), "https://example.com/".into());
+        record.remember(
+            key("sandbox"),
+            "https://example.com/?token=secret#sign-in".into(),
+        );
+        assert_eq!(record.pages(&key("sandbox")), ["https://example.com/"]);
         let mut other = key("sandbox");
         other.principal = "other".into();
         assert!(record.pages(&other).is_empty());

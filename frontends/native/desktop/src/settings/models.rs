@@ -1,81 +1,186 @@
-//! Per-model defaults from authenticated account catalogs. The existing advanced
-//! settings editor owns capability checks, revisioned saves and cancel behavior.
+//! AI › Models: rules for every model, one provider's models, or one model, read from the
+//! authenticated account catalogs. Each row opens its rule page (model_rule.rs).
 
-use super::layout::{alert, card, compact_section, empty, input_box, row, row_text};
+use super::catalog::Page;
+use super::detail::{Trail, TrailEvent};
+use super::layout::{card, compact_section, empty, link_row, row_icon, search_box, section_title};
+use super::model_rule::{
+    codemode_short, model_line, provider_groups, rule_notes, RuleDetail, RuleKey,
+};
+use super::pools::PoolsPage;
+use super::prompt_stack::OpenPrompt;
 use crate::composer::input::{InputEvent, TextInput};
 use crate::icons;
-use crate::model_settings::{ModelSettingsDialog, ModelSettingsEvent};
 use crate::session::Session;
-use crate::theme::{px, Theme};
-use futures_util::StreamExt;
+use crate::theme::{px, Theme, TEXT_SMALL};
 use gpui::{
-    anchored, deferred, div, point, prelude::*, AnchoredPositionMode, ClickEvent, Context, Entity,
-    Render, Subscription, Task, Window,
+    div, prelude::*, svg, ClickEvent, Context, Entity, EventEmitter, Render, SharedString,
+    Subscription, Task, Window,
 };
 use kanto_client::configuration::ConfigurationConnection;
 use kanto_client::connection::ClientError;
 use kanto_client::events::{subscribe, tokio_sleeper, Update};
 use kanto_client::native::NativeConnection;
 use kanto_client::providers::{ProviderAccountsConnection, ProviderCatalogConnection};
-use kanto_contracts::configuration::{Codemode, Configuration};
+use kanto_contracts::configuration::Configuration;
 use kanto_contracts::events::{AppEvent, ChangeDomain};
+use kanto_contracts::prompts::LibraryPrompt;
 use kanto_contracts::providers::catalog::AccountCatalog;
 use kanto_contracts::providers::inventory::all_providers;
-use kanto_contracts::providers::model_settings::ModelSettingsTarget;
+use kanto_contracts::providers::model_rules::SummaryModel;
 
-pub struct ModelsPage {
-    session: Session,
-    catalogs: Option<Vec<AccountCatalog>>,
-    watch: Option<Task<()>>,
-    loading: bool,
-    search: Entity<TextInput>,
-    _search_changes: Subscription,
-    editor: Option<Entity<ModelSettingsDialog>>,
-    editor_events: Option<Subscription>,
-    configuration: Option<Configuration>,
-    global_open: bool,
-    saving: bool,
-    mode_error: Option<&'static str>,
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicU8, Ordering},
+    Arc,
+};
+
+#[derive(Default)]
+pub(super) struct Catalogs {
+    pub(super) accounts: Arc<[AccountCatalog]>,
+    labels: HashMap<(String, String), String>,
+    unavailable: Vec<String>,
 }
 
+impl Catalogs {
+    pub(super) fn is_complete(&self) -> bool {
+        self.unavailable.is_empty()
+    }
+
+    /// A model's name as the catalog of any account with it says, or its id.
+    pub(super) fn model_name(&self, provider_id: &str, model_id: &str) -> String {
+        self.accounts
+            .iter()
+            .filter(|catalog| catalog.provider_id == provider_id)
+            .flat_map(|catalog| catalog.models.iter())
+            .find(|model| model.id == model_id)
+            .map_or(model_id, |model| {
+                super::model_rule::model_name(&model.label, &model.id)
+            })
+            .to_owned()
+    }
+
+    /// The account's name as its owner labelled it, or its id.
+    pub(super) fn account_name<'a>(&'a self, catalog: &'a AccountCatalog) -> &'a str {
+        self.labels
+            .get(&(catalog.provider_id.clone(), catalog.account_id.clone()))
+            .filter(|label| !label.trim().is_empty())
+            .map_or(catalog.account_id.as_str(), String::as_str)
+    }
+}
+
+/// Asks Settings to show the Agents page.
+pub(super) struct OpenAgents;
+
+pub struct ModelsPage {
+    pub(super) session: Session,
+    pub(super) trail: Entity<Trail>,
+    pub(super) catalogs: Option<Catalogs>,
+    pools: Option<Entity<PoolsPage>>,
+    watch: Option<Task<()>>,
+    loading: bool,
+    catalog_pending: bool,
+    search: Entity<TextInput>,
+    pub(super) configuration: Option<Configuration>,
+    configuration_loading: bool,
+    pub(super) configuration_pending: bool,
+    configuration_failed: bool,
+    pub(super) saving: bool,
+    /// A change made while another was saving; it goes once that one is back.
+    pub(super) queued: bool,
+    pub(super) rule: Option<RuleDetail>,
+    pub(super) library: Option<Vec<LibraryPrompt>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<OpenPrompt> for ModelsPage {}
+impl EventEmitter<OpenAgents> for ModelsPage {}
+
 impl ModelsPage {
+    /// A model's name as the loaded catalogs say, or its id before they load.
+    fn model_name(&self, provider_id: &str, model_id: &str) -> String {
+        self.catalogs.as_ref().map_or_else(
+            || model_id.to_owned(),
+            |catalogs| catalogs.model_name(provider_id, model_id),
+        )
+    }
+
     pub(super) const TITLE: &'static str = "Models";
 
-    pub fn new(session: Session, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(cx, "Search models", false, false));
+    pub fn new(session: Session, trail: Entity<Trail>, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(cx, "Search models", false, false).tab_stop());
         let changes = cx.subscribe(&search, |_: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Changed) {
                 cx.notify();
             }
         });
+        let crumbs = cx.subscribe(&trail, |page: &mut Self, _, event: &TrailEvent, cx| {
+            if let TrailEvent::Close {
+                page: Page::Models, ..
+            } = event
+            {
+                if page.rule.is_some() {
+                    page.flush_rule(cx);
+                    page.rule = None;
+                    cx.notify();
+                }
+            }
+        });
         Self {
             session,
+            trail,
             catalogs: None,
+            pools: None,
             watch: None,
             loading: false,
+            catalog_pending: false,
             search,
-            _search_changes: changes,
-            editor: None,
-            editor_events: None,
             configuration: None,
-            global_open: false,
+            configuration_loading: false,
+            configuration_pending: false,
+            configuration_failed: false,
             saving: false,
-            mode_error: None,
+            queued: false,
+            rule: None,
+            library: None,
+            _subscriptions: vec![changes, crumbs],
         }
     }
 
-    pub fn on_open(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn set_pools(&mut self, pools: Entity<PoolsPage>) {
+        self.pools = Some(pools);
+    }
+
+    pub(super) fn on_open(&mut self, cx: &mut Context<Self>) {
         if self.watch.is_none() {
-            self.watch = Some(watch_model_changes(&self.session, Self::reload, cx));
+            self.watch = Some(watch_changes(&self.session, Self::refresh, cx));
         }
-        self.reload(cx);
+        self.load_configuration(cx);
+        self.load_catalogs(cx);
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.saving {
+    fn refresh(&mut self, changes: u8, cx: &mut Context<Self>) {
+        if changes & CONFIGURATION != 0 {
             self.load_configuration(cx);
         }
+        if changes & CATALOGS != 0 {
+            self.load_catalogs(cx);
+        }
+        if let Some(pools) = &self.pools {
+            pools.update(cx, |page, cx| {
+                if changes & CONFIGURATION != 0 {
+                    page.refresh_configuration(cx);
+                }
+                if changes & POOLS != 0 {
+                    page.reload(cx);
+                }
+            });
+        }
+    }
+
+    fn load_catalogs(&mut self, cx: &mut Context<Self>) {
         if self.loading {
+            self.catalog_pending = true;
             return;
         }
         self.loading = true;
@@ -87,19 +192,45 @@ impl ModelsPage {
         );
     }
 
-    fn finish_catalogs(
-        &mut self,
-        result: Result<Vec<AccountCatalog>, String>,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_catalogs(&mut self, result: Result<Catalogs, String>, cx: &mut Context<Self>) {
+        if let Some(pools) = &self.pools {
+            let accounts = result
+                .as_ref()
+                .ok()
+                .filter(|snapshot| snapshot.is_complete())
+                .map(|snapshot| {
+                    snapshot
+                        .accounts
+                        .iter()
+                        .map(|catalog| {
+                            let key = (catalog.provider_id.clone(), catalog.account_id.clone());
+                            (
+                                catalog.clone(),
+                                snapshot.labels.get(&key).cloned().unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                });
+            pools.update(cx, |page, cx| page.apply_catalogs(accounts, cx));
+        }
         if let Ok(catalogs) = result {
             self.catalogs = Some(catalogs);
         }
         self.loading = false;
+        if std::mem::take(&mut self.catalog_pending) {
+            self.load_catalogs(cx);
+        }
         cx.notify();
     }
 
-    fn load_configuration(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_configuration(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.configuration_loading {
+            self.configuration_pending = true;
+            return;
+        }
+        self.configuration_loading = true;
+        self.configuration_failed = false;
+        cx.notify();
         let connection = self.session.connection.clone();
         super::layout::run(
             cx,
@@ -109,331 +240,310 @@ impl ModelsPage {
                     .map_err(|_| String::new())
             },
             |page, result, cx| {
-                if let Ok(configuration) = result {
-                    if !page.saving
-                        && page
-                            .configuration
-                            .as_ref()
-                            .is_none_or(|saved| configuration.revision >= saved.revision)
+                page.configuration_loading = false;
+                match result {
+                    Ok(configuration)
+                        if !page.saving
+                            && page
+                                .configuration
+                                .as_ref()
+                                .is_none_or(|saved| configuration.revision >= saved.revision) =>
                     {
                         page.configuration = Some(configuration);
-                        cx.notify();
+                        page.adopt_rule(cx);
                     }
+                    Err(_) => page.configuration_failed = true,
+                    _ => {}
                 }
-            },
-        );
-    }
-
-    fn set_mode(&mut self, mode: Codemode, cx: &mut Context<Self>) {
-        let Some(mut configuration) = self.configuration.clone() else {
-            return;
-        };
-        if self.saving || configuration.preferences.codemode == mode {
-            return;
-        }
-        configuration.preferences.codemode = mode;
-        self.saving = true;
-        self.mode_error = None;
-        let connection = self.session.connection.clone();
-        super::layout::run(
-            cx,
-            async move {
-                if super::capture_settings_failures() {
-                    return Err(String::new());
-                }
-                connection
-                    .save_configuration(configuration)
-                    .await
-                    .map_err(|_| String::new())
-            },
-            |page, result, cx| {
-                if page.finish_mode_save(result) {
-                    // A rejected write can leave us on an old revision. Re-read, never re-submit.
+                if !page.saving && std::mem::take(&mut page.configuration_pending) {
                     page.load_configuration(cx);
                 }
                 cx.notify();
             },
         );
-        cx.notify();
     }
 
-    fn finish_mode_save(&mut self, result: Result<Configuration, String>) -> bool {
-        self.saving = false;
-        match result {
-            Ok(configuration) => {
-                self.configuration = Some(configuration);
-                self.mode_error = None;
-                false
-            }
-            Err(_) => {
-                self.mode_error = self
-                    .global_open
-                    .then_some("Couldn't save the codemode setting. Try again.");
-                true
-            }
-        }
-    }
-
-    fn edit(&mut self, target: ModelSettingsTarget, label: String, cx: &mut Context<Self>) {
-        let editor =
-            cx.new(|cx| ModelSettingsDialog::for_model(self.session.clone(), target, label, cx));
-        self.editor_events = Some(cx.subscribe(
-            &editor,
-            |this: &mut Self, _, event: &ModelSettingsEvent, cx| {
-                if matches!(event, ModelSettingsEvent::Close) {
-                    this.dismiss_dialog(cx);
-                }
-            },
-        ));
-        self.editor = Some(editor);
-        cx.notify();
-    }
-
+    /// Escape closes the rule page's dialog or menu first.
     pub fn dismiss_dialog(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.editor.take().is_some() || self.global_open;
-        self.global_open = false;
-        self.mode_error = None;
-        if open {
-            self.editor_events = None;
-            cx.notify();
+        if self.dismiss_rule_dialog(cx) {
+            return true;
         }
-        open
+        // A pool's open menu or dialog closes before the pool's page.
+        self.pools
+            .clone()
+            .is_some_and(|pools| pools.update(cx, |page, cx| page.dismiss_dialog(cx)))
     }
+}
+
+/// A provider section's head: its logo, its name and how many models it has.
+fn provider_head(provider_id: &str, label: &str, count: usize, theme: Theme) -> impl IntoElement {
+    div()
+        .min_h(px(20.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            svg()
+                .path(format!("providers/{provider_id}.svg"))
+                .size(px(16.))
+                .flex_none()
+                .text_color(theme.secondary),
+        )
+        .child(section_title(label.to_owned(), theme))
+        .child(
+            div()
+                .text_size(px(TEXT_SMALL))
+                .text_color(theme.muted)
+                .child(count.to_string()),
+        )
 }
 
 impl Render for ModelsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
+        if self.rule.is_some() {
+            return self.rule_page(theme, window, cx);
+        }
         let query = self.search.read(cx).text().trim().to_lowercase();
-        let mut list = card(theme).child(
-            row(theme, true)
-                .id("all-models")
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.hover))
-                .active(move |s| s.bg(theme.hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.global_open = true;
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .size(px(28.))
-                        .rounded(px(6.))
-                        .bg(theme.raised)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icons::icon(icons::SET_POOLS, px(16.), theme.text)),
-                )
-                .child(row_text(
-                    "All models",
-                    format!(
-                        "Codemode {}",
-                        match self
-                            .configuration
-                            .as_ref()
-                            .map(|c| c.preferences.codemode)
-                            .unwrap_or_default()
-                        {
-                            Codemode::Off => "off",
-                            Codemode::On => "on",
-                            Codemode::Only => "only",
-                        }
-                    ),
-                    theme,
-                ))
-                .child(div().text_color(theme.muted).child("›")),
-        );
-        let mut count = 0usize;
+        let rules = self
+            .configuration
+            .as_ref()
+            .map(|configuration| configuration.preferences.model_rules.clone());
+        let defaults_line = match &rules {
+            Some(rules) => {
+                let mut parts = vec![codemode_short(rules.all.codemode()).to_owned()];
+                if let Some(SummaryModel::Model {
+                    provider_id,
+                    model_id,
+                }) = &rules.all.summary_model
+                {
+                    parts.push(format!(
+                        "Summary by {}",
+                        self.model_name(provider_id, model_id)
+                    ));
+                }
+                parts.join(" · ")
+            }
+            None if self.configuration_failed => "Couldn't load model settings".into(),
+            None => String::new(),
+        };
+        let defaults = link_row(
+            "all-models",
+            row_icon(icons::KIT_LAYERS, theme).into_any_element(),
+            "Defaults for every model",
+            defaults_line,
+            None,
+            true,
+            theme,
+        )
+        .on_click(cx.listener(|page, _: &ClickEvent, window, cx| {
+            page.open_rule(
+                RuleKey::All,
+                "Defaults for every model".into(),
+                "Every model follows these unless it has its own".into(),
+                window,
+                cx,
+            )
+        }));
+        let defaults = compact_section("Defaults", div(), card(theme).child(defaults), theme);
+        // The mock's page: 32 px between the defaults, the search and each provider.
+        let mut groups = div().flex().flex_col().gap(px(32.));
         if let Some(catalogs) = &self.catalogs {
-            for provider in all_providers() {
-                let rows: Vec<_> = catalogs
-                    .iter()
-                    .filter(|catalog| catalog.provider_id == provider.id)
-                    .flat_map(|catalog| catalog.models.iter().map(move |model| (catalog, model)))
-                    .filter(|(_, model)| {
-                        model.is_conversation()
-                            && matches_query(&query, &model.label, &model.id, provider.label)
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let mut group = div().flex().flex_col();
-                for (index, (catalog, model)) in rows.iter().enumerate() {
-                    let target = ModelSettingsTarget {
-                        provider_id: catalog.provider_id.clone(),
-                        account_id: catalog.account_id.clone(),
-                        model_id: model.id.clone(),
-                        chat_id: None,
-                        catalog_revision: catalog.revision,
-                    };
-                    let label = if model.label.is_empty() {
-                        model.id.clone()
-                    } else {
-                        model.label.clone()
-                    };
-                    group = group.child(
-                        row(theme, index + 1 == rows.len())
-                            .id(("model-default", count))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(theme.hover))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.edit(target.clone(), label.clone(), cx)
-                            }))
-                            .child(
-                                div()
-                                    .size(px(30.))
-                                    .rounded(px(8.))
-                                    .bg(theme.raised)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icons::icon(icons::SET_POOLS, px(18.), theme.text)),
+            let listed = provider_groups(catalogs, &query);
+            for (group_index, provider) in listed.iter().enumerate() {
+                let notes = |key: &RuleKey| {
+                    rules
+                        .as_ref()
+                        .map(|rules| {
+                            rule_notes(&key.stored(rules), |provider, model| {
+                                catalogs.model_name(provider, model)
+                            })
+                            .join(" · ")
+                        })
+                        .unwrap_or_default()
+                };
+                let all_key = RuleKey::Provider(provider.provider_id.clone());
+                let all_line = Some(notes(&all_key))
+                    .filter(|line| !line.is_empty())
+                    .unwrap_or_else(|| "Follows All models".into());
+                let all_title = format!("All {} models", provider.label);
+                let mut section = card(theme).child(
+                    link_row(
+                        ("provider-models", group_index),
+                        row_icon(icons::KIT_LAYERS, theme).into_any_element(),
+                        all_title.clone(),
+                        all_line,
+                        None,
+                        false,
+                        theme,
+                    )
+                    .on_click(cx.listener(
+                        move |page, _: &ClickEvent, window, cx| {
+                            page.open_rule(
+                                all_key.clone(),
+                                all_title.clone(),
+                                "Every model from this provider".into(),
+                                window,
+                                cx,
                             )
-                            .child(row_text(
-                                if model.label.is_empty() {
-                                    &model.id
-                                } else {
-                                    &model.label
-                                },
-                                "",
-                                theme,
-                            )),
+                        },
+                    )),
+                );
+                for (index, model) in provider.models.iter().enumerate() {
+                    let key = RuleKey::Model {
+                        id: model.id.clone(),
+                        provider: provider.provider_id.clone(),
+                    };
+                    let line = Some(notes(&key))
+                        .filter(|line| !line.is_empty())
+                        .unwrap_or_else(|| model_line(model));
+                    let logo = super::providers::logo(&provider.provider_id, theme);
+                    let (title, subtitle) = (model.label.clone(), provider.label.to_owned());
+                    section = section.child(
+                        link_row(
+                            SharedString::from(format!("model-rule-{group_index}-{}", model.id)),
+                            div().flex_none().child(logo).into_any_element(),
+                            title.clone(),
+                            line,
+                            None,
+                            index + 1 == provider.models.len(),
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            move |page, _: &ClickEvent, window, cx| {
+                                page.open_rule(
+                                    key.clone(),
+                                    title.clone(),
+                                    subtitle.clone(),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )),
                     );
-                    count += 1;
                 }
-                list = list.child(
+                groups = groups.child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .pl(px(13.))
-                                .text_size(px(13.))
-                                .text_color(theme.muted)
-                                .child(provider.label),
-                        )
-                        .child(group),
+                        .gap(px(8.))
+                        .child(provider_head(
+                            &provider.provider_id,
+                            provider.label,
+                            provider.models.len(),
+                            theme,
+                        ))
+                        .child(section),
                 );
             }
-            if count == 0 {
-                list = list.child(empty(
+            if !catalogs.unavailable.is_empty() {
+                let accounts = catalogs.unavailable.join(", ");
+                groups = groups.child(empty(
+                    &format!("Couldn't load models for {accounts}"),
+                    theme,
+                ));
+            }
+            if listed.is_empty() && catalogs.unavailable.is_empty() {
+                groups = groups.child(empty(
                     if query.is_empty() {
                         "No models"
                     } else {
-                        "No models match."
+                        "No models match"
                     },
                     theme,
                 ));
             }
+        } else if self.loading {
+            groups = groups.child(crate::motion::loading("Loading models", theme));
+        } else {
+            groups = groups.child(empty("Couldn't load models", theme));
         }
-        let mut page = div()
+        div()
             .flex()
             .flex_col()
-            .gap(px(28.))
-            .mt(px(-2.))
-            .child(compact_section(
-                Self::TITLE,
-                div()
-                    .w(px(200.))
-                    .child(input_box(self.search.clone(), theme)),
-                list,
-                theme,
-            ));
-        if self.global_open {
-            let mode = self
-                .configuration
-                .as_ref()
-                .map(|c| c.preferences.codemode)
-                .unwrap_or_default();
-            let mut choices = div().flex().gap(px(6.));
-            for (index, (label, value)) in [
-                ("Off", Codemode::Off),
-                ("On", Codemode::On),
-                ("Only", Codemode::Only),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                choices =
-                    choices.child(
-                        super::layout::segment(("code-mode", index), label, mode == value, theme)
-                            .when(self.saving || self.configuration.is_none(), |s| {
-                                s.opacity(0.5)
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.set_mode(value, cx)
-                            })),
-                    );
-            }
-            let body = div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(13.)).child("Codemode"))
-                        .child(choices),
-                )
-                .when_some(self.mode_error, |body, message| {
-                    body.child(alert(message.into(), theme))
-                });
-            page = page.child(super::modal::body_only(
-                "All models",
-                body,
-                theme,
-                window,
-                cx,
-                |this, cx| {
-                    this.dismiss_dialog(cx);
-                },
-            ));
-        }
-        if let Some(editor) = &self.editor {
-            let viewport = window.viewport_size();
-            page = page.child(
-                deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Window)
-                        .position(point(px(0.), px(0.)))
-                        .child(
-                            div()
-                                .w(viewport.width)
-                                .h(viewport.height)
-                                .occlude()
-                                .child(editor.clone()),
-                        ),
-                )
-                .priority(5),
-            );
-        }
-        page
+            .gap(px(32.))
+            .child(defaults)
+            .child(search_box(self.search.clone(), theme))
+            .child(groups)
+            .into_any_element()
     }
 }
 
-/// Publish a full catalog read or keep the last complete one.
-pub(super) async fn read_catalogs(
-    connection: &NativeConnection,
-) -> Result<Vec<AccountCatalog>, ClientError> {
-    let mut catalogs = Vec::new();
-    for provider in all_providers() {
-        let accounts =
-            retry_read(|| connection.list_provider_accounts(provider.id.to_owned())).await?;
-        for account in accounts.into_iter().filter(|account| account.enabled) {
-            catalogs.push(
-                retry_read(|| {
-                    connection.list_provider_models(provider.id.to_owned(), account.id.clone())
-                })
-                .await?,
-            );
+pub(super) struct LabeledCatalog {
+    pub(super) catalog: AccountCatalog,
+    pub(super) account_label: String,
+}
+
+impl LabeledCatalog {
+    pub(super) fn account_name(&self) -> &str {
+        if self.account_label.trim().is_empty() {
+            &self.catalog.account_id
+        } else {
+            &self.account_label
         }
     }
-    Ok(catalogs)
+}
+
+pub(super) async fn read_labeled_catalogs(
+    connection: &NativeConnection,
+) -> Result<Vec<LabeledCatalog>, ClientError> {
+    let snapshot = read_catalogs(connection).await?;
+    if !snapshot.is_complete() {
+        return Err(ClientError::Offline);
+    }
+    Ok(snapshot
+        .accounts
+        .iter()
+        .map(|catalog| {
+            let key = (catalog.provider_id.clone(), catalog.account_id.clone());
+            LabeledCatalog {
+                catalog: catalog.clone(),
+                account_label: snapshot.labels.get(&key).cloned().unwrap_or_default(),
+            }
+        })
+        .collect())
+}
+
+/// Read each enabled account independently; an unavailable account doesn't hide the others.
+pub(super) async fn read_catalogs(connection: &NativeConnection) -> Result<Catalogs, ClientError> {
+    let mut snapshot = Catalogs::default();
+    let mut catalogs = Vec::new();
+    let mut any_provider_read = false;
+    let mut list_error = ClientError::Offline;
+    for provider in all_providers() {
+        let accounts =
+            match retry_read(|| connection.list_provider_accounts(provider.id.to_owned())).await {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    snapshot.unavailable.push(provider.label.to_owned());
+                    list_error = error;
+                    continue;
+                }
+            };
+        any_provider_read = true;
+        for account in accounts.into_iter().filter(|account| account.enabled) {
+            match retry_read(|| {
+                connection.list_provider_models(provider.id.to_owned(), account.id.clone())
+            })
+            .await
+            {
+                Ok(catalog) => {
+                    snapshot.labels.insert(
+                        (catalog.provider_id.clone(), catalog.account_id.clone()),
+                        account.label,
+                    );
+                    catalogs.push(catalog);
+                }
+                Err(_) => snapshot.unavailable.push(account.label),
+            }
+        }
+    }
+    if !any_provider_read {
+        return Err(list_error);
+    }
+    snapshot.accounts = catalogs.into();
+    Ok(snapshot)
 }
 
 /// Retry transient reads once. Later changes and reconnects arrive on the push stream.
@@ -447,41 +557,70 @@ where
     }
 }
 
+const CATALOGS: u8 = 1;
+const POOLS: u8 = 2;
+const CONFIGURATION: u8 = 4;
+
 pub(super) fn watch_model_changes<V: 'static>(
     session: &Session,
     refresh: fn(&mut V, &mut Context<V>),
     cx: &mut Context<V>,
 ) -> Task<()> {
+    watch_changes(
+        session,
+        move |page, changes, cx| {
+            if changes & (CATALOGS | POOLS) != 0 {
+                refresh(page, cx);
+            }
+        },
+        cx,
+    )
+}
+
+fn watch_changes<V: 'static>(
+    session: &Session,
+    refresh: impl Fn(&mut V, u8, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Task<()> {
     let connection = session.connection.clone();
-    let (send, mut changes) = futures_channel::mpsc::unbounded();
+    let pending = Arc::new(AtomicU8::new(0));
+    let queued = pending.clone();
+    let (send, mut changes) = tokio::sync::watch::channel(());
     let stream = crate::net::spawn(cx, async move {
         let mut events = subscribe(move || Ok(connection.clone()), tokio_sleeper());
         while let Some(update) = events.next().await {
-            if matches!(
-                update,
-                Update::Event(AppEvent::DataChanged {
-                    domain: ChangeDomain::All
-                        | ChangeDomain::Accounts
-                        | ChangeDomain::Catalog
-                        | ChangeDomain::Pools,
-                })
-            ) && send.unbounded_send(()).is_err()
-            {
+            let Update::Event(AppEvent::DataChanged { domain, .. }) = update else {
+                continue;
+            };
+            let domains = match domain {
+                ChangeDomain::All => CATALOGS | POOLS | CONFIGURATION,
+                ChangeDomain::Accounts | ChangeDomain::Catalog => CATALOGS,
+                ChangeDomain::Pools => POOLS,
+                ChangeDomain::Configuration => CONFIGURATION,
+                _ => continue,
+            };
+            queued.fetch_or(domains, Ordering::Relaxed);
+            if send.send(()).is_err() {
                 break;
             }
         }
     });
     cx.spawn(async move |this, cx| {
         let _stream = stream;
-        while changes.next().await.is_some() {
-            if this.update(cx, refresh).is_err() {
+        while changes.changed().await.is_ok() {
+            let domains = pending.swap(0, Ordering::Relaxed);
+            if domains != 0
+                && this
+                    .update(cx, |page, cx| refresh(page, domains, cx))
+                    .is_err()
+            {
                 break;
             }
         }
     })
 }
 
-fn matches_query(query: &str, label: &str, id: &str, provider: &str) -> bool {
+pub(super) fn matches_query(query: &str, label: &str, id: &str, provider: &str) -> bool {
     [label, id, provider]
         .iter()
         .any(|value| value.to_lowercase().contains(query))
@@ -490,21 +629,47 @@ fn matches_query(query: &str, label: &str, id: &str, provider: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanto_contracts::configuration::Codemode;
+
+    /// Opening a rule page reads the prompt library, so the window tests need the runtime.
+    fn runtime(cx: &mut gpui::TestAppContext) {
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+        cx.update(|cx| {
+            cx.set_global(crate::net::Runtime(RUNTIME.handle().clone()));
+            crate::toast::install(cx);
+        });
+    }
+
+    fn page(cx: &mut Context<ModelsPage>) -> ModelsPage {
+        let trail = cx.new(|_| Trail::default());
+        ModelsPage::new(crate::settings::tests::session(), trail, cx)
+    }
 
     #[gpui::test]
-    fn global_row_and_code_mode_dialog_render_without_catalogs(cx: &mut gpui::TestAppContext) {
+    fn the_list_and_a_rule_page_render_without_catalogs(cx: &mut gpui::TestAppContext) {
+        runtime(cx);
         let page = cx.add_window(|_, cx| {
-            let mut page = ModelsPage::new(crate::settings::tests::session(), cx);
-            page.catalogs = Some(Vec::new());
+            let mut page = page(cx);
+            page.catalogs = Some(Catalogs::default());
             page.configuration = Some(Configuration::default());
             page
         });
         page.update(cx, |page, window, cx| {
             let _ = page.render(window, cx);
-            page.global_open = true;
+            page.open_rule(
+                RuleKey::All,
+                "Defaults for every model".into(),
+                String::new(),
+                window,
+                cx,
+            );
+            assert!(page.trail.read(cx).on(Page::Models).next().is_some());
             let _ = page.render(window, cx);
-            assert!(page.dismiss_dialog(cx));
-            assert!(!page.global_open);
+            assert!(!page.dismiss_dialog(cx));
+            page.close_rule(cx);
+            assert!(page.rule.is_none());
+            assert!(page.trail.read(cx).on(Page::Models).next().is_none());
         })
         .unwrap();
     }
@@ -512,7 +677,7 @@ mod tests {
     #[gpui::test]
     fn failed_catalog_read_keeps_previous_catalogs(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext;
-        let page = cx.new(|cx| ModelsPage::new(crate::settings::tests::session(), cx));
+        let page = cx.new(page);
         page.update(cx, |page, cx| {
             let saved = vec![AccountCatalog {
                 provider_id: "custom".into(),
@@ -521,34 +686,45 @@ mod tests {
                 models: Vec::new(),
                 usage: None,
             }];
-            page.finish_catalogs(Ok(saved.clone()), cx);
+            page.finish_catalogs(
+                Ok(Catalogs {
+                    accounts: saved.clone().into(),
+                    ..Catalogs::default()
+                }),
+                cx,
+            );
             page.finish_catalogs(Err("private details".into()), cx);
-            assert_eq!(page.catalogs.as_deref(), Some(saved.as_slice()));
-            assert_eq!(page.mode_error, None);
+            assert_eq!(&*page.catalogs.as_ref().unwrap().accounts, saved.as_slice());
         });
     }
 
     #[gpui::test]
-    fn rejected_mode_save_keeps_current_mode_and_reports_locally(cx: &mut gpui::TestAppContext) {
-        use gpui::AppContext;
-        let page = cx.new(|cx| ModelsPage::new(crate::settings::tests::session(), cx));
-        page.update(cx, |page, cx| {
+    fn a_rejected_save_keeps_the_change_on_the_page_and_says_so(cx: &mut gpui::TestAppContext) {
+        runtime(cx);
+        let page = cx.add_window(|_, cx| {
+            let mut page = page(cx);
             page.configuration = Some(Configuration::default());
-            page.configuration.as_mut().unwrap().preferences.codemode = Codemode::Off;
-            page.global_open = true;
-            page.saving = true;
-            assert!(page.finish_mode_save(Err("private details".into())));
-            assert_eq!(
-                page.configuration.as_ref().unwrap().preferences.codemode,
-                Codemode::Off
-            );
-            assert_eq!(
-                page.mode_error,
-                Some("Couldn't save the codemode setting. Try again.")
-            );
-            assert!(page.dismiss_dialog(cx));
-            assert_eq!(page.mode_error, None);
+            page
         });
+        page.update(cx, |page, window, cx| {
+            let key = RuleKey::Provider("openai".into());
+            page.open_rule(key, "All OpenAI models".into(), String::new(), window, cx);
+            let rule = page.rule.as_mut().unwrap();
+            rule.draft.codemode = Some(Codemode::Off);
+            page.saving = true;
+            page.finish_save(Err("private details".into()), cx);
+            let rule = page.rule.as_ref().unwrap();
+            assert!(rule.failed);
+            assert_eq!(
+                crate::toast::shown(cx).as_deref(),
+                Some("Couldn't save these settings")
+            );
+            assert_eq!(rule.draft.codemode, Some(Codemode::Off));
+            let rules = &page.configuration.as_ref().unwrap().preferences.model_rules;
+            assert!(rules.providers.is_empty());
+            let _ = page.render(window, cx);
+        })
+        .unwrap();
     }
 
     #[test]

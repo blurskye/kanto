@@ -12,8 +12,25 @@ use crate::{
     },
 };
 use kanto_contracts::memory::{
-    operations::*, MemoryLifecycle, MemoryScope, MemorySource, StoredMemory,
+    operations::*, parse_record_fields, MemoryLifecycle, MemoryScope, MemorySource, StoredMemory,
 };
+
+#[derive(Debug)]
+pub enum InvalidReference {
+    Shape,
+    Machine,
+}
+
+impl std::fmt::Display for InvalidReference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Shape => "Invalid memory operation reference.",
+            Self::Machine => "This request is for a different machine.",
+        })
+    }
+}
+
+impl std::error::Error for InvalidReference {}
 
 #[derive(Debug)]
 pub struct ReferenceConflict;
@@ -45,9 +62,10 @@ fn require(
     runtime: &str,
     reference: &MemoryOperationReference,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(reference.valid(), InvalidReference::Shape);
     anyhow::ensure!(
-        caller.runtime_matches(resources) && reference.valid() && runtime == reference.runtime_id,
-        "Original memory caller/runtime differs."
+        caller.runtime_matches(resources) && runtime == reference.runtime_id,
+        InvalidReference::Machine
     );
     caller.require_original_context(&resources.run_context(), caller.principal())?;
     Ok(())
@@ -68,7 +86,8 @@ pub async fn submit(
 ) -> anyhow::Result<MemoryOperationStatus> {
     require(resources, caller, runtime, &submitted.reference)?;
     anyhow::ensure!(
-        reference(runtime.into(), &submitted.intent)? == submitted.reference,
+        submitted.intent.operation_id() == submitted.reference.operation_id
+            && fingerprint(&submitted.intent)? == submitted.reference.fingerprint,
         ReferenceConflict
     );
     let bytes = serde_json::to_string(&submitted.intent)?;
@@ -100,9 +119,8 @@ pub async fn submit(
     let mut tx = resources.store.database.write_transaction().await?;
     let capture = caller.capture_original_in(&mut tx).await?;
     if let Some(old) = journal::find(&mut tx, principal, &submitted.reference).await? {
-        // An existing original, including partial122 Unknown, is observation
-        // only. Never readmit, redebit, rebase, replace custody or replay.
-        if old.intent.as_ref().is_some_and(|old| old != &bytes) {
+        // An existing operation is observation only; never replay its effects.
+        if old.intent != bytes {
             return Err(ReferenceConflict.into());
         }
         caller.verify_in_transaction(&mut tx).await?;
@@ -110,14 +128,15 @@ pub async fn submit(
         caller.verify().await?;
         return Ok(old.status);
     }
+    anyhow::ensure!(
+        !journal::mutation_exists_in(&mut tx, submitted.intent.operation_id()).await?,
+        ReferenceConflict
+    );
     let current_scope =
         journal::scope_epoch(&mut tx, principal, submitted.intent.chat_id()).await?;
     journal::record_intent(&mut tx, &capture, &submitted, scope, &bytes).await?;
     let outcome = if current_scope != scope {
         MemoryOperationOutcome::Refused(MemoryOperationRefusal::ScopeChanged)
-    } else if journal::legacy_mutation(&mut tx, submitted.intent.operation_id()).await? {
-        // No independently recorded original receipt; equality is not proof.
-        MemoryOperationOutcome::Unknown
     } else {
         apply(
             &mut tx,
@@ -180,36 +199,29 @@ pub async fn status(
 fn valid(intent: &MemoryOperationIntent) -> bool {
     let version = |v| v > 0 && v < i64::MAX as u64;
     let id = |v: &str| !v.is_empty() && v.len() <= 200 && !v.chars().any(char::is_control);
-    if intent.chat_id().is_some_and(|c| c <= 0) {
+    if intent.chat_id().is_some_and(|chat| {
+        chat < 0 || (chat == 0 && !matches!(intent, MemoryOperationIntent::Delete(_)))
+    }) {
         return false;
     }
     match intent {
-        MemoryOperationIntent::Settings(v) => {
-            v.value.revision >= 0
-                && v.value.revision < i64::MAX
-                && (256..=8192).contains(&v.value.settings.context_budget_tokens)
-        }
+        MemoryOperationIntent::Settings(v) => v.value.revision >= 0 && v.value.revision < i64::MAX,
         MemoryOperationIntent::Correct(v) => {
             id(&v.id)
                 && version(v.expected_version)
-                && super::validate_text(&v.title, 160, "title").is_ok()
-                && super::validate_text(&v.content, 16384, "content").is_ok()
-                && canonical_fields(&v.folder, v.when.as_deref())
+                && canonical_fields(&v.title, &v.content, &v.folder, v.when.as_deref())
         }
         MemoryOperationIntent::Delete(v) => v.confirmed && id(&v.id) && version(v.expected_version),
         MemoryOperationIntent::Remember(v) => {
             v.call_id.is_none()
-                && super::validate_text(&v.title, 160, "title").is_ok()
-                && super::validate_text(&v.content, 16384, "content").is_ok()
-                && canonical_fields(&v.folder, v.when.as_deref())
+                && canonical_fields(&v.title, &v.content, &v.folder, v.when.as_deref())
         }
     }
 }
 /// Journal intents carry already-normalized fields; the writer stores them as sent.
-fn canonical_fields(folder: &str, when: Option<&str>) -> bool {
-    super::normalize_folder(folder).is_ok_and(|f| f == folder)
-        && super::normalize_when(when.map(str::to_owned))
-            .is_ok_and(|normalized| normalized.as_deref() == when)
+fn canonical_fields(title: &str, content: &str, folder: &str, when: Option<&str>) -> bool {
+    parse_record_fields(title, content, folder, when)
+        .is_ok_and(|parsed| parsed.folder == folder && parsed.when == when)
 }
 async fn apply(
     tx: &mut Transaction<'_>,
@@ -254,17 +266,22 @@ async fn apply(
                 return Ok(O::Refused(R::VersionConflict));
             }
             let policy = original_policy.settings.clone();
-            if !policy.mode.uses_records() {
+            let bot = settings::chat_bot_in(tx, principal, chat).await?;
+            if !policy.layers.agent && bot.is_none() {
                 return Ok(O::Refused(R::Disabled));
             }
-            let scope = v.scope.unwrap_or(MemoryScope::User);
+            let scope = v.scope.unwrap_or(if bot.is_some() {
+                MemoryScope::Bot
+            } else {
+                MemoryScope::User
+            });
             let scope_id = match scope {
                 MemoryScope::Session => chat,
                 MemoryScope::Project => match journal::project(tx, chat).await? {
                     Some(p) => p,
                     None => return Ok(O::Refused(R::ScopeChanged)),
                 },
-                MemoryScope::User => 0,
+                MemoryScope::User | MemoryScope::Bot => 0,
             };
             StoredMemory {
                 id: super::id_from_mutation("mem", &v.mutation_id),
@@ -273,6 +290,10 @@ async fn apply(
                 scope_id,
                 owner_id: match scope {
                     MemoryScope::User => principal.into(),
+                    MemoryScope::Bot => match bot {
+                        Some(bot) => bot,
+                        None => return Ok(O::Refused(R::ScopeChanged)),
+                    },
                     MemoryScope::Session | MemoryScope::Project => String::new(),
                 },
                 title: v.title.clone(),
@@ -294,11 +315,8 @@ async fn apply(
             }
         }
         _ => {
-            if !settings::captured_settings(tx)
-                .await?
-                .settings
-                .mode
-                .uses_records()
+            if !settings::captured_settings(tx).await?.settings.layers.agent
+                && settings::chat_bot_in(tx, principal, chat).await?.is_none()
             {
                 return Ok(O::Refused(R::Disabled));
             }
@@ -310,8 +328,14 @@ async fn apply(
             let Some(mut memory) = records::load_memory_in(tx, id, None).await? else {
                 return Ok(O::Refused(R::VersionConflict));
             };
+            if chat == 0 && (memory.scope != MemoryScope::User || memory.owner_id != principal) {
+                return Ok(O::Refused(R::VersionConflict));
+            }
             journal::require_memory_scope(tx, principal, chat, &memory).await?;
-            if memory.version != version {
+            if memory.version != version
+                || (matches!(intent, MemoryOperationIntent::Correct(_))
+                    && memory.lifecycle == MemoryLifecycle::Deleted)
+            {
                 return Ok(O::Refused(R::VersionConflict));
             }
             memory.version += 1;
@@ -322,20 +346,29 @@ async fn apply(
                 .embedding_descriptor;
             match intent {
                 MemoryOperationIntent::Correct(v) => {
+                    let pin_only = memory.pinned != v.pinned
+                        && v.provenance.is_none()
+                        && memory.title == v.title
+                        && memory.folder == v.folder
+                        && memory.kind == v.kind
+                        && memory.when == v.when
+                        && memory.content == v.content;
                     memory.title = v.title.clone();
                     memory.folder = v.folder.clone();
                     memory.kind = v.kind;
                     memory.when = v.when.clone();
                     memory.content = v.content.clone();
                     memory.pinned = v.pinned;
-                    memory.lifecycle = MemoryLifecycle::Active;
-                    memory.provenance = v.provenance.clone().unwrap_or_else(|| "user".into());
-                    memory.sources = vec![MemorySource {
-                        source_type: "user".into(),
-                        chat_id: chat,
-                        call_id: None,
-                        note: "Explicit durable memory correction".into(),
-                    }];
+                    if !pin_only {
+                        memory.lifecycle = MemoryLifecycle::Active;
+                        memory.provenance = v.provenance.clone().unwrap_or_else(|| "user".into());
+                        memory.sources = vec![MemorySource {
+                            source_type: "user".into(),
+                            chat_id: chat,
+                            call_id: None,
+                            note: "Explicit durable memory correction".into(),
+                        }];
+                    }
                 }
                 MemoryOperationIntent::Delete(_) => {
                     memory.content.clear();

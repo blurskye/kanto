@@ -3,24 +3,38 @@
 
 use kanto_contracts::projects::file_tree::{
     DirectoryCursor, DirectoryEntry, DirectoryPage, DirectoryTarget, EntryKind, ListDirectory,
-    MAX_PAGE_ENTRIES,
+    MAX_PAGE_ENTRIES, MAX_SCAN_ENTRIES,
 };
 use std::collections::{HashMap, HashSet};
 
 /// Names the Explorer leaves out at every level, as VS Code's default files.exclude does.
 const HIDDEN_NAMES: &[&str] = &[".git"];
+const MAX_STALE_RESTARTS: u8 = 1;
 
 /// One directory's listing so far.
 #[derive(Default)]
 struct Directory {
     /// Entries from every page loaded so far: folders first, then by name.
-    entries: Vec<DirectoryEntry>,
+    entries: Vec<ListedEntry>,
     /// Where the next page starts, when there is one.
     next: Option<DirectoryCursor>,
     /// A listing stopped at the scan limit, so the folder may hold more entries.
     truncated: bool,
     replacing: bool,
     state: State,
+    accepted: usize,
+    stale_restarts: u8,
+}
+
+struct ListedEntry {
+    entry: DirectoryEntry,
+    folded: String,
+}
+
+impl ListedEntry {
+    fn sort_key(&self) -> (bool, &str) {
+        (self.entry.kind != EntryKind::Directory, &self.folded)
+    }
 }
 
 #[derive(Default)]
@@ -38,8 +52,8 @@ pub struct Tree {
     project: String,
     directories: HashMap<String, Directory>,
     open: HashSet<String>,
-    /// Folders listed in full, page after page, so a row that was revealed is in its listing.
-    complete: HashSet<String>,
+    /// The file whose path is still being revealed.
+    revealing: Option<String>,
 }
 
 /// One line of the Explorer.
@@ -65,8 +79,12 @@ pub enum Row {
 /// What a folder's note says.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Note {
+    /// The folder's entries, or its next page, are on their way.
+    Loading,
     /// More entries can be loaded.
     More,
+    /// The last read failed and can be retried.
+    Retry,
     /// The scan stopped at its limit, so the folder is only partly shown.
     Truncated,
 }
@@ -77,7 +95,7 @@ impl Tree {
             project,
             directories: HashMap::new(),
             open: HashSet::new(),
-            complete: HashSet::new(),
+            revealing: None,
         }
     }
 
@@ -88,6 +106,10 @@ impl Tree {
         if matches!(directory.state, State::Loading) {
             return None;
         }
+        if matches!(directory.state, State::Failed) {
+            directory.replacing = true;
+            directory.stale_restarts = 0;
+        }
         directory.state = State::Loading;
         let cursor = if directory.replacing {
             None
@@ -97,35 +119,71 @@ impl Tree {
         Some(self.list(dir, cursor))
     }
 
-    /// Start `dir` from its first entry again, after the server said its cursor is stale.
-    pub fn restart(&mut self, dir: &str) -> ListDirectory {
+    /// Restart a stale scan at most once before asking the user to retry.
+    pub fn restart(&mut self, dir: &str) -> Option<ListDirectory> {
         let directory = self.directories.entry(dir.to_owned()).or_default();
+        if directory.stale_restarts >= MAX_STALE_RESTARTS {
+            self.fail(dir);
+            return None;
+        }
+        directory.stale_restarts += 1;
         directory.replacing = true;
         directory.state = State::Loading;
-        self.list(dir, None)
+        Some(self.list(dir, None))
     }
 
     /// Add one page of `dir`'s listing.
     pub fn apply(&mut self, dir: &str, page: DirectoryPage) {
         let directory = self.directories.entry(dir.to_owned()).or_default();
+        let accepted = if directory.replacing {
+            0
+        } else {
+            directory.accepted
+        };
+        let total = accepted + page.entries.len();
+        if total > MAX_SCAN_ENTRIES {
+            self.fail(dir);
+            return;
+        }
         if std::mem::take(&mut directory.replacing) {
             directory.entries.clear();
             directory.truncated = false;
         }
-        directory.entries.extend(
-            page.entries
-                .into_iter()
-                .filter(|entry| !HIDDEN_NAMES.contains(&entry.name.as_str())),
-        );
-        directory.entries.sort_by_key(|entry| {
-            (
-                entry.kind != EntryKind::Directory,
-                entry.name.to_lowercase(),
-            )
-        });
+        directory.accepted = total;
+        let mut entries: Vec<_> = page
+            .entries
+            .into_iter()
+            .filter(|entry| !HIDDEN_NAMES.contains(&entry.name.as_str()))
+            .map(|entry| ListedEntry {
+                folded: entry.name.to_lowercase(),
+                entry,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        if directory.entries.is_empty() {
+            directory.entries = entries;
+        } else {
+            let old = std::mem::take(&mut directory.entries);
+            let mut merged = Vec::with_capacity(old.len() + entries.len());
+            let mut old = old.into_iter().peekable();
+            let mut new = entries.into_iter().peekable();
+            while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
+                if a.sort_key() <= b.sort_key() {
+                    merged.extend(old.next());
+                } else {
+                    merged.extend(new.next());
+                }
+            }
+            merged.extend(old);
+            merged.extend(new);
+            directory.entries = merged;
+        }
         directory.next = page.next_cursor;
         directory.truncated |= page.scan_truncated;
         directory.state = State::Ready;
+        if total == MAX_SCAN_ENTRIES && directory.next.is_some() {
+            self.fail(dir);
+        }
     }
 
     pub fn fail(&mut self, dir: &str) {
@@ -135,6 +193,12 @@ impl Tree {
     /// Open or close a folder. Returns `true` when the folder must be listed now.
     pub fn toggle(&mut self, path: &str) -> bool {
         if self.open.remove(path) {
+            if self.revealing.as_ref().is_some_and(|file| {
+                file.strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            }) {
+                self.revealing = None;
+            }
             return false;
         }
         self.open.insert(path.to_owned());
@@ -144,45 +208,53 @@ impl Tree {
         }
     }
 
-    /// Open the folders above a file, and the root, and list each one in full, so the file's row can
-    /// show. Returns the folders whose next page must be requested now.
-    pub fn reveal_file(&mut self, path: &str) -> Vec<String> {
-        let mut requests = Vec::new();
-        for dir in std::iter::once(String::new()).chain(folders_of(path)) {
-            if !dir.is_empty() {
-                self.open.insert(dir.clone());
-            }
-            self.complete.insert(dir.clone());
-            let needed = match self.directories.get(&dir) {
-                None => true,
-                Some(directory) => match directory.state {
-                    State::Idle | State::Failed => true,
-                    State::Ready => directory.next.is_some(),
-                    State::Loading => false,
-                },
-            };
-            if needed {
-                requests.push(dir);
-            }
-        }
-        requests
+    /// Open the folders along a file's path as their rows become known.
+    pub fn reveal_file(&mut self, path: &str) -> Option<String> {
+        self.revealing = Some(path.to_owned());
+        self.continue_reveal(true)
     }
 
-    /// Whether a folder listed in full has another page to fetch. A folder with no page left leaves
-    /// that set.
-    pub fn wants_more(&mut self, dir: &str) -> bool {
-        match self.directories.get(dir) {
-            Some(directory) if directory.next.is_some() => self.complete.contains(dir),
-            _ => {
-                self.complete.remove(dir);
-                false
+    /// Find the first missing child. Read only its parent and only if more entries may exist.
+    pub fn continue_reveal(&mut self, retry_failed: bool) -> Option<String> {
+        let mut parts = self.revealing.as_deref()?.split('/').peekable();
+        let mut dir = String::new();
+        while let Some(name) = parts.next() {
+            let last = parts.peek().is_none();
+            let kind = if last {
+                EntryKind::File
+            } else {
+                EntryKind::Directory
+            };
+            let Some(directory) = self.directories.get(&dir) else {
+                return Some(dir);
+            };
+            let found = !directory.replacing
+                && directory
+                    .entries
+                    .iter()
+                    .any(|item| item.entry.name == name && item.entry.kind == kind);
+            if !found {
+                match directory.state {
+                    State::Loading => return None,
+                    State::Idle => return Some(dir),
+                    State::Failed if retry_failed => return Some(dir),
+                    State::Failed => return None,
+                    State::Ready if directory.next.is_some() => return Some(dir),
+                    State::Ready => break,
+                }
+            }
+            if !last {
+                dir = child_path(&dir, name);
+                self.open.insert(dir.clone());
             }
         }
+        self.revealing = None;
+        None
     }
 
     pub fn collapse(&mut self) {
         self.open.clear();
-        self.complete.clear();
+        self.revealing = None;
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -206,7 +278,7 @@ impl Tree {
         let Some(directory) = self.directories.get(dir) else {
             return;
         };
-        for entry in &directory.entries {
+        for ListedEntry { entry, .. } in &directory.entries {
             let path = child_path(dir, &entry.name);
             let open = entry.kind == EntryKind::Directory && self.open.contains(&path);
             rows.push(Row::Entry {
@@ -221,7 +293,14 @@ impl Tree {
             }
         }
         let mut notes = Vec::new();
-        if directory.next.is_some() {
+        // A first listing or a next page shows the spinner; a refresh keeps the old entries.
+        if matches!(directory.state, State::Loading)
+            && (directory.entries.is_empty() || directory.next.is_some())
+        {
+            notes.push(Note::Loading);
+        } else if matches!(directory.state, State::Failed) {
+            notes.push(Note::Retry);
+        } else if matches!(directory.state, State::Ready) && directory.next.is_some() {
             notes.push(Note::More);
         }
         if directory.truncated {
@@ -233,18 +312,6 @@ impl Tree {
             note,
         }));
     }
-}
-
-/// The folders a file's path goes through, from the project root down: `a` and `a/b` for `a/b/c.rs`.
-pub fn folders_of(path: &str) -> Vec<String> {
-    let parts: Vec<&str> = path.split('/').collect();
-    let mut folders = Vec::new();
-    let mut current = String::new();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        current = child_path(&current, part);
-        folders.push(current.clone());
-    }
-    folders
 }
 
 fn child_path(dir: &str, name: &str) -> String {
@@ -372,6 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_on_its_way_shows_the_spinner_row_until_its_page_arrives() {
+        let mut tree = Tree::new("p".to_owned());
+        tree.request("");
+        assert_eq!(
+            tree.rows(),
+            [Row::Note {
+                depth: 0,
+                dir: String::new(),
+                note: Note::Loading,
+            }]
+        );
+        tree.apply("", page("", &[("a", EntryKind::File)], None));
+        assert!(!tree.rows().iter().any(|row| matches!(
+            row,
+            Row::Note {
+                note: Note::Loading,
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn a_failed_folder_is_listed_again_when_opened() {
         let mut tree = Tree::new("p".to_owned());
         tree.request("");
@@ -385,7 +474,7 @@ mod tests {
         let mut tree = Tree::new("p".to_owned());
         tree.request("");
         tree.apply("", page("", &[("a", EntryKind::File)], None));
-        let request = tree.restart("");
+        let request = tree.restart("").expect("first stale scan can restart");
         assert_eq!(request.cursor, None);
         assert_eq!(names(&tree.rows()), ["a"]);
     }
@@ -396,10 +485,15 @@ mod tests {
         tree.apply("", page("", &[("src", EntryKind::Directory)], None));
         assert!(tree.toggle("src"));
         tree.apply("src", page("src", &[("old.rs", EntryKind::File)], None));
-        let before = tree.rows();
-        tree.restart("src");
+        let mut expected = tree.rows();
+        assert!(tree.restart("src").is_some());
         tree.fail("src");
-        assert_eq!(tree.rows(), before);
+        expected.push(Row::Note {
+            depth: 1,
+            dir: "src".into(),
+            note: Note::Retry,
+        });
+        assert_eq!(tree.rows(), expected);
         assert_eq!(tree.request("src").unwrap().cursor, None);
     }
 
@@ -435,7 +529,7 @@ mod tests {
         let mut tree = Tree::new("p".to_owned());
         tree.request("");
         tree.apply("", page("", &[("old", EntryKind::File)], None));
-        tree.restart("");
+        assert!(tree.restart("").is_some());
         tree.apply("", page("", &[("new", EntryKind::File)], None));
         assert_eq!(names(&tree.rows()), ["new"]);
     }
@@ -450,12 +544,6 @@ mod tests {
         assert_eq!(names(&tree.rows()), ["src"]);
         assert!(!tree.toggle("src"));
         assert_eq!(names(&tree.rows()), ["src", "main.rs"]);
-    }
-
-    #[test]
-    fn folders_of_lists_the_folders_a_file_is_in() {
-        assert_eq!(folders_of("a/b/c.rs"), ["a", "a/b"]);
-        assert!(folders_of("main.rs").is_empty());
     }
 
     #[test]
@@ -477,11 +565,11 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_on_the_way_to_a_file_is_listed_in_full() {
+    fn a_folder_is_only_listed_until_the_file_is_found() {
         let mut tree = Tree::new("p".to_owned());
         tree.request("");
         tree.apply("", page("", &[("src", EntryKind::Directory)], None));
-        assert_eq!(tree.reveal_file("src/main.rs"), ["src"]);
+        assert_eq!(tree.reveal_file("src/main.rs").as_deref(), Some("src"));
         tree.request("src");
         let cursor = DirectoryCursor {
             target: DirectoryTarget {
@@ -493,17 +581,20 @@ mod tests {
         };
         tree.apply(
             "src",
-            page("src", &[("a.rs", EntryKind::File)], Some(cursor)),
+            page("src", &[("a.rs", EntryKind::File)], Some(cursor.clone())),
         );
-        assert!(tree.wants_more("src"));
+        assert_eq!(tree.continue_reveal(false).as_deref(), Some("src"));
         tree.request("src");
-        tree.apply("src", page("src", &[("main.rs", EntryKind::File)], None));
-        assert!(!tree.wants_more("src"));
+        tree.apply(
+            "src",
+            page("src", &[("main.rs", EntryKind::File)], Some(cursor)),
+        );
+        assert_eq!(tree.continue_reveal(false), None);
         assert_eq!(names(&tree.rows()), ["src", "a.rs", "main.rs"]);
     }
 
     #[test]
-    fn a_file_at_the_root_lists_the_root_in_full() {
+    fn a_file_missing_from_the_first_root_page_requests_the_next_page() {
         let mut tree = Tree::new("p".to_owned());
         tree.request("");
         let cursor = DirectoryCursor {
@@ -515,6 +606,6 @@ mod tests {
             after: "a".to_owned(),
         };
         tree.apply("", page("", &[("a", EntryKind::File)], Some(cursor)));
-        assert_eq!(tree.reveal_file("main.rs"), [""]);
+        assert_eq!(tree.reveal_file("main.rs").as_deref(), Some(""));
     }
 }

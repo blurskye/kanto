@@ -1,6 +1,9 @@
 use super::*;
 use crate::primitives::controls::{Fieldset, Input, Select, Textarea};
-use kanto_contracts::providers::{operations::ProviderOperation, ThinkingVariant};
+use kanto_contracts::providers::{
+    operations::ProviderOperation, usage::reporting::ResetPolicy, ThinkingVariant,
+};
+use kanto_frontend_shared::presentation::pools::reset_policy_label;
 
 /// Every event is bound to its mounted editor, not whichever row is now selected.
 #[derive(Clone, Copy)]
@@ -32,7 +35,14 @@ pub(super) fn PoolEditor(
     active: bool,
     aliases_only: bool,
 ) -> Element {
+    let cleanup_key = editor_key.clone();
+    use_drop(move || super::settle_composition(state, &cleanup_key));
     let key = use_signal(|| editor_key);
+    use_effect(use_reactive!(|active| {
+        if !active {
+            super::settle_composition(state, &key.peek());
+        }
+    }));
     let Some(editor) = state.read().editors.get(&*key.read()).cloned() else {
         return rsx! {};
     };
@@ -52,6 +62,9 @@ pub(super) fn PoolEditor(
             div { hidden: aliases_only, inert: aliases_only.then_some("true"),
                 h3 { "Pool configuration" }
                 label { "Name" Input { value: "{draft.label}", oninput: move |e: FormEvent| state.with_mut(|s| s.set_name(e.value())) } }
+                if editor.base.is_none() && !draft.label.trim().is_empty() && state::slug_from_name(&draft.label).is_empty() {
+                    label { "Pool slug" Input { value: "{draft.slug}", placeholder: "Lowercase letters, numbers, or dashes", oninput: move |e: FormEvent| state.with_mut(|s| s.set_new_slug(e.value(), false)) } }
+                }
                 label { "Description" Textarea { rows: "3", value: "{draft.description}",
                     oncompositionstart: move |_| state.with_mut(|s| { if let Some(key) = s.selected.clone() { if let Some(e) = s.editors.get_mut(&key) { e.activity.composition(true); } } }),
                     oncompositionend: move |_| state.with_mut(|s| { if let Some(key) = s.selected.clone() { if let Some(e) = s.editors.get_mut(&key) { e.activity.composition(false); } } }),
@@ -74,16 +87,13 @@ pub(super) fn PoolEditor(
                 UnsignedField { state: state.state, form_key: state.key, field: "concurrency", label: "Requests at once", value: u64::from(draft.limits.concurrent_operations), min: 1, max: 256,
                     on_value: move |n| state.with_mut(|s| s.edit(|d| d.limits.concurrent_operations = n as u16))
                 }
-                UnsignedField { state: state.state, form_key: state.key, field: "queue-deadline", label: "Max queue wait (seconds)", value: u64::from(draft.queue_deadline_seconds), min: 0, max: 3600,
-                    on_value: move |n| state.with_mut(|s| s.edit(|d| d.queue_deadline_seconds = n as u32)) }
                 UnsignedField { state: state.state, form_key: state.key, field: "attempt-limit", label: "Total attempts (0 = no limit)", value: draft.limits.physical_attempts.unwrap_or(0), min: 0, max: i64::MAX as u64,
                     on_value: move |n| state.with_mut(|s| s.edit(|d| d.limits.physical_attempts = (n > 0).then_some(n))) }
                 UnsignedField { state: state.state, form_key: state.key, field: "token-limit", label: "Total tokens (0 = no limit)", value: draft.limits.reserved_tokens.unwrap_or(0), min: 0, max: i64::MAX as u64,
                     on_value: move |n| state.with_mut(|s| s.edit(|d| d.limits.reserved_tokens = (n > 0).then_some(n))) }
                 label { "Use a saved reset"
                     Select { value: reset_policy_id(draft.reset_policy), onchange: move |e: FormEvent| state.with_mut(|s| s.edit(|d| d.reset_policy = parse_reset_policy(&e.value()))),
-                        option { value: "manual", "Manual only" }
-                        option { value: "pool", "When the pool's quota runs out" }
+                        for (policy, id) in RESET_POLICIES { option { value: id, "{reset_policy_label(policy)}" } }
                     }
                 }
                 p { class: "text-xs text-kanto-muted", "Kanto never buys anything." }
@@ -122,7 +132,7 @@ pub(super) fn PoolEditor(
                 section { key: "alias-{alias_keys[alias_index]}", class: "pool-alias", aria_label: "Alias mapping",
                     label { "Alias name" Input { value: "{alias.label}", oninput: move |e: FormEvent| state.with_mut(|s| s.edit(|d| d.aliases[alias_index].label = e.value())) } }
                     label { "Alias slug" Input { value: "{alias.slug}", oninput: move |e: FormEvent| state.with_mut(|s| s.edit(|d| d.aliases[alias_index].slug = e.value())) } }
-                    label { "Same model and version" Input { value: "{alias.declared_identity}", oninput: move |e: FormEvent| state.with_mut(|s| s.edit(|d| d.aliases[alias_index].declared_identity = e.value())) } }
+                    ModelIdentity { value: alias.declared_identity.clone(), on_change: move |value| state.with_mut(|s| s.edit(|d| d.aliases[alias_index].declared_identity = value)) }
                     label { "Operation"
                         Select { value: alias.requirements.operation.id(), onchange: move |e: FormEvent| {
                             if let Some(op) = ProviderOperation::ALL.into_iter().find(|op| op.id() == e.value()) { state.with_mut(|s| s.edit(|d| d.aliases[alias_index].requirements.operation = op)); }
@@ -162,7 +172,7 @@ pub(super) fn PoolEditor(
                                 } },
                                     option { value: "{target.model_id}", "{target.model_id} (saved choice)" }
                                     if let Some(catalog) = state.read().catalog.clone().filter(|c| c.account_id == target.account_id && c.provider_id == target.provider_id).or_else(|| app.read().account_catalogs.get(&(target.provider_id.clone(), target.account_id.clone())).cloned()) {
-                                        for model in catalog.models.iter().filter(|m| m.id != target.model_id) { option { value: "{model.id}", "{model.label} · {model.id}" } }
+                                        for model in catalog.models.iter().filter(|m| m.id != target.model_id) { option { value: "{model.id}", "{model.label}, {model.id}" } }
                                     }
                                 }
                             }
@@ -172,7 +182,7 @@ pub(super) fn PoolEditor(
                         }
                     }
                     Button { disabled: draft.members.is_empty(), onclick: move |_| state.with_mut(|s| s.add_target(alias_index)), "Add mapping" }
-                    Button { onclick: move |_| inspect_alias(state.state, alias_index), "Check saved eligible routes" }
+                    Button { onclick: move |_| inspect_alias(app, state.state, alias_index), "Check saved eligible routes" }
                     Button { onclick: move |_| state.with_mut(|s| s.remove_alias(alias_index)), "Remove alias" }
                 }
             }
@@ -184,6 +194,20 @@ pub(super) fn PoolEditor(
         }
     }
 }
+#[component]
+pub(super) fn ModelIdentity(
+    value: String,
+    #[props(default)] class: String,
+    on_change: EventHandler<String>,
+) -> Element {
+    rsx! {
+        label { class,
+            span { "Same model and version" }
+            Input { class: "sk-input", value, oninput: move |event: FormEvent| on_change.call(event.value()) }
+        }
+    }
+}
+
 #[component]
 fn UnsignedField(
     mut state: Signal<State>,
@@ -247,25 +271,23 @@ mod tests {
         assert_eq!(number("256", 1, 256), Some(256));
     }
 }
-pub(super) fn reset_policy_id(
-    policy: kanto_contracts::providers::usage::reporting::ResetPolicy,
-) -> &'static str {
-    use kanto_contracts::providers::usage::reporting::ResetPolicy;
-    match policy {
-        ResetPolicy::ManualOnly => "manual",
-        ResetPolicy::OnPoolExhaustion => "pool",
-        ResetPolicy::OnAccountExhaustion => "account",
-    }
+pub(super) const RESET_POLICIES: [(ResetPolicy, &str); 3] = [
+    (ResetPolicy::ManualOnly, "manual"),
+    (ResetPolicy::OnAccountExhaustion, "account"),
+    (ResetPolicy::OnPoolExhaustion, "pool"),
+];
+
+pub(super) fn reset_policy_id(policy: ResetPolicy) -> &'static str {
+    RESET_POLICIES
+        .into_iter()
+        .find_map(|(candidate, id)| (candidate == policy).then_some(id))
+        .expect("supported reset policy")
 }
-pub(super) fn parse_reset_policy(
-    value: &str,
-) -> kanto_contracts::providers::usage::reporting::ResetPolicy {
-    use kanto_contracts::providers::usage::reporting::ResetPolicy;
-    match value {
-        "pool" => ResetPolicy::OnPoolExhaustion,
-        "account" => ResetPolicy::OnAccountExhaustion,
-        _ => ResetPolicy::ManualOnly,
-    }
+pub(super) fn parse_reset_policy(value: &str) -> ResetPolicy {
+    RESET_POLICIES
+        .into_iter()
+        .find_map(|(policy, id)| (id == value).then_some(policy))
+        .unwrap_or(ResetPolicy::ManualOnly)
 }
 pub(super) fn strategy_id(strategy: RoutingStrategy) -> &'static str {
     match strategy {

@@ -12,15 +12,15 @@ struct HttpFixture {
     token: String,
     request: OpenDocument,
     serving: tokio::task::JoinHandle<()>,
+    _root: TestDirectory,
 }
 impl Drop for HttpFixture {
     fn drop(&mut self) {
         self.serving.abort();
-        let _ = std::fs::remove_dir_all(&self.resources.data_dir);
     }
 }
 async fn http_fixture(installed: bool) -> HttpFixture {
-    let (resources, _, _, grant) = fixture().await;
+    let (root, resources, _, _, grant) = fixture().await;
     let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
     let token = resources
         .store
@@ -66,6 +66,7 @@ async fn http_fixture(installed: bool) -> HttpFixture {
         token,
         request,
         serving,
+        _root: root,
     }
 }
 
@@ -77,12 +78,23 @@ async fn evicted_document_returns_gone_over_registered_change_and_syntax_routes(
         .open_language_document(fixture.request.clone())
         .await
         .unwrap();
-    // Closing removes the same cache entry as idle eviction, without waiting ten minutes.
-    fixture
-        .connection
-        .close_language_document(opened.document.clone())
-        .await
-        .unwrap();
+    let language = fixture.language.as_ref().unwrap();
+    let owner = language.0.owner.clone();
+    // Only maintenance sees the advanced clock. Route lookups must not be
+    // able to evict the document themselves and hide a maintenance failure.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::advance(Duration::from_secs(601)).await;
+                owner.maintenance().await.unwrap();
+            });
+    })
+    .await
+    .unwrap();
     assert_eq!(
         fixture
             .connection
@@ -114,6 +126,39 @@ async fn evicted_document_returns_gone_over_registered_change_and_syntax_routes(
         .await
         .unwrap();
     assert_eq!(reopened.document.revision, 4);
+    language.shutdown(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn registered_close_removes_document_from_the_language_owner() {
+    let fixture = http_fixture(true).await;
+    let opened = fixture
+        .connection
+        .open_language_document(fixture.request.clone())
+        .await
+        .unwrap();
+    fixture
+        .connection
+        .close_language_document(opened.document.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .connection
+            .project_syntax(SyntaxRequest {
+                document: opened.document,
+                range: ByteRange { start: 0, end: 3 },
+            })
+            .await,
+        Err(ClientError::Rejected(410))
+    );
+    fixture
+        .language
+        .as_ref()
+        .unwrap()
+        .shutdown(Duration::from_secs(2))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -249,7 +294,8 @@ mod paired {
 
     #[tokio::test]
     async fn paired_application_rpc_uses_installed_owner_and_revalidates_device() {
-        let (resources, security, principal, grant) = fixture().await;
+        let (_root, resources, security, caller, grant) = fixture().await;
+        let principal = caller.principal();
         let owner = LanguageRuntime::new(&resources, &security).unwrap();
         let base = crate::host::router(
             crate::host::headless_frontend(),
@@ -267,12 +313,16 @@ mod paired {
         let rpc = ApplicationRpc::new(owner.attach(base), ingress, security.origin()).unwrap();
         let peer = SecretKey::from_bytes(&[5; 32]).public();
         let now = kanto_runtime::storage::unix_timestamp().unwrap() as i64;
-        let device_id = "device_AAAAAAAAAAAAAAAAAAAA";
+        let pairing_caller =
+            kanto_runtime::identity::caller::test_support::caller(&resources, "owner")
+                .await
+                .unwrap();
+        let device_id = "dev_AAAAAAAAAAAAAAAAAAAA";
         resources
             .store
             .machines()
             .create_pairing_invitation(
-                &principal,
+                &pairing_caller,
                 "invite_AAAAAAAAAAAAAAAAAAAA",
                 &kanto_runtime::machines::secret_hash(&[1; 32]),
                 now + 60,
@@ -311,7 +361,7 @@ mod paired {
             revision: 3,
             content: "fn unsaved() {}\n".into(),
         };
-        assert!(rpc.authorized(peer, &auth).await);
+        assert_eq!(rpc.authorized(peer, &auth).await, Ok(()));
         assert_eq!(
             dispatch(
                 &missing,
@@ -370,10 +420,10 @@ mod paired {
         resources
             .store
             .machines()
-            .revoke_device(&principal, device_id, now)
+            .revoke_device(&pairing_caller, device_id)
             .await
             .unwrap();
-        assert!(!rpc.authorized(peer, &auth).await);
+        assert_eq!(rpc.authorized(peer, &auth).await, Err(401));
         assert_eq!(
             dispatch(
                 &rpc,
@@ -384,7 +434,7 @@ mod paired {
             )
             .await
             .0,
-            403
+            401
         );
         assert_eq!(
             dispatch(
@@ -396,19 +446,13 @@ mod paired {
             )
             .await
             .0,
-            403
+            401
         );
         assert_eq!(
             std::fs::read_to_string(resources.data_dir.join("project/a.rs")).unwrap(),
             "fn saved() {}\n"
         );
         owner.shutdown(Duration::from_secs(2)).await.unwrap();
-        let root = resources.data_dir.clone();
-        drop(rpc);
-        drop(missing);
-        drop(owner);
-        drop(resources);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -425,7 +469,6 @@ async fn a_server_registered_over_http_is_listed_as_trusted_for_the_editor() {
         args: Vec::new(),
         env: std::collections::BTreeMap::new(),
         file_extensions: vec!["rs".into()],
-        working_dir: None,
     };
     fixture
         .connection

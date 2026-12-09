@@ -11,6 +11,7 @@ use kanto_contracts::{
 struct Fixture {
     resources: RuntimeResources,
     principal: Principal,
+    caller: crate::identity::caller::AuthenticatedCaller,
     installation: HookInstallation,
     hook: HookDefinition,
     root: std::path::PathBuf,
@@ -31,7 +32,6 @@ impl Fixture {
             .await
             .unwrap();
         store.migrate().await.unwrap();
-        crate::storage::db::queries::tasks::migrate_effect_budget_fixture(&store.database).await;
         store
             .identity()
             .create_initial_admin("owner", "Owner", "fixture-only-hash", 1)
@@ -44,7 +44,9 @@ impl Fixture {
             &NewBot {
                 name: "Durable Bot".into(),
                 agent_id: "distinct-agent-profile".into(),
-                ask_first: vec![],
+                ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+                tag: None,
+                browser: false,
                 ..Default::default()
             },
         )
@@ -57,6 +59,9 @@ impl Fixture {
             .unwrap()
             .id;
         let resources = RuntimeResources::from_store(store, &root.join("installation")).unwrap();
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
         let destination = ExternalDestination {
             source_id: "fixture-source".into(),
             conversation_id: "fixture-thread".into(),
@@ -71,28 +76,25 @@ impl Fixture {
             ..Default::default()
         };
         let mut draft = crate::hooks::tests::draft(HookEventKind::Finished);
-        draft.scope = HookScope::Bot {
-            bot_id: bot.id.clone(),
-        };
+        draft.scope = HookScope::Machine;
         draft.action = HookAction::ConnectorNotification {
             bot_id: bot.id.clone(),
             destination: destination.clone(),
         };
         let saved = crate::hooks::save(
-            &resources.store.database,
-            &principal,
+            &caller,
             HookSaveRequest {
                 id: "claim-hook".into(),
                 expected_revision: 0,
                 mutation_id: "save".into(),
                 draft,
             },
+            &Default::default(),
         )
         .await
         .unwrap();
         let hook = crate::hooks::enable(
-            &resources.store.database,
-            &principal,
+            &caller,
             HookEnableRequest {
                 id: saved.id,
                 expected_revision: saved.revision,
@@ -122,6 +124,52 @@ impl Fixture {
         request.preferred_model_id = Some("fixture".into());
         request.preferred_account_id = Some("fixture".into());
         request.tool_policy_revision = Some(0);
+
+        let mut ordinary = request.clone();
+        ordinary.bot_id = None;
+        freeze_prepared(
+            &mut tx,
+            &principal,
+            "ordinary-run",
+            &ordinary,
+            vec![],
+            &installation.events,
+            &installation,
+        )
+        .await
+        .unwrap();
+        let capture = q::load_capture(
+            &mut tx,
+            "owner",
+            &super::super::run_capture_id("ordinary-run"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(capture.hooks.is_empty());
+
+        freeze_prepared(
+            &mut tx,
+            &principal,
+            "unbound-run",
+            &request,
+            vec![],
+            &installation.events,
+            &installation,
+        )
+        .await
+        .unwrap();
+        let capture = q::load_capture(
+            &mut tx,
+            "owner",
+            &super::super::run_capture_id("unbound-run"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(capture.hooks.len(), 1);
+        assert!(capture.connectors.is_empty());
+
         chat_admission::insert_run(
             &mut tx,
             "notification-run",
@@ -225,10 +273,19 @@ impl Fixture {
             .unwrap(),
             q::Claim::New(_)
         ));
-        assert!(q::start(&resources.store.database, &view.id).await.unwrap());
+        let deadline = super::notifications::unix_nanos(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(
+            q::start(&resources.store.database, &view.id, Some(deadline))
+                .await
+                .unwrap()
+        );
         Self {
             resources,
             principal,
+            caller,
             installation,
             hook,
             root,
@@ -255,8 +312,7 @@ async fn final_notification_writer_rejects_activation_aba_after_early_preflight(
     let fixture = Fixture::new().await;
     assert!(fixture.eligible().await);
     let disabled = crate::hooks::enable(
-        &fixture.resources.store.database,
-        &fixture.principal,
+        &fixture.caller,
         HookEnableRequest {
             id: fixture.hook.id.clone(),
             expected_revision: fixture.hook.revision,
@@ -268,8 +324,7 @@ async fn final_notification_writer_rejects_activation_aba_after_early_preflight(
     .await
     .unwrap();
     crate::hooks::enable(
-        &fixture.resources.store.database,
-        &fixture.principal,
+        &fixture.caller,
         HookEnableRequest {
             id: disabled.id,
             expected_revision: disabled.revision,
@@ -291,20 +346,25 @@ async fn final_notification_writer_rejects_policy_revision_aba_and_current_runti
     use kanto_contracts::tools::policy::*;
     let fixture = Fixture::new().await;
     assert!(fixture.eligible().await);
+    let caller = crate::identity::caller::test_support::caller(&fixture.resources, "owner")
+        .await
+        .unwrap();
     let policies =
         crate::policy::settings::ToolPolicies::new(fixture.resources.store.database.clone());
+    let caller = crate::identity::caller::test_support::caller(&fixture.resources, "owner")
+        .await
+        .unwrap();
     let saved = policies
         .save(
-            &fixture.principal,
+            &caller,
             SaveToolPolicy {
                 expected_revision: 0,
                 policy: ToolPolicy {
                     internet: true,
                     rules: vec![ToolRule {
                         tool: "hook:claim-hook".into(),
-                        enabled: false,
-                        granted: true,
-                        rule: kanto_contracts::tools::policy::RuleChoice::Allow,
+                        approval: ToolApproval::Off,
+                        previous_approval: None,
                         projects: None,
                         paths: None,
                         programs: None,
@@ -317,7 +377,7 @@ async fn final_notification_writer_rejects_policy_revision_aba_and_current_runti
         .unwrap();
     policies
         .save(
-            &fixture.principal,
+            &caller,
             SaveToolPolicy {
                 expected_revision: saved.revision,
                 policy: ToolPolicy::default(),

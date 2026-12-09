@@ -1,11 +1,12 @@
 //! Which bots a message in a group chat is for. A name after `@` addresses that bot;
 //! the bots answer in the order they are first named.
+use anyhow::{ensure, Result};
 use kanto_contracts::bots::Bot;
 
 /// The ids of the member bots `text` mentions by name, in order of first mention.
-/// Names are matched without regard to case and may contain spaces; the longest
-/// matching name wins. An `@` inside a word, such as an address, mentions nobody.
-pub(crate) fn mentioned(text: &str, members: &[Bot]) -> Vec<String> {
+/// Names can contain spaces and ASCII case differences are ignored. The longest
+/// match wins unless it is ambiguous. An `@` inside a word mentions nobody.
+pub(crate) fn mentioned(text: &str, members: &[Bot]) -> Result<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
     for (at, _) in text.match_indices('@') {
         let starts_word = text[..at]
@@ -16,16 +17,33 @@ pub(crate) fn mentioned(text: &str, members: &[Bot]) -> Vec<String> {
             continue;
         }
         let rest = &text[at + 1..];
-        let best = members
-            .iter()
-            .filter(|bot| !found.contains(&bot.id))
-            .filter(|bot| names(rest, bot.name.trim()))
-            .max_by_key(|bot| bot.name.trim().len());
-        if let Some(bot) = best {
-            found.push(bot.id.clone());
+        let mut best: Option<(&Bot, usize)> = None;
+        let mut ambiguous = false;
+        for bot in members {
+            let name = bot.name.trim();
+            if !names(rest, name) {
+                continue;
+            }
+            match best {
+                Some((_, length)) if length > name.len() => {}
+                Some((_, length)) if length == name.len() => ambiguous = true,
+                _ => {
+                    best = Some((bot, name.len()));
+                    ambiguous = false;
+                }
+            }
+        }
+        ensure!(
+            !ambiguous,
+            "More than one bot matches that mention. Use a distinct bot name."
+        );
+        if let Some((bot, _)) = best {
+            if !found.contains(&bot.id) {
+                found.push(bot.id.clone());
+            }
         }
     }
-    found
+    Ok(found)
 }
 
 /// Whether `rest` begins with `name`, and the name ends there rather than inside a word.
@@ -49,6 +67,7 @@ mod tests {
 
     fn bot(id: &str, name: &str) -> Bot {
         Bot {
+            memory: kanto_contracts::memory::MemoryLayers::BOTH,
             id: id.into(),
             name: name.into(),
             icon: String::new(),
@@ -61,7 +80,10 @@ mod tests {
             thinking_variant: String::new(),
             engine: Default::default(),
             ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            tag: None,
+            browser: false,
             secrets: Vec::new(),
+
             projects: Default::default(),
             revision: 1,
             created_at: 0,
@@ -75,7 +97,7 @@ mod tests {
     #[test]
     fn mentions_come_back_in_the_order_they_were_written() {
         assert_eq!(
-            mentioned("@Grace Hopper then @ada please", &members()),
+            mentioned("@Grace Hopper then @ada please", &members()).unwrap(),
             ["b", "a"]
         );
     }
@@ -83,23 +105,39 @@ mod tests {
     #[test]
     fn the_longest_name_wins_and_a_bot_answers_once() {
         assert_eq!(
-            mentioned("@grace hopper and @Grace", &members()),
+            mentioned("@grace hopper and @Grace", &members()).unwrap(),
             ["b", "c"]
         );
-        assert_eq!(mentioned("@Ada @Ada @ada", &members()), ["a"]);
+        assert_eq!(
+            mentioned("@Grace Hopper @grace hopper", &members()).unwrap(),
+            ["b"]
+        );
+        assert_eq!(mentioned("@Ada @Ada @ada", &members()).unwrap(), ["a"]);
+
+        let mut same_name = members();
+        same_name.push(bot("d", "grace"));
+        assert!(mentioned("@Grace", &same_name).is_err());
+        assert_eq!(mentioned("@Grace Hopper", &same_name).unwrap(), ["b"]);
     }
 
     #[test]
     fn no_mention_addresses_nobody() {
-        assert!(mentioned("hello team", &members()).is_empty());
-        assert!(mentioned("mail ada@Ada.dev", &members()).is_empty());
-        assert!(mentioned("@Adam is not Ada", &members()).is_empty());
-        assert!(mentioned("@", &members()).is_empty());
-        assert!(mentioned("@Nobody", &members()).is_empty());
+        for text in [
+            "hello team",
+            "mail ada@Ada.dev",
+            "@Adam is not Ada",
+            "@",
+            "@Nobody",
+        ] {
+            assert!(mentioned(text, &members()).unwrap().is_empty());
+        }
     }
 
     #[test]
     fn punctuation_ends_a_name() {
-        assert_eq!(mentioned("(@Ada), @Grace.", &members()), ["a", "c"]);
+        assert_eq!(
+            mentioned("(@Ada), @Grace.", &members()).unwrap(),
+            ["a", "c"]
+        );
     }
 }

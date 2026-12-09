@@ -3,18 +3,28 @@
 //! only after the person confirms the restart.
 
 use super::diagnostics::DiagnosticsPage;
-use super::layout::{alert, card, compact_row, labelled, note, outline_button, run, section};
+use super::layout::{
+    alert, card, chevron, compact_row, labelled, note, outline_button, row, row_icon, row_text,
+    section, titled,
+};
 use super::modal::render as modal;
-use crate::icons;
 use crate::session::Session;
 use crate::theme::{px, Theme};
-use gpui::{div, prelude::*, App, ClickEvent, Context, Div, Entity, Render, Stateful, Window};
+use crate::{icons, net};
+use gpui::{
+    div, prelude::*, App, ClickEvent, Context, Div, Entity, Render, Stateful, Task, Window,
+};
+use kanto_client::configuration::ConfigurationConnection;
 use kanto_client::connection::ClientError;
 use kanto_client::update_metadata::UpdateMetadataConnection;
 use kanto_contracts::update_metadata::{
     ApplyUpdate, InstallationMetadata, InstalledBuild, InstalledLicences, UpdateCheck,
     UpdateOutcome, UpdatePreview, UpdateSupport,
 };
+use std::{cell::RefCell, rc::Rc};
+
+/// The machine's unresolved update, retained by the workspace when Settings closes.
+pub(crate) type PendingUpdate = Rc<RefCell<Option<String>>>;
 
 /// The licence notices packaged with this app.
 const BUNDLED_NOTICES: [(&str, &str); 3] = [
@@ -34,8 +44,8 @@ const BUNDLED_NOTICES: [(&str, &str); 3] = [
 
 /// Whether the install button may be pressed. The restart must be confirmed for the current
 /// preview, and no earlier install may still be waiting for its outcome.
-fn can_install(preview: Option<&UpdatePreview>, reviewed: bool, pending: bool) -> bool {
-    !pending && reviewed && preview.is_some_and(|preview| preview.can_apply)
+fn can_install(preview: Option<&UpdatePreview>, reviewed: bool, ready: bool) -> bool {
+    ready && reviewed && preview.is_some_and(|preview| preview.can_apply)
 }
 
 /// The words for a failed update request. The daemon answers 503 when this install has no update
@@ -121,24 +131,6 @@ fn build_facts(build: &InstalledBuild, theme: Theme) -> Div {
     facts
 }
 
-fn app_facts(theme: Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_h(px(50.))
-        .px(px(13.))
-        .rounded(px(12.))
-        .border_1()
-        .border_color(theme.line)
-        .bg(theme.panel)
-        .justify_center()
-        .child(labelled(
-            "Version",
-            note(env!("CARGO_PKG_VERSION"), theme),
-            theme,
-        ))
-}
-
 /// A checkbox with its label, filled while checked. The caller adds the click handler.
 fn checkbox(id: &'static str, label: &'static str, checked: bool, theme: Theme) -> Stateful<Div> {
     let mark = div()
@@ -216,6 +208,7 @@ fn notice_row(
 pub struct AboutPage {
     session: Session,
     metadata: Option<InstallationMetadata>,
+    metadata_fresh: bool,
     licences: Option<InstalledLicences>,
     check: Option<UpdateCheck>,
     preview: Option<UpdatePreview>,
@@ -224,16 +217,19 @@ pub struct AboutPage {
     /// What the installer last reported.
     outcome: Option<UpdateOutcome>,
     /// An install that has no final outcome yet. Installing again waits for it.
-    pending: Option<String>,
+    pending: PendingUpdate,
+    /// The machine's saved name, for "Server on …".
+    machine: Option<String>,
+    _metadata_read: Option<Task<()>>,
+    _name_read: Option<Task<()>>,
+    _licences_read: Option<Task<()>>,
+    _action_read: Option<Task<()>>,
     open_installed: Option<usize>,
     open_bundled: Option<usize>,
     busy: bool,
-    /// Why the service details could not be read.
-    service_error: Option<String>,
     /// Why the licence list could not be read.
     licence_error: Option<String>,
     /// Why the last check, review, install or status request failed.
-    error: Option<String>,
     show_licences: bool,
     focus: gpui::FocusHandle,
     focus_pending: bool,
@@ -241,23 +237,27 @@ pub struct AboutPage {
 }
 
 impl AboutPage {
-    pub fn new(session: Session, cx: &mut Context<Self>) -> Self {
+    pub fn new(session: Session, pending: PendingUpdate, cx: &mut Context<Self>) -> Self {
         let diagnostics = cx.new(|cx| DiagnosticsPage::new(session.clone(), cx));
         Self {
             session,
             metadata: None,
+            metadata_fresh: false,
             licences: None,
             check: None,
             preview: None,
             reviewed: false,
             outcome: None,
-            pending: None,
+            pending,
+            machine: None,
+            _metadata_read: None,
+            _name_read: None,
+            _licences_read: None,
+            _action_read: None,
             open_installed: None,
             open_bundled: None,
             busy: false,
-            service_error: None,
             licence_error: None,
-            error: None,
             show_licences: false,
             focus: cx.focus_handle(),
             focus_pending: false,
@@ -268,12 +268,11 @@ impl AboutPage {
     /// Reads the service's details and licences each time the page opens. A check or review from
     /// an earlier visit is dropped, so the next one runs against the service as it is now.
     pub fn on_open(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
+        if !self.update_pending() {
+            self._action_read = None;
+            self.busy = false;
+            self.outcome = None;
         }
-        self.check = None;
-        self.preview = None;
-        self.reviewed = false;
         self.open_installed = None;
         self.reload(cx);
     }
@@ -281,27 +280,45 @@ impl AboutPage {
     /// Reads the service's details and its licences. The two reads are separate, so one that fails
     /// does not hide the other.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.metadata_fresh = false;
+        self.check = None;
+        self.preview = None;
+        self.reviewed = false;
         let connection = self.session.connection.clone();
-        run(
+        self._metadata_read = Some(net::run_owned(
             cx,
-            async move {
-                connection.installation_metadata().await.map_err(|error| {
-                    request_failure(error, "Couldn't load the background service details.")
-                })
-            },
+            async move { connection.installation_metadata().await },
+            // A failed background read stays quiet: the rows keep what they last showed.
             |page, result, cx| {
-                match result {
-                    Ok(metadata) => {
-                        page.metadata = Some(metadata);
-                        page.service_error = None;
-                    }
-                    Err(error) => page.service_error = Some(error),
+                if let Ok(metadata) = result {
+                    page.metadata = Some(metadata);
+                    page.metadata_fresh = true;
                 }
                 cx.notify();
             },
-        );
+        ));
         let connection = self.session.connection.clone();
-        run(
+        self._name_read = Some(net::run_owned(
+            cx,
+            async move {
+                connection
+                    .load_configuration()
+                    .await
+                    .map(|configuration| configuration.machine_name)
+            },
+            |page, result, cx| {
+                // The name only labels a row; without it the row says "This machine".
+                if let Ok(name) = result {
+                    page.machine = name;
+                    cx.notify();
+                }
+            },
+        ));
+        let connection = self.session.connection.clone();
+        self._licences_read = Some(net::run_owned(
             cx,
             async move {
                 connection
@@ -319,22 +336,30 @@ impl AboutPage {
                 }
                 cx.notify();
             },
-        );
+        ));
+        cx.notify();
+    }
+
+    fn update_pending(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+
+    fn can_check_or_install(&self) -> bool {
+        self.metadata_fresh && !self.busy && !self.update_pending()
     }
 
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         let Some(revision) = self.metadata.as_ref().map(|metadata| metadata.revision) else {
             return;
         };
-        if self.busy {
+        if !self.can_check_or_install() {
             return;
         }
         self.busy = true;
-        self.error = None;
         self.preview = None;
         self.reviewed = false;
         let connection = self.session.connection.clone();
-        run(
+        self._action_read = Some(net::run_owned(
             cx,
             async move {
                 connection
@@ -348,12 +373,12 @@ impl AboutPage {
                     Ok(check) => page.check = Some(check),
                     Err(error) => {
                         page.check = None;
-                        page.error = Some(error);
+                        crate::toast::show(error, cx);
                     }
                 }
                 cx.notify();
             },
-        );
+        ));
     }
 
     fn review_update(&mut self, cx: &mut Context<Self>) {
@@ -363,15 +388,14 @@ impl AboutPage {
         let Some(UpdateCheck::Available { candidate_id, .. }) = &self.check else {
             return;
         };
-        if self.busy {
+        if !self.can_check_or_install() {
             return;
         }
         let candidate_id = candidate_id.clone();
         self.busy = true;
-        self.error = None;
         self.reviewed = false;
         let connection = self.session.connection.clone();
-        run(
+        self._action_read = Some(net::run_owned(
             cx,
             async move {
                 connection
@@ -385,12 +409,12 @@ impl AboutPage {
                     Ok(preview) => page.preview = Some(preview),
                     Err(error) => {
                         page.preview = None;
-                        page.error = Some(error);
+                        crate::toast::show(error, cx);
                     }
                 }
                 cx.notify();
             },
-        );
+        ));
     }
 
     fn toggle_reviewed(&mut self, cx: &mut Context<Self>) {
@@ -398,7 +422,7 @@ impl AboutPage {
             .preview
             .as_ref()
             .is_some_and(|preview| preview.can_apply);
-        if self.busy || self.pending.is_some() || !can_confirm {
+        if !self.can_check_or_install() || !can_confirm {
             return;
         }
         self.reviewed = !self.reviewed;
@@ -406,7 +430,11 @@ impl AboutPage {
     }
 
     fn install(&mut self, cx: &mut Context<Self>) {
-        if self.busy || !can_install(self.preview.as_ref(), self.reviewed, self.pending.is_some()) {
+        if !can_install(
+            self.preview.as_ref(),
+            self.reviewed,
+            self.can_check_or_install(),
+        ) {
             return;
         }
         let Some(preview) = self.preview.clone() else {
@@ -415,25 +443,33 @@ impl AboutPage {
         let operation_id = new_operation_id();
         // Recorded before the request is sent, so an install whose reply is lost is checked, not
         // sent again.
-        self.pending = Some(operation_id.clone());
+        *self.pending.borrow_mut() = Some(operation_id.clone());
         let request = ApplyUpdate {
-            operation_id,
+            operation_id: operation_id.clone(),
             expected_revision: preview.expected_revision,
             preview_id: preview.preview_id,
             candidate_id: preview.candidate_id,
         };
         self.busy = true;
-        self.error = None;
         self.outcome = None;
         let connection = self.session.connection.clone();
-        run(
-            cx,
-            async move {
-                connection.apply_update(request).await.map_err(|error| {
-                    request_failure(error, "Couldn't confirm the update. Check its status.")
-                })
-            },
-            |page, result, cx| {
+        let applying = net::spawn(cx, async move { connection.apply_update(request).await });
+        let pending = self.pending.clone();
+        cx.spawn(async move |this, cx| {
+            let result = applying.await;
+            let rejected = result.as_ref().is_err_and(ClientError::definitely_rejected);
+            // The page may be gone; clear a refused operation in the shared state before
+            // trying to update the page. A lost reply still needs a status check.
+            let cleared = {
+                let mut pending = pending.borrow_mut();
+                if rejected && pending.as_deref() == Some(operation_id.as_str()) {
+                    *pending = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            let updated = this.update(cx, |page, cx| {
                 page.busy = false;
                 match result {
                     Ok(outcome) => {
@@ -441,55 +477,62 @@ impl AboutPage {
                         page.reviewed = false;
                         page.record_outcome(outcome, cx);
                     }
-                    // The install stays pending: its reply may have been lost after the daemon
-                    // accepted it.
                     Err(error) => {
-                        page.error = Some(error);
+                        let message = if rejected {
+                            page.preview = None;
+                            page.reviewed = false;
+                            "Couldn't install the update."
+                        } else {
+                            "Couldn't confirm the update. Check its status."
+                        };
+                        crate::toast::show(request_failure(error, message), cx);
                         cx.notify();
                     }
                 }
-            },
-        );
+            });
+            if cleared && updated.is_err() {
+                // Settings may have reopened and rendered the old pending ID.
+                cx.update(|cx| cx.refresh_windows()).ok();
+            }
+        })
+        .detach();
     }
 
     /// Asks the installer for the outcome of the pending install.
     fn reload_status(&mut self, cx: &mut Context<Self>) {
-        let Some(operation_id) = self.pending.clone() else {
+        let Some(operation_id) = self.pending.borrow().clone() else {
             return;
         };
         if self.busy {
             return;
         }
         self.busy = true;
-        self.error = None;
         let connection = self.session.connection.clone();
-        run(
+        self._action_read = Some(net::run_owned(
             cx,
             async move {
                 connection
                     .update_status(operation_id)
                     .await
-                    .map_err(|error| {
-                        request_failure(error, "Couldn't check the update status. Try again.")
-                    })
+                    .map_err(|error| request_failure(error, "Couldn't check the update status."))
             },
             |page, result, cx| {
                 page.busy = false;
                 match result {
                     Ok(outcome) => page.record_outcome(outcome, cx),
                     Err(error) => {
-                        page.error = Some(error);
+                        crate::toast::show(error, cx);
                         cx.notify();
                     }
                 }
             },
-        );
+        ));
     }
 
     /// Keeps what the installer reported. Once an install has applied, the service is read again,
     /// since its build and revision have changed.
     fn record_outcome(&mut self, outcome: UpdateOutcome, cx: &mut Context<Self>) {
-        self.pending = pending_after(&outcome);
+        *self.pending.borrow_mut() = pending_after(&outcome);
         let applied = matches!(outcome, UpdateOutcome::Applied { .. });
         self.outcome = Some(outcome);
         if applied {
@@ -519,76 +562,72 @@ impl AboutPage {
         cx.notify();
     }
 
+    /// Version: this app, the server and its updates, as the mock's Version section.
     fn update_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
-        let mut body = div().flex().flex_col().gap(px(12.));
-        if self.metadata.is_none() {
-            body =
-                body.child(
-                    card(theme).child(
-                        super::layout::row(theme, true)
-                            .child(super::layout::row_icon(icons::SET_BACKUP, theme))
-                            .child(super::layout::row_text("Kanto server", "", theme))
-                            .child(outline_button("about-refresh", "Refresh", theme).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx)),
-                            )),
-                    ),
-                );
+        let owner = matches!(
+            self.metadata
+                .as_ref()
+                .map(|metadata| &metadata.update_support),
+            Some(UpdateSupport::InstallationOwner { .. })
+        );
+        let action = owner.then(|| {
+            outline_button(
+                "about-check",
+                if self.busy {
+                    "Checking…"
+                } else {
+                    "Check for updates"
+                },
+                theme,
+            )
+            .when(!self.can_check_or_install(), |b| b.opacity(0.5))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx)))
+        });
+        let manual = match self
+            .metadata
+            .as_ref()
+            .map(|metadata| &metadata.update_support)
+        {
+            Some(UpdateSupport::Manual { reason }) => Some(if reason.trim().is_empty() {
+                "Managed by whoever installed Kanto".to_owned()
+            } else {
+                reason.clone()
+            }),
+            _ => None,
+        };
+        let server = format!(
+            "Server on {}",
+            crate::live::machine_label(self.machine.as_deref().unwrap_or_default())
+        );
+        let server_version = self
+            .metadata
+            .as_ref()
+            .map_or(String::new(), |metadata| metadata.daemon.version.clone());
+        let mut facts = card(theme)
+            .child(
+                row(theme, false)
+                    .child(row_icon(icons::KIT_INFO, theme))
+                    .child(row_text("Kanto", "", theme))
+                    .child(value(env!("CARGO_PKG_VERSION"), theme).text_color(theme.secondary)),
+            )
+            .child(
+                row(theme, manual.is_none())
+                    .child(row_icon(icons::KIT_MONITOR, theme))
+                    .child(row_text(server, "", theme))
+                    .child(value(&server_version, theme).text_color(theme.secondary)),
+            );
+        if let Some(reason) = manual {
+            facts = facts.child(
+                row(theme, true)
+                    .child(row_icon(icons::KIT_DOWNLOAD, theme))
+                    .child(row_text("Updates", reason, theme)),
+            );
         }
-        if let Some(error) = &self.service_error {
-            body = body.child(alert(error.clone(), theme));
-        }
-        if let Some(metadata) = &self.metadata {
-            let server = div()
-                .min_h(px(50.))
-                .px(px(13.))
-                .py(px(8.))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(theme.line)
-                .bg(theme.panel)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .child(div().text_size(px(13.)).child("Kanto server"))
-                        .child(note(format!("Version {}", metadata.daemon.version), theme)),
-                );
-            match &metadata.update_support {
-                UpdateSupport::Manual { reason } => {
-                    body = body.child(server).child(note(reason.clone(), theme))
-                }
-                UpdateSupport::InstallationOwner { policy } => {
-                    let check =
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.check_for_updates(cx));
-                    let _ = policy;
-                    body = body.child(
-                        server.child(
-                            outline_button(
-                                "about-check",
-                                if self.busy {
-                                    "Checking…"
-                                } else {
-                                    "Check for updates"
-                                },
-                                theme,
-                            )
-                            .when(self.busy, |b| b.opacity(0.5))
-                            .on_click(check),
-                        ),
-                    );
-                }
-            }
-        }
+        let mut body = div().flex().flex_col().gap(px(8.)).child(facts);
         if let Some(check) = &self.check {
             body = body.child(self.check_view(check, cx, theme));
         }
-        if self.pending.is_some() {
+        if self.update_pending() {
             let status = cx.listener(|this, _: &ClickEvent, _, cx| this.reload_status(cx));
             // An accepted install already says it is updating, so only an install without a final
             // answer is called unconfirmed.
@@ -609,18 +648,7 @@ impl AboutPage {
         if let Some(outcome) = &self.outcome {
             body = body.child(note(outcome_text(outcome), theme));
         }
-        if self.busy {
-            body = body.child(note("Working…", theme));
-        }
-        if let Some(error) = &self.error {
-            body = body.child(alert(error.clone(), theme));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(note("Update server", theme))
-            .child(body)
+        titled("Version", action, body)
     }
 
     fn check_view(&self, check: &UpdateCheck, cx: &mut Context<Self>, theme: Theme) -> Div {
@@ -635,7 +663,7 @@ impl AboutPage {
                     &format!("Version {} available", candidate.version),
                     "Server restarts; the Kanto app reconnects",
                     outline_button("about-review", "Review update", theme)
-                        .when(self.busy || self.pending.is_some(), |b| b.opacity(0.5))
+                        .when(!self.can_check_or_install(), |b| b.opacity(0.5))
                         .on_click(review),
                     theme,
                 ))
@@ -647,8 +675,8 @@ impl AboutPage {
     fn preview_view(&self, preview: &UpdatePreview, cx: &mut Context<Self>, theme: Theme) -> Div {
         let confirm = cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_reviewed(cx));
         let install = cx.listener(|this, _: &ClickEvent, _, cx| this.install(cx));
-        let can_confirm = preview.can_apply && !self.busy && self.pending.is_none();
-        let ready = can_install(Some(preview), self.reviewed, self.pending.is_some()) && !self.busy;
+        let can_confirm = preview.can_apply && self.can_check_or_install();
+        let ready = can_install(Some(preview), self.reviewed, self.can_check_or_install());
         let mut block = div()
             .flex()
             .flex_col()
@@ -720,7 +748,7 @@ impl AboutPage {
                 body = body.child(notice_row(
                     ("installed-notice", index),
                     format!(
-                        "{} {} · {}",
+                        "{} {}, {}",
                         notice.package, notice.version, notice.expression
                     ),
                     &notice.notice,
@@ -760,26 +788,31 @@ impl Render for AboutPage {
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus);
         }
-        let licences = div()
-            .id("about-licences")
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.show_licences = true;
-                this.focus_pending = true;
-                cx.notify();
-            }))
-            .child(
-                card(theme).child(
-                    super::layout::row(theme, true)
-                        .child(super::layout::row_icon(icons::FILE, theme))
-                        .child(super::layout::row_text(
-                            "Licenses",
-                            "Open-source software in Kanto",
-                            theme,
-                        ))
-                        .child(note("›", theme)),
-                ),
-            );
+        let licences_meta = match &self.licences {
+            Some(licences) if !licences.complete => "List may be incomplete".to_owned(),
+            Some(licences) => format!("{} packages", licences.notices.len()),
+            None => String::new(),
+        };
+        let licences = titled(
+            "Open source",
+            None::<Div>,
+            card(theme).child(
+                div()
+                    .id("about-licences")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.show_licences = true;
+                        this.focus_pending = true;
+                        cx.notify();
+                    }))
+                    .child(
+                        row(theme, true)
+                            .child(row_icon(icons::KIT_BOOK, theme))
+                            .child(row_text("Licenses", licences_meta, theme))
+                            .child(chevron(theme)),
+                    ),
+            ),
+        );
         let mut page = div()
             .id("about-settings")
             .track_focus(&self.focus)
@@ -797,16 +830,8 @@ impl Render for AboutPage {
             }))
             .flex()
             .flex_col()
-            .gap(px(28.))
+            .gap(px(32.))
             .child(self.update_section(cx, theme))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(note("This app", theme))
-                    .child(app_facts(theme)),
-            )
             .child(self.diagnostics.clone())
             .child(licences);
         if let Some(preview) = &self.preview {
@@ -906,11 +931,11 @@ mod tests {
     #[test]
     fn install_needs_a_confirmed_applicable_preview_and_no_pending_install() {
         let ready = preview(true);
-        assert!(can_install(Some(&ready), true, false));
-        assert!(!can_install(Some(&ready), false, false));
-        assert!(!can_install(Some(&ready), true, true));
-        assert!(!can_install(Some(&preview(false)), true, false));
-        assert!(!can_install(None, true, false));
+        assert!(can_install(Some(&ready), true, true));
+        assert!(!can_install(Some(&ready), false, true));
+        assert!(!can_install(Some(&ready), true, false));
+        assert!(!can_install(Some(&preview(false)), true, true));
+        assert!(!can_install(None, true, true));
     }
 
     #[test]

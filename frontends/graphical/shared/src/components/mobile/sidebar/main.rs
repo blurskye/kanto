@@ -1,7 +1,7 @@
 //! The phone's navigation drawer: the desktop sidebar sized for a thumb, after
 //! the design mock's PhoneSidebar. Search on top; New chat and Scheduled; the
 //! Bots | Projects | Chats switcher; one footer row with the machine, Dashboard
-//! and Settings. Search, Find a project and a project's page open over the
+//! and Settings. Search and a project's page open over the
 //! lists, which stay mounted underneath so they keep their pages and scroll.
 use crate::components::desktop::sidebar::icons::Icon;
 use crate::components::shared::sidebar::browse::{PageStatus, PagedChatList, RetainedList};
@@ -16,13 +16,11 @@ use dioxus::prelude::*;
 use kanto_contracts::bots::Bot;
 use kanto_contracts::conversations::browse::ChatGroup;
 
-mod bot_page;
 mod bots;
 mod dashboard;
 #[cfg(test)]
 mod desktop_check;
 mod footer;
-mod hold;
 mod projects;
 mod sheet;
 
@@ -31,8 +29,8 @@ pub(super) fn MobileNavigationDrawer(
     open: bool,
     projects: Vec<SidebarItem>,
     selected_chat: usize,
-    on_new_chat: EventHandler<()>,
-    on_load_chat: EventHandler<usize>,
+    on_new_chat: Callback<(), bool>,
+    on_load_chat: Callback<usize, bool>,
     on_open_modal: EventHandler<ModalView>,
     on_close: EventHandler<()>,
     /// Shared logical width for the drawer and front-card travel.
@@ -45,14 +43,9 @@ pub(super) fn MobileNavigationDrawer(
     let mut app = app;
     let mode = app.read().ui.sidebar_mode;
     let bot_connection = try_consume_context::<crate::features::session::Connection>();
-    crate::features::bots::use_bots(app, bot_connection.clone(), true);
+    let _ = crate::features::bots::use_bots(app, bot_connection.clone(), true);
     let attention = crate::features::attention::use_feed(app);
-    let web = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web)
-        == crate::models::AppPlatform::Web;
     let mut dashboard_open = use_signal(|| false);
-    let mut marked_ask = use_signal(|| None::<String>);
-    let mut bot_page_id = use_signal(|| None::<String>);
     let mut scheduled_open = use_signal(|| false);
     let mut bot_sheet = use_signal(|| None::<sheet::BotSheet>);
     let mut removing = use_signal(|| None::<Bot>);
@@ -61,25 +54,12 @@ pub(super) fn MobileNavigationDrawer(
         bot_sheet.set(None);
     }));
     let mut search_active = use_signal(|| false);
-    // Find a project, or one project's page, over the lists.
-    let mut projects_page = use_signal(|| false);
     let mut selected_project_list = use_signal(|| None::<SidebarItem>);
-    // Keep the projects page mounted, including its query and scroll position.
-    let mut project_parent = use_signal(|| None::<(String, usize)>);
+    // The Chats tab's Show all: every chat on its own page.
+    let mut all_chats = use_signal(|| false);
     let mut search_parent = use_signal(|| None::<String>);
-    let mut visible_item_count = use_signal(|| 10usize);
     let mut search_query = use_signal(String::new);
-    let page_bot =
-        bot_page::selected_bot(bot_page_id().as_deref(), &app.read().bots.items).cloned();
-    let bot_open = page_bot.is_some();
-    use_effect(move || {
-        let id = bot_page_id();
-        if id.is_some() && bot_page::selected_bot(id.as_deref(), &app.read().bots.items).is_none() {
-            bot_page_id.set(None);
-            search_query.set(String::new());
-        }
-    });
-    let page_open = projects_page() || bot_open;
+    let page_open = selected_project_list().is_some() || all_chats();
     let search_mode = search_active() || page_open;
     let viewport = try_consume_context::<crate::platform::viewport::Viewport>();
     let viewport_width = move || viewport.map(|viewport| (viewport.0)().0).unwrap_or(390.0);
@@ -88,42 +68,27 @@ pub(super) fn MobileNavigationDrawer(
     let mut pane_width = width;
     // One step up from a page: back to where it was opened from.
     let mut leave_list_mode = move || {
-        if bot_page_id.take().is_some() {
-            search_query.set(String::new());
-            pane_width.set(drawer_width());
-            return;
-        }
         if let Some(query) = search_parent.take() {
-            projects_page.set(false);
             selected_project_list.set(None);
             search_query.set(query);
             return;
         }
-        if let Some((query, count)) = project_parent.take() {
-            selected_project_list.set(None);
-            search_query.set(query);
-            visible_item_count.set(count);
-            return;
-        }
-        projects_page.set(false);
         selected_project_list.set(None);
+        all_chats.set(false);
         search_query.set(String::new());
-        visible_item_count.set(10);
         search_active.set(false);
         pane_width.set(drawer_width());
     };
-    let mut open_page = move |project: Option<SidebarItem>| {
-        projects_page.set(true);
-        selected_project_list.set(project);
+    let mut open_page = move |project: SidebarItem| {
+        selected_project_list.set(Some(project));
         search_query.set(String::new());
-        visible_item_count.set(10);
         pane_width.set(viewport_width());
     };
     // A press inside the drawer steps out of search or a page first; only then
     // does the drawer itself close (the shell's handler).
     let mut back_leave = leave_list_mode;
     crate::features::back::use_back_handler(move || {
-        if !open || (!projects_page() && bot_page_id().is_none() && !search_active()) {
+        if !open || (selected_project_list().is_none() && !all_chats() && !search_active()) {
             return false;
         }
         back_leave();
@@ -131,7 +96,7 @@ pub(super) fn MobileNavigationDrawer(
     });
     // Keep gesture distance in sync with rotation and UI scale.
     use_effect(move || {
-        let searching = search_active() || projects_page() || bot_page_id().is_some();
+        let searching = search_active() || selected_project_list().is_some() || all_chats();
         pane_width.set(if searching {
             viewport_width()
         } else {
@@ -147,16 +112,23 @@ pub(super) fn MobileNavigationDrawer(
         if search_mode { " search-mode" } else { "" },
         if open { " open" } else { "" },
     );
+    // As in the mock, search opens on your recent chats until the query has two
+    // characters: the newest page of all chats, first eight.
+    let pager_query = if query_ready {
+        global_query.clone()
+    } else {
+        String::new()
+    };
     let search_pages = crate::features::conversations::browse::use_pages(
         ChatGroup::All,
-        global_query.clone(),
+        pager_query.clone(),
         Some(10),
     );
-    let search_page = search_pages.snapshot(&ChatGroup::All, &global_query);
+    let search_page = search_pages.snapshot(&ChatGroup::All, &pager_query);
     let matching_chats = if query_ready {
         search_page.rows.clone()
     } else {
-        Vec::new()
+        search_page.rows.iter().take(8).cloned().collect()
     };
     let matching_projects = if query_ready {
         filtered_items(&projects, &global_needle)
@@ -164,26 +136,50 @@ pub(super) fn MobileNavigationDrawer(
         Vec::new()
     };
     let has_search_results = !matching_chats.is_empty() || !matching_projects.is_empty();
+    // "N matches": every chat the runtime finds for the search, not only the
+    // loaded page, plus the projects whose names match.
+    let chat_matches = use_resource(move || {
+        let query = search_parent().unwrap_or_else(|| search_query());
+        let source = crate::features::run_view::capture(app);
+        async move {
+            use kanto_client::conversations::ConversationConnection;
+            if query.trim().chars().count() < 2 {
+                return None;
+            }
+            futures_timer::Delay::new(std::time::Duration::from_millis(200)).await;
+            source.revalidate_runtime().await.ok()?;
+            let count = source
+                .owner_endpoint()
+                .ok()?
+                .count_chat_matches(ChatGroup::All, query)
+                .await
+                .ok()?;
+            source.runtime_current().then_some(count)
+        }
+    });
+    let match_count = query_ready
+        .then(|| (*chat_matches.read()).flatten())
+        .flatten()
+        .map(|count| count + matching_projects.len() as u64);
     let loading_projects = app.read().ui.bootstrap_loading;
-    let load_and_close = move |id| {
+    // Accepted route navigation owns closing the drawer.
+    let load_chat = move |id| {
         on_load_chat.call(id);
-        on_close.call(());
     };
-    let (search_label, placeholder) = if bot_open {
-        ("Search bot chats", "Search bot chats...")
-    } else if selected_project_list().is_some() {
+    let (search_label, placeholder) = if selected_project_list().is_some() {
         ("Search project chats", "Search project chats...")
-    } else if page_open {
-        ("Search projects", "Search projects...")
+    } else if all_chats() {
+        ("Search chat", "Search chats...")
     } else {
         ("Search chat", "Search all chats...")
     };
 
     rsx! {
         style { dangerous_inner_html: include_str!("phone.css") }
+        style { dangerous_inner_html: crate::components::shared::sidebar::MARKS_STYLE }
         style { dangerous_inner_html: crate::components::shared::avatar::STYLE }
         if dashboard_open() {
-            dashboard::Dashboard { app, on_load_chat, marked_ask: marked_ask(), on_close: move |_| { dashboard_open.set(false); marked_ask.set(None); } }
+            dashboard::Dashboard { app, on_load_chat, dashboard_open, on_close: move |_| dashboard_open.set(false) }
         }
         if scheduled_open() { dashboard::Scheduled { app, on_close: move |_| scheduled_open.set(false) } }
         // Always mounted so the scrim fades with the drawer instead of popping.
@@ -193,12 +189,9 @@ pub(super) fn MobileNavigationDrawer(
             onclick: move |_| {
                 if click_gate.as_ref().is_some_and(|gate| !gate.allowed()) { return; }
                 search_active.set(false);
-                bot_page_id.set(None);
-                project_parent.set(None);
                 search_parent.set(None);
-                projects_page.set(false);
                 selected_project_list.set(None);
-                visible_item_count.set(10);
+                all_chats.set(false);
                 search_query.set(String::new());
                 on_close.call(());
                 super::focus_mobile_surface("mobile-navigation-trigger");
@@ -228,7 +221,7 @@ pub(super) fn MobileNavigationDrawer(
                     Button { class: "phone-icon-button", r#type: "button", aria_label: "Back to navigation", onclick: move |_| leave_list_mode(),
                         Icon { name: "back" }
                     }
-                    h2 { if let Some(bot) = &page_bot { "{bot.name}" } else if let Some(project) = selected_project_list() { "{project.title}" } else { "Projects" } }
+                    h2 { if let Some(project) = selected_project_list() { "{project.title}" } else if all_chats() { "All chats" } else { "Projects" } }
                 }
             }
             Div { class: "mobile-search-header", "data-list": page_open.to_string(),
@@ -281,7 +274,7 @@ pub(super) fn MobileNavigationDrawer(
             }
 
             Nav { class: "mobile-sidebar-nav", aria_label: "Primary navigation", hidden: search_mode,
-                Button { class: "nav-row new-chat", r#type: "button", onclick: move |_| { on_new_chat.call(()); on_close.call(()); },
+                Button { class: "nav-row new-chat", r#type: "button", onclick: move |_| { on_new_chat.call(()); },
                     Icon { name: "edit" } "New chat"
                 }
                 Button { class: "nav-row", r#type: "button", onclick: move |_| { scheduled_open.set(true); on_close.call(()); },
@@ -291,76 +284,31 @@ pub(super) fn MobileNavigationDrawer(
 
             Div { class: "mobile-drawer-body",
                 OrganizationStatus {}
-                if let Some(bot) = page_bot {
-                    bot_page::BotPage { key: "{bot.id}", app, bot: bot.clone(), query: search_query(), attention,
-                        on_load_chat: move |id| {
-                            on_load_chat.call(id);
-                            if app.peek().chat.selected_chat == id {
-                                bot_page_id.set(None);
-                                search_query.set(String::new());
-                                on_close.call(());
-                            }
-                        },
-                        on_ask: move |id| { marked_ask.set(Some(id)); dashboard_open.set(true); on_close.call(()); },
-                        on_new_chat: { let bot = bot.clone(); move |_| {
-                            if crate::features::bots::start_chat(app, &bot) {
-                                bot_page_id.set(None);
-                                search_query.set(String::new());
-                                on_close.call(());
-                            }
-                        } },
-                        on_edit: move |_| crate::features::bots::open_edit(app, &bot),
-                    }
-                }
-                if projects_page() {
-                    RetainedList { class: "mobile-sidebar-retained-track", hidden: project_parent().is_some(),
-                        PageResults {
-                            needle: project_parent().map(|(query, _)| query.trim().to_lowercase()).unwrap_or_else(|| needle.clone()),
-                            projects: projects.clone(),
-                            selected_chat,
-                            selected_project: if project_parent().is_some() { None } else { selected_project_list() },
-                            visible_count: project_parent().map(|(_, count)| count).unwrap_or_else(|| visible_item_count()),
-                            on_load_chat,
-                            on_create: move |_| on_open_modal.call(ModalView::CreateProject),
-                            on_select_project: move |project| {
-                                project_parent.set(Some((search_query(), visible_item_count())));
-                                selected_project_list.set(Some(project));
-                                search_query.set(String::new());
-                                visible_item_count.set(10);
-                            },
-                            on_load_more: move |_| visible_item_count.set(visible_item_count() + 10),
-                            on_done: move |_| {
-                                project_parent.set(None);
-                                projects_page.set(false);
-                                selected_project_list.set(None);
-                                search_query.set(String::new());
-                                visible_item_count.set(10);
-                                on_close.call(());
-                            },
-                        }
-                    }
-                    if project_parent().is_some() {
-                        PageResults {
-                            needle: needle.clone(), projects: projects.clone(), selected_chat,
-                            selected_project: selected_project_list(), visible_count: visible_item_count(), on_load_chat,
-                            on_create: move |_| on_open_modal.call(ModalView::CreateProject),
-                            on_select_project: move |_| {}, on_load_more: move |_| visible_item_count += 10,
-                            on_done: move |_| { project_parent.set(None); leave_list_mode(); on_close.call(()); },
+                if let Some(project) = selected_project_list() {
+                    ProjectPage { needle: needle.clone(), project, selected_chat, on_load_chat, on_done: move |_| leave_list_mode() }
+                } else if all_chats() {
+                    Div { class: "phone-project-page",
+                        PagedChatList { group: ChatGroup::All, label: "All chats", query: needle.clone(), selected_chat,
+                            on_load_chat: move |id| if on_load_chat.call(id) { leave_list_mode(); },
                         }
                     }
                 }
                 if search_active() {
                     RetainedList { class: "mobile-sidebar-retained-track", hidden: page_open,
                         DragScroll { class: "sidebar-pane-scroll", role: "region", aria_label: "Search results",
+                            onmounted: move |event| search_pages.mount(event),
                             Div { class: "phone-results",
-                                if !query_ready {
-                                    p { class: "phone-status", role: "status", "Type at least 2 characters" }
-                                } else if !has_search_results && search_page.started && !search_page.loading && search_page.error.is_none() {
-                                    p { class: "phone-status", role: "status", "No results found" }
+                                if let Some(total) = match_count {
+                                    p { class: "phone-section", role: "status",
+                                        if total == 1 { "1 match" } else { "{total} matches" }
+                                    }
+                                }
+                                if !has_search_results && search_page.started && !search_page.loading && search_page.error.is_none() {
+                                    p { class: "phone-status", role: "status", "No results" }
                                 } else {
                                     if !matching_chats.is_empty() {
-                                        Div { class: "phone-section", "Chats" }
-                                        ReorderList { rows: matching_chats, selected_chat, on_load_chat: load_and_close }
+                                        Div { class: "phone-section", if query_ready { "Chats" } else { "Recent chats" } }
+                                        ReorderList { rows: matching_chats, selected_chat, on_load_chat: load_chat, revision: search_page.revision, refresh_failed: search_page.refresh_failed() }
                                     }
                                     if !matching_projects.is_empty() {
                                         Div { class: "phone-section", "Projects" }
@@ -371,7 +319,7 @@ pub(super) fn MobileNavigationDrawer(
                                                     let project = project.clone();
                                                     move |_| {
                                                         search_parent.set(Some(search_query()));
-                                                        open_page(Some(project.clone()));
+                                                        open_page(project.clone());
                                                     }
                                                 },
                                                 project,
@@ -390,12 +338,13 @@ pub(super) fn MobileNavigationDrawer(
                     SidebarTabs { mode, on_select: move |next: SidebarMode| app.write().ui.sidebar_mode = next }
                     SidebarTrack { mode,
                         Div { class: PANEL_CLASS, id: "sidebar-Bots", role: "tabpanel", aria_labelledby: "sidebar-tab-Bots", inert: panel_inert(mode, SidebarMode::Bots),
-                            Div { class: "sidebar-pane-scroll",
-                                bots::BotsPane { app, attention, selected_chat, on_load_chat: load_and_close,
+                            Div { class: "sidebar-pane-scroll bots",
+                                bots::BotsPane { app, selected_chat, on_load_chat: load_chat,
+                                    // A bot opens its newest chat, or a new one with it (mock openBot);
+                                    // the chat's header opens the bot's page.
                                     on_open_bot: move |id| {
-                                        bot_page_id.set(Some(id));
-                                        search_query.set(String::new());
-                                        pane_width.set(viewport_width());
+                                        crate::features::bots::open_thread(app, id);
+                                        on_close.call(());
                                     },
                                     on_hold: move |(bot, point)| bot_sheet.set(Some(sheet::BotSheet::new(bot, point))),
                                     on_release: move |_| if let Some(sheet) = bot_sheet.write().as_mut() { sheet.held = false; },
@@ -404,15 +353,27 @@ pub(super) fn MobileNavigationDrawer(
                         }
                         Div { class: PANEL_CLASS, id: "sidebar-Projects", role: "tabpanel", aria_labelledby: "sidebar-tab-Projects", inert: panel_inert(mode, SidebarMode::Projects),
                             projects::ProjectsPane {
-                                projects: projects.clone(), loading: loading_projects, selected_chat,
-                                on_load_chat: load_and_close,
-                                on_open: move |project| open_page(Some(project)),
+                                app, projects: projects.clone(), loading: loading_projects, selected_chat,
+                                on_started: on_close,
+                                on_load_chat: load_chat,
+                                on_open: move |project| open_page(project),
                                 on_create: move |_| on_open_modal.call(ModalView::CreateProject),
-                                on_find: move |_| open_page(None),
                             }
                         }
                         Div { class: PANEL_CLASS, id: "sidebar-Chats", role: "tabpanel", aria_labelledby: "sidebar-tab-Chats", inert: panel_inert(mode, SidebarMode::Chats),
-                            PagedChatList { group: ChatGroup::All, label: "Chats", selected_chat, on_load_chat: load_and_close }
+                            // The chats outside any project (a project's chats live under it), then
+                            // Show all for every chat on its own page.
+                            PagedChatList { group: ChatGroup::Unassigned, label: "Chats", selected_chat, on_load_chat: load_chat,
+                                Button { class: "drawer-end-row", r#type: "button",
+                                    onclick: move |_| {
+                                        all_chats.set(true);
+                                        search_query.set(String::new());
+                                        pane_width.set(viewport_width());
+                                    },
+                                    span { "Show all" }
+                                    span { class: "end-chevron", aria_hidden: "true", Icon { name: "right" } }
+                                }
+                            }
                         }
                     }
                 }
@@ -422,6 +383,12 @@ pub(super) fn MobileNavigationDrawer(
             if !search_mode {
                 footer::Footer { attention,
                     on_dashboard: move |_| { dashboard_open.set(true); on_close.call(()); },
+                    on_usage: move |_| {
+                        dioxus::router::navigator().push(crate::routes::AppRoute::SettingsSection {
+                            section: crate::features::settings::SettingsTab::QuotaUsage.slug().into(),
+                        });
+                        on_close.call(());
+                    },
                     on_settings: move |_| { on_open_modal.call(ModalView::Settings); on_close.call(()); },
                 }
             }
@@ -445,14 +412,14 @@ pub(super) fn MobileNavigationDrawer(
                 on_cancel: move |_| removing.set(None),
                 on_confirm: move |_| {
                     let Some(bot) = removing.take() else { return };
-                    crate::features::bots::remove(app, bot_connection.as_ref(), bot.id);
+                    crate::features::bots::remove(app, bot_connection.as_ref(), bot.id, Default::default());
                 },
             }
         }
     }
 }
 
-/// One project in search results or Find a project: a folder and its name.
+/// One project in the main Search results.
 #[component]
 fn ProjectResult(project: SidebarItem, on_open: EventHandler<()>) -> Element {
     rsx! {
@@ -471,59 +438,43 @@ fn filtered_items(items: &[SidebarItem], needle: &str) -> Vec<SidebarItem> {
         .collect()
 }
 
-/// Find a project (every project, filtered by the field) or one project's page
-/// (its chats, paged from the machine).
+/// The opened project's chats, paged from the machine.
 #[component]
-fn PageResults(
+fn ProjectPage(
     needle: String,
-    projects: Vec<SidebarItem>,
+    project: SidebarItem,
     selected_chat: usize,
-    selected_project: Option<SidebarItem>,
-    visible_count: usize,
-    on_load_chat: EventHandler<usize>,
-    on_create: EventHandler<()>,
-    on_select_project: EventHandler<SidebarItem>,
-    on_load_more: EventHandler<()>,
+    on_load_chat: Callback<usize, bool>,
     on_done: EventHandler<()>,
 ) -> Element {
-    if let Some(project) = selected_project {
-        // A registered directory without a project id has no chats to page.
-        if project.id == 0 {
-            return rsx! {};
-        }
-        return rsx! {
-            Div { class: "phone-project-page",
-                PagedChatList {
-                    group: ChatGroup::Project(project.id as i64), label: project.title, query: needle, selected_chat,
-                    on_load_chat: move |id| { on_load_chat.call(id); on_done.call(()); },
-                }
-            }
-        };
+    // Registered directories without a project id have no chats to page.
+    if project.id == 0 {
+        return rsx! {};
     }
-    let results = filtered_items(&projects, &needle);
-    let total = results.len();
+    // Edit project opens the project's settings page (mock `editProject`).
+    let settings = project.directory_id.clone().or_else(|| {
+        let app = try_consume_context::<Signal<AppState>>()?;
+        let state = app.read();
+        state
+            .projects
+            .registered
+            .iter()
+            .find(|registered| registered.record_id.map(|id| id as usize) == Some(project.id))
+            .map(|registered| registered.id.clone())
+    });
     rsx! {
-        DragScroll { class: "sidebar-pane-scroll", role: "region", aria_label: "Projects",
-            Div { class: "phone-results",
-                Div { class: "phone-results-actions",
-                    Button { class: "phone-text-button", r#type: "button", onclick: move |_| on_create.call(()), "New project" }
-                }
-                if !needle.is_empty() {
-                    p { class: "phone-section", role: "status", if total == 1 { "1 match" } else { "{total} matches" } }
-                }
-                if total == 0 {
-                    p { class: "phone-status", role: "status", "No results found" }
-                }
-                for project in results.into_iter().take(visible_count) {
-                    ProjectResult {
-                        key: "{crate::features::projects::key(&project)}",
-                        on_open: { let project = project.clone(); move |_| on_select_project.call(project.clone()) },
-                        project,
+        Div { class: "phone-project-page",
+            if let Some(item) = settings {
+                Div { class: "phone-project-edit",
+                    Button { class: "phone-project-edit-button", r#type: "button", aria_label: "Edit {project.title}",
+                        onclick: move |_| { dioxus::router::navigator().push(crate::routes::AppRoute::SettingsDetail { section: "projects".into(), item: item.clone() }); },
+                        "Edit project"
                     }
                 }
-                if total > visible_count {
-                    Button { class: "phone-more", r#type: "button", onclick: move |_| on_load_more.call(()), "Load more" }
-                }
+            }
+            PagedChatList {
+                group: ChatGroup::Project(project.id as i64), label: project.title, query: needle, selected_chat,
+                on_load_chat: move |id| if on_load_chat.call(id) { on_done.call(()); },
             }
         }
     }
@@ -554,8 +505,8 @@ mod tests {
             let width = Signal::new(320.0);
             let app = Signal::new(AppState::default());
             rsx! { MobileNavigationDrawer {
-                open, projects: vec![], selected_chat: 0, on_new_chat: |_| {},
-                on_load_chat: |_| {}, on_open_modal: |_| {}, on_close: |_| {},
+                open, projects: vec![], selected_chat: 0, on_new_chat: |_| false,
+                on_load_chat: |_| false, on_open_modal: |_| {}, on_close: |_| {},
                 width, app,
             } }
         }
@@ -568,23 +519,18 @@ mod tests {
     fn navigation_omits_removed_and_placeholder_sections() {
         for open in [false, true] {
             let html = drawer(open);
-            for absent in [
-                "Agents",
-                "Skills",
-                "Tasks",
-                "Workflows",
-                "Log out",
-                "Show all",
-            ] {
+            for absent in ["Agents", "Skills", "Tasks", "Workflows", "Log out"] {
                 assert!(!html.contains(absent), "Unexpected sidebar piece: {absent}");
             }
             for expected in [
                 "phone-drawer-actions",
                 "aria-label=\"Machine: This machine\"",
                 "aria-label=\"Dashboard\"",
+                "aria-label=\"Usage\"",
                 "aria-label=\"Settings\"",
                 "id=\"account-settings\"",
                 "Scheduled",
+                "Show all",
             ] {
                 assert!(html.contains(expected), "{expected}: {html}");
             }
@@ -606,7 +552,6 @@ mod tests {
             "New bot",
             "id=\"sidebar-Projects\"",
             "New project",
-            "Find a project",
             "id=\"sidebar-Chats\"",
             "phone-drawer-actions",
         ];
@@ -624,37 +569,18 @@ mod tests {
     }
 
     #[test]
-    fn find_a_project_lists_and_filters_every_project() {
-        fn fixture(needle: String) -> Element {
-            let app = use_signal(crate::models::AppState::default);
-            use_context_provider(|| app);
-            let projects = (1..=12)
-                .map(|id| SidebarItem {
-                    directory_id: None,
-                    id,
-                    title: format!("Site {id}"),
-                    location: None,
-                })
-                .collect();
-            rsx! { PageResults {
-                needle, projects, selected_chat: 0, selected_project: None, visible_count: 10,
-                on_load_chat: |_| {}, on_create: |_| {}, on_select_project: |_| {}, on_load_more: |_| {}, on_done: |_| {},
-            } }
-        }
-        let render = |needle: &str| {
-            let mut dom = VirtualDom::new_with_props(fixture, needle.to_owned());
-            dom.rebuild_in_place();
-            dioxus::ssr::render(&dom)
-        };
-        let all = render("");
-        assert!(all.contains("New project"));
-        assert_eq!(all.matches("class=\"phone-project\"").count(), 10);
-        assert!(all.contains("Load more"));
-        assert!(!all.contains("matches"));
-        let some = render("site 1");
-        assert!(some.contains("4 matches"), "{some}");
-        assert!(!some.contains("Load more"));
-        assert!(render("zzz").contains("No results found"));
+    fn main_search_filters_projects_without_the_extra_page() {
+        let projects = (1..=12)
+            .map(|id| SidebarItem {
+                directory_id: None,
+                id,
+                title: format!("Site {id}"),
+                location: None,
+                made_by: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(filtered_items(&projects, "site 1").len(), 4);
+        assert!(!drawer(true).contains("Find a project"));
     }
 
     #[test]
@@ -662,10 +588,10 @@ mod tests {
         fn fixture() -> Element {
             let app = use_signal(crate::models::AppState::default);
             use_context_provider(|| app);
-            rsx! { PageResults {
-                needle: String::new(), projects: vec![], selected_chat: 1,
-                selected_project: Some(SidebarItem { directory_id: None, id: 1, title: "d".into(), location: None }), visible_count: 10,
-                on_load_chat: |_| {}, on_create: |_| {}, on_select_project: |_| {}, on_load_more: |_| {}, on_done: |_| {},
+            rsx! { ProjectPage {
+                needle: String::new(), selected_chat: 1,
+                project: SidebarItem { directory_id: None, id: 1, title: "d".into(), location: None, made_by: None },
+                on_load_chat: |_| false, on_done: |_| {},
             } }
         }
         let mut dom = VirtualDom::new(fixture);

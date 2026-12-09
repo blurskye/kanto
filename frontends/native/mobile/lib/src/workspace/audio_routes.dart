@@ -19,9 +19,14 @@ class PhoneAudioRoutes {
 
   Future<AudioRoutesSnapshot> read() => _query('routes');
 
-  /// Called only by an owner already starting a capture or playback session.
-  Future<AudioRoutesSnapshot> acquire(String? saved) =>
-      _query('start', {'preferredRoute': saved});
+  /// Starts a recording or playback session. Only recordings have a time limit.
+  Future<AudioRoutesSnapshot> acquire(
+    String? saved, {
+    int? captureLimitSeconds,
+  }) => _query('start', {
+    'preferredRoute': saved,
+    'captureLimitSeconds': ?captureLimitSeconds,
+  });
 
   /// Sets a preference without starting an audio session.
   Future<AudioRoutesSnapshot> select(String? id) => _query('selectRoute', id);

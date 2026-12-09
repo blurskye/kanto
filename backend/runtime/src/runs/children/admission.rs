@@ -16,17 +16,39 @@ pub(super) async fn create(
     depth: i64,
     background: bool,
     previous: Option<&str>,
+    isolation: bool,
+    tool_call_id: Option<&str>,
+    project_agent: Option<crate::runs::project_agent::ProjectAgentDelegation<'_>>,
     mut request: AdmittedRunRequest,
 ) -> anyhow::Result<AdmittedRunRequest> {
     let database = context.database;
     let frozen_parent = AdmittedRunRequest::decode_stored_snapshot(parent_json)?;
     // Keep the worker's own instructions, but retain the Bot's permissions and hooks.
     request.bot_id = frozen_parent.bot_id.clone();
+    request.bot_memory = frozen_parent.bot_memory;
+    if let Some(bot) = frozen_parent.memory_bot_id() {
+        request.memory_bot = Some(bot.into());
+        request.memory_chat = Some(frozen_parent.memory_chat.unwrap_or(frozen_parent.chat_id));
+    }
     // A child works on the same engine as the parent that started it.
     request.engine = frozen_parent.engine.clone();
     // A subagent may use exactly what its parent may use, never more.
-    request.secret_names = frozen_parent.secret_names.clone();
-    crate::policy::access::require_child(&frozen_parent, &request)?;
+    request.secret_names = if project_agent.is_none() {
+        frozen_parent.secret_names.clone()
+    } else {
+        vec![]
+    };
+    if let Some(target) = project_agent {
+        anyhow::ensure!(
+            target.matches_child(&frozen_parent, &request),
+            "Project message scope changed."
+        );
+        request.memory_chat = None;
+        request.memory_bot = None;
+        request.bot_memory = None;
+    } else {
+        crate::policy::access::require_child(&frozen_parent, &request)?;
+    }
     crate::policy::access::require_bound(database, &frozen_parent, parent, frozen_parent.chat_id)
         .await?;
     let principal = request
@@ -52,8 +74,8 @@ pub(super) async fn create(
     let event = serde_json::to_string(&AgentEvent::ChildRunStarted {
         run_id: id.into(),
         agent_id: request.agent_id.clone().unwrap_or_default(),
-        agent_name: Some(name.to_owned()),
-        task: Some(task),
+        agent_name: name.to_owned(),
+        task,
         depth,
     })?;
     // Lock the root before the parent, as subtree cancellation does. In SQLite
@@ -67,6 +89,11 @@ pub(super) async fn create(
         alive == 1,
         "Parent changed or delegation authority was revoked."
     );
+    if let Some(target) = project_agent {
+        target
+            .require_in(&mut tx, &frozen_parent, parent, tool_call_id)
+            .await?;
+    }
     // The parent lock above holds SQLite's writer, so a pause that committed first
     // is seen here, and a pause that follows waits until this admission commits.
     if frozen_parent.workflow.is_some()
@@ -89,17 +116,41 @@ pub(super) async fn create(
         anyhow::ensure!(active < limit, "Accepted parallel-worker limit reached.");
     }
     if let Some(workflow) = &request.workflow {
-        crate::workflows::require_capture_in(&mut tx, &verified, workflow).await?;
+        crate::workflows::require_capture_in(&mut tx, &verified, workflow.get()?).await?;
     }
     let project: Option<i64> = if let Some(directory) = &request.project_directory_id {
-        match child_queries::project_for_directory(&mut tx, directory, &principal).await? {
-            Some(project) => Some(project),
-            None => {
-                anyhow::ensure!(
-                    child_queries::is_scratch_directory(&mut tx, directory, &principal).await?,
-                    "Child project grant is unavailable."
-                );
-                None
+        if project_agent.is_some() {
+            use crate::storage::db::queries::projects;
+            // A registered directory can be granted before anyone has opened
+            // it as a project. Link only the destination, without selecting it.
+            let (mut directory, _, _) =
+                projects::visible_workspace_in(&mut tx, &principal, Some(directory), None)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("Child project grant is unavailable."))?;
+            match directory.record_id {
+                Some(project) => Some(project),
+                None => Some(
+                    crate::projects::selection::link(
+                        &mut tx,
+                        &verified,
+                        &mut directory,
+                        None,
+                        None,
+                    )
+                    .await?
+                    .id,
+                ),
+            }
+        } else {
+            match child_queries::project_for_directory(&mut tx, directory, &principal).await? {
+                Some(project) => Some(project),
+                None => {
+                    anyhow::ensure!(
+                        child_queries::is_scratch_directory(&mut tx, directory, &principal).await?,
+                        "Child project grant is unavailable."
+                    );
+                    None
+                }
             }
         }
     } else {
@@ -113,15 +164,28 @@ pub(super) async fn create(
         child_queries::insert_chat(&mut tx, &title, project).await?
     };
     request.chat_id = chat;
-    child_queries::insert_message(&mut tx, chat, &request.prompt).await?;
-    request.memory_settings = frozen_parent.memory_settings.clone();
+    let assignment = child_queries::insert_message(&mut tx, chat, &request.prompt).await?;
+    request.memory_settings = if project_agent.is_none() {
+        frozen_parent.memory_settings.clone()
+    } else {
+        None
+    };
     let provisional = request.encode_snapshot()?;
     child_queries::insert_child_run(&mut tx, id, chat, &provisional, parent, root, depth).await?;
+    crate::storage::db::queries::conversations::link_run_input(&mut tx, assignment, id).await?;
     if let Some(previous) = previous {
         child_queries::link_attempt(&mut tx, id, previous).await?;
     }
-    crate::runs::admission::freeze_prepared_in(&mut tx, context, &verified, id, &mut request)
-        .await?;
+    crate::runs::admission::freeze_prepared_child_in(
+        &mut tx,
+        context,
+        &verified,
+        id,
+        &mut request,
+        isolation,
+        project_agent,
+    )
+    .await?;
     anyhow::ensure!(
         crate::storage::db::queries::runs::chat_admission::freeze_queued_request(
             &mut tx,
@@ -133,6 +197,17 @@ pub(super) async fn create(
         .await?,
         "Child snapshot changed before acceptance."
     );
+    if let Some(call_id) = tool_call_id {
+        let tool_name = if project_agent.is_some() {
+            crate::runs::project_agent::NAME
+        } else {
+            "subagent_start"
+        };
+        crate::storage::db::queries::runs::events::attach_worker_start_in(
+            &mut tx, parent, call_id, tool_name, id,
+        )
+        .await?;
+    }
     crate::storage::db::queries::runs::events::append_serialized_in(&mut tx, parent, &event)
         .await?;
     if background {
@@ -188,7 +263,7 @@ mod tests {
                 .await
                 .unwrap();
         configuration.preferences.subagents_enabled = true;
-        configuration.preferences.custom_instructions = original_fixture::CUSTOM.into();
+        configuration.set_primary_agent_prompt_text(original_fixture::CUSTOM.into());
         configuration
             .agents
             .push(kanto_contracts::configuration::StoredAgent {
@@ -208,6 +283,7 @@ mod tests {
             });
         let mut main = configuration.agents.last().unwrap().clone();
         main.id = "fixture-main".into();
+        main.name = "Independent main".into();
         main.is_main_agent = true;
         main.is_subagent = false;
         configuration.agents.push(main);
@@ -237,6 +313,7 @@ mod tests {
         assert!(crate::runs::lifecycle::mark_running(database, "parent")
             .await
             .unwrap());
+        let worker = crate::runs::admission::worker_profile(&parent, "fixture-worker").unwrap();
         let prepared = crate::runs::admission::prepare_worker(
             database,
             &context.data_dir,
@@ -244,7 +321,7 @@ mod tests {
             &context.credentials,
             &context.handles,
             &parent,
-            "fixture-worker",
+            worker,
             "  Inspect 雪\r\nline\rfinal ▎\n\n",
         )
         .await
@@ -260,6 +337,9 @@ mod tests {
                 "blocked-child",
                 1,
                 false,
+                None,
+                false,
+                None,
                 None,
                 child,
             )
@@ -284,6 +364,9 @@ mod tests {
             1,
             false,
             None,
+            false,
+            None,
+            None,
             prepared,
         )
         .await
@@ -294,7 +377,7 @@ mod tests {
             .unwrap();
         assert!(events.iter().any(|(_, event)| matches!(
             event,
-            AgentEvent::ChildRunStarted { agent_name: Some(name), task: Some(task), .. }
+            AgentEvent::ChildRunStarted { agent_name: name, task, .. }
                 if name == "Independent worker" && task == "Inspect 雪"
         )));
         let stored =
@@ -315,18 +398,14 @@ mod tests {
         assert!(child
             .memory_settings
             .as_ref()
-            .is_none_or(|memory| !memory.settings.mode.enabled()));
+            .is_none_or(|memory| !memory.settings.layers.agent));
         assert_eq!(
             child.prompt.as_bytes(),
             "  Inspect 雪\r\nline\rfinal ▎\n\n".as_bytes()
         );
         assert_eq!(
             child.instructions.as_deref().unwrap().as_bytes(),
-            original_fixture::worker_instructions(
-                original_fixture::CUSTOM,
-                original_fixture::WORKER
-            )
-            .as_bytes()
+            original_fixture::worker_instructions(&[original_fixture::WORKER]).as_bytes()
         );
         sqlx::query("update bots set ask_first='[\"commands\"]' where id='origin-bot'")
             .execute(database.sqlite_pool().unwrap())

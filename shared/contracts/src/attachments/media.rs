@@ -1,7 +1,7 @@
-//! Bounded, single-range media reads shared by HTTP and the native WebView.
-use super::ATTACHMENT_CHUNK_BYTES;
+//! Single-range media requests shared by HTTP and the native WebView.
 
-pub fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, usize)> {
+/// Returns the requested start and length, independent of the per-read limit.
+pub fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
@@ -29,10 +29,7 @@ pub fn byte_range(header: Option<&str>, total: u64) -> Option<(u64, usize)> {
     if start >= total || end < start {
         return None;
     }
-    Some((
-        start,
-        (end - start + 1).min(ATTACHMENT_CHUNK_BYTES as u64) as usize,
-    ))
+    Some((start, end - start + 1))
 }
 
 pub fn encode_segment(value: &str) -> String {
@@ -52,14 +49,11 @@ pub fn encode_segment(value: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn bounded_ranges_include_suffix_seek_and_malformed_requests() {
+    fn ranges_include_suffix_seek_and_malformed_requests() {
         assert_eq!(byte_range(Some("bytes=0-1"), 500), Some((0, 2)));
         assert_eq!(byte_range(Some("bytes=400-"), 500), Some((400, 100)));
         assert_eq!(byte_range(Some("bytes=-50"), 500), Some((450, 50)));
-        assert_eq!(
-            byte_range(Some("bytes=0-"), u64::MAX),
-            Some((0, ATTACHMENT_CHUNK_BYTES))
-        );
+        assert_eq!(byte_range(Some("bytes=0-"), u64::MAX), Some((0, u64::MAX)));
         for h in [
             "bytes=500-",
             "bytes=5-2",

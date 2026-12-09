@@ -26,6 +26,7 @@ pub(crate) async fn list(
             to,
             before,
             limit,
+            active_only: false,
         })
         .await
         .map_err(describe)?;
@@ -126,6 +127,8 @@ mod tests {
             kind: RunKind::Bot,
             title: "t".into(),
             agent_id: Some("a".into()),
+            agent_name: None,
+            assignment: None,
             model: Some("m".into()),
             project_id: Some("9".into()),
             bot_id: Some("b".into()),

@@ -119,6 +119,291 @@ impl Fixture {
 fn now() -> i64 {
     kanto_runtime::storage::unix_timestamp().unwrap() as i64
 }
+
+async fn settings_post(f: &Fixture, path: &str, value: serde_json::Value) -> serde_json::Value {
+    let response = f
+        .app()
+        .oneshot(f.wire(path, value, &f.token))
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 262144).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{path}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn bot_context_and_prompt_preview_do_not_create_a_bot_or_a_chat() {
+    use kanto_contracts::bots::{BotScope, NewBot};
+    use serde_json::json;
+    let f = Fixture::new().await;
+    let bot = kanto_runtime::bots::create(
+        &f.resources.store.database,
+        f.caller.principal(),
+        &NewBot {
+            name: "Scout".into(),
+            browser: true,
+            ask_first: vec![BotScope::Commands],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let context = settings_post(&f, "/api/bots/context", json!({"id":bot.id})).await;
+    assert_eq!(
+        context,
+        json!({
+            "id":bot.id, "name":"Scout", "browser":true, "askRisky":true,
+            "secrets":[], "projects":[], "channels":[]
+        })
+    );
+    let request = json!({"draft": {
+        "agent_id":null, "instructions":"Own notes", "reminder":"Review",
+        "remind_every":3, "memory":{"file":true,"agent":false}
+    }});
+    assert_eq!(
+        settings_post(&f, "/api/app/prompts/stack/preview-draft", request).await,
+        json!({
+            "system":"Own notes", "reminder":"Review", "remind_every":3,
+            "reminder_prompt_names":["Reminder"], "memory":{"file":true,"agent":false}
+        })
+    );
+    let configuration = kanto_runtime::configuration::service::load(
+        &f.resources.store.database,
+        f.caller.principal(),
+    )
+    .await
+    .unwrap();
+    let id = configuration.primary_prompt_agent();
+    let saved_agent = settings_post(
+        &f,
+        "/api/app/prompts/stack/preview",
+        json!({"owner": kanto_contracts::prompts::StackOwner::Agent(id.into())}),
+    )
+    .await;
+    let selected_agent = settings_post(
+        &f,
+        "/api/app/prompts/stack/preview-draft",
+        json!({"draft":{"agent_id":id,"instructions":"Not used with an agent","reminder":"",
+            "remind_every":0,"memory":{"file":false,"agent":true}}}),
+    )
+    .await;
+    assert_eq!(selected_agent["system"], saved_agent["system"]);
+    assert_eq!(selected_agent["reminder"], saved_agent["reminder"]);
+    assert_eq!(selected_agent["memory"], json!({"file":false,"agent":true}));
+
+    let db = f.resources.store.database.sqlite_pool().unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from bots")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from chats")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn scoped_settings_uses_the_current_fact_and_returns_only_scrubbed_memory_file_text() {
+    use kanto_contracts::secrets::{SaveSecretRequest, SecretDefinition, SecretInput, SecretOwner};
+    use kanto_runtime::credentials::named::NamedSecrets;
+    use serde_json::json;
+
+    let f = Fixture::new().await;
+    let db = f.resources.store.database.sqlite_pool().unwrap();
+    sqlx::query(
+        "insert into memory_versions(id,version,scope_kind,scope_id,owner_id,title,kind,content,lifecycle,provenance_json,sources_json)
+         values('fact',1,'user',0,'owner','Title','fact','Old text','active','\"fixture\"','[]'),
+               ('fact',2,'user',0,'owner','Title','fact','Current text','active','\"fixture\"','[]')",
+    ).execute(db).await.unwrap();
+    let forget = "/api/settings/context/memory/forget";
+    assert_eq!(
+        settings_post(&f, forget, json!({"id":"fact","scope":"project:1"})).await,
+        json!({"forgotten":false})
+    );
+    assert_eq!(
+        settings_post(&f, forget, json!({"id":"fact","scope":"you"})).await,
+        json!({"forgotten":true})
+    );
+    assert_eq!(
+        settings_post(&f, forget, json!({"id":"fact","scope":"you"})).await,
+        json!({"forgotten":false})
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (i64, String, String)>(
+            "select version,lifecycle,content from memory_versions where id='fact' order by version desc limit 1"
+        ).fetch_one(db).await.unwrap(),
+        (3, "deleted".into(), String::new())
+    );
+
+    let secret = "private-memory-fixture-token";
+    NamedSecrets::new(
+        f.resources.store.database.clone(),
+        f.resources.credentials.clone(),
+    )
+    .save(
+        f.caller.principal(),
+        SaveSecretRequest {
+            id: "fixture-secret".into(),
+            expected_revision: None,
+            definition: SecretDefinition {
+                name: "TEST_TOKEN".into(),
+                owner: SecretOwner::You,
+                metadata: None,
+                consumers: Vec::new(),
+                expires_at: None,
+            },
+            replacement: Some(SecretInput::new(secret.into())),
+        },
+        now(),
+    )
+    .await
+    .unwrap();
+    let directory = f.root.join("memory").join("owner");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("MEMORY.md");
+    let exact = format!("a note\r\n{secret}\n");
+    std::fs::write(&file, &exact).unwrap();
+    let path = "/api/settings/context/memory/file/read";
+    assert_eq!(
+        settings_post(&f, path, json!({"scope":"you"})).await,
+        json!({"content":"a note\r\n[REDACTED]\n"})
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), exact);
+    let outside = f.root.join("other-scope");
+    std::fs::write(&outside, "not part of this scope").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(outside, file).unwrap();
+    let outside_scope = f
+        .app()
+        .oneshot(f.wire(path, json!({"scope":"you"}), &f.token))
+        .await
+        .unwrap();
+    assert!(!outside_scope.status().is_success());
+    let denied = f
+        .app()
+        .oneshot(f.wire(path, json!({"scope":"you"}), "bad-session"))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn settings_recall_uses_the_saved_model_without_a_chat() {
+    use dioxus::server::axum::{
+        routing::{get, post},
+        Json,
+    };
+    use kanto_contracts::{
+        memory::MemoryLayers,
+        providers::{
+            accounts::ConnectProviderAccountRequest, catalog::ModelProtocol, pools::ModelSelection,
+        },
+    };
+    use kanto_runtime::memory::service::MemoryService;
+    use serde_json::{json, Value};
+
+    let f = Fixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        let routes = Router::new()
+            .route("/models", get(|| async {
+                Json(json!({"data":[{"id":"fixture-model","limit":{"context":100000,"input":100000,"output":2048},
+                    "modalities":{"input":["text"],"output":["text"]},"reasoning":false}]}))
+            }))
+            .route("/chat/completions", post(|Json(body): Json<Value>| async move {
+                let last = body["messages"].as_array().unwrap().last().unwrap();
+                let note: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                assert_eq!(note, json!({"question":"Where?", "notes":[{"id":"fact","text":"It is in the drawer."}]}));
+                let content = json!({"answer":"In the drawer.", "matched_ids":["fact"]}).to_string();
+                Json(json!({"choices":[{"message":{"role":"assistant","content":content},"finish_reason":"stop"}]}))
+            }));
+        dioxus::server::axum::serve(listener, routes).await.unwrap();
+    });
+    let resources = &f.resources;
+    let database = &resources.store.database;
+    kanto_runtime::providers::accounts::service::connect_account(
+        database, &resources.credentials, "owner",
+        &ConnectProviderAccountRequest {
+            operation_id: "memory-connect".into(), expected_revision: None,
+            id: "memory-account".into(), provider_id: "custom".into(), label: "Fixture".into(),
+            region: String::new(), method: String::new(),
+            credential: json!({"api_key":"fixture-only","models_url":format!("{origin}/models"),
+                "inference_url":format!("{origin}/chat/completions"),"protocol":"openai_compatible"}).to_string(),
+        },
+        &f.caller,
+    ).await.unwrap();
+    let service = MemoryService::for_principal(
+        database,
+        &resources.data_dir,
+        &resources.credential_store,
+        f.caller.principal(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut settings = service.settings_snapshot().await.unwrap();
+    settings.settings.layers = MemoryLayers::LEARNER;
+    settings.settings.agent_model = Some(ModelSelection::Direct {
+        provider_id: "custom".into(),
+        account_id: "memory-account".into(),
+        model_id: "fixture-model".into(),
+        protocol: ModelProtocol::OpenAiCompatible,
+    });
+    service.save_settings_snapshot(settings).await.unwrap();
+    let db = database.sqlite_pool().unwrap();
+    sqlx::query(
+        "insert into memory_versions(id,version,scope_kind,scope_id,owner_id,title,kind,content,lifecycle,provenance_json,sources_json)
+         values('fact',4,'user',0,'owner','Title','fact','It is in the drawer.','active','\"fixture\"','[]')",
+    ).execute(db).await.unwrap();
+    let search = "/api/settings/context/memory/search-meaning";
+    let unavailable = f
+        .app()
+        .oneshot(f.wire(
+            search,
+            json!({"scope":"you","query":"drawer","after":null}),
+            &f.token,
+        ))
+        .await
+        .unwrap();
+    assert!(!unavailable.status().is_success());
+    let body = to_bytes(unavailable.into_body(), 262144).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("local embedding model"));
+    assert_eq!(
+        settings_post(
+            &f,
+            "/api/settings/context/memory/ask-scoped",
+            json!({"scope":"you","question":"Where?"})
+        )
+        .await,
+        json!({"answer":"In the drawer.","matches":[{"id":"fact","scope":"you","text":"It is in the drawer."}]})
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from chats")
+            .fetch_one(db)
+            .await
+            .unwrap(),
+        0
+    );
+    peer.abort();
+    let _ = peer.await;
+    f.close().await;
+}
+
 async fn decode(response: dioxus::server::axum::response::Response) -> MemoryOperationStatus {
     assert_eq!(response.status(), StatusCode::OK);
     serde_json::from_slice(&to_bytes(response.into_body(), 131072).await.unwrap()).unwrap()
@@ -264,84 +549,5 @@ async fn retired_memory_mutation_routes_are_not_registered() {
             response.status()
         );
     }
-    f.close().await;
-}
-
-#[tokio::test]
-async fn memory_file_routes_load_and_save_only_in_file_mode_and_refuse_stale_text() {
-    use kanto_contracts::memory::{MemoryMode, MemorySettings};
-    let f = Fixture::new().await;
-    let set_mode = |mode: MemoryMode| {
-        let f = &f;
-        async move {
-            let service = kanto_runtime::memory::service::MemoryService::for_principal(
-                &f.resources.store.database,
-                &f.resources.data_dir,
-                &f.resources.credential_store,
-                f.caller.principal(),
-                None,
-            )
-            .await
-            .unwrap();
-            let revision = service.settings_snapshot().await.unwrap().revision;
-            service
-                .save_settings_snapshot(kanto_contracts::memory::MemorySettingsSnapshot {
-                    revision,
-                    settings: MemorySettings {
-                        mode,
-                        ..Default::default()
-                    },
-                })
-                .await
-                .unwrap();
-        }
-    };
-    const LOAD: &str = "/api/settings/context/memory/file/load";
-    const SAVE: &str = "/api/settings/context/memory/file/save";
-
-    set_mode(MemoryMode::Direct).await;
-    let refused = f
-        .app()
-        .oneshot(f.wire(LOAD, serde_json::json!({}), &f.token))
-        .await
-        .unwrap();
-    assert_ne!(
-        refused.status(),
-        StatusCode::OK,
-        "the file is read only in File mode"
-    );
-
-    set_mode(MemoryMode::File).await;
-    let saved = f
-        .app()
-        .oneshot(f.wire(
-            SAVE,
-            serde_json::json!({"expected": "", "text": "- Likes tea\n"}),
-            &f.token,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(saved.status(), StatusCode::OK);
-    let loaded = f
-        .app()
-        .oneshot(f.wire(LOAD, serde_json::json!({}), &f.token))
-        .await
-        .unwrap();
-    assert_eq!(loaded.status(), StatusCode::OK);
-    let text: String =
-        serde_json::from_slice(&to_bytes(loaded.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(text, "- Likes tea\n");
-
-    // An editor buffer loaded before the save must not overwrite the newer text.
-    let stale = f
-        .app()
-        .oneshot(f.wire(
-            SAVE,
-            serde_json::json!({"expected": "", "text": "- Overwrites\n"}),
-            &f.token,
-        ))
-        .await
-        .unwrap();
-    assert_ne!(stale.status(), StatusCode::OK);
     f.close().await;
 }

@@ -4,17 +4,26 @@ import 'package:flutter/material.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
-import '../icons.dart';
+import '../grabber_sheet.dart';
+import '../mock_icons.dart';
 import '../rust/api.dart' as api;
 import 'phone_settings_shell.dart' show PhoneSettingsHeader;
 
-/// Keeps the last good value while retrying a failed settings read.
+export 'phone_settings_shell.dart' show PhoneSettingsCard, PhoneSettingsSection;
+
+/// Keeps the last good value. Failed reads retry unless the caller handles them.
 class SettingsRead<T> {
   T? value;
+  bool retrying = false;
   Timer? _retry;
   int _generation = 0;
 
-  Future<void> load(Future<T> Function() read, void Function() onValue) {
+  Future<void> load(
+    Future<T> Function() read,
+    void Function() onValue, {
+    VoidCallback? onFailure,
+    VoidCallback? onRetry,
+  }) {
     cancel();
     final generation = _generation;
     var delay = 1;
@@ -24,10 +33,19 @@ class SettingsRead<T> {
         final next = await read();
         if (generation != _generation) return;
         value = next;
+        retrying = false;
       } catch (_) {
         if (generation != _generation) return;
+        if (onFailure != null) {
+          onFailure();
+          return;
+        }
         _retry = Timer(Duration(seconds: delay), attempt);
         delay = (delay * 2).clamp(1, 16);
+        if (!retrying) {
+          retrying = true;
+          onRetry?.call();
+        }
         return;
       }
       onValue();
@@ -36,14 +54,22 @@ class SettingsRead<T> {
     return attempt();
   }
 
+  /// Whether a follow-up read still belongs to the current load.
+  bool Function() currentRead() {
+    final generation = _generation;
+    return () => generation == _generation;
+  }
+
   void cancel({bool clear = false}) {
     _generation++;
     _retry?.cancel();
+    retrying = false;
     if (clear) value = null;
   }
 }
 
-/// The phone detail layout. Feature pages own their data and actions.
+/// The phone detail layout. Feature pages own their data and actions. A
+/// per-machine page passes [machinePicker], shown under the header's title.
 class PhoneSettingsDetail extends StatelessWidget {
   const PhoneSettingsDetail({
     super.key,
@@ -51,14 +77,25 @@ class PhoneSettingsDetail extends StatelessWidget {
     required this.children,
     this.onRefresh,
     this.machinePicker,
-    this.topPadding = 14,
+    this.topPadding = 16,
     this.surfaceColor,
     this.headerBorder = true,
     this.referenceStyle = false,
+    this.leading,
+    this.actions,
+    this.footer,
+    this.backTooltip = 'Back to settings',
   });
 
   final String title;
   final List<Widget> children;
+
+  /// The back button's label; pages outside Settings say plain Back.
+  final String backTooltip;
+
+  /// Replaces the header's back button.
+  final Widget? leading;
+  final List<Widget>? actions;
   final Future<void> Function()? onRefresh;
   final Widget? machinePicker;
   final double topPadding;
@@ -66,13 +103,16 @@ class PhoneSettingsDetail extends StatelessWidget {
   final bool headerBorder;
   final bool referenceStyle;
 
+  /// Pinned under the page, such as a new item's Add button.
+  final Widget? footer;
+
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     final background = surfaceColor ?? colors.canvas;
     final theme = Theme.of(context);
     final shape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(8),
+      borderRadius: BorderRadius.circular(10.8),
     );
     final buttonStyle = ButtonStyle(
       minimumSize: const WidgetStatePropertyAll(Size(44, 44)),
@@ -80,40 +120,21 @@ class PhoneSettingsDetail extends StatelessWidget {
         EdgeInsets.symmetric(horizontal: 12),
       ),
       shape: WidgetStatePropertyAll(shape),
-      tapTargetSize: surfaceColor == null && !referenceStyle
-          ? null
-          : MaterialTapTargetSize.shrinkWrap,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
       textStyle: WidgetStatePropertyAll(
         theme.textTheme.labelLarge?.copyWith(
-          fontSize: 13,
-          fontWeight: referenceStyle ? FontWeight.w400 : null,
-          letterSpacing: surfaceColor == null && !referenceStyle ? null : 0,
+          fontSize: 12.6,
+          fontWeight: FontWeight.w500,
+          letterSpacing: 0,
         ),
       ),
     );
+    final footer = this.footer;
     return Theme(
       data: theme.copyWith(
         scaffoldBackgroundColor: background,
-        textTheme: surfaceColor == null && !referenceStyle
-            ? theme.textTheme
-            : theme.textTheme.apply(letterSpacingFactor: 0),
-        inputDecorationTheme: InputDecorationTheme(
-          isDense: true,
-          filled: false,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 12,
-          ),
-          constraints: const BoxConstraints(minHeight: 44),
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: colors.border),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: colors.border),
-          ),
-        ),
+        textTheme: theme.textTheme.apply(letterSpacingFactor: 0),
+        inputDecorationTheme: phoneFieldDecorationTheme(colors),
         outlinedButtonTheme: OutlinedButtonThemeData(
           style: buttonStyle.copyWith(
             foregroundColor: WidgetStatePropertyAll(colors.textPrimary),
@@ -131,27 +152,31 @@ class PhoneSettingsDetail extends StatelessWidget {
         backgroundColor: background,
         appBar: PhoneSettingsHeader(
           title: title,
-          backTooltip: 'Back to settings',
+          subtitle: machinePicker,
+          backTooltip: backTooltip,
           backgroundColor: surfaceColor,
           showBorder: headerBorder,
           referenceStyle: referenceStyle,
+          leading: leading,
+          actions: actions,
         ),
         body: SafeArea(
           child: Column(
             children: [
-              if (machinePicker != null)
-                Container(
-                  padding: const EdgeInsets.fromLTRB(11, 7, 11, 7),
-                  decoration: BoxDecoration(
-                    border: Border(bottom: BorderSide(color: colors.border)),
-                  ),
-                  child: machinePicker,
-                ),
               Expanded(
                 child: onRefresh == null
                     ? _list()
                     : RefreshIndicator(onRefresh: onRefresh!, child: _list()),
               ),
+              if (footer != null)
+                Container(
+                  padding: const EdgeInsets.fromLTRB(16, 9, 16, 9),
+                  decoration: BoxDecoration(
+                    color: background,
+                    border: Border(top: BorderSide(color: colors.border)),
+                  ),
+                  child: footer,
+                ),
             ],
           ),
         ),
@@ -161,11 +186,47 @@ class PhoneSettingsDetail extends StatelessWidget {
 
   Widget _list() => ListView(
     physics: const AlwaysScrollableScrollPhysics(),
-    padding: EdgeInsets.fromLTRB(11, topPadding, 11, 24),
+    padding: EdgeInsets.fromLTRB(16, topPadding, 16, 24),
     children: children,
   );
 }
 
+/// The mock's phone Field control: 44 high, a 12 radius hairline, 15 type,
+/// the label above it (see [PhoneField]) and never inside.
+InputDecorationTheme phoneFieldDecorationTheme(KantoColors colors) {
+  OutlineInputBorder border(Color color) => OutlineInputBorder(
+    borderRadius: BorderRadius.circular(10.8),
+    borderSide: BorderSide(color: color),
+  );
+  return InputDecorationTheme(
+    isDense: true,
+    filled: false,
+    floatingLabelBehavior: FloatingLabelBehavior.never,
+    hintStyle: TextStyle(
+      color: colors.textMuted.withValues(alpha: .7),
+      fontSize: 13.5,
+    ),
+    helperStyle: TextStyle(color: colors.textMuted, fontSize: 12),
+    // A check that fails is one plain line under the field, never red chrome.
+    errorStyle: TextStyle(
+      color: colors.textSecondary,
+      fontSize: 10.8,
+      height: 1.3,
+    ),
+    contentPadding: const EdgeInsets.symmetric(horizontal: 10.8, vertical: 12),
+    constraints: const BoxConstraints(minHeight: 44),
+    border: border(colors.border),
+    enabledBorder: border(colors.border),
+    focusedBorder: border(colors.textMuted),
+    disabledBorder: border(colors.border.withValues(alpha: .6)),
+    errorBorder: border(colors.border),
+    focusedErrorBorder: border(colors.textMuted),
+  );
+}
+
+/// The machine under a per-machine page's title: its name and a small
+/// chevron. Tapping it picks another machine from a titled sheet. It shows
+/// nothing while fewer than two machines are paired.
 class PhoneSettingsMachinePicker extends StatefulWidget {
   const PhoneSettingsMachinePicker({
     super.key,
@@ -173,7 +234,7 @@ class PhoneSettingsMachinePicker extends StatefulWidget {
     required this.value,
     required this.onChanged,
     this.referenceStyle = false,
-    this.fontSize = 14,
+    this.fontSize = 10.8,
     this.machines,
   });
 
@@ -221,145 +282,75 @@ class _PhoneSettingsMachinePickerState
     super.dispose();
   }
 
+  Future<void> _pick(List<api.MachineSummary> machines) async {
+    final picked = await showPhoneChoiceSheet<String>(
+      context,
+      title: 'Settings for',
+      selected: widget.value,
+      choices: [
+        for (final machine in machines)
+          PhoneChoice(machine.id, machine.label, icon: 'laptop'),
+      ],
+    );
+    if (picked != null && picked != widget.value && mounted) {
+      widget.onChanged?.call(picked);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     final machines =
         widget.machines ?? _machines.value ?? const <api.MachineSummary>[];
-    return DropdownButtonFormField<String>(
-      key: ValueKey(widget.value),
-      initialValue: machines.any((machine) => machine.id == widget.value)
-          ? widget.value
-          : null,
-      isExpanded: true,
-      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-        color: colors.textPrimary,
-        fontSize: widget.fontSize,
-        letterSpacing: widget.referenceStyle ? 0 : null,
-      ),
-      icon: widget.referenceStyle && machines.length < 2
-          ? const SizedBox.shrink()
-          : const Icon(Icons.keyboard_arrow_down, size: 18),
-      decoration: InputDecoration(
-        hintText: 'Choose a machine',
-        contentPadding: EdgeInsets.symmetric(
-          horizontal: widget.referenceStyle ? 11 : 12,
-          vertical: 10,
-        ),
-        isDense: true,
-        constraints: widget.referenceStyle
-            ? const BoxConstraints.tightFor(height: 44)
-            : const BoxConstraints(minHeight: 44),
-        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-        enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(10),
-          borderSide: BorderSide(color: colors.border),
-        ),
-      ),
-      items: [
-        for (final machine in machines)
-          DropdownMenuItem(value: machine.id, child: Text(machine.label)),
-      ],
-      onChanged: widget.onChanged == null
-          ? null
-          : (value) {
-              if (value != null) widget.onChanged!(value);
-            },
-    );
-  }
-}
-
-class PhoneSettingsSection extends StatelessWidget {
-  const PhoneSettingsSection({
-    super.key,
-    required this.title,
-    required this.child,
-    this.action,
-    this.referenceStyle = false,
-    this.titleSize = 11,
-    this.bottomSpacing = 26,
-  });
-
-  final String title;
-  final Widget child;
-  final Widget? action;
-  final bool referenceStyle;
-  final double titleSize;
-  final double bottomSpacing;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.only(bottom: bottomSpacing),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: referenceStyle
-              ? const EdgeInsets.fromLTRB(9, 4, 0, 7)
-              : const EdgeInsets.fromLTRB(9, 6, 0, 10),
-          child: Wrap(
-            alignment: WrapAlignment.spaceBetween,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 8,
-            runSpacing: 6,
+    if (machines.length < 2) return const SizedBox.shrink();
+    final current =
+        machines.where((machine) => machine.id == widget.value).firstOrNull;
+    final label = current?.label ?? 'Choose a machine';
+    final onChanged = widget.onChanged;
+    // Its own node with its own tap: the header title around it would
+    // otherwise absorb the label, and excludeSemantics drops the InkWell's tap.
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: onChanged != null,
+      label: 'Settings for $label. Change machine',
+      onTap: onChanged == null ? null : () => _pick(machines),
+      excludeSemantics: true,
+      child: InkWell(
+        onTap: onChanged == null ? null : () => _pick(machines),
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 7.2, vertical: 1),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                title,
-                style: TextStyle(
-                  color: KantoColors.of(context).textMuted,
-                  fontSize: titleSize,
-                  fontWeight: FontWeight.w500,
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: colors.textMuted,
+                    fontSize: widget.fontSize,
+                    fontWeight: FontWeight.w500,
+                    height: 1.2,
+                  ),
                 ),
               ),
-              ?action,
+              const SizedBox(width: 2.7),
+              MockIcon('chevron', size: 10.8, color: colors.textMuted),
             ],
           ),
         ),
-        child,
-      ],
-    ),
-  );
-}
-
-class PhoneSettingsCard extends StatelessWidget {
-  const PhoneSettingsCard({
-    super.key,
-    required this.children,
-    this.dividerIndent = 11,
-  });
-
-  final List<Widget> children;
-  final double dividerIndent;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    return Container(
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: colors.panel,
-        border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(13),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var index = 0; index < children.length; index++) ...[
-            if (index > 0)
-              Divider(
-                height: 1,
-                indent: dividerIndent,
-                endIndent: 11,
-                color: colors.border,
-              ),
-            children[index],
-          ],
-        ],
       ),
     );
   }
 }
 
+/// The one settings list row (the mock's Row): an optional icon tile, the
+/// title with a muted line under it, an end slot, and a chevron when the row
+/// opens something. [value] makes it a value row: the value and its chevron
+/// on the right.
 class PhoneSettingsTile extends StatelessWidget {
   const PhoneSettingsTile({
     super.key,
@@ -368,13 +359,19 @@ class PhoneSettingsTile extends StatelessWidget {
     this.icon,
     this.iconWidget,
     this.trailing,
+    this.value,
+    this.chevron,
     this.referenceStyle = false,
-    this.padding = const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-    this.minimumHeight = 44,
+    this.padding = const EdgeInsets.symmetric(horizontal: 10.8, vertical: 9),
+    this.minimumHeight = 30,
     this.onTap,
+    this.monoTitle = false,
   });
 
   final String title;
+
+  /// The title is a name to type exactly, such as a secret's, in mono.
+  final bool monoTitle;
   final EdgeInsets padding;
   final double minimumHeight;
   final String? subtitle;
@@ -382,18 +379,32 @@ class PhoneSettingsTile extends StatelessWidget {
   final Widget? iconWidget;
   final bool referenceStyle;
   final Widget? trailing;
+
+  /// The picked value, shown muted before the chevron.
+  final String? value;
+
+  /// Draw the chevron after [trailing] too. A row with [onTap] and no
+  /// trailing always has one.
+  final bool? chevron;
   final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final showChevron =
+        chevron ?? (onTap != null && trailing == null);
     return InkWell(
       onTap: onTap,
+      splashFactory: NoSplash.splashFactory,
+      highlightColor: colors.hover,
       child: Padding(
         padding: padding,
         child: ConstrainedBox(
           constraints: BoxConstraints(minHeight: minimumHeight),
-          child: Row(
+          // The value keeps to the row's end, at most 55% of it like the
+          // mock's `.sk-row-value`; the title takes the rest.
+          child: LayoutBuilder(
+            builder: (context, box) => Row(
             children: [
               if (icon != null || iconWidget != null) ...[
                 Container(
@@ -401,18 +412,18 @@ class PhoneSettingsTile extends StatelessWidget {
                   height: 27,
                   decoration: BoxDecoration(
                     color: colors.raised,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(7.2),
                   ),
                   child: IconTheme(
-                    data: IconThemeData(size: 16, color: colors.textPrimary),
+                    data: IconThemeData(size: 14.4, color: colors.textPrimary),
                     child: Center(
                       child:
                           iconWidget ??
-                          Icon(icon, size: 18, color: colors.textSecondary),
+                          Icon(icon, size: 16, color: colors.textPrimary),
                     ),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 9),
               ],
               Expanded(
                 child: Column(
@@ -422,39 +433,52 @@ class PhoneSettingsTile extends StatelessWidget {
                       title,
                       style: TextStyle(
                         color: colors.textPrimary,
-                        fontSize: 13,
-                        height: 1.5,
-                        fontWeight: referenceStyle
-                            ? FontWeight.w400
-                            : FontWeight.w500,
-                        letterSpacing: referenceStyle ? 0 : null,
+                        fontSize: 12.6,
+                        height: 1.35,
+                        fontWeight: FontWeight.w500,
+                        letterSpacing: 0,
+                        fontFamily: monoTitle ? 'Phone Mono' : null,
                       ),
                     ),
                     if (subtitle != null && subtitle!.isNotEmpty) ...[
-                      const SizedBox(height: 1),
+                      const SizedBox(height: .9),
                       Text(
                         subtitle!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: colors.textMuted,
-                          fontSize: 11,
-                          height: 1.5,
+                          fontSize: 12,
+                          height: 1.45,
                         ),
                       ),
                     ],
                   ],
                 ),
               ),
-              if (trailing != null) ...[
-                const SizedBox(width: 10),
-                trailing!,
-              ] else if (onTap != null)
-                IconTheme(
-                  data: IconThemeData(color: colors.textMuted),
-                  child: referenceStyle
-                      ? const WebIcon.chevronRight(size: 14)
-                      : const Icon(Icons.chevron_right, size: 16),
+              if (value case final value?) ...[
+                const SizedBox(width: 9),
+                ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: box.maxWidth * .55),
+                  child: Text(
+                    value,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.right,
+                    style: TextStyle(color: colors.textMuted, fontSize: 13.5),
+                  ),
                 ),
+              ],
+              if (trailing != null) ...[
+                const SizedBox(width: 9),
+                trailing!,
+              ],
+              if (showChevron) ...[
+                SizedBox(width: value != null ? 3.6 : 9),
+                MockIcon('right', size: 13.5, color: colors.textMuted),
+              ],
             ],
+          ),
           ),
         ),
       ),
@@ -502,18 +526,3 @@ class PhoneSettingsSwitch extends StatelessWidget {
   }
 }
 
-class PhoneSettingsEmpty extends StatelessWidget {
-  const PhoneSettingsEmpty(this.text, {super.key});
-
-  final String text;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 28),
-    child: Text(
-      text,
-      textAlign: TextAlign.center,
-      style: TextStyle(color: KantoColors.of(context).textMuted, fontSize: 13),
-    ),
-  );
-}

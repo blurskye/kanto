@@ -27,7 +27,7 @@ async fn project_allowing(
     accepted_fixture::consent(&project.resources, &project.caller, 3, 40, 60).await;
 
     let root = &project.fixture.root;
-    crate::projects::language::fixture_server::register(root, project.caller.principal(), flags);
+    crate::projects::language::fixture_server::register(root, flags);
     let service = crate::projects::language::LanguageService::new(
         "code-tools-runtime".into(),
         project.fixture.database.clone(),
@@ -37,19 +37,17 @@ async fn project_allowing(
     assert!(project.handles.language.set(Arc::new(service)).is_ok());
     if let Some(path) = only {
         use kanto_contracts::tools::policy::*;
-        let principal = project.caller.principal().clone();
         crate::policy::settings::ToolPolicies::new(project.fixture.database.clone())
             .save(
-                &principal,
+                &project.caller,
                 SaveToolPolicy {
                     expected_revision: 0,
                     policy: ToolPolicy {
                         internet: true,
                         rules: vec![ToolRule {
                             tool: "lsp".into(),
-                            enabled: true,
-                            granted: true,
-                            rule: RuleChoice::Allow,
+                            approval: ToolApproval::Default,
+                            previous_approval: None,
                             projects: None,
                             paths: Some(vec![path.into()]),
                             programs: None,
@@ -137,12 +135,7 @@ async fn finish(project: TestProject) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn with_the_setting_off_there_is_no_tool_and_no_diagnostics() {
-    let project = project(
-        false,
-        &["--pull", "--definitions"],
-        AccessScope::WorkspaceWrite,
-    )
-    .await;
+    let project = project(false, &["--pull", "--definitions"], AccessScope::FullAccess).await;
     assert!(!declares_lsp(&project).await);
     write(&project, "a.rs", "hello\n");
     let refused = lsp(&project, "definition", "a.rs", 1, 1).await;
@@ -161,15 +154,13 @@ async fn with_the_setting_off_there_is_no_tool_and_no_diagnostics() {
     );
     let written = call(
         &project,
-        "file_patch",
-        json!({"patch":"*** Begin Patch\n*** Add File: a.rs\n+again\n*** End Patch"}),
+        "file_write",
+        json!({"path":"a.rs","content":"again\n"}),
     )
     .await;
-    assert!(
-        !written.output.contains("Errors and warnings"),
-        "{}",
-        written.output
-    );
+    assert!(written.ok, "{}", written.output);
+    assert_eq!(read(&project, "a.rs"), "again\n");
+    assert_eq!(written.output, "wrote 1 lines to a.rs");
     finish(project).await;
 }
 
@@ -190,17 +181,15 @@ async fn edits_and_writes_report_the_files_errors_and_warnings() {
     // The open document follows the file on disk.
     let written = call(
         &project,
-        "file_patch",
-        json!({"patch":"*** Begin Patch\n*** Add File: a.rs\n+second\n*** End Patch"}),
+        "file_write",
+        json!({"path":"a.rs","content":"second\n"}),
     )
     .await;
-    assert!(written.ok);
-    assert!(
-        written
-            .output
-            .ends_with("a.rs:1:1 warning: second [fixture 42]"),
-        "{}",
-        written.output
+    assert!(written.ok, "{}", written.output);
+    assert_eq!(read(&project, "a.rs"), "second\n");
+    assert_eq!(
+        written.output,
+        "wrote 1 lines to a.rs\n\nErrors and warnings:\na.rs:1:1 warning: second [fixture 42]"
     );
     // A clean file, a file no server handles and a server that gives nothing add nothing.
     // The fixture reports nothing for an exact "EMPTY" document.
@@ -266,7 +255,10 @@ async fn automatic_diagnostics_respect_lsp_path_rules() {
     .await;
     assert!(written.ok, "{}", written.output);
     assert!(!written.output.contains("Errors and warnings"));
-    assert!(!project.fixture.root.join("project/processes.json").exists());
+    assert!(crate::projects::language::fixture_server::process_receipts(
+        &project.fixture.root.join("project")
+    )
+    .is_empty());
     finish(project).await;
 }
 
@@ -277,6 +269,14 @@ async fn a_diagnostic_in_the_fifth_edited_file_is_reported() {
     for name in names {
         write(&project, name, "hello");
     }
+    // Warm the fixture once. This test is about scheduling the fifth document
+    // through the bounded diagnostic queue, not cold server startup time.
+    let ready = lsp(&project, "hover", names[0], 1, 1).await;
+    assert!(
+        ready.ok,
+        "fixture language server did not start: {}",
+        ready.output
+    );
     // The fixture reports nothing for an exact "EMPTY" document, so only the
     // first and fifth files have a warning to report.
     let files: String = names
@@ -406,8 +406,6 @@ async fn rename_changes_the_synchronized_file_through_the_edit_path() {
     let project = project(true, &["--rename"], AccessScope::FullAccess).await;
     write(&project, "a.rs", "abc\n");
     write(&project, "two.rs", "def\n");
-    // Closed files must predate the request on coarse-clock filesystems too.
-    tokio::time::sleep(Duration::from_millis(1010)).await;
     let renamed = rename(&project, "a.rs", "X").await;
     assert!(renamed.ok, "{}", renamed.output);
     assert_eq!(read(&project, "a.rs"), "Xbc\n");
@@ -487,7 +485,7 @@ async fn a_rename_with_a_non_integer_version_changes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn read_only_access_starts_no_language_server() {
+async fn restricted_access_starts_no_language_server() {
     for scope in [AccessScope::ReadOnly, AccessScope::WorkspaceWrite] {
         let project = project(true, &["--definitions", "--rename"], scope).await;
         assert!(!declares_lsp(&project).await);

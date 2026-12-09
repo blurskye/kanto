@@ -9,7 +9,7 @@ use crate::api::{
 };
 use crate::machines::{self, describe};
 use futures_util::future::join_all;
-use kanto_client::providers::ProviderAccountsConnection;
+use kanto_client::providers::{self, ProviderAccountsConnection};
 use kanto_contracts::providers::{
     accounts::{
         AccountOperationKind, AccountOperationView, ConnectProviderAccountRequest,
@@ -62,15 +62,27 @@ pub(crate) async fn page(machine_id: String) -> Result<AccountsPage, String> {
     Ok(AccountsPage { accounts })
 }
 
-/// The providers that take an API key, in the shared inventory's order.
+/// The official API-key methods the phone can add, in inventory order.
 pub(crate) fn api_key_providers() -> Vec<ProviderChoice> {
     all_providers()
         .into_iter()
-        .filter(|provider| matches!(provider.default_method().auth, AuthType::ApiKey { .. }))
-        .map(|provider| ProviderChoice {
-            id: provider.id.to_owned(),
-            label: provider.label.to_owned(),
-            mark: provider_mark(provider.id),
+        .flat_map(|provider| {
+            provider
+                .methods
+                .iter()
+                .filter(|method| {
+                    method.is_official() && matches!(method.auth, AuthType::ApiKey { .. })
+                })
+                .map(move |method| ProviderChoice {
+                    id: provider.id.to_owned(),
+                    label: if method.id == provider.default_method().id {
+                        provider.label.to_owned()
+                    } else {
+                        format!("{} · {}", provider.label, method.label)
+                    },
+                    mark: provider_mark(provider.id),
+                    method: method.id.to_owned(),
+                })
         })
         .collect()
 }
@@ -102,28 +114,62 @@ pub(crate) async fn set_enabled(
         .map_err(describe)
 }
 
-/// Adds an API-key connection. The daemon allocates the account's identity.
+/// Adds an API-key connection or checks the outcome of its original operation.
 pub(crate) async fn connect_api_key(
     machine_id: String,
     provider_id: String,
+    method: String,
     label: String,
     credential: String,
-) -> Result<(), String> {
-    let connection = machines::connection(&machine_id)?;
-    connection
-        .connect_provider_account(ConnectProviderAccountRequest {
-            region: String::new(),
-            method: String::new(),
-            operation_id: operation_id(now_nanos()),
-            expected_revision: None,
-            id: String::new(),
-            provider_id,
-            label,
-            credential,
-        })
-        .await
-        .map(|_| ())
-        .map_err(describe)
+    operation_id: String,
+    retry: bool,
+) -> Result<bool, String> {
+    let connection = match machines::connection(&machine_id) {
+        Ok(connection) => connection,
+        Err(error) if retry => return Err(error),
+        Err(_) => return Ok(false),
+    };
+    let allowed = find_provider(&provider_id)
+        .and_then(|provider| provider.method(&method))
+        .is_some_and(|choice| {
+            choice.id == method
+                && choice.is_official()
+                && matches!(choice.auth, AuthType::ApiKey { .. })
+        });
+    if !retry && allowed {
+        match connection
+            .connect_provider_account(ConnectProviderAccountRequest {
+                region: String::new(),
+                method,
+                operation_id: operation_id.clone(),
+                expected_revision: None,
+                id: String::new(),
+                provider_id: provider_id.clone(),
+                label,
+                credential,
+            })
+            .await
+        {
+            Ok(_) => return Ok(true),
+            Err(error) if error.definitely_rejected() => return Ok(false),
+            Err(_) => {}
+        }
+    } else if !retry {
+        return Ok(false);
+    }
+    let row = operation_status_for(
+        &connection,
+        &provider_id,
+        None,
+        ProviderOperationKind::CredentialReplacement,
+        &operation_id,
+    )
+    .await?;
+    match row.status.as_str() {
+        "connected" if row.account_id.is_some() => Ok(true),
+        "failed" | "expired" => Ok(false),
+        _ => Err("Couldn't confirm the connection.".into()),
+    }
 }
 
 pub(crate) async fn delete(
@@ -135,6 +181,7 @@ pub(crate) async fn delete(
     connection
         .delete_provider_account(provider_id, account_id)
         .await
+        .map(|_| ())
         .map_err(describe)
 }
 
@@ -312,11 +359,17 @@ async fn refresh_on(
         .refresh_provider_account(RefreshProviderAccountRequest {
             provider_id: target.provider_id,
             account_id: target.account_id,
-            operation_id,
+            operation_id: operation_id.clone(),
             expected_revision: target.revision,
         })
         .await
-        .map_err(|_| "Couldn't confirm the refresh.".to_owned())?;
+        .map_err(|error| {
+            if providers::refresh_was_rejected(&error) {
+                describe(error)
+            } else {
+                format!("Couldn't confirm refresh {operation_id}. Check whether it finished.")
+            }
+        })?;
     Ok(ProviderRefresh {
         operation_id: view.operation_id,
         revision: view.revision,
@@ -380,18 +433,42 @@ pub(crate) async fn operation_status(
     kind: ProviderOperationKind,
     operation_id: String,
 ) -> Result<ProviderOperation, String> {
+    let connection = machines::connection(&machine_id)?;
+    operation_status_for(
+        &connection,
+        &provider_id,
+        account_id.as_deref(),
+        kind,
+        &operation_id,
+    )
+    .await
+}
+
+async fn operation_status_for(
+    connection: &impl ProviderAccountsConnection,
+    provider_id: &str,
+    account_id: Option<&str>,
+    kind: ProviderOperationKind,
+    operation_id: &str,
+) -> Result<ProviderOperation, String> {
     let prefix = operation_prefix(kind)
         .filter(|p| !p.is_empty())
         .ok_or_else(|| describe(kanto_client::connection::ClientError::InvalidRequest))?;
-    let view = machines::connection(&machine_id)?
+    let view = connection
         .provider_account_operation_status(format!("{prefix}{operation_id}"))
         .await
         .map_err(describe)?;
     let row = operation_row(view)?;
+    let matches_account =
+        if kind == ProviderOperationKind::CredentialReplacement && account_id.is_none() {
+            row.status != "connected" || row.account_id.as_ref().is_some_and(|id| !id.is_empty())
+        } else {
+            row.account_id.as_deref() == account_id
+        };
     if row.id != operation_id
         || row.kind != kind
         || row.provider_id != provider_id
-        || row.account_id != account_id
+        || !matches_account
     {
         return Err(describe(
             kanto_client::connection::ClientError::InvalidResponse,
@@ -495,21 +572,8 @@ fn sign_in_attempt(
     let (verification_url, user_code) = match (view.status.as_str(), request.flow) {
         ("device_code_required", OAuthFlow::DeviceCode)
         | ("browser_authorization_required", OAuthFlow::Browser) => {
-            let url = view
-                .verification_uri
-                .filter(|url| {
-                    let host = match request.provider_id.as_str() {
-                        "openai" => "https://auth.openai.com/",
-                        "google" => "https://accounts.google.com/",
-                        "github_copilot" => "https://github.com/",
-                        "moonshotai" => "https://auth.kimi.com/",
-                        "alibaba" => "https://chat.qwen.ai/",
-                        "xai" => "https://auth.x.ai/",
-                        _ => return false,
-                    };
-                    url.starts_with(host)
-                })
-                .ok_or_else(invalid)?;
+            let url = kanto_client::provider_accounts::OAuthVerificationUrl::decode(&view)
+                .map_err(describe)?;
             let code = if request.flow == OAuthFlow::DeviceCode {
                 Some(
                     view.user_code
@@ -519,7 +583,7 @@ fn sign_in_attempt(
             } else {
                 None
             };
-            (Some(url), code)
+            (Some(url.as_str().to_owned()), code)
         }
         ("device_code_required" | "browser_authorization_required", _) => return Err(invalid()),
         _ => (None, None),
@@ -549,7 +613,7 @@ async fn start_sign_in_on(
     let view = connection
         .start_provider_oauth(request.clone())
         .await
-        .map_err(|_| "Couldn't start sign-in. Try again.".to_owned())?;
+        .map_err(|_| "Couldn't start sign-in.".to_owned())?;
     sign_in_attempt(&request, view)
 }
 
@@ -577,7 +641,7 @@ pub(crate) async fn submit_sign_in_redirect(
     intent: ProviderSignInIntent,
     redirect_url: String,
 ) -> Result<(), String> {
-    let problem = || "Couldn't send the sign-in link. Try again.".to_owned();
+    let problem = || "Couldn't send the sign-in link.".to_owned();
     if intent.flow != ProviderSignInFlow::PasteRedirect {
         return Err(problem());
     }
@@ -714,7 +778,7 @@ mod tests {
             } else {
                 assert_eq!(
                     result.err().as_deref(),
-                    Some("Couldn't confirm the refresh.")
+                    Some("Couldn't confirm refresh retained. Check whether it finished.")
                 );
             }
         }
@@ -775,13 +839,16 @@ mod tests {
     fn the_api_key_choices_are_the_providers_that_take_a_key() {
         let choices = api_key_providers();
         assert!(!choices.is_empty());
+        assert!(choices
+            .iter()
+            .any(|choice| choice.id == "google" && choice.method == "vertex"));
         for choice in &choices {
             let provider = all_providers()
                 .into_iter()
                 .find(|provider| provider.id == choice.id)
                 .expect("a choice is a provider of the inventory");
             assert!(matches!(
-                provider.default_method().auth,
+                provider.method(&choice.method).unwrap().auth,
                 AuthType::ApiKey { .. }
             ));
         }

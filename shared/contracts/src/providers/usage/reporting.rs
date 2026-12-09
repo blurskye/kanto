@@ -108,6 +108,8 @@ pub struct AttemptView {
     pub generation_ms: Option<u64>,
     pub tokens: Tokens,
     pub costs: Vec<Cost>,
+    /// Catalog estimates in millionths of USD, independent of provider-billed totals.
+    pub cost_parts: Option<CostParts>,
     /// Adapter-classified safe code, never a raw upstream error/body.
     pub failover_reason: Option<String>,
 }
@@ -117,6 +119,26 @@ impl AttemptView {
         self.route.protocol == "claude_agent_sdk" && self.operation == "sdk_session"
     }
 }
+/// Catalog-priced parts of an attempt, in millionths of USD. Unknown is null, not zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostParts {
+    pub input: Option<u64>,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: Option<u64>,
+    pub saved: Option<u64>,
+}
+
+/// Cost estimates with independent coverage for each component.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostPartTotals {
+    pub input: Measurement,
+    pub cache_read: Measurement,
+    pub cache_write: Measurement,
+    pub output: Measurement,
+    pub saved: Measurement,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogicalRequest {
     pub id: String,
@@ -168,6 +190,8 @@ pub struct UsageQuery {
 pub struct RequestPage {
     pub requests: Vec<LogicalRequest>,
     pub next: Option<Cursor>,
+    /// Some retained records could not be read.
+    pub partial: bool,
     pub observed_at: i64,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +226,8 @@ pub struct Statistics {
     pub reasoning: Measurement,
     pub total_tokens: Measurement,
     pub costs: Vec<CostTotal>,
+    #[serde(default)]
+    pub cost_parts: CostPartTotals,
     pub duration_p50_ms: Option<u64>,
     pub duration_p95_ms: Option<u64>,
     pub duration_reported: u64,
@@ -246,6 +272,33 @@ pub struct UsageReport {
     pub scanned_attempts: u32,
     pub source: String,
 }
+/// Half-open range of Unix seconds and a fixed offset for local day boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyProviderCostQuery {
+    pub from: i64,
+    pub until: i64,
+    pub utc_offset_minutes: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyProviderCost {
+    pub starts_at: i64,
+    pub provider_id: String,
+    pub observed_attempts: u64,
+    /// An empty list means costs were not observed, not that the provider was free.
+    pub costs: Vec<CostTotal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyProviderCosts {
+    pub query: DailyProviderCostQuery,
+    pub rows: Vec<DailyProviderCost>,
+    pub observed_at: i64,
+    pub collection_started_at: Option<i64>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountUsage {
     pub account_id: String,
@@ -254,12 +307,18 @@ pub struct AccountUsage {
     pub enabled: bool,
     pub plan: Option<String>,
     pub quota: Option<super::super::quota::SubjectSnapshot>,
+    /// A newer ordinary window reading, separate from the reset snapshot's freshness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_quota: Option<super::super::quota::SubjectSnapshot>,
     pub cached_usage: Option<super::ProviderUsageView>,
     /// Preserved provider quantity with unverified monetary denomination; never USD or resets.
     pub unpriced_credit_quantity: Option<f64>,
     pub reset_support: ResetSupport,
     /// Most recent reset operation for this account. Keeps its ID and outcome visible after a reload.
     pub latest_reset: Option<ResetOperation>,
+    /// Confirmed saved resets, newest first, up to 32 per account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reset_history: Vec<UsedReset>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -317,3 +376,43 @@ pub struct ResetOperation {
 
 #[cfg(test)]
 mod tests;
+
+/// A provider reset that Kanto confirmed as consumed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsedReset {
+    pub operation_id: String,
+    /// Unknown for spends recorded before the window scope was retained.
+    pub kind: Option<SavedResetKind>,
+    /// Unix seconds; the recorded provider dispatch time when available.
+    pub used_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedResetKind {
+    Full,
+    Session,
+}
+
+pub const RESET_HISTORY_PAGE_SIZE: usize = 100;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetHistoryCursor {
+    pub used_at: i64,
+    pub operation_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResetHistoryRequest {
+    pub provider_id: String,
+    pub account_id: String,
+    pub before: Option<ResetHistoryCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetHistoryPage {
+    pub resets: Vec<UsedReset>,
+    pub next_before: Option<ResetHistoryCursor>,
+}

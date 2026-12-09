@@ -4,34 +4,14 @@
 /// Adapted from dsh-smooth-stream 139eb1b5fc143428633ef22209cb08540343e2eb
 /// (MIT); attribution remains in assets/smooth-stream-license.txt.
 /// The transcript's live follow always returns `smooth: false`.
-#[cfg(any(
-    target_arch = "wasm32",
-    all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ),
-    test
-))]
+#[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default, Debug)]
 pub(crate) struct Spring {
     pub position: f64,
     physics: f64,
     velocity: f64,
 }
-#[cfg(any(
-    target_arch = "wasm32",
-    all(
-        any(
-            feature = "webview",
-            all(target_os = "android", feature = "remote-client")
-        ),
-        not(feature = "server")
-    ),
-    test
-))]
+#[cfg(any(target_arch = "wasm32", test))]
 impl Spring {
     pub fn reset(&mut self, position: f64) {
         self.position = position;

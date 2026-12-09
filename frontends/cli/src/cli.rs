@@ -1,5 +1,4 @@
 use clap::{Args, Parser, Subcommand};
-use std::net::SocketAddr;
 
 #[derive(Debug, Parser)]
 #[command(name = "kanto")]
@@ -12,10 +11,6 @@ pub struct Cli {
     /// Start the web server without opening a UI.
     #[arg(long, conflicts_with = "gui")]
     pub headless: bool,
-
-    /// Deprecated: the local server always uses localhost port 8192.
-    #[arg(long)]
-    pub bind: Option<SocketAddr>,
 
     /// Send one prompt without opening the terminal UI (also -p).
     #[arg(short = 'p', long = "run", conflicts_with_all = ["gui", "headless"])]
@@ -97,10 +92,6 @@ impl Cli {
         anyhow::ensure!(
             !cli.run_prompt.as_ref().is_some_and(|p| p.trim().is_empty()),
             "Prompt must not be empty."
-        );
-        anyhow::ensure!(
-            cli.bind.is_none(),
-            "Remove --bind: the local server always uses localhost port 8192. Use the standalone server for other setups."
         );
         anyhow::ensure!(
             cli.attachments.is_empty()
@@ -211,10 +202,11 @@ pub enum Command {
     Login { username: String },
     /// Show machine settings as JSON, or save an edited copy.
     Configuration {
+        /// Save JSON from a file; - reads stdin.
         #[arg(long)]
         save: Option<std::path::PathBuf>,
     },
-    /// List the project's attached files; --read prints one to stdout.
+    /// List the project's attached files; redirect --read to a file or pipe.
     Attachments {
         #[arg(long,conflicts_with_all=["read","retire","claim"])]
         upload: Option<std::path::PathBuf>,
@@ -231,7 +223,6 @@ pub enum Command {
     /// Open the terminal UI.
     Tui,
     /// Run one prompt without opening the terminal UI.
-    #[command(alias = "prompt")]
     Run {
         /// Print one JSON object per event.
         #[arg(long)]
@@ -477,7 +468,6 @@ mod tests {
             vec!["--run", ""],
             vec!["--run", "hello", "sessions"],
             vec!["--gui", "sessions"],
-            vec!["--bind", "127.0.0.1:4587"],
         ] {
             assert!(Cli::parse_from_args(args.into_iter().map(str::to_owned)).is_err());
         }
@@ -618,7 +608,7 @@ mod tests {
 
     #[test]
     fn parses_prompt_message() {
-        let cli = Cli::parse_from_args(["prompt", "fix", "tests"].map(str::to_owned)).unwrap();
+        let cli = Cli::parse_from_args(["run", "fix", "tests"].map(str::to_owned)).unwrap();
         assert_eq!(
             cli.command,
             Some(Command::Run {
@@ -634,7 +624,6 @@ mod tests {
         use kanto_contracts::runs::access::AccessScope;
         for (value, scope) in [
             ("readonly", AccessScope::ReadOnly),
-            ("read-only", AccessScope::ReadOnly),
             ("workspace-write", AccessScope::WorkspaceWrite),
             ("auto-review", AccessScope::AutoReview),
             ("full-access", AccessScope::FullAccess),
@@ -642,7 +631,6 @@ mod tests {
             for args in [
                 vec!["--access", value, "--run", "inspect"],
                 vec!["run", "--access", value, "inspect"],
-                vec!["prompt", "--access", value, "inspect"],
                 vec!["chat", "--access", value],
                 vec!["tui", "--access", value],
             ] {
@@ -669,6 +657,7 @@ mod tests {
         for args in [
             vec!["run", "--access", "auto", "inspect"],
             vec!["run", "--access", "ReadOnly", "inspect"],
+            vec!["run", "--access", "read-only", "inspect"],
             vec!["run", "--access", "full_access", "inspect"],
             vec!["--access"],
             vec!["--headless", "--access", "full-access"],

@@ -3,6 +3,7 @@
 pub(super) use crate::providers::adapters::*;
 
 pub mod antigravity_signin;
+mod code_assist;
 pub mod gemini_signin;
 pub mod vertex;
 
@@ -17,10 +18,13 @@ use super::{
     PreparedRequest, Provider, ProviderAdapter, ProviderCapability, ProviderStreamParser,
     ReasoningWireFormat, ToolCall, ToolDefinition,
 };
+use kanto_contracts::providers::wire::ChatUsage;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 mod omni;
 pub(super) mod replay;
+pub(in crate::providers) use replay::retain_paired_calls;
 pub(super) mod stream;
 use stream::GeminiStreamParser;
 mod thinking;
@@ -41,13 +45,26 @@ pub(crate) fn adapters() -> &'static [&'static dyn ProviderAdapter] {
 
 pub struct GeminiAdapter;
 
+fn public_answer_text(parts: &[Value]) -> String {
+    parts
+        .iter()
+        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect()
+}
+
 // Gemini ignores scalar const constraints even in parametersJsonSchema.
 fn tool_schema(schema: &Value) -> Value {
     let mut schema = schema.clone();
-    match &mut schema {
+    lower_tool_schema(&mut schema);
+    schema
+}
+
+fn lower_tool_schema(schema: &mut Value) {
+    match schema {
         Value::Array(items) => {
             for item in items {
-                *item = tool_schema(item);
+                lower_tool_schema(item);
             }
         }
         Value::Object(fields) => {
@@ -57,7 +74,7 @@ fn tool_schema(schema: &Value) -> Value {
                     | "dependentSchemas" => {
                         if let Some(entries) = value.as_object_mut() {
                             for child in entries.values_mut() {
-                                *child = tool_schema(child);
+                                lower_tool_schema(child);
                             }
                         }
                     }
@@ -76,7 +93,7 @@ fn tool_schema(schema: &Value) -> Value {
                     | "then"
                     | "else"
                     | "propertyNames"
-                    | "contentSchema" => *value = tool_schema(value),
+                    | "contentSchema" => lower_tool_schema(value),
                     _ => {}
                 }
             }
@@ -91,7 +108,6 @@ fn tool_schema(schema: &Value) -> Value {
         }
         _ => {}
     }
-    schema
 }
 
 fn gemini_content_parts(parts: &[ChatContentPart]) -> Vec<Value> {
@@ -201,42 +217,49 @@ impl ProviderAdapter for GeminiAdapter {
         } else {
             model.endpoint.clone()
         };
-        let contents = request
+        let mut contents = Vec::new();
+        let mut tool_parts = Vec::new();
+        for message in request
             .messages
             .iter()
             .filter(|message| message.role != ChatRole::System)
-            .map(|message| -> anyhow::Result<Value> {
-                if let Some(parts) = replay::parts(message, request, model)? {
-                    return Ok(json!({"role":"model", "parts":parts}));
-                }
-                if message.role == ChatRole::Tool {
-                    let name = message.tool_name.as_deref().unwrap_or("tool");
-                    let mut parts = vec![json!({"functionResponse": {
-                        "id": message.tool_call_id,
-                        "name": name.to_owned(),
-                        "response": {"output": message.content},
-                    }})];
-                    parts.extend(gemini_content_parts(&message.content_parts));
-                    return Ok(json!({"role":"user", "parts":parts}));
-                }
-                let mut parts = Vec::new();
-                if !message.content.is_empty() {
-                    parts.push(json!({"text": message.content}));
-                }
-                parts.extend(gemini_content_parts(&message.content_parts));
-                parts.extend(message.tool_calls.iter().map(|call| {
-                    json!({"functionCall": {
-                        "id": call.id,
-                        "name": call.name.clone(),
-                        "args": call.arguments,
-                    }})
-                }));
-                Ok(json!({
-                    "role": if message.role == ChatRole::Assistant { "model" } else { "user" },
-                    "parts": parts,
-                }))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        {
+            if message.role == ChatRole::Tool {
+                tool_parts.push(json!({"functionResponse": {
+                    "id": message.tool_call_id,
+                    "name": message.tool_name.as_deref().unwrap_or("tool"),
+                    "response": {"output": message.content},
+                }}));
+                tool_parts.extend(gemini_content_parts(&message.content_parts));
+                continue;
+            }
+            if !tool_parts.is_empty() {
+                contents.push(json!({"role":"user", "parts": std::mem::take(&mut tool_parts)}));
+            }
+            if let Some(parts) = replay::parts(message, request, model)? {
+                contents.push(json!({"role":"model", "parts":parts}));
+                continue;
+            }
+            let mut parts = Vec::new();
+            if !message.content.is_empty() {
+                parts.push(json!({"text": message.content}));
+            }
+            parts.extend(gemini_content_parts(&message.content_parts));
+            parts.extend(message.tool_calls.iter().map(|call| {
+                json!({"functionCall": {
+                    "id": call.id,
+                    "name": call.name,
+                    "args": call.arguments,
+                }})
+            }));
+            contents.push(json!({
+                "role": if message.role == ChatRole::Assistant { "model" } else { "user" },
+                "parts": parts,
+            }));
+        }
+        if !tool_parts.is_empty() {
+            contents.push(json!({"role":"user", "parts":tool_parts}));
+        }
         let system = request
             .messages
             .iter()
@@ -273,17 +296,11 @@ impl ProviderAdapter for GeminiAdapter {
                 super::ToolChoice::Tool(name) => json!({"mode":"ANY", "allowedFunctionNames":[name]}),
             }});
         }
-        crate::providers::model_settings::apply(
+        crate::providers::response_budget::fit_output_limit(
             &request.provider_id,
             self.connection_method(),
             model,
-            &request.model_settings,
-            &mut body,
-        )?;
-        crate::providers::model_settings::fit_output_limit(
-            &request.provider_id,
-            self.connection_method(),
-            model,
+            request.operation_output_budget,
             &mut body,
         )?;
         Ok(PreparedRequest { endpoint, body })
@@ -312,12 +329,11 @@ impl ProviderAdapter for GeminiAdapter {
             let ModelCatalog::Google { models_endpoint } = CONFIG.default_method().catalog else {
                 unreachable!()
             };
-            let mut entries = Vec::new();
+            let mut pages = CatalogPages::default();
             let mut next: Option<String> = None;
-            let mut tokens = std::collections::BTreeSet::new();
             loop {
                 let mut url = url::Url::parse(models_endpoint)?;
-                if let Some(token) = &next {
+                if let Some(token) = next.as_deref() {
                     url.query_pairs_mut().append_pair("pageToken", token);
                 }
                 let response = client
@@ -332,21 +348,16 @@ impl ProviderAdapter for GeminiAdapter {
                     &[stored_credential],
                 )
                 .await?;
-                next = append_catalog_page(&mut entries, raw)?;
-                let Some(token) = &next else { break };
-                anyhow::ensure!(
-                    tokens.len() < 100 && tokens.insert(token.clone()),
-                    "Google model catalog repeated a page token or exceeded the page limit"
-                );
+                next = pages.append(raw, "models", google_model_id)?;
+                if next.is_none() {
+                    break;
+                }
             }
-            let mut models = entries
-                .iter()
+            let mut models = pages
+                .entries
+                .into_iter()
                 .filter_map(|entry| {
-                    let resource_name = entry.get("name")?.as_str()?.trim();
-                    let id = resource_name.strip_prefix("models/")?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
+                    let id = google_model_id(&entry)?;
                     let name = entry
                         .get("displayName")
                         .and_then(Value::as_str)
@@ -364,8 +375,11 @@ impl ProviderAdapter for GeminiAdapter {
                             thinking_variants: vec![],
                             supports_forced_tool_choice: false,
                             operations: vec![kanto_contracts::providers::operations::ProviderOperation::VideoGeneration],
-                            capabilities: capabilities_from_metadata(entry, ModelProtocol::OpenAiCompatible),
-                            metadata: entry.clone(),
+                            capabilities: capabilities_from_metadata(
+                                &entry,
+                                ModelProtocol::OpenAiCompatible,
+                            ),
+                            metadata: entry,
                         });
                     }
                     let methods = entry
@@ -381,14 +395,17 @@ impl ProviderAdapter for GeminiAdapter {
                             name: name.to_owned(),
                             id: id.to_owned(),
                             endpoint: format!(
-                                "https://generativelanguage.googleapis.com/v1beta/{resource_name}:predictLongRunning"
+                                "https://generativelanguage.googleapis.com/v1beta/models/{id}:predictLongRunning"
                             ),
                             protocol: ModelProtocol::OpenAiCompatible,
                             thinking_variants: vec![],
                             supports_forced_tool_choice: false,
                             operations: vec![kanto_contracts::providers::operations::ProviderOperation::VideoGeneration],
-                            capabilities: capabilities_from_metadata(entry, ModelProtocol::OpenAiCompatible),
-                            metadata: entry.clone(),
+                            capabilities: capabilities_from_metadata(
+                                &entry,
+                                ModelProtocol::OpenAiCompatible,
+                            ),
+                            metadata: entry,
                         });
                     }
                     if !methods.contains(&"generateContent") {
@@ -398,15 +415,18 @@ impl ProviderAdapter for GeminiAdapter {
                         name: name.to_owned(),
                         id: id.to_owned(),
                         endpoint: format!(
-                            "https://generativelanguage.googleapis.com/v1beta/{resource_name}:generateContent"
+                            "https://generativelanguage.googleapis.com/v1beta/models/{id}:generateContent"
                         ),
                         // Request lowering and parsing remain adapter-owned.
                         protocol: ModelProtocol::OpenAiCompatible,
                         thinking_variants: vec![ThinkingVariant::Default],
                         supports_forced_tool_choice: false,
                         operations: vec![kanto_contracts::providers::operations::ProviderOperation::Conversation],
-                        capabilities: capabilities_from_metadata(entry, ModelProtocol::OpenAiCompatible),
-                        metadata: entry.clone(),
+                        capabilities: capabilities_from_metadata(
+                            &entry,
+                            ModelProtocol::OpenAiCompatible,
+                        ),
+                        metadata: entry,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -433,6 +453,7 @@ impl ProviderAdapter for GeminiAdapter {
                 payg: super::payg::Status::Unavailable,
                 account_label: None,
                 updated_credential: None,
+                codex_usage: None,
             })
         })
     }
@@ -447,42 +468,19 @@ impl ProviderAdapter for GeminiAdapter {
             .pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow::anyhow!("Gemini response did not contain candidate parts"))?;
-        let text = parts
-            .iter()
-            .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<String>();
-        let tool_calls: Vec<ToolCall> = parts
-            .iter()
-            .filter_map(|part| part.get("functionCall"))
-            .filter_map(|call| {
-                Some(ToolCall {
-                    id: call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("gemini-call-{:032x}", rand::random::<u128>())),
-                    name: call.get("name")?.as_str()?.to_owned(),
-                    arguments: call.get("args").cloned().unwrap_or(Value::Null),
-                })
-            })
-            .collect();
+        let (mut text, mut reasoning, mut tool_calls) = (String::new(), String::new(), Vec::new());
+        for part in parts {
+            let (content, call) = decode_part(part, "gemini-call");
+            if let Some((content, thought)) = content {
+                let target = if thought { &mut reasoning } else { &mut text };
+                target.push_str(content);
+            }
+            tool_calls.extend(call);
+        }
         if text.is_empty() && tool_calls.is_empty() {
             anyhow::bail!("Gemini response did not contain text or tool calls")
         }
-        let reasoning = parts
-            .iter()
-            .filter(|part| part.get("thought").and_then(Value::as_bool) == Some(true))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect();
-        let usage =
-            raw.get("usageMetadata")
-                .map(|usage| kanto_contracts::providers::wire::ChatUsage {
-                    input_tokens: usage.get("promptTokenCount").and_then(Value::as_u64),
-                    output_tokens: gemini_output_tokens(usage),
-                    cache_read_tokens: usage.get("cachedContentTokenCount").and_then(Value::as_u64),
-                    cache_write_tokens: None,
-                });
+        let usage = raw.get("usageMetadata").map(decode_usage);
         let finish_reason = raw
             .pointer("/candidates/0/finishReason")
             .and_then(Value::as_str)
@@ -504,51 +502,124 @@ impl ProviderAdapter for GeminiAdapter {
 /// The Gemini Generative Language `candidates[].finishReason` mapping shared by
 /// the API-key, Code Assist and Antigravity stream parsers. Only an actual
 /// upstream finish reason may conclude a turn; EOF and transport sentinels do
-/// not. Unknown or future reasons are preserved as `Other` instead of being
-/// reported as a normal `Stop` completion.
+/// not. Unknown or future reasons are reported without the raw provider value.
 pub(crate) fn gemini_finish_reason(reason: &str) -> super::FinishReason {
     match reason {
         "STOP" => super::FinishReason::Stop,
         "MAX_TOKENS" => super::FinishReason::Length,
         "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT" => super::FinishReason::ContentFilter,
-        other => super::FinishReason::Other(other.to_owned()),
+        _ => super::FinishReason::Unknown,
     }
 }
 
-/// Gemini reports thinking tokens beside `candidatesTokenCount`, which leaves them
-/// out, so billed output is the sum. A missing candidate count stays unknown.
-pub(crate) fn gemini_output_tokens(usage: &Value) -> Option<u64> {
-    let candidates = usage.get("candidatesTokenCount").and_then(Value::as_u64)?;
-    let thoughts = usage
-        .get("thoughtsTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Some(candidates.saturating_add(thoughts))
+fn decode_part<'a>(
+    part: &'a Value,
+    id_prefix: &str,
+) -> (Option<(&'a str, bool)>, Option<ToolCall>) {
+    let text = part.get("text").and_then(Value::as_str).map(|text| {
+        let thought = part.get("thought").and_then(Value::as_bool) == Some(true);
+        (text, thought)
+    });
+    let call = part.get("functionCall").and_then(|call| {
+        Some(ToolCall {
+            name: call.get("name")?.as_str()?.to_owned(),
+            id: call
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{id_prefix}-{:032x}", rand::random::<u128>())),
+            arguments: call.get("args").cloned().unwrap_or_else(|| json!({})),
+        })
+    });
+    (text, call)
 }
 
-fn append_catalog_page(entries: &mut Vec<Value>, raw: Value) -> anyhow::Result<Option<String>> {
-    let page = raw
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("Google model catalog has no models array"))?;
-    entries.extend(page.iter().cloned());
-    anyhow::ensure!(
-        entries.len() <= 4096 && serde_json::to_vec(&entries)?.len() <= 4 * 1024 * 1024,
-        "Google model catalog exceeds the supported bound"
-    );
-    let mut ids = std::collections::BTreeSet::new();
-    anyhow::ensure!(
-        entries
-            .iter()
-            .filter_map(|entry| entry["name"].as_str())
-            .all(|id| ids.insert(id)),
-        "Google model catalog contains duplicate model IDs"
-    );
-    Ok(raw
-        .get("nextPageToken")
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned))
+fn decode_usage(usage: &Value) -> ChatUsage {
+    use crate::providers::protocols::{bounded_tokens, token_count};
+
+    let output_tokens = (|| {
+        let candidates = token_count(usage.get("candidatesTokenCount"))?;
+        let thoughts = match usage.get("thoughtsTokenCount") {
+            None | Some(Value::Null) => 0,
+            value => token_count(value)?,
+        };
+        bounded_tokens(candidates + thoughts)
+    })();
+    ChatUsage {
+        input_tokens: token_count(usage.get("promptTokenCount")),
+        output_tokens,
+        cache_read_tokens: token_count(usage.get("cachedContentTokenCount")),
+        cache_write_tokens: None,
+    }
+}
+
+fn google_model_id(entry: &Value) -> Option<&str> {
+    let id = entry
+        .get("name")?
+        .as_str()?
+        .trim()
+        .strip_prefix("models/")?
+        .trim();
+    (!id.is_empty()).then_some(id)
+}
+
+#[derive(Default)]
+struct CatalogPages {
+    entries: Vec<Value>,
+    bytes: usize,
+    ids: BTreeSet<String>,
+    tokens: BTreeSet<String>,
+}
+
+impl CatalogPages {
+    fn append(
+        &mut self,
+        mut raw: Value,
+        field: &str,
+        model_id: fn(&Value) -> Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let object = raw
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("Google model catalog page is not an object"))?;
+        let continuation = !self.tokens.is_empty();
+        let next = match object.remove("nextPageToken") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(token)) if token.is_empty() => None,
+            Some(Value::String(token)) if token.len() <= 4096 => {
+                anyhow::ensure!(
+                    self.tokens.len() < 99 && self.tokens.insert(token.clone()),
+                    "Google model catalog repeated a page token or exceeded the page limit"
+                );
+                Some(token)
+            }
+            _ => anyhow::bail!("Google model catalog has an invalid page token"),
+        };
+        let page = match object.remove(field) {
+            Some(Value::Array(page)) => page,
+            None if continuation => Vec::new(),
+            _ => anyhow::bail!("Google model catalog has no {field} array"),
+        };
+        anyhow::ensure!(
+            self.entries.len() + page.len() <= 4096,
+            "Google model catalog exceeds the supported bound"
+        );
+        // One byte per entry accounts for both separators and the opening bracket.
+        for entry in page {
+            self.bytes += serde_json::to_vec(&entry)?.len() + 1;
+            anyhow::ensure!(
+                self.bytes + 1 <= 4 * 1024 * 1024,
+                "Google model catalog exceeds the supported bound"
+            );
+            if let Some(id) = model_id(&entry) {
+                anyhow::ensure!(
+                    self.ids.insert(id.to_owned()),
+                    "Google model catalog contains duplicate model IDs"
+                );
+            }
+            self.entries.push(entry);
+        }
+        Ok(next)
+    }
 }
 
 #[cfg(test)]
@@ -558,21 +629,47 @@ mod tests {
 
     #[test]
     fn catalog_pages_retain_later_models_and_reject_duplicates() {
-        let mut entries = Vec::new();
-        let next = append_catalog_page(&mut entries, json!({"models":[{"name":"models/embedding","supportedGenerationMethods":["embedContent"]}], "nextPageToken":"second page"})).unwrap();
+        let mut pages = CatalogPages::default();
+        let next = pages
+            .append(
+                json!({"models":[{"name":"models/embedding","supportedGenerationMethods":["embedContent"]}], "nextPageToken":"second page"}),
+                "models",
+                google_model_id,
+            )
+            .unwrap();
         assert_eq!(next.as_deref(), Some("second page"));
         let mut url = url::Url::parse("https://example.com/models").unwrap();
         url.query_pairs_mut()
             .append_pair("pageToken", next.as_ref().unwrap());
         assert_eq!(url.query_pairs().next().unwrap().1, "second page");
-        assert!(append_catalog_page(&mut entries, json!({"models":[{"name":"models/later-chat","supportedGenerationMethods":["generateContent"]}]})).unwrap().is_none());
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[1]["name"], "models/later-chat");
-        assert!(append_catalog_page(
-            &mut entries,
-            json!({"models":[{"name":"models/later-chat"}]})
-        )
-        .is_err());
+        assert_eq!(
+            pages
+                .append(
+                    json!({"nextPageToken":"third page"}),
+                    "models",
+                    google_model_id,
+                )
+                .unwrap()
+                .as_deref(),
+            Some("third page")
+        );
+        assert!(pages
+            .append(
+                json!({"models":[{"name":"models/later-chat","supportedGenerationMethods":["generateContent"]}], "nextPageToken": null}),
+                "models",
+                google_model_id,
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(pages.entries.len(), 2);
+        assert_eq!(pages.entries[1]["name"], "models/later-chat");
+        assert!(pages
+            .append(
+                json!({"models":[{"name":"models/ later-chat "}]}),
+                "models",
+                google_model_id,
+            )
+            .is_err());
     }
 
     use crate::providers::protocols::MAX_STREAM_LINE_BYTES;
@@ -751,7 +848,7 @@ mod tests {
             "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"{tool_name}\",\"args\":{{\"q\":\"rust\"}}}}}}]}}"
         );
         assert!(parser.push(&first).unwrap().is_empty());
-        let events = parser.push(",\"finishReason\":\"STOP\"}] }\n").unwrap();
+        let events = parser.push(",\"finishReason\":\"STOP\"}] }\n\n").unwrap();
         assert!(matches!(
             &events[0],
             ChatStreamEvent::ToolCall { call }
@@ -773,11 +870,11 @@ mod tests {
         assert_eq!(gemini_finish_reason("SAFETY"), FinishReason::ContentFilter);
         assert_eq!(
             gemini_finish_reason("RECITATION"),
-            FinishReason::Other("RECITATION".into())
+            FinishReason::Unknown
         );
         assert_eq!(
             gemini_finish_reason("MALFORMED_FUNCTION_CALL"),
-            FinishReason::Other("MALFORMED_FUNCTION_CALL".into())
+            FinishReason::Unknown
         );
     }
 
@@ -808,7 +905,7 @@ mod tests {
     fn truncated_text_without_a_finish_reason_is_not_completion() {
         let mut parser = parser();
         let events = parser
-            .push("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}\n")
+            .push("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}\n\n")
             .unwrap();
         assert_eq!(
             events,
@@ -827,7 +924,7 @@ mod tests {
     fn truncated_function_call_without_a_finish_reason_does_not_complete() {
         let mut parser = parser();
         let events = parser
-            .push("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"write_file\",\"args\":{\"path\":\"proof\"}}}]}}]}\n")
+            .push("data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"write_file\",\"args\":{\"path\":\"proof\"}}}]}}]}\n\n")
             .unwrap();
         assert!(
             matches!(&events[0], ChatStreamEvent::ToolCall { call } if call.name == "write_file"),
@@ -844,29 +941,19 @@ mod tests {
     }
 
     #[test]
-    fn flushes_a_complete_last_line_with_an_explicit_finish_reason() {
+    fn finish_reason_requires_a_complete_sse_event() {
         let mut parser = parser();
         let pending = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}]}";
         assert!(parser.push(pending).unwrap().is_empty());
-        let events = parser.finish().unwrap();
-        assert_eq!(
-            events,
-            vec![
-                ChatStreamEvent::Delta {
-                    text: "answer".into()
-                },
-                ChatStreamEvent::Finish {
-                    reason: FinishReason::Stop
-                },
-                ChatStreamEvent::Done
-            ]
-        );
+        assert!(parser.push("\n").unwrap().is_empty());
+        assert!(parser.finish().unwrap().is_empty());
     }
 
     #[test]
     fn done_sentinel_alone_does_not_claim_a_finished_turn() {
         let mut parser = parser();
-        assert!(parser.push("data: [DONE]\n").unwrap().is_empty());
+        assert!(parser.push("data: [DONE]\n\n").unwrap().is_empty());
+        assert!(!parser.is_complete());
         assert!(
             parser.finish().unwrap().is_empty(),
             "the [DONE] transport sentinel is not a semantic finish reason"
@@ -905,7 +992,7 @@ mod tests {
             metadata: Value::Null,
         };
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: None,
             realtime_call: None,
             realtime_text_only: false,

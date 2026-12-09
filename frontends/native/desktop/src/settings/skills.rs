@@ -4,15 +4,19 @@
 //! use the project chosen above the list. The calls and the labels are the ones the web uses.
 
 use super::layout::{
-    card, empty, input_box, labelled, note, on_off, outline_button, run, section, segment,
+    add_row, card, chevron, empty, input_box, note, outline_button, row, row_icon, row_text, run,
+    section_title, switch,
 };
 use crate::composer::input::TextInput;
+use crate::icons;
 use crate::session::Session;
 use crate::theme::{px, Theme};
-use gpui::{div, prelude::*, ClickEvent, Context, Div, Entity, Render, Window};
+use gpui::{div, prelude::*, ClickEvent, Context, Div, Entity, Render, Task, Window};
 use kanto_client::connection::ClientError;
+use kanto_client::conversations::ConversationConnection;
 use kanto_client::projects::ProjectConnection;
-use kanto_client::skills::SkillsConnection;
+use kanto_client::skills::{list_skill_views, SkillsConnection};
+use kanto_contracts::conversations::sessions::StoredProject;
 use kanto_contracts::projects::ProjectDirectory;
 use kanto_contracts::skills::{
     InstallSkill, SetSkillEnabled, SkillCopy, SkillListingScope, SkillPreview, SkillScope,
@@ -20,6 +24,16 @@ use kanto_contracts::skills::{
 };
 use kanto_frontend_shared::presentation::skills::skill_scope_label;
 use std::future::Future;
+
+/// The saved project a folder belongs to, if it has one.
+fn saved_record<'a>(
+    records: &'a [StoredProject],
+    project: &ProjectDirectory,
+) -> Option<&'a StoredProject> {
+    records
+        .iter()
+        .find(|record| Some(record.id) == project.record_id)
+}
 
 /// How much of a skill's instructions the preview shows.
 const PREVIEW_CHARS: usize = 240;
@@ -29,13 +43,25 @@ pub struct SkillsPage {
     session: Session,
     /// The projects the project actions can use.
     projects: Vec<ProjectDirectory>,
-    /// The project the list and the project actions use.
+    /// The project the project actions use: the open skill's, or the one the pills show.
     chosen: usize,
-    skills: Vec<SkillView>,
+    /// Your own skills, as the personal listing reads them.
+    personal: Vec<SkillView>,
+    /// Each project's listing, in the order of `projects`.
+    project_skills: Vec<Vec<SkillView>>,
+    /// The project pill picked; None shows every project.
+    filter: Option<usize>,
+    /// The skill whose page is open: its group (None for yours) and name.
+    open: Option<(Option<usize>, String)>,
+    /// The Add skill dialog is open.
+    adding: bool,
     source: Entity<TextInput>,
     /// The source the open preview came from.
     preview_source: String,
     previews: Vec<SkillPreview>,
+    preview_busy: bool,
+    installing: Option<(usize, SkillScope)>,
+    reload_task: Option<Task<()>>,
     /// A removal waits for a second click on the same copy.
     confirming: Option<(String, SkillScope)>,
     loaded: bool,
@@ -57,15 +83,23 @@ impl SkillsPage {
                 false,
                 false,
             )
+            .faint_placeholder()
         });
         Self {
             session,
             projects: Vec::new(),
             chosen: 0,
-            skills: Vec::new(),
+            personal: Vec::new(),
+            project_skills: Vec::new(),
+            filter: None,
+            open: None,
+            adding: false,
             source,
             preview_source: String::new(),
             previews: Vec::new(),
+            preview_busy: false,
+            installing: None,
+            reload_task: None,
             confirming: None,
             loaded: false,
             failed: false,
@@ -89,59 +123,105 @@ impl SkillsPage {
         }
     }
 
-    /// Reads the projects, then the skills of the chosen one.
+    /// Reads the projects, your own skills, then each project's.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let connection = self.session.connection.clone();
-        let chosen = self.chosen;
-        run(
-            cx,
-            async move {
-                let projects = connection
-                    .projects()
-                    .await
-                    .map_err(|error| error.to_string())?;
-                let chosen = chosen.min(projects.len().saturating_sub(1));
-                let scope = projects
-                    .get(chosen)
-                    .map_or(SkillListingScope::Personal, |project| {
-                        SkillListingScope::Project(project.id.clone())
-                    });
-                let skills = connection
-                    .list_skills(scope.first_page())
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .into_skill_views();
-                Ok::<(Vec<ProjectDirectory>, usize, Vec<SkillView>), String>((
-                    projects, chosen, skills,
-                ))
-            },
-            |page, result, cx| {
+        let project_id = self.project_id();
+        let pending = crate::net::spawn(cx, async move {
+            let mut projects = connection.projects().await?;
+            // The mock names a project by its saved title and lists them as the Projects page
+            // does: yours first, then the ones bots made, each oldest first. Without the saved
+            // projects a folder keeps its own label.
+            let records = connection.list_projects().await.unwrap_or_default();
+            let titles: Vec<Option<String>> = projects
+                .iter()
+                .map(|project| saved_record(&records, project).map(|record| record.title.clone()))
+                .collect();
+            for (project, title) in projects.iter_mut().zip(titles) {
+                if let Some(title) = title {
+                    project.label = title;
+                }
+            }
+            projects.sort_by_key(|project| {
+                let saved = saved_record(&records, project);
+                (
+                    saved.is_none_or(|record| record.made_by.is_some()),
+                    saved.map_or(i64::MAX, |record| record.id),
+                )
+            });
+            let chosen = project_id
+                .and_then(|id| projects.iter().position(|project| project.id == id))
+                .unwrap_or(0);
+            let personal = list_skill_views(&connection, SkillListingScope::Personal).await?;
+            let mut project_skills = Vec::with_capacity(projects.len());
+            for project in &projects {
+                project_skills.push(
+                    list_skill_views(&connection, SkillListingScope::Project(project.id.clone()))
+                        .await?,
+                );
+            }
+            Ok::<_, ClientError>((projects, chosen, personal, project_skills))
+        });
+        self.reload_task = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |page, cx| {
                 match result {
-                    Ok((projects, chosen, skills)) => {
+                    Ok((projects, chosen, personal, project_skills)) => {
+                        if page.filter.is_some_and(|index| index >= projects.len()) {
+                            page.filter = None;
+                        }
                         page.projects = projects;
                         page.chosen = chosen;
-                        page.skills = skills;
+                        page.personal = personal;
+                        page.project_skills = project_skills;
                         page.loaded = true;
                         page.failed = false;
                     }
                     Err(_) => page.failed = true,
                 }
                 cx.notify();
-            },
-        );
+            });
+        }));
     }
 
-    fn choose_project(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index != self.chosen {
-            self.chosen = index;
+    pub fn dismiss_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.open.take().is_some() || std::mem::take(&mut self.adding) {
             self.confirming = None;
-            self.reload(cx);
+            cx.notify();
+            true
+        } else {
+            false
         }
     }
 
-    /// Runs one change, then reloads the list. A failure keeps the list and says what failed.
-    fn perform<F>(&mut self, cx: &mut Context<Self>, action: &'static str, work: F)
-    where
+    /// The skill whose page is open, from its group's listing.
+    fn open_skill(&self) -> Option<&SkillView> {
+        let (group, name) = self.open.as_ref()?;
+        let list = match group {
+            None => &self.personal,
+            Some(index) => self.project_skills.get(*index)?,
+        };
+        list.iter().find(|skill| &skill.name == name)
+    }
+
+    /// Picks a project pill, or All. Project actions then use that project.
+    fn choose_project(&mut self, filter: Option<usize>, cx: &mut Context<Self>) {
+        self.filter = filter;
+        if let Some(index) = filter {
+            self.chosen = index;
+        }
+        self.confirming = None;
+        cx.notify();
+    }
+
+    /// Runs a change and reloads the list if it may have changed.
+    fn perform<F>(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: &'static str,
+        refresh_on_failure: bool,
+        work: F,
+    ) where
         F: Future<Output = Result<(), ClientError>> + Send + 'static,
     {
         self.message = None;
@@ -152,7 +232,15 @@ impl SkillsPage {
             move |page, result, cx| {
                 match result {
                     Ok(()) => page.reload(cx),
-                    Err(error) => page.message = Some(format!("Couldn't {action}: {error}")),
+                    Err(error) => {
+                        let mut message = format!("Couldn't {action}: {error}");
+                        if refresh_on_failure {
+                            message.push_str(" The copy may already exist.");
+                            page.loaded = false;
+                            page.reload(cx);
+                        }
+                        crate::toast::show(message, cx);
+                    }
                 }
                 cx.notify();
             },
@@ -166,7 +254,7 @@ impl SkillsPage {
 
     fn set_enabled(&mut self, name: String, enabled: bool, cx: &mut Context<Self>) {
         let connection = self.session.connection.clone();
-        self.perform(cx, "change the skill", async move {
+        self.perform(cx, "change the skill", false, async move {
             connection
                 .set_skill_enabled(SetSkillEnabled { name, enabled })
                 .await
@@ -178,7 +266,7 @@ impl SkillsPage {
             return self.no_project(cx);
         };
         let connection = self.session.connection.clone();
-        self.perform(cx, "update the skill", async move {
+        self.perform(cx, "update the skill", false, async move {
             connection
                 .update_skill(SkillTarget {
                     name,
@@ -201,7 +289,7 @@ impl SkillsPage {
             return self.no_project(cx);
         };
         let connection = self.session.connection.clone();
-        self.perform(cx, "remove the skill", async move {
+        self.perform(cx, "remove the skill", false, async move {
             connection
                 .remove_skill(SkillTarget {
                     name,
@@ -234,7 +322,12 @@ impl SkillsPage {
             None
         };
         let connection = self.session.connection.clone();
-        self.perform(cx, "copy the skill", async move {
+        let action = if remove_original {
+            "move the skill"
+        } else {
+            "copy the skill"
+        };
+        self.perform(cx, action, remove_original, async move {
             connection
                 .transfer_skill(TransferSkill {
                     name,
@@ -249,6 +342,9 @@ impl SkillsPage {
 
     /// Reads what a git URL or folder holds, before anything is installed.
     fn preview(&mut self, cx: &mut Context<Self>) {
+        if self.preview_busy || self.installing.is_some() {
+            return;
+        }
         let source = self.source.read(cx).text().trim().to_owned();
         if source.is_empty() {
             self.message = Some("Enter a git URL or a folder on this computer.".to_owned());
@@ -260,6 +356,8 @@ impl SkillsPage {
         let request = SkillSource {
             source: source.clone(),
         };
+        self.preview_busy = true;
+        cx.notify();
         run(
             cx,
             async move {
@@ -269,6 +367,7 @@ impl SkillsPage {
                     .map_err(|error| error.to_string())
             },
             move |page, result, cx| {
+                page.preview_busy = false;
                 match result {
                     Ok(previews) if previews.is_empty() => {
                         page.previews.clear();
@@ -280,7 +379,7 @@ impl SkillsPage {
                     }
                     Err(error) => {
                         page.previews.clear();
-                        page.message = Some(format!("Couldn't preview the source: {error}"));
+                        crate::toast::show(format!("Couldn't preview the source: {error}"), cx);
                     }
                 }
                 cx.notify();
@@ -290,33 +389,63 @@ impl SkillsPage {
 
     /// Installs one previewed skill into a place.
     fn install(&mut self, index: usize, scope: SkillScope, cx: &mut Context<Self>) {
-        let Some(preview) = self.previews.get(index).cloned() else {
+        if self.preview_busy || self.installing.is_some() {
+            return;
+        }
+        let Some(preview) = self.previews.get(index) else {
             return;
         };
         let Some(project_directory_id) = self.project_for(scope) else {
             return self.no_project(cx);
         };
-        let source = self.preview_source.clone();
-        self.previews.clear();
-        self.preview_source.clear();
+        let request = InstallSkill {
+            source: self.preview_source.clone(),
+            name: preview.name.clone(),
+            git_commit: preview.git_commit.clone(),
+            scope,
+            project_directory_id,
+        };
+        self.installing = Some((index, scope));
+        self.message = None;
+        self.confirming = None;
+        cx.notify();
         let connection = self.session.connection.clone();
-        self.perform(cx, "install the skill", async move {
-            connection
-                .install_skill(InstallSkill {
-                    source,
-                    name: preview.name,
-                    scope,
-                    project_directory_id,
-                })
-                .await
-        });
+        run(
+            cx,
+            async move {
+                connection
+                    .install_skill(request)
+                    .await
+                    .map_err(|error| error.to_string())
+            },
+            move |page, result, cx| {
+                page.installing = None;
+                match result {
+                    Ok(()) => {
+                        page.previews.remove(index);
+                        if page.previews.is_empty() {
+                            page.preview_source.clear();
+                        }
+                        page.reload(cx);
+                    }
+                    Err(error) => {
+                        crate::toast::show(format!("Couldn't install the skill: {error}"), cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 }
 
 impl Render for SkillsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let page = div().flex().flex_col();
+        // The mock's 32px page gap and 20px section heads.
+        let mut page = div().flex().flex_col().gap(px(32.));
+        if let Some(message) = &self.message {
+            page = page.child(note(message.clone(), theme));
+        }
         if self.failed {
             let retry = cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx));
             return page
@@ -324,78 +453,252 @@ impl Render for SkillsPage {
                 .child(outline_button("skills-retry", "Try again", theme).on_click(retry));
         }
         if !self.loaded {
-            return page.child(note("Loading…", theme));
+            return page.child(crate::motion::loading("Loading", theme));
         }
-        let mut page = page.child(note("A skill is a folder of instructions for one kind of job. Skills in .claude/skills and .agents/skills work in Claude Code and other tools too.", theme).mb(px(16.)));
         if !self.projects.is_empty() {
-            page = page.child(self.project_section(cx, theme));
-        } else {
-            page = page.child(note("No project is open, so only your own skills are shown. Open a project to see and install its skills.", theme));
+            page = page.child(self.project_pills(cx, theme));
         }
-        if let Some(message) = &self.message {
-            page = page.child(note(message.clone(), theme));
+        page = page.child(self.group(None, cx, theme));
+        // Every project shows when it has skills; a picked one shows even when it has none.
+        for index in 0..self.projects.len() {
+            let has_skills = self.project_skills.get(index).is_some_and(|skills| {
+                skills.iter().any(|skill| {
+                    skill
+                        .copies
+                        .iter()
+                        .any(|copy| copy.scope == SkillScope::Project)
+                })
+            });
+            let shown = match self.filter {
+                None => has_skills,
+                Some(filter) => filter == index,
+            };
+            if shown {
+                page = page.child(self.group(Some(index), cx, theme));
+            }
         }
-        page.child(self.installed_section(cx, theme))
-            .child(self.install_section(cx, theme))
+        if let Some(skill) = self.open_skill().cloned() {
+            let body = self.skill_page(&skill, cx, theme);
+            page = page.child(super::modal::render(
+                &skill.name,
+                body,
+                div(),
+                theme,
+                window,
+                cx,
+                |this, cx| {
+                    this.open = None;
+                    this.confirming = None;
+                    cx.notify();
+                },
+            ));
+        } else if self.adding {
+            let body = self.install_section(cx, theme);
+            page = page.child(super::modal::render(
+                "Add skill",
+                body,
+                div(),
+                theme,
+                window,
+                cx,
+                |this, cx| {
+                    this.adding = false;
+                    cx.notify();
+                },
+            ));
+        }
+        page
     }
 }
 
 impl SkillsPage {
-    fn project_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
-        let mut choices = div().flex().flex_row().gap(px(6.));
-        for (index, project) in self.projects.iter().enumerate() {
-            let choose =
-                cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_project(index, cx));
-            choices = choices.child(
-                segment(
-                    ("skills-project", index),
-                    &project.label,
-                    index == self.chosen,
-                    theme,
-                )
-                .on_click(choose),
+    /// All, then one pill per project.
+    fn project_pills(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
+        let mut pills = div().flex().flex_row().flex_wrap().gap(px(6.));
+        let choices = std::iter::once((None, "All".to_owned())).chain(
+            self.projects
+                .iter()
+                .enumerate()
+                .map(|(index, project)| (Some(index), project.label.clone())),
+        );
+        for (position, (filter, label)) in choices.enumerate() {
+            let on = self.filter == filter;
+            pills = pills.child(
+                div()
+                    .id(("skills-project", position))
+                    // The mock's filter chip: the picked one filled and ringed.
+                    .h(px(28.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(on, |pill| {
+                        pill.bg(theme.selected)
+                            .border_color(theme.line_strong)
+                            .text_color(theme.text)
+                    })
+                    .when(!on, |pill| {
+                        pill.bg(theme.raised)
+                            .border_color(gpui::transparent_black())
+                            .text_color(theme.secondary)
+                            .hover(move |pill| pill.bg(theme.hover).text_color(theme.text))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.choose_project(filter, cx)
+                    }))
+                    .child(label),
             );
         }
-        div()
+        pills
+    }
+
+    /// One group: yours (with Add skill) or a project's, its count beside the name.
+    fn group(&self, group: Option<usize>, cx: &mut Context<Self>, theme: Theme) -> Div {
+        let (icon, title, skills): (&'static str, String, Vec<&SkillView>) = match group {
+            None => (
+                icons::KIT_USER,
+                "Yours".to_owned(),
+                self.personal
+                    .iter()
+                    .filter(|skill| {
+                        skill
+                            .copies
+                            .iter()
+                            .any(|copy| copy.scope == SkillScope::Personal)
+                    })
+                    .collect(),
+            ),
+            Some(index) => (
+                icons::KIT_FOLDER,
+                self.projects
+                    .get(index)
+                    .map_or_else(String::new, |project| project.label.clone()),
+                self.project_skills
+                    .get(index)
+                    .into_iter()
+                    .flatten()
+                    .filter(|skill| {
+                        skill
+                            .copies
+                            .iter()
+                            .any(|copy| copy.scope == SkillScope::Project)
+                    })
+                    .collect(),
+            ),
+        };
+        let head = div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(note("Project:", theme))
-            .child(choices)
+            .min_h(px(20.))
+            .mb(px(8.))
+            .child(icons::icon(icon, px(15.), theme.secondary))
+            .child(section_title(title, theme))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(skills.len().to_string()),
+            );
+        let mut list = card(theme);
+        let count = skills.len();
+        if count == 0 && group.is_some() {
+            list = list.child(empty("No skills yet", theme).pl(px(40.)));
+        }
+        for (index, skill) in skills.into_iter().enumerate() {
+            let last = group.is_some() && index + 1 == count;
+            list = list.child(self.skill_row(group, index, skill, last, cx, theme));
+        }
+        if group.is_none() {
+            list = list.child(
+                add_row("skills-add", "Add skill", theme).on_click(cx.listener(
+                    |this, _: &ClickEvent, _, cx| {
+                        this.adding = true;
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        div().flex().flex_col().child(head).child(list)
     }
 
-    fn installed_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
-        let mut list = div().flex().flex_col();
-        if self.skills.is_empty() {
-            list = list.child(card(theme).child(empty("No skills are installed yet.", theme)));
-        }
-        for (index, skill) in self.skills.iter().enumerate() {
-            list = list.child(self.skill_row(index, skill, cx, theme));
-        }
-        section("Installed", list)
-    }
-
+    /// A skill: its book icon, name and description, its switch and the chevron to its page.
     fn skill_row(
         &self,
+        group: Option<usize>,
         index: usize,
         skill: &SkillView,
+        last: bool,
         cx: &mut Context<Self>,
         theme: Theme,
-    ) -> Div {
+    ) -> impl IntoElement {
+        let id = group.map_or(0, |group| group + 1) * 10_000 + index;
         let name = skill.name.clone();
-        let on = {
+        let enabled = skill.enabled;
+        // A project copy wins over yours, as the mock says beside it.
+        let replaces = group.is_some()
+            && self.personal.iter().any(|mine| {
+                mine.name == skill.name
+                    && mine
+                        .copies
+                        .iter()
+                        .any(|copy| copy.scope == SkillScope::Personal)
+            });
+        let toggle = {
             let name = name.clone();
-            cx.listener(move |this, _: &ClickEvent, _, cx| this.set_enabled(name.clone(), true, cx))
+            switch(("skill-enabled", id), enabled, theme).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.set_enabled(name.clone(), !enabled, cx);
+                },
+            ))
         };
-        let off = {
-            let name = name.clone();
-            cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.set_enabled(name.clone(), false, cx)
+        row(theme, last)
+            .id(("skill-row", id))
+            .cursor_pointer()
+            .hover(move |row| row.bg(theme.hover))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(project) = group {
+                    this.chosen = project;
+                }
+                this.confirming = None;
+                this.open = Some((group, name.clone()));
+                cx.notify();
+            }))
+            .child(row_icon(icons::KIT_BOOK, theme))
+            .child(row_text(
+                skill.name.clone(),
+                skill.description.clone(),
+                theme,
+            ))
+            .when(replaces, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .text_color(theme.muted)
+                        .child("Replaces your personal skill"),
+                )
             })
-        };
-        let mut copies = div().flex().flex_col().gap(px(8.));
+            .child(toggle)
+            .child(chevron(theme))
+    }
+
+    /// A skill's page: where it lives and what can be done with each copy.
+    fn skill_page(&self, skill: &SkillView, cx: &mut Context<Self>, theme: Theme) -> Div {
+        let name = skill.name.clone();
+        let project = self.projects.get(self.chosen).map_or_else(
+            || "this project".to_owned(),
+            |project| project.label.clone(),
+        );
+        let mut copies = div().flex().flex_col().gap(px(10.));
         for copy in &skill.copies {
-            copies = copies.child(self.copy_row(index, &name, copy, cx, theme));
+            copies = copies.child(self.copy_row(0, &name, copy, cx, theme));
         }
         // A copy can be made in the place the skill is missing from.
         if let Some(from) = skill.copies.first().map(|copy| copy.scope) {
@@ -404,14 +707,11 @@ impl SkillsPage {
                 if present || (to == SkillScope::Project && self.projects.is_empty()) {
                     continue;
                 }
-                let label: &'static str = match to {
-                    SkillScope::Personal => "Copy to Global",
-                    SkillScope::Project => "Copy to this project",
+                let place = match to {
+                    SkillScope::Personal => "yours".to_owned(),
+                    SkillScope::Project => project.clone(),
                 };
                 let copy_name = name.clone();
-                let copy = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.copy_to(copy_name.clone(), from, to, cx)
-                });
                 let move_name = name.clone();
                 copies = copies.child(
                     div()
@@ -419,16 +719,20 @@ impl SkillsPage {
                         .gap(px(8.))
                         .child(
                             outline_button(
-                                ("skill-copy", index * 2 + scope_index(to)),
-                                label,
+                                ("skill-copy", scope_index(to)),
+                                &format!("Copy to {place}"),
                                 theme,
                             )
-                            .on_click(copy),
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| {
+                                    this.copy_to(copy_name.clone(), from, to, cx)
+                                },
+                            )),
                         )
                         .child(
                             outline_button(
-                                ("skill-move", index * 2 + scope_index(to)),
-                                &label.replace("Copy", "Move"),
+                                ("skill-move", scope_index(to)),
+                                &format!("Move to {place}"),
                                 theme,
                             )
                             .on_click(cx.listener(
@@ -443,22 +747,10 @@ impl SkillsPage {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .py(px(12.))
-            .border_b_1()
-            .border_color(theme.line)
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(theme.text)
-                    .child(skill.name.clone()),
-            )
-            .child(note(skill.description.clone(), theme))
-            .child(labelled(
-                "Enabled",
-                on_off(("skill-enabled", index), skill.enabled, theme, on, off),
-                theme,
-            ))
+            .gap(px(12.))
+            .when(!skill.description.is_empty(), |page| {
+                page.child(note(skill.description.clone(), theme))
+            })
             .child(copies)
     }
 
@@ -520,24 +812,37 @@ impl SkillsPage {
     }
 
     fn install_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
-        let preview = cx.listener(|this, _: &ClickEvent, _, cx| this.preview(cx));
+        let preview = outline_button("skills-preview", "Preview", theme);
+        let preview = if self.preview_busy || self.installing.is_some() {
+            preview.opacity(0.5)
+        } else {
+            preview.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.preview(cx)))
+        };
         let mut body = div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(card(theme).child(empty(
-                "Paste a git URL or the full path of a folder on this machine, then preview what it contains. Browsing skills.sh is not available here yet.",
+            .child(note(
+                "A git URL, or the full path of a folder on this machine.",
                 theme,
-            )))
+            ))
             .child(
-                div().flex().items_center().gap(px(8.))
-                    .child(div().flex_1().min_w_0().child(input_box(self.source.clone(), theme)))
-                    .child(outline_button("skills-preview", "Preview", theme).on_click(preview)),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(input_box(self.source.clone(), theme)),
+                    )
+                    .child(preview),
             );
         for (index, skill) in self.previews.iter().enumerate() {
             body = body.child(self.preview_card(index, skill, cx, theme));
         }
-        section("Install a skill", body)
+        body
     }
 
     /// What a previewed skill contains, with the choices to install it.
@@ -567,27 +872,37 @@ impl SkillsPage {
             card = card.child(note("This skill includes scripts.", theme));
         }
         card = card.child(note(preview_excerpt(&skill.instructions), theme));
-        let personal = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.install(index, SkillScope::Personal, cx)
-        });
-        card = card.child(
-            outline_button(("skill-install-personal", index), "Install globally", theme)
-                .on_click(personal),
-        );
+        card = card.child(self.install_button(index, SkillScope::Personal, cx, theme));
         if !self.projects.is_empty() {
-            let project = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.install(index, SkillScope::Project, cx)
-            });
-            card = card.child(
-                outline_button(
-                    ("skill-install-project", index),
-                    "Install for this project",
-                    theme,
-                )
-                .on_click(project),
-            );
+            card = card.child(self.install_button(index, SkillScope::Project, cx, theme));
         }
         card
+    }
+
+    fn install_button(
+        &self,
+        index: usize,
+        scope: SkillScope,
+        cx: &mut Context<Self>,
+        theme: Theme,
+    ) -> impl IntoElement {
+        let (id, label) = match scope {
+            SkillScope::Personal => ("skill-install-personal", "Install globally"),
+            SkillScope::Project => ("skill-install-project", "Install in the project"),
+        };
+        let label = if self.installing == Some((index, scope)) {
+            "Installing…"
+        } else {
+            label
+        };
+        let button = outline_button((id, index), label, theme);
+        if self.preview_busy || self.installing.is_some() {
+            button.opacity(0.5)
+        } else {
+            button.on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.install(index, scope, cx)),
+            )
+        }
     }
 }
 

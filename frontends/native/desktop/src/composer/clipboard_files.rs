@@ -38,81 +38,109 @@ pub(crate) fn available() -> bool {
     false
 }
 
-/// None means there is no file-list target; Some(empty) means the list was refused.
-pub(crate) async fn acquire() -> Option<Vec<PickedFile>> {
+#[derive(Debug)]
+pub(crate) enum PasteRefused {
+    InvalidList,
+    TooManyFiles,
+    TooLarge,
+    Unreadable,
+}
+
+impl PasteRefused {
+    pub(crate) fn notice(&self) -> &'static str {
+        match self {
+            Self::InvalidList => "Invalid file list.",
+            Self::TooManyFiles => "Too many files.",
+            Self::TooLarge => "Files are too large.",
+            Self::Unreadable => "Couldn't open pasted files.",
+        }
+    }
+}
+
+/// Return None when there is no readable file-list target, or a refusal if its contents
+/// cannot be attached.
+pub(crate) async fn acquire() -> Result<Option<Vec<PickedFile>>, PasteRefused> {
     #[cfg(target_os = "linux")]
     {
-        let (program, args) = command()?;
         use tokio::io::AsyncReadExt;
-        let mut child = tokio::process::Command::new(program)
+
+        let Some((program, args)) = command() else {
+            return Ok(None);
+        };
+        let Ok(mut child) = tokio::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .ok()?;
-        let mut reader = child.stdout.take()?.take(65_537);
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        else {
+            return Ok(None);
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return Ok(None);
+        };
+        let mut reader = stdout.take(65_537);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).await.ok()?;
             if bytes.len() > 65_536 {
-                return Some(Vec::new());
+                return Some(Err(PasteRefused::TooLarge));
             }
-            child.wait().await.ok()?.success().then_some(bytes)
+            child.wait().await.ok()?.success().then_some(Ok(bytes))
         })
-        .await
-        .ok()??;
-        if bytes.is_empty() {
-            return Some(vec![]);
-        }
-        let paths = parse(&bytes).unwrap_or_default();
-        return tokio::task::spawn_blocking(move || {
-            let mut remaining = 20 * 1024 * 1024;
-            paths
-                .into_iter()
-                .map(|path| {
-                    let file = PickedFile::open_clipboard(&path, remaining)?;
-                    remaining -= file.size;
-                    Ok(file)
-                })
-                .collect::<std::io::Result<Vec<_>>>()
-                .unwrap_or_default()
-        })
-        .await
-        .ok();
+        .await;
+        let Ok(Some(result)) = result else {
+            return Ok(None);
+        };
+        let bytes = result?;
+        let paths = parse(&bytes)?;
+        super::attachments::acquire_files(paths, Some(20 * 1024 * 1024))
+            .await
+            .map(Some)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::FileTooLarge {
+                    PasteRefused::TooLarge
+                } else {
+                    PasteRefused::Unreadable
+                }
+            })
     }
     #[cfg(not(target_os = "linux"))]
-    None
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
-fn parse(bytes: &[u8]) -> Option<Vec<std::path::PathBuf>> {
+fn parse(bytes: &[u8]) -> Result<Vec<std::path::PathBuf>, PasteRefused> {
     let mut paths = Vec::new();
-    for line in std::str::from_utf8(bytes).ok()?.lines().map(str::trim) {
+    let list = std::str::from_utf8(bytes).map_err(|_| PasteRefused::InvalidList)?;
+    for line in list.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let url = url::Url::parse(line).ok()?;
+        let url = url::Url::parse(line).map_err(|_| PasteRefused::InvalidList)?;
         if url.scheme() != "file"
             || url.query().is_some()
             || url.fragment().is_some()
             || url.host_str().is_some_and(|host| host != "localhost")
         {
-            return None;
+            return Err(PasteRefused::InvalidList);
         }
-        let path = url.to_file_path().ok()?;
+        let path = url.to_file_path().map_err(|_| PasteRefused::InvalidList)?;
         if !path.is_absolute() || path.file_name().is_none() {
-            return None;
+            return Err(PasteRefused::InvalidList);
         }
         if !paths.contains(&path) {
             if paths.len() >= 8 {
-                return None;
+                return Err(PasteRefused::TooManyFiles);
             }
             paths.push(path);
         }
     }
-    Some(paths)
+    if paths.is_empty() {
+        return Err(PasteRefused::InvalidList);
+    }
+    Ok(paths)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -129,7 +157,10 @@ mod tests {
             "https://example.org/a.txt",
             "file://host/tmp/a.txt",
         ] {
-            assert!(parse(source.as_bytes()).is_none());
+            assert!(matches!(
+                parse(source.as_bytes()),
+                Err(PasteRefused::InvalidList)
+            ));
         }
     }
 }

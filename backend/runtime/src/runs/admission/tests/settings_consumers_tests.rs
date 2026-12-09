@@ -130,6 +130,8 @@ async fn ordinary_chat_cannot_strip_connector_isolation_even_for_a_local_admin()
         PreparedChat {
             request,
             project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         },
         None,
     )
@@ -173,6 +175,8 @@ async fn installed_context_freezes_empty_hooks_and_tool_policy_in_the_same_accep
         PreparedChat {
             request,
             project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         },
         None,
     )
@@ -213,7 +217,7 @@ async fn admitted_run_keeps_internet_off_after_machine_setting_turns_on() {
     let settings = crate::policy::settings::ToolPolicies::new(db.clone());
     let off = settings
         .save(
-            principal,
+            &caller,
             SaveToolPolicy {
                 expected_revision: 0,
                 policy: ToolPolicy {
@@ -235,6 +239,8 @@ async fn admitted_run_keeps_internet_off_after_machine_setting_turns_on() {
         PreparedChat {
             request,
             project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         },
         None,
     )
@@ -243,7 +249,7 @@ async fn admitted_run_keeps_internet_off_after_machine_setting_turns_on() {
 
     let on = settings
         .save(
-            principal,
+            &caller,
             SaveToolPolicy {
                 expected_revision: off.revision,
                 policy: ToolPolicy::default(),
@@ -258,6 +264,12 @@ async fn admitted_run_keeps_internet_off_after_machine_setting_turns_on() {
         .unwrap();
     assert_eq!(stored.tool_policy_revision, Some(off.revision));
     assert!(!stored.internet);
+    assert_eq!(
+        crate::policy::access::require_run_effect(&stored, crate::policy::access::Effect::Network)
+            .unwrap_err()
+            .to_string(),
+        "Internet access is turned off."
+    );
 }
 
 #[tokio::test]
@@ -295,17 +307,23 @@ async fn required_hook_denial_rolls_back_chat_turn_selection_capture_and_run() {
     let mut request =
         AdmittedRunRequest::from_intent(intent(Some("fixture"), Some("fixture"), Some("fixture")));
     request.execution_principal = Some("owner".into());
-    assert!(persist_chat_admission_with_draft(
+    let error = persist_chat_admission_with_draft(
         &context,
         caller.principal(),
         PreparedChat {
             request,
-            project_record: None
+            project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         },
-        None
+        None,
     )
     .await
-    .is_err());
+    .err()
+    .expect("an unobservable required hook must refuse admission");
+    assert!(error
+        .to_string()
+        .contains("Engine cannot enforce required hook required"));
     for query in [
         "select count(*) from chats",
         "select count(*) from messages",
@@ -367,6 +385,8 @@ async fn verified_saved_policy_uses_original_root_and_preserves_unrelated_config
         PreparedChat {
             request,
             project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         },
         None,
     )
@@ -377,12 +397,19 @@ async fn verified_saved_policy_uses_original_root_and_preserves_unrelated_config
         .unwrap()
         .unwrap();
     assert_eq!(stored.prompt.as_bytes(), expected.prompt.as_bytes());
-    assert_eq!(stored.instructions, expected.instructions);
+    assert_eq!(
+        stored.instructions,
+        Some(format!(
+            "{}\n\n{}",
+            expected.instructions.as_deref().unwrap(),
+            crate::runs::coordinator::SECRET_RULE,
+        )),
+    );
     assert_eq!(stored.configuration.as_deref(), Some(&saved));
     assert!(stored
         .memory_settings
         .as_ref()
-        .is_none_or(|s| !s.settings.mode.enabled()));
+        .is_none_or(|s| !s.settings.layers.agent));
     assert_eq!(
         crate::configuration::service::load(&db, caller.principal())
             .await
@@ -408,6 +435,8 @@ async fn missing_and_other_resource_callers_are_rejected_without_any_acceptance_
         PreparedChat {
             request,
             project_record: None,
+            bot_members: None,
+            unbound_scratch: None,
         }
     };
     let missing = resources

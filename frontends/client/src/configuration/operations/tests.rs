@@ -7,7 +7,14 @@ fn submitted() -> SubmitConfigurationOperation {
         revision: 7,
         machine_name: Some("Original".into()),
         preferences: kanto_contracts::configuration::AppPreferences {
-            custom_instructions: " 日本 👩‍💻 e\u{301}\r\n\r▎\n".into(),
+            prompts: {
+                let mut prompts = kanto_contracts::prompts::PromptSettings::default();
+                prompts.set_personal_text(
+                    kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                    " 日本 👩‍💻 e\u{301}\r\n\r▎\n".into(),
+                );
+                prompts
+            },
             chat_budget: None,
             ..Default::default()
         },
@@ -89,11 +96,11 @@ async fn wrong_reference_receipt_mutated_text_unknown_fields_and_missing_route_n
             if let ConfigurationOperationStatus::Accepted(receipt) = &mut status {
                 match mode {
                     "nonce" => receipt.reference.nonce = "c".repeat(64),
-                    "text" => receipt
-                        .configuration
-                        .preferences
-                        .custom_instructions
-                        .push('\n'),
+                    "text" => receipt.configuration.set_primary_agent_prompt_text({
+                        let mut text = receipt.configuration.primary_agent_prompt_text().to_owned();
+                        text.push('\n');
+                        text
+                    }),
                     _ => {}
                 }
             }
@@ -137,11 +144,11 @@ async fn different_intent_under_same_fingerprint_fails_before_transport_and_not_
         Box::pin(async move { Ok(InProcessBody::from_bytes(body)) })
     });
     let mut changed = original.clone();
-    changed
-        .configuration
-        .preferences
-        .custom_instructions
-        .push('\r');
+    changed.configuration.set_primary_agent_prompt_text({
+        let mut text = changed.configuration.primary_agent_prompt_text().to_owned();
+        text.push('\r');
+        text
+    });
     assert!(matches!(
         endpoint.submit_configuration_operation(changed).await,
         Err(ClientError::InvalidRequest)

@@ -1,7 +1,7 @@
 //! Thin ingress for the runtime-owned transfer assembler.
 use super::*;
 
-#[post("/api/attachments/start", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/attachments/start", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn start_upload(request: UploadStart) -> Result<UploadProgress, ServerFnError> {
     #[cfg(feature = "server")]
     {
@@ -9,19 +9,14 @@ pub async fn start_upload(request: UploadStart) -> Result<UploadProgress, Server
         resources
             .store
             .attachment_uploads
-            .start(
-                &resources.store.database,
-                &resources.data_dir,
-                &principal,
-                request,
-            )
+            .start(&resources, &caller, request)
             .await
             .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
-#[post("/api/attachments/append", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/attachments/append", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn append_upload(
     project_directory_id: String,
     id: String,
@@ -35,8 +30,8 @@ pub async fn append_upload(
             .store
             .attachment_uploads
             .append(
-                &resources.store.database,
-                &principal,
+                &resources,
+                &caller,
                 &project_directory_id,
                 &id,
                 offset,
@@ -48,7 +43,7 @@ pub async fn append_upload(
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
-#[post("/api/attachments/finish", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/attachments/finish", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn finish_upload(
     project_directory_id: String,
     id: String,
@@ -59,21 +54,23 @@ pub async fn finish_upload(
         resources
             .store
             .attachment_uploads
-            .finish(
-                &resources.store.database,
-                &resources.data_dir,
-                &resources.handles.blobs,
-                &principal,
-                &project_directory_id,
-                &id,
-            )
+            .finish(&resources, &caller, &project_directory_id, &id)
             .await
-            .map_err(public_error)
+            .map_err(|error| {
+                if error.is::<kanto_runtime::attachments::uploads::FinishRetry>() {
+                    return ServerFnError::ServerError {
+                        code: 507,
+                        message: "Couldn't save the file yet.".into(),
+                        details: None,
+                    };
+                }
+                public_error(error)
+            })
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated client transport")
 }
-#[post("/api/attachments/cancel", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/attachments/cancel", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn cancel_upload(project_directory_id: String, id: String) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
@@ -81,12 +78,7 @@ pub async fn cancel_upload(project_directory_id: String, id: String) -> Result<(
         resources
             .store
             .attachment_uploads
-            .cancel(
-                &resources.store.database,
-                &principal,
-                &project_directory_id,
-                &id,
-            )
+            .cancel(&resources, &caller, &project_directory_id, &id)
             .await
             .map_err(public_error)
     }

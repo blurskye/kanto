@@ -6,26 +6,28 @@ use crate::theme::px;
 use crate::theme::Theme;
 use gpui::{
     div, prelude::*, AnyElement, App, Font, FontFeatures, FontStyle, FontWeight, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, SharedString, StyledText, TextRun, UnderlineStyle, Window,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText,
+    TextRun, UnderlineStyle, Window,
 };
-use kanto_frontend_shared::conversations::chips::ChipKind;
+use kanto_frontend_shared::{
+    conversations::chips::ChipKind,
+    editor::link::{bare_links, EditorLink},
+};
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
-/// The scheme of links the app acts on itself, such as `kanto://editor`. Other links keep their
-/// text only.
-const APP_SCHEME: &str = "kanto://";
+const INLINE_CODE_PAD: char = '\u{a0}';
 
-/// What a click on an app link does: it receives the link's address.
-pub type LinkOpener = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+/// What a click on an editor link does.
+pub type LinkOpener = Rc<dyn Fn(EditorLink, &mut Window, &mut App)>;
 
 /// The app's own links written bare, such as `kanto://editor?project=p&path=a.rs`. Markdown leaves
-/// them as text, so each paragraph finds them. A bare address inside a markdown link or a code span
-/// is not a link of its own, and a word that merely ends in the scheme is not one either.
-fn bare_app_links(inline: &Inline) -> Vec<(Range<usize>, String)> {
-    let taken: Vec<Range<usize>> = inline
+/// them as text, so each paragraph finds them. Links, code, image alt text and
+/// literal HTML are not prose and cannot contribute to bare addresses.
+fn bare_app_links(inline: &Inline) -> Vec<(Range<usize>, EditorLink)> {
+    let mut taken: Vec<Range<usize>> = inline
         .links
         .iter()
         .map(|(range, _)| range.clone())
@@ -36,40 +38,31 @@ fn bare_app_links(inline: &Inline) -> Vec<(Range<usize>, String)> {
                 .filter(|(_, mark)| *mark == Mark::Code)
                 .map(|(range, _)| range.clone()),
         )
+        .chain(inline.non_prose.iter().cloned())
         .collect();
-    let text = inline.text.as_str();
+    taken.sort_unstable_by_key(|range| range.start);
+    let end = inline.text.len();
+    let mut start = 0;
     let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = text[from..].find(APP_SCHEME) {
-        let start = from + offset;
-        let stop = text[start..]
-            .find(|ch: char| !(ch.is_ascii_alphanumeric() || "-._~:/?#&=%+".contains(ch)))
-            .map_or(text.len(), |stop| start + stop);
-        let end = start
-            + text[start..stop]
-                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
-                .len();
-        let after_word = text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let clear = taken
-            .iter()
-            .all(|range| range.end <= start || end <= range.start);
-        if !after_word && clear && end > start + APP_SCHEME.len() {
-            found.push((start..end, text[start..end].to_owned()));
+    for excluded in taken.into_iter().chain(std::iter::once(end..end)) {
+        if start < excluded.start {
+            found.extend(
+                bare_links(&inline.text[start..excluded.start])
+                    .map(|(range, link)| (start + range.start..start + range.end, link)),
+            );
         }
-        from = end.max(start + APP_SCHEME.len());
+        start = start.max(excluded.end);
     }
     found
 }
 
 /// Marks the app's bare addresses as links, so they look and act like linked text.
-fn mark_bare_links(inline: &mut Inline) {
-    for (range, url) in bare_app_links(inline) {
+fn mark_bare_links(inline: &mut Inline) -> Vec<(Range<usize>, EditorLink)> {
+    let links = bare_app_links(inline);
+    for (range, _) in &links {
         inline.highlights.push((range.clone(), Mark::Link));
-        inline.links.push((range, url));
     }
+    links
 }
 
 #[cfg(test)]
@@ -79,12 +72,16 @@ mod bare_link_tests {
     #[test]
     fn a_bare_address_is_a_link_without_the_punctuation_after_it() {
         let inline = Inline {
-            text: "Open kanto://editor?project=p&path=a.rs, then.".to_owned(),
+            text: "Open KANTO://editor?project=p&path=日本語.rs, then.".to_owned(),
             ..Inline::default()
         };
         let found = bare_app_links(&inline);
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].1, "kanto://editor?project=p&path=a.rs");
+        assert_eq!(
+            &inline.text[found[0].0.clone()],
+            "KANTO://editor?project=p&path=日本語.rs"
+        );
+        assert_eq!(found[0].1.path.as_deref(), Some("日本語.rs"));
     }
 
     #[test]
@@ -106,9 +103,9 @@ mod bare_link_tests {
             text: "Open kanto://editor?project=p.".to_owned(),
             ..Inline::default()
         };
-        mark_bare_links(&mut inline);
-        assert_eq!(inline.links.len(), 1);
-        let (range, _) = inline.links[0].clone();
+        let links = mark_bare_links(&mut inline);
+        assert_eq!(links.len(), 1);
+        let (range, _) = links[0].clone();
         assert!(inline.highlights.contains(&(range, Mark::Link)));
     }
 }
@@ -137,11 +134,50 @@ pub fn render_italic(source: &str, theme: Theme, color: Hsla, on_link: LinkOpene
     build(builder, source)
 }
 
+// Quotes and lists nest native elements. Each list level includes its item wrapper.
+const MAX_BLOCK_DEPTH: usize = 24;
+
 fn build(mut builder: Builder, source: &str) -> AnyElement {
-    for event in Parser::new_ext(
+    let mut events = Parser::new_ext(
         source,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
-    ) {
+    )
+    .into_offset_iter();
+    let mut depth = 0;
+    while let Some((event, range)) = events.next() {
+        match &event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) if depth == MAX_BLOCK_DEPTH => {
+                // Render the entire deeper block as text, then resume at its next sibling.
+                builder.flush();
+                let text = &source[range];
+                let element = builder.paragraph(
+                    Inline {
+                        text: text.to_owned(),
+                        ..Inline::default()
+                    },
+                    None,
+                    None,
+                );
+                builder.push_block(element);
+                let mut open = 1;
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Start(_) => open += 1,
+                        Event::End(_) => {
+                            open -= 1;
+                            if open == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => depth += 1,
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => depth -= 1,
+            _ => {}
+        }
         builder.event(event);
     }
     builder.finish()
@@ -162,6 +198,8 @@ struct Inline {
     highlights: Vec<(Range<usize>, Mark)>,
     /// Links with their text ranges and addresses.
     links: Vec<(Range<usize>, String)>,
+    non_prose: Vec<Range<usize>>,
+    image_starts: Vec<usize>,
     /// Marks still open, with the text offset where each began.
     open: Vec<(Mark, usize)>,
 }
@@ -198,6 +236,8 @@ struct Builder {
     theme: Theme,
     /// The text color the markdown inherits.
     color: Hsla,
+    prose_features: FontFeatures,
+    next_id: Cell<usize>,
     inline: Inline,
     heading: Option<HeadingLevel>,
     code: Option<String>,
@@ -220,6 +260,8 @@ impl Builder {
         Self {
             theme,
             color,
+            prose_features: crate::theme::font_features(),
+            next_id: Cell::new(0),
             on_link,
             link_urls: Vec::new(),
             italic: false,
@@ -247,16 +289,20 @@ impl Builder {
             Event::Code(text) => {
                 // The web's chip pads its code by 0.35em on each side. A no-break space on each
                 // side takes that room in the line, and the chip is drawn around the spaces too.
-                self.inline.text.push('\u{a0}');
+                self.inline.text.push(INLINE_CODE_PAD);
                 let start = self.inline.text.len();
                 self.inline.text.push_str(&text);
                 let end = self.inline.text.len();
-                self.inline.text.push('\u{a0}');
+                self.inline.text.push(INLINE_CODE_PAD);
                 self.inline.highlights.push((start..end, Mark::Code));
             }
             Event::SoftBreak => self.inline.text.push(' '),
             Event::HardBreak => self.inline.text.push('\n'),
-            Event::Html(text) | Event::InlineHtml(text) => self.inline.text.push_str(&text),
+            Event::Html(text) | Event::InlineHtml(text) => {
+                let start = self.inline.text.len();
+                self.inline.text.push_str(&text);
+                self.inline.non_prose.push(start..self.inline.text.len());
+            }
             Event::Rule => {
                 self.flush();
                 let rule = div()
@@ -319,6 +365,7 @@ impl Builder {
             }),
             Tag::Emphasis => self.open(Mark::Emphasis),
             Tag::Strong => self.open(Mark::Strong),
+            Tag::Image { .. } => self.inline.image_starts.push(self.inline.text.len()),
             Tag::Link { dest_url, .. } => {
                 self.link_urls.push(dest_url.to_string());
                 self.open(Mark::Link);
@@ -332,7 +379,8 @@ impl Builder {
             TagEnd::Paragraph => self.flush(),
             TagEnd::Heading(_) => {
                 let level = self.heading.take();
-                let inline = std::mem::take(&mut self.inline);
+                let mut inline = std::mem::take(&mut self.inline);
+                mark_bare_links(&mut inline);
                 let size = heading_size(level);
                 let element = self.paragraph(inline, Some(size), Some(FontWeight::SEMIBOLD));
                 self.push_block(element);
@@ -439,12 +487,17 @@ impl Builder {
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
-                    let element = table_element(table, self.theme);
+                    let element = table_element(table, self.theme, self.next_id());
                     self.push_block(element);
                 }
             }
             TagEnd::Emphasis => self.close(Mark::Emphasis),
             TagEnd::Strong => self.close(Mark::Strong),
+            TagEnd::Image => {
+                if let Some(start) = self.inline.image_starts.pop() {
+                    self.inline.non_prose.push(start..self.inline.text.len());
+                }
+            }
             TagEnd::Link => {
                 let url = self.link_urls.pop().unwrap_or_default();
                 if let Some(range) = self.close_range(Mark::Link) {
@@ -453,6 +506,12 @@ impl Builder {
             }
             _ => {}
         }
+    }
+
+    fn next_id(&self) -> usize {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        id
     }
 
     fn open(&mut self, mark: Mark) {
@@ -489,7 +548,7 @@ impl Builder {
         weight: Option<FontWeight>,
     ) -> AnyElement {
         let mut inline = inline;
-        mark_bare_links(&mut inline);
+        let mut actions = mark_bare_links(&mut inline);
         let runs = self.runs(&inline.text, &inline.highlights, weight);
         let spans = inline
             .highlights
@@ -501,13 +560,12 @@ impl Builder {
         if !runs.is_empty() {
             styled = styled.with_runs(runs);
         }
-        // Links in the app's own scheme act when clicked.
-        let actions: Vec<(Range<usize>, String)> = inline
-            .links
-            .iter()
-            .filter(|(_, url)| url.starts_with(APP_SCHEME))
-            .cloned()
-            .collect();
+        actions.extend(
+            inline
+                .links
+                .into_iter()
+                .filter_map(|(range, url)| Some((range, EditorLink::parse(&url)?))),
+        );
         let has_links = !actions.is_empty();
         // Code is 0.88em of the paragraph text, with the web's 0.35em and 0.12em padding.
         let code = size.unwrap_or(px(14.)) * 0.88;
@@ -519,6 +577,7 @@ impl Builder {
             pad_x: code * 0.35,
             box_h: code * 1.5,
             links: actions,
+            link_id: has_links.then(|| self.next_id()),
             on_link: self.on_link.clone(),
             sent_faces: None,
             answer: self.answer.as_ref().map(AnswerRender::fragment),
@@ -566,11 +625,20 @@ impl Builder {
 
     fn run(&self, len: usize, marks: &[Mark], weight: Option<FontWeight>) -> TextRun {
         let marked = |mark: Mark| marks.contains(&mark);
+        let code = marked(Mark::Code);
         let mut run = TextRun {
             len,
             font: Font {
-                family: self.theme.sans.into(),
-                features: FontFeatures::default(),
+                family: if code {
+                    self.theme.mono.into()
+                } else {
+                    self.theme.sans.into()
+                },
+                features: if code {
+                    FontFeatures::default()
+                } else {
+                    self.prose_features.clone()
+                },
                 fallbacks: None,
                 weight: weight.unwrap_or_default(),
                 style: FontStyle::Normal,
@@ -594,8 +662,7 @@ impl Builder {
                 wavy: false,
             });
         }
-        if marked(Mark::Code) {
-            run.font.family = self.theme.mono.into();
+        if code {
             run.font.style = FontStyle::Normal;
         }
         run
@@ -603,10 +670,11 @@ impl Builder {
 
     /// Close the pending paragraph, if it has visible text.
     fn flush(&mut self) {
-        let inline = std::mem::take(&mut self.inline);
+        let mut inline = std::mem::take(&mut self.inline);
         if inline.text.trim().is_empty() {
             return;
         }
+        mark_bare_links(&mut inline);
         let element = self.paragraph(inline, None, None);
         self.push_block(element);
     }
@@ -698,6 +766,7 @@ fn code_block(code: &str, theme: Theme, answer: Option<AnswerFragment>) -> AnyEl
             pad_x: px(0.),
             box_h: px(0.),
             links: Vec::new(),
+            link_id: None,
             on_link: Rc::new(|_, _, _| {}),
             sent_faces: None,
             answer,
@@ -708,7 +777,7 @@ fn code_block(code: &str, theme: Theme, answer: Option<AnswerFragment>) -> AnyEl
 /// A table as the web draws it. Each column is a stack as wide as its widest cell, so the
 /// headers never wrap inside their column. Cells take their column's alignment, and a rule runs
 /// under every row.
-fn table_element(table: Table, theme: Theme) -> AnyElement {
+fn table_element(table: Table, theme: Theme, index: usize) -> AnyElement {
     let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut stacks: Vec<Vec<AnyElement>> = (0..columns).map(|_| Vec::new()).collect();
     for (row_index, row) in table.rows.into_iter().enumerate() {
@@ -734,6 +803,10 @@ fn table_element(table: Table, theme: Theme) -> AnyElement {
         }
     }
     let mut element = div()
+        .id(("markdown-table", index))
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
         .flex()
         .flex_row()
         .text_size(px(13.))
@@ -759,6 +832,7 @@ pub(super) fn sent_pills(
         pad_x: px(0.),
         box_h: px(20.),
         links: Vec::new(),
+        link_id: None,
         on_link: Rc::new(|_, _, _| {}),
         sent_faces: Some((theme, kinds)),
         answer: None,
@@ -776,8 +850,9 @@ struct CodeChips {
     radius: Pixels,
     pad_x: Pixels,
     box_h: Pixels,
-    /// Text ranges that are links the app acts on, with their addresses.
-    links: Vec<(Range<usize>, String)>,
+    /// Text ranges that are links the app acts on, with their targets.
+    links: Vec<(Range<usize>, EditorLink)>,
+    link_id: Option<usize>,
     on_link: LinkOpener,
     sent_faces: Option<(Theme, Vec<ChipKind>)>,
     answer: Option<AnswerFragment>,
@@ -797,7 +872,7 @@ impl gpui::Element for CodeChips {
     type PrepaintState = Option<gpui::Hitbox>;
 
     fn id(&self) -> Option<gpui::ElementId> {
-        None
+        self.link_id.map(|id| ("markdown-link-line", id).into())
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -903,6 +978,15 @@ impl gpui::Element for CodeChips {
                 *fragment,
                 Fragment {
                     text: layout.text().clone().into(),
+                    // In answers, only inline code has spans.
+                    padding: self
+                        .spans
+                        .iter()
+                        .flat_map(|span| {
+                            let pad = INLINE_CODE_PAD.len_utf8();
+                            [span.start - pad..span.start, span.end..span.end + pad]
+                        })
+                        .collect(),
                     bounds,
                     index: Rc::new(move |point| {
                         hit_layout.index_for_position(point).unwrap_or_else(|at| at)
@@ -929,21 +1013,63 @@ impl gpui::Element for CodeChips {
                 }
             }
         }
-        if let Some(hitbox) = prepaint.take() {
+        if let (Some(id), Some(hitbox)) = (id, prepaint.take()) {
+            let pressed = window.with_element_state(id, |state, _| {
+                let state: Rc<RefCell<Option<(gpui::Point<Pixels>, EditorLink)>>> =
+                    state.unwrap_or_default();
+                (state.clone(), state)
+            });
             let links = self.links.clone();
             let on_link = self.on_link.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if !phase.bubble()
-                    || event.button != MouseButton::Left
-                    || !hitbox.is_hovered(window)
-                {
+            let link_at = Rc::new(move |position| {
+                let index = layout.index_for_position(position).ok()?;
+                links
+                    .iter()
+                    .find(|(range, _)| range.contains(&index))
+                    .map(|(_, url)| url.clone())
+            });
+            window.on_mouse_event({
+                let pressed = pressed.clone();
+                let link_at = link_at.clone();
+                let hitbox = hitbox.clone();
+                move |event: &MouseDownEvent, phase, window, _| {
+                    if event.button != MouseButton::Left {
+                        return;
+                    }
+                    if !phase.bubble() {
+                        pressed.borrow_mut().take();
+                    } else if hitbox.is_hovered(window) {
+                        *pressed.borrow_mut() =
+                            link_at(event.position).map(|url| (event.position, url));
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let pressed = pressed.clone();
+                move |event: &MouseMoveEvent, phase, _, _| {
+                    if !phase.bubble() {
+                        let mut pressed = pressed.borrow_mut();
+                        if pressed
+                            .as_ref()
+                            .is_some_and(|(start, _)| (event.position - *start).magnitude() > 2.)
+                        {
+                            pressed.take();
+                        }
+                    }
+                }
+            });
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if !phase.bubble() || event.button != MouseButton::Left {
                     return;
                 }
-                let Ok(index) = layout.index_for_position(event.position) else {
-                    return;
-                };
-                if let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&index)) {
-                    on_link(url.as_str(), window, cx);
+                let press = pressed.borrow_mut().take();
+                if let Some((start, url)) = press {
+                    if hitbox.is_hovered(window)
+                        && (event.position - start).magnitude() <= 2.
+                        && link_at(event.position).as_ref() == Some(&url)
+                    {
+                        on_link(url, window, cx);
+                    }
                 }
             });
         }
@@ -1052,9 +1178,33 @@ type AnswerFragment = (AnswerRender, usize);
 
 struct Fragment {
     text: SharedString,
+    /// The display-only spaces around inline code, in text order.
+    padding: Vec<Range<usize>>,
     bounds: gpui::Bounds<Pixels>,
     index: Rc<dyn Fn(gpui::Point<Pixels>) -> usize>,
     point: Rc<dyn Fn(usize) -> Option<gpui::Point<Pixels>>>,
+}
+
+impl Fragment {
+    fn selected_text(&self, range: Range<usize>) -> Option<String> {
+        let selected = self.text.get(range.clone())?;
+        let mut text = String::with_capacity(selected.len());
+        let mut start = range.start;
+        for pad in &self.padding {
+            if pad.end <= start {
+                continue;
+            }
+            if pad.start >= range.end {
+                break;
+            }
+            if start < pad.start {
+                text.push_str(&self.text[start..pad.start]);
+            }
+            start = pad.end.min(range.end);
+        }
+        text.push_str(&self.text[start..range.end]);
+        Some(text)
+    }
 }
 
 impl AnswerRender {
@@ -1153,15 +1303,14 @@ impl AnswerRender {
                     } else {
                         frag.text.len()
                     };
-                    if let Some(text) = frag.text.get(start..end) {
+                    if let Some(text) = frag.selected_text(start..end) {
                         selected.push(text);
                     }
                 }
-                pick.text = selected
-                    .join(" ")
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                pick.text = selected.join("\n");
+                if pick.text.trim().is_empty() {
+                    pick.text.clear();
+                }
                 if let Some(first) = fragments.get(&a.0) {
                     if let Some(start) = (first.point)(a.1) {
                         let end = if a.0 == b.0 {

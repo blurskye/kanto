@@ -3,13 +3,13 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../bridge.dart';
+import '../phone_motion.dart';
 import 'focus_settings_dialog.dart' show focusSettingsBackground;
 import '../color_tokens.dart';
 import '../rust/api.dart' as api;
 import 'settings_widgets.dart';
 import 'phone_settings_shell.dart';
 import 'agent_editor_page.dart';
-import 'agent_avatar.dart';
 import 'phone_settings_detail.dart' show PhoneSettingsDetail, SettingsRead;
 
 /// Agent profiles on the connected machine, with independent chat and subagent roles.
@@ -77,9 +77,11 @@ class _AgentsPageState extends State<AgentsPage> {
 
   Future<void> _edit(String id) async {
     final resource = _resource;
-    final saved = await Navigator.of(context).push<bool>(
+    // An agent that exists saves as you go, so the list reads again however
+    // the page closed.
+    await Navigator.of(context).push<bool>(
       PhoneSettingsRoute(
-        reducedMotion: phoneSettingsReducedMotion(context),
+        reducedMotion: phoneReducedMotion(context),
         builder: (_) => AgentEditorPage(
           bridge: widget.bridge,
           machineId: widget.machineId!,
@@ -87,7 +89,7 @@ class _AgentsPageState extends State<AgentsPage> {
         ),
       ),
     );
-    if (saved == true && mounted && resource == _resource) _refresh();
+    if (mounted && resource == _resource) _refresh();
   }
 
   @override
@@ -101,34 +103,23 @@ class _AgentsPageState extends State<AgentsPage> {
         if (widget.machineId == null)
           const SettingsNote('No machine is chosen.')
         else ...[
-          Row(
-            children: [
-              const Expanded(child: SettingsSectionTitle('Agents')),
-              OutlinedButton.icon(
-                onPressed: () => _edit(''),
-                icon: const Icon(Icons.add, size: 14),
-                label: const Text('New agent'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 5),
+          const SettingsSectionTitle('Agents'),
           if (agents != null)
-            if (agents.isEmpty)
-              const SettingsNote('No agents yet.')
-            else
-              PhoneSettingsCard(
-                children: [
-                  for (final agent in agents)
-                    _AgentTile(agent: agent, onTap: () => _edit(agent.id)),
-                ],
-              ),
+            PhoneSettingsCard(
+              children: [
+                if (agents.isEmpty) const PhoneEmptyLine('No agents yet'),
+                for (final agent in agents)
+                  _AgentTile(agent: agent, onTap: () => _edit(agent.id)),
+                PhoneAddRow(label: 'Add agent', onTap: () => _edit('')),
+              ],
+            ),
         ],
       ],
     );
   }
 }
 
-/// One agent: its name, where it is available, the model it uses, and what it is for.
+/// One agent: its name, then what it is for and what it runs on.
 class _AgentTile extends StatelessWidget {
   const _AgentTile({required this.agent, required this.onTap});
 
@@ -138,14 +129,16 @@ class _AgentTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final meta = [
+      if (agent.role.contains('Subagent')) agent.description,
+      agent.modelLine,
+    ].where((part) => part.isNotEmpty).join(' · ');
     return InkWell(
       onTap: onTap,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 11),
         child: Row(
           children: [
-            AgentAvatar(name: agent.name, icon: agent.icon),
-            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -161,7 +154,9 @@ class _AgentTile extends StatelessWidget {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    agent.role,
+                    meta.isEmpty ? agent.role : meta,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       color: colors.textMuted,
                       fontSize: 11,

@@ -16,12 +16,11 @@ use crate::configuration::media_settings::validate_image;
 use crate::providers::adapter::{MediaCall, MediaFuture, ProviderAdapter};
 use crate::providers::multipart;
 use crate::providers::operations::media::{
-    audio_input_format, authorized_request, decode_generated_image, json_response, Failure,
-    OutputFile,
+    audio_input_format, authorized_request, decode_generated_image, json_response, reported_usage,
+    Failure, OutputFile,
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kanto_contracts::media_settings::{
-    ImageOptions, MediaUsage, TranscriptionOptions, TranscriptionResult,
+    ImageOptions, MediaKind, MediaUsage, TranscriptionOptions, TranscriptionResult,
 };
 use serde_json::{json, Value};
 
@@ -102,29 +101,16 @@ fn transcription_body(boundary: &str, mime: &str, bytes: &[u8]) -> Result<Vec<u8
 }
 
 fn parse_image(raw: &Value) -> Result<OutputFile, Failure> {
-    let data = raw
-        .get("data")
-        .and_then(Value::as_array)
-        .filter(|items| items.len() == 1)
-        .ok_or(Failure::Unknown)?;
-    let encoded = data[0]
-        .get("b64_json")
-        .and_then(Value::as_str)
-        .filter(|encoded| encoded.len() <= 44 * 1024 * 1024)
-        .ok_or(Failure::Unknown)?;
-    let bytes = STANDARD.decode(encoded).map_err(|_| Failure::Unknown)?;
-    if !matches!(image::guess_format(&bytes), Ok(image::ImageFormat::Png)) {
+    let (bytes, format) = super::super::images::decode_image_envelope(raw)?;
+    if format != image::ImageFormat::Png {
         return Err(Failure::Unknown);
     }
-    decode_generated_image(&bytes, image::ImageFormat::Png)?;
+    decode_generated_image(&bytes, format)?;
     Ok(OutputFile {
         name: "generated-image.png".into(),
         content_type: "image/png".into(),
         bytes,
-        usage: crate::providers::operations::media::reported_usage(
-            raw.get("usage"),
-            kanto_contracts::media_settings::MediaKind::Image,
-        )?,
+        usage: reported_usage(raw.get("usage"), MediaKind::Image),
     })
 }
 
@@ -144,6 +130,7 @@ fn parse_transcript(raw: &Value) -> Result<TranscriptionResult, Failure> {
 mod tests {
     use super::*;
     use crate::providers::operations::media::RefreshLocks;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     #[test]
     fn image_body_sends_only_options_that_are_not_auto() {
@@ -272,17 +259,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let principal = crate::identity::Principal::verified("owner".into(), "admin".into());
-        let custody = crate::credentials::CredentialCustody::open(
-            &root,
-            std::sync::Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let store = crate::storage::installed::DurableStore::from_test_database(
+            database.clone(),
+            root.clone(),
+        );
+        let resources = crate::resources::RuntimeResources::from_store(store, &root).unwrap();
+        let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+            .await
+            .unwrap();
+        let custody = resources.credentials.clone();
         let settings =
             crate::configuration::network::NetworkSettings::new(database.clone(), custody);
         settings
             .save(
-                &principal,
+                &caller,
                 kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -291,7 +281,6 @@ mod tests {
                         overrides: vec![],
                     },
                 },
-                1,
             )
             .await
             .unwrap();

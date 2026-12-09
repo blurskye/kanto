@@ -17,8 +17,39 @@ async fn completion_retries_a_failed_database_write_without_rerunning_command() 
         fixture.root.clone(),
     );
     let resources = crate::resources::RuntimeResources::from_store(store, &fixture.root).unwrap();
-    sqlx::query("create trigger fail_finish before update of status on background_jobs begin select raise(abort, 'temporary failure'); end")
-        .execute(database.sqlite_pool().unwrap()).await.unwrap();
+    let pool = database.sqlite_pool().unwrap();
+    let failed = Arc::new(tokio::sync::Notify::new());
+    let mut connections = Vec::new();
+    // Register the observer on each pool connection, regardless of which
+    // connection is selected for the finish transaction.
+    for _ in 0..pool.options().get_max_connections() {
+        let mut connection = pool.acquire().await.unwrap();
+        {
+            let mut handle = connection.lock_handle().await.unwrap();
+            // SAFETY: SQLx grants exclusive access through the handle; the
+            // non-owning rusqlite wrapper does not close the connection.
+            let sqlite = unsafe {
+                rusqlite::Connection::from_handle(handle.as_raw_handle().as_ptr().cast())
+            }
+            .unwrap();
+            let failed = failed.clone();
+            sqlite
+                .create_scalar_function(
+                    "observe_failed_finish",
+                    0,
+                    rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                    move |_| {
+                        failed.notify_one();
+                        Ok(0)
+                    },
+                )
+                .unwrap();
+        }
+        connections.push(connection);
+    }
+    drop(connections);
+    sqlx::query("create trigger fail_finish before update of status on background_jobs begin select observe_failed_finish(); select raise(abort, 'temporary failure'); end")
+        .execute(pool).await.unwrap();
     let id = start(
         database,
         &resources.handles,
@@ -53,7 +84,9 @@ async fn completion_retries_a_failed_database_write_without_rerunning_command() 
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), failed.notified())
+        .await
+        .expect("the real finish write should hit the failure trigger");
     let active = resources
         .handles
         .jobs
@@ -83,6 +116,12 @@ async fn completion_retries_a_failed_database_write_without_rerunning_command() 
         queries::get(database, 1, &id).await.unwrap().job.status,
         "exited"
     );
+    let reports: i64 = sqlx::query_scalar("select count(*) from root_reports where job_id=$1")
+        .bind(&id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(reports, 1);
     assert!(resources
         .shutdown_owned_work(Duration::from_secs(3))
         .await
@@ -188,15 +227,31 @@ async fn stop_waits_for_cleanup(continued: bool) {
     };
     let settlement = settle_subtree(database, &resources.handles, root, true);
     tokio::pin!(settlement);
-    tokio::select! {
-        result = &mut settlement => panic!("command cleanup was still owned: {result:?}"),
-        _ = stopped.notified() => {},
+    let stop_observed = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::select! {
+            result = &mut settlement => Err(result),
+            _ = stopped.notified() => Ok(()),
+        }
+    })
+    .await;
+    if !matches!(&stop_observed, Ok(Ok(()))) {
+        let active = resources
+            .handles
+            .jobs
+            .running
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned();
+        if let Some(active) = active {
+            active.stop.send_replace(true);
+        }
+        release.notify_one();
+        panic!("settlement must signal stop and wait for cleanup: {stop_observed:?}");
     }
-    assert_eq!(
-        queries::get(database, 2, &id).await.unwrap().job.status,
-        "running"
-    );
+    let stored = queries::get(database, 2, &id).await;
     release.notify_one();
+    assert_eq!(stored.unwrap().job.status, "running");
     tokio::time::timeout(Duration::from_secs(3), &mut settlement)
         .await
         .unwrap()

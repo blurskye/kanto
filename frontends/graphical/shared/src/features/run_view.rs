@@ -7,12 +7,7 @@ use crate::models::AppState;
 use crate::primitives::controls::{Button, Div};
 use dioxus::prelude::*;
 use kanto_client::connection::ClientError;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests;
@@ -50,10 +45,22 @@ pub(crate) struct RetainedSubmission {
 }
 
 #[component]
-pub(crate) fn SubmissionNotice(app: Signal<AppState>) -> Element {
-    let notice = app.read().chat.submission_notice.clone();
+pub(crate) fn SubmissionNotice(mut app: Signal<AppState>) -> Element {
+    let state = app.read();
+    let notice = state.chat.submission_notice.clone();
+    let retry_runtime =
+        (state.chat.runtime_read_failed && state.chat.runtime_unread && !state.chat.loading_chat)
+            .then(|| state.chat.transcript_load.clone());
+    drop(state);
     rsx! {
         crate::features::chat_sessions::pending_send::SendNotice { app }
+        if let Some(load) = retry_runtime {
+            Button { class: "kanto-button", onclick: move |_| {
+                if app.peek().chat.transcript_load == load {
+                    app.write().chat.runtime_read_failed = false;
+                }
+            }, "Retry loading chat settings" }
+        }
         if let Some(notice) = notice {
             Div { class: "text-xs text-kanto-secondary", role: "status", crate::features::errors::InlineError { message: notice } }
         }
@@ -133,36 +140,43 @@ impl Source {
         }
     }
     pub(crate) async fn revalidate_runtime(&self) -> Result<(), ClientError> {
+        self.verified_runtime_status().await.map(|_| ())
+    }
+    pub(crate) async fn verified_runtime_status(
+        &self,
+    ) -> Result<kanto_contracts::identity::AuthStatus, ClientError> {
         if !self.runtime_current() {
             return Err(ClientError::StaleContext);
         }
-        self.revalidate_retained().await?;
+        let status = self.verified_retained_status().await?;
         if self.runtime_current() {
-            Ok(())
+            Ok(status)
         } else {
             Err(ClientError::StaleContext)
         }
     }
-    /// Original read/stop only; deliberately independent of root retirement.
+    /// Revalidate the original owner independently of root retirement. Effects
+    /// that require a live view or root must check that separately.
     pub(crate) async fn revalidate_retained(&self) -> Result<(), ClientError> {
+        self.verified_retained_status().await.map(|_| ())
+    }
+    async fn verified_retained_status(
+        &self,
+    ) -> Result<kanto_contracts::identity::AuthStatus, ClientError> {
         if !self.authority_current() {
             return Err(ClientError::StaleContext);
         }
-        self.binding
+        let status = self
+            .binding
             .as_ref()
             .ok_or(ClientError::Unauthorized)?
-            .revalidate(&self.connection)
+            .verified_status(&self.connection)
             .await?;
         if self.authority_current() {
-            Ok(())
+            Ok(status)
         } else {
             Err(ClientError::StaleContext)
         }
-    }
-    /// A matching ACK may update the captured source's OWN admitted projection;
-    /// it must not acquire a fresh root/session/runtime/account generation.
-    pub(crate) fn admitted_project(&mut self) {
-        self.project_directory = self.app.peek().projects.selected_id.clone();
     }
     pub(crate) fn root_current(&self) -> bool {
         self.root.as_ref().is_some_and(|root| root.current())
@@ -206,6 +220,25 @@ impl Source {
                     && state.projects.selected_id == self.project_directory
             })
     }
+    pub(crate) fn owns_transcript(&self) -> bool {
+        self.authority_current()
+            && self.app.try_peek().is_ok_and(|state| {
+                state.chat.selected_chat as i64 == self.chat_id
+                    && state.chat.attachment_epoch == self.epoch
+            })
+    }
+
+    pub(crate) fn transcript_current(&self) -> bool {
+        self.root_current() && self.owns_transcript()
+    }
+
+    pub(crate) fn transcript_endpoint(&self) -> Result<&Endpoint, ClientError> {
+        if !self.owns_transcript() {
+            return Err(ClientError::StaleContext);
+        }
+        self.owner_endpoint()
+    }
+
     pub fn release_loading(&self) {
         if !self.root_current() || !self.authority_current() {
             return;
@@ -217,46 +250,6 @@ impl Source {
                 s.chat.loading_chat = false;
             }
         });
-    }
-    pub fn accepted(
-        &self,
-        started: &kanto_contracts::runs::StartedAgentRun,
-        project: Option<usize>,
-    ) -> bool {
-        if !self.root_current() || !self.authority_current() {
-            return false;
-        }
-        if self.current() {
-            return true;
-        }
-        let mut app = self.app;
-        app.with_mut(|s| {
-            crate::features::projects::state::invalidate_chat_list_epoch(s);
-            if s.chat.pending_run_chat_id == Some(self.chat_id) {
-                s.chat.pending_run_chat_id = None;
-                s.chat.run_activity = None;
-            }
-            if !s
-                .projects
-                .chats
-                .iter()
-                .any(|c| c.id as i64 == started.chat_id)
-            {
-                s.projects.chats.insert(
-                    0,
-                    crate::features::conversations::state::SidebarChat {
-                        id: started.chat_id as usize,
-                        title: started.title.clone(),
-                        project_id: project,
-                    },
-                );
-            }
-            s.chat.submission_notice = Some(format!(
-                "Your message started chat {}. Open it to follow along.",
-                started.chat_id
-            ));
-        });
-        false
     }
     /// Best-effort discovery after an unconfirmed mutation, never adjudication or retry.
     pub async fn refresh_chats(&self) {
@@ -280,15 +273,13 @@ impl Source {
         self.connection.endpoint.as_ref().map_err(Clone::clone)
     }
     /// Original receipt reads and bounded stop remain available while a root
-    /// is retired. This is not a new-send gate or renewed frontend authority;
-    /// the original binding and backend's live caller/grants still must match.
+    /// is retired. Callers must separately check the root before new effects.
     pub(crate) fn retained_endpoint(&self) -> Result<&Endpoint, ClientError> {
         if !self.authority_current() {
             return Err(ClientError::StaleContext);
         }
         self.connection.endpoint.as_ref().map_err(Clone::clone)
     }
-    // Only advance after this source's accepted submission changes its own chat/draft.
     /// File custody follows the editor/chat and original authority, independent
     /// of the chat model selection. Navigation and root retirement still fence it.
     pub(crate) fn file_current(&self) -> bool {
@@ -298,10 +289,6 @@ impl Source {
         let mut admitted = self.clone();
         admitted.chat_id = chat_id;
         admitted
-    }
-    pub fn submitted(&mut self, chat_id: i64, epoch: u64) {
-        self.chat_id = chat_id;
-        self.epoch = epoch;
     }
     pub fn spawn(&self, future: impl std::future::Future<Output = ()> + 'static) {
         dioxus::core::Runtime::current().spawn(self.connection.owner, future);

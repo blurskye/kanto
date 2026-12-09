@@ -1,6 +1,6 @@
 use super::*;
 use crate::features::conversations::state::{ChatMessage, MessageRole};
-use kanto_contracts::conversations::sessions::StoredMessage;
+use kanto_contracts::conversations::transcript::TranscriptMessage;
 
 const PREVIEW: usize = CONTENT_CHARS as usize;
 
@@ -19,7 +19,11 @@ fn deferred_question_cards_stage_an_automatic_reload() {
     super::replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![entry],
             next_before: None,
         },
@@ -41,7 +45,11 @@ fn reasoning_body() -> String {
 
 fn page_entry(id: i64, role: &str, content: &str, content_chars: u64) -> TranscriptEntry {
     TranscriptEntry {
-        message: StoredMessage {
+        signed_out: None,
+        message: TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -54,7 +62,6 @@ fn page_entry(id: i64, role: &str, content: &str, content_chars: u64) -> Transcr
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         },
         content_chars,
         tool_call_id: None,
@@ -73,10 +80,15 @@ fn saved_failed_turn_keeps_its_retry_permission() {
         kanto_contracts::conversations::transcript::FailedRunNotice {
             run_id: "saved-run".into(),
             retry_allowed: true,
+            reason: "Couldn't finish.".into(),
         },
     );
     let page = |entry| TranscriptPage {
+        started_by: None,
+        bot_ids: Vec::new(),
+        running_since: None,
         project: None,
+        seen_through: None,
         entries: vec![entry],
         next_before: None,
     };
@@ -133,6 +145,7 @@ fn allocate_local(
         content,
         tool: None,
         persisted,
+        reminder_names: Vec::new(),
     });
     id
 }
@@ -145,7 +158,11 @@ fn selected_state() -> AppState {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(39, "user", "prompt", 6)],
             next_before: None,
         },
@@ -180,7 +197,11 @@ fn attachment_only_history_keeps_the_files_without_inventing_message_text() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![sent],
             next_before: None,
         },
@@ -211,7 +232,11 @@ fn a_terminal_refresh_does_not_trust_a_matching_local_row_even_without_an_id_gap
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(40, "thinking", &preview, total)],
             next_before: None,
         },
@@ -246,7 +271,11 @@ fn a_terminal_refresh_never_shows_another_rows_tail_after_a_canonical_id_gap() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(41, "thinking", &preview, total),
                 page_entry(42, "assistant", &preview_of(&answer), total),
@@ -307,7 +336,11 @@ fn a_terminal_refresh_never_shows_a_later_same_role_turns_tail() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(43, "thinking", &preview, total),
                 page_entry(44, "assistant", "answer", 6),
@@ -354,7 +387,11 @@ fn a_preview_only_historical_row_never_absorbs_a_new_turns_body() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(10, "thinking", &preview, total),
                 page_entry(39, "user", "prompt", 6),
@@ -371,7 +408,11 @@ fn a_preview_only_historical_row_never_absorbs_a_new_turns_body() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(10, "thinking", &preview, total),
                 page_entry(39, "user", "prompt", 6),
@@ -411,7 +452,11 @@ fn a_refresh_never_keeps_an_unpersisted_live_body() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(40, "thinking", &preview, total)],
             next_before: None,
         },
@@ -432,7 +477,11 @@ fn a_refresh_never_reuses_another_chats_completed_body() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(40, "thinking", &preview, total)],
             next_before: None,
         },
@@ -450,7 +499,11 @@ fn a_terminal_preview_is_staged_without_binding_received_ids_or_shortening_text(
     let local_id = allocate_local(&mut state, MessageRole::Assistant, body.clone(), true);
     let epoch = state.chat.history.epoch;
     let page = TranscriptPage {
+        started_by: None,
+        bot_ids: Vec::new(),
+        running_since: None,
         project: None,
+        seen_through: None,
         entries: vec![page_entry(90, "assistant", &preview_of(&body), total)],
         next_before: Some(90),
     };
@@ -466,7 +519,11 @@ fn a_terminal_preview_is_staged_without_binding_received_ids_or_shortening_text(
     apply_page(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(
                 90,
                 "assistant",
@@ -490,7 +547,11 @@ fn a_new_chat_with_no_previous_snapshot_also_stages_a_long_answer_refresh() {
     super::replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![page_entry(
                 90,
                 "assistant",
@@ -514,7 +575,11 @@ fn refreshed_tail_keeps_older_canonical_rows_loaded_text_and_disclosures() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(10, "tool", "expanded tool", 13),
                 page_entry(40, "assistant", &body, total),
@@ -528,7 +593,11 @@ fn refreshed_tail_keeps_older_canonical_rows_loaded_text_and_disclosures() {
     replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(40, "assistant", &preview_of(&body), total),
                 page_entry(41, "assistant", "new", 3),
@@ -558,10 +627,14 @@ fn replacing_a_snapshot_keeps_paging_metadata_and_invalidates_pending_reads() {
     let mut state = AppState::default();
     state.chat.selected_chat = 7;
     let original = state.chat.history.generation.clone();
-    replace(
+    super::replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![
                 page_entry(40, "assistant", "visible part", 50_000),
                 page_entry(41, "assistant", "last", 50_000),
@@ -580,10 +653,14 @@ fn replacing_a_snapshot_keeps_paging_metadata_and_invalidates_pending_reads() {
     let epoch = state.chat.history.epoch;
     state.chat.history.pending = true;
     state.chat.history.content_offsets.insert(40, 4096);
-    replace(
+    super::replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![],
             next_before: None,
         },
@@ -608,10 +685,14 @@ async fn replacement_read_retries_without_shortening_received_output_and_stops_w
             calls += 1;
             assert_eq!(state.chat.messages.last().unwrap().content, body);
             std::future::ready(if calls == 1 {
-                Err(())
+                Err(ClientError::Offline)
             } else {
                 Ok(TranscriptPage {
+                    started_by: None,
+                    bot_ids: Vec::new(),
+                    running_since: None,
                     project: None,
+                    seen_through: None,
                     entries: vec![page_entry(
                         90,
                         "assistant",
@@ -629,14 +710,16 @@ async fn replacement_read_retries_without_shortening_received_output_and_stops_w
     assert_eq!(calls, 2);
     assert_eq!(row(&state, 90).content, body);
     let current = std::cell::Cell::new(true);
-    assert!(quiet_read(
-        || current.get(),
-        || {
-            current.set(false);
-            std::future::ready(Ok::<_, ()>("stale replacement"))
-        }
-    )
-    .await
-    .is_none());
+    assert_eq!(
+        quiet_read(
+            || current.get(),
+            || {
+                current.set(false);
+                std::future::ready(Ok("stale replacement"))
+            }
+        )
+        .await,
+        Err(ClientError::StaleContext)
+    );
     assert_eq!(row(&state, 90).content, body);
 }

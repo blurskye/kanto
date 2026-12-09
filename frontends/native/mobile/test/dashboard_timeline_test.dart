@@ -1,6 +1,7 @@
 // The same cases as the web's `features/workspace/timeline.rs` tests, so the
 // phone's timeline moves exactly as the web one does.
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/dashboard/phone_timeline.dart' show axis;
 import 'package:kanto/src/dashboard/timeline.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 
@@ -41,6 +42,9 @@ void main() {
     expect(view.start, view.earliest);
     view.pan(60 * day);
     expect(view.end, view.latest);
+    expect(view.shownDay, view.dayStart(view.now) + day);
+    expect(view.canStepBack, isTrue);
+    expect(view.canStepForward, isFalse);
     // Zoom keeps the span inside its limits.
     view.zoom(100, 0.5);
     expect(view.span, spanMax);
@@ -54,17 +58,21 @@ void main() {
     final pinned = view.start + view.span / 4;
     view.zoom(0.5, 0.25);
     expect((view.start + view.span / 4 - pinned).abs(), lessThan(1e-3));
-    // Days: back lands on yesterday; forward from yesterday is back on the clock.
+    // Near midnight the bars cross days, but the summary follows today's clock.
+    view.tick(view.dayStart(now) + 30 * minute);
     view.land(view.goNow());
-    view.land(view.stepDay(-1, null));
+    expect(view.isToday, isTrue);
+    expect(view.start, lessThan(view.shownDay));
+    expect(view.canStepForward, isFalse);
+    view.land(view.stepDay(view.stepTarget(-1), null));
     expect(view.isToday, isFalse);
     expect(dayLabel(view, view.shownDay), 'Yesterday');
     expect(view.canStepForward, isTrue);
-    final target = view.stepDay(1, null);
-    expect(target, const Target.now());
-    view.land(target);
+    view.land(view.stepDay(view.stepTarget(1), null));
     expect(view.isToday, isTrue);
-    expect(view.following, isTrue);
+    expect(view.following, isFalse);
+    view.land(view.goNow());
+    expect(view.following && view.isToday, isTrue);
   });
 
   test('glides leave the clock until they land', () {
@@ -117,7 +125,7 @@ void main() {
     final extent = dayExtent(view, runs, yesterday)!;
     expect(extent, (yesterday + 9 * hour, yesterday + 13.5 * hour));
     expect(view.stepTarget(-1), yesterday);
-    view.land(view.stepDay(-1, extent));
+    view.land(view.stepDay(view.stepTarget(-1), extent));
     expect(view.shownDay, yesterday);
     expect(view.start, lessThanOrEqualTo(extent.$1));
     expect(view.end, greaterThanOrEqualTo(extent.$2));
@@ -146,17 +154,18 @@ void main() {
 
   test('the now tag hides the ticks it would cover', () {
     final view = TimelineView(_now, 0);
-    const width = 600.0;
-    // 6 h over 600 px: 100 px an hour, so a tick within 30 min of now hides.
-    final near = view.ticks().firstWhere(
-      (t) => (t - view.now).abs() < 30 * minute,
-    );
-    expect(view.tickShown(near, width), isFalse);
-    final far = view.ticks().firstWhere((t) => (t - view.now).abs() > hour);
-    expect(view.tickShown(far, width), isTrue);
-    // Once now is out of view, every tick shows.
-    view.pan(-12 * hour);
-    expect(view.tickShown(near, width), isTrue);
+    final near = view.now - 10 * minute;
+    final far = near - 2 * hour;
+    for (final width in [320.0, 390.0]) {
+      expect(view.ticks(), contains(near));
+      final labels = axis(view, width).map((label) => label.$1);
+      expect(labels, isNot(contains(near)));
+      expect(labels, contains(far));
+    }
+    // Check the same tick with the clock out of an otherwise identical window.
+    view.following = false;
+    view.tick(_now + 3 * hour);
+    expect(axis(view, 390).map((label) => label.$1), contains(near));
   });
 
   test('a run spanning midnight is on both days and drawn once', () {

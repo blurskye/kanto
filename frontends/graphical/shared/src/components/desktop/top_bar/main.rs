@@ -3,14 +3,12 @@ use dioxus::prelude::*;
 
 use crate::models::AppState;
 
-/// The window's one title row on the wide layout: the sidebar toggle over the
-/// sidebar column, then the tabs and +. Titles live in the tabs only.
+/// The window's one title row on the wide layout: the mark and "Kanto" with
+/// the sidebar toggle at the end of the sidebar column, then the tabs and +.
+/// Titles live in the tabs only. A Remote chip after the name says the app is
+/// on another machine; on this machine there is no chip.
 #[component]
-pub(crate) fn TitleRow(
-    mut app: Signal<AppState>,
-    #[props(default)] overview: bool,
-    #[props(default)] on_activate: EventHandler<()>,
-) -> Element {
+pub(crate) fn TitleRow(mut app: Signal<AppState>) -> Element {
     let collapsed = app.read().ui.desktop_sidebar_collapsed;
     let label = if collapsed {
         "Show sidebar"
@@ -28,6 +26,7 @@ pub(crate) fn TitleRow(
                 span { class: "desktop-title-mark", aria_hidden: "true",
                     crate::components::shared::icons::KantoMark {}
                 }
+                span { class: "desktop-title-label", "Kanto" }
                 Div { class: "desktop-title-nav",
                     Button { class: "chrome-button", r#type: "button",
                         aria_label: label, title: shortcut, aria_expanded: (!collapsed).to_string(),
@@ -36,7 +35,7 @@ pub(crate) fn TitleRow(
                     }
                 }
             }
-            crate::features::chat_sessions::ChatTabs { app, overview, on_activate }
+            crate::features::chat_sessions::ChatTabs { app }
         }
     }
 }
@@ -97,7 +96,7 @@ pub(crate) fn TopBar(
 #[component]
 fn SidebarIcon() -> Element {
     rsx! {
-        svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, width: "14", height: "14",
+        svg { style: crate::components::shared::icons::OUTLINE_ICON_STYLE, width: "16", height: "16",
             view_box: "0 0 24 24", "aria-hidden": "true",
             rect { x: "3", y: "3", width: "18", height: "18", rx: "2" }
             path { d: "M9 3v18" }

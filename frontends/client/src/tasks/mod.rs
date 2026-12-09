@@ -37,6 +37,11 @@ pub trait TaskConnection {
         &self,
         input: SubmitTask,
     ) -> impl Future<Output = Result<TaskHandle, ClientError>>;
+    /// Look up a past submission without retrying it.
+    fn lookup_task_submission(
+        &self,
+        operation_id: &str,
+    ) -> impl Future<Output = Result<Option<TaskHandle>, ClientError>>;
     fn tasks(&self, before: Option<i64>) -> impl Future<Output = Result<TaskPage, ClientError>>;
     fn task(&self, id: i64) -> impl Future<Output = Result<TaskView, ClientError>>;
     fn cancel_task(&self, id: i64) -> impl Future<Output = Result<TaskView, ClientError>>;
@@ -44,6 +49,11 @@ pub trait TaskConnection {
 impl<C: TaskConnection> ClientSession<C> {
     pub async fn submit_task(&self, input: SubmitTask) -> Reply<TaskHandle> {
         self.reply(self.connection().submit_task(input).await)
+    }
+    /// Look up a past submission on this machine without retrying it.
+    pub async fn lookup_task_submission(&self, operation_id: &str) -> Reply<Option<TaskHandle>> {
+        let result = self.connection().lookup_task_submission(operation_id).await;
+        self.reply(result)
     }
     pub async fn tasks(&self, before: Option<i64>) -> Reply<TaskPage> {
         self.reply(self.connection().tasks(before).await)
@@ -55,18 +65,22 @@ impl<C: TaskConnection> ClientSession<C> {
         self.reply(self.connection().cancel_task(id).await)
     }
 }
-#[cfg(any(
-    feature = "native-client",
-    feature = "browser-client",
-    feature = "iroh-client",
-    feature = "in-process-client"
-))]
 fn valid(handle: &TaskHandle) -> bool {
     handle.task_id > 0
         && handle.chat_id > 0
         && !handle.run_id.is_empty()
         && handle.run_id.len() <= 128
 }
+pub(crate) fn check_started_handle(
+    handle: TaskHandle,
+    originating_chat: i64,
+) -> Result<TaskHandle, ClientError> {
+    if !valid(&handle) || handle.chat_id == originating_chat {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(handle)
+}
+
 #[cfg(any(
     feature = "native-client",
     feature = "browser-client",
@@ -86,7 +100,19 @@ impl<T: Transport> TaskConnection for ServiceConnection<T> {
                 ClientError::Rejected(404) => ClientError::Incompatible,
                 other => other,
             })?;
-        if !valid(&handle) || handle.chat_id == caller {
+        check_started_handle(handle, caller)
+    }
+    async fn lookup_task_submission(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<TaskHandle>, ClientError> {
+        if !kanto_contracts::operation_id::valid(operation_id) {
+            return Err(ClientError::InvalidRequest);
+        }
+        let handle: Option<TaskHandle> = self
+            .json("/api/tasks/lookup", json!({"operation_id": operation_id}))
+            .await?;
+        if handle.as_ref().is_some_and(|handle| !valid(handle)) {
             return Err(ClientError::InvalidResponse);
         }
         Ok(handle)

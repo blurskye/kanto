@@ -166,10 +166,10 @@ void main() {
         await tester.tap(find.text('Open picker'));
         await tester.pump();
         if (!reduced) {
-          await tester.pump(const Duration(milliseconds: 110));
+          await tester.pump(const Duration(milliseconds: 140));
           expect(
             tester.getTopLeft(find.byKey(const ValueKey('picker'))).dy,
-            closeTo(844 - 240 * phoneEaseOut.transform(.5), 1),
+            closeTo(844 - 240 * phoneSheetEase.transform(.5), 1),
           );
         }
         await tester.pumpAndSettle();
@@ -177,11 +177,11 @@ void main() {
         await tester.tap(find.text('Close picker'));
         await tester.pump();
         if (!reduced) {
-          await tester.pump(const Duration(milliseconds: 90));
+          await tester.pump(const Duration(milliseconds: 100));
           expect(find.byKey(const ValueKey('picker')), findsOneWidget);
           expect(
             tester.getTopLeft(find.byKey(const ValueKey('picker'))).dy,
-            closeTo(604 + 240 * phoneEaseOut.transform(.5), 1),
+            closeTo(604 + 240 * phoneSheetEase.transform(.5), 1),
           );
         }
         await tester.pumpAndSettle();
@@ -227,7 +227,7 @@ void main() {
     expect(find.text('Full reasoning, not a clipped preview.'), findsNothing);
     expect(
       find.text('Full reasoning, not a clipped preview.', skipOffstage: false),
-      findsOneWidget,
+      findsNothing,
     );
   });
 }

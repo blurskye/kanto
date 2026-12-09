@@ -17,7 +17,11 @@ pub struct GitScope {
 pub enum GitQuery {
     /// Independent repository identity/capability read; no saved-file snapshot.
     Context,
+    /// Descriptor-bound checkout names only. Does not run Git or attest to object state.
+    Checkout,
     Snapshot,
+    /// Guarded HEAD and ref names without reading commit history or saved files.
+    Refs,
     /// Linked and main worktrees, from `git worktree list --porcelain`.
     Worktrees,
     /// Durable authorized history; no repository snapshot prerequisite.
@@ -57,8 +61,11 @@ pub struct GitWorkingEntry {
 /// One worktree of the repository. The main worktree is listed first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitWorktree {
+    /// Distinct staged, unstaged, and untracked paths; absent when unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u32>,
     pub path: String,
-    /// The branch checked out there, or None when that worktree's HEAD is detached.
+    /// Short local branch name, or None when that worktree has no attached branch.
     pub branch: Option<String>,
     pub main: bool,
 }
@@ -83,7 +90,12 @@ pub struct GitSnapshot {
     pub refs: Vec<GitRef>,
     /// Actual repository recovery markers; mutations refuse an active operation.
     pub active_operations: Vec<String>,
-    pub unsupported_operations: Vec<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitRefs {
+    pub scope: GitScope,
+    pub head_ref: Option<String>,
+    pub refs: Vec<GitRef>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitCommit {
@@ -126,12 +138,20 @@ pub struct GitHistoryPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitQueryResult {
     Context(context::GitRepositoryContext),
-    /// A context read for an authorized ordinary folder without a repository.
+    /// A context or checkout read for an authorized ordinary folder without a repository.
     NoRepository {
         scope: GitScope,
     },
+    Checkout {
+        scope: GitScope,
+        checkouts: Vec<GitWorktree>,
+    },
     Snapshot(GitSnapshot),
-    Worktrees(Vec<GitWorktree>),
+    Refs(GitRefs),
+    Worktrees {
+        scope: GitScope,
+        worktrees: Vec<GitWorktree>,
+    },
     Operations(GitOperationsResult),
     Graph(GitHistoryPage),
 }
@@ -139,9 +159,11 @@ pub enum GitQueryResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum GitOperation {
-    /// Switches to an existing local branch whose tip is still `object_id`. Git refuses a switch that
-    /// would overwrite local changes, and that refusal is kept as the outcome.
+    /// Switches to an existing local branch. Its observed tip must match `object_id` before switching.
     SwitchBranch { branch: String, object_id: String },
+    /// Save the reviewed index, working files and untracked files before switching.
+    /// The stash remains available even if the subsequent switch is refused.
+    SwitchBranchWithStash { branch: String, object_id: String },
     /// Adds a worktree at `.kanto/worktrees/<branch>` on a new branch starting at `commit`.
     AddWorktree { branch: String, commit: String },
 }
@@ -162,9 +184,6 @@ pub struct GitPreview {
     /// Distinct from GitSnapshot.state; required on every apply.
     pub expected_state: String,
     pub summary: String,
-    pub requires_confirmation: bool,
-    /// Bound to scope + exact operation + observed state, not an authorization token.
-    pub confirmation: String,
     pub notices: Vec<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,16 +195,23 @@ pub struct GitApplyRequest {
     pub operation: GitOperation,
     /// Forward GitPreview.expected_state unchanged, never the broad snapshot state.
     pub expected_state: String,
-    /// Only supplied after deliberate confirmation of consequential preview.
-    pub confirmation: Option<String>,
 }
+/// Notice in a successful SwitchBranch record if the observed checkout differs from the preview.
+pub const SWITCH_MISMATCH: &str =
+    "Git switched, but the current branch or tip does not match the preview.";
+
+/// Notice in a successful AddWorktree record if its ignore rule could not be saved.
+pub const WORKTREE_IGNORE_WARNING: &str =
+    "Worktree created, but its ignore rule could not be saved.";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GitApplyResult {
     /// A retained durable fact (duplicate admission or no after-snapshot).
     /// This response does not start or replay any additional effect.
     Recorded { operation: GitOperationRecord },
-    /// previous_state echoes the accepted full preview binding, not a query guard.
+    /// Echoes the admitted request ID and full preview binding, not a query guard.
     Applied {
+        request_id: String,
         previous_state: String,
         snapshot: GitSnapshot,
     },
@@ -222,7 +248,7 @@ mod tests {
     #[test]
     fn public_intent_cannot_contain_commands_or_unsaved_buffers() {
         let value = serde_json::json!({"scope":{"runtime_id":"r","project_directory_id":"p","chat_id":1},
-            "request_id":"captured-request-0001","operation":{"SwitchBranch":{"branch":"topic","object_id":"a"}},"expected_state":"s","confirmation":null,"command":"git add ."});
+            "request_id":"captured-request-0001","operation":{"SwitchBranch":{"branch":"topic","object_id":"a"}},"expected_state":"s","command":"git add ."});
         assert!(serde_json::from_value::<GitApplyRequest>(value).is_err());
         assert!(serde_json::from_value::<GitOperation>(
             serde_json::json!({"Shell":"git reset --hard"})

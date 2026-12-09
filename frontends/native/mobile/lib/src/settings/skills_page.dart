@@ -1,23 +1,35 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 
-import 'focus_settings_dialog.dart' show focusSettingsBackground;
-import 'package:flutter/services.dart';
-
 import '../bridge.dart';
 import '../color_tokens.dart';
+import '../grabber_sheet.dart';
+import '../loading_spinner.dart';
+import '../mock_icons.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart' as api;
-import 'phone_settings_detail.dart';
+import 'focus_settings_dialog.dart' show focusSettingsBackground;
 import 'phone_preferences.dart';
+import 'phone_settings_detail.dart';
 import 'settings_widgets.dart';
 
+/// Skills, after the mock's SkillsPanel: project chips, then your skills and
+/// the chosen project's, each with its switch, and one "Add skill" row.
 class SkillsPage extends StatefulWidget {
-  const SkillsPage({super.key, required this.bridge, required this.machineId});
+  const SkillsPage({
+    super.key,
+    required this.bridge,
+    required this.machineId,
+    this.project,
+  });
 
   final KantoBridge bridge;
   final String? machineId;
+
+  /// Opens filtered to this project's skills; its value is the directory id.
+  final api.ProjectChoice? project;
 
   @override
   State<SkillsPage> createState() => _SkillsPageState();
@@ -25,15 +37,17 @@ class SkillsPage extends StatefulWidget {
 
 class _SkillsPageState extends State<SkillsPage> {
   final _skills = SettingsRead<List<api.PhoneSkillCopy>>();
+  final _projects = SettingsRead<List<api.ProjectChoice>>();
+  late api.ProjectChoice? _project = widget.project;
   final _feedback = PhoneSettingsFeedback();
   int _resource = 0;
   bool _busy = false;
-  final _menu = GlobalKey<PopupMenuButtonState<bool>>();
 
   @override
   void initState() {
     super.initState();
     _reload();
+    _loadProjects();
   }
 
   @override
@@ -45,7 +59,10 @@ class _SkillsPageState extends State<SkillsPage> {
       _busy = false;
       _feedback.clear();
       _skills.cancel(clear: true);
+      _projects.cancel(clear: true);
+      _project = null;
       _reload();
+      _loadProjects();
     }
   }
 
@@ -53,17 +70,74 @@ class _SkillsPageState extends State<SkillsPage> {
   void dispose() {
     _feedback.clear();
     _skills.cancel();
+    _projects.cancel();
     super.dispose();
   }
 
-  void _reload() {
+  Future<void> _reload() async {
     final machineId = widget.machineId;
-    final bridge = widget.bridge;
     if (machineId == null) return;
-    _skills.load(
-      () async => (await bridge.skillsList(machineId)).entries,
+    final bridge = widget.bridge;
+    final project = _project;
+    final scope = project == null
+        ? const api.PhoneSkillListingScope.personal()
+        : api.PhoneSkillListingScope.project(directoryId: project.value);
+    final resource = _resource;
+    await _skills.load(
+      () async {
+        final entries = <api.PhoneSkillCopy>[];
+        final seen = <String>{};
+        String? cursor;
+        do {
+          final page = await bridge.skillsList(
+            machineId,
+            scope: scope,
+            cursor: cursor,
+          );
+          entries.addAll(page.entries);
+          cursor = page.nextCursor;
+          if (cursor != null && !seen.add(cursor)) {
+            throw StateError('The skill list did not advance.');
+          }
+        } while (cursor != null && mounted && resource == _resource);
+        return entries;
+      },
       () => setState(() {}),
+      onRetry: () => setState(() {}),
     );
+  }
+
+  Future<void> _loadProjects() async {
+    final machineId = widget.machineId;
+    if (machineId == null) return;
+    final bridge = widget.bridge;
+    await _projects.load(
+      () => bridge.botProjects(machineId),
+      () {
+        final selected = _project?.value;
+        if (selected != null &&
+            !_projects.value!.any((project) => project.value == selected)) {
+          _selectProject(null);
+        } else {
+          setState(() {});
+        }
+      },
+      onRetry: () => setState(() {}),
+    );
+  }
+
+  Future<void> _refresh() async {
+    await Future.wait([_reload(), _loadProjects()]);
+  }
+
+  void _selectProject(api.ProjectChoice? project) {
+    if (_project?.value != project?.value) {
+      setState(() {
+        _project = project;
+        _skills.cancel(clear: true);
+      });
+    }
+    _reload();
   }
 
   Future<void> _change(
@@ -87,151 +161,267 @@ class _SkillsPageState extends State<SkillsPage> {
     if (mounted && resource == _resource) _reload();
   }
 
-  Future<void> _openInstaller(bool git) async {
+  Future<void> _addSkill() async {
     final machineId = widget.machineId;
-    if (machineId == null) return;
+    if (machineId == null || _busy) return;
+    _feedback.clear();
+    final git = await showPhoneChoiceSheet<bool>(
+      context,
+      title: 'Add skill',
+      choices: const [
+        PhoneChoice(true, 'From git URL…', icon: 'branch'),
+        PhoneChoice(false, 'From folder…', icon: 'folder'),
+      ],
+    );
+    if (git == null || !mounted) return;
     final bridge = widget.bridge;
     final resource = _resource;
-    _feedback.clear();
     final preferences = PhonePreferencesScope.maybeOf(context);
-    final destination = await Navigator.of(context).push<_InstalledSkill>(
-      RawDialogRoute<_InstalledSkill>(
-        barrierDismissible: true,
-        barrierLabel: 'Close',
-        barrierColor: const Color(0x80000000),
-        transitionDuration: phoneMotionDuration(context, 140),
-        pageBuilder: (_, _, _) {
-          final dialog = _SkillInstall(
-            bridge: bridge,
-            machineId: machineId,
-            git: git,
-          );
-          return preferences == null
-              ? dialog
-              : PhonePreferencesScope(preferences: preferences, child: dialog);
-        },
-        transitionBuilder: (_, animation, _, child) => FadeTransition(
-          opacity: animation.drive(CurveTween(curve: Curves.easeOut)),
-          child: child,
-        ),
-      ),
+    final destination = await showPhoneSheet<api.ProjectChoice>(
+      context: context,
+      builder: (_) {
+        final sheet = _SkillInstall(
+          bridge: bridge,
+          machineId: machineId,
+          git: git,
+          project: _project,
+        );
+        return preferences == null
+            ? sheet
+            : PhonePreferencesScope(preferences: preferences, child: sheet);
+      },
     );
     if (destination == null || !mounted || resource != _resource) return;
-    _reload();
-    if (destination == _InstalledSkill.global) {
-      _feedback.begin(context)('Installed globally.');
+    _selectProject(destination.value.isEmpty ? null : destination);
+    if (destination.value.isEmpty) {
+      _feedback.begin(context)('Installed for you.');
     }
+  }
+
+  Widget _row(api.PhoneSkillCopy copy, List<api.PhoneSkillCopy> all) {
+    final replaces =
+        copy.target.scope == api.PhoneSkillScope.project &&
+        all.any(
+          (other) =>
+              other.target.scope == api.PhoneSkillScope.personal &&
+              other.target.name == copy.target.name,
+        );
+    final name = copy.target.name;
+    return SettingsSwitchRow(
+      key: ValueKey(copy.path),
+      title: name,
+      icon: 'book',
+      note: switch ([
+        if (replaces) 'Replaces your personal skill',
+        if (copy.description.isNotEmpty) copy.description,
+      ].join(' · ')) {
+        '' => null,
+        final note => note,
+      },
+      value: copy.enabled,
+      onChanged: _busy
+          ? null
+          : (value) => _change(
+              () => widget.bridge.setSkillEnabled(
+                machineId: widget.machineId!,
+                name: name,
+                enabled: value,
+              ),
+              value
+                  ? "Couldn't turn the skill on."
+                  : "Couldn't turn the skill off.",
+            ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
     final skills = _skills.value;
-    Widget heading(String text, double size) => Text(
-      text,
-      style: TextStyle(
-        color: colors.textPrimary,
-        fontSize: size,
-        fontWeight: FontWeight.w600,
-        height: 1.5,
+    final projects = _projects.value ?? const <api.ProjectChoice>[];
+    final projectChoices = [
+      ...projects,
+      if (_project case final selected?)
+        if (!projects.any((project) => project.value == selected.value))
+          selected,
+    ];
+    final yours = [
+      for (final copy in skills ?? const <api.PhoneSkillCopy>[])
+        if (copy.target.scope == api.PhoneSkillScope.personal) copy,
+    ]..sort((a, b) => a.target.name.compareTo(b.target.name));
+    final theirs = [
+      for (final copy in skills ?? const <api.PhoneSkillCopy>[])
+        if (copy.target.scope == api.PhoneSkillScope.project) copy,
+    ]..sort((a, b) => a.target.name.compareTo(b.target.name));
+    Widget group(
+      String label,
+      String icon,
+      List<api.PhoneSkillCopy> rows, {
+      bool add = false,
+    }) => PhoneSettingsSection(
+      title: label,
+      count: rows.isEmpty ? null : rows.length,
+      leading: MockIcon(icon, size: 13.5),
+      child: PhoneSettingsCard(
+        iconRows: true,
+        children: [
+          if (rows.isEmpty) const PhoneEmptyLine('No skills yet'),
+          for (final copy in rows) _row(copy, skills!),
+          if (add)
+            PhoneAddRow(
+              label: 'Add skill',
+              onTap: _busy ? null : () => unawaited(_addSkill()),
+            ),
+        ],
       ),
-    );
-    Widget paragraph(String text) => Text(
-      text,
-      style: TextStyle(color: colors.textMuted, fontSize: 12, height: 1.4),
     );
     return PhoneSettingsDetail(
       surfaceColor: focusSettingsBackground(context),
       title: 'Skills',
+      onRefresh: _refresh,
       children: [
-        heading('Skills', 16),
-        const SizedBox(height: 16),
         if (widget.machineId == null)
-          const SettingsNote('No machine is chosen.'),
-        Row(
-          children: [
-            Expanded(child: heading('Installed', 14)),
-            PopupMenuButton<bool>(
-              key: _menu,
-              popUpAnimationStyle: AnimationStyle.noAnimation,
-              tooltip: 'Install',
-              enabled: !_busy && widget.machineId != null,
-              onSelected: _openInstaller,
-              itemBuilder: (_) => [
-                for (final (git, label) in [
-                  (true, 'From git URL…'),
-                  (false, 'From folder…'),
-                ])
-                  PopupMenuItem(
-                    value: git,
-                    padding: EdgeInsets.zero,
-                    child: _SkillControl(
-                      border: false,
-                      onPressed: () => Navigator.pop(context, git),
-                      child: Text(label),
-                    ),
-                  ),
-              ],
-              child: _SkillControl(
-                onPressed: _busy || widget.machineId == null
-                    ? null
-                    : () => _menu.currentState!.showButtonMenu(),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.add, size: 14),
-                    SizedBox(width: 6),
-                    Text('Install'),
-                    SizedBox(width: 6),
-                    Icon(Icons.keyboard_arrow_down, size: 12),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        if (skills != null)
-          if (skills.isEmpty)
-            paragraph('No skills are installed yet.')
-          else
-            for (final skill in skills)
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text(skill.target.name),
-                subtitle: Text(
-                  [skill.description, skill.scopeLabel].join('\n'),
-                ),
-                value: skill.enabled,
+          const SettingsNote('No machine is chosen.')
+        else ...[
+          if (projectChoices.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14.4),
+              child: _FilterChips(
+                value: _project?.value ?? '',
+                options: [
+                  ('', 'Yours'),
+                  for (final project in projectChoices)
+                    (project.value, project.label),
+                ],
                 onChanged: _busy
                     ? null
-                    : (value) => _change(
-                        () => widget.bridge.setSkillEnabled(
-                          machineId: widget.machineId!,
-                          name: skill.target.name,
-                          enabled: value,
-                        ),
-                        value
-                            ? "Couldn't turn the skill on. Try again."
-                            : "Couldn't turn the skill off. Try again.",
+                    : (value) => _selectProject(
+                        projectChoices
+                            .where((project) => project.value == value)
+                            .firstOrNull,
                       ),
               ),
+            ),
+          if (_projects.retrying)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: PhoneRowButton(
+                label: 'Retry loading projects',
+                onPressed: () {
+                  setState(() {});
+                  _loadProjects();
+                },
+              ),
+            ),
+          // A refresh that fails behind a shown list stays quiet: the list
+          // stays and the read retries.
+          if (skills == null && _skills.retrying)
+            Row(
+              children: [
+                const Expanded(child: SettingsNote('Retrying skills…')),
+                PhoneRowButton(
+                  label: 'Retry now',
+                  onPressed: () {
+                    setState(() {});
+                    _reload();
+                  },
+                ),
+              ],
+            )
+          else if (skills == null)
+            const LoadingSpinner('Loading skills')
+          else ...[
+            group('Yours', 'user', yours, add: true),
+            if (_project case final project?)
+              group(project.label, 'folder', theirs),
+          ],
+        ],
       ],
     );
   }
 }
 
-enum _InstalledSkill { global, project }
+/// The mock's FilterChips: one row of pills, the picked one filled.
+class _FilterChips extends StatelessWidget {
+  const _FilterChips({
+    required this.value,
+    required this.options,
+    required this.onChanged,
+  });
 
+  final String value;
+  final List<(String, String)> options;
+  final ValueChanged<String>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    return Semantics(
+      label: 'Show skills for',
+      container: true,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          spacing: 6.3,
+          children: [
+            for (final (option, label) in options)
+              Semantics(
+                selected: option == value,
+                button: true,
+                child: Material(
+                  color: option == value ? colors.raised : Colors.transparent,
+                  shape: StadiumBorder(
+                    side: BorderSide(
+                      color: option == value
+                          ? colors.textMuted
+                          : colors.border,
+                    ),
+                  ),
+                  child: InkWell(
+                    customBorder: const StadiumBorder(),
+                    onTap: onChanged == null ? null : () => onChanged!(option),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 11.7,
+                        vertical: 6.3,
+                      ),
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          color: option == value
+                              ? colors.textPrimary
+                              : colors.textMuted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The mock's SkillInstall sheet: the source with Preview in its field, the
+/// skills it holds, the chosen one's files and SKILL.md, where it goes and one
+/// Install button.
 class _SkillInstall extends StatefulWidget {
   const _SkillInstall({
     required this.bridge,
     required this.machineId,
     required this.git,
+    required this.project,
   });
   final KantoBridge bridge;
   final String machineId;
   final bool git;
+
+  /// Where it installs at first: the chip picked on the page, or yours.
+  final api.ProjectChoice? project;
+
   @override
   State<_SkillInstall> createState() => _SkillInstallState();
 }
@@ -239,17 +429,33 @@ class _SkillInstall extends StatefulWidget {
 class _SkillInstallState extends State<_SkillInstall> {
   final _source = TextEditingController();
   final _feedback = PhoneSettingsFeedback();
-  final _errorLine = GlobalKey();
-  late final _projects = widget.bridge.botProjects(widget.machineId);
+  final _projects = SettingsRead<List<api.ProjectChoice>>();
   List<dynamic>? _found;
   Map<String, dynamic>? _chosen;
   String? _previewSource;
-  String _to = '';
+  late api.ProjectChoice? _destination = widget.project;
   String? _error;
   bool _busy = false;
+  bool _installing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProjects();
+  }
+
+  Future<void> _loadProjects() async {
+    setState(() {});
+    await _projects.load(
+      () => widget.bridge.botProjects(widget.machineId),
+      () => setState(() {}),
+      onRetry: () => setState(() {}),
+    );
+  }
 
   @override
   void dispose() {
+    _projects.cancel();
     _feedback.clear();
     _source.dispose();
     super.dispose();
@@ -288,7 +494,7 @@ class _SkillInstallState extends State<_SkillInstall> {
         });
       }
     } catch (_) {
-      finish("Couldn't preview the skill. Try again.");
+      finish("Couldn't preview the skill.");
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -298,9 +504,11 @@ class _SkillInstallState extends State<_SkillInstall> {
     if (_busy || _chosen == null || _previewSource != _source.text.trim()) {
       return;
     }
-    _feedback.clear();
+    final finish = _feedback.begin(context);
+    final destination = _destination;
     setState(() {
       _busy = true;
+      _installing = true;
       _error = null;
     });
     try {
@@ -309,636 +517,260 @@ class _SkillInstallState extends State<_SkillInstall> {
         jsonEncode({
           'source': _previewSource,
           'name': _chosen!['name'],
-          'scope': _to.isEmpty ? 'personal' : 'project',
-          'project_directory_id': _to.isEmpty ? null : _to,
+          'git_commit': ?_chosen!['git_commit'],
+          'scope': destination == null ? 'personal' : 'project',
+          'project_directory_id': destination?.value,
         }),
       );
       if (mounted) {
-        Navigator.of(context).pop(
-          _to.isEmpty ? _InstalledSkill.global : _InstalledSkill.project,
-        );
+        Navigator.of(
+          context,
+        ).pop(destination ?? const api.ProjectChoice(value: '', label: 'Yours'));
       }
     } catch (_) {
       if (mounted) {
-        setState(() => _error = "Couldn't install the skill. Try again.");
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          final line = _errorLine.currentContext;
-          if (line != null) Scrollable.ensureVisible(line);
-        });
+        finish(
+          widget.git
+              ? "Couldn't install the skill. Preview it again."
+              : "Couldn't install the skill.",
+        );
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _installing = false;
+        });
+      }
     }
   }
 
   Future<void> _pickPlace(List<api.ProjectChoice> projects) async {
-    final chosen = await showPhoneSheet<String>(
-      context: context,
-      builder: (context) => Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
+    final chosen = await showPhoneChoiceSheet<String>(
+      context,
+      title: 'Install to',
+      selected: _destination?.value ?? '',
+      choices: [
+        const PhoneChoice('', 'Yours', icon: 'user'),
+        for (final project in projects)
+          PhoneChoice(project.value, project.label, icon: 'folder'),
+      ],
+    );
+    if (chosen == null || !mounted) return;
+    _feedback.clear();
+    setState(
+      () => _destination = projects
+          .where((project) => project.value == chosen)
+          .firstOrNull,
+    );
+  }
+
+  static String _bytes(int value) {
+    if (value < 1024) return '$value B';
+    if (value < 1024 * 1024) {
+      return '${(value / 1024).toStringAsFixed(value < 10240 ? 1 : 0)} KB';
+    }
+    return '${(value / 1024 / 1024).toStringAsFixed(1)} MB';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final chosen = _chosen;
+    final found = _found;
+    final projects = _projects.value;
+    final mono = TextStyle(
+      color: colors.textPrimary,
+      fontFamily: 'Phone Mono',
+      fontSize: 12.6,
+    );
+    final ready =
+        !_busy && chosen != null && _previewSource == _source.text.trim();
+    return PopScope(
+      canPop: !_installing,
+      child: Theme(
+        data: Theme.of(context).copyWith(
+          inputDecorationTheme: phoneFieldDecorationTheme(colors),
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .9,
+          ),
+          child: GrabberSheetBody(
+            footer: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Expanded(child: Text('Install to')),
-                _SkillControl(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text('Close'),
+                if (found != null)
+                  PhoneSettingsCard(
+                    iconRows: true,
+                    children: [
+                      PhoneSettingsTile(
+                        title: 'Install to',
+                        iconWidget: const MockIcon('folder', size: 14.4),
+                        value: _destination?.label ?? 'Yours',
+                        onTap: _busy || projects == null
+                            ? null
+                            : () => unawaited(_pickPlace(projects)),
+                      ),
+                    ],
+                  ),
+                if (found != null) const SizedBox(height: 10.8),
+                PhoneSheetAction(
+                  label: _installing ? 'Installing…' : 'Install',
+                  onPressed: ready ? _install : null,
                 ),
               ],
             ),
-            Flexible(
-              child: SingleChildScrollView(
-                child: Column(
+            children: [
+              PhoneSheetTitle(
+                widget.git ? 'Install from git URL' : 'Install from folder',
+              ),
+              PhoneField(
+                label: widget.git ? 'Git URL' : 'Folder',
+                child: Row(
+                  spacing: 7.2,
                   children: [
-                    for (final place in [
-                      const api.ProjectChoice(value: '', label: 'Global'),
-                      ...projects,
-                    ])
-                      _SkillControl(
-                        border: false,
-                        selected: _to == place.value,
-                        onPressed: () => Navigator.pop(context, place.value),
-                        child: Row(
-                          children: [
-                            Expanded(child: Text(place.label)),
-                            if (_to == place.value) const Text('✓ Selected'),
-                          ],
+                    Expanded(
+                      child: TextField(
+                        controller: _source,
+                        autofocus: true,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        enabled: !_installing,
+                        style: mono,
+                        decoration: InputDecoration(
+                          hintText: widget.git
+                              ? 'https://github.com/owner/skills.git'
+                              : '/home/you/skills/my-skill',
                         ),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (chosen != null && mounted) {
-      _feedback.clear();
-      setState(() => _to = chosen);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    final media = MediaQuery.of(context);
-    final chosen = _chosen;
-    Widget field(String label, Widget child) => Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(label, style: TextStyle(color: colors.textMuted, fontSize: 12)),
-        const SizedBox(height: 6),
-        child,
-      ],
-    );
-    Widget card(Widget child, {bool code = false}) => Container(
-      decoration: BoxDecoration(
-        color: code ? colors.canvas : colors.panel,
-        border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(code ? 8 : 12),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: child,
-    );
-    String bytes(int value) {
-      if (value < 1024) return '$value B';
-      if (value < 1024 * 1024) {
-        return '${(value / 1024).toStringAsFixed(value < 10240 ? 1 : 0)} KB';
-      }
-      return '${(value / 1024 / 1024).toStringAsFixed(1)} MB';
-    }
-
-    return SafeArea(
-      child: Align(
-        alignment: Alignment.bottomCenter,
-        child: Padding(
-          padding: EdgeInsets.only(bottom: media.viewInsets.bottom),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight:
-                  (media.size.height -
-                      media.viewInsets.bottom -
-                      media.padding.top) *
-                  .92,
-            ),
-            child: Material(
-              color: colors.panel,
-              shape: RoundedRectangleBorder(
-                side: BorderSide(color: colors.border),
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(16),
-                ),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: DefaultTextStyle(
-                style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 14,
-                  fontFamily: 'Phone Sans',
-                  letterSpacing: 0,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(18, 14, 14, 10),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Text(
-                              widget.git
-                                  ? 'Install from git URL'
-                                  : 'Install from folder',
-                              style: const TextStyle(
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ),
-                          _SkillControl(
-                            border: false,
-                            onPressed: _busy
-                                ? null
-                                : () => Navigator.pop(context),
-                            child: const Tooltip(
-                              message: 'Close',
-                              child: Icon(Icons.close, size: 16),
-                            ),
-                          ),
-                        ],
+                        onChanged: (_) {
+                          _feedback.clear();
+                          setState(() {
+                            _found = null;
+                            _chosen = null;
+                            _error = null;
+                          });
+                        },
+                        onSubmitted: (_) => _preview(),
                       ),
                     ),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            field(
-                              widget.git ? 'Git URL' : 'Folder',
-                              Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  TextField(
-                                    controller: _source,
-                                    enabled: !_busy,
-                                    style: TextStyle(
-                                      color: colors.textPrimary,
-                                      fontSize: 14,
-                                      fontFamily: 'Phone Mono',
-                                    ),
-                                    decoration: InputDecoration(
-                                      hintText: widget.git
-                                          ? 'https://github.com/owner/skills.git'
-                                          : '/home/you/skills/my-skill',
-                                      hintStyle: TextStyle(
-                                        color: colors.textMuted,
-                                        fontSize: 14,
-                                      ),
-                                      isDense: true,
-                                      filled: false,
-                                      constraints: const BoxConstraints(
-                                        minHeight: 44,
-                                      ),
-                                      contentPadding:
-                                          const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                            vertical: 12,
-                                          ),
-                                      enabledBorder: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(8),
-                                        borderSide: BorderSide(
-                                          color: colors.border,
-                                        ),
-                                      ),
-                                      focusedBorder: OutlineInputBorder(
-                                        borderRadius: BorderRadius.circular(8),
-                                        borderSide: BorderSide(
-                                          color: colors.textMuted,
-                                        ),
-                                      ),
-                                    ),
-                                    onChanged: (_) {
-                                      _feedback.clear();
-                                      setState(() {
-                                        _found = null;
-                                        _chosen = null;
-                                        _previewSource = null;
-                                        _error = null;
-                                      });
-                                    },
-                                    onSubmitted: (_) => _preview(),
-                                  ),
-                                  const SizedBox(height: 8),
-                                  _SkillControl(
-                                    onPressed:
-                                        _busy || _source.text.trim().isEmpty
-                                        ? null
-                                        : _preview,
-                                    child: const Text('Preview'),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (_error != null)
-                              Padding(
-                                key: _errorLine,
-                                padding: const EdgeInsets.only(top: 16),
-                                child: Text(
-                                  _error!,
-                                  style: TextStyle(
-                                    color: colors.danger,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
-                            if (_found != null) ...[
-                              const SizedBox(height: 16),
-                              field(
-                                _found!.length == 1
-                                    ? 'Skill'
-                                    : '${_found!.length} skills',
-                                card(
-                                  Column(
-                                    children: [
-                                      for (final item in _found!)
-                                        _SkillControl(
-                                          border: false,
-                                          onPressed: _busy
-                                              ? null
-                                              : () {
-                                                  _feedback.clear();
-                                                  setState(
-                                                    () => _chosen =
-                                                        item
-                                                            as Map<
-                                                              String,
-                                                              dynamic
-                                                            >,
-                                                  );
-                                                },
-                                          child: Row(
-                                            children: [
-                                              Expanded(
-                                                child: Column(
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment.start,
-                                                  children: [
-                                                    Text(
-                                                      item['name'] as String,
-                                                      style: const TextStyle(
-                                                        fontWeight:
-                                                            FontWeight.w500,
-                                                      ),
-                                                    ),
-                                                    Text(
-                                                      item['description']
-                                                          as String,
-                                                      style: TextStyle(
-                                                        color: colors.textMuted,
-                                                        fontSize: 12,
-                                                        height: 1.45,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ),
-                                              ),
-                                              if (item['has_scripts'] == true)
-                                                Container(
-                                                  margin:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 8,
-                                                      ),
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 7,
-                                                        vertical: 3,
-                                                      ),
-                                                  decoration: BoxDecoration(
-                                                    color: const Color(
-                                                      0x2ed9a23b,
-                                                    ),
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          6,
-                                                        ),
-                                                  ),
-                                                  child: const Text(
-                                                    'Has scripts',
-                                                    style: TextStyle(
-                                                      color: Color(0xffd9a23b),
-                                                      fontSize: 11,
-                                                    ),
-                                                  ),
-                                                ),
-                                              SizedBox(
-                                                width: 18,
-                                                child:
-                                                    chosen?['name'] ==
-                                                        item['name']
-                                                    ? const Icon(
-                                                        Icons.check,
-                                                        size: 15,
-                                                      )
-                                                    : null,
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ],
-                            if (chosen != null) ...[
-                              const SizedBox(height: 16),
-                              field(
-                                'Files · ${chosen['total_files']}',
-                                card(
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      vertical: 4,
-                                    ),
-                                    child: Column(
-                                      children: [
-                                        for (final file in chosen['files'])
-                                          Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 14,
-                                            ),
-                                            child: ConstrainedBox(
-                                              constraints: const BoxConstraints(
-                                                minHeight: 30,
-                                              ),
-                                              child: Row(
-                                                children: [
-                                                  Expanded(
-                                                    child: Text(
-                                                      file['path'] as String,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style: const TextStyle(
-                                                        fontFamily:
-                                                            'Phone Mono',
-                                                        fontSize: 12,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 12),
-                                                  Text(
-                                                    bytes(file['bytes'] as int),
-                                                    style: TextStyle(
-                                                      color: colors.textMuted,
-                                                      fontSize: 11,
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        if ((chosen['total_files'] as int) >
-                                            (chosen['files'] as List).length)
-                                          Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 14,
-                                              vertical: 6,
-                                            ),
-                                            child: Text(
-                                              '${chosen['total_files'] - (chosen['files'] as List).length} more',
-                                              style: TextStyle(
-                                                color: colors.textMuted,
-                                                fontSize: 12,
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 16),
-                              field(
-                                'SKILL.md',
-                                card(
-                                  ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxHeight: 220,
-                                    ),
-                                    child: SingleChildScrollView(
-                                      padding: const EdgeInsets.all(12),
-                                      child: SelectableText(
-                                        chosen['instructions'] as String,
-                                        style: TextStyle(
-                                          color: colors.textPrimary,
-                                          fontFamily: 'Phone Mono',
-                                          fontSize: 12,
-                                          height: 1.55,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  code: true,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ),
-                    Container(
-                      padding: EdgeInsets.fromLTRB(
-                        12,
-                        10,
-                        12,
-                        10 + media.padding.bottom,
-                      ),
-                      decoration: BoxDecoration(
-                        border: Border(top: BorderSide(color: colors.border)),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          if (_found != null) ...[
-                            FutureBuilder<List<api.ProjectChoice>>(
-                              future: _projects,
-                              builder: (context, snapshot) {
-                                final projects =
-                                    snapshot.data ??
-                                    const <api.ProjectChoice>[];
-                                final label = _to.isEmpty
-                                    ? 'Global'
-                                    : projects
-                                          .firstWhere((p) => p.value == _to)
-                                          .label;
-                                return Row(
-                                  children: [
-                                    Text(
-                                      'Install to',
-                                      style: TextStyle(
-                                        color: colors.textMuted,
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 8),
-                                    SizedBox(
-                                      width: 180,
-                                      child: _SkillControl(
-                                        onPressed: _busy
-                                            ? null
-                                            : () => _pickPlace(projects),
-                                        child: Row(
-                                          children: [
-                                            Expanded(child: Text(label)),
-                                            const Icon(
-                                              Icons.keyboard_arrow_down,
-                                              size: 16,
-                                            ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                );
-                              },
-                            ),
-                            const SizedBox(height: 8),
-                          ],
-                          Wrap(
-                            alignment: WrapAlignment.end,
-                            spacing: 8,
-                            runSpacing: 8,
-                            children: [
-                              _SkillControl(
-                                onPressed: _busy
-                                    ? null
-                                    : () => Navigator.pop(context),
-                                child: const Text('Cancel'),
-                              ),
-                              _SkillControl(
-                                primary: true,
-                                onPressed:
-                                    _busy ||
-                                        chosen == null ||
-                                        _previewSource != _source.text.trim()
-                                    ? null
-                                    : _install,
-                                child: Text(_to.isEmpty ? 'Install globally' : 'Install'),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
+                    PhoneRowButton(
+                      label: 'Preview',
+                      busy: _busy && found == null,
+                      onPressed: _busy || _source.text.trim().isEmpty
+                          ? null
+                          : _preview,
                     ),
                   ],
                 ),
               ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// The mock has no separate active paint: a pressed control keeps its hover paint.
-class _SkillControl extends StatefulWidget {
-  const _SkillControl({
-    required this.onPressed,
-    required this.child,
-    this.primary = false,
-    this.border = true,
-    this.selected = false,
-  });
-  final VoidCallback? onPressed;
-  final Widget child;
-  final bool primary;
-  final bool border;
-  final bool selected;
-  @override
-  State<_SkillControl> createState() => _SkillControlState();
-}
-
-class _SkillControlState extends State<_SkillControl> {
-  bool _hover = false, _focus = false, _pressed = false;
-  @override
-  Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    final enabled = widget.onPressed != null;
-    final hot = enabled && (_hover || _focus || _pressed || widget.selected);
-    return Opacity(
-      opacity: enabled
-          ? widget.primary && hot
-                ? .88
-                : 1
-          : .45,
-      child: FocusableActionDetector(
-        enabled: enabled,
-        mouseCursor: enabled
-            ? SystemMouseCursors.click
-            : SystemMouseCursors.basic,
-        onShowFocusHighlight: (v) => setState(() => _focus = v),
-        onShowHoverHighlight: (v) => setState(() => _hover = v),
-        shortcuts: const {
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-        },
-        actions: {
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onPressed?.call();
-              return null;
-            },
-          ),
-        },
-        child: Semantics(
-          button: true,
-          enabled: enabled,
-          child: GestureDetector(
-            onTap: widget.onPressed,
-            onTapDown: enabled ? (_) => setState(() => _pressed = true) : null,
-            onTapUp: (_) => setState(() => _pressed = false),
-            onTapCancel: () => setState(() => _pressed = false),
-            child: AnimatedContainer(
-              duration: phoneMotionDuration(context, 120),
-              curve: const Cubic(.25, .1, .25, 1),
-              constraints: const BoxConstraints(minHeight: 44, minWidth: 44),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              decoration: BoxDecoration(
-                color: widget.primary
-                    ? colors.textPrimary
-                    : hot
-                    ? colors.hover
-                    : Colors.transparent,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: _focus
-                      ? colors.textMuted
-                      : widget.primary
-                      ? colors.textPrimary
-                      : widget.border
-                      ? colors.border
-                      : Colors.transparent,
-                ),
-              ),
-              child: IconTheme(
-                data: IconThemeData(
-                  color: widget.primary ? colors.canvas : colors.textPrimary,
-                ),
-                child: DefaultTextStyle.merge(
-                  style: TextStyle(
-                    color: widget.primary ? colors.canvas : colors.textPrimary,
-                    fontSize: 14,
-                    fontWeight: FontWeight.w400,
-                    letterSpacing: 0,
+              if (_error case final error?) SettingsNote(error, isError: true),
+              if (found != null && _projects.retrying)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: PhoneRowButton(
+                    label: 'Retry loading projects',
+                    onPressed: _busy ? null : _loadProjects,
                   ),
-                  child: widget.child,
                 ),
-              ),
-            ),
+              if (found != null) ...[
+                const SizedBox(height: 14.4),
+                PhoneField(
+                  label: found.length == 1 ? 'Skill' : '${found.length} skills',
+                  child: PhoneSettingsCard(
+                    children: [
+                      if (found.isEmpty)
+                        const PhoneEmptyLine('No skills found'),
+                      for (final raw in found)
+                        if (raw case final Map<String, dynamic> item)
+                          PhoneSettingsTile(
+                            title: item['name'] as String,
+                            subtitle: item['description'] as String?,
+                            onTap: _busy
+                                ? null
+                                : () => setState(() => _chosen = item),
+                            trailing: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              spacing: 7.2,
+                              children: [
+                                if (item['has_scripts'] == true)
+                                  const PhoneChip('Has scripts'),
+                                SizedBox(
+                                  width: 16,
+                                  child: chosen?['name'] == item['name']
+                                      ? MockIcon(
+                                          'check',
+                                          size: 15,
+                                          color: colors.link,
+                                        )
+                                      : null,
+                                ),
+                              ],
+                            ),
+                          ),
+                    ],
+                  ),
+                ),
+              ],
+              if (chosen != null) ...[
+                const SizedBox(height: 14.4),
+                PhoneField(
+                  label: 'Files · ${chosen['total_files']}',
+                  child: PhoneSettingsCard(
+                    children: [
+                      for (final file in chosen['files'] as List)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12.6,
+                            vertical: 7.2,
+                          ),
+                          child: Row(
+                            spacing: 10.8,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  file['path'] as String,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: mono,
+                                ),
+                              ),
+                              Text(
+                                _bytes(file['bytes'] as int),
+                                style: TextStyle(
+                                  color: colors.textMuted,
+                                  fontSize: 11.7,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      if ((chosen['total_files'] as int) >
+                          (chosen['files'] as List).length)
+                        PhoneEmptyLine(
+                          '${(chosen['total_files'] as int) - (chosen['files'] as List).length} more',
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 14.4),
+                PhoneField(
+                  label: 'SKILL.md',
+                  child: Container(
+                    padding: const EdgeInsets.all(10.8),
+                    decoration: BoxDecoration(
+                      color: colors.canvas,
+                      border: Border.all(color: colors.border),
+                      borderRadius: BorderRadius.circular(7.2),
+                    ),
+                    child: SelectableText(
+                      chosen['instructions'] as String,
+                      style: mono,
+                    ),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
       ),

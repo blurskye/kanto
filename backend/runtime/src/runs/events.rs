@@ -23,6 +23,7 @@ pub async fn append_event(
     Ok(sequence)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn events_after(
     database: &Database,
     run_id: &str,
@@ -118,85 +119,126 @@ pub async fn persist_unfinished_tools(
     database: &Database,
     chat_id: i64,
     run_id: &str,
+    status: super::lifecycle::TerminalStatus,
     error: &str,
 ) -> anyhow::Result<()> {
-    crate::storage::db::queries::runs::questions::cancel_run(database, run_id).await?;
-    repo::bot_asks::stop_run(database, run_id).await?;
-    let unfinished = repo::events::unfinished_tools(database, run_id).await?;
-    // No writer/transaction is held while the test caller pauses its stale scan.
-    #[cfg(test)]
-    recovery_probe::after_scan().await;
-    let label = if error.to_ascii_lowercase().contains("cancel") {
-        "Cancelled"
-    } else {
-        "Interrupted"
-    };
-    let secret_run = may_hold_secrets(database, run_id).await?;
-    for (call_id, name, target, presentation_json) in unfinished {
-        // Recovery closes the call with an Unknown outcome; it never re-executes
-        // it. MCP and native calls share the canonical result writer, a raced
-        // committed result wins, and repeated recovery cannot duplicate.
-        let mut tx = database.write_transaction().await?;
-        let mcp = repo::engine_mcp::accepted_in(&mut tx, run_id, &call_id).await?;
-        if mcp == Some(false) {
-            continue;
-        }
-        let mut presentation = match presentation_json.as_deref() {
-            Some(json) => serde_json::from_str(json)?,
-            None if mcp.is_some() => {
-                anyhow::bail!("Original MCP presentation is missing; recovery remains unconfirmed.")
-            }
-            None => {
-                let mut presentation = crate::tools::presentation::presentation(&ToolCall {
-                    id: call_id.clone(),
-                    name: name.clone(),
-                    arguments: serde_json::Value::Null,
-                })
-                .await;
-                presentation.target = target;
-                presentation
-            }
-        };
-        if matches!(name.as_str(), "ask_user" | "show") {
-            let answer = repo::questions::for_call_in(&mut tx, run_id, &call_id).await?;
-            presentation.question = if secret_run { None } else { answer };
-        }
-        let call = ToolCall {
-            id: call_id,
-            name,
-            arguments: serde_json::Value::Null,
-        };
-        if mcp.is_some() {
-            let result = crate::tools::presentation::failed(format!(
-                "{label}: {error} Original MCP outcome is unknown; no replay or refund was authorized."
-            ));
-            repo::engine_mcp::settle_in(
-                &mut tx,
-                run_id,
-                chat_id,
-                &call,
-                &result,
-                &presentation,
-                ToolOutcome::Unknown,
-                None,
-            )
-            .await?;
-        } else {
-            let result = crate::tools::presentation::failed(format!("{label}: {error}"));
-            repo::events::record_tool_result_in(
-                &mut tx,
-                run_id,
-                chat_id,
-                &call,
-                &result,
-                &result.output,
-                &presentation,
-                ToolOutcome::Unknown,
-                None,
-            )
-            .await?;
-        }
-        tx.commit().await?;
+    let unfinished = UnfinishedTools::load(database, run_id).await?;
+    if unfinished.calls.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut tx = database.write_transaction().await?;
+    unfinished
+        .persist_in(&mut tx, chat_id, run_id, status, error)
+        .await?;
+    tx.commit().await
+}
+
+pub(super) struct UnfinishedTools {
+    calls: Vec<(String, String, Option<String>, Option<String>)>,
+    secret_run: bool,
+}
+
+impl UnfinishedTools {
+    pub(super) async fn load(database: &Database, run_id: &str) -> anyhow::Result<Self> {
+        crate::storage::db::queries::runs::questions::cancel_run(database, run_id).await?;
+        repo::bot_asks::stop_run(database, run_id).await?;
+        let unfinished = repo::events::unfinished_tools(database, run_id).await?;
+        // No writer/transaction is held while the test caller pauses its stale scan.
+        #[cfg(test)]
+        recovery_probe::after_scan().await;
+        let secret_run = if unfinished
+            .iter()
+            .any(|(_, name, _, _)| matches!(name.as_str(), "ask_user" | "show"))
+        {
+            may_hold_secrets(database, run_id).await?
+        } else {
+            false
+        };
+        Ok(Self {
+            calls: unfinished,
+            secret_run,
+        })
+    }
+
+    pub(super) async fn persist_in(
+        self,
+        tx: &mut crate::storage::db::Transaction<'_>,
+        chat_id: i64,
+        run_id: &str,
+        status: super::lifecycle::TerminalStatus,
+        error: &str,
+    ) -> anyhow::Result<()> {
+        let label = if status == super::lifecycle::TerminalStatus::Cancelled {
+            "Cancelled"
+        } else {
+            "Interrupted"
+        };
+        for (call_id, name, target, presentation_json) in self.calls {
+            // Recovery closes the call with an Unknown outcome; it never re-executes
+            // it. MCP and native calls share the canonical result writer, a raced
+            // committed result wins, and repeated recovery cannot duplicate.
+            let mcp = repo::engine_mcp::accepted_in(tx, run_id, &call_id).await?;
+            if mcp == Some(false) {
+                continue;
+            }
+            let mut presentation = match presentation_json.as_deref() {
+                Some(json) => serde_json::from_str(json)?,
+                None if mcp.is_some() => {
+                    anyhow::bail!(
+                        "Original MCP presentation is missing; recovery remains unconfirmed."
+                    )
+                }
+                None => {
+                    let mut presentation = crate::tools::presentation::presentation(&ToolCall {
+                        id: call_id.clone(),
+                        name: name.clone(),
+                        arguments: serde_json::Value::Null,
+                    })
+                    .await;
+                    presentation.target = target;
+                    presentation
+                }
+            };
+            if matches!(name.as_str(), "ask_user" | "show") {
+                let answer = repo::questions::for_call_in(tx, run_id, &call_id).await?;
+                presentation.question = if self.secret_run { None } else { answer };
+            }
+            let call = ToolCall {
+                id: call_id,
+                name,
+                arguments: serde_json::Value::Null,
+            };
+            if mcp.is_some() {
+                let result = crate::tools::presentation::failed(format!(
+                    "{label}: {error} Original MCP outcome is unknown; no replay or refund was authorized."
+                ));
+                repo::engine_mcp::settle_in(
+                    tx,
+                    run_id,
+                    chat_id,
+                    &call,
+                    &result,
+                    &presentation,
+                    ToolOutcome::Unknown,
+                    None,
+                )
+                .await?;
+            } else {
+                let result = crate::tools::presentation::failed(format!("{label}: {error}"));
+                repo::events::record_tool_result_in(
+                    tx,
+                    run_id,
+                    chat_id,
+                    &call,
+                    &result,
+                    &result.output,
+                    &presentation,
+                    ToolOutcome::Unknown,
+                    None,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
 }

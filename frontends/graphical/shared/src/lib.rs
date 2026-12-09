@@ -1,31 +1,16 @@
-//! Shared Kanto Bot UI used by web, desktop, and future mobile shells.
+//! The Kanto web app: one Dioxus UI with a wide layout and a phone layout.
+
+#![recursion_limit = "256"]
 
 mod app;
 mod components;
 mod features;
 mod models;
-#[cfg(all(
-    target_os = "linux",
-    feature = "desktop-client",
-    not(feature = "server")
-))]
-pub mod native;
 mod platform;
 mod primitives;
 pub(crate) mod routes;
 
-#[cfg(any(
-    all(target_os = "android", feature = "remote-client"),
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
-pub(crate) mod mobile;
-
 pub use app::KantoBotApp;
-pub use models::AppPlatform;
 pub use platform::viewport::Viewport;
 
 /// Server rendering: inject the daemon composition's authenticated in-process
@@ -41,21 +26,25 @@ pub fn provide_in_process_client(
     features::session::provide_injected(connection);
 }
 
-#[cfg(all(test, feature = "webview", target_os = "linux"))]
-mod interaction_fixture;
-#[cfg(all(
-    test,
-    not(feature = "webview"),
-    any(target_os = "linux", target_arch = "wasm32")
-))]
+// Dioxus keeps one converter per process. Hold the guard through dispatch.
+#[cfg(test)]
+fn install_test_event_converter(
+    converter: impl dioxus::html::HtmlEventConverter + 'static,
+) -> std::sync::MutexGuard<'static, ()> {
+    static CONVERTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = CONVERTER
+        .lock()
+        .expect("test event converter lock poisoned");
+    dioxus::html::set_event_converter(Box::new(converter));
+    guard
+}
+
+#[cfg(all(test, any(target_os = "linux", target_arch = "wasm32")))]
 mod rendering_fixture;
 
 // Only the harness=false test executable uses this entry point; it is absent
 // from normal library/client/server builds and cannot change their bootstrap.
 #[cfg(all(test, any(target_os = "linux", target_arch = "wasm32")))]
 fn main() {
-    #[cfg(not(feature = "webview"))]
     rendering_fixture::run();
-    #[cfg(all(feature = "webview", target_os = "linux"))]
-    interaction_fixture::run();
 }

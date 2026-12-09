@@ -1,5 +1,4 @@
 //! Rust owns gestures; CSS transitions animate the consuming drawer surfaces.
-//! Android forwards claimed touch moves asynchronously; policy remains Rust.
 //! No JS gesture driver, timers or per-frame AppState writes.
 use dioxus::prelude::*;
 use std::{cell::RefCell, rc::Rc};
@@ -124,14 +123,6 @@ impl Motion {
     pub(super) fn values(&self) -> (f64, f64, bool) {
         (self.progress.to, self.width.to, self.tracking())
     }
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    pub(super) fn gesture_key(&self) -> (u32, i32) {
-        (self.epoch, self.gesture.as_ref().map_or(-1, |g| g.id))
-    }
     pub(super) fn owns(&self, id: i32) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.id == id)
     }
@@ -215,23 +206,6 @@ impl Motion {
         }
         true
     }
-    // A delayed asynchronous point cannot reactivate a released/cancelled drag,
-    // or change a new gesture even if Android reuses the same pointer ID.
-    #[cfg(any(
-        test,
-        all(
-            target_os = "android",
-            feature = "remote-client",
-            not(feature = "server")
-        )
-    ))]
-    pub(super) fn streamed(&mut self, epoch: u32, id: i32, x: f64, y: f64, time: f64) -> bool {
-        epoch == self.epoch
-            && self.tracking()
-            && x.is_finite()
-            && y.is_finite()
-            && self.moved(id, x, y, time)
-    }
     pub(super) fn up(&mut self, id: i32, x: f64, y: f64, time: f64, reduced: bool) -> Option<bool> {
         if self.gesture.as_ref()?.id != id {
             return None;
@@ -300,31 +274,6 @@ pub(super) fn DrawerMotion(
         }
         (m.progress.to, m.width.to, m.tracking())
     };
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    let on_native_move = {
-        let moving = motion.clone();
-        use_callback(move |(epoch, id, x, y): (u32, i32, f64, f64)| {
-            if moving
-                .borrow_mut()
-                .streamed(epoch, id, x / scale, y / scale, now())
-            {
-                revision += 1;
-            }
-        })
-    };
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let (epoch, id) = motion.borrow().gesture_key();
-        crate::platform::touch::observe(tracking, epoch, id, on_native_move, None);
-    }
     let epoch = motion.borrow().epoch;
     let style = format!("--drawer-progress:{progress}; --drawer-width:{current_width};");
     let class = format!(
@@ -445,26 +394,6 @@ mod tests {
         sheet.sync(true, 378.0, 1400.0, false);
         assert_eq!(sheet.progress.at(1540.0), 0.875);
         assert_eq!(sheet.progress.at(1680.0), 1.0);
-    }
-
-    #[test]
-    fn asynchronous_points_cannot_outlive_their_claimed_gesture() {
-        let mut m = Motion::new(false, 320.0);
-        m.down(1, 40.0, 300.0, 1000.0);
-        let epoch = m.epoch;
-        assert!(!m.streamed(epoch, 1, 120.0, 300.0, 1010.0));
-        assert!(m.moved(1, 120.0, 300.0, 1020.0));
-        assert!(m.streamed(epoch, 1, 200.0, 300.0, 1030.0));
-        assert!(!m.streamed(epoch, 2, 240.0, 300.0, 1040.0));
-        assert!(!m.streamed(epoch, 1, f64::NAN, 300.0, 1040.0));
-        assert_eq!(m.up(1, 300.0, 300.0, 1100.0, false), Some(true));
-        assert!(!m.streamed(epoch, 1, 80.0, 300.0, 1110.0));
-        m.down(1, 300.0, 300.0, 1300.0); // reused pointer ID
-        assert!(m.moved(1, 280.0, 300.0, 1310.0));
-        assert!(!m.streamed(epoch, 1, 80.0, 300.0, 1320.0));
-        assert!(m.streamed(m.epoch, 1, 200.0, 300.0, 1330.0));
-        m.cancel(1340.0, false);
-        assert!(!m.streamed(m.epoch, 1, 80.0, 300.0, 1350.0));
     }
 
     #[test]

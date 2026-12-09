@@ -107,6 +107,112 @@ pub(crate) async fn replace(
     Ok(())
 }
 
+/// Keep the text of a save that lost to a newer draft, newest `keep` per
+/// principal. Text already kept for this chat is not stored twice, so a client
+/// retrying the same losing save adds nothing.
+pub(crate) async fn keep_losing_text(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    current: &ComposerDraft,
+    expected_revision: u64,
+    text: &str,
+    now: i64,
+    keep: i64,
+) -> anyhow::Result<()> {
+    let conn = tx.transaction_mut();
+    sqlx::query("insert into composer_draft_conflicts(principal_id,chat_id,saved_chat_id,expected_revision,observed_revision,text,created_at) select $1,$2,$3,$4,$5,$6,$7 where not exists(select 1 from composer_draft_conflicts where principal_id=$1 and chat_id=$2 and text=$6)")
+        .bind(principal)
+        .bind(current.chat_id)
+        .bind((current.chat_id > 0).then_some(current.chat_id))
+        .bind(i64::try_from(expected_revision)?)
+        .bind(i64::try_from(current.revision)?)
+        .bind(text)
+        .bind(now)
+        .execute(&mut **conn)
+        .await?;
+    sqlx::query("delete from composer_draft_conflicts where principal_id=$1 and id not in (select id from composer_draft_conflicts where principal_id=$1 order by id desc limit $2)")
+        .bind(principal)
+        .bind(keep)
+        .execute(&mut **conn)
+        .await?;
+    Ok(())
+}
+
+/// One kept losing text with what the list shows beside it.
+#[derive(sqlx::FromRow)]
+pub(crate) struct RecoveredRow {
+    pub id: i64,
+    pub chat_id: i64,
+    pub chat_title: Option<String>,
+    pub project_id: Option<i64>,
+    pub text: String,
+    pub saved_at: i64,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    /// A submission consumed the draft between the losing save's base and
+    /// the revision it lost to.
+    pub interrupted: bool,
+    /// That submission's sent text.
+    pub sent_text: Option<String>,
+}
+
+/// One page of kept losing texts, newest first, plus the principal's total.
+pub(crate) async fn recovered_page(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    before: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<(Vec<RecoveredRow>, i64)> {
+    let conn = tx.transaction_mut();
+    // The newest submission that consumed this draft after the losing save's
+    // base revision and before the revision it lost to. A New chat draft takes
+    // the model of the chat that submission made.
+    let rows = sqlx::query_as(
+        "select k.id,k.chat_id,c.title as chat_title,c.project_id,k.text,k.created_at as saved_at,
+            s.provider_id,s.model_id,r.run_id is not null as interrupted,m.content as sent_text
+         from composer_draft_conflicts k
+         left join chats c on c.id=k.saved_chat_id
+         left join composer_submission_receipts r on r.rowid=(
+             select x.rowid from composer_submission_receipts x
+             where x.principal_id=k.principal_id and x.draft_disposition='consumed'
+               and x.draft_chat_id=k.chat_id and x.draft_revision>=k.expected_revision
+               and x.resulting_draft_revision<=k.observed_revision
+             order by x.draft_revision desc limit 1)
+         left join messages m on m.id=r.user_message_id and m.role='user'
+         left join chat_runtime_selections s on s.chat_id=coalesce(k.saved_chat_id,r.chat_id)
+         where k.principal_id=$1 and ($2 is null or k.id<$2) order by k.id desc limit $3",
+    )
+    .bind(principal)
+    .bind(before)
+    .bind(limit)
+    .fetch_all(&mut **conn)
+    .await?;
+    let total =
+        sqlx::query_scalar("select count(*) from composer_draft_conflicts where principal_id=$1")
+            .bind(principal)
+            .fetch_one(&mut **conn)
+            .await?;
+    Ok((rows, total))
+}
+
+/// False when the principal has no such recovered draft.
+pub(crate) async fn discard_recovered(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    id: i64,
+) -> anyhow::Result<bool> {
+    let conn = tx.transaction_mut();
+    Ok(
+        sqlx::query("delete from composer_draft_conflicts where principal_id=$1 and id=$2")
+            .bind(principal)
+            .bind(id)
+            .execute(&mut **conn)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
 /// Consume only the exact snapshot the composer submitted. This joins the
 /// caller's run-admission transaction; newer remote edits are never erased.
 pub(crate) async fn consume_submitted(

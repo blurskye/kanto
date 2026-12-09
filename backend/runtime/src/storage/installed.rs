@@ -3,30 +3,15 @@
 //! holds the per-runtime credential, machine and upload state. Ingress
 //! receives this store as a request-scoped handle; API never opens storage.
 
+use crate::conversations::StoredMessage;
 use crate::storage::db::Database;
 
 #[cfg(test)]
 use crate::machines::{IrohDevice, IrohInvitation};
 #[cfg(test)]
 use kanto_contracts::configuration::AppPreferences;
-use kanto_contracts::conversations::sessions::{
-    ChatRuntimeSelection, StoredChatSummary, StoredMessage,
-};
+use kanto_contracts::conversations::sessions::{ChatRuntimeSelection, StoredChatSummary};
 use std::path::{Path, PathBuf};
-
-/// Resolves the durable database. A saved user choice wins over initial
-/// environment configuration, then local SQLite is the fallback.
-pub fn is_postgres_url(url: &str) -> bool {
-    matches!(
-        url.trim()
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str(),
-        "postgres" | "postgresql"
-    )
-}
 
 pub fn ensure_application_database_supported(url: &str) -> anyhow::Result<()> {
     // External or unknown schemes fail with the actionable unsupported error
@@ -59,7 +44,23 @@ pub fn local_sqlite_url(data_dir: impl AsRef<Path>) -> anyhow::Result<String> {
     let filename = std::fs::canonicalize(data_dir.as_ref())?.join("kanto.sqlite3");
     let file_url = url::Url::from_file_path(&filename)
         .map_err(|()| anyhow::anyhow!("Installation database path cannot be encoded."))?;
-    Ok(format!("sqlite://{}", file_url.path()))
+    #[cfg(not(windows))]
+    let url = format!("sqlite://{}", file_url.path());
+    #[cfg(windows)]
+    let url = sqlite_url_of(&file_url);
+    Ok(url)
+}
+
+/// `sqlite://` and the file a `file:` URL names, as the driver reads it on
+/// Windows: a drive path without the URL's leading slash, a share as
+/// `//server/share`. The driver percent-decodes the rest as the URL encoded it.
+#[cfg(windows)]
+fn sqlite_url_of(file_url: &url::Url) -> String {
+    let path = file_url.path();
+    match file_url.host_str() {
+        Some(server) => format!("sqlite:////{server}{path}"),
+        None => format!("sqlite://{}", path.strip_prefix('/').unwrap_or(path)),
+    }
 }
 
 fn sqlite_data_dir_from_url(url: &str) -> PathBuf {
@@ -71,20 +72,30 @@ fn sqlite_data_dir_from_url(url: &str) -> PathBuf {
     resolved_sqlite_dir(url).ok().flatten().unwrap_or_default()
 }
 
+pub(crate) fn database_url_override() -> anyhow::Result<Option<String>> {
+    match std::env::var("KANTO_DATABASE_URL") {
+        Ok(value) => {
+            let url = value.trim();
+            if url.is_empty() {
+                return Ok(None);
+            }
+            ensure_application_database_supported(url)?;
+            Ok(Some(url.to_owned()))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("KANTO_DATABASE_URL must be valid UTF-8.")
+        }
+    }
+}
+
 /// Only the explicit environment or installation-local SQLite file selects storage.
 pub fn database_url_and_source(
     data_dir: impl AsRef<Path>,
     _store: &crate::credentials::store::CredentialStore,
 ) -> anyhow::Result<(String, crate::credentials::store::ValueSource)> {
-    if let Some(url) = std::env::var("KANTO_DATABASE_URL")
-        .ok()
-        .filter(|url| !url.trim().is_empty())
-    {
-        ensure_application_database_supported(url.trim())?;
-        Ok((
-            url.trim().to_owned(),
-            crate::credentials::store::ValueSource::Environment,
-        ))
+    if let Some(url) = database_url_override()? {
+        Ok((url, crate::credentials::store::ValueSource::Environment))
     } else {
         Ok((
             local_sqlite_url(data_dir)?,
@@ -160,6 +171,7 @@ impl DurableStore {
         // credential file; fixtures without a driver connection keep None.
         let sqlite_file =
             crate::storage::db::queries::credentials::sqlite_database_file(&database).await?;
+        database.set_vault_data_dir(data_dir);
         let store = Self::compose(database, data_dir.to_owned(), sqlite_file);
         if let Some(lease) = lease {
             store.attach_store_lease(std::sync::Arc::clone(lease));
@@ -218,6 +230,12 @@ impl DurableStore {
             .and_then(Path::parent)
             .map(Path::to_owned)
             .unwrap_or_else(|| installation_root.to_owned())
+    }
+    pub(crate) fn bind_machine_lifecycle(
+        &mut self,
+        lifecycle: &std::sync::Arc<crate::resources::RuntimeLifecycle>,
+    ) {
+        self.machines.bind_lifecycle(lifecycle);
     }
     pub fn machines(&self) -> &crate::machines::MachineService {
         &self.machines
@@ -296,13 +314,36 @@ impl DurableStore {
     pub async fn save_message(&self, message: &StoredMessage) -> anyhow::Result<i64> {
         crate::conversations::service::save_message(&self.database, message).await
     }
-    pub async fn save_chat_runtime(&self, selection: &ChatRuntimeSelection) -> anyhow::Result<()> {
-        crate::conversations::service::save_chat_runtime(&self.database, selection).await
-    }
     pub async fn load_chat_runtime(
         &self,
         chat_id: i64,
     ) -> anyhow::Result<Option<ChatRuntimeSelection>> {
         crate::conversations::service::load_chat_runtime(&self.database, chat_id).await
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_url_tests {
+    use super::sqlite_url_of;
+    use std::path::Path;
+
+    #[test]
+    fn windows_paths_become_urls_the_driver_opens() {
+        let of = |path: &str| sqlite_url_of(&url::Url::from_file_path(path).unwrap());
+        let drive = of(r"C:\Users\me x\Kanto\kanto.sqlite3");
+        assert_eq!(drive, "sqlite://C:/Users/me%20x/Kanto/kanto.sqlite3");
+        assert_eq!(
+            of(r"\\?\C:\Kanto\kanto.sqlite3"),
+            "sqlite://C:/Kanto/kanto.sqlite3"
+        );
+        let share = of(r"\\server\share\Kanto\kanto.sqlite3");
+        assert_eq!(share, "sqlite:////server/share/Kanto/kanto.sqlite3");
+        for (url, file) in [
+            (drive, r"C:\Users\me x\Kanto\kanto.sqlite3"),
+            (share, r"\\server\share\Kanto\kanto.sqlite3"),
+        ] {
+            let parsed = crate::storage::db::canonical_sqlite_file_from_url(&url);
+            assert_eq!(parsed.unwrap().unwrap(), Path::new(file));
+        }
     }
 }

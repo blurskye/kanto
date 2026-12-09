@@ -10,14 +10,16 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../bot_avatar.dart';
 import '../bridge.dart';
+import '../chat/pending_sends.dart';
 import '../color_tokens.dart';
-import '../composer/choice_page.dart' show ComposerActionToast;
+import '../loading_spinner.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart' as api;
-import '../settings/agent_avatar.dart';
+import '../saved_resets.dart';
 import '../settings/provider_accounts_page.dart';
 import '../settings/quota_usage_page.dart';
-import '../settings/schedules_page.dart';
+import '../settings/scheduled_page.dart';
 import '../settings/secrets_page.dart';
 import 'dashboard_board.dart';
 import 'dashboard_sheets.dart';
@@ -25,38 +27,59 @@ import 'dashboard_style.dart';
 import 'needs.dart' as needs;
 import 'phone_timeline.dart';
 import 'timeline.dart';
+import 'usage_section.dart';
 
 typedef DashboardAsk = ({String machineId, String askId});
-typedef DashboardChat = ({String machineId, int chatId, String title});
+/// A chat to open; `browser` opens its browser beside it as well.
+typedef DashboardChat = ({
+  String machineId,
+  int chatId,
+  String title,
+  bool browser,
+});
 
 Future<DashboardChat?> showDashboard(
   BuildContext context, {
   required KantoBridge bridge,
   required List<api.MachineSummary> machines,
+  required PendingSends pendingSends,
   DashboardAsk? markAsk,
 }) => Navigator.of(context).push<DashboardChat>(
   PageRouteBuilder<DashboardChat>(
     transitionDuration: Duration.zero,
     reverseTransitionDuration: Duration.zero,
-    pageBuilder: (_, animation, secondaryAnimation) =>
-        DashboardScreen(bridge: bridge, machines: machines, markAsk: markAsk),
+    pageBuilder: (_, animation, secondaryAnimation) => DashboardScreen(
+      bridge: bridge,
+      machines: machines,
+      pendingSends: pendingSends,
+      markAsk: markAsk,
+    ),
   ),
 );
 
-/// A command this long never shows whole in a row, so Allow opens the chat.
-const _wholeCommand = 40;
+typedef _RunRow = ({MachineBoard machine, api.RunHistoryRow run});
+typedef _DayRows = ({
+  List<_RunRow> running,
+  List<needs.Group<_RunRow>> done,
+  int finished,
+  int stopped,
+  int failed,
+  bool loaded,
+});
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({
     super.key,
     required this.bridge,
     required this.machines,
+    required this.pendingSends,
     this.clock,
     this.offsetMinutes,
     this.markAsk,
   });
 
   final KantoBridge bridge;
+  final PendingSends pendingSends;
 
   /// Every paired machine.
   final List<api.MachineSummary> machines;
@@ -77,8 +100,7 @@ class _DashboardScreenState extends State<DashboardScreen>
     machines: widget.machines,
     clock: () => (widget.clock?.call() ?? DateTime.now()).millisecondsSinceEpoch
         .toDouble(),
-    offsetMinutes:
-        widget.offsetMinutes ?? DateTime.now().timeZoneOffset.inMinutes,
+    offsetMinutes: widget.offsetMinutes,
   );
   late final TimelineView _view = TimelineView(
     _board.clock(),
@@ -91,8 +113,23 @@ class _DashboardScreenState extends State<DashboardScreen>
   double _glideFrom = 0;
   Target? _glideTarget;
   int _glideMotion = 0;
+  (double, int)? _fitDay;
   Ticker? _fling;
   Timer? _second;
+  late final _timeline = ValueNotifier((
+    _view.start,
+    _view.span,
+    _view.now,
+  ));
+  late final _seconds = ValueNotifier(_board.nowSeconds);
+  double? _shownDay;
+  bool? _following;
+  double? _today;
+  List<Strip>? _strips;
+  List<needs.Need>? _attentionRows;
+  int? _attentionMinute;
+  _DayRows? _dayRows;
+  (double, bool)? _projectedDay;
 
   bool _showAll = false;
   final _markedAsk = GlobalKey();
@@ -103,32 +140,39 @@ class _DashboardScreenState extends State<DashboardScreen>
     return act is needs.BotAskAct &&
         widget.markAsk == (machineId: need.machineId, askId: act.askId);
   }
-  final Set<String> _busy = {};
-  final _toast = ComposerActionToast();
+
+  final Set<(String, String)> _busy = {};
   String? _stopping;
 
   @override
   void initState() {
     super.initState();
-    _board.addListener(_changed);
+    _board.addListener(_boardChanged);
     _board.start();
+    _board.loadDays(_view.earlierDays());
     _glide.addListener(_glideFrame);
     // The clock, the now line and the running times move each second.
     _second = Timer.periodic(const Duration(seconds: 1), (_) {
       _view.tick(_board.clock());
+      _seconds.value = _view.now ~/ 1000;
       _board.checkDay();
-      _changed();
+      _moved();
+      if (_attentionMinute != _seconds.value ~/ 60 ||
+          _today != _view.dayStart(_view.now)) {
+        _changed();
+      }
     });
   }
 
   @override
   void dispose() {
-    _toast.clear();
     _second?.cancel();
     _fling?.dispose();
     _glide.dispose();
-    _board.removeListener(_changed);
+    _board.removeListener(_boardChanged);
     _board.dispose();
+    _timeline.dispose();
+    _seconds.dispose();
     super.dispose();
   }
 
@@ -136,14 +180,28 @@ class _DashboardScreenState extends State<DashboardScreen>
     if (mounted) setState(() {});
   }
 
-  /// The window moved: draw it, and read the earlier days it reaches.
-  void _moved() {
+  void _boardChanged() {
+    _strips = null;
+    _dayRows = null;
+    _attentionRows = null;
+    _fitLoadedDay();
     _changed();
-    unawaited(_board.loadDays(_view.earlierDays()));
+  }
+
+  /// The window moved: redraw the track and read the earlier days it reaches.
+  void _moved() {
+    _timeline.value = (_view.start, _view.span, _view.now);
+    if (_shownDay != _view.shownDay || _following != _view.following) {
+      _changed();
+    }
+    _board.loadDays(_view.earlierDays());
   }
 
   void _go(Target target) {
+    _fitDay = null;
     if (phoneReducedMotion(context)) {
+      _glide.stop();
+      _glideTarget = null;
       _view.land(target);
       _moved();
       return;
@@ -203,26 +261,49 @@ class _DashboardScreenState extends State<DashboardScreen>
     unawaited(ticker.start());
   }
 
-  /// Steps a day; an earlier day opens around what ran on it.
-  Future<void> _step(int steps) async {
-    final target = _view.stepTarget(steps);
-    if (target < _view.dayStart(_view.now)) {
-      await _board.loadDays([(target / 1000).truncate()]);
+  (double, double)? _dayExtent(double day) => dayExtent(
+    _view,
+    [for (final machine in _board.machines) ...?machine.history[day ~/ 1000]],
+    day,
+  );
+
+  void _fitLoadedDay() {
+    final pending = _fitDay;
+    if (pending == null) return;
+    final (day, motion) = pending;
+    if (_view.motion != motion) {
+      _fitDay = null;
+      return;
     }
-    if (!mounted) return;
-    final runs = [
-      for (final machine in _board.machines) ..._board.allRuns(machine),
-    ];
-    _go(_view.stepDay(steps, dayExtent(_view, runs, target)));
+    final extent = _dayExtent(day);
+    if (extent != null) _go(_view.stepDay(day, extent));
   }
 
-  void _openChat(String machineId, int? chatId, String title) {
+  /// Steps right away, then fits the first available history if still there.
+  void _step(int steps) {
+    final target = _view.stepTarget(steps);
+    final day = target ~/ 1000;
+    final extent = _dayExtent(target);
+    _go(_view.stepDay(target, extent));
+    if (target < _view.dayStart(_view.now)) {
+      if (extent == null) _fitDay = (target, _view.motion);
+      _board.loadDays([day]);
+    }
+  }
+
+  void _openChat(
+    String machineId,
+    int? chatId,
+    String title, {
+    bool browser = false,
+  }) {
     if (chatId == null || chatId <= 0) return;
     final known = _board.machine(machineId).chatTitle(chatId);
     Navigator.pop(context, (
       machineId: machineId,
       chatId: chatId,
       title: known ?? title,
+      browser: browser,
     ));
   }
 
@@ -236,13 +317,78 @@ class _DashboardScreenState extends State<DashboardScreen>
     ),
   );
 
-  void _scheduled(String machineId) =>
-      _push(() => SchedulesPage(bridge: widget.bridge, machineId: machineId));
+  /// Scheduled, or one schedule's page on it when [scheduleId] is given.
+  void _scheduled(String machineId, {String? scheduleId}) => _push(
+    () => ScheduledPage(
+      bridge: widget.bridge,
+      machineId: machineId,
+      pendingSends: widget.pendingSends,
+      openId: scheduleId,
+    ),
+  );
+
+  void _usage(String machineId) => _push(
+    () => QuotaUsagePage(bridge: widget.bridge, machineId: machineId),
+  );
+
+  /// An account with limits opens them in a sheet; any other opens Usage.
+  Future<void> _account(
+    MachineBoard machine,
+    api.DashboardAccount account,
+  ) async {
+    if (account.limits.isEmpty) {
+      _usage(machine.summary.id);
+      return;
+    }
+    final name = _board.machines.length > 1
+        ? '${account.name} · ${machine.label}'
+        : account.name;
+    final open = await showDashboardSheet<bool>(
+      context,
+      label: '$name limits',
+      builder: (_) => AccountSheet(
+        name: name,
+        account: account,
+        now: _board.nowSeconds,
+        offset: _board.offsetMinutes,
+        onUseReset: (reset) => unawaited(_useReset(machine, account, reset)),
+      ),
+    );
+    if (mounted && open == true) _usage(machine.summary.id);
+  }
+
+  Future<void> _useReset(
+    MachineBoard machine,
+    api.DashboardAccount account,
+    api.PhoneSavedReset reset,
+  ) async {
+    final line = await useSavedReset(
+      context: context,
+      bridge: widget.bridge,
+      machineId: machine.summary.id,
+      providerId: account.providerId,
+      accountId: account.accountId,
+      accountName: '${account.name} · ${account.label}',
+      reset: reset,
+    );
+    if (line == null || !mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != false) {
+      showPhoneBanner(context, line);
+    }
+    unawaited(_board.reloadUsage(machine));
+  }
 
   void _actionFailed(String message) {
     if (mounted && ModalRoute.of(context)?.isCurrent != false) {
-      _toast.show(context, message);
+      showPhoneBanner(context, message);
     }
+  }
+
+  bool _actionCurrent(needs.Need need) {
+    final machine = _board.machine(need.machineId);
+    return need.act is needs.ChangesAct
+        ? machine.changesCurrent
+        : machine.feedCurrent;
   }
 
   Future<void> _act(
@@ -250,21 +396,35 @@ class _DashboardScreenState extends State<DashboardScreen>
     Future<void> Function() call, {
     required String failure,
   }) async {
-    if (_busy.contains(need.id)) return;
-    _toast.clear();
-    setState(() => _busy.add(need.id));
+    final key = (need.machineId, need.id);
+    if (!_actionCurrent(need) || _busy.contains(key)) {
+      return;
+    }
+    setState(() => _busy.add(key));
     try {
       await call();
     } catch (_) {
       _actionFailed(failure);
       return;
     } finally {
-      if (mounted) setState(() => _busy.remove(need.id));
+      if (mounted) setState(() => _busy.remove(key));
     }
     if (mounted) {
       unawaited(_board.reloadAttention(_board.machine(need.machineId)));
     }
   }
+
+  Future<void> _decide(
+    String machineId,
+    needs.ConfirmAct act, {
+    required bool run,
+  }) => widget.bridge.decideScheduleOccurrence(
+    machineId: machineId,
+    id: act.scheduleId,
+    revision: act.revision,
+    occurrenceId: act.occurrenceId,
+    run: run,
+  );
 
   Future<void> _answer(needs.Need need, String questionId, int option) => _act(
     need,
@@ -272,17 +432,17 @@ class _DashboardScreenState extends State<DashboardScreen>
         widget.bridge.answerQuestion(need.machineId, need.chatId!, questionId, [
           [option],
         ], const []),
-    failure: "Couldn't send your answer. Try again.",
+    failure: "Couldn't send your answer.",
   );
 
   Future<void> _ask(needs.Need need, needs.ChoiceAct act) async {
-    _toast.clear();
     final picked = await showDashboardSheet<int>(
       context,
       label: '${need.headline} asked',
       builder: (_) => AnswerSheet(
         question: need.detail,
         options: act.options,
+        optionDescriptions: act.optionDescriptions,
         other: act.other,
       ),
     );
@@ -294,14 +454,106 @@ class _DashboardScreenState extends State<DashboardScreen>
     }
   }
 
+  Future<void> _reviewAsk(needs.Need need, needs.BotAskAct ask) async {
+    final machine = _board.machine(need.machineId);
+    final allowed = await showDashboardSheet<bool>(
+      context,
+      label: need.headline,
+      builder: (_) => BotAskSheet(machine: machine, need: need, ask: ask),
+    );
+    if (allowed != true || !mounted) return;
+    final current = machine.feed?.rows.any((row) {
+      final kind = row.kind;
+      return kind is api.AttentionKind_BotAsk &&
+          kind.askId == ask.askId &&
+          kind.command == ask.command &&
+          kind.commandTruncated == ask.commandTruncated &&
+          kind.action == ask.action &&
+          kind.scope == ask.scope;
+    });
+    if (current != true) return;
+    await _act(
+      need,
+      () => widget.bridge.answerBotAsk(need.machineId, ask.askId, true),
+      failure: "Couldn't send.",
+    );
+  }
+
+  Future<void> _discard(needs.Need need, needs.ChangesAct act) async {
+    final revision = act.revision;
+    if (revision == null) return;
+    final project = need.meta.isEmpty ? act.projectId : need.meta;
+    final title = 'Discard changes from ${need.headline} in $project?';
+    final confirmed = await showDashboardSheet<bool>(
+      context,
+      label: title,
+      builder: (context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SheetHeading(title: title),
+          SheetOptions(
+            children: [
+              SheetOption(
+                label: 'Cancel',
+                onPressed: () => Navigator.pop(context),
+              ),
+              SheetOption(
+                label: 'Discard changes',
+                onPressed: () => Navigator.pop(context, true),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final latest = _board.machine(need.machineId).feed?.rows.any((row) {
+      final change = row.kind;
+      return change is api.AttentionKind_Changes &&
+          change.botId == act.botId &&
+          change.projectId == act.projectId &&
+          change.revision == revision;
+    });
+    if (latest != true) {
+      _actionFailed('The copy changed. Review it again before discarding.');
+      return;
+    }
+    final machine = _board.machine(need.machineId);
+    await _act(
+      need,
+      () async {
+        try {
+          await widget.bridge.discardBotChanges(
+            need.machineId,
+            act.botId,
+            act.projectId,
+            expectedRevision: revision,
+          );
+        } catch (_) {
+          if (mounted) unawaited(_board.reloadAttention(machine));
+          rethrow;
+        }
+      },
+      failure: "Couldn't discard the changes. Review them and try again.",
+    );
+  }
+
   Future<void> _stop(MachineBoard machine, api.RunHistoryRow run) async {
     if (_stopping != null) return;
-    _toast.clear();
+    final latest = _board.allRuns(machine)
+        .where((row) => row.runId == run.runId)
+        .firstOrNull;
+    if (latest == null ||
+        !machine.isLive(latest) ||
+        latest.state == api.RunHistoryState.cancelling) {
+      return;
+    }
     setState(() => _stopping = run.runId);
     try {
       await widget.bridge.stopRun(machine.summary.id, run.runId);
     } catch (_) {
-      _actionFailed("Couldn't stop the run. Try again.");
+      _actionFailed("Couldn't stop the run.");
     } finally {
       if (mounted) setState(() => _stopping = null);
     }
@@ -327,7 +579,6 @@ class _DashboardScreenState extends State<DashboardScreen>
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    final count = _board.count();
     final padding = MediaQuery.paddingOf(context);
     return Semantics(
       scopesRoute: true,
@@ -343,7 +594,7 @@ class _DashboardScreenState extends State<DashboardScreen>
             children: [
               Container(
                 constraints: BoxConstraints(minHeight: 46.8 + padding.top),
-                padding: EdgeInsets.fromLTRB(5.4, 3.6 + padding.top, 10.8, 3.6),
+                padding: EdgeInsets.fromLTRB(5.4, 3.6 + padding.top, 5.4, 3.6),
                 decoration: BoxDecoration(
                   border: Border(bottom: BorderSide(color: colors.border)),
                 ),
@@ -355,12 +606,14 @@ class _DashboardScreenState extends State<DashboardScreen>
                       label: 'Back from dashboard',
                       onPressed: () => Navigator.pop(context),
                     ),
-                    const SizedBox(width: 7.2),
+                    // The title centres on the screen: the back button's
+                    // width balances it on the right.
                     Expanded(
                       child: Semantics(
                         header: true,
                         child: Text(
                           'Dashboard',
+                          textAlign: TextAlign.center,
                           style: pdText(
                             colors.textPrimary,
                             size: 14.4,
@@ -369,11 +622,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                         ),
                       ),
                     ),
-                    if (count != null && count > 0)
-                      Text(
-                        '$count need you',
-                        style: pdText(colors.textMuted, size: 11.7),
-                      ),
+                    const SizedBox(width: touch),
                   ],
                 ),
               ),
@@ -390,62 +639,129 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
+  _DayRows _projectDay(List<Strip> strips, double day, bool today) {
+    final from = day ~/ 1000;
+    final to = _view.dayAt(day, 1) ~/ 1000;
+    final all = <_RunRow>[
+      for (final strip in strips)
+        for (final run in strip.runs)
+          if (run.createdAt < to &&
+              (run.settledAt == null || run.settledAt! >= from))
+            (machine: strip.machine, run: run),
+    ];
+    api.RunHistoryRow of(_RunRow row) => row.run;
+    final finished = needs.finished(all, from, to, of);
+    return (
+      running: today
+          ? needs.running(
+              all.where((row) => row.machine.isLive(row.run)).toList(),
+              of,
+            )
+          : const <_RunRow>[],
+      done: needs.groups(
+        finished,
+        of,
+        (row) => row.machine.summary.id,
+        (row) => row.machine.project(row.run.projectId),
+        (row, id) => row.machine.botName(id),
+      ),
+      finished: finished.length,
+      stopped: finished.where((row) => needs.stopped(row.run)).length,
+      failed: needs.failed(all, from, to, of),
+      loaded: _board.machines.every(
+        (machine) => today
+            ? machine.runsCurrent && machine.todayFrom == from
+            : machine.history.containsKey(from),
+      ),
+    );
+  }
+
   List<Widget> _page(BuildContext context) {
     final colors = KantoColors.of(context);
     final now = _board.nowSeconds;
     final v = _view;
-    final dayFrom = (v.shownDay / 1000).truncate();
+    final shownDay = v.shownDay;
     final today = v.isToday;
-    final dayName = dayLabel(v, v.shownDay);
-    final all = [
-      for (final machine in _board.machines)
-        for (final run in _board.allRuns(machine)) (machine: machine, run: run),
-    ];
-    api.RunHistoryRow of(({MachineBoard machine, api.RunHistoryRow run}) row) =>
-        row.run;
-    final finished = needs.finished(all, dayFrom, of);
-    final stopped = finished.where((row) => needs.stopped(row.run)).length;
-    final failed = needs.failed(all, dayFrom, of);
-    final running = today
-        ? needs.running([
-            for (final machine in _board.machines)
-              for (final run in machine.today) (machine: machine, run: run),
-          ], of)
-        : const <({MachineBoard machine, api.RunHistoryRow run})>[];
-    final summary = needs.summary(
-      running.length,
-      finished.length - stopped,
-      stopped,
-      failed,
-    );
-    final loaded = _board.machines.every(
-      (machine) => today
-          ? machine.todayFrom == dayFrom
-          : machine.history.containsKey(dayFrom),
-    );
-    final yesterday = (v.dayStart(v.now) / 1000).truncate() - 86400 == dayFrom;
-    final none = today
-        ? 'Nothing finished yet today.'
-        : yesterday
-        ? 'Nothing finished yesterday.'
-        : 'Nothing finished on $dayName.';
-    final ghosts = [for (final machine in _board.machines) ...machine.ghosts]
-      ..sort((a, b) => a.at.compareTo(b.at));
-    final next = ghosts.where((ghost) => ghost.at > _board.clock()).firstOrNull;
-    final quiet = [
-      if (running.isNotEmpty) '${running.length} running',
-      if (next != null)
-        'next: ${next.title} at ${needs.clock((next.at / 1000).floor(), _board.offsetMinutes)}',
-    ].join(' · ');
-    final rows = _board.rows();
-    final known = _board.machines.any((machine) => machine.feed != null);
-    final strips = [
+    final dayName = dayLabel(v, shownDay);
+    final strips = _strips ??= [
       for (final machine in _board.machines)
         (machine: machine, runs: _board.allRuns(machine)),
     ];
+    if (_projectedDay != (shownDay, today)) {
+      _dayRows = null;
+      _projectedDay = (shownDay, today);
+    }
+    _shownDay = shownDay;
+    _following = v.following;
+    final day = _dayRows ??= _projectDay(strips, shownDay, today);
+    // What runs now, whichever day the timeline shows.
+    final running = needs.running(
+      [
+        for (final strip in strips)
+          for (final run in strip.runs)
+            if (strip.machine.isLive(run)) (machine: strip.machine, run: run),
+      ],
+      (row) => row.run,
+    );
+    final summary = needs.summary(
+      day.running.length,
+      day.finished - day.stopped,
+      day.stopped,
+      day.failed,
+    );
+    final yesterday = v.dayAt(v.now, -1) == shownDay;
+    final none = today
+        ? 'Nothing finished yet today'
+        : yesterday
+        ? 'Nothing finished yesterday'
+        : 'Nothing finished on $dayName';
+    _today = v.dayStart(v.now);
+    final minute = now ~/ 60;
+    if (_attentionMinute != minute) {
+      _attentionRows = null;
+      _attentionMinute = minute;
+    }
+    final rows = _attentionRows ??= _board.rows();
     final bodyNone = pdText(colors.textMuted, size: 11.7);
     return [
-      if (known) ..._needs(context, rows, now, quiet),
+      for (final machine in _board.machines)
+        if (!machine.attentionCurrent || !machine.runsCurrent)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(gutter, 9, gutter, 0),
+            child: machine.unavailable
+                ? Text('${machine.label} unavailable', style: bodyNone)
+                : Align(
+                    alignment: Alignment.centerLeft,
+                    child: LoadingSpinner(
+                      'Checking ${machine.label}',
+                      inline: true,
+                    ),
+                  ),
+          ),
+      if (rows.isNotEmpty) ..._needs(context, rows),
+      if (running.isNotEmpty) ...[
+        _Title('Running', count: '${running.length}'),
+        pdCard(context, [
+          for (final (index, row) in running.indexed)
+            _bordered(index > 0, _running(context, row.machine, row.run)),
+        ]),
+      ],
+      // The mock's order: Needs you, Running, then Usage above the day.
+      ...usageSection(
+        context,
+        machines: _board.machines,
+        now: now,
+        today: _board.today,
+        offset: _board.offsetMinutes,
+        onAccount: (machine, account) => unawaited(_account(machine, account)),
+        onConnect: (machine) => _push(
+          () => ProviderAccountsPage(
+            bridge: widget.bridge,
+            machineId: machine.summary.id,
+          ),
+        ),
+        onUsed: () => _usage(_board.machines.first.summary.id),
+      ),
       Semantics(
         container: true,
         label: dayName,
@@ -468,7 +784,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                             label: 'Earlier day',
                             color: colors.textMuted,
                             onPressed: v.canStepBack
-                                ? () => unawaited(_step(-1))
+                                ? () => _step(-1)
                                 : null,
                           ),
                           ConstrainedBox(
@@ -492,7 +808,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                             glyph: DashGlyph.right,
                             label: 'Later day',
                             color: colors.textMuted,
-                            onPressed: today ? null : () => unawaited(_step(1)),
+                            onPressed: v.canStepForward ? () => _step(1) : null,
                           ),
                         ],
                       ),
@@ -510,30 +826,30 @@ class _DashboardScreenState extends State<DashboardScreen>
                     style: pdText(colors.textMuted, size: 10.8),
                   ),
                 ),
-              PhoneTimeline(
-                view: v,
-                strips: strips,
-                onMoved: _moved,
-                onFling: _flingAt,
-                onRun: (machine, run) => unawaited(_peek(machine, run)),
-                onScheduled: (machine) => _scheduled(machine.summary.id),
+              ListenableBuilder(
+                listenable: _timeline,
+                builder: (_, _) => PhoneTimeline(
+                  view: v,
+                  strips: strips,
+                  onMoved: _moved,
+                  onFling: _flingAt,
+                  onRun: (machine, run) => unawaited(_peek(machine, run)),
+                  onScheduled: (machine) {
+                    if (machine.schedulesCurrent) _scheduled(machine.summary.id);
+                  },
+                ),
               ),
             ],
           ),
         ),
       ),
-      if (today && running.isNotEmpty) ...[
-        _Title('Running', count: '${running.length}'),
-        for (final (index, row) in running.indexed)
-          _bordered(index > 0, _running(context, row.machine, row.run, now)),
-      ],
       _Title(
         today ? 'Done' : 'Done · $dayName',
-        count: finished.isEmpty ? null : '${finished.length - stopped}',
+        count: day.finished == 0 ? null : '${day.finished - day.stopped}',
       ),
-      if (finished.isNotEmpty)
-        ..._done(context, finished)
-      else if (loaded)
+      if (day.done.isNotEmpty)
+        ..._done(context, day.done)
+      else if (day.loaded)
         Padding(
           padding: const EdgeInsets.symmetric(
             horizontal: gutter,
@@ -555,49 +871,8 @@ class _DashboardScreenState extends State<DashboardScreen>
         )
       : child;
 
-  List<Widget> _needs(
-    BuildContext context,
-    List<needs.Need> rows,
-    int now,
-    String quiet,
-  ) {
+  List<Widget> _needs(BuildContext context, List<needs.Need> rows) {
     final colors = KantoColors.of(context);
-    if (rows.isEmpty) {
-      return [
-        Padding(
-          padding: const EdgeInsets.all(gutter),
-          child: CustomPaint(
-            painter: DashedOutline(color: colors.strongBorder, radius: 12.6),
-            child: Container(
-              constraints: const BoxConstraints(minHeight: 99),
-              padding: const EdgeInsets.all(18),
-              alignment: Alignment.center,
-              child: Semantics(
-                liveRegion: true,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      'Nothing needs you.',
-                      textAlign: TextAlign.center,
-                      style: pdText(colors.textSecondary, size: 13.5),
-                    ),
-                    if (quiet.isNotEmpty) ...[
-                      const SizedBox(height: 3.6),
-                      Text(
-                        quiet,
-                        textAlign: TextAlign.center,
-                        style: pdText(colors.textMuted, size: 11.7),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ];
-    }
     final total = rows.length;
     final markedIndex = rows.indexWhere(_marked);
     if (markedIndex >= 0 && !_scrolledToAsk) {
@@ -621,63 +896,64 @@ class _DashboardScreenState extends State<DashboardScreen>
     }
     final headers = bands.length > 1;
     return [
+      _Title('Needs you', count: '${_board.count() ?? total}'),
       Semantics(
         container: true,
         label: 'Needs you',
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final (band, group) in bands) ...[
-              if (headers) _Band(_bandLabel(band)),
-              for (final (index, need) in group.indexed)
-                _bordered(
+        child: pdCard(context, [
+          for (final (band, group) in bands) ...[
+            if (headers) _Band(_bandLabel(band)),
+            for (final (index, need) in group.indexed)
+              KeyedSubtree(
+                key: ValueKey((need.machineId, need.id)),
+                child: _bordered(
                   index > 0,
-                  KeyedSubtree(
-                    key: ValueKey(need.id),
-                    child: _marked(need)
-                        ? ColoredBox(
-                            key: _markedAsk,
-                            color: colors.selected,
-                            child: _row(context, need, now),
-                          )
-                        : _row(context, need, now),
-                  ),
-                ),
-            ],
-            if (needs.folds(total))
-              Semantics(
-                button: true,
-                expanded: _showAll,
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: () => setState(() => _showAll = !_showAll),
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: touch),
-                    decoration: BoxDecoration(
-                      border: Border(top: BorderSide(color: colors.border)),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          _showAll ? 'Show less' : '${total - needs.fold} more',
-                          style: pdText(colors.textSecondary),
-                        ),
-                        const SizedBox(width: 5.4),
-                        Transform.rotate(
-                          angle: _showAll ? math.pi : 0,
-                          child: Glyph(
-                            DashGlyph.chevron,
-                            color: colors.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  _marked(need)
+                      ? ColoredBox(
+                          key: _markedAsk,
+                          color: colors.selected,
+                          child: _row(context, need),
+                        )
+                      : _row(context, need),
                 ),
               ),
           ],
-        ),
+          if (needs.folds(total))
+            Semantics(
+              button: true,
+              expanded: _showAll,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _showAll = !_showAll),
+                // `.sk-more-row`: muted, on the rows' title column, the
+                // chevron after the label.
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: touch),
+                  padding: const EdgeInsets.only(left: 50.4, right: gutter),
+                  decoration: BoxDecoration(
+                    border: Border(top: BorderSide(color: colors.border)),
+                  ),
+                  child: Row(
+                    children: [
+                      Text(
+                        _showAll ? 'Show less' : 'Show all $total',
+                        style: pdText(colors.textMuted, size: 13.5),
+                      ),
+                      const SizedBox(width: 3.6),
+                      Transform.rotate(
+                        angle: _showAll ? math.pi : 0,
+                        child: Glyph(
+                          DashGlyph.chevron,
+                          size: 11.7,
+                          color: colors.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ]),
       ),
     ];
   }
@@ -685,58 +961,68 @@ class _DashboardScreenState extends State<DashboardScreen>
   String _bandLabel(needs.Band band) => switch (band) {
     needs.Band.waiting => 'Waiting',
     needs.Band.broken => 'Broken',
-    needs.Band.results => 'Results',
     needs.Band.changes => 'Changes',
     needs.Band.upkeep => 'Upkeep',
   };
 
-  Widget _row(BuildContext context, needs.Need need, int now) {
+  Widget _row(BuildContext context, needs.Need need) {
     final colors = KantoColors.of(context);
     final machine = _board.machine(need.machineId);
     final id = need.machineId;
     final bridge = widget.bridge;
-    final busy = _busy.contains(need.id);
+    final busy = _busy.contains((need.machineId, need.id));
+    final current = _actionCurrent(need);
     final expanded = _marked(need);
     VoidCallback? run(Future<void> Function() call, String failure) =>
-        busy ? null : () => unawaited(_act(need, call, failure: failure));
+        busy || !current
+        ? null
+        : () => unawaited(_act(need, call, failure: failure));
     void open() => _openChat(id, need.chatId, need.headline);
     final actions = <Widget>[
       ...switch (need.act) {
-        needs.BotAskAct(:final askId) => [
+        final needs.BotAskAct ask => [
           PdButton(
             'Deny',
             onPressed: run(
-              () => bridge.answerBotAsk(id, askId, false),
-              "Couldn't send. Try again.",
+              () => bridge.answerBotAsk(id, ask.askId, false),
+              "Couldn't send.",
             ),
           ),
-          if (need.detail.length > _wholeCommand && !expanded)
-            PdButton(
-              'Allow…',
-              onPressed: busy ? null : open,
-            )
-          else
-            PdButton(
-              'Allow',
-              onPressed: run(
-                () => bridge.answerBotAsk(id, askId, true),
-                "Couldn't send. Try again.",
-              ),
-            ),
+          PdButton(
+            'Review',
+            onPressed: busy || !current
+                ? null
+                : () => unawaited(_reviewAsk(need, ask)),
+          ),
         ],
         final needs.ChoiceAct act => [
           PdButton(
             'Answer',
-            onPressed: busy ? null : () => unawaited(_ask(need, act)),
+            onPressed: busy || !current
+                ? null
+                : () => unawaited(_ask(need, act)),
           ),
         ],
         needs.AnswerAct() => [PdButton('Answer', onPressed: open)],
+        needs.TakeoverAct() => [
+          PdButton(
+            'Open',
+            onPressed: need.chatId == null
+                ? null
+                : () => _openChat(
+                    id,
+                    need.chatId,
+                    need.headline,
+                    browser: true,
+                  ),
+          ),
+        ],
         needs.FailedAct(:final eventId) => [
           PdButton(
             'Dismiss',
             onPressed: run(
               () => bridge.attentionDismiss(id, eventId),
-              "Couldn't dismiss it. Try again.",
+              "Couldn't dismiss it.",
             ),
           ),
           PdButton('Open', onPressed: open),
@@ -746,61 +1032,75 @@ class _DashboardScreenState extends State<DashboardScreen>
             'Reconnect',
             onPressed: run(
               () => bridge.connectorReconnect(id, connectionId),
-              "Couldn't reconnect. Try again.",
+              "Couldn't reconnect.",
             ),
           ),
         ],
-        needs.BlockedAct(:final scheduleId) => [
+        needs.BlockedAct(:final scheduleId, :final revision) => [
           PdButton(
             'Pause',
             onPressed: run(
-              () => bridge.schedulePause(id, scheduleId),
-              "Couldn't pause it. Try again.",
+              () => bridge.setSchedulePaused(
+                machineId: id,
+                id: scheduleId,
+                revision: revision,
+                paused: true,
+              ),
+              "Couldn't pause it.",
             ),
           ),
-          PdButton('Fix', onPressed: () => _scheduled(id)),
-        ],
-        needs.ResultAct(:final eventId) => [
           PdButton(
-            'Dismiss',
+            'Fix',
+            onPressed: () => _scheduled(id, scheduleId: scheduleId),
+          ),
+        ],
+        final needs.ConfirmAct act => [
+          PdButton(
+            'Skip',
             onPressed: run(
-              () => bridge.attentionDismiss(id, eventId),
-              "Couldn't dismiss it. Try again.",
+              () => _decide(id, act, run: false),
+              "Couldn't skip it.",
             ),
           ),
-          // A result is seen once it's opened.
           PdButton(
-            'Open',
-            onPressed: () {
-              unawaited(
-                _act(
-                  need,
-                  () => bridge.attentionDismiss(id, eventId),
-                  failure: "Couldn't dismiss it. Try again.",
-                ),
-              );
-              open();
-            },
+            'Run',
+            primary: true,
+            onPressed: run(
+              () => _decide(id, act, run: true),
+              "Couldn't run it.",
+            ),
           ),
         ],
-        needs.ChangesAct(:final botId, :final projectId, :final merge) => [
+        final needs.ChangesAct act => [
           PdButton(
             'Discard',
-            onPressed: run(
-              () => bridge.discardBotChanges(id, botId, projectId),
-              "Couldn't discard the changes. Try again.",
-            ),
+            onPressed: busy || !current || act.revision == null
+                ? null
+                : () => unawaited(_discard(need, act)),
           ),
           if (need.chatId != null) PdButton('Review', onPressed: open),
           // Only a clean worktree copy merges; the machine says why when it won't.
-          if (merge)
+          if (act.merge)
             PdButton(
               'Merge',
               onPressed: run(
-                () => bridge.mergeBotChanges(id, botId, projectId),
-                "Couldn't merge the changes. Try again.",
+                () async {
+                  final message = await bridge.mergeBotChanges(
+                    id,
+                    act.botId,
+                    act.projectId,
+                  );
+                  if (mounted &&
+                      ModalRoute.of(this.context)?.isCurrent != false) {
+                    showPhoneBanner(this.context, message);
+                  }
+                },
+                "Couldn't merge the changes.",
               ),
             ),
+        ],
+        needs.CopyFaultAct() => [
+          if (need.chatId != null) PdButton('Review', onPressed: open),
         ],
         needs.SecretAct() => [
           PdButton(
@@ -809,19 +1109,11 @@ class _DashboardScreenState extends State<DashboardScreen>
                 _push(() => SecretsPage(bridge: bridge, machineId: id)),
           ),
         ],
-        needs.SignInAct() => [
-          PdButton(
-            'Sign in',
-            onPressed: () => _push(
-              () => ProviderAccountsPage(bridge: bridge, machineId: id),
-            ),
-          ),
-        ],
+        needs.SignInAct() => const [],
         needs.QuotaAct() => [
           PdButton(
             'Usage',
-            onPressed: () =>
-                _push(() => QuotaUsagePage(bridge: bridge, machineId: id)),
+            onPressed: () => _usage(id),
           ),
         ],
         needs.ResetAct(:final eventId) => [
@@ -829,22 +1121,14 @@ class _DashboardScreenState extends State<DashboardScreen>
             'Ignore',
             onPressed: run(
               () => bridge.attentionDismiss(id, eventId),
-              "Couldn't dismiss it. Try again.",
+              "Couldn't dismiss it.",
             ),
           ),
         ],
       },
     ];
-    Widget box(Widget child, {bool error = false}) => Container(
-      decoration: BoxDecoration(
-        border: Border.all(
-          color: error ? colors.danger.withValues(alpha: .3) : colors.border,
-        ),
-        borderRadius: BorderRadius.circular(7.2),
-      ),
-      alignment: Alignment.center,
-      child: child,
-    );
+    // `.need-lead`: a plain line glyph in the lead slot, red for a fault.
+    Widget box(Widget child) => Center(child: child);
     final face = switch (need.actor) {
       needs.BotActor(:final id) => BotAvatar(
         seed: machine.botSeed(id),
@@ -856,23 +1140,29 @@ class _DashboardScreenState extends State<DashboardScreen>
         seeds: [for (final id in ids) machine.botSeed(id)],
         size: 25,
       ),
-      needs.AgentActor() => AgentFace(
-        name: need.headline,
-        picture: machine.agentPictures[need.headline] ?? '',
-        size: 20,
+      needs.AskActor() => box(
+        Glyph(DashGlyph.chat, size: 16.2, color: colors.textSecondary),
+      ),
+      needs.ApprovalActor() => box(
+        Glyph(DashGlyph.shield, size: 16.2, color: colors.textSecondary),
+      ),
+      needs.BrowserActor() => box(
+        Glyph(DashGlyph.globe, size: 16.2, color: colors.textSecondary),
       ),
       needs.ErrorActor() => box(
-        Glyph(DashGlyph.error, color: colors.danger),
-        error: true,
+        Glyph(DashGlyph.error, size: 16.2, color: colors.danger),
       ),
       needs.KeyActor() => box(
-        Glyph(DashGlyph.key, color: colors.textSecondary),
+        Glyph(DashGlyph.key, size: 16.2, color: colors.textSecondary),
+      ),
+      needs.CalendarActor() => box(
+        Glyph(DashGlyph.calendar, size: 16.2, color: colors.textSecondary),
       ),
       needs.ProviderActor(:final svg) => box(
         SvgPicture.string(
           svg,
-          width: 23,
-          height: 23,
+          width: 18,
+          height: 18,
           theme: SvgTheme(currentColor: colors.textSecondary),
         ),
       ),
@@ -880,128 +1170,177 @@ class _DashboardScreenState extends State<DashboardScreen>
     final act = need.act;
     final ask = act is needs.BotAskAct ? act : null;
     final diff = need.diff;
-    final line = pdText(colors.textPrimary, height: 18 / 12.6);
+    final line = pdText(colors.textSecondary, height: 18 / 12.6);
+    // The phone row's buttons are pills on the right; with a choice the last
+    // one is the main action.
+    final buttons = [
+      for (final (index, action) in actions.indexed)
+        action is PdButton
+            ? PdButton(
+                action.label,
+                onPressed: action.onPressed,
+                semantics: action.semantics,
+                pill: true,
+                primary: actions.length > 1 && index == actions.length - 1,
+              )
+            : action,
+    ];
+    final where = need.meta;
     return AvatarHost(
       child: Padding(
-        // The foot is a whole touch target tall, so the padding around it is less.
-        padding: const EdgeInsets.fromLTRB(gutter, 10.8, gutter, 5),
+        // The buttons are a whole touch target tall, so the padding under
+        // them is less.
+        padding: EdgeInsets.fromLTRB(
+          gutter,
+          10.8,
+          gutter,
+          buttons.isEmpty ? 10.8 : 8.6,
+        ),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             ExcludeSemantics(
-              child: SizedBox.square(dimension: 25, child: face),
+              child: SizedBox.square(dimension: 25.2, child: face),
             ),
             const SizedBox(width: 10.8),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Text.rich(
-                    TextSpan(
-                      children: [
-                        TextSpan(
-                          text: ask?.bot ?? need.headline,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        if (ask != null)
-                          TextSpan(
-                            text: ' wants to ${ask.action}',
-                            style: TextStyle(color: colors.textSecondary),
-                          )
-                        else if (need.meta.isNotEmpty)
-                          TextSpan(
-                            text: ' · ${need.meta}',
-                            style: TextStyle(color: colors.textMuted),
-                          ),
-                      ],
-                    ),
-                    maxLines: ask == null ? 1 : 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: line,
-                  ),
-                  if (ask != null && need.meta.isNotEmpty)
-                    Text(
-                      need.meta,
-                      maxLines: expanded ? 2 : 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: pdText(colors.textMuted, size: 11.25),
-                    ),
-                  const SizedBox(height: 1.8),
-                  if (ask?.command case final String command when command.isNotEmpty)
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7.2, vertical: 4.5),
-                      decoration: BoxDecoration(
-                        color: colors.hover,
-                        borderRadius: BorderRadius.circular(7.2),
-                      ),
-                      child: Text(
-                        command,
-                        maxLines: expanded ? null : 1,
-                        overflow: expanded ? TextOverflow.visible : TextOverflow.ellipsis,
-                        style: pdText(colors.textSecondary, size: 11.25, mono: true),
-                      ),
-                    )
-                  else if (ask == null)
+                  // `.need-head`: who, where in muted beside it, and how long
+                  // it has waited at the end.
                   Row(
                     children: [
-                      if (need.errorGlyph && need.detail.isNotEmpty) ...[
-                        Glyph(DashGlyph.error, size: 12, color: colors.danger),
-                        const SizedBox(width: 5.4),
-                      ],
-                      if (diff != null) ...[
-                        Text.rich(
-                          TextSpan(
+                      // Who keeps at most 70%; where takes what is left.
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, box) => Row(
+                            crossAxisAlignment: CrossAxisAlignment.baseline,
+                            textBaseline: TextBaseline.alphabetic,
                             children: [
-                              TextSpan(
-                                text: '+${diff.$1}',
-                                style: TextStyle(color: colors.success),
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: where.isEmpty
+                                      ? box.maxWidth
+                                      : box.maxWidth * .7,
+                                ),
+                                child: _oneLine(
+                                  ask?.bot ?? need.headline,
+                                  pdText(
+                                    colors.textPrimary,
+                                    size: 13.5,
+                                    weight: FontWeight.w500,
+                                    height: 18 / 13.5,
+                                  ),
+                                ),
                               ),
-                              const TextSpan(text: ' '),
-                              TextSpan(
-                                text: '−${diff.$2}',
-                                style: TextStyle(color: colors.danger),
-                              ),
+                              if (where.isNotEmpty) ...[
+                                const SizedBox(width: 7.2),
+                                Flexible(
+                                  child: _oneLine(
+                                    where,
+                                    pdText(colors.textMuted, size: 11.7),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
+                        ),
+                      ),
+                      if (need.showsAge) ...[
+                        const SizedBox(width: 7.2),
+                        ListenableBuilder(
+                          listenable: _seconds,
+                          builder: (_, _) => Text(
+                            needs.age(need.since, _seconds.value),
+                            style: pdText(colors.textMuted, size: 11.7),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 1.8),
+                  if (ask != null) ...[
+                    _oneLine('Wants to ${ask.action}', line),
+                    if (ask.command case final String command
+                        when command.isNotEmpty)
+                      Container(
+                        margin: const EdgeInsets.only(top: 3.6),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7.2,
+                          vertical: 4.5,
+                        ),
+                        decoration: BoxDecoration(
+                          color: colors.raised,
+                          borderRadius: BorderRadius.circular(4.5),
+                        ),
+                        child: Text(
+                          command,
+                          maxLines: expanded ? null : 1,
+                          overflow: expanded
+                              ? TextOverflow.visible
+                              : TextOverflow.ellipsis,
                           style: pdText(
-                            colors.textSecondary,
+                            colors.textPrimary,
                             size: 10.8,
-                            weight: FontWeight.w500,
                             mono: true,
                           ),
                         ),
-                        const SizedBox(width: 5.4),
-                      ],
-                      if (need.detail.isNotEmpty)
-                        Expanded(
-                          child: Text(
-                            need.detail,
-                            maxLines: expanded ? null : 1,
-                            overflow: expanded
-                                ? TextOverflow.visible
-                                : TextOverflow.ellipsis,
-                            softWrap: expanded,
-                            style: line.copyWith(color: colors.textSecondary),
-                          ),
-                        ),
-                    ],
-                  ),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: need.showsAge
-                            ? _oneLine(
-                                needs.age(need.since, now),
-                                pdText(colors.textMuted, size: 11.7),
-                              )
-                            : const SizedBox.shrink(),
                       ),
-                      for (final (index, action) in actions.indexed) ...[
-                        if (index > 0) const SizedBox(width: 7.2),
-                        action,
+                  ] else
+                    Row(
+                      children: [
+                        if (need.errorGlyph && need.detail.isNotEmpty) ...[
+                          Glyph(DashGlyph.error, size: 12, color: colors.danger),
+                          const SizedBox(width: 5.4),
+                        ],
+                        if (diff != null) ...[
+                          Text.rich(
+                            TextSpan(
+                              children: [
+                                TextSpan(
+                                  text: '+${diff.$1}',
+                                  style: TextStyle(color: colors.success),
+                                ),
+                                const TextSpan(text: ' '),
+                                TextSpan(
+                                  text: '−${diff.$2}',
+                                  style: TextStyle(color: colors.danger),
+                                ),
+                              ],
+                            ),
+                            style: pdText(
+                              colors.textSecondary,
+                              size: 10.8,
+                              weight: FontWeight.w500,
+                              mono: true,
+                            ),
+                          ),
+                          const SizedBox(width: 5.4),
+                        ],
+                        if (need.detail.isNotEmpty)
+                          Expanded(
+                            child: Text(
+                              need.detail,
+                              maxLines: expanded ? null : 1,
+                              overflow: expanded
+                                  ? TextOverflow.visible
+                                  : TextOverflow.ellipsis,
+                              softWrap: expanded,
+                              style: line,
+                            ),
+                          ),
                       ],
-                    ],
-                  ),
+                    ),
+                  if (buttons.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3.2),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        spacing: 7.2,
+                        children: buttons,
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -1011,30 +1350,25 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
+  // The mock's Running row: the face in the tile slot, the title over one
+  // meta line, then the elapsed time, a round stop button and a chevron.
   Widget _running(
     BuildContext context,
     MachineBoard machine,
     api.RunHistoryRow run,
-    int now,
   ) {
     final colors = KantoColors.of(context);
     final agent = run.agentId == null ? '' : machine.agentName(run.agentId!);
-    final face = RunFace(machine: machine, run: run, size: 20, working: true);
-    final step = run.step;
+    final face = RunFace(machine: machine, run: run, size: 25.2, working: true);
+    final meta = needs.runMeta(run, agent);
+    final stopping =
+        _stopping != null || run.state == api.RunHistoryState.cancelling;
     return AvatarHost(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(gutter, 0, 10.8, 0),
+        padding: const EdgeInsets.only(left: 10.8),
         child: Row(
           children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 9),
-              child: face is KindDot
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6.3),
-                      child: face,
-                    )
-                  : face,
-            ),
+            SizedBox.square(dimension: 27, child: Center(child: face)),
             const SizedBox(width: 10.8),
             Expanded(
               child: Semantics(
@@ -1044,7 +1378,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                   onTap: () =>
                       _openChat(machine.summary.id, run.chatId, run.title),
                   child: Container(
-                    constraints: const BoxConstraints(minHeight: touch + 18),
+                    constraints: const BoxConstraints(minHeight: touch + 9),
                     padding: const EdgeInsets.symmetric(vertical: 9),
                     alignment: Alignment.centerLeft,
                     child: Column(
@@ -1055,33 +1389,67 @@ class _DashboardScreenState extends State<DashboardScreen>
                           run.title,
                           pdText(colors.textPrimary, weight: FontWeight.w500),
                         ),
-                        if (step != null && step.isNotEmpty) ...[
+                        if (meta.isNotEmpty) ...[
                           const SizedBox(height: .9),
-                          _oneLine(
-                            step,
-                            pdText(colors.textSecondary, size: 11.7),
-                          ),
+                          _oneLine(meta, pdText(colors.textMuted, size: 11.7)),
                         ],
-                        const SizedBox(height: .9),
-                        _oneLine(
-                          needs.runMeta(run, agent, now),
-                          pdText(colors.textMuted, size: 10.8),
-                        ),
                       ],
                     ),
                   ),
                 ),
               ),
             ),
-            const SizedBox(width: 10.8),
-            PdButton(
-              'Stop',
-              semantics: 'Stop ${run.title}',
-              onPressed:
-                  _stopping != null ||
-                      run.state == api.RunHistoryState.cancelling
-                  ? null
-                  : () => unawaited(_stop(machine, run)),
+            const SizedBox(width: 7.2),
+            ListenableBuilder(
+              listenable: _seconds,
+              builder: (_, _) => Text(
+                needs.shortElapsed(_seconds.value - run.createdAt),
+                style: pdText(colors.textMuted, size: 11.7),
+              ),
+            ),
+            Semantics(
+              button: true,
+              enabled: !stopping,
+              label: 'Stop ${run.title}',
+              onTap: stopping ? null : () => unawaited(_stop(machine, run)),
+              excludeSemantics: true,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: stopping ? null : () => unawaited(_stop(machine, run)),
+                child: SizedBox.square(
+                  dimension: touch,
+                  child: Center(
+                    child: Opacity(
+                      opacity: stopping ? .5 : 1,
+                      child: Container(
+                        width: 28.8,
+                        height: 28.8,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: colors.raised,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Container(
+                          width: 9,
+                          height: 9,
+                          decoration: BoxDecoration(
+                            color: colors.textSecondary,
+                            borderRadius: BorderRadius.circular(1.8),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(right: 10.8),
+              child: Glyph(
+                DashGlyph.right,
+                size: 13.5,
+                color: colors.textMuted,
+              ),
             ),
           ],
         ),
@@ -1089,40 +1457,32 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
-  List<Widget> _done(
-    BuildContext context,
-    List<({MachineBoard machine, api.RunHistoryRow run})> finished,
-  ) {
+  // Done: each machine's runs as a card of rows under its own band.
+  List<Widget> _done(BuildContext context, List<needs.Group<_RunRow>> cards) {
     final colors = KantoColors.of(context);
-    final cards = needs.groups(
-      finished,
-      (row) => row.run,
-      (row) => row.machine.project(row.run.projectId),
-      _botName,
-    );
     return [
-      for (final group in cards) ...[
-        _Band('${group.name} · ${needs.groupCounts(group)}', top: 9),
-        for (final (index, row) in group.rows.indexed)
-          _bordered(
-            index > 0,
-            KeyedSubtree(
-              key: ValueKey('done:${row.run.runId}'),
-              child: _doneRow(context, colors, row.machine, row.run),
+      for (final (index, group) in cards.indexed) ...[
+        _Band(
+          '${group.name} · ${needs.groupCounts(group)}',
+          top: index == 0 ? 0 : 12.6,
+          bottom: 5.4,
+        ),
+        pdCard(context, [
+          for (final (index, row) in group.rows.indexed)
+            _bordered(
+              index > 0,
+              KeyedSubtree(
+                key: ValueKey(('done', row.machine.summary.id, row.run.runId)),
+                child: _doneRow(context, colors, row.machine, row.run),
+              ),
             ),
-          ),
+        ]),
       ],
     ];
   }
 
-  String _botName(String id) {
-    for (final machine in _board.machines) {
-      final name = machine.botName(id);
-      if (name != id) return name;
-    }
-    return id;
-  }
-
+  // `.pd-row`: the run's face, its title over the report, then when it
+  // settled and a chevron.
   Widget _doneRow(
     BuildContext context,
     KantoColors colors,
@@ -1138,36 +1498,17 @@ class _DashboardScreenState extends State<DashboardScreen>
           behavior: HitTestBehavior.opaque,
           onTap: () => _openChat(machine.summary.id, run.chatId, run.title),
           child: Container(
-            constraints: const BoxConstraints(minHeight: touch),
-            padding: const EdgeInsets.symmetric(
-              horizontal: gutter,
-              vertical: 7.2,
-            ),
+            constraints: const BoxConstraints(minHeight: touch + 6.4),
+            padding: const EdgeInsets.symmetric(horizontal: 10.8, vertical: 7.2),
             child: Row(
               children: [
-                SizedBox(
-                  width: 37.8,
-                  child: Text(
-                    needs.clock(
-                      run.settledAt ?? run.createdAt,
-                      _board.offsetMinutes,
-                    ),
-                    style: pdText(
-                      colors.textMuted,
-                      size: 10.8,
-                      weight: FontWeight.w500,
-                      mono: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 9),
-                SizedBox(
-                  width: 18,
+                SizedBox.square(
+                  dimension: 27,
                   child: Center(
-                    child: RunFace(machine: machine, run: run, size: 18),
+                    child: RunFace(machine: machine, run: run, size: 25.2),
                   ),
                 ),
-                const SizedBox(width: 9),
+                const SizedBox(width: 10.8),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1184,15 +1525,24 @@ class _DashboardScreenState extends State<DashboardScreen>
                         _oneLine(
                           report,
                           pdText(
-                            stopped ? colors.textMuted : colors.textSecondary,
-                            size: 10.8,
-                            height: 18 / 10.8,
-                            style: stopped ? FontStyle.italic : null,
+                            colors.textSecondary,
+                            size: 11.7,
+                            height: 16.2 / 11.7,
                           ),
                         ),
                     ],
                   ),
                 ),
+                const SizedBox(width: 7.2),
+                Text(
+                  needs.clock(
+                    run.settledAt ?? run.createdAt,
+                    _board.offsetMinutes,
+                  ),
+                  style: pdText(colors.textMuted, size: 11.7),
+                ),
+                const SizedBox(width: 7.2),
+                Glyph(DashGlyph.right, size: 13.5, color: colors.textMuted),
               ],
             ),
           ),
@@ -1219,24 +1569,32 @@ class _Title extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(gutter, 16.2, gutter, 5.4),
+      padding: const EdgeInsets.fromLTRB(gutter, 18, gutter, 7.2),
       child: Semantics(
         header: true,
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.baseline,
           textBaseline: TextBaseline.alphabetic,
           children: [
+            // `.pd-title`: muted 13 px semibold, its count beside it.
             Text(
               title,
               style: pdText(
-                colors.textPrimary,
-                size: 13.5,
+                colors.textMuted,
+                size: 11.7,
                 weight: FontWeight.w600,
               ),
             ),
             if (count != null) ...[
               const SizedBox(width: 7.2),
-              Text(count!, style: pdText(colors.textMuted, size: 10.8)),
+              Text(
+                count!,
+                style: pdText(
+                  colors.textMuted,
+                  size: 11.7,
+                  weight: FontWeight.w500,
+                ),
+              ),
             ],
           ],
         ),
@@ -1247,12 +1605,13 @@ class _Title extends StatelessWidget {
 
 /// `.pd-band`: a small muted header over a group of rows.
 class _Band extends StatelessWidget {
-  const _Band(this.label, {this.top = 12.6});
+  const _Band(this.label, {this.top = 12.6, this.bottom = 1.8});
   final String label;
   final double top;
+  final double bottom;
   @override
   Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.fromLTRB(gutter, top, gutter, 1.8),
+    padding: EdgeInsets.fromLTRB(gutter, top, gutter, bottom),
     child: Semantics(
       header: true,
       child: Text(
@@ -1307,6 +1666,7 @@ class _NowChipState extends State<_NowChip>
     return Semantics(
       button: true,
       label: 'Now',
+      onTap: widget.onPressed,
       excludeSemantics: true,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,

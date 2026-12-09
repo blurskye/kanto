@@ -3,10 +3,15 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../bridge.dart';
+import '../grabber_sheet.dart';
 import '../phone_motion.dart';
-import 'phone_settings_detail.dart';
 import 'phone_preferences.dart';
+import 'phone_settings_detail.dart';
+import 'provider_accounts_page.dart';
+import 'provider_logo.dart';
+import 'settings_widgets.dart';
 
+/// Provider tools on Tools & permissions: the mock's ProviderTools card.
 class ProviderToolsSection extends StatefulWidget {
   const ProviderToolsSection({
     super.key,
@@ -104,64 +109,57 @@ class _ProviderToolsSectionState extends State<ProviderToolsSection> {
     _load();
   }
 
+  Future<void> _connect() async {
+    _feedback.clear();
+    await Navigator.of(context).push(
+      phonePanelRoute(
+        context,
+        builder: (_) => ProviderAccountsPage(
+          bridge: widget.bridge,
+          machineId: widget.machineId,
+        ),
+      ),
+    );
+    if (mounted) _load();
+  }
+
+  Future<void> _choose(
+    Map<String, dynamic> tool,
+    List accounts,
+    String? current,
+  ) async {
+    _feedback.clear();
+    final picked = await showPhoneChoiceSheet<String>(
+      context,
+      title: '${tool['provider_label']} ${(tool['label'] as String).toLowerCase()}',
+      selected: current,
+      choices: [
+        for (final account in accounts)
+          PhoneChoice(account['id'] as String, account['label'] as String),
+      ],
+    );
+    if (picked == null || picked == current || !mounted) return;
+    await _save(tool, picked, tool['enabled'] as bool);
+  }
+
   @override
   Widget build(BuildContext context) {
     final tools = _tools.value;
-    final visible = tools
-        ?.where(
-          (tool) =>
-              (tool['accounts'] as List).isNotEmpty ||
-              tool['account_id'] != null ||
-              tool['enabled'] == true,
-        )
-        .toList();
+    if (tools == null || tools.isEmpty) return const SizedBox.shrink();
     return PhoneSettingsSection(
       title: 'Provider tools',
-      action: IconButton(
-        tooltip: 'Refresh provider tools',
-        onPressed: _busy
-            ? null
-            : () {
-                _feedback.clear();
-                _load();
-              },
-        icon: const Icon(Icons.refresh, size: 18),
+      child: PhoneSettingsCard(
+        iconRows: true,
+        children: [
+          for (final raw in tools) _row(raw as Map<String, dynamic>),
+        ],
       ),
-      child: visible == null
-          ? const SizedBox.shrink()
-          : visible.isEmpty
-          ? const PhoneSettingsCard(
-              children: [
-                PhoneSettingsEmpty(
-                  'No provider tools',
-                ),
-              ],
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final provider
-                    in visible.map((t) => t['provider_id']).toSet())
-                  PhoneSettingsSection(
-                    title:
-                        visible.firstWhere(
-                              (t) => t['provider_id'] == provider,
-                            )['provider_label']
-                            as String,
-                    child: PhoneSettingsCard(
-                      children: [
-                        for (final raw in visible.where(
-                          (t) => t['provider_id'] == provider,
-                        ))
-                          _row(raw as Map<String, dynamic>),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
     );
   }
 
+  /// The mock's row: "`<Provider> <tool>`", the one account (and on a phone
+  /// "Experimental") underneath, a picker when there are several accounts
+  /// and Connect when there are none.
   Widget _row(Map<String, dynamic> tool) {
     final accounts = tool['accounts'] as List;
     final pin = tool['account_id'] as String?;
@@ -169,67 +167,42 @@ class _ProviderToolsSectionState extends State<ProviderToolsSection> {
         ? (accounts.length == 1 ? accounts.single['id'] as String : null)
         : (accounts.any((a) => a['id'] == pin) ? pin : null);
     final enabled = tool['enabled'] as bool;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        PhoneSettingsTile(
-          title:
-              '${tool['label']}${tool['experimental'] == true ? ' · Experimental' : ''}',
-          subtitle:
-              '${tool['provider_label']}${eligible == null ? '' : ' · ${accounts.firstWhere((a) => a['id'] == eligible)['label']}'}',
-          onTap: () {
-            _feedback.clear();
-            showPhoneDialog<void>(
-              context: context,
-              builder: (context) => AlertDialog(
-                title: Text(tool['label'] as String),
-                content: Text(
-                  'Publisher: ${tool['provider_label']}. ${tool['description']}\nPermission: ${tool['authorization_policy']}\nChoose one account; pools aren’t supported.',
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: () => Navigator.pop(context),
-                    child: const Text('Close'),
-                  ),
-                ],
-              ),
-            );
-          },
-          trailing: PhoneSettingsSwitch(
+    final idle = !_busy && !_locked;
+    String? label(String? id) => id == null
+        ? null
+        : accounts.firstWhere((a) => a['id'] == id)['label'] as String;
+    final meta = [
+      if (accounts.length == 1) label(accounts.single['id'] as String),
+      if (tool['experimental'] == true) 'Experimental',
+    ].whereType<String>().join(' · ');
+    final picks = accounts.length > 1;
+    return PhoneSettingsTile(
+      key: ValueKey((tool['name'], _selection)),
+      title:
+          '${tool['provider_label']} ${(tool['label'] as String).toLowerCase()}',
+      subtitle: meta.isEmpty ? null : meta,
+      iconWidget: const ProviderLogo(null),
+      value: picks ? (label(eligible) ?? 'Choose') : null,
+      onTap: picks && idle ? () => _choose(tool, accounts, eligible) : null,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (pin != null && eligible == null) ...[
+            const PhoneChip('Connection missing'),
+            const SizedBox(width: 7.2),
+          ],
+          if (accounts.isEmpty) ...[
+            PhoneRowButton(label: 'Connect', onPressed: _connect),
+            const SizedBox(width: 7.2),
+          ],
+          PhoneSettingsSwitch(
             value: enabled,
-            onChanged: _busy || _locked || eligible == null
+            onChanged: !idle || (eligible == null && !enabled)
                 ? null
-                : (value) => _save(tool, eligible, value),
+                : (value) => _save(tool, eligible ?? pin!, value),
           ),
-        ),
-        if (accounts.length > 1 || (accounts.length == 1 && eligible == null))
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-            child: DropdownButtonFormField<String>(
-              key: ValueKey((tool['name'], pin, eligible, _selection)),
-              initialValue: eligible,
-              isExpanded: true,
-              decoration: InputDecoration(
-                labelText:
-                    'Connection for ${tool['label']} (${tool['provider_label']})',
-                hintText: 'Choose',
-              ),
-              items: [
-                for (final account in accounts)
-                  DropdownMenuItem(
-                    value: account['id'] as String,
-                    child: Text(
-                      account['label'] as String,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-              onChanged: _busy || _locked
-                  ? null
-                  : (value) => _save(tool, value!, enabled),
-            ),
-          ),
-      ],
+        ],
+      ),
     );
   }
 }

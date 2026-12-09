@@ -2,7 +2,7 @@
 
 use super::api_key::ApiKeyProtocolAdapter;
 
-pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&CONFIG).with_thinking_controls(thinking_controls);
+pub static ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&CONFIG);
 pub use kanto_contracts::providers::inventory::NVIDIA as CONFIG;
 
 /// NIM spells some catalog IDs with underscores and different case. This key
@@ -24,20 +24,4 @@ pub(crate) fn model_metadata<'a>(
 static ADAPTERS: [&'static dyn super::ProviderAdapter; 1] = [&ADAPTER];
 pub(crate) fn adapters() -> &'static [&'static dyn super::ProviderAdapter] {
     &ADAPTERS
-}
-
-
-fn thinking_controls(model: &crate::providers::Model) -> crate::providers::model_settings::ThinkingControls {
-    use crate::providers::model_settings::{ThinkingControls, ThinkingToggle, ThinkingBudget};
-    let id = model.id.to_ascii_lowercase();
-    let toggle = if id.contains("deepseek-v4") || id.contains("kimi-k2.6") || id.contains("kimi-k2-6") || id.contains("kimi-k3") {
-        ThinkingToggle::Template("thinking")
-    } else if id.contains("minimax-m3") {
-        ThinkingToggle::TemplateMode
-    } else if id.contains("glm") {
-        ThinkingToggle::TemplateGlm
-    } else {
-        ThinkingToggle::Template("enable_thinking")
-    };
-    ThinkingControls::advertised(model, toggle, Some(ThinkingBudget::Nvidia))
 }

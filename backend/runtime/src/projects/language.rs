@@ -12,13 +12,19 @@ mod syntax;
 mod tests;
 use super::{Directory, Projects};
 use crate::{
+    bots::grants::RunCheckout,
     identity::{IdentityService, Principal},
     integrations::lsp::{self, DocumentServer},
     resources::RuntimeLifecycle,
+    runs::context::AdmittedRunRequest,
     storage::db::Database,
 };
 use anyhow::{ensure, Context, Result};
-use kanto_contracts::projects::language::*;
+use kanto_contracts::{
+    configuration::EditorPreferences,
+    lsp::LspServerConfig,
+    projects::{editor::FileSnapshot, language::*},
+};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -26,10 +32,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+pub(crate) use syntax::MAX_CONTENT;
 use syntax::{Grammar, SyntaxDocument};
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 const MAX_DOCUMENTS: usize = 32;
 const IDLE: Duration = Duration::from_secs(600);
@@ -46,6 +56,18 @@ impl std::fmt::Display for LanguageRefusal {
     }
 }
 impl std::error::Error for LanguageRefusal {}
+
+/// The language service cancelled an active or queued request.
+#[derive(Debug)]
+pub(crate) struct LanguageRequestCancelled;
+
+impl std::fmt::Display for LanguageRequestCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Language request cancelled. The language server is stopping.")
+    }
+}
+impl std::error::Error for LanguageRequestCancelled {}
+
 fn refuse_unless(holds: bool, status: u16, message: &'static str) -> Result<()> {
     if holds {
         Ok(())
@@ -62,7 +84,21 @@ struct DocumentState {
     #[cfg(test)]
     stop_control: Option<cleanup::StopControl>,
 }
+#[derive(Default)]
+struct SaveNotice {
+    pending: Option<Arc<str>>,
+    draining: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocumentOwner {
+    Editor,
+    Agent,
+}
+
 struct Document {
+    id: String,
+    owner: DocumentOwner,
     principal: String,
     scope: LanguageScope,
     path: String,
@@ -70,7 +106,9 @@ struct Document {
     directory: Directory,
     last_used: Mutex<Instant>,
     state: tokio::sync::Mutex<DocumentState>,
+    save: Mutex<SaveNotice>,
 }
+
 /// Protected request authority for process effects; never serialized or logged.
 /// HTTP composition authenticates the actual token; paired-device composition
 /// supplies only the opaque proof minted by real MachineService authentication.
@@ -91,8 +129,18 @@ enum LanguageAuthority {
     Run {
         identity: IdentityService,
         live: crate::projects::effect::LiveAuthority,
+        project: RunLanguageProject,
     },
 }
+
+/// The scope retained by the run tool, not a directory selected by the caller.
+#[derive(Clone)]
+pub(crate) struct RunLanguageProject {
+    pub(crate) request: Arc<AdmittedRunRequest>,
+    pub(crate) id: String,
+    pub(crate) directory: Arc<Directory>,
+}
+
 impl LiveLanguageCaller {
     pub async fn authenticate(
         runtime_id: String,
@@ -130,6 +178,19 @@ impl LiveLanguageCaller {
     pub fn principal(&self) -> &Principal {
         &self.principal
     }
+    fn owner(&self) -> DocumentOwner {
+        match &self.authority {
+            LanguageAuthority::Run { .. } => DocumentOwner::Agent,
+            _ => DocumentOwner::Editor,
+        }
+    }
+    async fn verify_for(&self, runtime_id: &str) -> Result<Principal> {
+        ensure!(
+            self.runtime_id == runtime_id,
+            "Language caller belongs to another runtime."
+        );
+        self.verify().await
+    }
     async fn verify(&self) -> Result<Principal> {
         let principal = match &self.authority {
             LanguageAuthority::Session { identity, token } => identity
@@ -140,7 +201,7 @@ impl LiveLanguageCaller {
                 authority.revalidate().await?;
                 authority.principal().clone()
             }
-            LanguageAuthority::Run { identity, live } => {
+            LanguageAuthority::Run { identity, live, .. } => {
                 live().await?;
                 let user = self.principal.user_id();
                 ensure!(
@@ -173,7 +234,7 @@ pub struct LanguageService {
     pending: Mutex<HashMap<(String, String), (u64, watch::Sender<bool>)>>,
     /// Serializes finding or opening the agent's documents.
     agent_documents: tokio::sync::Mutex<()>,
-    cleanup: cleanup::CleanupTasks,
+    cleanup: Arc<cleanup::CleanupTasks>,
     stopping: AtomicBool,
 }
 impl LanguageService {
@@ -189,7 +250,7 @@ impl LanguageService {
             runtime_id,
             database,
             data_dir,
-            cleanup: cleanup::CleanupTasks::new(lifecycle.clone()),
+            cleanup: Arc::new(cleanup::CleanupTasks::new(lifecycle.clone())),
             lifecycle,
             documents: Mutex::new(HashMap::new()),
             grammars: Mutex::new(HashMap::new()),
@@ -200,7 +261,12 @@ impl LanguageService {
             stopping: AtomicBool::new(false),
         }
     }
-    async fn authorize(&self, principal: &Principal, scope: &LanguageScope) -> Result<Directory> {
+    async fn authorize(
+        &self,
+        caller: &LiveLanguageCaller,
+        scope: &LanguageScope,
+    ) -> Result<Directory> {
+        let principal = caller.principal();
         ensure!(
             !self.stopping.load(Ordering::Acquire) && !self.lifecycle.is_stopping(),
             "Language service is stopping."
@@ -236,11 +302,48 @@ impl LanguageService {
             403,
             "Language principal is no longer authorized.",
         )?;
+        if let LanguageAuthority::Run { project, .. } = &caller.authority {
+            return Ok(self
+                .run_checkout(principal, scope, project)
+                .await?
+                .directory);
+        }
         Projects::new(self.database.clone())
             .open_authorized(principal, &scope.project_directory_id)
             .await
     }
+
+    async fn run_checkout(
+        &self,
+        principal: &Principal,
+        scope: &LanguageScope,
+        project: &RunLanguageProject,
+    ) -> Result<RunCheckout> {
+        ensure!(
+            scope.project_directory_id == project.id
+                && scope.chat_id == Some(project.request.chat_id()),
+            "Language request is outside the run's project or chat."
+        );
+        let checkout = Box::pin(crate::bots::grants::current_checkout(
+            &self.database,
+            principal.user_id(),
+            &project.id,
+            &project.request,
+        ))
+        .await?;
+        ensure!(
+            project.directory.same_directory(&checkout.directory)?,
+            "Language project no longer matches the physical run directory."
+        );
+        Ok(checkout)
+    }
+
     fn grammar(&self, language: &str) -> Result<Option<Arc<Grammar>>> {
+        let language = match language {
+            "javascriptreact" => "javascript",
+            "typescriptreact" => "tsx",
+            other => other,
+        };
         let mut cache = self
             .grammars
             .lock()
@@ -256,91 +359,183 @@ impl LanguageService {
     }
     pub async fn open(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         request: OpenDocument,
     ) -> Result<DocumentOpened> {
+        ensure!(
+            caller.owner() == DocumentOwner::Editor,
+            "Expected an editor caller."
+        );
         ensure!(
             request.content.len() <= syntax::MAX_CONTENT && request.language.len() <= 80,
             "Language document exceeds limits."
         );
-        let directory = self.authorize(principal, &request.scope).await?;
+        let principal = caller.verify_for(&self.runtime_id).await?;
+        let directory = self.authorize(caller, &request.scope).await?;
         validate_path(&request.path)?;
-        // Descriptor-relative resolution validates existing parents/file without
-        // reading beyond the selected grant; unsaved new files remain possible.
-        directory.read_optional(&request.path)?;
-        let state = DocumentState {
-            closed: false,
-            syntax: SyntaxDocument::new(
-                request.content,
-                request.revision,
-                self.grammar(preferences::application_language(&request.language))?,
-            )?,
-            server: None,
-            server_permit: None,
-            server_caller: None,
-            #[cfg(test)]
-            stop_control: None,
-        };
-        let support = state.syntax.support();
+        directory.file_exists(&request.path)?;
+        caller.verify().await?;
+        let (opened, _) =
+            self.open_document(&principal, DocumentOwner::Editor, directory, request)?;
+        Ok(opened)
+    }
+    fn open_document(
+        &self,
+        principal: &Principal,
+        owner: DocumentOwner,
+        directory: Directory,
+        request: OpenDocument,
+    ) -> Result<(DocumentOpened, Arc<Document>)> {
         self.evict_idle()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let document = DocumentVersion {
-            scope: request.scope.clone(),
-            document_id: id.clone(),
-            revision: request.revision,
-        };
+        let syntax = SyntaxDocument::new(
+            request.content,
+            request.revision,
+            self.grammar(&request.language)?,
+        )?;
+        let support = syntax.support();
         let mut pool = self
             .documents
             .lock()
             .map_err(|_| anyhow::anyhow!("Language sessions unavailable."))?;
         ensure!(
+            !self.stopping.load(Ordering::Acquire) && !self.lifecycle.is_stopping(),
+            "Language service is stopping."
+        );
+        ensure!(
             pool.len() < MAX_DOCUMENTS,
             "Language session limit reached; close unused documents."
         );
-        pool.insert(
-            id,
-            Arc::new(Document {
-                principal: principal.user_id().into(),
-                scope: request.scope,
-                path: request.path,
-                language: preferences::application_language(&request.language).into(),
-                directory,
-                last_used: Mutex::new(Instant::now()),
-                state: tokio::sync::Mutex::new(state),
+        let id = uuid::Uuid::new_v4().to_string();
+        let version = DocumentVersion {
+            scope: request.scope.clone(),
+            document_id: id.clone(),
+            revision: request.revision,
+        };
+        let document = Arc::new(Document {
+            id: id.clone(),
+            owner,
+            principal: principal.user_id().into(),
+            scope: request.scope,
+            path: request.path,
+            language: request.language,
+            directory,
+            last_used: Mutex::new(Instant::now()),
+            state: tokio::sync::Mutex::new(DocumentState {
+                closed: false,
+                syntax,
+                server: None,
+                server_permit: None,
+                server_caller: None,
+                #[cfg(test)]
+                stop_control: None,
             }),
-        );
-        Ok(DocumentOpened {
+            save: Mutex::new(SaveNotice::default()),
+        });
+        pool.insert(id, document.clone());
+        Ok((
+            DocumentOpened {
+                document: version,
+                syntax: support,
+            },
             document,
-            syntax: support,
-        })
+        ))
     }
-    /// The file was saved. Each running server for it hears about the save, as far as it asked. The
-    /// save already happened, so a server that cannot take the notice is not an error here.
-    pub(crate) async fn saved(&self, project_directory_id: &str, path: &str, text: &str) {
+    /// Enqueue under the physical file lease so each document sees saves in write order.
+    /// Slow language servers never hold that lease or delay the save reply.
+    pub(crate) fn file_saved(&self, directory: &Directory, file: &FileSnapshot) {
         let documents: Vec<Arc<Document>> = match self.documents.lock() {
             Ok(pool) => pool
                 .values()
-                .filter(|d| d.scope.project_directory_id == project_directory_id && d.path == path)
+                .filter(|d| {
+                    d.scope.project_directory_id == file.target.project_directory_id
+                        && d.path == file.target.path
+                        && d.directory.same_directory(directory).unwrap_or(false)
+                })
                 .cloned()
                 .collect(),
             Err(_) => return,
         };
+        if documents.is_empty() || self.lifecycle.is_stopping() {
+            return;
+        }
+        let content: Arc<str> = Arc::from(file.content.as_str());
         for document in documents {
+            let Ok(mut save) = document.save.lock() else {
+                continue;
+            };
+            save.pending = Some(Arc::clone(&content));
+            if save.draining {
+                continue;
+            }
+            save.draining = true;
+            let cleanup = Arc::clone(&self.cleanup);
+            let owner = Arc::clone(&self.lifecycle);
+            let document = Arc::clone(&document);
+            if self
+                .lifecycle
+                .spawn(crate::resources::OwnedWork::Effect, None, async move {
+                    tokio::select! {
+                        biased;
+                        _ = owner.wait_for_stop() => {
+                            if let Ok(mut save) = document.save.lock() {
+                                *save = SaveNotice::default();
+                            }
+                        }
+                        _ = Self::drain_saves(&document, &cleanup) => {}
+                    }
+                })
+                .is_none()
+            {
+                *save = SaveNotice::default();
+            }
+        }
+    }
+
+    async fn drain_saves(document: &Document, cleanup: &cleanup::CleanupTasks) {
+        loop {
+            let content = {
+                let Ok(mut save) = document.save.lock() else {
+                    return;
+                };
+                let Some(content) = save.pending.take() else {
+                    save.draining = false;
+                    return;
+                };
+                content
+            };
             let Ok(mut state) = tokio::time::timeout(SERVER_DEADLINE, document.state.lock()).await
             else {
                 continue;
             };
-            if let Some(server) = state.server.as_mut() {
-                let _ = tokio::time::timeout(SERVER_DEADLINE, server.saved(text)).await;
+            if state.closed || state.server.is_none() {
+                continue;
+            }
+            let Some(caller) = state.server_caller.clone() else {
+                cleanup.retire_cached(document, &mut state);
+                continue;
+            };
+            let Some(permit) = state.server_permit.take() else {
+                cleanup.retire_cached(document, &mut state);
+                continue;
+            };
+            let mut owned = cleanup.request(document, &mut state, permit);
+            if let Some(server) = owned.server().as_mut() {
+                if matches!(
+                    tokio::time::timeout(SERVER_DEADLINE, server.saved(&content)).await,
+                    Ok(Ok(()))
+                ) {
+                    owned.cache(&mut state, caller);
+                }
             }
         }
     }
+
     async fn document(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         version: &DocumentVersion,
     ) -> Result<Arc<Document>> {
-        let directory = self.authorize(principal, &version.scope).await?;
+        let directory = self.authorize(caller, &version.scope).await?;
         self.evict_idle()?;
         let document = self
             .documents
@@ -353,32 +548,43 @@ impl LanguageService {
                 message: "Language document expired; reopen from retained unsaved buffer.",
             })?;
         ensure!(
-            document.principal == principal.user_id() && document.scope == version.scope,
+            document.principal == caller.principal().user_id() && document.scope == version.scope,
             "Language document scope changed."
         );
         ensure!(
             document.directory.same_directory(&directory)?,
             "Language project directory changed."
         );
-        *document
-            .last_used
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Language session unavailable."))? = Instant::now();
+        document.touch()?;
+        Ok(document)
+    }
+    async fn caller_document(
+        &self,
+        caller: &LiveLanguageCaller,
+        version: &DocumentVersion,
+    ) -> Result<Arc<Document>> {
+        let document = self.document(caller, version).await?;
+        ensure!(
+            document.owner == caller.owner(),
+            "Language document belongs to a different owner."
+        );
         Ok(document)
     }
     pub async fn change(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         request: ChangeDocument,
     ) -> Result<DocumentVersion> {
-        let document = self.document(principal, &request.document).await?;
+        caller.verify_for(&self.runtime_id).await?;
+        let document = self.caller_document(caller, &request.document).await?;
         let mut state = document.state.lock().await;
         ensure_open(&state)?;
-        let current = self.authorize(principal, &request.document.scope).await?;
+        let current = self.authorize(caller, &request.document.scope).await?;
         ensure!(
             current.same_directory(&document.directory)?,
             "Language project changed while waiting."
         );
+        caller.verify().await?;
         state.syntax.change(
             request.document.revision,
             request.next_revision,
@@ -394,18 +600,22 @@ impl LanguageService {
     }
     pub async fn syntax(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         request: SyntaxRequest,
     ) -> Result<SyntaxView> {
-        let document = self.document(principal, &request.document).await?;
+        caller.verify_for(&self.runtime_id).await?;
+        let document = self.caller_document(caller, &request.document).await?;
         let state = document.state.lock().await;
         ensure_open(&state)?;
-        let current = self.authorize(principal, &request.document.scope).await?;
+        let current = self.authorize(caller, &request.document.scope).await?;
         ensure!(
             current.same_directory(&document.directory)?,
             "Language project changed while waiting."
         );
-        state.syntax.query(request.document, request.range)
+        caller.verify().await?;
+        let view = state.syntax.query(request.document, request.range)?;
+        caller.verify().await?;
+        Ok(view)
     }
     pub async fn lsp(
         &self,
@@ -425,19 +635,15 @@ impl LanguageService {
         deadline: Duration,
         allowed: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<LanguageReply> {
-        ensure!(
-            caller.runtime_id == self.runtime_id,
-            "Language caller belongs to another runtime."
-        );
-        let principal = caller.verify().await?;
-        let principal = &principal;
+        caller.verify_for(&self.runtime_id).await?;
+        let principal = caller.principal();
         ensure!(
             !request.request_id.is_empty()
                 && request.request_id.len() <= 128
                 && request.server_id.len() <= 80,
             "Invalid language request id."
         );
-        let document = self.document(principal, &request.document).await?;
+        let document = self.caller_document(caller, &request.document).await?;
         // Register before waiting for a document lock, so queued work is also
         // cancellable. The RAII registration retires on dropped ingress futures.
         let key = (
@@ -467,43 +673,28 @@ impl LanguageService {
                 "Stale language request revision."
             );
             caller.verify().await?;
-            let directory = self.authorize(principal, &request.document.scope).await?;
+            let directory = self.authorize(caller, &request.document.scope).await?;
             ensure!(
                 directory.same_directory(&document.directory)?,
                 "Language project changed."
             );
+            let operation = lsp::CheckedOperation::new(&request.operation, &state.syntax.text)?;
             // Resolve every request against trusted registration, including a
             // cached process. A changed command/config under the same ID is not
             // the same registered identity and must retire before replacement.
             let configuration = crate::configuration::service::current(&self.database).await?;
-            let server_id = match preferences::server_id(
-                &configuration.preferences.editor,
-                &document.language,
-                &request.server_id,
-                &request.operation,
-            ) {
-                Ok(id) => id,
+            let editor = &configuration.preferences.editor;
+            let (config, language) = match self.select_server(editor, &document, &request.server_id)
+            {
+                Ok(selection) => selection,
                 Err(error) => {
-                    if state.server.is_some() {
-                        self.cleanup.retire_cached(&mut state);
-                        self.cleanup.wait().await?;
-                    }
-                    return Ok(LanguageResult::Unavailable {
-                        reason: error.to_string(),
-                    });
-                }
-            };
-            let config = match lsp::resolve_server(
-                &self.data_dir,
-                &server_id,
-                &document.language,
-                &document.path,
-            ) {
-                Ok(config) => config,
-                Err(error) => {
-                    if state.server.is_some() {
-                        self.cleanup.retire_cached(&mut state);
-                        self.cleanup.wait().await?;
+                    if state.server.as_ref().is_some_and(|server| {
+                        !self.cached_registration_is_current(editor, &document, server)
+                    }) {
+                        self.cleanup.retire_cached(&document, &mut state);
+                        self.cleanup
+                            .wait_for_document(principal.user_id(), &request.document)
+                            .await?;
                     }
                     return Ok(LanguageResult::Unavailable {
                         reason: error.to_string(),
@@ -521,10 +712,32 @@ impl LanguageService {
                     .as_ref()
                     .is_some_and(|server| !server.matches_config(&config))
             {
-                self.cleanup.retire_cached(&mut state);
+                self.cleanup.retire_cached(&document, &mut state);
                 // Do not replace an unconfirmed process or release its slot.
                 // A cancelled observer leaves the same retirement job retained.
-                self.cleanup.wait().await?;
+            }
+            self.cleanup
+                .wait_for_document(principal.user_id(), &request.document)
+                .await?;
+            if let Some(reason) =
+                preferences::operation_disabled(editor, &document.language, &request.operation)
+                    .or_else(|| {
+                        editor
+                            .language_choice(&document.language)
+                            .is_none()
+                            .then(|| {
+                                preferences::operation_disabled(
+                                    editor,
+                                    &language,
+                                    &request.operation,
+                                )
+                            })
+                            .flatten()
+                    })
+            {
+                return Ok(LanguageResult::Unavailable {
+                    reason: reason.to_owned(),
+                });
             }
             // A cancelled future poisons its stream. The guard transfers that
             // actual process and original slot into shared cleanup tasks.
@@ -539,31 +752,40 @@ impl LanguageService {
                     .try_acquire_owned()
                     .context("LSP process limit reached.")?
             };
-            let mut owned = self.cleanup.request(&mut state, permit);
+            let mut owned = self.cleanup.request(&document, &mut state, permit);
             if owned.server().is_none() {
-                let (path, _, _) = Projects::new(self.database.clone())
-                    .record(
-                        principal.user_id(),
-                        &request.document.scope.project_directory_id,
-                    )
-                    .await?;
-                let root = lsp::ProjectRoot::new(path.into(), &directory)?;
-                document.directory.read_optional(&document.path)?;
+                let path = match &caller.authority {
+                    LanguageAuthority::Run { project, .. } => {
+                        self.run_checkout(principal, &request.document.scope, project)
+                            .await?
+                            .path
+                    }
+                    _ => {
+                        Projects::new(self.database.clone())
+                            .frozen_root(
+                                principal.user_id(),
+                                &request.document.scope.project_directory_id,
+                            )
+                            .await?
+                    }
+                };
+                let root = lsp::ProjectRoot::new(path, &directory)?;
+                document.directory.file_exists(&document.path)?;
                 // Replacement retirement/registry/root lookups are waits, not
                 // fresh authority. Recheck the captured caller/root afterward.
                 caller.verify().await?;
-                let current = self.authorize(principal, &request.document.scope).await?;
+                let current = self.authorize(caller, &request.document.scope).await?;
                 ensure!(
                     current.same_directory(&document.directory)? && !self.lifecycle.is_stopping(),
                     "Language project or runtime changed before server start."
                 );
+                let (current_config, current_language) = self.select_server(
+                    &configuration.preferences.editor,
+                    &document,
+                    &request.server_id,
+                )?;
                 ensure!(
-                    lsp::resolve_server(
-                        &self.data_dir,
-                        &config.id,
-                        &document.language,
-                        &document.path
-                    )? == config,
+                    current_config == config && current_language == language,
                     "Trusted LSP registration changed before server start."
                 );
                 ensure!(
@@ -574,20 +796,23 @@ impl LanguageService {
                     "Editor settings changed before server effect; no stale process was started."
                 );
                 caller.verify().await?;
+                ensure!(
+                    directory.same_directory(&Directory::at(&root.path)?)?,
+                    "Language project moved before server start."
+                );
                 // No await from actual spawn through the guard's install.
                 *owned.server() = Some(DocumentServer::spawn(
                     &config,
                     root,
                     &document.path,
-                    &document.language,
+                    &language,
                     state.syntax.revision,
                 )?);
-                let language = lsp::document_language(&document.language, &document.path)?;
                 owned
                     .server()
                     .as_mut()
                     .context("LSP server unavailable.")?
-                    .initialize(language, &state.syntax.text)
+                    .initialize(&language, &state.syntax.text)
                     .await?;
             }
             let server = owned.server().as_mut().context("LSP server unavailable.")?;
@@ -600,28 +825,20 @@ impl LanguageService {
                 "Editor settings changed before language operation; stale dispatch rejected."
             );
             caller.verify().await?;
-            let request_started = std::time::SystemTime::now();
-            let read = |path: &str| {
-                if matches!(request.operation, LanguageOperation::Rename { .. }) {
-                    document
-                        .directory
-                        .read_unchanged_since(path, request_started)
-                } else {
-                    document.directory.read(path)
-                }
-            };
+            let target = document.clone();
+            let read: lsp::ReadFile = Arc::new(move |path| target.directory.read(path));
             let result = server
                 .operation(
                     &request.document,
                     &document.path,
                     &state.syntax.text,
-                    &request.operation,
+                    operation,
                     &read,
                     allowed,
                 )
                 .await?;
             caller.verify().await?;
-            let directory = self.authorize(principal, &request.document.scope).await?;
+            let directory = self.authorize(caller, &request.document.scope).await?;
             ensure!(
                 directory.same_directory(&document.directory)?,
                 "Language authority changed while awaiting server."
@@ -632,12 +849,11 @@ impl LanguageService {
             );
             ensure!(crate::configuration::service::current(&self.database).await?.revision == configuration.revision, "Editor settings changed while awaiting server; stale result rejected (including A-B-A).");
             ensure!(
-                lsp::resolve_server(
-                    &self.data_dir,
-                    &config.id,
-                    &document.language,
-                    &document.path
-                )? == config,
+                self.select_server(
+                    &configuration.preferences.editor,
+                    &document,
+                    &request.server_id,
+                )? == (config, language),
                 "Trusted LSP registration changed while awaiting server."
             );
             if let LanguageResult::EditProposal(proposals) = &result {
@@ -645,6 +861,7 @@ impl LanguageService {
                     validate_proposal(&state.syntax, proposal)?;
                 }
             }
+            caller.verify().await?;
             owned.cache(&mut state, caller.clone());
             Ok(result)
         };
@@ -653,13 +870,13 @@ impl LanguageService {
                 Ok(result) => result,
                 Err(_) if matches!(request.operation, LanguageOperation::Diagnostics) => {
                     caller.verify().await?;
-                    let current = self.authorize(principal, &request.document.scope).await?;
+                    let current = self.authorize(caller, &request.document.scope).await?;
                     ensure!(current.same_directory(&document.directory)?, "Language project changed while awaiting diagnostics.");
-                    Ok(LanguageResult::Unavailable { reason: "No diagnostics arrived before the deadline. The language server is stopping; try again.".into() })
+                    Ok(LanguageResult::Pending { reason: "No diagnostics arrived before the deadline. The language server is stopping; try again.".into() })
                 },
                 Err(_) => Err(anyhow::anyhow!("Language server deadline exceeded.")),
             },
-            _ = cancelled.changed() => Err(anyhow::anyhow!("Language request cancelled. The language server is stopping.")),
+            _ = cancelled.changed() => Err(LanguageRequestCancelled.into()),
             _ = lifecycle.wait_for_stop() => Err(anyhow::anyhow!("Runtime is stopping. The language server is stopping.")),
         };
         drop(admission);
@@ -668,6 +885,71 @@ impl LanguageService {
             request_id: request.request_id,
             result: result?,
         })
+    }
+    fn select_server(
+        &self,
+        editor: &EditorPreferences,
+        document: &Document,
+        requested: &str,
+    ) -> Result<(LspServerConfig, String)> {
+        let header = std::path::Path::new(&document.path)
+            .extension()
+            .is_some_and(|ext| ext == "h");
+        let language = document.language.as_str();
+        let resolve = |id: &str, language: &str| {
+            lsp::resolve_server(&self.data_dir, id, language, &document.path)
+        };
+        let other = match (header, language) {
+            (true, "c") => "cpp",
+            (true, "cpp") => "c",
+            _ => {
+                let id = preferences::server_id(editor, language, requested)?;
+                return Ok((resolve(&id, language)?, language.to_owned()));
+            }
+        };
+
+        let has_choice = editor.language_choice(language).is_some();
+        let alternate = if requested.is_empty() && !has_choice {
+            editor
+                .language_choice(other)
+                .and_then(|choice| choice.server_id.as_deref())
+                .and_then(|id| resolve(id, other).ok())
+        } else {
+            None
+        };
+        let config = if let Some(config) = alternate {
+            preferences::server_id(editor, other, &config.id)?;
+            config
+        } else {
+            let id = preferences::server_id(editor, language, requested)?;
+            let config = if requested.is_empty() {
+                resolve(&id, language)?
+            } else {
+                resolve(&id, language).or_else(|error| resolve(&id, other).or(Err(error)))?
+            };
+            // Only use the other language's settings if the captured language has no row.
+            if !has_choice && config.language_id == other {
+                preferences::server_id(editor, other, &config.id)?;
+            }
+            config
+        };
+        // The registration sets didOpen's language, not the preference row.
+        // A different wire language changes the config, so the old server is retired.
+        let wire_language = match config.language_id.as_str() {
+            "c" | "cpp" => config.language_id.clone(),
+            _ => language.to_owned(),
+        };
+        Ok((config, wire_language))
+    }
+
+    fn cached_registration_is_current(
+        &self,
+        editor: &kanto_contracts::configuration::EditorPreferences,
+        document: &Document,
+        server: &DocumentServer,
+    ) -> bool {
+        self.select_server(editor, document, server.id())
+            .is_ok_and(|(config, _)| server.matches_config(&config))
     }
     /// Idle document buffers can stay open without reserving a process slot.
     async fn reclaim_cached_server(&self) -> Result<()> {
@@ -682,21 +964,38 @@ impl LanguageService {
         for document in documents {
             if let Ok(mut state) = document.state.try_lock() {
                 if state.server.is_some() {
-                    self.cleanup.retire_cached(&mut state);
+                    self.cleanup.retire_cached(&document, &mut state);
+                    let version = DocumentVersion {
+                        scope: document.scope.clone(),
+                        document_id: document.id.clone(),
+                        revision: state.syntax.revision,
+                    };
                     drop(state);
-                    self.cleanup.wait().await?;
+                    self.cleanup
+                        .wait_for_document(&document.principal, &version)
+                        .await?;
                     break;
                 }
             }
         }
         Ok(())
     }
+    async fn verify_caller(&self, caller: &LiveLanguageCaller) -> Result<Principal> {
+        ensure!(
+            caller.runtime_id == self.runtime_id,
+            "Language caller belongs to another runtime."
+        );
+        caller.verify().await
+    }
+
     pub async fn cancel(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         request: CancelLanguageRequest,
     ) -> Result<()> {
-        self.document(principal, &request.document).await?;
+        caller.verify_for(&self.runtime_id).await?;
+        self.caller_document(caller, &request.document).await?;
+        caller.verify().await?;
         let key = (request.document.document_id, request.request_id);
         let pending = self
             .pending
@@ -713,10 +1012,11 @@ impl LanguageService {
     /// Rust buffer transaction after rechecking *its* current revisions too.
     pub async fn validate_edits(
         &self,
-        principal: &Principal,
+        caller: &LiveLanguageCaller,
         request: ValidateEdits,
     ) -> Result<Vec<BufferEditProposal>> {
-        self.authorize(principal, &request.scope).await?;
+        caller.verify_for(&self.runtime_id).await?;
+        self.authorize(caller, &request.scope).await?;
         ensure!(
             !request.proposals.is_empty() && request.proposals.len() <= 32,
             "Choose 1–32 edit proposals."
@@ -731,12 +1031,12 @@ impl LanguageService {
                     && paths.insert(proposal.path.clone()),
                 "Edit scopes differ or contain duplicate documents."
             );
-            let document = self.document(principal, &proposal.document).await?;
+            let document = self.caller_document(caller, &proposal.document).await?;
             ensure!(
                 proposal.path == document.path,
                 "Edit target path does not match the document."
             );
-            document.directory.read_optional(&document.path)?;
+            document.directory.file_exists(&document.path)?;
             documents.push((proposal, document));
         }
         // Deterministic lock order prevents two multi-file validations deadlocking.
@@ -749,45 +1049,69 @@ impl LanguageService {
             ensure_open(state)?;
             validate_proposal(&state.syntax, proposal)?;
         }
-        self.authorize(principal, &request.scope).await?;
+        self.authorize(caller, &request.scope).await?;
+        caller.verify().await?;
         drop(guards);
         drop(documents);
         Ok(request.proposals)
     }
-    pub async fn close(&self, principal: &Principal, version: DocumentVersion) -> Result<()> {
-        let document = self.document(principal, &version).await?;
+    pub async fn close(&self, caller: &LiveLanguageCaller, version: DocumentVersion) -> Result<()> {
+        let principal = caller.principal();
+        self.verify_caller(caller).await?;
+        let directory = self.authorize(caller, &version.scope).await?;
+        let document = self
+            .documents
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Language sessions unavailable."))?
+            .get(&version.document_id)
+            .cloned();
+        let Some(document) = document else {
+            return self
+                .cleanup
+                .wait_for_document(principal.user_id(), &version)
+                .await;
+        };
+        ensure!(
+            document.owner == caller.owner()
+                && document.principal == principal.user_id()
+                && document.scope == version.scope
+                && document.directory.same_directory(&directory)?,
+            "Language document scope changed."
+        );
         // Signal active/queued work before trying to acquire its document lock.
         {
             let pending = self
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Language cancellation unavailable."))?;
-            for ((id, _), (revision, cancel)) in pending.iter() {
-                if id == &version.document_id && *revision == version.revision {
+            for ((id, _), (_, cancel)) in pending.iter() {
+                if id == &version.document_id {
                     cancel.send_replace(true);
                 }
             }
         }
         let mut state = document.state.lock().await;
-        let current = self.authorize(principal, &version.scope).await?;
+        let current = self.authorize(caller, &version.scope).await?;
         ensure!(
             current.same_directory(&document.directory)?,
             "Language project changed while waiting."
         );
-        ensure!(
-            state.syntax.revision == version.revision,
-            "Stale close revision; buffer cache retained."
-        );
-        state.closed = true;
-        self.documents
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Language sessions unavailable."))?
-            .remove(&version.document_id);
-        self.cleanup.retire_cached(&mut state);
+        self.verify_caller(caller).await?;
+        if !state.closed {
+            let mut documents = self
+                .documents
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Language sessions unavailable."))?;
+            state.closed = true;
+            self.cleanup.retire_cached(&document, &mut state);
+            documents.remove(&version.document_id);
+        }
         drop(state);
         // Closing the cache is not proof of physical stop. The same retirement
         // owner survives a cancelled close and participates in later shutdown.
-        self.cleanup.wait().await
+        self.cleanup
+            .wait_for_document(principal.user_id(), &version)
+            .await
     }
     /// Call every 30 seconds from daemon lifecycle, also run at admission. Does
     /// not evict busy sessions and never deletes frontend buffers/user files.
@@ -805,7 +1129,7 @@ impl LanguageService {
             if idle && Arc::strong_count(document) == 1 {
                 if let Ok(mut state) = document.state.try_lock() {
                     if state.server.is_some() {
-                        self.cleanup.retire_cached(&mut state);
+                        self.cleanup.retire_cached(document, &mut state);
                     }
                     return false;
                 }
@@ -832,41 +1156,30 @@ impl LanguageService {
                 if state.server.is_some() {
                     let authorized = if let Some(caller) = &state.server_caller {
                         match caller.verify().await {
-                            Ok(principal) => {
-                                self.authorize(&principal, &document.scope).await.is_ok()
-                            }
+                            Ok(_) => self
+                                .authorize(caller, &document.scope)
+                                .await
+                                .and_then(|current| current.same_directory(&document.directory))
+                                .unwrap_or(false),
                             Err(_) => false,
                         }
                     } else {
                         false
                     };
-                    let registered =
-                        match crate::configuration::service::current(&self.database).await {
-                            Ok(configuration) => preferences::server_id(
-                                &configuration.preferences.editor,
-                                &document.language,
-                                "",
-                                &LanguageOperation::Hover { offset: 0 },
-                            )
-                            .and_then(|id| {
-                                lsp::resolve_server(
-                                    &self.data_dir,
-                                    &id,
-                                    &document.language,
-                                    &document.path,
+                    let registered = crate::configuration::service::current(&self.database)
+                        .await
+                        .is_ok_and(|configuration| {
+                            state.server.as_ref().is_some_and(|server| {
+                                self.cached_registration_is_current(
+                                    &configuration.preferences.editor,
+                                    &document,
+                                    server,
                                 )
                             })
-                            .is_ok_and(|config| {
-                                state
-                                    .server
-                                    .as_ref()
-                                    .is_some_and(|server| server.matches_config(&config))
-                            }),
-                            Err(_) => false,
-                        };
+                        });
                     // Revocation or a disabled/replaced registration retires cached processes too.
                     if !authorized || !registered {
-                        self.cleanup.retire_cached(&mut state);
+                        self.cleanup.retire_cached(&document, &mut state);
                     }
                 }
             }
@@ -905,6 +1218,15 @@ impl LanguageService {
         }
         let captured = self.evict_captured(true);
         self.cleanup.wait().await.and(captured)
+    }
+}
+impl Document {
+    fn touch(&self) -> Result<()> {
+        *self
+            .last_used
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Language session unavailable."))? = Instant::now();
+        Ok(())
     }
 }
 struct Pending<'a> {

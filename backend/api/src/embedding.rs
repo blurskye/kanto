@@ -1,6 +1,5 @@
 //! Lists registered embedding-model descriptors and their readiness.
-//! It does not download or run embedding models; `context_memory` exposes setup
-//! and `kanto_runtime::memory::embedding` implements it.
+//! It does not download models; `context_memory` exposes explicit setup.
 #[cfg(feature = "server")]
 use dioxus::prelude::dioxus_server;
 use dioxus::prelude::{dioxus_fullstack, post, ServerFnError};
@@ -14,17 +13,13 @@ pub async fn list_embedding_descriptors() -> Result<Vec<EmbeddingDescriptor>, Se
             .map_err(|_| ServerFnError::new("Memory runtime is unavailable."))?;
         kanto_runtime::memory::embedding::provider::descriptors(
             &resources.store.database,
-            &data_dir()?,
+            &resources.data_dir,
             &principal,
+            &resources.handles.lifecycle,
         )
         .await
         .map_err(|_| ServerFnError::new("Owned embedding models could not be listed."))
     }
     #[cfg(not(feature = "server"))]
     unreachable!("generated authenticated transport")
-}
-
-#[cfg(feature = "server")]
-fn data_dir() -> Result<std::path::PathBuf, ServerFnError> {
-    crate::resources::data_dir().map_err(|error| ServerFnError::new(error.to_string()))
 }

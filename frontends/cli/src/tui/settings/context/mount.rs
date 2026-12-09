@@ -20,7 +20,6 @@ impl TuiApp {
             .begin(owner.clone());
         match job {
             Ok(job) => {
-                self.selected_mut().transcript.settings.visible = false;
                 self.selected_mut().transcript.focus = FocusTarget::Overlay;
                 self.spawn_context_settings(job);
             }
@@ -106,6 +105,7 @@ impl TuiApp {
     pub(in crate::tui) fn context_settings_completion(&mut self, outcome: Outcome) {
         let owner = outcome.ticket.clone();
         let saving = outcome.saving;
+        let offline = self.state.runtime.is_none();
         let resolved = self.sessions.with_request(&owner, |chat| {
             let settings = &mut chat.transcript.settings;
             let context = &mut settings.context;
@@ -121,7 +121,10 @@ impl TuiApp {
                 return (false, false);
             }
             let resolved = context.accept(outcome);
-            let form = context.form.as_ref().unwrap();
+            let form = context.form.as_mut().unwrap();
+            if !saving && form.retry_read && form.base.is_none() && offline {
+                form.status = LOAD_FAILED.into();
+            }
             let reread = if saving {
                 form.reload_conflict || form.pending.as_ref().is_some_and(|pending| pending.unknown)
             } else {

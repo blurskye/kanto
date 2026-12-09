@@ -1,6 +1,6 @@
 import 'package:kanto/src/rust/api.dart' as api;
 
-api.ChatHistory activityHistory() => api.ChatHistory(rows: [
+api.ChatHistory activityHistory() => api.ChatHistory(writers: [], times: [], rows: [
   const api.ChatRow.user(id: 'm:1', text: 'Tighten the spacing.', attachments: [], steered: false),
   _step('read', 'Read transcript.css', 10000),
   _step('test', 'Run transcript tests', 15000, failed: true),
@@ -40,15 +40,16 @@ api.PhoneUsageLimit limitState({
   canResume: !resumedAtReset && resumedAccount == null,
 );
 
-api.ChatHistory usageHistory(api.PhoneUsageLimit state) => api.ChatHistory(rows: [
+api.ChatHistory usageHistory(api.PhoneUsageLimit state) => api.ChatHistory(writers: [], times: [], rows: [
   const api.ChatRow.user(id: 'm:1', text: 'Draft the release notes.', attachments: [], steered: false),
   api.ChatRow.usageLimit(id: 'm:2', limit: state),
 ]);
 
-const failedHistory = api.ChatHistory(rows: [
+const failedHistory = api.ChatHistory(writers: [], times: [], rows: [
   api.ChatRow.user(id: 'm:1', text: 'Summarize the week.', attachments: [], steered: false),
   api.ChatRow.notice(
     id: 'm:2', kind: api.NoticeKind.error, text: "Couldn't finish.",
     failedRun: api.FailedRunNotice(runId: 'saved-run', retryAllowed: false),
+    names: [],
   ),
 ]);

@@ -1,16 +1,16 @@
 //! Keeps the chat editor mounted while the agent waits for an answer.
 use crate::{
-    components::shared::avatar::BotAvatar,
+    features::settings::kit::SkIcon,
     features::{run_view, tool_message::parse_tool_presentation},
     models::AppState,
-    primitives::controls::{Button, Div, Input},
+    primitives::controls::{Button, Div, Input, Textarea},
 };
 use dioxus::prelude::*;
 use kanto_contracts::runs::questions::{
-    AnswerQuestion, AskUser, PendingQuestion, QuestionKind, QuestionStatus,
+    AnswerQuestion, PendingQuestion, Question, QuestionKind, QuestionStatus,
 };
 use kanto_frontend_shared::conversations::questions::AnswerDraft;
-use std::time::Duration;
+use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
 pub(super) fn pending(app: &AppState) -> Option<PendingQuestion> {
     app.chat
@@ -37,6 +37,20 @@ fn choice_key(key: &str, count: usize, allow_other: bool) -> Option<usize> {
     };
     let index = usize::from(digit - b'1');
     (index < count || (index == count && allow_other)).then_some(index)
+}
+
+fn arrow_choice(key: Key, current: Option<usize>, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    match key {
+        Key::ArrowDown | Key::ArrowRight => Some(current.map_or(0, |i| (i + 1) % count)),
+        Key::ArrowUp | Key::ArrowLeft => Some(match current {
+            Some(i) if i > 0 => i - 1,
+            _ => count - 1,
+        }),
+        _ => None,
+    }
 }
 
 fn record(mut app: Signal<AppState>, result: PendingQuestion) {
@@ -68,14 +82,42 @@ pub(super) fn RequestBar(
     app: Signal<AppState>,
     phone: bool,
     on_hold: EventHandler<Option<PendingQuestion>>,
+    mut editor: Signal<Option<ReplyEditor>>,
 ) -> Element {
     let mut draft = use_signal(|| AnswerDraft::new(&question.questions));
     let mut step = use_signal(|| 0usize);
-    let mut other = use_signal(|| false);
+    let mut other = use_signal(|| vec![false; question.questions.len()]);
+    let mut folded = use_signal(|| false);
+    let field = use_signal(|| None::<Rc<MountedData>>);
+    let mut choice_nodes = use_signal(BTreeMap::<usize, Rc<MountedData>>::new);
+    let mut choice_cursor = use_signal(|| None::<usize>);
+    let mut reveal = use_signal(|| None::<(usize, bool)>);
+    use_effect(move || {
+        if let Some((index, focus)) = reveal() {
+            // If the shortcut also unfolded the list, wait for its new row.
+            let node = choice_nodes.read().get(&index).cloned();
+            if let Some(node) = node {
+                spawn(async move {
+                    let _ = node
+                        .scroll_to_with_options(ScrollToOptions {
+                            behavior: ScrollBehavior::Instant,
+                            vertical: ScrollLogicalPosition::Nearest,
+                            horizontal: ScrollLogicalPosition::Nearest,
+                        })
+                        .await;
+                    if focus {
+                        let _ = node.set_focus(true).await;
+                    }
+                });
+            }
+        }
+    });
+    let mount_choice = use_callback(move |(index, node): (usize, Rc<MountedData>)| {
+        choice_nodes.write().insert(index, node);
+    });
     let mut busy = use_signal(|| false);
     let mut composing = use_signal(|| false);
-    let mut failure = use_signal(|| None::<&'static str>);
-    let mut bar = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let mut bar = use_signal(|| None::<Rc<MountedData>>);
     let source = run_view::capture(app);
     let name = app
         .read()
@@ -89,7 +131,6 @@ pub(super) fn RequestBar(
             return;
         }
         busy.set(true);
-        failure.set(None);
         on_hold.call(Some(submit_question.clone()));
         let source = source.clone();
         let question = submit_question.clone();
@@ -120,11 +161,14 @@ pub(super) fn RequestBar(
                             futures_timer::Delay::new(Duration::from_millis(1500)).await;
                         }
                     }
-                    Err(_) => failure.set(Some(if answering {
-                        "Couldn't send the answer. Try again."
-                    } else {
-                        "Couldn't dismiss the question. Try again."
-                    })),
+                    Err(_) => crate::features::notice::show(
+                        app,
+                        if answering {
+                            "Couldn't send the answer."
+                        } else {
+                            "Couldn't dismiss the question."
+                        },
+                    ),
                 }
             }
             busy.set(false);
@@ -140,16 +184,12 @@ pub(super) fn RequestBar(
             });
         }
     };
-    let kinds: Vec<_> = question.questions.iter().map(|item| item.kind).collect();
     let move_step = use_callback(move |index: usize| {
-        let show =
-            kinds[index] == QuestionKind::Choice && !draft.peek().other[index].trim().is_empty();
         step.set(index);
-        other.set(show);
-        failure.set(None);
-        if !show {
-            focus_bar();
-        }
+        choice_cursor.set(None);
+        reveal.set(None);
+        choice_nodes.write().clear();
+        focus_bar();
     });
     let advance = use_callback(move |()| {
         let index = *step.peek();
@@ -157,14 +197,7 @@ pub(super) fn RequestBar(
             return;
         }
         let form = draft.peek();
-        if *other.peek() && form.other[index].trim().is_empty() {
-            return;
-        }
-        let current = AnswerDraft {
-            selected: vec![form.selected[index].clone()],
-            other: vec![form.other[index].clone()],
-        };
-        if current.answers(&questions[index..=index]).is_err() {
+        if form.answer(index, &questions[index]).is_err() {
             return;
         }
         if index + 1 == questions.len() {
@@ -176,20 +209,30 @@ pub(super) fn RequestBar(
         }
     });
     let options = question.questions.clone();
-    let pick = use_callback(move |index: usize| {
+    let pick = use_callback(move |(index, focus_other): (usize, bool)| {
         if *busy.peek() {
             return;
         }
-        failure.set(None);
+        choice_cursor.set(Some(index));
         let at = *step.peek();
         let q = &options[at];
         if index < q.options.len() {
-            draft.write().choose(&options, at, index);
-            if !q.multi_select {
-                advance.call(());
-            }
+            let mut form = draft.write();
+            // Selecting an option doesn't discard a typed answer.
+            let typed = std::mem::take(&mut form.other[at]);
+            form.choose(&options, at, index);
+            form.other[at] = typed;
+            other.write()[at] = false;
+            focus_bar();
         } else if q.allow_other {
-            other.set(true);
+            other.write()[at] = true;
+            if focus_other {
+                if let Some(node) = field.peek().clone() {
+                    spawn(async move {
+                        let _ = node.set_focus(true).await;
+                    });
+                }
+            }
         }
     });
 
@@ -197,158 +240,245 @@ pub(super) fn RequestBar(
         if *busy.peek() {
             return;
         }
-        failure.set(None);
         let index = *step.peek();
-        if *other.peek() {
-            draft.write().other[index].clear();
-            other.set(false);
-            focus_bar();
-        } else if index > 0 {
+        if index > 0 {
             move_step.call(index - 1);
         }
     });
     let index = step();
     let q = &question.questions[index];
-    let typing = other() || matches!(q.kind, QuestionKind::Text | QuestionKind::Number);
+    let question_id = question.id.clone();
+    let current_question = q.clone();
+    use_effect(use_reactive!(|(question_id, index, current_question)| {
+        editor.set(Some(ReplyEditor {
+            question_id,
+            index,
+            question: current_question,
+            draft,
+            busy,
+            composing,
+            advance,
+            resolve,
+            field,
+        }));
+    }));
     let disabled = busy();
-    let has_answer = {
-        let form = draft.read();
-        let selected = if typing {
-            vec![]
-        } else {
-            form.selected[index].clone()
-        };
-        let answer = if typing || q.kind == QuestionKind::Checkbox {
-            form.other[index].clone()
-        } else {
-            String::new()
-        };
-        AskUser {
-            questions: vec![q.clone()],
-        }
-        .validate_answers(&[if typing || q.kind == QuestionKind::Checkbox {
-            vec![answer.trim().to_owned()]
-        } else {
-            selected
-                .into_iter()
-                .map(|i| q.options[i].label.clone())
-                .collect()
-        }])
-        .is_ok()
-    };
     let option_count = q.options.len();
     let allow_other = q.allow_other && q.kind == QuestionKind::Choice;
-    let active_choices = q.kind == QuestionKind::Choice && !typing;
+    let active_choices = q.kind == QuestionKind::Choice;
+    let multi_select = q.multi_select;
+    let option_role = if q.multi_select { "checkbox" } else { "radio" };
+    let group_role = if q.multi_select {
+        "group"
+    } else {
+        "radiogroup"
+    };
+    let show_options = !folded();
+    let fold_label = if show_options {
+        "Hide options"
+    } else {
+        "Show options"
+    };
     let position = index + 1;
     let total = question.questions.len();
     rsx! {
         Div { class: if phone { "request-bar phone-request" } else { "request-bar" },
-            tabindex: "0", role: "group", aria_label: format!("{name} asks"),
+            tabindex: "-1", role: "group", aria_label: format!("{name} asks"),
             onmounted: move |event: MountedEvent| {
                 bar.set(Some(event.data()));
                 if !phone { focus_bar(); }
             },
             onkeydown: move |event: KeyboardEvent| {
-                if event.is_auto_repeating() || *composing.peek()
+                if event.is_auto_repeating() || event.is_composing() || *composing.peek()
                     || event.modifiers().intersects(Modifiers::ALT | Modifiers::CONTROL | Modifiers::META) { return; }
                 match event.key() {
-                    Key::Escape if *other.peek() => {
+                    Key::Escape => {
                         event.prevent_default();
                         event.stop_propagation();
-                        back.call(());
+                        resolve.call(None);
                     }
-                    Key::Character(key) if active_choices => {
-                        if let Some(index) = choice_key(&key, option_count, allow_other) {
+                    Key::Enter if event.modifiers().is_empty() => {
+                        event.prevent_default();
+                        event.stop_propagation();
+                        advance.call(());
+                    }
+                    Key::Character(key) if active_choices && !*busy.peek() => {
+                        if let Some(choice) = choice_key(&key, option_count, allow_other) {
                             event.prevent_default();
                             event.stop_propagation();
-                            pick.call(index);
+                            folded.set(false);
+                            pick.call((choice, true));
+                            reveal.set(Some((choice, false)));
+                        }
+                    }
+                    key @ (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight)
+                        if active_choices && !*busy.peek() && event.modifiers().is_empty() =>
+                    {
+                        let current = (*choice_cursor.peek()).or_else(|| {
+                            if other.peek()[index] {
+                                Some(option_count)
+                            } else {
+                                draft.peek().selected[index].first().copied()
+                            }
+                        });
+                        if let Some(choice) = arrow_choice(key, current, option_count + usize::from(allow_other)) {
+                            event.prevent_default();
+                            event.stop_propagation();
+                            folded.set(false);
+                            if multi_select {
+                                // Arrows navigate checkboxes without toggling them.
+                                choice_cursor.set(Some(choice));
+                            } else {
+                                pick.call((choice, false));
+                            }
+                            reveal.set(Some((choice, multi_select)));
                         }
                     }
                     _ => {}
                 }
             },
             div { class: "request-head",
-                BotAvatar { name: name.clone(), size: if phone { 22 } else { 18 } }
                 span { class: "request-who", "{name}" }
                 span { class: "request-verb", "asks" }
                 if total > 1 { span { class: "request-count", "· {position} of {total}" } }
-                Button { class: "request-dismiss", r#type: "button", disabled,
-                    onclick: move |_| resolve.call(None), "Dismiss" }
+                Div { class: "request-tools",
+                    onkeydown: move |event: KeyboardEvent| {
+                        if event.key() == Key::Enter { event.stop_propagation(); }
+                    },
+                    if index > 0 {
+                        Button { class: "request-tool request-back", r#type: "button", disabled, onclick: move |_| back.call(()),
+                            SkIcon { name: "chevron", size: 14 } "Back"
+                        }
+                    }
+                    if active_choices || q.kind == QuestionKind::Checkbox {
+                        Button { class: "request-tool request-fold", r#type: "button", disabled, title: fold_label,
+                            aria_label: fold_label, aria_expanded: show_options,
+                            onclick: move |_| {
+                                reveal.set(None);
+                                if !*folded.peek() { choice_nodes.write().clear(); }
+                                folded.toggle();
+                                focus_bar();
+                            },
+                            SkIcon { name: "chevron", size: 14 }
+                        }
+                    }
+                    Button { class: "request-tool request-dismiss", r#type: "button", disabled, title: "Dismiss", aria_label: "Dismiss",
+                        onclick: move |_| resolve.call(None), SkIcon { name: "x", size: 14 } }
+                }
             }
             p { class: "request-question", {q.question.clone()} }
-            if typing {
-                div { class: "request-field",
-                    Input {
-                        r#type: if q.kind == QuestionKind::Number { "number" } else { "text" },
-                        step: "any", maxlength: "500", placeholder: "Your answer", aria_label: "Your answer",
-                        autofocus: true, disabled, value: draft.read().other[index].clone(),
-                        oninput: move |event: FormEvent| {
-                            let mut form = draft.write();
-                            form.other[index] = event.value();
-                            form.selected[index].clear();
-                            failure.set(None);
-                        },
-                        oncompositionstart: move |_| composing.set(true),
-                        oncompositionend: move |_| composing.set(false),
-                        onkeydown: move |event: KeyboardEvent| {
-                            if event.key() == Key::Enter && !event.is_auto_repeating() && !*composing.peek() {
-                                event.prevent_default();
-                                advance.call(());
-                            }
-                        },
-                    }
-                    div { class: "request-actions",
-                        if other() || index > 0 {
-                            Button { class: "request-action", r#type: "button", disabled, onclick: move |_| back.call(()), "Back" }
-                        }
-                        Button { class: "request-action primary", r#type: "button", disabled: disabled || !has_answer,
-                            onclick: move |_| advance.call(()), "Send" }
-                    }
-                }
-            } else {
+            if show_options {
                 if q.kind == QuestionKind::Checkbox {
-                    label { class: "request-option",
-                        Input { r#type: "checkbox", checked: draft.read().is_checked(index), disabled,
-                            onchange: move |event: FormEvent| draft.write().set_checked(index, event.checked()) }
-                        "Yes"
+                    div { key: "{index}", class: "request-options",
+                        label { class: "request-option",
+                            Input { r#type: "checkbox", checked: draft.read().is_checked(index), disabled,
+                                onchange: move |event: FormEvent| draft.write().set_checked(index, event.checked()) }
+                            "Yes"
+                        }
                     }
-                } else {
-                    div { class: "request-options", role: "listbox", aria_label: q.question.clone(), aria_multiselectable: q.multi_select,
+                } else if active_choices {
+                    div { key: "{index}", class: "request-options", role: group_role, aria_label: q.question.clone(),
                         for (i, option) in q.options.iter().enumerate() {
-                            Button { class: "request-option", r#type: "button", role: "option",
-                                aria_selected: draft.read().selected[index].contains(&i), disabled,
-                                onclick: move |_| pick.call(i),
-                                if !phone { kbd { {(i + 1).to_string()} } }
-                                span { {option.label.clone()}
+                            Button { class: "request-option", r#type: "button", role: option_role,
+                                aria_checked: (q.multi_select || !other.read()[index]) && draft.read().selected[index].contains(&i), disabled,
+                                onmounted: move |event: MountedEvent| mount_choice.call((i, event.data())),
+                                onfocus: move |_| choice_cursor.set(Some(i)),
+                                onclick: move |_| {
+                                    reveal.set(None);
+                                    pick.call((i, true));
+                                },
+                                span { class: "request-radio", aria_hidden: "true" }
+                                span { class: "request-option-copy", span { {option.label.clone()} }
                                     if let Some(description) = &option.description { small { "{description}" } }
                                 }
+                                if !phone && i < 9 { kbd { "aria-hidden": "true", {(i + 1).to_string()} } }
                             }
                         }
                         if allow_other {
-                            Button { class: "request-option", r#type: "button", role: "option", aria_selected: false,
-                                disabled, onclick: move |_| pick.call(option_count),
-                                if !phone { kbd { {(option_count + 1).to_string()} } }
-                                "Other…"
+                            Button { class: "request-option", r#type: "button", role: option_role, aria_checked: other.read()[index],
+                                disabled, onmounted: move |event: MountedEvent| mount_choice.call((option_count, event.data())),
+                                onfocus: move |_| choice_cursor.set(Some(option_count)),
+                                onclick: move |_| {
+                                    reveal.set(None);
+                                    pick.call((option_count, true));
+                                },
+                                span { class: "request-radio", aria_hidden: "true" }
+                                span { class: "request-option-copy", "Something else" }
+                                if !phone && option_count < 9 { kbd { "aria-hidden": "true", {(option_count + 1).to_string()} } }
                             }
-                        }
-                    }
-                }
-                if index > 0 || q.multi_select || q.kind == QuestionKind::Checkbox {
-                    div { class: "request-actions",
-                        if index > 0 {
-                            Button { class: "request-back", r#type: "button", disabled, onclick: move |_| back.call(()),
-                                svg { view_box: "0 0 24 24", width: "12", height: "12", fill: "none", stroke: "currentColor", stroke_width: "2", "aria-hidden": "true", path { d: "m11 17-5-5 5-5m-5 5h13" } }
-                                "Back"
-                            }
-                        }
-                        if q.multi_select || q.kind == QuestionKind::Checkbox {
-                            Button { class: "request-action primary", r#type: "button", disabled: disabled || !has_answer,
-                                onclick: move |_| advance.call(()), "Send" }
                         }
                     }
                 }
             }
-            if let Some(message) = failure() { p { class: "request-failure", role: "alert", "{message}" } }
+        }
+    }
+}
+
+/// The active question temporarily owns the editor and send slots, leaving the
+/// ordinary chat draft mounted and untouched.
+#[derive(Clone, PartialEq)]
+pub(super) struct ReplyEditor {
+    pub(super) question_id: String,
+    index: usize,
+    question: Question,
+    draft: Signal<AnswerDraft>,
+    busy: Signal<bool>,
+    composing: Signal<bool>,
+    pub(super) advance: Callback<()>,
+    resolve: Callback<Option<Vec<Vec<String>>>>,
+    field: Signal<Option<std::rc::Rc<MountedData>>>,
+}
+
+impl ReplyEditor {
+    pub(super) fn ready(&self) -> bool {
+        !(self.busy)()
+            && !(self.composing)()
+            && self.draft.read().answer(self.index, &self.question).is_ok()
+    }
+}
+
+#[component]
+pub(super) fn ReplyField(reply: ReplyEditor) -> Element {
+    let ReplyEditor {
+        index,
+        question,
+        mut draft,
+        busy,
+        mut composing,
+        advance,
+        resolve,
+        mut field,
+        ..
+    } = reply;
+    let editable = match question.kind {
+        QuestionKind::Choice => question.allow_other,
+        QuestionKind::Checkbox => false,
+        _ => true,
+    };
+    rsx! {
+        Textarea {
+            class: "composer-text-input request-editor",
+            rows: "1", maxlength: "500", inputmode: if question.kind == QuestionKind::Number { "decimal" } else { "text" },
+            placeholder: "Type your own answer, or leave this blank to use the selected option", aria_label: "Your answer",
+            disabled: busy(), readonly: !editable,
+            value: if question.kind == QuestionKind::Checkbox { String::new() } else { draft.read().other[index].clone() },
+            onmounted: move |event: MountedEvent| field.set(Some(event.data())),
+            oninput: move |event: FormEvent| {
+                let mut answer = draft.write();
+                answer.other[index] = event.value();
+            },
+            oncompositionstart: move |_| composing.set(true),
+            oncompositionend: move |_| composing.set(false),
+            onkeydown: move |event: KeyboardEvent| {
+                if event.is_auto_repeating() || event.is_composing() || *composing.peek() { return; }
+                match event.key() {
+                    Key::Enter if event.modifiers().is_empty() => advance.call(()),
+                    Key::Escape => resolve.call(None),
+                    _ => return,
+                }
+                event.prevent_default();
+                event.stop_propagation();
+            },
         }
     }
 }
@@ -356,6 +486,16 @@ pub(super) fn RequestBar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrows_start_from_either_end_and_wrap() {
+        assert_eq!(arrow_choice(Key::ArrowDown, None, 4), Some(0));
+        assert_eq!(arrow_choice(Key::ArrowUp, None, 4), Some(3));
+        assert_eq!(arrow_choice(Key::ArrowRight, Some(1), 4), Some(2));
+        assert_eq!(arrow_choice(Key::ArrowDown, Some(3), 4), Some(0));
+        assert_eq!(arrow_choice(Key::ArrowLeft, Some(0), 4), Some(3));
+        assert_eq!(arrow_choice(Key::ArrowDown, None, 0), None);
+    }
 
     #[test]
     fn number_keys_pick_options_then_other_only_when_offered() {

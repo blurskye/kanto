@@ -1,33 +1,19 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/grabber_sheet.dart' show PhoneSheetAction;
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/agents_page.dart';
 import 'package:kanto/src/settings/pools_models_page.dart';
+import 'package:kanto/src/settings/provider_tools_section.dart';
 import 'package:kanto/src/settings/tools_permissions_page.dart';
-import 'package:kanto/src/settings/phone_settings_detail.dart';
-import 'package:kanto/src/settings/phone_preferences.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> pump(WidgetTester tester, Widget page) async {
   await tester.pumpWidget(MaterialApp(home: page));
-  await tester.pumpAndSettle();
-}
-
-Finder _toolSwitch(String title) => find.descendant(
-  of: find.widgetWithText(PhoneSettingsTile, title),
-  matching: find.byType(Switch),
-);
-
-Finder get _ruleMenu => find.byType(DropdownButtonFormField<api.PhoneRule>);
-
-Future<void> _chooseBlock(WidgetTester tester) async {
-  await tester.tap(_ruleMenu);
-  await tester.pumpAndSettle();
-  await tester.tap(find.text('Block').last);
   await tester.pumpAndSettle();
 }
 
@@ -36,9 +22,9 @@ class _PoolReadBridge extends FakeBridge {
   int formReads = 0;
 
   @override
-  Future<List<api.PoolRow>> poolRows(String machineId) async {
+  Future<api.PoolListPage> poolRows(String machineId, {String? after}) async {
     if (++listReads == 1) throw StateError('private list marker');
-    return super.poolRows(machineId);
+    return super.poolRows(machineId, after: after);
   }
 
   @override
@@ -49,17 +35,8 @@ class _PoolReadBridge extends FakeBridge {
 }
 
 class _ToolReadBridge extends FakeBridge {
-  bool failRuleRead = false;
   bool failProviderRead = false;
-  int ruleReads = 0;
   int providerReads = 0;
-
-  @override
-  Future<List<api.ToolRuleRow>> toolRules(String machineId) async {
-    ruleReads++;
-    if (failRuleRead) throw StateError('private rule lookup');
-    return super.toolRules(machineId);
-  }
 
   @override
   Future<String> providerTools(String machineId) async {
@@ -90,16 +67,34 @@ void main() {
         },
       ]);
     await pump(tester, ToolsPermissionsPage(bridge: bridge, machineId: 'desk'));
-    final toggle = _toolSwitch('Web search');
+    final toggle = find.descendant(
+      of: find.byType(ProviderToolsSection),
+      matching: find.byType(Switch),
+    );
     bridge.failProviderRead = true;
     await tester.tap(toggle);
     await tester.pumpAndSettle();
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
     expect(find.textContaining('Save failed'), findsNothing);
     expect(bridge.providerReads, 2);
     expect(bridge.providerToolChanges, isEmpty);
     expect(tester.widget<Switch>(toggle).onChanged, isNull);
-    expect(find.text('Web search'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ProviderToolsSection),
+        matching: find.text('OpenAI web search'),
+      ),
+      findsOneWidget,
+    );
+    // Two accounts: the row shows the pinned one and picks from a sheet.
+    expect(
+      find.descendant(
+        of: find.byType(ProviderToolsSection),
+        matching: find.text('Work'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byType(DropdownButtonFormField<String>), findsNothing);
     expect(find.textContaining('private provider lookup'), findsNothing);
 
     bridge.failProviderRead = false;
@@ -118,54 +113,7 @@ void main() {
     });
   });
 
-  testWidgets('rule details keep grant and rule edits after a save fails', (
-    tester,
-  ) async {
-    final bridge = FakeBridge()
-      ..toolRulesValue = [
-        api.ToolRuleRow(
-          tool: 'exec_command',
-          enabled: true,
-          granted: false,
-          rule: api.PhoneRule.allow,
-        ),
-      ]
-      ..toolRuleError = 'Permission denied';
-    await pump(tester, ToolsPermissionsPage(bridge: bridge, machineId: 'desk'));
-    await tester.tap(find.text('Run commands'));
-    await tester.pumpAndSettle();
-    final grantedSwitch = find.descendant(
-      of: find.widgetWithText(PhoneSettingsTile, 'Granted'),
-      matching: find.byType(Switch),
-    );
-    await tester.tap(grantedSwitch);
-    await _chooseBlock(tester);
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-
-    expect(find.textContaining('Permission denied'), findsNothing);
-    expect(
-      find.descendant(
-        of: find.widgetWithText(Row, 'Done'),
-        matching: find.text("Couldn't save. Try again."),
-      ),
-      findsOneWidget,
-    );
-    expect(tester.widget<Switch>(grantedSwitch).value, isTrue);
-    expect(find.text('Block'), findsOneWidget);
-    expect(bridge.toolRuleChanges, isEmpty);
-
-    bridge.toolRuleError = null;
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-    final change = bridge.toolRuleChanges.single;
-    expect(change.granted, isTrue);
-    expect(change.choice, api.PhoneRule.block);
-    expect(change.enabled, isTrue);
-    expect(find.text('Done'), findsNothing);
-  });
-
-  testWidgets('pools show their routing, their tags and their member count', (
+  testWidgets('pools show their account count and a paused chip', (
     tester,
   ) async {
     final bridge = FakeBridge()
@@ -173,16 +121,19 @@ void main() {
         api.PoolRow(
           id: 'pool-1',
           label: 'Main pool',
-          routing: 'ordered',
+          routing: 'In order',
           paused: true,
           retired: false,
           members: 3,
+          revision: 1,
+          aliases: const [],
         ),
       ];
     await pump(tester, PoolsModelsPage(bridge: bridge, machineId: 'machine-a'));
 
     expect(find.text('Main pool'), findsOneWidget);
-    expect(find.text('Ordered · 3 members · Paused'), findsOneWidget);
+    expect(find.text('3 accounts'), findsOneWidget);
+    expect(find.text('Paused'), findsOneWidget);
   });
 
   testWidgets('search filters all saved pools without changing them', (
@@ -198,6 +149,8 @@ void main() {
             paused: false,
             retired: false,
             members: 2,
+            revision: 1,
+            aliases: const [],
           ),
       ];
     await pump(tester, PoolsModelsPage(bridge: bridge, machineId: 'machine-a'));
@@ -207,57 +160,82 @@ void main() {
     expect(find.text('Pool 0'), findsNothing);
     await tester.enterText(find.byType(TextField), 'missing');
     await tester.pumpAndSettle();
-    expect(find.text('Create a pool'), findsOneWidget);
+    expect(find.text('No pools match'), findsOneWidget);
+    expect(find.text('No pools yet'), findsNothing);
     await tester.enterText(find.byType(TextField), '');
     await tester.pumpAndSettle();
     expect(find.text('Pool 0'), findsOneWidget);
     expect(bridge.poolsValue, hasLength(12));
   });
 
-  testWidgets('pool reads recover and the form saves its edited limits', (
-    tester,
-  ) async {
-    final bridge = _PoolReadBridge();
+  testWidgets('pool reads recover and a new pool saves', (tester) async {
+    final bridge = _PoolReadBridge()
+      ..poolFormValue = jsonEncode({
+        'draft': {
+          'slug': '',
+          'label': '',
+          'description': '',
+          'paused': false,
+          'members': [],
+          'aliases': [],
+          'strategy': 'quota_aware',
+          'max_alternates': 1,
+          'limits': {
+            'concurrent_operations': 4,
+            'physical_attempts': null,
+            'reserved_tokens': null,
+          },
+          'reset_policy': 'manual_only',
+        },
+        'accounts': [
+          {
+            'provider_id': 'openai',
+            'id': 'acc-1',
+            'label': 'Main',
+            'models': [
+              {'id': 'gpt-5', 'label': 'GPT-5', 'protocol': 'OpenAiResponses'},
+            ],
+            'conversation_models': ['gpt-5'],
+          },
+        ],
+        'routing_strategies': {'quota_aware': 'Most quota left'},
+      });
     await pump(tester, PoolsModelsPage(bridge: bridge, machineId: 'machine-a'));
     expect(find.textContaining('private list marker'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
-    expect(
-      find.text('Share one model across several accounts'),
-      findsOneWidget,
-    );
-
-    await tester.tap(find.text('Create a pool'));
     await tester.pumpAndSettle();
-    final toast = find.text("Couldn't open the pool. Try again.");
+    expect(find.text('No pools yet'), findsOneWidget);
+
+    await tester.tap(find.text('Add pool'));
+    await tester.pumpAndSettle();
+    final toast = find.text("Couldn't open the pool.");
     expect(toast, findsOneWidget);
     expect(find.textContaining('private form marker'), findsNothing);
-    await tester.tap(find.text('+ New pool'));
+    await dismissBanner(tester);
+    await tester.tap(find.text('Add pool'));
     await tester.pumpAndSettle();
     expect(toast, findsNothing);
     expect(bridge.formReads, 2);
+    expect(find.text('New pool'), findsOneWidget);
 
-    for (final (label, value) in [
-      ('Name', 'Shared model'),
-      ('Try other accounts', '2'),
-      ('Requests at once', '8'),
-      ('Max queue wait', '45'),
-    ]) {
-      final field = find.widgetWithText(TextFormField, label);
-      await tester.ensureVisible(field);
-      await tester.enterText(field, value);
-    }
-    await tester.ensureVisible(find.text('Save pool'));
-    await tester.tap(find.text('Save pool'));
+    await tester.enterText(find.byType(TextField).first, 'Shared model');
+    await tester.pump();
+    await tester.tap(find.text('Add account'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Main'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(PhoneSheetAction, 'Add pool'));
     await tester.pumpAndSettle();
     final draft = jsonDecode(bridge.savedPools.single)['draft'];
     expect(draft['label'], 'Shared model');
-    expect(draft['max_alternates'], 2);
-    expect(draft['limits']['concurrent_operations'], 8);
-    expect(draft['queue_deadline_seconds'], 45);
+    expect(draft['slug'], 'shared-model');
+    // The machine's routing defaults are kept.
+    expect(draft['max_alternates'], 1);
+    expect(draft['limits']['concurrent_operations'], 4);
     expect(draft['strategy'], 'quota_aware');
     expect(draft['reset_policy'], 'manual_only');
     expect(bridge.listReads, 3);
-    expect(find.text('Save pool'), findsNothing);
+    expect(find.text('New pool'), findsNothing);
   });
 
   testWidgets('agents show their independent chat and subagent roles', (
@@ -266,7 +244,6 @@ void main() {
     final bridge = FakeBridge()
       ..agentsValue = [
         api.AgentRow(
-          modelReadiness: api.AgentModelReadiness.notSelected,
           id: 'agent-1',
           name: 'Reviewer',
           role: 'Subagent',
@@ -278,10 +255,9 @@ void main() {
     await pump(tester, AgentsPage(bridge: bridge, machineId: 'machine-a'));
 
     expect(find.text('Reviewer'), findsOneWidget);
-    expect(find.text('Subagent'), findsOneWidget);
-    expect(find.text('New agent'), findsOneWidget);
+    expect(find.text('Reviews changes · OpenAI · gpt-5'), findsOneWidget);
+    expect(find.text('Add agent'), findsOneWidget);
     bridge.agentEditor = const api.AgentEditor(
-      modelReadiness: api.AgentModelReadiness.notSelected,
       revision: 1,
       id: 'agent-1',
       name: 'Reviewer',
@@ -298,150 +274,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Reviews changes'), findsOneWidget);
     expect(find.text('Use as a subagent'), findsOneWidget);
-    await tester.tap(find.text('Model'));
-    await tester.pumpAndSettle();
     expect(find.text('Saved model'), findsOneWidget);
     expect(find.text('gpt-5'), findsNothing);
-  });
-
-  testWidgets('a tool rule offers Allow and Block', (tester) async {
-    final bridge = FakeBridge()
-      ..toolRulesValue = [
-        api.ToolRuleRow(
-          tool: 'shell',
-          enabled: true,
-          granted: false,
-          rule: api.PhoneRule.allow,
-        ),
-      ];
-    await pump(
-      tester,
-      ToolsPermissionsPage(bridge: bridge, machineId: 'machine-a'),
-    );
-
-    await tester.tap(find.text('shell'));
-    await tester.pumpAndSettle();
-    expect(find.text('shell'), findsNWidgets(2));
-    await tester.tap(_ruleMenu);
-    await tester.pumpAndSettle();
-    expect(find.text('Allow'), findsWidgets);
-    expect(find.text('Block'), findsOneWidget);
-  });
-
-  testWidgets('a successful rule write retries a failed refresh quietly', (
-    tester,
-  ) async {
-    final bridge = _ToolReadBridge()
-      ..toolRulesValue = [
-        api.ToolRuleRow(
-          tool: 'shell',
-          enabled: true,
-          granted: false,
-          rule: api.PhoneRule.allow,
-        ),
-      ];
-    await pump(
-      tester,
-      ToolsPermissionsPage(bridge: bridge, machineId: 'machine-a'),
-    );
-
-    bridge.failRuleRead = true;
-    await tester.tap(_toolSwitch('shell'));
-    await tester.pumpAndSettle();
-    expect(find.text('shell'), findsOneWidget);
-    expect(find.textContaining('private rule lookup'), findsNothing);
-    expect(find.byType(PhoneSettingsToast), findsNothing);
-    bridge.failRuleRead = false;
-    await tester.pump(const Duration(seconds: 1));
-    await tester.pumpAndSettle();
-    expect(bridge.ruleReads, 3);
-
-    final change = bridge.toolRuleChanges.single;
-    expect(change.tool, 'shell');
-    expect(change.enabled, isFalse);
-    expect(change.granted, isFalse);
-    expect(change.choice, api.PhoneRule.block);
-  });
-
-  testWidgets('choosing Block saves it for the rule', (tester) async {
-    final bridge = FakeBridge()
-      ..toolRulesValue = [
-        api.ToolRuleRow(
-          tool: 'shell',
-          enabled: true,
-          granted: false,
-          rule: api.PhoneRule.allow,
-        ),
-      ];
-    await pump(
-      tester,
-      ToolsPermissionsPage(bridge: bridge, machineId: 'machine-a'),
-    );
-
-    await tester.tap(find.text('shell'));
-    await tester.pumpAndSettle();
-    await _chooseBlock(tester);
-    await tester.tap(find.text('Done'));
-    await tester.pumpAndSettle();
-
-    expect(bridge.toolRuleChanges.single.choice, api.PhoneRule.block);
-  });
-
-  testWidgets(
-    'a rejected tool switch stays unchanged and shows one safe message',
-    (tester) async {
-      final bridge = FakeBridge()
-        ..toolRulesValue = [
-          api.ToolRuleRow(
-            tool: 'shell',
-            enabled: true,
-            granted: false,
-            rule: api.PhoneRule.allow,
-          ),
-        ]
-        ..toolRuleError = 'That tool has no rule to change.';
-      await pump(
-        tester,
-        ToolsPermissionsPage(bridge: bridge, machineId: 'machine-a'),
-      );
-
-      await tester.tap(_toolSwitch('shell'));
-      await tester.pumpAndSettle();
-
-      expect(
-        find.textContaining('That tool has no rule to change.'),
-        findsNothing,
-      );
-      expect(find.text("Couldn't save. Try again."), findsOneWidget);
-      expect(find.byType(SnackBar), findsOneWidget);
-      expect(tester.widget<Switch>(_toolSwitch('shell')).value, isTrue);
-      expect(bridge.toolRuleChanges, isEmpty);
-    },
-  );
-
-  testWidgets('Internet access saves and rolls back a rejected change', (
-    tester,
-  ) async {
-    final bridge = FakeBridge();
-    await pump(tester, ToolsPermissionsPage(bridge: bridge, machineId: 'desk'));
-    final toggle = _toolSwitch('Internet access');
-
-    await tester.tap(toggle);
-    await tester.pumpAndSettle();
-    expect(bridge.internetValue, isFalse);
-
-    final save = Completer<void>();
-    bridge.onSetInternet = (_) => save.future;
-    await tester.tap(toggle);
-    await tester.pump();
-    expect(tester.widget<Switch>(toggle).value, isTrue);
-    save.completeError(StateError('private internet write'));
-    await tester.pumpAndSettle();
-
-    expect(tester.widget<Switch>(toggle).value, isFalse);
-    expect(
-      find.widgetWithText(SnackBar, "Couldn't save. Try again."),
-      findsOneWidget,
-    );
   });
 }

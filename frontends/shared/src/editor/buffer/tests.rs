@@ -13,6 +13,19 @@ fn buffer(text: &str) -> Buffer {
     .unwrap()
 }
 #[test]
+fn emptiness_follows_current_text_through_an_edit_and_undo() {
+    let mut b = buffer("");
+    assert!(b.is_empty());
+
+    b.insert(0, "λ").unwrap();
+    assert!(!b.is_empty());
+    assert_eq!(b.len(), "λ".len());
+
+    assert!(b.undo(b.revision()).unwrap());
+    assert!(b.is_empty());
+}
+
+#[test]
 fn inspected_checkpoint_allows_a_revision_checked_save_without_losing_text_or_undo() {
     let mut b = buffer("original");
     b.insert(0, "local ").unwrap();
@@ -198,7 +211,8 @@ fn line_index_tracks_crlf_unicode_empty_and_piece_boundaries() {
 }
 #[test]
 fn deterministic_piece_edits_match_string_reference_and_line_positions() {
-    let mut b = buffer("start\n日本🙂\r\nend");
+    let mut b = buffer("start\n日本🙂\r\nend\r");
+    assert_eq!(b.slice(b.line_range(2)), "end\r");
     let mut reference = b.source();
     let mut seed = 47u64;
     for _ in 0..350 {
@@ -221,15 +235,15 @@ fn deterministic_piece_edits_match_string_reference_and_line_positions() {
             b.line_count(),
             reference.bytes().filter(|c| *c == b'\n').count() + 1
         );
-        for line in 0..b.line_count() {
-            let raw = reference.split('\n').nth(line).unwrap();
-            let expected = raw.strip_suffix('\r').unwrap_or(raw);
+        for (line, raw) in reference.split('\n').enumerate() {
             // Only a CR before LF is stripped, never a final literal CR.
-            let actual = b.slice(b.line_range(line));
-            if line + 1 < b.line_count() {
-                assert_eq!(actual, expected);
-            }
-            for column in 0..actual.chars().count() + 1 {
+            let expected = if line + 1 < b.line_count() {
+                raw.strip_suffix('\r').unwrap_or(raw)
+            } else {
+                raw
+            };
+            assert_eq!(b.slice(b.line_range(line)), expected);
+            for column in 0..=expected.chars().count() {
                 let byte = b.byte_at(line, column);
                 assert_eq!(b.position(byte), (line, column));
                 assert!(reference.is_char_boundary(byte));
@@ -646,7 +660,7 @@ fn piece_seams_and_long_context_match_contiguous_extended_grapheme_model() {
         for scalar in source.chars() {
             let mut encoded = [0; 4];
             let end = pieces.len();
-            pieces.replace(end..end, scalar.encode_utf8(&mut encoded));
+            pieces.replace_ranges(std::iter::once(end..end), scalar.encode_utf8(&mut encoded));
         }
         assert_eq!(pieces.source(), source);
         assert_grapheme_model(&pieces, &source);

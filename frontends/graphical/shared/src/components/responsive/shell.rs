@@ -37,8 +37,8 @@ pub(crate) fn ResponsiveShell(
     phone: bool,
     has_messages: bool,
     on_send: EventHandler<()>,
-    on_new_chat: EventHandler<()>,
-    on_load_chat: EventHandler<usize>,
+    on_new_chat: Callback<(), bool>,
+    on_load_chat: Callback<usize, bool>,
     on_open_modal: EventHandler<ModalView>,
     on_close_sidebar: EventHandler<()>,
     on_toggle_sidebar: EventHandler<()>,
@@ -48,7 +48,6 @@ pub(crate) fn ResponsiveShell(
     let sheet_height = use_signal(|| None::<(DrawerPage, f64)>);
     let actions_height = use_signal(|| 378.0_f64);
     let composer_height = use_signal(|| 0.0_f64);
-    let mut heading_height = use_signal(|| 0.0_f64);
     let mut space_above_composer = use_signal(|| None::<f64>);
     let mut chat_edge = use_signal(|| None::<(usize, bool)>);
     let viewport = try_consume_context::<crate::Viewport>();
@@ -79,29 +78,18 @@ pub(crate) fn ResponsiveShell(
         }
         picker || modal || navigation
     });
-    let mut dashboard = use_signal(|| false);
-    let navigation = use_memo(move || {
-        let state = app.read();
-        (
-            state.chat.selected_chat,
-            state.projects.editor_tabs.selected,
-        )
+    let load_chat = use_callback(move |id| {
+        on_load_chat.call(id);
     });
-    use_effect(move || {
-        let _ = navigation();
-        dashboard.set(false);
-    });
-    crate::features::workspace::dashboard::use_startup(
-        app,
-        dashboard,
-        active && !phone,
-        on_load_chat,
-    );
+    crate::features::workspace::dashboard::use_startup(app, active && !phone, load_chat);
     let mut visited_schedules = use_signal(|| false);
+    // Scheduled stays mounted while its tab is open; closing the tab drops it.
     use_effect(move || {
-        if !phone && app.read().ui.desktop_scheduled {
-            visited_schedules.set(true);
-            dashboard.set(false);
+        let state = app.read();
+        let (front, open) = (state.ui.desktop_scheduled, state.ui.scheduled_tab.is_some());
+        drop(state);
+        if !phone && (front || !open) {
+            visited_schedules.set(front);
         }
     });
     let snapshot = app.read();
@@ -109,7 +97,8 @@ pub(crate) fn ResponsiveShell(
     let has_messages = has_messages
         || crate::features::chat_sessions::pending_send::pending_message(&snapshot).is_some();
     let scheduled = !phone && snapshot.ui.desktop_scheduled;
-    let showing_dashboard = !phone && !scheduled && dashboard();
+    let showing_dashboard = !phone && crate::features::workspace::tabs::showing(&snapshot);
+    let dashboard_open = !phone && snapshot.ui.dashboard_tab.is_some();
     let chat_hidden = scheduled || showing_dashboard;
     let blocked =
         !active || snapshot.ui.active_modal.is_some() || snapshot.runtime.picker.is_some();
@@ -120,15 +109,9 @@ pub(crate) fn ResponsiveShell(
     let collapsed = snapshot.ui.desktop_sidebar_collapsed;
     let selected_chat = snapshot.chat.selected_chat;
     let editor_tab = crate::features::projects::editor::showing(&snapshot);
-    let backdrop_scene = crate::features::appearance::background::scene(
-        chat_hidden || editor_tab.is_some(),
-        has_messages || snapshot.chat.loading_chat,
-    );
-    let pane_style = format!(
-        "--mobile-composer-height:{}px;--kanto-ime-chat-top:{}px;",
-        composer_height(),
-        heading_height()
-    );
+    let empty_chat =
+        !chat_hidden && editor_tab.is_none() && !has_messages && !snapshot.chat.loading_chat;
+    let pane_style = format!("--mobile-composer-height:{}px;", composer_height());
     let loading_class = if phone {
         "chat-loading-state flex min-w-0 flex-1 items-start justify-center px-5 pt-10"
     } else {
@@ -151,12 +134,10 @@ pub(crate) fn ResponsiveShell(
                     sheet_open.set(open);
                     crate::primitives::focus::request(if open { "mobile-composer-drawer" } else { "mobile-composer-trigger" });
                 },
-                if !phone { TitleRow { app, overview: chat_hidden, on_activate: move |_| dashboard.set(false) } }
+                if !phone { TitleRow { app } }
                 if phone {
                     PhoneNavigation { app, open: active && snapshot.ui.sidebar_open, width: drawer_width,
-                        on_new_chat: move |_| { crate::features::projects::editor::show_chat(app); on_new_chat.call(()) },
-                        on_load_chat: move |id: usize| { crate::features::projects::editor::show_chat(app); on_load_chat.call(id) },
-                        on_open_modal, on_close: on_close_sidebar }
+                        on_new_chat, on_load_chat, on_open_modal, on_close: on_close_sidebar }
                 } else {
                     Div { class: "desktop-sidebar-motion", "data-collapsed": collapsed.to_string(),
                         "data-compact": "false", "data-reduced": reduced.to_string(),
@@ -165,41 +146,34 @@ pub(crate) fn ResponsiveShell(
                             projects: crate::features::projects::catalog(&snapshot),
                             selected_chat: snapshot.chat.selected_chat,
                             selected_project: crate::features::projects::selected_value(&snapshot),
-                            on_new_chat: move |_| { dashboard.set(false); app.write().ui.desktop_scheduled = false; crate::features::projects::editor::show_chat(app); on_new_chat.call(()) },
-                            on_load_chat: move |id: usize| { dashboard.set(false); app.write().ui.desktop_scheduled = false; crate::features::projects::editor::show_chat(app); on_load_chat.call(id) },
+                            on_new_chat: move |_| { on_new_chat.call(()); },
+                            on_load_chat: load_chat,
                             on_open_modal,
-                            dashboard: Some(dashboard) }
+                            dashboard: true }
                     }
                 }
                 // Main, Frame and content are outside the chrome branch. No
                 // width-specific key, parallel shell, textarea or hidden reader.
-                Main { id: "chat-session-panel", role: if phone { None } else { Some("tabpanel") },
+                Main { id: (!phone).then_some("chat-session-panel"), role: (!phone).then_some("tabpanel"),
                     class: if phone { "mobile-main-pane min-h-0 overflow-clip relative flex flex-1 flex-col" }
                         else { "kanto-main-pane relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-kanto-canvas" },
                     style: pane_style,
-                    if !phone { crate::features::appearance::background::WideBackdrop { scene: backdrop_scene } }
+                    if !phone { crate::features::appearance::backdrop::WideBackdrop { empty: empty_chat } }
                     // A phone's editor replaces the whole pane. On desktop the notices stay
                     // above it, and only the chat content gives way.
                     if let (true, Some(tab)) = (phone, editor_tab) { crate::features::projects::editor::EditorTabView { app, tab, phone } }
-                    crate::features::workspace::dashboard::MainTrack { app, dashboard, showing: showing_dashboard, scheduled,
-                        schedules: visited_schedules(), active, slide: !phone, reduced, on_load_chat,
+                    crate::features::workspace::dashboard::MainTrack { app, dashboard_open, showing: showing_dashboard, scheduled,
+                        schedules: visited_schedules(), active, panels: !phone, reduced, on_load_chat: load_chat,
                     Div { class: if phone { "desktop-chat-view flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" } else { "kanto-main-panel kanto-main-chat desktop-chat-view flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden" },
-                        hidden: (phone && chat_hidden) || (phone && editor_tab.is_some()), aria_hidden: (!phone).then(|| chat_hidden.to_string()), inert: (!active || chat_hidden).then_some(""),
-                    crate::features::workspace::Frame { app, on_load_chat, phone, suspended: !active || shown_sheet || chat_hidden, corner: !phone,
+                        hidden: (phone && chat_hidden) || (phone && editor_tab.is_some()), "data-dashboard-focused": showing_dashboard.to_string(), aria_hidden: (!phone).then(|| chat_hidden.to_string()), inert: (!active || chat_hidden).then_some(""),
+                    crate::features::workspace::Frame { app, on_load_chat: load_chat, phone, suspended: !active || shown_sheet || chat_hidden, corner: !phone,
                         Div { class: if phone { "mobile-pane-heading shrink-0 z-50" } else { "shrink-0" },
-                            onresize: move |event: ResizeEvent| {
-                                if let Ok(size) = event.data().get_border_box_size() {
-                                    if size.height.is_finite() && (size.height - *heading_height.peek()).abs() > 0.5 { heading_height.set(size.height); }
-                                }
-                            },
                             if phone {
-                                MobileTopBar { app, on_new_chat, on_toggle_sidebar: move |_| {
+                                MobileTopBar { app, on_toggle_sidebar: move |_| {
                                     on_toggle_sidebar.call(());
                                     crate::primitives::focus::request("mobile-navigation-drawer");
                                 } }
                             }
-                            crate::features::bootstrap::notice::ConnectionNotice {}
-                            crate::features::work::jobs::BackgroundCommands { app }
                             if let Some(message) = snapshot.ui.project_load_error.as_deref() {
                                 Div { class: "shrink-0 border-b border-kanto-border bg-kanto-panel px-4 py-2 text-xs leading-5 text-kanto-danger", role: "alert", "{message}" }
                             }

@@ -188,6 +188,7 @@ mod tests {
                 description: "Review".into(),
                 enabled: true,
                 updatable: false,
+                personal_copy: None,
             })
         };
         let (personal, project, other) = (entry(None), entry(Some(42)), entry(Some(43)));

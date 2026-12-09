@@ -29,7 +29,6 @@ pub(crate) fn ProviderToolsPanel(
 ) -> Element {
     let mut tools =
         use_resource(move || crate::features::connections::capture(app).exported_tools());
-    let error = use_signal(|| Option::<String>::None);
     let content = rsx! {
         Div { class: "settings-provider-tools-heading flex items-start justify-between gap-4 border-b border-kanto-border pb-3", "data-phone": compact.to_string(),
             if compact { h2 { class: "phone-provider-tools-title", "Provider tools" } }
@@ -43,21 +42,24 @@ pub(crate) fn ProviderToolsPanel(
                 } else { "Refresh" }
             }
         }
-        if let Some(message) = error() { p { class: "text-xs text-kanto-danger", role: "alert", "{message}" } }
         match tools() {
             None => rsx! {},
             Some(Err(_)) => rsx! { p { class: "py-6 text-xs text-kanto-danger", role: "alert", "Couldn't load tool connections." } },
             Some(Ok(items)) if items.is_empty() => rsx! { p { class: "py-6 text-xs text-kanto-muted", "No provider tools are available for your account." } },
-            Some(Ok(items)) => rsx! {
-                for (provider, rows) in group_exported_tools(items) {
-                    Section { key: "{rows[0].provider_id}", class: "settings-provider-tool-group mt-5", h2 { class: "text-sm font-medium", "{provider}" }
-                        for tool in rows.iter().filter(|tool| !tool.accounts.is_empty() || tool.enabled) {
-                            ProviderToolRow { key: "{tool.provider_id}/{tool.name}", app, tool: tool.clone(), tools, error, active, on_connect, compact }
+            Some(Ok(items)) => {
+                let groups = visible_groups(items);
+                rsx! {
+                    if groups.is_empty() {
+                        Div { class: "settings-provider-empty", "Connect an account in Providers & accounts to use provider tools." }
+                    }
+                    for (provider, rows) in groups {
+                        Section { key: "{rows[0].provider_id}", class: "settings-provider-tool-group mt-5",
+                            h2 { class: "text-sm font-medium", "{provider}" }
+                            for tool in rows {
+                                ProviderToolRow { key: "{tool.provider_id}/{tool.name}", app, tool, tools, active, on_connect, compact }
+                            }
                         }
                     }
-                }
-                if items_unavailable(&tools().and_then(Result::ok).unwrap_or_default()) {
-                    Div { class: "settings-provider-empty", "Connect an account in Providers & accounts to use provider tools." }
                 }
             },
         }
@@ -68,11 +70,17 @@ pub(crate) fn ProviderToolsPanel(
         rsx! { Div { class: "settings-provider-tools", {content} } }
     }
 }
-fn items_unavailable(items: &[ExportedToolBindingView]) -> bool {
-    items
-        .iter()
-        .all(|tool| tool.accounts.is_empty() && !tool.enabled)
+fn visible_groups(
+    mut tools: Vec<ExportedToolBindingView>,
+) -> Vec<(String, Vec<ExportedToolBindingView>)> {
+    tools.retain(|tool| !tool.accounts.is_empty() || tool.enabled);
+    group_exported_tools(tools)
 }
+
+pub(crate) fn needs_account_chooser(tool: &ExportedToolBindingView) -> bool {
+    tool.accounts.len() > 1 || (tool.accounts.len() == 1 && eligible_binding(tool).is_none())
+}
+
 pub(crate) fn group_exported_tools(
     tools: Vec<ExportedToolBindingView>,
 ) -> Vec<(String, Vec<ExportedToolBindingView>)> {
@@ -96,7 +104,6 @@ pub(crate) fn ProviderToolRow(
     mut tools: Resource<
         Result<Vec<ExportedToolBindingView>, kanto_client::connection::ClientError>,
     >,
-    mut error: Signal<Option<String>>,
     #[props(default = true)] active: bool,
     #[props(default)] on_connect: Option<EventHandler<String>>,
     #[props(default = true)] compact: bool,
@@ -129,7 +136,7 @@ pub(crate) fn ProviderToolRow(
             Div { class: "min-w-0",
                 Div { class: "flex flex-wrap items-baseline gap-2",
                     Button { class: "settings-provider-tool-title", onclick: move |_| details_open.set(true), "{tool.label}" }
-                    if tool.experimental { span { class: "text-xs text-kanto-warning", "Experimental" } }
+                    if tool.experimental { span { class: "text-xs text-kanto-secondary", "Experimental" } }
                 }
                 Fragment {
                     small { class: "settings-provider-tool-account", "{tool.provider_label}",
@@ -143,19 +150,19 @@ pub(crate) fn ProviderToolRow(
                         p { "Choose one account; pools aren't supported." }
                     }
                 }
-                if options.len() > 1 || (options.len() == 1 && account.is_none()) {
+                if needs_account_chooser(&tool) {
                     Div { class: "mt-2 max-w-[320px]",
-                        if account.is_none() { p { class: "text-xs text-kanto-warning", "Choose a compatible connection before enabling." } }
+                        if account.is_none() { p { class: "text-xs text-kanto-secondary", "Choose a compatible connection before enabling." } }
                         Dropdown { value: account.clone().unwrap_or_default(), options, aria_label: format!("Connection for {} ({})", tool.label, tool.provider_label), searchable: true,
                             on_change: move |next: String| {
                                 if !active || busy() || uncertain() { return; }
                                 let request = crate::features::connections::capture(app).update_exported_tool(UpdateExportedToolBindingRequest { tool_name: name.clone(), expected_account_id: expected_account_id.clone(), expected_enabled: tool.enabled, account_id: next, enabled: tool.enabled });
-                                busy.set(true); error.set(None);
+                                busy.set(true);
                                 spawn(async move {
                                     match request.await {
                                         Ok(_) => tools.restart(),
                                         Err(kanto_client::connection::ClientError::StaleContext) => {},
-                                        Err(_) => { uncertain.set(true); error.set(Some("Couldn't confirm the save. Refresh before changing it again.".into())); },
+                                        Err(_) => { uncertain.set(true); crate::features::notice::show(app, "Couldn't confirm the save. Refresh before changing it again."); },
                                     }
                                     busy.set(false);
                                 });
@@ -164,9 +171,8 @@ pub(crate) fn ProviderToolRow(
                     }
                 }
                 if !has_accounts { p { class: "text-xs text-kanto-muted", "No signed-in {tool.provider_label} account." } }
-                if tool.account_id.is_some() && account.is_none() { p { class: "text-xs text-kanto-warning", "The saved account isn't available. Choose another." } }
+                if tool.account_id.is_some() && account.is_none() { p { class: "text-xs text-kanto-secondary", "The saved account isn't available. Choose another." } }
                 if uncertain() {
-                    p { class: "text-xs text-kanto-warning", "Couldn't confirm the change. Refresh before changing it again." }
                     Button { class: "kanto-button", disabled: !active || busy(), onclick: move |_| {
                         let request = crate::features::connections::capture(app).exported_tools();
                         busy.set(true);
@@ -174,7 +180,7 @@ pub(crate) fn ProviderToolRow(
                             match request.await {
                                 Ok(_) => { uncertain.set(false); tools.restart(); },
                                 Err(kanto_client::connection::ClientError::StaleContext) => {},
-                                Err(_) => error.set(Some("Couldn't load accounts. This tool stays off until they load.".into())),
+                                Err(_) => crate::features::notice::show(app, "Couldn't load accounts. This tool stays off until they load."),
                             }
                             busy.set(false);
                         });
@@ -188,12 +194,12 @@ pub(crate) fn ProviderToolRow(
                         let Some(account_id) = current_account.clone() else { return; };
                         if !active || busy() || uncertain() { return; }
                         let request = crate::features::connections::capture(app).update_exported_tool(UpdateExportedToolBindingRequest { tool_name: toggle_name.clone(), expected_account_id: toggle_expected_account_id.clone(), expected_enabled: tool.enabled, account_id, enabled: !tool.enabled });
-                        busy.set(true); error.set(None);
+                        busy.set(true);
                         spawn(async move {
                             match request.await {
                                 Ok(_) => tools.restart(),
                                 Err(kanto_client::connection::ClientError::StaleContext) => {},
-                                Err(_) => { uncertain.set(true); error.set(Some("Couldn't confirm the change. Refresh before changing it again.".into())); },
+                                Err(_) => { uncertain.set(true); crate::features::notice::show(app, "Couldn't confirm the change. Refresh before changing it again."); },
                             }
                             busy.set(false);
                         });
@@ -238,15 +244,19 @@ pub(crate) fn search_choice_requests(
         })
         .collect()
 }
+fn inventory_ready(tools: ExportedTools) -> bool {
+    tools.state().cloned() == UseResourceState::Ready
+        && tools.with(|result| matches!(result, Some(Ok(_))))
+}
+
 /// Sends the changes in order, then reloads what was saved.
 fn send_updates(
     app: Signal<AppState>,
     mut tools: ExportedTools,
     mut busy: Signal<bool>,
-    mut error: Signal<Option<String>>,
     requests: Vec<UpdateExportedToolBindingRequest>,
 ) {
-    if requests.is_empty() || busy() {
+    if requests.is_empty() || busy() || !inventory_ready(tools) {
         return;
     }
     let connection = crate::features::connections::capture(app);
@@ -255,22 +265,22 @@ fn send_updates(
         .map(|request| connection.update_exported_tool(request))
         .collect::<Vec<_>>();
     busy.set(true);
-    error.set(None);
     spawn(async move {
         for request in pending {
             match request.await {
                 Ok(_) => {}
                 Err(kanto_client::connection::ClientError::StaleContext) => break,
                 Err(_) => {
-                    error.set(Some(
-                        "Couldn't confirm the change. Refresh before changing it again.".into(),
-                    ));
+                    crate::features::notice::show(
+                        app,
+                        "Couldn't confirm the change. Refresh before changing it again.",
+                    );
                     break;
                 }
             }
         }
-        busy.set(false);
         tools.restart();
+        busy.set(false);
     });
 }
 fn connect(
@@ -293,7 +303,6 @@ pub(crate) fn DesktopSearchChoice(
     app: Signal<AppState>,
     tools: ExportedTools,
     busy: Signal<bool>,
-    error: Signal<Option<String>>,
     #[props(default)] disabled: bool,
     #[props(default)] on_connect: Option<EventHandler<String>>,
 ) -> Element {
@@ -315,10 +324,14 @@ pub(crate) fn DesktopSearchChoice(
             label: tool.provider_label.clone(),
         })
         .collect::<Vec<_>>();
+    let locked = disabled || busy() || !inventory_ready(tools);
     if options.is_empty() {
-        let provider = search[0].provider_id.clone();
+        let Some(tool) = search.iter().find(|tool| tool.accounts.is_empty()) else {
+            return rsx! {};
+        };
+        let provider = tool.provider_id.clone();
         return rsx! {
-            Button { r#type: "button", class: "sk-btn", disabled, onclick: move |_| connect(on_connect, navigator, provider.clone()), "Connect" }
+            Button { r#type: "button", class: "sk-btn", disabled: locked, onclick: move |_| connect(on_connect, navigator, provider.clone()), "Connect" }
         };
     }
     let value = search
@@ -326,28 +339,32 @@ pub(crate) fn DesktopSearchChoice(
         .find(|tool| tool.enabled && eligible_binding(tool).is_some())
         .map(|tool| tool.name.clone())
         .unwrap_or_default();
-    let locked = disabled || busy();
     rsx! {
-        div { class: "sk-control-narrow tl-search", inert: locked.then_some(""),
-            Dropdown { value, options, aria_label: "Search provider", placeholder: "Choose",
-                on_change: move |chosen: String| send_updates(app, tools, busy, error, search_choice_requests(&search, &chosen)) }
+            div { class: "sk-control-narrow tl-search", inert: locked.then_some(""),
+                Dropdown { value, options, aria_label: "Search provider", placeholder: "Choose",
+                    on_change: move |chosen: String| {
+                        if !disabled {
+                            send_updates(app, tools, busy,
+    search_choice_requests(&search, &chosen));
+                        }
+                    } }
+            }
         }
-    }
 }
-/// A provider tool that is not search, as one row of the Built-in card.
+/// A provider tool or the account chooser for a search provider.
 #[component]
 pub(crate) fn DesktopProviderRow(
     app: Signal<AppState>,
     tool: ExportedToolBindingView,
     tools: ExportedTools,
     busy: Signal<bool>,
-    error: Signal<Option<String>>,
     #[props(default)] disabled: bool,
     #[props(default)] on_connect: Option<EventHandler<String>>,
 ) -> Element {
     let navigator = use_navigator();
     let account = eligible_binding(&tool);
-    let locked = disabled || busy();
+    let search = is_search_tool(&tool);
+    let locked = disabled || busy() || !inventory_ready(tools);
     let options = tool
         .accounts
         .iter()
@@ -361,30 +378,61 @@ pub(crate) fn DesktopProviderRow(
     let switch_account = account.clone();
     let provider = tool.provider_id.clone();
     rsx! {
-        crate::features::settings::kit::SkRow { title: tool.label.clone(), meta: tool.provider_label.clone(),
-            end: rsx! {
-                if tool.experimental { span { class: "sk-chip", "Beta" } }
-                if options.is_empty() {
-                    Button { r#type: "button", class: "sk-btn", disabled, onclick: move |_| connect(on_connect, navigator, provider.clone()), "Connect" }
-                } else {
-                    if options.len() > 1 {
-                        div { class: "sk-control-narrow", inert: locked.then_some(""),
-                            Dropdown { value: account.clone().unwrap_or_default(), options, aria_label: format!("Connection for {}", tool.label), placeholder: "Choose",
-                                on_change: move |next: String| send_updates(app, tools, busy, error, vec![UpdateExportedToolBindingRequest {
-                                    tool_name: pick.name.clone(), expected_account_id: pick.account_id.clone(), expected_enabled: pick.enabled, account_id: next, enabled: pick.enabled,
-                                }]) }
+            crate::features::settings::kit::SkRow { title: tool.label.clone(), meta: tool.provider_label.clone(),
+                end: rsx! {
+                    if tool.experimental { span { class: "sk-chip", "Beta" } }
+                    if options.is_empty() {
+                        Button { r#type: "button", class: "sk-btn", disabled: locked, onclick: move |_| connect(on_connect, navigator, provider.clone()), "Connect" }
+                    } else {
+                        if needs_account_chooser(&tool) {
+                            div { class: "sk-control-narrow", inert: locked.then_some(""),
+                                Dropdown { value: account.clone().unwrap_or_default(), options, aria_label: format!("Connection for {}", tool.label), placeholder: "Choose",
+                                    on_change: move |next: String| {
+                                        if disabled || busy() || *tools.state().peek() != UseResourceState::Ready {
+                                            return;
+                                        }
+                                        let inventory = tools.peek();
+                                        let Some(Ok(items)) = inventory.as_ref() else { return; };
+                                        let Some(current) = items.iter().find(|tool| *tool == &pick) else { return; };
+                                        let would_enable_second_search = search
+                                            && eligible_binding(current).is_none()
+                                            && items.iter().any(|other| {
+                                                other.name != current.name
+                                                    && is_search_tool(other)
+                                                    && other.enabled
+                                                    && eligible_binding(other).is_some()
+                                            });
+                                        let request = UpdateExportedToolBindingRequest {
+                                            tool_name: current.name.clone(),
+                                            expected_account_id: current.account_id.clone(),
+                                            expected_enabled: current.enabled,
+                                            account_id: next,
+                                            enabled: current.enabled && !would_enable_second_search,
+                                        };
+                                        drop(inventory);
+                                        send_updates(app, tools, busy,
+    vec![request]);
+                                    } }
+                            }
+                        }
+                        if !search {
+                            crate::features::settings::kit::SkSwitch { label: format!("Enable {}", tool.label), value: tool.enabled, disabled: locked || account.is_none(),
+                                on_change: move |on: bool| {
+                                    if disabled {
+                                        return;
+                                    }
+                                    if let Some(account_id) = switch_account.clone() {
+                                        send_updates(app, tools, busy,
+    vec![UpdateExportedToolBindingRequest {
+                                            tool_name: flip.name.clone(), expected_account_id: flip.account_id.clone(), expected_enabled: flip.enabled, account_id, enabled: on,
+                                        }]);
+                                    }
+                                } }
                         }
                     }
-                    crate::features::settings::kit::SkSwitch { label: format!("Enable {}", tool.label), value: tool.enabled, disabled: locked || account.is_none(),
-                        on_change: move |on: bool| if let Some(account_id) = switch_account.clone() {
-                            send_updates(app, tools, busy, error, vec![UpdateExportedToolBindingRequest {
-                                tool_name: flip.name.clone(), expected_account_id: flip.account_id.clone(), expected_enabled: flip.enabled, account_id, enabled: on,
-                            }])
-                        } }
                 }
             }
         }
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -414,6 +462,7 @@ mod tests {
         });
         assert_eq!(eligible_binding(&t).as_deref(), Some("a"));
         t.account_id = Some("retired-pin".into());
+        assert!(needs_account_chooser(&t));
         assert!(
             eligible_binding(&t).is_none(),
             "a sole unrelated connection cannot replace an exact pin"
@@ -433,15 +482,19 @@ mod tests {
     #[test]
     fn desktop_provider_empty_state_requires_no_connected_or_enabled_tools() {
         let mut t = tool();
-        assert!(items_unavailable(&[t.clone()]));
+        assert!(visible_groups(vec![t.clone()]).is_empty());
         t.accounts.push(ExportedToolAccountView {
             id: "a".into(),
             label: "Account A".into(),
         });
-        assert!(!items_unavailable(&[t.clone()]));
+        let mut hidden = tool();
+        hidden.provider_id = "unavailable".into();
+        let groups = visible_groups(vec![hidden, t.clone()]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1, vec![t.clone()]);
         t.accounts.clear();
         t.enabled = true;
-        assert!(!items_unavailable(&[t]));
+        assert_eq!(visible_groups(vec![t]).len(), 1);
     }
 
     #[test]

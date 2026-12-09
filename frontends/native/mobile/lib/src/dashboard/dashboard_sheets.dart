@@ -55,11 +55,13 @@ class AnswerSheet extends StatelessWidget {
     super.key,
     required this.question,
     required this.options,
+    required this.optionDescriptions,
     required this.other,
   });
 
   final String question;
   final List<String> options;
+  final List<String> optionDescriptions;
   final bool other;
 
   /// Pops with the chosen option's index, or -1 for Other….
@@ -76,6 +78,7 @@ class AnswerSheet extends StatelessWidget {
               for (final (index, option) in options.indexed)
                 SheetOption(
                   label: option,
+                  description: optionDescriptions[index],
                   onPressed: () => Navigator.pop(context, index),
                 ),
               if (other)
@@ -90,6 +93,91 @@ class AnswerSheet extends StatelessWidget {
       ),
     ],
   );
+}
+
+/// Review exactly the preview and scope sent for this request before allowing it.
+class BotAskSheet extends StatelessWidget {
+  const BotAskSheet({
+    super.key,
+    required this.machine,
+    required this.need,
+    required this.ask,
+  });
+
+  final MachineBoard machine;
+  final needs.Need need;
+  final needs.BotAskAct ask;
+
+  String get _scope => switch (ask.scope.split(':')) {
+    ['commands'] => 'Commands',
+    ['messages'] => 'Messages',
+    ['project', '*'] => 'All projects',
+    ['project', final id] => machine.project(id) ?? id,
+    ['secret', final name] => 'Secret: $name',
+    _ => '',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final scope = _scope;
+    final colors = KantoColors.of(context);
+    return SingleChildScrollView(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SheetHeading(title: '${ask.bot} wants to ${ask.action}'),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(gutter, 3.6, gutter, 10.8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('${machine.label} · $scope'),
+                if (!ask.needsPreview || ask.isProjectFile)
+                  for (final label in {
+                    if (need.meta.isNotEmpty && need.meta != scope) need.meta,
+                    if (need.chatId != null) ?machine.chatTitle(need.chatId!),
+                  })
+                    Text(label),
+                const SizedBox(height: 7.2),
+                if (ask.command case final String command
+                    when command.trim().isNotEmpty)
+                  SelectableText(
+                    command,
+                    style: pdText(colors.textPrimary, mono: true),
+                  )
+                else if (ask.needsPreview)
+                  Text(
+                    ask.isProjectFile
+                        ? 'File preview unavailable.'
+                        : 'Command preview unavailable.',
+                  ),
+                if (ask.hasRedactions) const Text('Secret values are hidden.'),
+                if (ask.commandTruncated)
+                  Text(
+                    ask.isProjectFile
+                        ? 'The file preview is incomplete.'
+                        : 'The command preview is incomplete.',
+                  ),
+              ],
+            ),
+          ),
+          SheetOptions(
+            children: [
+              if (ask.canAllow && scope.isNotEmpty)
+                SheetOption(
+                  label: 'Allow',
+                  onPressed: () => Navigator.pop(context, true),
+                ),
+              SheetOption(
+                label: 'Cancel',
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
 }
 
 /// What a run sheet was closed with.
@@ -129,13 +217,14 @@ class RunSheet extends StatelessWidget {
       final who = [agent, run.model ?? ''].where((part) => part.isNotEmpty);
       final start = runStart(run);
       final end = runEnd(run);
+      final until = machine.runUntil(run, board.clock());
+      final live = machine.isLive(run);
       String clock(double at) => needs.clock((at / 1000).floor(), offset);
       final when =
-          '${clock(start)}–${end == null ? 'now' : clock(end)} · '
-          '${needs.duration(((end ?? board.clock()) - start) ~/ 1000)}';
+          '${clock(start)}–${live ? 'now' : clock(until)} · '
+          '${needs.duration((until - start) ~/ 1000)}';
       final told = end == null ? run.step : run.report;
-      final result = outcome(run);
-      final live = end == null;
+      final result = outcome(machine, run);
       final face = RunFace(machine: machine, run: run, size: 25, working: live);
       final facts = [
         (kindLabel(run.kind), who.isEmpty ? '—' : who.join(' · '), false),
@@ -150,51 +239,67 @@ class RunSheet extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SheetHeading(
-            title: run.title,
-            leading: AvatarHost(
-              child: face is KindDot
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 7.2),
-                      child: face,
-                    )
-                  : face,
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(gutter, 3.6, gutter, 10.8),
-            child: Table(
-              columnWidths: const {
-                0: IntrinsicColumnWidth(),
-                1: FlexColumnWidth(),
-              },
-              children: [
-                for (final (index, (term, value, failed)) in facts.indexed)
-                  TableRow(
-                    children: [
-                      Padding(
-                        padding: EdgeInsets.only(
-                          right: 12.6,
-                          top: index == 0 ? 0 : 5.4,
-                        ),
-                        child: Text(
-                          term,
-                          style: pdText(colors.textMuted, size: 11.7),
-                        ),
-                      ),
-                      Padding(
-                        padding: EdgeInsets.only(top: index == 0 ? 0 : 5.4),
-                        child: Text(
-                          value,
-                          style: pdText(
-                            failed ? colors.danger : colors.textSecondary,
-                            size: 11.7,
-                          ),
-                        ),
-                      ),
-                    ],
+          Flexible(
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SheetHeading(
+                    title: run.title,
+                    leading: AvatarHost(
+                      child: face is KindDot
+                          ? Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7.2,
+                              ),
+                              child: face,
+                            )
+                          : face,
+                    ),
                   ),
-              ],
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(gutter, 3.6, gutter, 10.8),
+                    child: Table(
+                      columnWidths: const {
+                        0: IntrinsicColumnWidth(),
+                        1: FlexColumnWidth(),
+                      },
+                      children: [
+                        for (final (index, (term, value, failed))
+                            in facts.indexed)
+                          TableRow(
+                            children: [
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  right: 12.6,
+                                  top: index == 0 ? 0 : 5.4,
+                                ),
+                                child: Text(
+                                  term,
+                                  style: pdText(colors.textMuted, size: 11.7),
+                                ),
+                              ),
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  top: index == 0 ? 0 : 5.4,
+                                ),
+                                child: Text(
+                                  value,
+                                  style: pdText(
+                                    failed
+                                        ? colors.danger
+                                        : colors.textSecondary,
+                                    size: 11.7,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
           SheetOptions(

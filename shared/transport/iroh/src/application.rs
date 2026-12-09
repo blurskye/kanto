@@ -8,21 +8,31 @@ use iroh::{
     protocol::{AcceptError, ProtocolHandler},
     EndpointAddr,
 };
+use kanto_contracts::daemon::observation::is_json_stream;
+
+use kanto_contracts::daemon::MAX_APPLICATION_BODY;
 use serde::{Deserialize, Serialize};
 use std::{fmt, pin::Pin, sync::Arc, time::Duration};
 
 pub const APPLICATION_ALPN: &[u8] = b"kanto/application/1";
-// Match HTTP's decoded body limit, plus base64 and bounded envelope fields.
-pub const MAX_BODY_BYTES: usize = 40 * 1024 * 1024;
-pub const MAX_REQUEST_BYTES: usize = MAX_BODY_BYTES.div_ceil(3) * 4 + 16 * 1024;
-#[derive(Debug)]
-pub struct RequestTooLarge;
-impl fmt::Display for RequestTooLarge {
+// Decoded body limit, plus base64 and bounded envelope fields.
+pub const MAX_REQUEST_BYTES: usize = MAX_APPLICATION_BODY.div_ceil(3) * 4 + 16 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RequestError {
+    Invalid,
+    TooLarge,
+}
+impl fmt::Display for RequestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("The request exceeds the transfer size limit.")
+        f.write_str(match self {
+            Self::Invalid => "Invalid application request.",
+            Self::TooLarge => "The request exceeds the transfer size limit.",
+        })
     }
 }
-impl std::error::Error for RequestTooLarge {}
+impl std::error::Error for RequestError {}
+
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const END: u32 = u32::MAX;
@@ -74,28 +84,29 @@ mod body_bytes {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let encoded = String::deserialize(deserializer)?;
-        let bytes = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
-        if bytes.len() > super::MAX_BODY_BYTES {
-            return Err(serde::de::Error::custom(
-                "Application body exceeds its byte limit.",
-            ));
-        }
-        Ok(bytes)
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
     }
 }
 
 pub trait ApplicationService: Clone + Send + Sync + 'static {
+    /// Drop only work that the service knows can be canceled before the response head.
+    fn cancel_on_disconnect(&self, _request: &ApplicationRequest) -> bool {
+        false
+    }
+
+    /// The transport validates the request before dispatch.
     fn handle(
         &self,
         peer: EndpointId,
         request: ApplicationRequest,
     ) -> impl std::future::Future<Output = ApplicationResponse> + Send;
     /// Rechecked during a live stream as well as at request dispatch.
+    /// An error carries the status to use when verification cannot admit the request.
     fn authorized(
         &self,
         peer: EndpointId,
         auth: &ControlRequest,
-    ) -> impl std::future::Future<Output = bool> + Send;
+    ) -> impl std::future::Future<Output = Result<(), u16>> + Send;
 }
 
 #[derive(Clone)]
@@ -133,21 +144,49 @@ impl<S: ApplicationService> ApplicationProtocol<S> {
         let peer = connection.remote_id();
         let (mut send, mut recv) =
             tokio::time::timeout(IO_TIMEOUT, connection.accept_bi()).await??;
-        let bytes = tokio::time::timeout(IO_TIMEOUT, recv.read_to_end(MAX_REQUEST_BYTES)).await??;
-        let request: ApplicationRequest = serde_json::from_slice(&bytes)?;
+        let request: ApplicationRequest = {
+            let bytes =
+                tokio::time::timeout(IO_TIMEOUT, recv.read_to_end(MAX_REQUEST_BYTES)).await??;
+            serde_json::from_slice(&bytes)?
+        };
         let auth = request.auth.clone();
-        let valid = auth.protocol_version == PROTOCOL_VERSION && valid_request(&request);
-        let mut response = if valid && self.service.authorized(peer, &auth).await {
-            // Dispatch starts only after authorization. A timeout is not a promise that a
-            // mutation did not happen; a client must reconcile durable request/run state.
-            self.service.handle(peer, request).await
-        } else {
-            ApplicationResponse::error(403)
+        let (mut response, authorized) = match request.validate() {
+            Err(error) => {
+                drop(request);
+                let status = match error {
+                    RequestError::Invalid => 400,
+                    RequestError::TooLarge => 413,
+                };
+                (ApplicationResponse::error(status), false)
+            }
+            Ok(()) => match self.service.authorized(peer, &auth).await {
+                Ok(()) => {
+                    let cancel_on_disconnect = self.service.cancel_on_disconnect(&request);
+                    let dispatch = self.service.handle(peer, request);
+                    let response = if cancel_on_disconnect {
+                        tokio::select! {
+                            _ = connection.closed() => return Ok(()),
+                            response = dispatch => response,
+                        }
+                    } else {
+                        // A disconnect does not stop a dispatched mutation.
+                        dispatch.await
+                    };
+                    (response, true)
+                }
+                Err(status) => {
+                    drop(request);
+                    (ApplicationResponse::error(status), false)
+                }
+            },
         };
         // Long-lived observers have their own bounded pool. They must not keep
         // the request slots needed to save, answer questions or stop a run.
         let mut request_permit = Some(permit);
-        let _stream_permit = if response.head.content_type.starts_with("text/event-stream") {
+        let content_type = &response.head.content_type;
+        let event_stream =
+            content_type.split(';').next().map(str::trim) == Some("text/event-stream");
+        let _stream_permit = if is_json_stream(content_type) || event_stream {
             match self.streams.clone().try_acquire_owned() {
                 Ok(permit) => {
                     request_permit.take();
@@ -169,7 +208,7 @@ impl<S: ApplicationService> ApplicationProtocol<S> {
             tokio::select! {
                 _ = connection.closed() => break,
                 _ = heartbeat.tick() => {
-                    if !valid || !self.service.authorized(peer, &auth).await {
+                    if !authorized || self.service.authorized(peer, &auth).await.is_err() {
                         write_marker(&mut send, FAILED).await?;
                         break;
                     }
@@ -190,18 +229,41 @@ impl<S: ApplicationService> ApplicationProtocol<S> {
     }
 }
 
-pub fn valid_request(request: &ApplicationRequest) -> bool {
-    matches!(
-        request.method.as_str(),
-        "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
-    ) && request.path.starts_with("/api/")
-        && request.path.len() <= 2048
-        && !request.path.contains(['\\', '#'])
-        && !request.path.chars().any(char::is_control)
-        && request.content_type.len() <= 128
-        && !request.content_type.chars().any(char::is_control)
-        && request.auth.device_id.len() <= 80
-        && request.body.len() <= MAX_BODY_BYTES
+/// A validated and encoded request, ready to send without an endpoint.
+pub struct PreparedApplicationRequest(Vec<u8>);
+
+impl ApplicationRequest {
+    /// Validate and encode the request before opening a connection.
+    pub fn prepare(self) -> Result<PreparedApplicationRequest, RequestError> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(&self).map_err(|_| RequestError::Invalid)?;
+        if bytes.len() > MAX_REQUEST_BYTES {
+            return Err(RequestError::TooLarge);
+        }
+        Ok(PreparedApplicationRequest(bytes))
+    }
+
+    pub fn validate(&self) -> Result<(), RequestError> {
+        if self.body.len() > MAX_APPLICATION_BODY {
+            return Err(RequestError::TooLarge);
+        }
+        if self.auth.protocol_version != PROTOCOL_VERSION
+            || self.auth.device_id.len() > 80
+            || !matches!(
+                self.method.as_str(),
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
+            )
+            || !self.path.starts_with("/api/")
+            || self.path.len() > 2048
+            || self.path.contains(['\\', '#'])
+            || self.path.chars().any(char::is_control)
+            || self.content_type.len() > 128
+            || self.content_type.chars().any(char::is_control)
+        {
+            return Err(RequestError::Invalid);
+        }
+        Ok(())
+    }
 }
 
 async fn write_marker(send: &mut SendStream, marker: u32) -> anyhow::Result<()> {
@@ -265,17 +327,6 @@ impl ApplicationReply {
             }
         }
     }
-    pub async fn read_to_end(mut self, limit: usize) -> anyhow::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        while let Some(chunk) = self.next_chunk().await? {
-            anyhow::ensure!(
-                chunk.len() <= limit.saturating_sub(bytes.len()),
-                "Response exceeds its byte limit."
-            );
-            bytes.extend(chunk);
-        }
-        Ok(bytes)
-    }
 }
 impl Drop for ApplicationReply {
     fn drop(&mut self) {
@@ -291,13 +342,17 @@ impl BootstrapClient {
         request: ApplicationRequest,
         response_timeout: Duration,
     ) -> anyhow::Result<ApplicationReply> {
-        anyhow::ensure!(request.body.len() <= MAX_BODY_BYTES, RequestTooLarge);
-        anyhow::ensure!(
-            valid_request(&request) && request.auth.protocol_version == PROTOCOL_VERSION,
-            "Invalid application request."
-        );
-        let bytes = serde_json::to_vec(&request)?;
-        anyhow::ensure!(bytes.len() <= MAX_REQUEST_BYTES, RequestTooLarge);
+        self.call_prepared(address, request.prepare()?, response_timeout)
+            .await
+    }
+
+    /// Send a request that has already been validated and encoded.
+    pub async fn call_prepared(
+        &self,
+        address: EndpointAddr,
+        request: PreparedApplicationRequest,
+        response_timeout: Duration,
+    ) -> anyhow::Result<ApplicationReply> {
         tokio::time::timeout(response_timeout, async {
             let connection = self
                 .endpoint
@@ -308,7 +363,7 @@ impl BootstrapClient {
                 "Connected endpoint identity mismatch."
             );
             let (mut send, mut recv) = connection.open_bi().await?;
-            send.write_all(&bytes).await?;
+            send.write_all(&request.0).await?;
             send.finish()?;
             // The operation may not produce a head until its provider finishes.
             let mut length = [0; 4];
@@ -338,9 +393,21 @@ mod tests {
     use super::*;
     use crate::{
         BootstrapRequest, BootstrapResponse, BootstrapServer, BootstrapService, ControlResponse,
-        ControlService, NetworkMode, SecretKey,
+        ControlService, InvitationPurpose, KantoTicket, NetworkMode, SecretKey,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    async fn read_to_end(mut reply: ApplicationReply, limit: usize) -> anyhow::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = reply.next_chunk().await? {
+            anyhow::ensure!(
+                chunk.len() <= limit.saturating_sub(bytes.len()),
+                "Response exceeds its byte limit."
+            );
+            bytes.extend(chunk);
+        }
+        Ok(bytes)
+    }
 
     #[derive(Clone)]
     struct Service {
@@ -350,18 +417,27 @@ mod tests {
         bodies: Arc<tokio::sync::Barrier>,
     }
     impl BootstrapService for Service {
+        async fn check_invitation(&self, _: &[u8; 16], _: &[u8; 32]) -> bool {
+            true
+        }
+
         async fn handle(&self, _: EndpointId, _: BootstrapRequest) -> BootstrapResponse {
-            BootstrapResponse::Server {
+            BootstrapResponse::Invitation {
                 server_name: "Fixture".into(),
                 endpoint_id: self.server.to_string(),
-                protocol_version: PROTOCOL_VERSION,
+                purpose: InvitationPurpose::PairDevice,
+                expires_at: i64::MAX,
                 owner_configured: true,
             }
         }
     }
     impl ControlService for Service {
+        async fn is_active_endpoint(&self, peer: EndpointId) -> bool {
+            peer == self.peer
+        }
+
         async fn authenticate(&self, peer: EndpointId, auth: ControlRequest) -> ControlResponse {
-            if self.authorized(peer, &auth).await {
+            if self.authorized(peer, &auth).await.is_ok() {
                 ControlResponse::Authenticated {
                     server_name: "Fixture".into(),
                     endpoint_id: self.server.to_string(),
@@ -374,11 +450,16 @@ mod tests {
         }
     }
     impl ApplicationService for Service {
-        async fn authorized(&self, peer: EndpointId, auth: &ControlRequest) -> bool {
-            peer == self.peer
+        async fn authorized(&self, peer: EndpointId, auth: &ControlRequest) -> Result<(), u16> {
+            if peer == self.peer
                 && auth.protocol_version == PROTOCOL_VERSION
                 && auth.device_id == "fixture-device"
                 && auth.device_secret == [42; 32]
+            {
+                Ok(())
+            } else {
+                Err(401)
+            }
         }
         async fn handle(&self, _: EndpointId, request: ApplicationRequest) -> ApplicationResponse {
             self.dispatches.fetch_add(1, Ordering::SeqCst);
@@ -389,7 +470,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_secs(31)).await;
                         Box::pin(futures_util::stream::once(async { Ok(request.body) }))
                     }
-                    "/api/app/tasks" => Box::pin(futures_util::stream::pending()),
+                    "/api/app/tasks" | "/api/events" => Box::pin(futures_util::stream::pending()),
                     "/api/app/configuration/load" => {
                         let bodies = self.bodies.clone();
                         Box::pin(futures_util::stream::once(async move {
@@ -405,11 +486,12 @@ mod tests {
             ApplicationResponse {
                 head: ResponseHead {
                     status: 200,
-                    content_type: if request.path == "/api/app/tasks" {
-                        "text/event-stream".into()
-                    } else {
-                        "application/json".into()
-                    },
+                    content_type: match request.path.as_str() {
+                        "/api/app/tasks" => "text/event-stream",
+                        "/api/events" => "application/stream+json",
+                        _ => "application/json",
+                    }
+                    .into(),
                 },
                 body,
             }
@@ -477,13 +559,14 @@ mod tests {
             .unwrap();
             // Every sibling has its response head, while its body remains gated.
             drop(abandoned);
+            let ticket = KantoTicket::generate(server.endpoint_addr(), i64::MAX);
             let (control, bootstrap) = tokio::join!(
                 client.authenticate_endpoint(
                     server.endpoint_addr(),
                     "fixture-device".into(),
                     [42; 32]
                 ),
-                client.request_endpoint(server.endpoint_addr(), BootstrapRequest::Describe),
+                client.inspect(&ticket),
             );
             assert!(matches!(
                 control.unwrap(),
@@ -491,11 +574,14 @@ mod tests {
             ));
             assert!(matches!(
                 bootstrap.unwrap(),
-                BootstrapResponse::Server { .. }
+                BootstrapResponse::Invitation { .. }
             ));
             service.bodies.wait().await;
             for reply in replies {
-                assert_eq!(reply.read_to_end(MAX_REQUEST_BYTES).await.unwrap(), payload);
+                assert_eq!(
+                    read_to_end(reply, MAX_REQUEST_BYTES).await.unwrap(),
+                    payload
+                );
             }
             let reply = client
                 .call(
@@ -505,7 +591,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(reply.read_to_end(32).await.unwrap(), b"{}");
+            assert_eq!(read_to_end(reply, 32).await.unwrap(), b"{}");
             assert_eq!(service.dispatches.load(Ordering::SeqCst), 8);
         })
         .await
@@ -516,30 +602,35 @@ mod tests {
 
     #[tokio::test]
     async fn full_subscription_pool_leaves_control_requests_available() {
+        for (path, media_type) in [
+            ("/api/app/tasks", "text/event-stream"),
+            ("/api/events", "application/stream+json"),
+        ] {
+            assert_full_subscription_pool_leaves_control_requests_available(path, media_type).await;
+        }
+    }
+
+    async fn assert_full_subscription_pool_leaves_control_requests_available(
+        path: &str,
+        media_type: &str,
+    ) {
         let (server, client, _) = fixture().await;
         let mut subscriptions = Vec::new();
         for _ in 0..16 {
             let reply = client
-                .call(
-                    server.endpoint_addr(),
-                    request("/api/app/tasks", vec![]),
-                    IO_TIMEOUT,
-                )
+                .call(server.endpoint_addr(), request(path, vec![]), IO_TIMEOUT)
                 .await
                 .unwrap();
-            assert_eq!(reply.head.status, 200);
+            assert_eq!(reply.head.status, 200, "{path}");
+            assert_eq!(reply.head.content_type, media_type);
             subscriptions.push(reply);
         }
         let excess = client
-            .call(
-                server.endpoint_addr(),
-                request("/api/app/tasks", vec![]),
-                IO_TIMEOUT,
-            )
+            .call(server.endpoint_addr(), request(path, vec![]), IO_TIMEOUT)
             .await
             .unwrap();
-        assert_eq!(excess.head.status, 429);
-        excess.read_to_end(128).await.unwrap();
+        assert_eq!(excess.head.status, 429, "{path}");
+        read_to_end(excess, 128).await.unwrap();
         let control = client
             .call(
                 server.endpoint_addr(),
@@ -548,7 +639,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(control.read_to_end(32).await.unwrap(), b"stop");
+        assert_eq!(read_to_end(control, 32).await.unwrap(), b"stop", "{path}");
         drop(subscriptions);
         client.close().await;
         server.shutdown().await.unwrap();
@@ -569,10 +660,17 @@ mod tests {
                 payload
             );
             let reply = client
-                .call(server.endpoint_addr(), request, IO_TIMEOUT)
+                .call_prepared(
+                    server.endpoint_addr(),
+                    request.prepare().unwrap(),
+                    IO_TIMEOUT,
+                )
                 .await
                 .unwrap();
-            assert_eq!(reply.read_to_end(MAX_BODY_BYTES).await.unwrap(), payload);
+            assert_eq!(
+                read_to_end(reply, MAX_APPLICATION_BODY).await.unwrap(),
+                payload
+            );
         }
         assert_eq!(service.dispatches.load(Ordering::SeqCst), 2);
         client.close().await;
@@ -590,7 +688,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(reply.read_to_end(32).await.unwrap(), b"result");
+        assert_eq!(read_to_end(reply, 32).await.unwrap(), b"result");
         assert_eq!(service.dispatches.load(Ordering::SeqCst), 1);
         client.close().await;
         server.shutdown().await.unwrap();
@@ -611,17 +709,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.head.status, 200);
-        assert_eq!(reply.read_to_end(MAX_BODY_BYTES).await.unwrap(), body);
+        assert_eq!(
+            read_to_end(reply, MAX_APPLICATION_BODY).await.unwrap(),
+            body
+        );
         let oversized = request(
             "/api/app/data/import_preview",
-            vec![b'x'; MAX_BODY_BYTES + 1],
+            vec![b'x'; MAX_APPLICATION_BODY + 1],
         );
         let error = client
             .call(server.endpoint_addr(), oversized, IO_TIMEOUT)
             .await
             .err()
             .unwrap();
-        assert!(error.is::<RequestTooLarge>());
+        assert_eq!(
+            error.downcast_ref::<RequestError>(),
+            Some(&RequestError::TooLarge)
+        );
         assert_eq!(service.dispatches.load(Ordering::SeqCst), 1);
         client.close().await;
         server.shutdown().await.unwrap();
@@ -636,8 +740,8 @@ mod tests {
             .call(server.endpoint_addr(), denied, IO_TIMEOUT)
             .await
             .unwrap();
-        assert_eq!(reply.head.status, 403);
-        reply.read_to_end(128).await.unwrap();
+        assert_eq!(reply.head.status, 401);
+        read_to_end(reply, 128).await.unwrap();
         assert_eq!(service.dispatches.load(Ordering::SeqCst), 0);
         client.close().await;
         server.shutdown().await.unwrap();

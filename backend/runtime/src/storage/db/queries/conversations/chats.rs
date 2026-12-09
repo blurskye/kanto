@@ -4,7 +4,21 @@
 
 use crate::storage::db::{with_transaction, Database, Transaction};
 use kanto_contracts::conversations::sessions::StoredChatSummary;
-use kanto_contracts::runs::RunLifecycleState;
+
+/// Tests the captured project binding, including an originally unbound chat.
+pub(crate) async fn chat_project_matches_in(
+    tx: &mut Transaction<'_>,
+    chat: i64,
+    project: Option<i64>,
+) -> anyhow::Result<bool> {
+    Ok(
+        sqlx::query_scalar("select exists(select 1 from chats where id=$1 and project_id is $2)")
+            .bind(chat)
+            .bind(project)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await?,
+    )
+}
 
 pub(crate) fn chat_title(prompt: &str) -> String {
     let line = prompt.trim().lines().next().unwrap_or_default();
@@ -54,68 +68,25 @@ pub async fn create_chat_in_project(
     title: &str,
     project: Option<i64>,
 ) -> anyhow::Result<i64> {
-    let query = "insert into chats(title,project_id) values($1,$2) returning id";
     let mut tx = database.write_transaction().await?;
-    let chat_id = sqlx::query_scalar(query)
-        .bind(chat_title(title))
-        .bind(project)
-        .fetch_one(&mut **tx.transaction_mut())
-        .await?;
+    let chat_id = insert_chat_in(&mut tx, title, project).await?;
     super::sidebar::publish_chat_change(&mut tx, chat_id).await?;
     tx.commit().await?;
     Ok(chat_id)
 }
 
-/// Whether the chat still has the title it was created with and just one user message.
-pub async fn is_new_chat(
-    database: &Database,
-    chat_id: i64,
-    created_title: &str,
-) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar(
-        "select exists(select 1 from chats where id=$1 and title=$2) and (select count(*) from messages where chat_id=$1 and role='user')=1",
-    )
-    .bind(chat_id)
-    .bind(created_title)
-    .fetch_one(database.pool())
-    .await?)
-}
-
-/// Give a chat its generated title, but only while it still has the title it
-/// was created with and its run is not cancelled. The run's status is read in
-/// the same statement as the write, so a cancellation committed first wins.
-pub async fn name_new_chat(
-    database: &Database,
-    chat_id: i64,
-    run_id: &str,
-    created_title: &str,
+pub(crate) async fn insert_chat_in(
+    tx: &mut Transaction<'_>,
     title: &str,
-) -> anyhow::Result<bool> {
-    if title.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut tx = database.write_transaction().await?;
-    // The title is an admitted auxiliary effect. Its publication cannot use an
-    // earlier project/agent grant after waiting for the writer.
-    crate::storage::db::queries::runs::original_authority::require_current_run_in(&mut tx, run_id)
-        .await?;
-    let changed = sqlx::query(
-        "update chats set title=$3,updated_at=current_timestamp where id=$1 and title=$2 \
-         and not exists (select 1 from agent_runs where id=$4 \
-         and lifecycle_status in ($5,$6,$7))",
+    project: Option<i64>,
+) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("insert into chats(title,project_id) values($1,$2) returning id")
+            .bind(chat_title(title))
+            .bind(project)
+            .fetch_one(&mut **tx.transaction_mut())
+            .await?,
     )
-    .bind(chat_id)
-    .bind(created_title)
-    .bind(chat_title(title))
-    .bind(run_id)
-    .bind(RunLifecycleState::Cancelling.as_str())
-    .bind(RunLifecycleState::Cancelled.as_str())
-    .bind(RunLifecycleState::Interrupted.as_str())
-    .execute(&mut **tx.transaction_mut())
-    .await?
-    .rows_affected();
-    tx.commit().await?;
-    Ok(changed == 1)
 }
 
 /// Chat-side statement of the project selection transaction: bind only when the
@@ -153,18 +124,25 @@ pub async fn set_chat_project(
             .bind(chat_id)
             .fetch_optional(&mut **tx.transaction_mut())
             .await?;
-    if current.is_some_and(|current| current != project_id) {
+    let moving = current.is_some_and(|current| current != project_id);
+    if moving {
         anyhow::ensure!(
             !crate::storage::db::queries::attachments::chat_has_attachments_in(tx, chat_id).await?,
             "A chat with attachments cannot move to another project. Start a new chat in that project."
         );
+        // The saved path is relative to the old project, not the destination.
+        crate::storage::db::queries::runs::chat_admission::save_worktree(tx, chat_id, None).await?;
     }
-    with_transaction!(tx, |conn| Ok(sqlx::query(UPDATE_CHAT_PROJECT_SQL)
+    let changed = sqlx::query(UPDATE_CHAT_PROJECT_SQL)
         .bind(project_id)
         .bind(chat_id)
-        .execute(&mut **conn)
+        .execute(&mut **tx.transaction_mut())
         .await?
-        .rows_affected()))
+        .rows_affected();
+    if changed != 0 && moving {
+        super::runtime_selections::clear_worktree(tx, chat_id).await?;
+    }
+    Ok(changed)
 }
 
 // Fork statements executed by the conversations owner inside one transaction.
@@ -172,13 +150,17 @@ pub async fn set_chat_project(
 pub async fn fork_source(
     tx: &mut Transaction<'_>,
     chat_id: i64,
+    principal: &str,
 ) -> anyhow::Result<Option<(String, Option<i64>)>> {
-    with_transaction!(tx, |conn| Ok(sqlx::query_as(
-        "select title,project_id from chats where id=$1"
+    with_transaction!(tx, |conn| {
+        Ok(sqlx::query_as(
+        "select c.title,c.project_id from chats c where c.id=$1 and not exists(select 1 from project_owners p where p.project_id=c.project_id and p.principal_id<>$2) and not exists(select 1 from chat_bots cb where cb.chat_id=c.id and not exists(select 1 from bots b where b.id=cb.bot_id and b.principal_id=$2))"
     )
     .bind(chat_id)
+    .bind(principal)
     .fetch_optional(&mut **conn)
-    .await?,))
+    .await?,)
+    })
 }
 
 const FORK_INSERT_SQLITE_SQL: &str = "insert into chats(title,project_id) values($1,$2)";
@@ -217,7 +199,7 @@ pub async fn copy_fork_bots(
 
 // A fork is an explicit portable-history transfer. Rebuild from canonical rows,
 // not a source-chat native checkpoint, and never relabel protected replay.
-const FORK_MESSAGES_SQL: &str = "insert into messages(chat_id,role,content,tool_name,tool_title,tool_target,tool_success,created_at,provider_payload_json,tool_presentation_json,attachments_json,bot_id,steered) select $1,role,content,tool_name,tool_title,tool_target,tool_success,created_at,case when role='runtime_compaction' then null when json_valid(provider_payload_json) and json_type(provider_payload_json,'$.role') is not null then json_remove(provider_payload_json,'$.native') else provider_payload_json end,tool_presentation_json,attachments_json,bot_id,steered from messages where chat_id=$2 and id<=$3 order by id";
+const FORK_MESSAGES_SQL: &str = "insert into messages(chat_id,role,content,tool_name,tool_title,tool_target,tool_success,created_at,provider_payload_json,tool_presentation_json,attachments_json,bot_id,steered,reminder_prompt_names) select $1,role,content,tool_name,tool_title,tool_target,tool_success,created_at,case when role='runtime_compaction' then null when json_valid(provider_payload_json) and json_type(provider_payload_json,'$.role') is not null then json_remove(provider_payload_json,'$.native') else provider_payload_json end,tool_presentation_json,attachments_json,bot_id,steered,reminder_prompt_names from messages where chat_id=$2 and id<=$3 and not exists(select 1 from unsent_messages u where u.message_id=messages.id) order by id";
 const FORK_SELECTIONS_SQL: &str = "insert into chat_runtime_selections(chat_id,agent_id,provider_id,model_id,thinking_variant,updated_at,access_scope,model_selection_json,worktree_path) select $1,agent_id,provider_id,model_id,thinking_variant,updated_at,access_scope,model_selection_json,worktree_path from chat_runtime_selections where chat_id=$2";
 const FORK_GOALS_SQL: &str =
     "insert into chat_goals(chat_id,value,revision) select $1,value,1 from chat_goals where chat_id=$2";
@@ -253,26 +235,31 @@ pub async fn message_in_chat(
     .await?))
 }
 
-/// Read the two message positions together so a concurrent mark cannot appear
-/// ahead of the newest message in the same read.
+pub(crate) type MessagePositions = std::collections::HashMap<i64, (Option<i64>, Option<i64>, u32)>;
+
+/// Read positions and unread answers together so they reflect the same snapshot.
 pub(crate) async fn message_positions(
     database: &Database,
     owner: Option<&str>,
     chat_ids: &[i64],
-) -> anyhow::Result<std::collections::HashMap<i64, (Option<i64>, Option<i64>)>> {
-    let rows: Vec<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+) -> anyhow::Result<MessagePositions> {
+    let rows: Vec<(i64, Option<i64>, Option<i64>, u32)> = sqlx::query_as(concat!(
         "select ids.value, s.seen_through,
-            (select max(m.id) from messages m where m.chat_id=ids.value)
-         from json_each($1) ids
-         left join chat_seen s on s.chat_id=ids.value and s.owner_id=$2",
-    )
+                (select max(id) from messages where chat_id=ids.value and ",
+        super::transcript::readable_message!(),
+        "), (select count(*) from messages where chat_id=ids.value
+               and role='assistant' and id>coalesce(s.seen_through,0) and ",
+        super::transcript::not_hidden_retry!(),
+        ") from json_each($1) ids
+             left join chat_seen s on s.chat_id=ids.value and s.owner_id=$2"
+    ))
     .bind(serde_json::to_string(chat_ids)?)
     .bind(owner)
     .fetch_all(database.pool())
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(chat, seen, last)| (chat, (seen, last)))
+        .map(|(chat, seen, last, unread)| (chat, (seen, last, unread)))
         .collect())
 }
 
@@ -283,14 +270,28 @@ pub(crate) async fn mark_seen_in(
     chat_id: i64,
     through: i64,
 ) -> anyhow::Result<bool> {
-    if !super::sidebar::chat_viewers(tx, chat_id)
+    if !super::sidebar::chat_viewers(tx, &[chat_id])
         .await?
         .iter()
         .any(|id| id == owner)
-        || !message_in_chat(tx, chat_id, through).await?
     {
         return Ok(false);
     }
+    // An internal caller can pass a private row as its cutoff. Mark only the
+    // readable prefix, and still require the cutoff itself to belong to this chat.
+    let readable: Option<i64> = sqlx::query_scalar(concat!(
+        "select max(id) from messages where chat_id=$1 and id<=$2
+         and exists(select 1 from messages cutoff where cutoff.chat_id=$1 and cutoff.id=$2)
+         and ",
+        super::transcript::readable_message!()
+    ))
+    .bind(chat_id)
+    .bind(through)
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
+    let Some(through) = readable else {
+        return Ok(false);
+    };
     let changed = sqlx::query(
         "insert into chat_seen(owner_id,chat_id,seen_through) values($1,$2,$3)
          on conflict(owner_id,chat_id) do update set seen_through=excluded.seen_through
@@ -352,32 +353,34 @@ pub async fn copy_fork_messages(
                 .bind(through_message_id)
                 .fetch_all(&mut **conn)
                 .await?;
-        let copied: Vec<(i64, String, Option<String>)> = sqlx::query_as(
-            "select id,role,tool_presentation_json from messages where chat_id=$1 order by id",
-        )
-        .bind(fork_id)
-        .fetch_all(&mut **conn)
-        .await?;
+        let copied: Vec<i64> =
+            sqlx::query_scalar("select id from messages where chat_id=$1 order by id")
+                .bind(fork_id)
+                .fetch_all(&mut **conn)
+                .await?;
         anyhow::ensure!(
             source.len() == copied.len(),
             "Fork history copy is incomplete."
         );
         let ids: std::collections::BTreeMap<_, _> =
-            source.into_iter().zip(copied.iter().map(|r| r.0)).collect();
-        let last_message_id = copied.last().map(|row| row.0);
-        for (id, role, raw) in copied {
-            if role != "runtime_injection" {
-                continue;
-            }
-            let Some(raw) = raw else {
-                continue;
-            };
+            source.into_iter().zip(copied.iter().copied()).collect();
+        let last_message_id = copied.last().copied();
+        let captures: Vec<(i64, String)> = sqlx::query_as(
+            "select id,tool_presentation_json from messages where chat_id=$1 and role='runtime_injection' and tool_presentation_json is not null",
+        )
+        .bind(fork_id)
+        .fetch_all(&mut **conn)
+        .await?;
+        for (id, raw) in captures {
             let Ok(mut position) =
                 serde_json::from_str::<kanto_contracts::inspection::CapturePosition>(&raw)
             else {
                 continue;
             };
-            position.after_message = position.after_message.and_then(|id| ids.get(&id).copied());
+            position.after_message = position.after_message.and_then(|id| match id {
+                0 => Some(0),
+                id => ids.get(&id).copied(),
+            });
             position.compaction_id = position.compaction_id.and_then(|id| ids.get(&id).copied());
             sqlx::query("update messages set tool_presentation_json=$1 where id=$2 and chat_id=$3")
                 .bind(serde_json::to_string(&position)?)
@@ -429,6 +432,11 @@ pub fn fork_summary(
     last_message_id: Option<i64>,
 ) -> StoredChatSummary {
     StoredChatSummary {
+        started_by: None,
+        running_since: None,
+        queued: false,
+        unread: 0,
+        order: None,
         id: fork_id,
         seen_through: None,
         last_message_id,

@@ -646,8 +646,7 @@ async fn synchronize(
                         match result {
                             Ok(draft) => {
                                 if let Err(error) = s.acknowledge(&write, draft) {
-                                    s.error = Some(error);
-                                    s.stopped = true;
+                                    s.failed(&write, error);
                                 }
                             }
                             Err(error) => s.failed(&write, error),
@@ -768,6 +767,45 @@ fn record_error(mut bank: Signal<Bank>, token: &Token, error: ClientError) {
             s.error = Some(error);
         }
     });
+}
+
+/// Wait for the active New chat to receive and apply its initial shared draft.
+pub(crate) async fn reconcile_new_chat(app: Signal<AppState>, source: &run_view::Source) -> bool {
+    if cfg!(feature = "server") {
+        return true;
+    }
+    let Some(controller) = try_consume_context::<Controller>() else {
+        return false;
+    };
+    let bank = controller.bank;
+    let Some(owner) = super::active_owner(&app.peek()) else {
+        return false;
+    };
+    let authority = app.peek().chat_sessions.authority.clone();
+    for _ in 0..150 {
+        if !source.current() || super::active_owner(&app.peek()) != Some(owner) {
+            return false;
+        }
+        {
+            let bank = bank.peek();
+            if bank.session.as_ref() == Some(&authority) {
+                if let Some(draft) = bank.slots.iter().find(|s| {
+                    s.token.owner == owner
+                        && s.token.key.chat == 0
+                        && Some(&s.token.binding) == source.identity()
+                }) {
+                    if draft.ready && !draft.dirty && draft.hydration.is_none() {
+                        return true;
+                    }
+                    if draft.stopped {
+                        return false;
+                    }
+                }
+            }
+        }
+        futures_timer::Delay::new(TICK).await;
+    }
+    false
 }
 
 pub(crate) fn capture_send(app: Signal<AppState>) -> Result<SendDraft, ClientError> {
@@ -927,27 +965,32 @@ pub(crate) fn accepted_send(
 /// Explicit rejection before run admission may release this draft. An unknown
 /// run response must retain the ticket and never use this as permission to retry.
 pub(crate) fn rejected_send(app: Signal<AppState>, ticket: &SendDraft) {
-    if !current(app, ticket.bank, &ticket.input.token) {
-        return;
-    }
     let mut bank = ticket.bank;
+    // Preparation may have rebound this submission to the same editor after
+    // sign-in. Find that slot without consulting the selected chat.
+    let token = bank
+        .peek()
+        .slots
+        .iter()
+        .find(|slot| {
+            slot.token.owner == ticket.input.token.owner && slot.token.key == ticket.input.token.key
+        })
+        .map(|slot| slot.token.clone());
+    let Some(token) = token.filter(|token| current(app, bank, token)) else {
+        return;
+    };
     bank.with_mut(|b| {
-        if let Some(s) = b.slot_mut(&ticket.input.token) {
-            if s.submission.as_ref().is_some_and(|pending| {
+        if let Some(slot) = b.slot_mut(&token) {
+            if slot.submission.as_ref().is_some_and(|pending| {
                 pending.edit == ticket.input.edit && pending.text == ticket.input.text
             }) {
-                s.submission = None;
+                slot.submission = None;
             }
         }
     });
 }
 
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 #[cfg(test)]
 mod tests;

@@ -2,8 +2,8 @@
 //! copied into context buffers that are scheduled on the context clock. No authored
 //! JavaScript or eval.
 use super::{
-    next_chunk, pcm16_turn_from_f32, AudioLease, MediaOwner, PcmJitterQueue, FRAME_BYTES,
-    STREAM_CHANNELS, STREAM_RATE,
+    next_chunk, pcm16_turn_from_f32, queue_epoch, AudioLease, MediaOwner, PcmJitterQueue,
+    FRAME_BYTES, STREAM_CHANNELS, STREAM_RATE,
 };
 use futures_channel::oneshot;
 use kanto_client::connection::ClientError;
@@ -44,6 +44,18 @@ fn media_devices() -> Result<web_sys::MediaDevices, ClientError> {
         .map_err(|_| ClientError::Incompatible)
 }
 
+fn audio_context_prototype() -> Option<JsValue> {
+    let constructor = js_sys::Reflect::get(&js_sys::global(), &"AudioContext".into()).ok()?;
+    if !constructor.is_function() {
+        return None;
+    }
+    js_sys::Reflect::get(&constructor, &"prototype".into()).ok()
+}
+
+pub(super) fn output_supported() -> bool {
+    audio_context_prototype().is_some()
+}
+
 pub(super) fn device_selection_supported(capture: bool) -> bool {
     if media_devices().is_err() {
         return false;
@@ -53,9 +65,7 @@ pub(super) fn device_selection_supported(capture: bool) -> bool {
     }
     // This method isn't in the stable web-sys bindings. Check the actual
     // AudioContext prototype without creating or resuming a context.
-    js_sys::Reflect::get(&js_sys::global(), &"AudioContext".into())
-        .and_then(|constructor| js_sys::Reflect::get(&constructor, &"prototype".into()))
-        .is_ok_and(|prototype| sink_setter(&prototype).is_ok())
+    audio_context_prototype().is_some_and(|prototype| sink_setter(&prototype).is_ok())
 }
 
 fn sink_setter(context: &JsValue) -> Result<js_sys::Function, ClientError> {
@@ -110,32 +120,47 @@ pub(super) async fn stream(
     let context = AudioContext::new().map_err(|_| ClientError::Incompatible)?;
     let (ready, started) = oneshot::channel();
     // The worker owns the context even if the route drops the awaiting caller.
-    wasm_bindgen_futures::spawn_local(async move {
-        if let Some(device) = device.filter(|id| id != "default") {
-            let result = select_output(&context, &device).await;
-            if result.is_err() || !lease.active() {
-                if let Ok(closed) = context.close() {
-                    let _ = JsFuture::from(closed).await;
-                }
-                let _ = ready.send(result.and(Err(ClientError::StaleContext)));
-                return;
-            }
-        }
-        run(lease, context, queue, ready).await;
-    });
+    wasm_bindgen_futures::spawn_local(run(lease, context, device, queue, ready));
     started.await.unwrap_or(Err(ClientError::Incompatible))
 }
 
-async fn select_output(context: &AudioContext, device: &str) -> Result<(), ClientError> {
+async fn select_output(
+    context: &AudioContext,
+    device: &str,
+    lease: &AudioLease,
+    deadline: f64,
+) -> Result<(), ClientError> {
     let promise = sink_setter(context.as_ref())?
         .call1(context.as_ref(), &device.into())
-        .map_err(|_| ClientError::Forbidden)?;
-    let promise = promise
+        .map_err(|_| ClientError::Forbidden)?
         .dyn_into::<js_sys::Promise>()
         .map_err(|_| ClientError::Incompatible)?;
-    JsFuture::from(promise)
-        .await
-        .map_err(|_| ClientError::Forbidden)?;
+    let (settled, mut outcome) = oneshot::channel();
+    // A late promise owns neither the context nor the lease.
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = settled.send(JsFuture::from(promise).await.is_ok());
+    });
+    loop {
+        check_startup(lease, deadline)?;
+        match outcome.try_recv().unwrap_or(Some(false)) {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(ClientError::Forbidden),
+            None => futures_timer::Delay::new(POLL).await,
+        }
+    }
+}
+
+fn startup_deadline() -> f64 {
+    crate::platform::frame::now() + READY_TIMEOUT.as_secs_f64() * 1000.0
+}
+
+fn check_startup(lease: &AudioLease, deadline: f64) -> Result<(), ClientError> {
+    if !lease.active() {
+        return Err(ClientError::StaleContext);
+    }
+    if crate::platform::frame::now() >= deadline {
+        return Err(ClientError::Forbidden);
+    }
     Ok(())
 }
 
@@ -162,14 +187,11 @@ async fn wait_until_running(
     context: &AudioContext,
     resumed: &mut oneshot::Receiver<bool>,
     lease: &AudioLease,
+    deadline: f64,
 ) -> Result<(), ClientError> {
     let mut accepted = None;
-    let mut waited = Duration::ZERO;
     loop {
-        if !lease.active() {
-            // The caller stopped or replaced this output while it was starting.
-            return Err(ClientError::StaleContext);
-        }
+        check_startup(lease, deadline)?;
         if accepted.is_none() {
             // A sender that vanished without an answer counts as a refusal.
             accepted = resumed.try_recv().unwrap_or(Some(false));
@@ -180,11 +202,7 @@ async fn wait_until_running(
         if context.state() == AudioContextState::Running {
             return Ok(());
         }
-        if waited >= READY_TIMEOUT {
-            return Err(ClientError::Forbidden);
-        }
         futures_timer::Delay::new(POLL).await;
-        waited += POLL;
     }
 }
 
@@ -193,11 +211,20 @@ async fn wait_until_running(
 async fn run(
     lease: AudioLease,
     context: AudioContext,
+    device: Option<String>,
     queue: Arc<Mutex<PcmJitterQueue>>,
     ready: oneshot::Sender<Result<(), ClientError>>,
 ) {
-    let mut resumed = resume_context(&context);
-    let outcome = wait_until_running(&context, &mut resumed, &lease).await;
+    let deadline = startup_deadline();
+    let outcome = async {
+        check_startup(&lease, deadline)?;
+        if let Some(device) = device.filter(|id| id != "default") {
+            select_output(&context, &device, &lease, deadline).await?;
+        }
+        let mut resumed = resume_context(&context);
+        wait_until_running(&context, &mut resumed, &lease, deadline).await
+    }
+    .await;
     let running = outcome.is_ok();
     // A caller that already stopped waiting drops this answer; the output stays owned here.
     let _ = ready.send(outcome);
@@ -273,10 +300,6 @@ impl Schedule {
             let _ = source.stop();
         }
     }
-}
-
-fn queue_epoch(queue: &Mutex<PcmJitterQueue>) -> Option<u64> {
-    Some(queue.lock().ok()?.epoch)
 }
 
 /// Copies one chunk of interleaved s16le stereo into a context buffer that starts at `when`.
@@ -369,7 +392,8 @@ pub(super) async fn capture_turn(
         .map_err(|_| ClientError::Incompatible)?;
     let mut resumed = resume_context(&context);
     let lease = device.lease.as_ref().unwrap();
-    let outcome = match wait_until_running(&context, &mut resumed, lease).await {
+    let deadline = startup_deadline();
+    let outcome = match wait_until_running(&context, &mut resumed, lease, deadline).await {
         Ok(()) => listen(lease, &release, budget, &samples).await,
         Err(error) => Err(error),
     };

@@ -1,22 +1,22 @@
 import '../rust/api.dart' as api;
 
 /// Finished work between user messages (or a stopped run and its continuation).
-/// Answers and questions are not work steps and stay in the transcript.
+/// Answers, plans and questions are not work steps and stay in the transcript.
 class TurnActivity {
-  const TurnActivity(this.anchor, this.members, this.steps, this.elapsedMs);
+  const TurnActivity(this.anchor, this.members, this.steps, this.toolMs);
 
   final String anchor;
   final List<String> members;
   final int steps;
-  final int elapsedMs;
+  final int toolMs;
 
   String get id => 'activity:$anchor';
 
   String get label {
     final count = '$steps ${steps == 1 ? 'step' : 'steps'}';
-    return elapsedMs == 0
+    return toolMs == 0
         ? 'Worked · $count'
-        : 'Worked for ${activityDuration((elapsedMs + 500) ~/ 1000)} · $count';
+        : 'Worked for ${activityDuration((toolMs + 500) ~/ 1000)} · $count';
   }
 }
 
@@ -60,6 +60,10 @@ List<TurnActivity> finishedActivities(
       case api.ChatRow_Assistant(finalAnswer: true):
         finish();
         sawTurnStart = true;
+      // A proposed plan is the turn's answer: its card stays in the
+      // transcript and never folds into the work above it.
+      case api.ChatRow_Tool(plan: _?):
+        break;
       case api.ChatRow_Thinking(:final text):
         work.add(id);
         if (text.trim().isNotEmpty) steps++;

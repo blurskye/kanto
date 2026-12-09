@@ -6,7 +6,6 @@ import 'package:kanto/src/settings/phone_settings_detail.dart'
     show PhoneSettingsDetail;
 import 'package:kanto/src/settings/phone_settings_shell.dart';
 import 'package:kanto/src/settings/settings_screen.dart';
-import 'package:kanto/src/settings/settings_widgets.dart';
 import 'package:kanto/src/theme.dart';
 
 import 'support/fake_bridge.dart';
@@ -118,11 +117,15 @@ void main() {
     );
     await tester.pumpAndSettle();
     final search = find.byType(TextField);
-    expect(tester.getTopLeft(search), const Offset(62, 6));
-    expect(tester.getSize(search), const Size(317, 44));
-    final general = find.widgetWithText(SettingsRow, 'General');
-    expect(tester.getSize(general).height, 44);
-    expect(tester.getTopLeft(find.text('You')).dx, 21);
+    expect(tester.getTopLeft(search), const Offset(16, 69));
+    expect(tester.getSize(search), const Size(358, 44));
+    final general = find.byKey(const ValueKey('settings-destination-app'));
+    expect(tester.getSize(general).height, 48);
+    expect(tester.getTopLeft(find.text('App')).dx, 16);
+    expect(
+      tester.getCenter(find.text('Settings')).dx,
+      moreOrLessEquals(195, epsilon: 1),
+    );
     expect(tester.takeException(), isNull);
   });
 
@@ -149,16 +152,20 @@ void main() {
       );
       await tester.enterText(find.byType(TextField), 'Appearance');
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(SettingsRow, 'Appearance'));
+      await tester.tap(
+        find.byKey(const ValueKey('settings-destination-appearance')),
+      );
       await tester.pump();
-      if (!reduced) {
+      if (reduced) {
+        expect(tester.getTopLeft(find.text('Color scheme')).dx, 16);
+      } else {
         await tester.pump(const Duration(milliseconds: 75));
         final x = tester.getTopLeft(find.text('Color scheme')).dx;
-        expect(x, greaterThan(20));
+        expect(x, greaterThan(16));
         expect(x, lessThan(390));
       }
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.text('Color scheme')).dx, 20);
+      expect(tester.getTopLeft(find.text('Color scheme')).dx, 16);
       await tester.tap(find.byTooltip('Back to settings'));
       await tester.pumpAndSettle();
       expect(find.text('Appearance'), findsWidgets);

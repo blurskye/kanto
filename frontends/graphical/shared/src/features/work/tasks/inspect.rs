@@ -74,7 +74,10 @@ pub(super) fn Inspect(
                     let draft=drafts.peek().get(&key).cloned().unwrap_or_default();
                     let id=task.handle.task_id;let chat=task.handle.chat_id as usize;
                     let field_key=key.clone();let send_key=key.clone();let clear_key=key.clone();let stop_key=key.clone();let navigate_key=key.clone();
-                    let active=matches!(task.execution_status,TaskExecutionStatus::Queued|TaskExecutionStatus::Running);
+                    let active = matches!(task.execution_status, TaskExecutionStatus::Queued | TaskExecutionStatus::Running);
+                    let can_steer = active && task.can_steer;
+                    let stop_source = crate::features::run_view::capture(app);
+                    let steer_source = stop_source.clone();
                     rsx! {
                         article {class:"mt-3 border-t border-kanto-border pt-3 text-xs",aria_label:"Task details",
                             h3 {class:"font-semibold","Task #{id} · attempt {task.execution_status:?}"}
@@ -91,10 +94,27 @@ pub(super) fn Inspect(
                                     on_load_chat.call(chat);
                                 },"Open task conversation"}
                                 if active {Button {class:"min-h-9 px-2 text-kanto-danger",disabled:busy(),onclick:move |_|{
-                                    let source=crate::features::run_view::capture(app);let key=stop_key.clone();busy.set(true);
+                                    if *busy.peek() || !*open.peek() || *selected.peek() != Some(id) || !stop_source.runtime_current() { return; }
+                                    let source = stop_source.clone();
+                                    let key = stop_key.clone();
+                                    busy.set(true);
                                     spawn(async move {
-                                        let result=match &source.connection.endpoint {Ok(e)=>e.cancel_task(id).await.map(|_|()),Err(e)=>Err(e.clone())};busy.set(false);
-                                        if source.runtime_current(){drafts.with_mut(|d|d.entry(key).or_default().notice=Some(match result{Ok(())=>"Stop requested. Check the task status.".into(),Err(e)=>format!("Stop not confirmed: {e}")}));refresh+=1;}
+                                        if !*open.peek() || *selected.peek() != Some(id) || !source.runtime_current() {
+                                            busy.set(false);
+                                            return;
+                                        }
+                                        let result = match &source.connection.endpoint {
+                                            Ok(endpoint) => endpoint.cancel_task(id).await.map(|_| ()),
+                                            Err(error) => Err(error.clone()),
+                                        };
+                                        busy.set(false);
+                                        if source.runtime_current() {
+                                            drafts.with_mut(|d|d.entry(key).or_default().notice = Some(match result {
+                                                Ok(()) => "Stop requested. Check the task status.".into(),
+                                                Err(e) => format!("Stop not confirmed: {e}"),
+                                            }));
+                                            refresh += 1;
+                                        }
                                     });
                                 },"Stop task subtree"}}
                             }
@@ -103,9 +123,13 @@ pub(super) fn Inspect(
 
                             }
                             if let Some(notice)=draft.notice {p {role:"status",class:"text-kanto-secondary","{notice}"}}
-                            if active {
+                            if can_steer {
                                 Textarea {class:"kanto-field mt-2 min-h-16 w-full",aria_label:"Task steering message",placeholder:"Message the task (applied on its next turn)",value:"{draft.text}",disabled:busy() || draft.operation.is_some(),oninput:move |e:FormEvent|drafts.with_mut(|d|d.entry(field_key.clone()).or_default().text=e.value())}
-                                Button {class:"min-h-9 px-2 underline",disabled:busy() || draft.text.trim().is_empty(),onclick:move |_|send(app,send_key.clone(),drafts,busy,refresh),if draft.operation.is_some(){"Check earlier steering"}else{"Send steering"}}
+                                Button {class:"min-h-9 px-2 underline",disabled:busy() || draft.text.trim().is_empty(),onclick:move |_| {
+                                    if *open.peek() && *selected.peek() == Some(id) {
+                                        send(steer_source.clone(), send_key.clone(), drafts, busy, refresh);
+                                    }
+                                },if draft.operation.is_some(){"Check earlier steering"}else{"Send steering"}}
                             }
                             if !draft.text.is_empty(){Button {class:"min-h-9 px-2",disabled:busy(),onclick:move |_|{drafts.with_mut(|d|{d.remove(&clear_key);});},"Discard draft"}}
                             details {summary {class:"cursor-pointer py-2","Steering messages"}
@@ -125,17 +149,24 @@ pub(super) fn Inspect(
     }
 }
 fn send(
-    app: Signal<AppState>,
+    source: crate::features::run_view::Source,
     key: Key,
     mut drafts: Signal<BTreeMap<Key, Draft>>,
     mut busy: Signal<bool>,
     mut refresh: Signal<u64>,
 ) {
     let value = drafts.peek().get(&key).cloned().unwrap_or_default();
-    if busy() || value.text.trim().is_empty() {
+    if *busy.peek() || value.text.trim().is_empty() || !source.runtime_current() {
         return;
     }
-    let source = crate::features::run_view::capture(app);
+    let retry = value.operation.is_some();
+    if !retry && value.text.len() > 8192 {
+        drafts.with_mut(|d| {
+            d.entry(key).or_default().notice =
+                Some("The message must be no more than 8192 bytes.".into());
+        });
+        return;
+    }
     busy.set(true);
     spawn(async move {
         let result = async {
@@ -165,10 +196,14 @@ fn send(
                     draft.operation = None;
                     draft.notice = Some(format!("Message #{} received.", receipt.sequence));
                 }
+                Err(e) if !retry && (draft.operation.is_none() || e.definitely_rejected()) => {
+                    draft.operation = None;
+                    draft.notice = Some(format!("Couldn't send the message: {e}"));
+                }
                 Err(e) => {
                     draft.notice = Some(format!(
-                        "Couldn't confirm the message: {e}. Check before sending another."
-                    ))
+                        "Couldn't confirm the message: {e} Check before sending another."
+                    ));
                 }
             }
         });
@@ -177,10 +212,5 @@ fn send(
         }
     });
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod tests;

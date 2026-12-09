@@ -110,21 +110,20 @@ async fn original_native_scope_runs_saved_required_file_check_then_denies_missin
         },
     };
     let saved = crate::hooks::save(
-        &fixture.database,
-        original.caller.principal(),
+        &original.caller,
         HookSaveRequest {
             id: "original-file-check".into(),
             expected_revision: 0,
             mutation_id: "original-check-save".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     assert!(!saved.enabled, "saving must not enable a hook");
     crate::hooks::enable(
-        &fixture.database,
-        original.caller.principal(),
+        &original.caller,
         HookEnableRequest {
             id: saved.id,
             expected_revision: saved.revision,
@@ -173,6 +172,7 @@ async fn original_native_scope_runs_saved_required_file_check_then_denies_missin
                     run,
                     0,
                     &write,
+                    &[],
                     crate::tools::web_fetch::public_only,
                 )
                 .await)
@@ -306,6 +306,7 @@ async fn revoked_original_session_after_physical_capacity_or_lease_wait_denies_e
                     "waiting-session",
                     0,
                     &write,
+                    &[],
                     crate::tools::web_fetch::public_only,
                 )
                 .await)

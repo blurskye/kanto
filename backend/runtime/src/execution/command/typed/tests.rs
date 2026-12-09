@@ -200,7 +200,7 @@ async fn secret_bound_output_is_discarded_even_when_encoded_and_still_bounded() 
 }
 #[test]
 fn supervisor_and_interpreter_control_environment_cannot_be_secret_slots() {
-    assert!(valid_effect_environment_slot("SERVICE_TOKEN"));
+    assert!(valid_command_environment_slot("SERVICE_TOKEN"));
     for name in [
         "PATH",
         "HOME",
@@ -219,17 +219,16 @@ fn supervisor_and_interpreter_control_environment_cannot_be_secret_slots() {
         "LC_ALL",
         "TMPDIR",
     ] {
-        assert!(!valid_effect_environment_slot(name), "{name}");
-        let mut command = Command::new("not-executed");
-        command.env_clear().env(name, "sensitive-token");
-        let error = validate_environment(&command).unwrap_err().to_string();
+        assert!(!valid_command_environment_slot(name), "{name}");
+        let environment = SecretEnvironment::for_tests(&[(name, "sensitive-token")]);
+        let error = validate_environment(&environment).unwrap_err().to_string();
         assert!(!error.contains("sensitive-token"));
     }
-    let mut command = Command::new("not-executed");
-    command.env_clear().env("SERVICE_TOKEN", "sensitive\0token");
-    assert!(validate_environment(&command).is_err());
-    command.env("SERVICE_TOKEN", "x".repeat(ENVIRONMENT_BYTES_LIMIT));
-    assert!(validate_environment(&command).is_err());
+    let environment = SecretEnvironment::for_tests(&[("SERVICE_TOKEN", "sensitive\0token")]);
+    assert!(validate_environment(&environment).is_err());
+    let value = "x".repeat(ENVIRONMENT_BYTES_LIMIT);
+    let environment = SecretEnvironment::for_tests(&[("SERVICE_TOKEN", &value)]);
+    assert!(validate_environment(&environment).is_err());
 }
 fn fixture(name: &str) -> (PathBuf, File) {
     let root = std::env::temp_dir().join(format!(
@@ -321,14 +320,31 @@ async fn forced_shutdown_cannot_release_begun_physical_cleanup_lease_or_capacity
     assert!(!report.clean());
     assert_eq!(report.unjoined, 1, "abort request is not observed cleanup");
     assert_eq!(lifecycle.outstanding(), 1);
-    assert!(File::open(&root).unwrap().try_lock().is_err());
+    let fresh = File::open(&root).unwrap();
+    assert!(
+        matches!(fresh.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "forced shutdown released the lease while physical cleanup was held"
+    );
     assert!(capacity.try_acquire().is_err());
     finish.send(()).unwrap();
     job.await.unwrap();
     assert_eq!(lifecycle.outstanding(), 0);
     assert!(capacity.try_acquire().is_ok());
-    let fresh = File::open(&root).unwrap();
-    fresh.try_lock().unwrap();
+    // On Linux, a subprocess forked by another test can briefly retain the
+    // same flock after the owner closes its fd, until exec handles CLOEXEC.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match fresh.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("could not check lease release: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the project lease stayed locked after physical cleanup joined");
     drop(fresh);
     std::fs::remove_dir(root).unwrap();
 }
@@ -350,7 +366,9 @@ async fn bounded_typed(
         Err(_) => {
             drop(caller);
             let report = owner.shutdown(Duration::from_secs(3)).await;
-            panic!("typed fixture exceeded its bound; not success; retain fixture and inspect actual scopes/cleanup: {report:?}");
+            panic!(
+                "typed fixture exceeded its bound; not success; retain fixture and inspect actual scopes/cleanup: {report:?}"
+            );
         }
     }
 }
@@ -649,7 +667,24 @@ fn shell_secret_values_reach_only_their_own_environment_slot() {
         "ghp_example_token_value",
     )]);
     let mut command = tokio::process::Command::new("/bin/true");
-    super::apply_environment(&mut command, &environment).unwrap();
+    let invocation = Invocation::Shell(
+        RunCommand {
+            command: "printf done".into(),
+            cwd: ".".into(),
+            timeout_seconds: None,
+            background: false,
+            notify: None,
+        },
+        None,
+        engine::host(),
+    );
+    let place = Place {
+        granted_roots: vec!["/tmp".into()],
+        cwd: "/tmp".into(),
+    };
+    invocation
+        .apply_local_arguments(&mut command, &place, Some(&environment))
+        .unwrap();
     let set = command.as_std().get_envs().any(|(name, value)| {
         name.to_str() == Some("GITHUB_TOKEN")
             && value.and_then(|value| value.to_str()) == Some("ghp_example_token_value")
@@ -701,12 +736,7 @@ fn shell_under(engine: std::sync::Arc<dyn Engine>, text: &str) -> Invocation {
 #[test]
 fn an_engine_that_cannot_receive_secrets_refuses_them_and_adds_no_arguments() {
     let engine = crate::execution::engine::for_engine(
-        &kanto_contracts::bots::EngineConfig::Remote {
-            host: "build.example".into(),
-            port: 22,
-            user: "kanto".into(),
-            key_secret: "build-key".into(),
-        },
+        &kanto_contracts::bots::EngineConfig::VirtualMachine {},
         Some("bot_1"),
         std::path::Path::new("/data"),
     )
@@ -718,7 +748,7 @@ fn an_engine_that_cannot_receive_secrets_refuses_them_and_adds_no_arguments() {
     let environment = SecretEnvironment::for_tests(&[("API_TOKEN", "hunter2-very-secret")]);
     let mut command = Command::new("not-executed");
     let error = shell_under(engine, "true")
-        .apply_arguments_with_secrets(&mut command, &place, &environment)
+        .apply_local_arguments(&mut command, &place, Some(&environment))
         .unwrap_err();
     assert_eq!(error.to_string(), SECRETS_REFUSED);
     assert_eq!(command.as_std().get_args().count(), 0);
@@ -758,7 +788,7 @@ async fn saved_secrets_reach_a_sandboxed_shell_through_the_real_launch_path() {
     // `env` stands in for the systemd-run supervisor: it execs the sandbox argv.
     let mut command = Command::new("/usr/bin/env");
     let _file = shell_under(engine, "printf %s \"$API_TOKEN\"")
-        .apply_arguments_with_secrets(&mut command, &place, &environment)
+        .apply_local_arguments(&mut command, &place, Some(&environment))
         .unwrap();
     let argv: Vec<String> = command
         .as_std()
@@ -766,6 +796,10 @@ async fn saved_secrets_reach_a_sandboxed_shell_through_the_real_launch_path() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     assert!(argv.iter().all(|arg| !arg.contains(value)));
+    assert!(command
+        .as_std()
+        .get_envs()
+        .all(|(name, _)| name != "API_TOKEN"));
     let output = command.output().await.unwrap();
     assert!(
         output.status.success(),

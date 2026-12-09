@@ -13,19 +13,16 @@ use crate::runs::context::AdmittedRunRequest;
 use crate::runs::execution::send_turn;
 use crate::storage::db::Database;
 use crate::tools::invocation;
-use base64::Engine as _;
 use futures_util::StreamExt;
-use kanto_contracts::providers::wire::{
-    ChatContentPart, ChatMessage, ChatRole, ToolCall, ToolDefinition,
-};
+use kanto_contracts::providers::wire::{ChatMessage, ChatRole, ToolCall, ToolDefinition};
 use kanto_contracts::runs::{AgentEvent, ToolOutcome};
 use kanto_contracts::tools::{ProjectToolResult, ToolPresentation};
+use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
 /// Most independent tool calls one model turn runs at once.
-const MAX_PARALLEL_TOOL_CALLS: usize = 8;
 
 impl<'a> RunContext<'a> {
     pub fn new(
@@ -46,6 +43,7 @@ impl<'a> RunContext<'a> {
             admission_caller: None,
             engine_caller: None,
             dispatched: false,
+            delegating_skills: None,
             accepted_connector: None,
             hook_runtime: None,
             hook_attempts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -146,7 +144,11 @@ impl<'a> RunContext<'a> {
                             &context.handles,
                             &principal,
                             submission.intent().request.clone(),
-                            crate::runs::admission::AdmissionScope::Independent,
+                            if submission.target_chat().is_some() {
+                                crate::runs::admission::AdmissionScope::ScheduledChat
+                            } else {
+                                crate::runs::admission::AdmissionScope::Independent
+                            },
                         )
                         .await?
                         .request
@@ -216,6 +218,15 @@ impl<'a> RunContext<'a> {
             self.dispatched = calling.dispatched;
         }
         Ok(self)
+    }
+
+    pub(crate) fn with_delegating_skills(
+        mut self,
+        run: &str,
+        request: &AdmittedRunRequest,
+    ) -> Self {
+        self.delegating_skills = Some((run.to_owned(), request.project_context.clone()));
+        self
     }
 
     /// Capture before preparation/credential waits or detached provider work.
@@ -297,6 +308,7 @@ impl<'a> RunContext<'a> {
             admission_caller: self.admission_caller.clone(),
             engine_caller: self.engine_caller.clone(),
             dispatched: self.dispatched,
+            delegating_skills: self.delegating_skills.clone(),
             accepted_connector: self.accepted_connector.clone(),
             hook_runtime: self.hook_runtime.clone(),
             hook_attempts: self.hook_attempts.clone(),
@@ -362,13 +374,6 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         ));
     }
     context_parts.push(crate::policy::access::context(access_scope, &request).to_owned());
-    // Only explicitly selected frozen bundles; exact text never replaced by a
-    // current catalog load. Current eligibility is rechecked before inference.
-    let bundle_context =
-        crate::extensions::bindings::instruction_context(&request.instruction_bundles);
-    if !bundle_context.is_empty() {
-        context_parts.push(bundle_context);
-    }
     // Context owner keeps disabled memory disabled and refuses delegated recall
     // without sealed memory grants. No synthetic sender Principal or downloads.
     if let Some(memory) =
@@ -378,73 +383,6 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         context_parts.push(memory);
     }
 
-    let (mut messages, mut restored_native) = crate::runs::context::transcript(
-        context.database,
-        &context.data_dir,
-        &context.handles.blobs,
-        &request,
-        context_parts.join("\n\n"),
-    )
-    .await?;
-    if !request.attachment_ids.is_empty() {
-        let attachments = request
-            .attachments
-            .iter()
-            .filter(|a| request.attachment_ids.contains(&a.file.id))
-            .map(|a| a.file.clone())
-            .collect::<Vec<_>>();
-        let references = attachments
-            .iter()
-            .map(|attachment| {
-                format!(
-                    "- {} ({}, {} bytes): {}",
-                    attachment.name, attachment.content_type, attachment.size, attachment.id
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut attachment_message = ChatMessage::text(
-            ChatRole::User,
-            format!(
-                "Uploaded files:\n{references}\nUse read_attachment for UTF-8 text, or encoding=base64 for bounded exact binary bytes. Only supported images are supplied as native image input. Audio, video, PDF and other binary files are not automatically transcribed or understood; use appropriate authorized tools and never claim to have inspected content from its filename alone."
-            ),
-        );
-        attachment_message.injected = true;
-        let mut persisted_attachment_message = attachment_message.clone();
-        for attachment in attachments
-            .iter()
-            .filter(|attachment| attachment.is_image())
-        {
-            let bytes = crate::attachments::service::run_bytes(
-                context.database,
-                &context.data_dir,
-                &context.handles.blobs,
-                &request,
-                &attachment.id,
-            )
-            .await?;
-            attachment_message
-                .content_parts
-                .push(ChatContentPart::Image {
-                    media_type: attachment.content_type.clone(),
-                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
-                });
-            persisted_attachment_message
-                .content_parts
-                .push(ChatContentPart::ImageUrl {
-                    url: format!("attachment://{}", attachment.id),
-                });
-        }
-        persist_message(
-            context.database,
-            chat_id,
-            "provider_context",
-            "",
-            Some(&persisted_attachment_message),
-        )
-        .await?;
-        messages.push(attachment_message);
-    }
     let runtimes = resolve_runtimes(
         context,
         request
@@ -497,35 +435,43 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         .iter()
         .find(|m| selected.model_ids.first() == Some(&m.id))
         .ok_or_else(|| anyhow::anyhow!("The selected model isn't available."))?;
+    let runtime_context = context_parts.join("\n\n");
     if crate::providers::session::capability(adapter, model)?.is_some() {
-        return super::session::run_session(context, &request, selected, messages, run_id, depth)
-            .await;
+        // The session lane isn't polled by a native turn, but it would still
+        // determine the size of that turn's frame if kept inline.
+        return Box::pin(super::session::run_session(
+            context,
+            &request,
+            selected,
+            runtime_context,
+            run_id,
+            depth,
+        ))
+        .await;
     }
-    let tool_set = crate::tools::registry::declared_tools(
+    let uploads = super::prompt::attachment_message(&request);
+    let (mut messages, mut restored_native) = crate::runs::context::transcript_with_uploads(
         context.database,
-        &context.credentials,
-        &context.handles.provider_operations,
+        &context.data_dir,
+        &context.handles.blobs,
         &request,
+        runtime_context,
+        uploads.clone(),
     )
     .await?;
-    let mut base_tools = tool_set.direct;
-    let deferred_tools = tool_set.deferred;
-    // A worker at the depth limit cannot start a memory agent, so it is not offered those tools.
-    if depth >= crate::runs::children::MAX_SUBAGENT_DEPTH {
-        base_tools.retain(|tool| !matches!(tool.name.as_str(), "ask_memory" | "tell_memory"));
+    if let Some(stored) = &uploads {
+        persist_message(
+            context.database,
+            chat_id,
+            "provider_context",
+            "",
+            Some(stored),
+        )
+        .await?;
     }
-    if depth == 0
-        && crate::storage::db::queries::runs::questions::eligible(context.database, run_id).await?
-    {
-        // Both wait on the person and keep their own tool permission.
-        if crate::policy::access::permits_agent_tool(&request, "ask_user") {
-            base_tools.push(crate::tools::ask_user::definition());
-        }
-        if crate::policy::access::permits_agent_tool(&request, "show") {
-            base_tools.push(crate::tools::show::definition());
-        }
-    }
-    let (_, mut tools) = turn_tools(context, &request, &base_tools, &deferred_tools).await?;
+    let tool_set = base_tool_catalog(context, &request, depth).await?;
+    let mode = crate::tools::codemode::available_mode(context.database, &request).await?;
+    let (declared_tools, tools) = fixed_tools(&request, mode, tool_set);
     if messages
         .iter()
         .any(|m| m.native.as_ref().is_some_and(|n| n.checkpoint.is_some()))
@@ -548,6 +494,8 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         .await?;
     }
     let mut tool_batch_history = Vec::new();
+    // Approvals are keyed by run and call ID, including across compaction.
+    let mut accepted_call_ids = HashSet::new();
     let mut batches_since_loop_warning = 0usize;
     let runtime = runtimes
         .first()
@@ -561,15 +509,16 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         .iter()
         .find(|model| &model.id == model_id)
         .ok_or_else(|| anyhow::anyhow!("Model unavailable."))?;
-    let context_window = Some(crate::runs::compaction::prompt_budget(
-        model,
-        request.model_settings.max_output_tokens,
-    ));
+    let context_window =
+        crate::runs::compaction::prompt_budget(model, request.pool_output_budget());
+    let instruction_tokens = crate::runs::compaction::instruction_tokens(&request);
     // Saved usage has no exact pending-prefix anchor (history/model/instructions
     // may have changed). Start with an estimate; anchor only this run's replies.
     let mut measured_context = None;
     let mut last_compaction = None;
     let mut tail = crate::runs::tail::Tail::load(context.database, &request).await?;
+    let reminder_turns =
+        crate::runs::prompt_reminders::completed(context.database, &request).await?;
     let script_calls = std::sync::atomic::AtomicUsize::new(0);
 
     let provider_authority = context.provider_effect_authority(&request, run_id);
@@ -588,20 +537,9 @@ pub(super) async fn run_native<'run, 'db: 'run>(
             return Ok(note.into());
         }
         messages.extend(crate::tasks::steering::apply(context.database, run_id, false).await?);
-        messages.extend(
-            crate::runs::root_reports::apply_for_run(
-                context.database,
-                Some(&context.credentials),
-                chat_id,
-                request.fresh_retry.as_ref().map(|_| run_id),
-            )
-            .await?,
-        );
+        messages.extend(pending_reports(context, &request, run_id).await?);
         turn_number = turn_number.saturating_add(1);
         let turn_index = turn_number - 1;
-        let declared_tools;
-        (declared_tools, tools) =
-            turn_tools(context, &request, &base_tools, &deferred_tools).await?;
         // Reading the tail file is an effect: the run's admitted grants, including its
         // project directory, must still hold before the file is read or saved to the chat.
         crate::runs::service::require_current_authority(context.database, run_id).await?;
@@ -619,37 +557,53 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         // Let that turn reach the provider; definite rejection still has bounded recovery.
         if restored_native
             || last_compaction != Some(turn_index.saturating_sub(1))
-                && crate::runs::compaction::needed_with_preferences(
+                && crate::runs::compaction::needed_at_threshold(
                     Some(crate::runs::compaction::pending_tokens(
                         &messages,
                         &tools,
                         measured_context.as_ref(),
+                        instruction_tokens,
                     )),
-                    context_window,
-                    &request
+                    Some(context_window),
+                    request
                         .configuration
                         .as_ref()
                         .ok_or_else(|| anyhow::anyhow!("Captured configuration unavailable."))?
                         .preferences
-                        .context,
+                        .model_rules
+                        .all
+                        .compact_at(),
                 )
                 && crate::runs::compaction::can_fit_compacted(
                     &messages,
                     &tools,
-                    context_window.unwrap_or(crate::providers::DEFAULT_CONTEXT_WINDOW),
+                    context_window.saturating_sub(instruction_tokens),
                 )
         {
-            messages = crate::runs::compaction::compact(
+            messages = Box::pin(crate::runs::compaction::compact(
                 context, &request, runtime, &tools, &messages, run_id,
-            )
+            ))
             .await?;
             restored_native = false;
             last_compaction = Some(turn_index);
         }
+        // The reminder joins the history like any other message, so the next
+        // request still starts with this one.
+        if let Some(reminder) = crate::runs::prompt_reminders::prepare(
+            context.database,
+            &request,
+            run_id,
+            reminder_turns,
+            turn_index,
+        )
+        .await?
+        {
+            messages.push(reminder);
+        }
         let mut overflow_retried = false;
         let mut turn = loop {
             provider_authority().await?;
-            let result = send_turn(
+            let result = Box::pin(send_turn(
                 context,
                 &runtimes,
                 &messages,
@@ -659,10 +613,11 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                 run_id,
                 chat_id,
                 turn_number,
+                &accepted_call_ids,
                 forward
                     .as_ref()
                     .map(|(parent, agent)| (parent.as_str(), agent.as_str())),
-            )
+            ))
             .await;
             match result {
                 Err(error)
@@ -672,9 +627,9 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                             .is_some_and(|e| e.context_too_long) =>
                 {
                     overflow_retried = true;
-                    messages = crate::runs::compaction::compact(
+                    messages = Box::pin(crate::runs::compaction::compact(
                         context, &request, runtime, &tools, &messages, run_id,
-                    )
+                    ))
                     .await?;
                     last_compaction = Some(turn_index);
                 }
@@ -684,6 +639,7 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         let promoted = promote_orphaned_thinking(&mut turn);
         let context_tokens = turn.context_tokens;
         let response = turn.response;
+        require_new_tool_calls(&mut accepted_call_ids, &response.tool_calls)?;
 
         if promoted {
             // The promotion decision alone is not proof that the received
@@ -698,6 +654,7 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 tool_name: None,
+                tool_result_is_error: None,
                 native: None,
             };
             messages.push(assistant_message.clone());
@@ -723,9 +680,13 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                     role: ChatRole::Assistant,
                     content: response.text.clone(),
                     content_parts: Vec::new(),
-                    tool_calls: response.tool_calls.clone(),
+                    tool_calls: turn
+                        .public_tool_calls
+                        .clone()
+                        .unwrap_or_else(|| response.tool_calls.clone()),
                     tool_call_id: None,
                     tool_name: None,
+                    tool_result_is_error: None,
                     native: turn.replay,
                 };
                 messages.push(assistant_message.clone());
@@ -771,6 +732,7 @@ pub(super) async fn run_native<'run, 'db: 'run>(
             anyhow::bail!("Provider stopped before producing a final answer.");
         }
         if response.tool_calls.is_empty() {
+            let reports = pending_reports(context, &request, run_id).await?;
             match super::closing::after_answer(
                 context,
                 &request,
@@ -778,16 +740,12 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                 depth,
                 &response.text,
                 todos_written,
+                reports,
             )
             .await?
             {
                 super::closing::AfterAnswer::Finish(completed_goal) => {
-                    if depth == 0 {
-                        Box::pin(crate::runs::title::generate(
-                            context, &request, runtime, run_id,
-                        ))
-                        .await;
-                    }
+                    super::learning::learn(context, &request, run_id, depth, &response.text).await;
                     return Ok(super::RunOutput {
                         answer: response.text,
                         completed_goal,
@@ -807,6 +765,7 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         batches_since_loop_warning = batches_since_loop_warning.saturating_add(1);
         let repeated_cycle = repeated_tool_cycle(&tool_batch_history);
 
+        let public_calls = turn.public_tool_calls.as_deref().unwrap_or_default();
         let turn = ToolTurn {
             context,
             request: &request,
@@ -816,15 +775,14 @@ pub(super) async fn run_native<'run, 'db: 'run>(
             script_calls: &script_calls,
             declared_tools: &declared_tools,
         };
-
-        let mut calls = response.tool_calls.into_iter().peekable();
+        let mut calls = response.tool_calls.into_iter().enumerate().peekable();
         while let Some(first) = calls.next() {
             let mut batch = vec![first];
-            if crate::policy::access::parallel_safe(&batch[0]) {
-                while batch.len() < MAX_PARALLEL_TOOL_CALLS
+            if crate::policy::access::parallel_safe(&batch[0].1) {
+                while batch.len() < crate::policy::access::MAX_PARALLEL_TOOL_CALLS
                     && calls
                         .peek()
-                        .is_some_and(crate::policy::access::parallel_safe)
+                        .is_some_and(|(_, call)| crate::policy::access::parallel_safe(call))
                 {
                     batch.push(calls.next().expect("peeked tool call"));
                 }
@@ -837,8 +795,10 @@ pub(super) async fn run_native<'run, 'db: 'run>(
             // SQLite transaction across its own awaits, and the record's commit
             // waits for that transaction. If the calls stopped being polled here,
             // the record would wait out the busy timeout and fail.
-            let mut settling: futures_util::stream::FuturesOrdered<_> =
-                batch.into_iter().map(|call| turn.run_call(call)).collect();
+            let mut settling: futures_util::stream::FuturesOrdered<_> = batch
+                .into_iter()
+                .map(|(index, call)| turn.run_call(call, public_calls.get(index)))
+                .collect();
             let (finished_tx, mut finished_rx) =
                 tokio::sync::mpsc::unbounded_channel::<anyhow::Result<FinishedToolCall>>();
             let mut batch_error = None;
@@ -891,7 +851,8 @@ pub(super) async fn run_native<'run, 'db: 'run>(
                         continue;
                     }
                     messages.push(tool_message);
-                    todos_written |= saved_todos(&call.name, &result.output, outcome);
+                    todos_written |=
+                        crate::tools::codemode::saved_todos(&call.name, &result.output, outcome);
                     if !project_effect {
                         if let Some(hooks) = &hooks {
                             // Original result is durable first. An after-event error
@@ -926,54 +887,107 @@ pub(super) async fn run_native<'run, 'db: 'run>(
         }
         if let Some(period) = repeated_cycle.filter(|period| batches_since_loop_warning >= *period)
         {
-            let mut warning =
-                ChatMessage::text(ChatRole::SystemUpdate, loop_recovery_prompt(period));
-            warning.injected = true;
+            let warning = ChatMessage::text(ChatRole::SystemUpdate, loop_recovery_prompt(period));
+            crate::runs::context::record_update(context.database, &request, &warning).await?;
             messages.push(warning);
             batches_since_loop_warning = 0;
         }
     }
 }
 
-/// The tools this turn can call and the list sent to the model. Besides the
-/// base set, it has the deferred tools this chat has loaded with `tool_search`,
-/// and the job tools while this principal has commands or retained output in the chat.
-pub(crate) async fn turn_tools(
+/// Base tools for native execution. They never depend on the kind of run:
+/// scheduled and owner runs in one chat send the same list, and the question
+/// and schedule tools answer plainly when they don't apply to this run.
+pub(crate) async fn base_tool_catalog(
     context: &RunContext<'_>,
     request: &AdmittedRunRequest,
-    base: &[ToolDefinition],
-    deferred: &[ToolDefinition],
-) -> anyhow::Result<(Vec<ToolDefinition>, Vec<ToolDefinition>)> {
-    let mut declared = base.to_vec();
-    if request.chat_id > 0 {
-        if !deferred.is_empty() {
-            let loaded = crate::storage::db::queries::conversations::chat_tools::loaded_tools(
-                context.database,
-                request.chat_id,
+    depth: i64,
+) -> anyhow::Result<crate::tools::registry::ToolSet> {
+    let mut tools = crate::tools::registry::declared_tools(
+        context.database,
+        &context.credentials,
+        &context.handles.provider_operations,
+        request,
+    )
+    .await?;
+    // A worker at the depth limit cannot start a memory agent.
+    if depth >= crate::runs::children::MAX_SUBAGENT_DEPTH {
+        tools
+            .direct
+            .retain(|tool| !matches!(tool.name.as_str(), "ask_memory" | "tell_memory"));
+    }
+    tools
+        .direct
+        .retain(|tool| crate::tools::registry::available_at_depth(tool, depth));
+    tools
+        .deferred
+        .retain(|tool| crate::tools::registry::available_at_depth(tool, depth));
+    // Workers never ask; a root that nobody can answer is refused at the call.
+    // Only a root reports a schedule outcome, and planning can't call it.
+    if depth == 0 {
+        if request.mode != kanto_contracts::runs::AgentRunMode::Plan
+            && crate::policy::access::permits_agent_tool(
+                request,
+                crate::tools::schedule_outcome::NAME,
             )
-            .await?;
-            declared.extend(
-                deferred
-                    .iter()
-                    .filter(|tool| loaded.contains(&tool.name))
-                    .cloned(),
-            );
+        {
+            tools
+                .direct
+                .push(crate::tools::schedule_outcome::definition());
         }
-        if let Some(principal) = request.execution_principal.as_deref() {
-            if crate::storage::db::queries::background_jobs::has_owned(
-                context.database,
-                request.chat_id,
-                principal,
-            )
-            .await?
-            {
-                declared.extend(crate::tools::registry::job_tools(request));
-            }
+        if crate::policy::access::permits_agent_tool(request, "ask_user") {
+            tools.direct.push(crate::tools::ask_user::definition());
+        }
+        if crate::policy::access::permits_agent_tool(request, "show") {
+            tools.direct.push(crate::tools::show::definition());
         }
     }
-    let mut sent = crate::tools::codemode::expose(request, declared.clone());
+    Ok(tools)
+}
+
+/// The tools the run can call and the list sent to the model. Both are fixed
+/// for the whole run, so every request keeps the cached prefix: a tool the
+/// model finds later reaches it through a result in the history, never by
+/// changing this list. Off declares every eligible tool from the first request
+/// (there is no exec to search with); On and Only reach the other tools
+/// through exec's tools.search. Job tools are always declared and answer
+/// plainly when the chat has no job. A voice call's runs (and their workers)
+/// keep the direct tools in Off: every realtime request, tools included, must
+/// fit the realtime model's small window, and the call's own runs still share
+/// one list. A realtime model never shares a cached prefix with a text run.
+pub(crate) fn fixed_tools(
+    request: &AdmittedRunRequest,
+    mode: kanto_contracts::configuration::Codemode,
+    set: crate::tools::registry::ToolSet,
+) -> (Vec<ToolDefinition>, Vec<ToolDefinition>) {
+    let mut declared = set.direct;
+    declared.retain(|tool| tool.name != "tool_search");
+    if mode == kanto_contracts::configuration::Codemode::Off && request.voice_call.is_none() {
+        declared.extend(set.deferred);
+    }
+    for tool in crate::tools::registry::job_tools(request) {
+        if !declared.iter().any(|existing| existing.name == tool.name) {
+            declared.push(tool);
+        }
+    }
+    let mut sent = crate::tools::codemode::expose(request, mode, declared.clone());
     sent.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok((declared, sent))
+    (declared, sent)
+}
+
+/// Leave pending owner reports for the owner's own turn in a shared chat.
+async fn pending_reports(
+    context: &RunContext<'_>,
+    request: &AdmittedRunRequest,
+    run: &str,
+) -> anyhow::Result<Vec<ChatMessage>> {
+    crate::runs::root_reports::apply_for_run(
+        context.database,
+        Some(&context.credentials),
+        request.chat_id,
+        request.fresh_retry.as_ref().map(|_| run),
+    )
+    .await
 }
 
 /// Borrowed values shared by one model turn's tool calls. Calls in a parallel
@@ -991,22 +1005,6 @@ struct ToolTurn<'run, 'db> {
 
 /// A call whose dispatch has settled. The caller writes its transcript row and
 /// events in model order, as soon as every earlier call in the batch is written.
-/// Whether a finished call saved the todo list: directly, or inside an `exec` program.
-fn saved_todos(tool: &str, output: &str, outcome: ToolOutcome) -> bool {
-    match tool {
-        "todo_write" => outcome == ToolOutcome::Success,
-        "exec" => serde_json::from_str::<serde_json::Value>(output)
-            .ok()
-            .and_then(|audit| audit["calls"].as_array().cloned())
-            .is_some_and(|calls| {
-                calls
-                    .iter()
-                    .any(|c| c["name"] == "todo_write" && c["ok"] == true)
-            }),
-        _ => false,
-    }
-}
-
 struct FinishedToolCall {
     call: ToolCall,
     result: ProjectToolResult,
@@ -1021,7 +1019,11 @@ struct FinishedToolCall {
 impl ToolTurn<'_, '_> {
     /// Runs one call through the normal validation, hook, event, budget and
     /// cancellation path. It returns the result without recording it.
-    async fn run_call(self, call: ToolCall) -> anyhow::Result<FinishedToolCall> {
+    async fn run_call(
+        self,
+        call: ToolCall,
+        public_call: Option<&ToolCall>,
+    ) -> anyhow::Result<FinishedToolCall> {
         let ToolTurn {
             context,
             request,
@@ -1037,7 +1039,13 @@ impl ToolTurn<'_, '_> {
         // in flight. Nothing runs for a denied call; the loop returns an
         // error so lifecycle settles the attempt honestly.
         crate::runs::service::require_current_authority(context.database, run_id).await?;
-        let mut presentation = crate::tools::presentation::for_request(&call, request).await;
+        let (mut presentation, _) = invocation::start_presentation(
+            context.database,
+            &context.credentials,
+            request,
+            public_call.unwrap_or(&call),
+        )
+        .await?;
         let target = presentation.target.clone();
         let started_presentation_json = serde_json::to_string(&presentation).ok();
         crate::runs::events::append_event(
@@ -1071,7 +1079,12 @@ impl ToolTurn<'_, '_> {
                 .await?;
         // Project effects gate inside their exact-target owner, before its
         // lease. Other native tools are conservatively unobservable files.
-        let permit = invocation::before_tool_permit(hooks.as_ref(), run_id, &call).await?;
+        let permit = Box::pin(invocation::before_tool_permit(
+            hooks.as_ref(),
+            run_id,
+            &call,
+        ))
+        .await?;
         let site = invocation::ToolSite {
             database: context.database,
             data_dir: &context.data_dir,
@@ -1134,6 +1147,7 @@ impl ToolTurn<'_, '_> {
             tool_calls: Vec::new(),
             tool_call_id: Some(call.id.clone()),
             tool_name: Some(call.name.clone()),
+            tool_result_is_error: None,
             native: None,
         };
         let outcome = invocation::outcome(request, &call, &result);
@@ -1150,14 +1164,41 @@ impl ToolTurn<'_, '_> {
     }
 }
 
+fn require_new_tool_calls(seen: &mut HashSet<String>, calls: &[ToolCall]) -> anyhow::Result<()> {
+    for call in calls {
+        anyhow::ensure!(
+            seen.insert(call.id.clone()),
+            "The provider repeated a tool call ID. No tool in this turn was run."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod todo_tests {
     use super::*;
+    use crate::tools::codemode::saved_todos;
+
+    #[test]
+    fn tool_ids_cannot_be_reused_across_turns() {
+        let mut seen = HashSet::new();
+        let call = ToolCall {
+            id: "first".into(),
+            name: "file_write".into(),
+            arguments: serde_json::json!({}),
+        };
+        require_new_tool_calls(&mut seen, std::slice::from_ref(&call)).unwrap();
+        let other = ToolCall {
+            name: "command_run".into(),
+            ..call
+        };
+        assert!(require_new_tool_calls(&mut seen, &[other]).is_err());
+    }
 
     #[test]
     fn a_todo_write_inside_a_program_counts_only_when_it_succeeded() {
-        let ran = r#"{"calls":[{"name":"file_read","ok":true},{"name":"todo_write","ok":true}]}"#;
-        let rejected = r#"{"calls":[{"name":"todo_write","ok":false}]}"#;
+        let ran = r#"{"version":1,"code":"","timeout_seconds":1,"model":{},"calls":[],"omitted_calls":2,"todos_written":true}"#;
+        let rejected = r#"{"version":1,"code":"","timeout_seconds":1,"model":{},"calls":[],"omitted_calls":1,"todos_written":false}"#;
         assert!(saved_todos("exec", ran, ToolOutcome::Success));
         assert!(!saved_todos("exec", rejected, ToolOutcome::Success));
         assert!(!saved_todos("file_read", ran, ToolOutcome::Success));

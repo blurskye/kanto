@@ -1,11 +1,12 @@
 //! Periodic project context uses the once-bound descriptor; it never acquires authority.
 use crate::conversations::inspection::record;
+use crate::conversations::StoredMessage;
+#[cfg(unix)]
 use crate::projects::lease::{file_operation, selected_id};
 use crate::runs::context::AdmittedRunRequest;
 use crate::storage::db::queries::conversations::{runtime_tail_payload, save_message_in};
 use crate::storage::db::Database;
 use kanto_contracts::configuration::TailFile;
-use kanto_contracts::conversations::sessions::StoredMessage;
 use kanto_contracts::providers::wire::{ChatMessage, ChatRole};
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +253,7 @@ mod tests {
             snapshot.message.content.as_bytes()
         );
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn revoked_tail_authority_is_checked_inside_the_file_operation() {
         let root = crate::storage::db::test_support::TestDirectory::new();
@@ -281,6 +283,7 @@ mod tests {
 }
 
 /// Read an optional file from the frozen project without taking authority.
+#[cfg(unix)]
 async fn read_before_write(
     path: String,
     authority: crate::projects::effect::LiveAuthority,
@@ -293,4 +296,14 @@ async fn read_before_write(
         dir.read_optional(&path)
     })
     .await
+}
+
+// No project folder opens here, so a tail file never loads.
+#[cfg(not(unix))]
+async fn read_before_write(
+    _path: String,
+    _authority: crate::projects::effect::LiveAuthority,
+    _owner: Option<std::sync::Arc<crate::runs::coordinator::RunOwner>>,
+) -> anyhow::Result<Option<String>> {
+    anyhow::bail!(crate::projects::FILES_UNAVAILABLE)
 }

@@ -22,7 +22,7 @@ use super::{
     OAuthConnection, OAuthDeviceAuthorization, ProviderFuture, ProviderRemoteState,
 };
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const INFERENCE_ENDPOINT: &str = "https://api.kimi.com/coding/v1/messages";
 const MODELS_ENDPOINT: &str = "https://api.kimi.com/coding/v1/models";
@@ -30,6 +30,7 @@ const USAGE_ENDPOINT: &str = "https://api.kimi.com/coding/v1/usages";
 const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const DEVICE_AUTHORIZATION_ENDPOINT: &str = "https://auth.kimi.com/api/oauth/device_authorization";
 const TOKEN_ENDPOINT: &str = "https://auth.kimi.com/api/oauth/token";
+const DEVICE_AUTHORIZATION_SECONDS: u64 = 900;
 
 pub static ADAPTER: KimiCodingAdapter = KimiCodingAdapter;
 pub use kanto_contracts::providers::inventory::MOONSHOTAI as CONFIG;
@@ -75,7 +76,7 @@ impl ProviderAdapter for KimiCodingAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -88,18 +89,6 @@ impl ProviderAdapter for KimiCodingAdapter {
             endpoint: model.endpoint.clone(),
             body: body_for_model(model, request, self.connection_method(), stream)?,
         })
-    }
-
-    fn auth_headers(&self, _model: &Model, token: &str) -> anyhow::Result<Vec<HeaderPair>> {
-        if token.trim().is_empty() {
-            anyhow::bail!("Kimi Coding credential is empty")
-        }
-        let mut headers = kimi_headers(token, "kanto-runtime");
-        headers.push(HeaderPair {
-            name: "anthropic-version".to_owned(),
-            value: "2023-06-01".to_owned(),
-        });
-        Ok(headers)
     }
 
     fn parse_response(
@@ -168,16 +157,25 @@ impl ProviderAdapter for KimiCodingAdapter {
     fn authenticate<'a>(
         &'a self,
         client: &'a super::data::AdapterClient,
-        model: &'a Model,
+        _model: &'a Model,
         prepared: PreparedRequest,
         stored_credential: &'a str,
     ) -> ProviderFuture<'a, AuthenticatedRequest> {
         Box::pin(async move {
             let (credential, rotated) = fresh_credential(client, stored_credential).await?;
+            anyhow::ensure!(
+                !credential.access_token.trim().is_empty(),
+                "Kimi Coding credential is empty"
+            );
+            let mut headers = kimi_headers(&credential.access_token, &credential.device_id);
+            headers.push(HeaderPair {
+                name: "anthropic-version".to_owned(),
+                value: "2023-06-01".to_owned(),
+            });
             Ok(AuthenticatedRequest {
                 endpoint: prepared.endpoint,
                 body: prepared.body,
-                headers: self.auth_headers(model, &credential.access_token)?,
+                headers,
                 updated_credential: rotated
                     .then(|| serde_json::to_string(&credential))
                     .transpose()?,
@@ -230,6 +228,7 @@ fn kimi_headers(token: &str, device_id: &str) -> Vec<HeaderPair> {
 struct DeviceState {
     device_code: String,
     device_id: String,
+    expires_at: SystemTime,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -253,6 +252,7 @@ async fn start_device_flow(
         .json(&serde_json::json!({"client_id": CLIENT_ID}))
         .send()
         .await?;
+    let issued_at = SystemTime::now();
     let status = response.status();
     let raw = read_bounded_json(response).await?;
     if !status.is_success() {
@@ -264,20 +264,35 @@ async fn start_device_flow(
         .or_else(|| raw.get("verification_uri"))
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Kimi device response omitted verification URI"))?
-        .to_owned();
+        .ok_or_else(|| anyhow::anyhow!("Kimi device response omitted verification URI"))?;
+    let verification_uri = url::Url::parse(verification_uri)
+        .map_err(|_| anyhow::anyhow!("Kimi device verification URI is invalid"))?;
+    anyhow::ensure!(
+        verification_uri.scheme() == "https"
+            && verification_uri.host_str() == Some("auth.kimi.com")
+            && verification_uri.port_or_known_default() == Some(443)
+            && verification_uri.username().is_empty()
+            && verification_uri.password().is_none(),
+        "Kimi device verification URI must use the official sign-in origin"
+    );
+    let expires_in_seconds = raw
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEVICE_AUTHORIZATION_SECONDS)
+        .min(DEVICE_AUTHORIZATION_SECONDS);
     Ok(OAuthDeviceAuthorization {
-        verification_uri,
+        verification_uri: verification_uri.to_string(),
         user_code: required_string(&raw, "user_code")?,
-        expires_in_seconds: raw.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
+        expires_in_seconds,
         poll_interval_seconds: raw
             .get("interval")
             .and_then(Value::as_u64)
             .unwrap_or(5)
-            .max(5),
+            .clamp(5, DEVICE_AUTHORIZATION_SECONDS),
         state: serde_json::to_string(&DeviceState {
             device_code,
             device_id,
+            expires_at: issued_at + Duration::from_secs(expires_in_seconds),
         })?,
         enterprise_domain: None,
     })
@@ -288,13 +303,19 @@ async fn complete_device_flow(
     authorization: OAuthDeviceAuthorization,
 ) -> anyhow::Result<StoredCredential> {
     let state: DeviceState = serde_json::from_str(&authorization.state)?;
-    let deadline = Instant::now() + Duration::from_secs(authorization.expires_in_seconds.min(900));
-    let mut interval = authorization.poll_interval_seconds.max(5);
+    let deadline = tokio::time::Instant::now()
+        + state
+            .expires_at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default();
+    let mut interval = authorization.poll_interval_seconds;
     loop {
-        if Instant::now() >= deadline {
-            anyhow::bail!("Kimi device authorization expired")
-        }
-        tokio::time::sleep(Duration::from_secs(interval)).await;
+        let next = tokio::time::Instant::now() + Duration::from_secs(interval);
+        tokio::time::sleep_until(deadline.min(next)).await;
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Kimi device authorization expired"
+        );
         let response = client
             .post(TOKEN_ENDPOINT)
             .headers(reqwest_headers("", &state.device_id)?)
@@ -303,7 +324,7 @@ async fn complete_device_flow(
                 "device_code": state.device_code.as_str(),
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             }))
-            .send()
+            .send_before(deadline, "Kimi device authorization expired")
             .await?;
         let status = response.status();
         let raw = read_bounded_json(response).await?;
@@ -315,7 +336,8 @@ async fn complete_device_flow(
                         .get("interval")
                         .and_then(Value::as_u64)
                         .unwrap_or(interval.saturating_add(5))
-                        .max(interval.saturating_add(1));
+                        .max(interval.saturating_add(1))
+                        .min(DEVICE_AUTHORIZATION_SECONDS);
                     continue;
                 }
                 "expired_token" => anyhow::bail!("Kimi device authorization expired"),
@@ -388,6 +410,7 @@ fn credential_from_token_response(
         refresh_token: raw
             .get("refresh_token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .map(str::to_owned)
             .or(previous_refresh_token)
             .unwrap_or_default(),
@@ -448,6 +471,7 @@ async fn discover_remote(
         payg: crate::providers::payg::Status::Unavailable,
         account_label: None,
         updated_credential: None,
+        codex_usage: None,
     })
 }
 

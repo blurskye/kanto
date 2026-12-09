@@ -15,25 +15,20 @@ pub enum MethodKind {
     Key,
     /// Sign in through the browser or a device code.
     SignIn,
-    /// Credentials only the desktop app can collect.
-    Other,
 }
 
 /// The companies a person can connect from an app, Claude first. At least one of their methods
 /// must be supported; it need not be the default.
 pub fn connectable_providers() -> Vec<&'static Provider> {
     let mut providers = all_providers();
-    providers.retain(|provider| supported_methods(provider).next().is_some());
+    providers.retain(|provider| !provider.methods.is_empty());
     providers.sort_by_key(|provider| provider.id != "claude");
     providers
 }
 
 /// The methods the apps can collect.
 pub fn supported_methods(provider: &Provider) -> impl Iterator<Item = &'static ConnectionMethod> {
-    provider
-        .methods
-        .iter()
-        .filter(|method| method_kind(method) != MethodKind::Other)
+    provider.methods.iter()
 }
 
 /// Every connection method of a company, the default first. Empty for an unknown company.
@@ -56,7 +51,6 @@ pub fn method_kind(method: &ConnectionMethod) -> MethodKind {
     match method.auth {
         AuthType::ApiKey { .. } => MethodKind::Key,
         AuthType::OAuth { .. } => MethodKind::SignIn,
-        AuthType::AwsCredentials => MethodKind::Other,
     }
 }
 
@@ -183,29 +177,6 @@ mod tests {
         for id in ["google", "openai", "github_copilot", "deepseek"] {
             assert!(providers.iter().any(|p| p.id == id), "{id} is listed");
         }
-    }
-
-    #[test]
-    fn a_company_can_be_connected_even_if_its_first_method_is_unsupported() {
-        static UNSUPPORTED: ConnectionMethod = ConnectionMethod {
-            id: "credentials",
-            label: "",
-            hint: "",
-            support: MethodSupport::Official,
-            auth: AuthType::AwsCredentials,
-            catalog: CLAUDE_METHODS[0].catalog,
-            regions: &[],
-            adapter: "",
-        };
-        // Reuse the catalog and name from the real Claude entry.
-        const CLAUDE_METHODS: &[ConnectionMethod] =
-            kanto_contracts::providers::inventory::CLAUDE.methods;
-        static MIXED: [ConnectionMethod; 2] = [UNSUPPORTED, CLAUDE_METHODS[3]];
-        let mut provider = find_provider("claude").unwrap().clone();
-        provider.methods = &MIXED;
-        assert_eq!(supported_methods(&provider).next().unwrap().id, "api_key");
-        provider.methods = std::slice::from_ref(&UNSUPPORTED);
-        assert!(supported_methods(&provider).next().is_none());
     }
 
     #[test]

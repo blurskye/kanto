@@ -1,5 +1,6 @@
 //! Disposable authority/dispatch fixtures. Loopback catalog only; no live inference, shell or host data.
 use super::*;
+use crate::accepted_fixture;
 use crate::storage::db::{
     queries::runs,
     test_support::{self, Fixture},
@@ -7,8 +8,6 @@ use crate::storage::db::{
 use kanto_contracts::conversations::sessions::ChatRuntimeSelection;
 use kanto_contracts::runs::AgentChatIntent;
 use serde_json::json;
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 #[cfg(unix)]
 mod authority_faults;
 #[cfg(unix)]
@@ -104,21 +103,21 @@ fn read_only_does_not_map_to_plan_and_plan_cannot_mutate_todos_in_read_only() {
 
 #[test]
 fn children_cannot_expand_scope_principal_or_project() {
-    for parent_scope in [
-        AccessScope::ReadOnly,
-        AccessScope::WorkspaceWrite,
-        AccessScope::FullAccess,
+    use AccessScope::{AutoReview, FullAccess, ReadOnly, WorkspaceWrite};
+    let scopes = [ReadOnly, WorkspaceWrite, AutoReview, FullAccess];
+    for (parent_scope, allowed) in [
+        (ReadOnly, [true, false, false, false]),
+        (WorkspaceWrite, [true, true, false, false]),
+        (AutoReview, [true, true, true, false]),
+        (FullAccess, [true, true, true, true]),
     ] {
         let parent = frozen(parent_scope, Some("directory-a".into()));
-        for child_scope in [
-            AccessScope::ReadOnly,
-            AccessScope::WorkspaceWrite,
-            AccessScope::FullAccess,
-        ] {
+        for (child_scope, expected) in scopes.into_iter().zip(allowed) {
             let mut child = frozen(child_scope, Some("directory-a".into()));
             assert_eq!(
                 require_child(&parent, &child).is_ok(),
-                parent_scope.permits_child(child_scope)
+                expected,
+                "parent {parent_scope:?}, child {child_scope:?}"
             );
             child.project_directory_id = Some("directory-b".into());
             assert!(require_child(&parent, &child).is_err());
@@ -151,8 +150,14 @@ async fn restricted_declarations_omit_uncertain_effects_without_disabling_infere
             .unwrap()
             .1;
         {
-            request.configuration.as_mut().unwrap().preferences.codemode =
-                kanto_contracts::configuration::Codemode::Only;
+            request
+                .configuration
+                .as_mut()
+                .unwrap()
+                .preferences
+                .model_rules
+                .all
+                .codemode = Some(kanto_contracts::configuration::Codemode::Only);
             // Scripting works at every access level; each inner call is checked on its own.
             assert_eq!(
                 crate::tools::codemode::scripting(&request),
@@ -213,7 +218,30 @@ async fn restricted_declarations_omit_uncertain_effects_without_disabling_infere
         .unwrap()
         .all();
         assert!(tools.iter().any(|t| t.name == "file_read"));
-        assert!(!tools.iter().any(|t| t.name == "memory"));
+        // The captured default file layer can expose memory in a restricted
+        // chat, but may only declare search when app writes are forbidden.
+        let memory = tools
+            .iter()
+            .find(|t| t.name == "memory")
+            .expect("captured memory folder");
+        if !permits(scope, Effect::AppMutation) {
+            assert_eq!(memory, &crate::memory::tools::memory_file_search_tool());
+            require_tool(
+                &request,
+                &call("memory", json!({"operation":"search","query":"fixture"})),
+            )
+            .expect("read-only memory search remains available");
+            for operation in ["save", "update", "forget"] {
+                let denied =
+                    require_tool(&request, &call("memory", json!({"operation":operation})))
+                        .expect_err("read-only memory cannot mutate");
+                assert_eq!(
+                    denied.to_string(),
+                    "Read only can't save changes. Choose another access level."
+                );
+            }
+            assert!(!tools.iter().any(|t| t.name == "tell_memory"));
+        }
         assert_eq!(
             tools.iter().any(|t| t.name == "create_project"),
             scope == AccessScope::FullAccess
@@ -226,7 +254,7 @@ async fn restricted_declarations_omit_uncertain_effects_without_disabling_infere
         {
             assert!(tools.iter().any(|t| t.name == "command_run"));
             assert_eq!(
-                crate::execution::engine::for_request(&request, &fixture.root)
+                crate::execution::engine::for_request(&request, &fixture.root, None)
                     .unwrap()
                     .describe()
                     .kind,
@@ -247,7 +275,17 @@ async fn restricted_declarations_omit_uncertain_effects_without_disabling_infere
             scope != AccessScope::ReadOnly
         );
         if scope != AccessScope::FullAccess {
-            assert!(tools.iter().all(|t| permits(scope, tool_effect(&t.name))));
+            for tool in &tools {
+                // The search-only memory declaration was checked against call policy above.
+                if tool.name == "memory" && !permits(scope, Effect::AppMutation) {
+                    continue;
+                }
+                assert!(
+                    permits(scope, tool_effect(&tool.name)),
+                    "{scope:?} declares {}",
+                    tool.name
+                );
+            }
         }
         request.mode = AgentRunMode::Plan;
         let tools = crate::tools::registry::declared_tools(
@@ -306,7 +344,7 @@ async fn saved_chat_choice_does_not_mutate_a_running_scope_and_missing_save_pres
         thinking_variant: kanto_contracts::providers::ThinkingVariant::Default,
         worktree: None,
     };
-    crate::conversations::service::save_chat_runtime(&fixture.database, &selection)
+    crate::conversations::service::save_chat_runtime(&original.caller, &selection)
         .await
         .unwrap();
     let mut tx = fixture.database.transaction().await.unwrap();
@@ -320,7 +358,7 @@ async fn saved_chat_choice_does_not_mutate_a_running_scope_and_missing_save_pres
     tx.commit().await.unwrap();
     selection.access_scope = Some(AccessScope::ReadOnly); // stale model-selection save
     selection.model_id = "another".into();
-    crate::conversations::service::save_chat_runtime(&fixture.database, &selection)
+    crate::conversations::service::save_chat_runtime(&original.caller, &selection)
         .await
         .unwrap();
     assert_eq!(
@@ -389,10 +427,16 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
     accepted_fixture::connect_file_account(&resources, &caller).await;
     accepted_fixture::consent(&resources, &caller, 3, 8, 60).await;
     let principal = caller.principal();
-    let directory = projects
-        .register(principal, inside.to_str().unwrap())
-        .await
-        .unwrap();
+    let selection = crate::projects::selection::create(
+        database,
+        principal,
+        "Scoped test project",
+        inside.to_str().unwrap(),
+    )
+    .await
+    .unwrap();
+    let project_id = selection.record.unwrap().id;
+    let directory = selection.directory.unwrap();
     let credential_store = &resources.credential_store;
     let credentials = &resources.credentials;
     let handles = &resources.handles;
@@ -428,6 +472,7 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
                         id,
                         0,
                         &call,
+                        &[],
                         crate::tools::web_fetch::public_only,
                     )
                     .await
@@ -509,9 +554,31 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
                 denied.output
             );
             if scope == AccessScope::ReadOnly {
-                for name in ["set_chat_project", "create_task", "propose_plan"] {
-                    assert!(!execute(call(name, json!({}))).await.ok);
-                }
+                use crate::storage::db::queries::{conversations, registry};
+                let project = conversations::chat_project_id(database, 1).await.unwrap();
+                let tasks = registry::list_sidebar(database, "tasks").await.unwrap();
+                let result =
+                    execute(call("set_chat_project", json!({"project_id":project_id}))).await;
+                assert!(!result.ok);
+                assert_eq!(
+                    result.output,
+                    "Read only can't save changes. Choose another access level."
+                );
+                let result = execute(call("create_task", json!({"title":"Denied task"}))).await;
+                assert!(!result.ok);
+                assert!(
+                    result.output.contains("needs full access"),
+                    "{}",
+                    result.output
+                );
+                assert_eq!(
+                    conversations::chat_project_id(database, 1).await.unwrap(),
+                    project
+                );
+                assert_eq!(
+                    registry::list_sidebar(database, "tasks").await.unwrap(),
+                    tasks
+                );
                 assert_eq!(
                     std::fs::read_to_string(inside.join("file.txt")).unwrap(),
                     "original"
@@ -527,6 +594,59 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
                 &id,
                 crate::runs::lifecycle::TerminalStatus::Interrupted,
                 Some("Disposable file dispatch finished; no model completion claimed."),
+            )
+            .await
+            .unwrap();
+
+            let intent = serde_json::from_value(json!({
+                "chat_id":1,"prompt":"Plan the change","access_scope":scope,"mode":"plan",
+                "preferred_provider_id":"custom","preferred_model_id":"fixture",
+                "preferred_account_id":"fixture"
+            }))
+            .unwrap();
+            let plan_id = "read-only-plan";
+            let plan = accepted_fixture::queue(&resources, &caller, intent, plan_id).await;
+            assert_eq!(plan.mode, AgentRunMode::Plan);
+            assert!(crate::runs::lifecycle::mark_running(database, plan_id)
+                .await
+                .unwrap());
+            let todos = crate::storage::db::queries::todos::load_todos(database, 1)
+                .await
+                .unwrap();
+            let denied = crate::tools::orchestrator::execute_in_store(
+                database,
+                &fixture.root,
+                credential_store,
+                credentials,
+                handles,
+                &plan,
+                1,
+                plan_id,
+                0,
+                &call(
+                    "propose_plan",
+                    json!({"objective":"Inspect","steps":[{"action":"Read the source"}]}),
+                ),
+                &[],
+                crate::tools::web_fetch::public_only,
+            )
+            .await;
+            assert!(!denied.ok);
+            assert_eq!(
+                denied.output,
+                "Read only can't save changes. Choose another access level."
+            );
+            assert_eq!(
+                crate::storage::db::queries::todos::load_todos(database, 1)
+                    .await
+                    .unwrap(),
+                todos
+            );
+            crate::runs::lifecycle::settle(
+                database,
+                plan_id,
+                crate::runs::lifecycle::TerminalStatus::Interrupted,
+                Some("Disposable plan dispatch finished."),
             )
             .await
             .unwrap();
@@ -590,6 +710,7 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
             "create_project",
             json!({"title":"Created","directory":created.to_str().unwrap()}),
         ),
+        &[],
         crate::tools::web_fetch::public_only,
     )
     .await;
@@ -621,6 +742,7 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
             "create_project",
             json!({"title":"Missing","directory":fixture.root.join("missing").to_str().unwrap()}),
         ),
+        &[],
         crate::tools::web_fetch::public_only,
     )
     .await;
@@ -647,6 +769,7 @@ async fn real_scoped_file_dispatch_enforces_write_command_and_external_access() 
             "full-revoked",
             0,
             &call("set_chat_project", json!({"project_id":1})),
+            &[],
             crate::tools::web_fetch::public_only
         )
         .await
@@ -664,11 +787,24 @@ async fn dedicated_preference_write_preserves_runtime_fields_and_requires_curren
     test_support::execute(database, "insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,0,0),('other','other','admin',true,0,0)").await.unwrap();
     test_support::seed_chat(database, 1).await;
     let (resources, caller) = accepted_fixture::resources(&fixture).await;
-    let owner = caller.principal().clone();
-    // No fictitious model/empty second preference store is created.
-    assert!(save_chat_access(database, &owner, 1, AccessScope::ReadOnly)
+    let session = resources
+        .store
+        .identity()
+        .issue_session("owner", crate::storage::unix_timestamp().unwrap() as i64)
         .await
-        .is_err());
+        .unwrap();
+    let revoked = crate::identity::caller::AuthenticatedCaller::from_session(
+        resources.clone(),
+        session.token.clone(),
+    )
+    .await
+    .unwrap();
+    // No fictitious model/empty second preference store is created.
+    assert!(
+        save_chat_access(&resources, &caller, 1, AccessScope::ReadOnly)
+            .await
+            .is_err()
+    );
     assert!(
         crate::conversations::service::load_chat_runtime(database, 1)
             .await
@@ -681,7 +817,7 @@ async fn dedicated_preference_write_preserves_runtime_fields_and_requires_curren
     configuration.default_runtime = Some(
         kanto_contracts::conversations::sessions::DefaultRuntimeSelection {
             agent_id: "authoritative-agent".into(),
-            provider_id: "fixture-provider".into(),
+            provider_id: "openai".into(),
             model_id: "authoritative-model".into(),
             thinking_variant: kanto_contracts::providers::ThinkingVariant::High,
             model_selection: None,
@@ -690,7 +826,7 @@ async fn dedicated_preference_write_preserves_runtime_fields_and_requires_curren
     crate::configuration::service::save_verified(&resources, &caller, configuration)
         .await
         .unwrap();
-    save_chat_access(database, &owner, 1, AccessScope::ReadOnly)
+    save_chat_access(&resources, &caller, 1, AccessScope::ReadOnly)
         .await
         .unwrap();
     let mut selection = crate::conversations::service::load_chat_runtime(database, 1)
@@ -701,14 +837,14 @@ async fn dedicated_preference_write_preserves_runtime_fields_and_requires_curren
     assert_eq!(selection.model_id, "authoritative-model");
     assert_eq!(selection.access_scope, Some(AccessScope::ReadOnly));
     selection.model_id = "newer-model-selection".into();
-    crate::conversations::service::save_chat_runtime(database, &selection)
+    crate::conversations::service::save_chat_runtime(&caller, &selection)
         .await
         .unwrap();
-    save_chat_access(database, &owner, 1, AccessScope::FullAccess)
+    save_chat_access(&resources, &caller, 1, AccessScope::FullAccess)
         .await
         .unwrap();
     // A later generic save with stale Some(ReadOnly) still preserves the scope.
-    crate::conversations::service::save_chat_runtime(database, &selection)
+    crate::conversations::service::save_chat_runtime(&caller, &selection)
         .await
         .unwrap();
     let stored = crate::conversations::service::load_chat_runtime(database, 1)
@@ -722,20 +858,34 @@ async fn dedicated_preference_write_preserves_runtime_fields_and_requires_curren
         kanto_contracts::providers::ThinkingVariant::High
     );
     assert_eq!(stored.access_scope, Some(AccessScope::FullAccess));
+    resources
+        .store
+        .identity()
+        .revoke_session(&session.token)
+        .await
+        .unwrap();
+    assert!(
+        save_chat_access(&resources, &revoked, 1, AccessScope::WorkspaceWrite)
+            .await
+            .is_err()
+    );
+
     test_support::execute(database, "update users set enabled=false where id='owner'")
         .await
         .unwrap();
     assert!(
-        save_chat_access(database, &owner, 1, AccessScope::WorkspaceWrite)
+        save_chat_access(&resources, &caller, 1, AccessScope::WorkspaceWrite)
             .await
             .is_err()
     );
     store(database, "task-owner", &frozen(AccessScope::ReadOnly, None)).await;
     test_support::seed_task(database, 99, "owned task").await;
     test_support::attach_task_execution(database, 99, "owned", "task-owner", 1).await;
-    let other = crate::identity::Principal::verified("other".into(), "admin".into());
+    let other = crate::identity::caller::test_support::caller(&resources, "other")
+        .await
+        .unwrap();
     assert!(
-        save_chat_access(database, &other, 1, AccessScope::WorkspaceWrite)
+        save_chat_access(&resources, &other, 1, AccessScope::WorkspaceWrite)
             .await
             .is_err()
     );

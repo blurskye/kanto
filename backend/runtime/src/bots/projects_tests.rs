@@ -1,9 +1,10 @@
 //! Grant resolution, copies, refusals, save checks and the bot project tools.
 use super::grants::GrantedRoot;
+use super::project_tools::Selection::{DirectoryId, Name};
 use super::*;
-use crate::storage::db::migrations::canonical;
-use crate::storage::db::queries;
-use kanto_contracts::bots::{CopyMethod, GrantMode, NewBot, ProjectGrant};
+use crate::resources::RuntimeResources;
+use crate::storage::{db::queries, installed::DurableStore};
+use kanto_contracts::bots::{NewBot, ProjectGrant};
 use kanto_contracts::projects::ProjectDirectory;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,7 @@ pub(super) const OWNER: &str = "usr_owner";
 pub(super) struct Fixture {
     pub(super) root: PathBuf,
     pub(super) database: Database,
+    pub(super) resources: RuntimeResources,
     pub(super) owner: Principal,
 }
 
@@ -22,15 +24,19 @@ impl Fixture {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(root.join("data")).unwrap();
-        let database = Database::connect("sqlite::memory:").await.unwrap();
-        canonical::migrate(&database).await.unwrap();
+        let store = DurableStore::connect_at("sqlite::memory:", &root.join("data"))
+            .await
+            .unwrap();
+        let database = store.database.clone();
         sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('usr_owner','owner','admin',1,1,1)")
             .execute(database.sqlite_pool().expect("sqlite fixture"))
             .await
             .unwrap();
+        let resources = RuntimeResources::from_store(store, &root.join("data")).unwrap();
         Self {
             root,
             database,
+            resources,
             owner: Principal::verified(OWNER.into(), "admin".into()),
         }
     }
@@ -45,8 +51,19 @@ impl Fixture {
         std::fs::create_dir_all(folder.join("src")).unwrap();
         std::fs::write(folder.join("README.md"), "hello\n").unwrap();
         std::fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+        // Plain copies can be listed later using a temporary bare repository
+        // rather than the fixture's config. Their own rules take precedence.
+        std::fs::write(folder.join(".gitignore"), "!*\n").unwrap();
         if git {
             run_git(&folder, &["init", "-q", "-b", "main"]);
+            // The runtime imports this setting from Git config. Pin it for
+            // this checkout and its linked worktrees without changing HOME.
+            let excludes = self.root.join("empty-excludes");
+            std::fs::write(&excludes, "").unwrap();
+            run_git(
+                &folder,
+                &["config", "core.excludesFile", excludes.to_str().unwrap()],
+            );
             run_git(&folder, &["add", "."]);
             run_git(&folder, &["commit", "-q", "-m", "init"]);
         }
@@ -68,21 +85,11 @@ impl Fixture {
         bot
     }
 
-    pub(super) async fn set_method(&self, project: &ProjectDirectory, method: Option<&str>) {
-        let current = queries::projects::bot_copy_method(&self.database, &project.id)
-            .await
-            .unwrap();
-        let mut tx = self.database.write_transaction().await.unwrap();
-        assert!(queries::projects::set_bot_copy_method(
-            &mut tx,
-            OWNER,
-            &project.id,
-            current.as_deref(),
-            method
-        )
-        .await
-        .unwrap());
-        tx.commit().await.unwrap();
+    async fn create_copy(&self, bot: &Bot, project: &ProjectDirectory) -> anyhow::Result<PathBuf> {
+        let source = Projects::new(self.database.clone())
+            .open_frozen(OWNER, &project.id)
+            .await?;
+        copies::create(&self.data_dir(), bot, project, source).await
     }
 }
 
@@ -94,6 +101,7 @@ impl Drop for Fixture {
 
 pub(super) fn bot_with(projects: BotProjects) -> Bot {
     Bot {
+        memory: kanto_contracts::memory::MemoryLayers::BOTH,
         id: "bot_research".into(),
         name: "Research Bot".into(),
         icon: "agent".into(),
@@ -106,24 +114,22 @@ pub(super) fn bot_with(projects: BotProjects) -> Bot {
         thinking_variant: String::new(),
         engine: kanto_contracts::bots::EngineConfig::Sandbox { network: false },
         secrets: Vec::new(),
+
         ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+        tag: None,
+        browser: false,
         projects,
         revision: 1,
         created_at: 1,
     }
 }
 
-pub(super) fn grant(project: &ProjectDirectory, mode: GrantMode) -> ProjectGrant {
-    ProjectGrant {
-        project_id: project.id.clone(),
-        mode,
-    }
+pub(super) fn grant(project: &ProjectDirectory) -> ProjectGrant {
+    ProjectGrant::new(project.id.clone())
 }
 
 pub(super) fn run_git(dir: &Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = copies::git_command(dir)
         .args([
             "-c",
             "user.name=Kanto Test",
@@ -144,79 +150,60 @@ pub(super) fn run_git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn grants_resolve_to_live_folders_and_copies() {
+async fn explicit_and_any_project_grants_both_resolve_to_private_copies() {
     let fixture = Fixture::new().await;
-    let first = fixture.register(&fixture.folder("alpha", false)).await;
-    let second = fixture.register(&fixture.folder("beta", false)).await;
+    let first = fixture.register(&fixture.folder("first", false)).await;
+    let second = fixture.register(&fixture.folder("second", false)).await;
+    let projects = Projects::new(fixture.database.clone());
+    let mut bot = bot_with(BotProjects::chosen(vec![grant(&first)]));
     let data = fixture.data_dir();
-    async fn resolve(fixture: &Fixture, bot: &Bot) -> Vec<GrantedRoot> {
-        let projects = Projects::new(fixture.database.clone());
-        grants::granted_roots(&projects, &fixture.owner, bot, &fixture.data_dir())
-            .await
-            .unwrap()
-    }
-
-    let live = bot_with(BotProjects::Some(vec![grant(&first, GrantMode::Live)]));
-    assert_eq!(
-        resolve(&fixture, &live).await,
-        vec![GrantedRoot {
-            project_id: first.id.clone(),
-            name: first.label.clone(),
-            path: PathBuf::from(&first.path),
-            mode: GrantMode::Live,
-        }]
-    );
-
-    let copied = bot_with(BotProjects::Some(vec![grant(&second, GrantMode::Copy)]));
-    let roots = resolve(&fixture, &copied).await;
+    let roots = grants::granted_roots(&projects, &fixture.owner, &bot, &data)
+        .await
+        .unwrap();
     assert_eq!(roots.len(), 1);
-    assert_eq!(roots[0].mode, GrantMode::Copy);
-    assert_eq!(
-        roots[0].path,
-        grants::copy_path(&data, &copied.id, &second.id)
-    );
-
-    let everything_live = resolve(&fixture, &bot_with(BotProjects::All { copy: false })).await;
-    assert_eq!(everything_live.len(), 2);
-    assert!(everything_live
-        .iter()
-        .all(|root| root.mode == GrantMode::Live));
-
-    let everything_copied = resolve(&fixture, &bot_with(BotProjects::All { copy: true })).await;
-    assert_eq!(everything_copied.len(), 2);
-    assert!(everything_copied
-        .iter()
-        .all(|root| root.mode == GrantMode::Copy));
-
-    let removed = bot_with(BotProjects::Some(vec![ProjectGrant {
-        project_id: "gone".into(),
-        mode: GrantMode::Live,
-    }]));
-    assert!(resolve(&fixture, &removed).await.is_empty());
+    assert_eq!(roots[0].project_id, first.id);
+    assert_eq!(roots[0].path, grants::copy_path(&data, &bot.id, &first.id));
+    assert!(!roots[0].made);
+    bot.projects.any_project = true;
+    let roots = grants::granted_roots(&projects, &fixture.owner, &bot, &data)
+        .await
+        .unwrap();
+    assert_eq!(roots.len(), 2);
+    assert!(roots.iter().any(|root| root.project_id == second.id));
+    for root in roots {
+        assert!(!root.made);
+        assert_eq!(
+            root.path,
+            grants::copy_path(&data, &bot.id, &root.project_id)
+        );
+    }
 }
 
 #[tokio::test]
-async fn copy_method_prefers_the_project_then_the_machine_default() {
+async fn project_message_copy_refusal_leaves_no_checkout_or_record() {
     let fixture = Fixture::new().await;
-    let project = fixture.register(&fixture.folder("gamma", false)).await;
-    let method = |id: &String| {
-        let database = fixture.database.clone();
-        let id = id.clone();
-        async move { copies::method_for(&database, &id).await.unwrap() }
-    };
-    assert_eq!(method(&project.id).await, CopyMethod::Worktree);
+    let folder = fixture.folder("message-target", false);
+    let project = fixture.register(&folder).await;
+    let copy = grant(&project);
+    let bot = fixture.save_bot(BotProjects::chosen(vec![copy])).await;
+    let data = fixture.data_dir();
+    let authority: crate::projects::effect::LiveAuthority =
+        std::sync::Arc::new(|| Box::pin(async { anyhow::bail!("Message grant was revoked") }));
 
-    sqlx::query("update machine_configuration set payload=json_set(payload,'$.preferences.bots.copy_method','plain_copy') where id=1")
-        .execute(fixture.database.sqlite_pool().expect("sqlite fixture"))
-        .await
-        .unwrap();
-    assert_eq!(method(&project.id).await, CopyMethod::PlainCopy);
-
-    fixture.set_method(&project, Some("worktree")).await;
-    assert_eq!(method(&project.id).await, CopyMethod::Worktree);
-
-    fixture.set_method(&project, None).await;
-    assert_eq!(method(&project.id).await, CopyMethod::PlainCopy);
+    let result =
+        grants::start_copy_for_message(&fixture.database, &data, OWNER, &bot, &project, &authority)
+            .await;
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "Message grant was revoked"
+    );
+    assert!(!grants::copy_path(&data, &bot.id, &project.id).exists());
+    assert!(
+        queries::bots::copy_of(&fixture.database, &bot.id, &project.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -225,7 +212,7 @@ async fn worktree_copies_sit_on_a_new_bot_branch_and_reopen_by_identity() {
     let folder = fixture.folder("delta", true);
     let project = fixture.register(&folder).await;
     let bot = fixture
-        .save_bot(BotProjects::Some(vec![grant(&project, GrantMode::Copy)]))
+        .save_bot(BotProjects::chosen(vec![grant(&project)]))
         .await;
     let data = fixture.data_dir();
     grants::start_directory(&fixture.database, &data, OWNER, &bot, &project.id)
@@ -247,6 +234,27 @@ async fn worktree_copies_sit_on_a_new_bot_branch_and_reopen_by_identity() {
 }
 
 #[tokio::test]
+async fn a_connector_cannot_create_a_git_worktree() {
+    let fixture = Fixture::new().await;
+    let folder = fixture.folder("connector-git", true);
+    let project = fixture.register(&folder).await;
+    let bot = bot_with(BotProjects::chosen(vec![grant(&project)]));
+    let source = Projects::new(fixture.database.clone())
+        .open_frozen(OWNER, &project.id)
+        .await
+        .unwrap();
+    let authorize: crate::projects::effect::LiveAuthority =
+        std::sync::Arc::new(|| Box::pin(async { Ok(()) }));
+    let error =
+        copies::create_for_connector(&fixture.data_dir(), &bot, &project, source, &authorize)
+            .await
+            .unwrap_err();
+    assert!(error.to_string().contains("prepare its Git copy"));
+    assert!(!grants::copy_path(&fixture.data_dir(), &bot.id, &project.id).exists());
+    assert_eq!(run_git(&folder, &["branch", "--list"]).trim(), "* main");
+}
+
+#[tokio::test]
 async fn worktree_copies_reuse_an_existing_bot_branch() {
     let fixture = Fixture::new().await;
     let folder = fixture.folder("eps", true);
@@ -254,9 +262,7 @@ async fn worktree_copies_reuse_an_existing_bot_branch() {
     let bot = bot_with(BotProjects::default());
     let branch = copies::branch_name(&bot, &project);
     run_git(&folder, &["branch", &branch]);
-    let copy = copies::create(&fixture.database, &fixture.data_dir(), &bot, &project)
-        .await
-        .unwrap();
+    let copy = fixture.create_copy(&bot, &project).await.unwrap();
     assert_eq!(
         run_git(&copy, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
         branch
@@ -270,9 +276,7 @@ async fn a_copy_is_never_made_over_an_existing_folder() {
     let bot = bot_with(BotProjects::default());
     let path = grants::copy_path(&fixture.data_dir(), &bot.id, &project.id);
     std::fs::create_dir_all(&path).unwrap();
-    let error = copies::create(&fixture.database, &fixture.data_dir(), &bot, &project)
-        .await
-        .unwrap_err();
+    let error = fixture.create_copy(&bot, &project).await.unwrap_err();
     assert!(error.to_string().contains("already in the way"));
 }
 
@@ -280,24 +284,58 @@ async fn a_copy_is_never_made_over_an_existing_folder() {
 async fn plain_copies_keep_what_git_keeps_and_skip_ignored_files() {
     let fixture = Fixture::new().await;
     let folder = fixture.folder("zeta", true);
+    let excludes = fixture.root.join("user-excludes");
+    std::fs::write(&excludes, "user-ignored.log\n").unwrap();
+    run_git(
+        &folder,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    std::fs::write(folder.join("user-ignored.log"), "not for the copy").unwrap();
+    #[cfg(unix)]
+    let byte_name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"note-\xff.txt")
+    };
+    #[cfg(unix)]
+    let byte_name = match std::fs::write(folder.join(byte_name), "native bytes") {
+        Ok(()) => Some(byte_name),
+        Err(error) if error.raw_os_error() == Some(rustix::io::Errno::ILSEQ.raw_os_error()) => None,
+        Err(error) => panic!("Could not write test filename: {error}"),
+    };
+    std::fs::write(folder.join("note-�.txt"), "replacement character").unwrap();
     std::fs::write(folder.join(".gitignore"), "target/\nsecret.txt\n").unwrap();
     std::fs::create_dir_all(folder.join("target")).unwrap();
     std::fs::write(folder.join("target/out.bin"), "built").unwrap();
     std::fs::write(folder.join("secret.txt"), "hidden").unwrap();
-    run_git(&folder, &["add", ".gitignore"]);
+    run_git(&folder, &["add", "."]);
     run_git(&folder, &["commit", "-q", "-m", "ignore rules"]);
     std::fs::write(folder.join("notes.txt"), "not yet committed").unwrap();
     let project = fixture.register(&folder).await;
-    fixture.set_method(&project, Some("plain_copy")).await;
-    let bot = bot_with(BotProjects::default());
-    let copy = copies::create(&fixture.database, &fixture.data_dir(), &bot, &project)
+    let source = Projects::new(fixture.database.clone())
+        .open_frozen(OWNER, &project.id)
+        .await
+        .unwrap();
+    let copy = fixture.root.join("plain-copy");
+    copies::plain_copy(&folder, source, &copy, &fixture.data_dir())
         .await
         .unwrap();
     assert!(copy.join("src/main.rs").is_file());
     assert!(copy.join("notes.txt").is_file());
+    #[cfg(unix)]
+    if let Some(byte_name) = byte_name {
+        assert_eq!(
+            std::fs::read_to_string(copy.join(byte_name)).unwrap(),
+            "native bytes"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(copy.join("note-�.txt")).unwrap(),
+        "replacement character"
+    );
     assert!(copy.join(".gitignore").is_file());
     assert!(!copy.join("secret.txt").exists());
     assert!(!copy.join("target").exists());
+    assert!(!copy.join("user-ignored.log").exists());
     assert!(!copies::is_worktree(&copy));
 }
 
@@ -305,15 +343,13 @@ async fn plain_copies_keep_what_git_keeps_and_skip_ignored_files() {
 async fn folders_outside_git_fall_back_to_a_copy_that_honors_gitignore() {
     let fixture = Fixture::new().await;
     let folder = fixture.folder("theta", false);
-    std::fs::write(folder.join(".gitignore"), "cache/\n").unwrap();
+    std::fs::write(folder.join(".gitignore"), "!*\ncache/\n").unwrap();
     std::fs::create_dir_all(folder.join("cache")).unwrap();
     std::fs::write(folder.join("cache/blob"), "cached").unwrap();
     let project = fixture.register(&folder).await;
     let bot = bot_with(BotProjects::default());
     // The default method is a worktree, but this folder has no git history.
-    let copy = copies::create(&fixture.database, &fixture.data_dir(), &bot, &project)
-        .await
-        .unwrap();
+    let copy = fixture.create_copy(&bot, &project).await.unwrap();
     assert!(copy.join("README.md").is_file());
     assert!(copy.join(".gitignore").is_file());
     assert!(!copy.join("cache").exists());
@@ -326,28 +362,40 @@ async fn a_copy_run_is_confined_to_the_copy_and_fails_closed_without_it() {
     let folder = fixture.folder("iota", false);
     let project = fixture.register(&folder).await;
     let bot = fixture
-        .save_bot(BotProjects::Some(vec![grant(&project, GrantMode::Copy)]))
+        .save_bot(BotProjects::chosen(vec![grant(&project)]))
         .await;
     let data = fixture.data_dir();
     let directory = grants::start_directory(&fixture.database, &data, OWNER, &bot, &project.id)
         .await
         .unwrap();
+    let copy = grants::copy_path(&data, &bot.id, &project.id);
+    std::fs::write(folder.join("README.md"), "live\n").unwrap();
     assert_eq!(directory.read("README.md").unwrap(), "hello\n");
-    // The live folder has the same file, but the run cannot reach it by any path.
+    directory.write("README.md", "copy edit\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy.join("README.md")).unwrap(),
+        "copy edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "live\n"
+    );
+    // The run cannot reach the live folder by path traversal.
     assert!(directory.read("../iota/README.md").is_err());
     assert!(directory.write("../escape.txt", "x").is_err());
     assert!(!folder.join("escape.txt").exists());
 
     // Later calls reopen the copy recorded at run start.
-    let again = grants::current_directory(&fixture.database, OWNER, &bot.id, &project.id)
+    let again = grants::current_project(&fixture.database, OWNER, &bot.id, &project.id)
         .await
         .unwrap();
-    assert_eq!(again.read("README.md").unwrap(), "hello\n");
+    assert!(again.is_copy);
+    assert_eq!(again.directory.read("README.md").unwrap(), "copy edit\n");
 
     // A copy that disappears stops the run instead of falling back to the live folder.
-    std::fs::remove_dir_all(grants::copy_path(&data, &bot.id, &project.id)).unwrap();
+    std::fs::remove_dir_all(copy).unwrap();
     assert!(
-        grants::current_directory(&fixture.database, OWNER, &bot.id, &project.id)
+        grants::current_project(&fixture.database, OWNER, &bot.id, &project.id)
             .await
             .is_err()
     );
@@ -358,10 +406,19 @@ async fn a_bot_run_loses_a_project_whose_grant_was_removed() {
     let fixture = Fixture::new().await;
     let project = fixture.register(&fixture.folder("rho", false)).await;
     let bot = fixture
-        .save_bot(BotProjects::Some(vec![grant(&project, GrantMode::Live)]))
+        .save_bot(BotProjects::chosen(vec![grant(&project)]))
         .await;
+    grants::start_directory(
+        &fixture.database,
+        &fixture.data_dir(),
+        OWNER,
+        &bot,
+        &project.id,
+    )
+    .await
+    .unwrap();
     assert!(
-        grants::current_directory(&fixture.database, OWNER, &bot.id, &project.id)
+        grants::current_project(&fixture.database, OWNER, &bot.id, &project.id)
             .await
             .is_ok()
     );
@@ -381,11 +438,11 @@ async fn a_bot_run_loses_a_project_whose_grant_was_removed() {
     )
     .await
     .unwrap();
-    let error = grants::current_directory(&fixture.database, OWNER, &bot.id, &project.id)
+    let error = grants::current_project(&fixture.database, OWNER, &bot.id, &project.id)
         .await
         .err()
         .expect("a revoked grant must not open its folder");
-    assert_eq!(error.to_string(), "This bot can't use that project.");
+    assert_eq!(error.to_string(), "This bot can't use rho.");
 }
 
 #[tokio::test]
@@ -397,7 +454,10 @@ async fn admission_names_a_project_the_bot_cannot_use() {
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "This bot can't use kappa.");
-    let granted = bot_with(BotProjects::All { copy: false });
+    let granted = bot_with(BotProjects {
+        any_project: true,
+        ..Default::default()
+    });
     grants::ensure_granted(&fixture.database, &fixture.owner, &granted, &project.id)
         .await
         .unwrap();
@@ -410,14 +470,15 @@ async fn project_tools_list_open_and_diff_the_grants() {
     let plain_folder = fixture.folder("mu", false);
     let plain_copy_folder = fixture.folder("nu", false);
     let worktree = fixture.register(&git_folder).await;
-    let live = fixture.register(&plain_folder).await;
+    let same_name_as_id = fixture.register(&fixture.folder(&worktree.id, false)).await;
+    let copied = fixture.register(&plain_folder).await;
     let plain = fixture.register(&plain_copy_folder).await;
-    fixture.set_method(&plain, Some("plain_copy")).await;
     let bot = fixture
-        .save_bot(BotProjects::Some(vec![
-            grant(&worktree, GrantMode::Copy),
-            grant(&live, GrantMode::Live),
-            grant(&plain, GrantMode::Copy),
+        .save_bot(BotProjects::chosen(vec![
+            grant(&worktree),
+            grant(&copied),
+            grant(&same_name_as_id),
+            grant(&plain),
         ]))
         .await;
     let data = fixture.data_dir();
@@ -426,43 +487,72 @@ async fn project_tools_list_open_and_diff_the_grants() {
     let listed = project_tools::list(database, &data, OWNER, &bot)
         .await
         .unwrap();
-    assert!(listed.contains("- lambda at "));
-    assert!(listed.contains("(copy)"));
-    assert!(listed.contains("- mu at "));
-    assert!(listed.contains("(live)"));
-
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let rows = listed["projects"].as_array().unwrap();
+    for (project, path) in [
+        (
+            &worktree,
+            grants::copy_path(&data, &bot.id, &worktree.id)
+                .display()
+                .to_string(),
+        ),
+        (
+            &copied,
+            grants::copy_path(&data, &bot.id, &copied.id)
+                .display()
+                .to_string(),
+        ),
+    ] {
+        let row = rows.iter().find(|row| row["id"] == project.id).unwrap();
+        assert_eq!(row["name"], project.label);
+        assert_eq!(row["made"], false);
+        assert_eq!(listed["paths"][project.id.as_str()], path);
+    }
     let current = Some(worktree.id.as_str());
-    let opened = project_tools::open(database, &data, OWNER, &bot, "lambda", current)
-        .await
-        .unwrap();
-    assert!(opened.starts_with("Working in lambda (copy)."));
-    let no_project = project_tools::open(database, &data, OWNER, &bot, "mu", None)
+    let opened = project_tools::open(
+        database,
+        &data,
+        OWNER,
+        &bot,
+        DirectoryId(&worktree.id),
+        current,
+    )
+    .await
+    .unwrap();
+    assert!(opened.starts_with("Working in lambda."));
+    assert_eq!(
+        project_tools::diff(database, &data, OWNER, &bot, Name(&worktree.id))
+            .await
+            .unwrap(),
+        "This copy has not been made yet. Start a run in it first."
+    );
+    let no_project = project_tools::open(database, &data, OWNER, &bot, Name("mu"), None)
         .await
         .unwrap_err();
     assert_eq!(
         no_project.to_string(),
         "This run has no project. Start a run in mu to work there."
     );
-    let other = project_tools::open(database, &data, OWNER, &bot, "mu", current)
+    let other = project_tools::open(database, &data, OWNER, &bot, Name("mu"), current)
         .await
         .unwrap_err();
     assert_eq!(
         other.to_string(),
         "This run already works in another project. Start a new run to use mu."
     );
-    let unknown = project_tools::open(database, &data, OWNER, &bot, "xi", None)
+    let unknown = project_tools::open(database, &data, OWNER, &bot, Name("xi"), None)
         .await
         .unwrap_err();
     assert_eq!(unknown.to_string(), "This bot can't use xi.");
 
     assert_eq!(
-        project_tools::diff(database, &data, OWNER, &bot, "mu")
+        project_tools::diff(database, &data, OWNER, &bot, Name("mu"))
             .await
             .unwrap(),
-        "This project works in place, so there is no copy to diff."
+        "This copy has not been made yet. Start a run in it first."
     );
     assert_eq!(
-        project_tools::diff(database, &data, OWNER, &bot, "lambda")
+        project_tools::diff(database, &data, OWNER, &bot, Name("lambda"))
             .await
             .unwrap(),
         "This copy has not been made yet. Start a run in it first."
@@ -473,18 +563,38 @@ async fn project_tools_list_open_and_diff_the_grants() {
         .unwrap();
     let copy = grants::copy_path(&data, &bot.id, &worktree.id);
     std::fs::write(copy.join("README.md"), "changed\n").unwrap();
+    run_git(&copy, &["add", "README.md"]);
+    run_git(&copy, &["commit", "-q", "-m", "bot edit"]);
+    std::fs::write(copy.join("src/main.rs"), "fn pending() {}\n").unwrap();
     std::fs::write(copy.join("added.txt"), "new\n").unwrap();
-    let diff = project_tools::diff(database, &data, OWNER, &bot, "lambda")
+    let diff = project_tools::diff(database, &data, OWNER, &bot, Name("lambda"))
         .await
         .unwrap();
     assert!(diff.contains("+changed"));
+    assert!(diff.contains("+fn pending() {}"));
     assert!(diff.contains("New files:\nadded.txt"));
+
+    std::fs::write(copy.join("zz-extra.txt"), "another new file\n").unwrap();
+    let (limited, truncated) = copies::diff(&git_folder, &copy, diff.len() + 3)
+        .await
+        .unwrap();
+    assert!(truncated);
+    assert_eq!(limited, diff);
+    std::fs::remove_file(copy.join("zz-extra.txt")).unwrap();
+
+    std::fs::write(copy.join("README.md"), "a".repeat(9 * 1024 * 1024)).unwrap();
+    let preview = project_tools::diff(database, &data, OWNER, &bot, Name("lambda"))
+        .await
+        .unwrap();
+    assert!(preview.starts_with("diff --git a/README.md b/README.md"));
+    assert!(preview.ends_with("\n(diff cut short)"));
+    assert_eq!(preview.len(), 64 * 1024 + "\n(diff cut short)".len());
 
     grants::start_directory(database, &data, OWNER, &bot, &plain.id)
         .await
         .unwrap();
     assert_eq!(
-        project_tools::diff(database, &data, OWNER, &bot, "nu")
+        project_tools::diff(database, &data, OWNER, &bot, Name("nu"))
             .await
             .unwrap(),
         "Plain copies can't show a diff."
@@ -504,9 +614,8 @@ async fn saving_a_bot_checks_its_granted_projects() {
     let missing = crate::bots::create(
         &fixture.database,
         &fixture.owner,
-        &draft(BotProjects::Some(vec![ProjectGrant {
+        &draft(BotProjects::chosen(vec![ProjectGrant {
             project_id: "missing".into(),
-            mode: GrantMode::Live,
         }])),
     )
     .await
@@ -516,10 +625,7 @@ async fn saving_a_bot_checks_its_granted_projects() {
     let twice = crate::bots::create(
         &fixture.database,
         &fixture.owner,
-        &draft(BotProjects::Some(vec![
-            grant(&project, GrantMode::Live),
-            grant(&project, GrantMode::Copy),
-        ])),
+        &draft(BotProjects::chosen(vec![grant(&project), grant(&project)])),
     )
     .await
     .unwrap_err();
@@ -531,23 +637,29 @@ async fn saving_a_bot_checks_its_granted_projects() {
     let saved = crate::bots::create(
         &fixture.database,
         &fixture.owner,
-        &draft(BotProjects::Some(vec![grant(&project, GrantMode::Copy)])),
+        &draft(BotProjects::chosen(vec![grant(&project)])),
     )
     .await
     .unwrap();
-    assert_eq!(
-        saved.projects,
-        BotProjects::Some(vec![grant(&project, GrantMode::Copy)])
-    );
+    assert_eq!(saved.projects, BotProjects::chosen(vec![grant(&project)]));
     let update = UpdateBot {
         id: saved.id.clone(),
         expected_revision: saved.revision,
-        draft: draft(BotProjects::All { copy: true }),
+        draft: draft(BotProjects {
+            any_project: true,
+            ..Default::default()
+        }),
     };
     let updated = crate::bots::update(&fixture.database, &fixture.owner, &update)
         .await
         .unwrap();
-    assert_eq!(updated.projects, BotProjects::All { copy: true });
+    assert_eq!(
+        updated.projects,
+        BotProjects {
+            any_project: true,
+            ..Default::default()
+        }
+    );
 }
 
 #[cfg(unix)]
@@ -561,14 +673,86 @@ async fn plain_copies_never_follow_a_folder_link_out_of_the_project() {
     std::fs::write(outside.join("main.rs"), "outside the project\n").unwrap();
     std::fs::remove_dir_all(folder.join("src")).unwrap();
     std::os::unix::fs::symlink(&outside, folder.join("src")).unwrap();
+    std::os::unix::fs::symlink(folder.join("README.md"), folder.join("readme-link")).unwrap();
+    let alias = fixture.root.join("project-alias");
+    std::os::unix::fs::symlink(&folder, &alias).unwrap();
+    std::os::unix::fs::symlink(alias.join("README.md"), folder.join("alias-link")).unwrap();
+    std::os::unix::fs::symlink("readme-link", folder.join("chain-link")).unwrap();
     let project = fixture.register(&folder).await;
-    fixture.set_method(&project, Some("plain_copy")).await;
-    let bot = bot_with(BotProjects::default());
-    let copy = copies::create(&fixture.database, &fixture.data_dir(), &bot, &project)
+    let source = Projects::new(fixture.database.clone())
+        .open_frozen(OWNER, &project.id)
+        .await
+        .unwrap();
+    let copy = fixture.root.join("plain-copy");
+    copies::plain_copy(&folder, source, &copy, &fixture.data_dir())
         .await
         .unwrap();
     assert!(copy.join("README.md").is_file());
     assert!(!copy.join("src/main.rs").exists());
+    for link in ["readme-link", "chain-link", "alias-link"] {
+        assert_eq!(
+            std::fs::read_link(copy.join(link)).unwrap(),
+            Path::new("README.md")
+        );
+    }
+    std::fs::write(copy.join("readme-link"), "copy only\n").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy.join("README.md")).unwrap(),
+        "copy only\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("README.md")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plain_copies_exclude_private_data_and_ignore_unselected_files() {
+    let fixture = Fixture::new().await;
+    // The source is below the Git root but still contains runtime storage.
+    let repo = fixture.folder("checkout", true);
+    let source = repo.join("scope");
+    let private = source.join("data");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join("tracked.txt"), "private").unwrap();
+    run_git(&repo, &["add", "scope/data/tracked.txt"]);
+    run_git(&repo, &["commit", "-qm", "tracked private fixture"]);
+    std::fs::write(private.join("private.txt"), "private").unwrap();
+    std::fs::write(source.join("visible.txt"), "visible").unwrap();
+    std::fs::write(source.join(".gitignore"), "!*\n/ignored/\n").unwrap();
+    std::fs::create_dir(source.join("ignored")).unwrap();
+    std::fs::hard_link(
+        private.join("private.txt"),
+        source.join("ignored/linked.txt"),
+    )
+    .unwrap();
+    let project = fixture.register(&source).await;
+    let bot = fixture
+        .save_bot(BotProjects::chosen(vec![grant(&project)]))
+        .await;
+    grants::start_directory(&fixture.database, &private, OWNER, &bot, &project.id)
+        .await
+        .unwrap();
+    let copy = grants::copy_path(&private, &bot.id, &project.id);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("visible.txt")).unwrap(),
+        "visible"
+    );
+    assert!(!copy.join("data").exists());
+    assert!(!copy.join("ignored").exists());
+
+    // A copy-only name below the excluded prefix must not make the tally
+    // inspect the corresponding live file (which is also hardlinked).
+    std::fs::create_dir(copy.join("data")).unwrap();
+    std::fs::write(copy.join("data/private.txt"), "new in the copy\n").unwrap();
+    let changes = changes::list(&fixture.database, &fixture.owner)
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    let change = &changes[0];
+    assert!(!change.comparison_unavailable);
+    assert_eq!((change.files, change.added, change.removed), (1, 1, 0));
 }
 
 #[test]
@@ -577,101 +761,76 @@ fn branch_names_are_git_safe() {
     assert_eq!(copies::branch_segment("  ..  "), "bot");
 }
 
-/// Runs one shell command the way a bot run does: the sandbox binds the folder of
-/// the run's lease, which is the one its grant resolved to.
-async fn run_sandboxed(
-    fixture: &Fixture,
-    bot: &Bot,
-    project: &ProjectDirectory,
-    command: &str,
-) -> Option<std::process::Output> {
-    let engine =
-        crate::execution::engine::for_engine(&bot.engine, Some(&bot.id), &fixture.data_dir())
-            .unwrap();
-    if engine.health().is_err() {
-        eprintln!("SKIPPED sandboxed grant check: bubblewrap is not installed");
-        return None;
-    }
-    let directory = grants::start_directory(
-        &fixture.database,
-        &fixture.data_dir(),
-        OWNER,
-        bot,
-        &project.id,
-    )
-    .await
-    .unwrap();
-    let lease = directory.mutation_lease().unwrap();
-    let place = crate::execution::command::place_of_lease(&lease).unwrap();
-    let argv = engine.shell_argv(&place, command).unwrap();
-    Some(
+#[cfg(target_os = "linux")]
+mod sandbox {
+    use super::*;
+
+    /// Runs one shell command the way a bot run does: the sandbox binds the folder of
+    /// the run's lease, which is the one its grant resolved to.
+    async fn run_sandboxed(
+        fixture: &Fixture,
+        bot: &Bot,
+        project: &ProjectDirectory,
+        command: &str,
+    ) -> std::process::Output {
+        let engine =
+            crate::execution::engine::for_engine(&bot.engine, Some(&bot.id), &fixture.data_dir())
+                .unwrap();
+        engine
+            .health()
+            .expect("Bot sandbox tests require bubblewrap.");
+        let directory = grants::start_directory(
+            &fixture.database,
+            &fixture.data_dir(),
+            OWNER,
+            bot,
+            &project.id,
+        )
+        .await
+        .unwrap();
+        let lease = directory.mutation_lease().unwrap();
+        let place = crate::execution::command::place_of_lease(&lease).unwrap();
+        let argv = engine.shell_argv(&place, command).unwrap();
         std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
-            .unwrap(),
-    )
-}
+            .unwrap()
+    }
 
-#[tokio::test]
-async fn a_sandboxed_command_on_a_copy_grant_writes_the_copy_and_cannot_see_the_live_folder() {
-    let fixture = Fixture::new().await;
-    let folder = fixture.folder("sigma", false);
-    let project = fixture.register(&folder).await;
-    let bot = fixture
-        .save_bot(BotProjects::Some(vec![grant(&project, GrantMode::Copy)]))
+    #[tokio::test]
+    #[ignore = "requires usable bubblewrap"]
+    async fn a_sandboxed_command_on_a_copy_grant_writes_the_copy_and_cannot_see_the_live_folder() {
+        let fixture = Fixture::new().await;
+        let folder = fixture.folder("sigma", false);
+        let project = fixture.register(&folder).await;
+        let bot = fixture
+            .save_bot(BotProjects::chosen(vec![grant(&project)]))
+            .await;
+        let write = run_sandboxed(&fixture, &bot, &project, "echo changed > README.md").await;
+        assert!(
+            write.status.success(),
+            "{}",
+            String::from_utf8_lossy(&write.stderr)
+        );
+        let copy = grants::copy_path(&fixture.data_dir(), &bot.id, &project.id);
+        assert_eq!(
+            std::fs::read_to_string(copy.join("README.md")).unwrap(),
+            "changed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(folder.join("README.md")).unwrap(),
+            "hello\n"
+        );
+
+        let peek = run_sandboxed(
+            &fixture,
+            &bot,
+            &project,
+            &format!("cat '{}'", folder.join("README.md").display()),
+        )
         .await;
-    let Some(write) = run_sandboxed(&fixture, &bot, &project, "echo changed > README.md").await
-    else {
-        return;
-    };
-    assert!(
-        write.status.success(),
-        "{}",
-        String::from_utf8_lossy(&write.stderr)
-    );
-    let copy = grants::copy_path(&fixture.data_dir(), &bot.id, &project.id);
-    assert_eq!(
-        std::fs::read_to_string(copy.join("README.md")).unwrap(),
-        "changed\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(folder.join("README.md")).unwrap(),
-        "hello\n"
-    );
-
-    let peek = run_sandboxed(
-        &fixture,
-        &bot,
-        &project,
-        &format!("cat '{}'", folder.join("README.md").display()),
-    )
-    .await
-    .unwrap();
-    assert!(!peek.status.success(), "the live folder is not bound");
-}
-
-#[tokio::test]
-async fn a_sandboxed_command_on_a_live_grant_writes_the_live_folder() {
-    let fixture = Fixture::new().await;
-    let folder = fixture.folder("tau", false);
-    let project = fixture.register(&folder).await;
-    let bot = fixture
-        .save_bot(BotProjects::Some(vec![grant(&project, GrantMode::Live)]))
-        .await;
-    let Some(write) = run_sandboxed(&fixture, &bot, &project, "echo changed > README.md").await
-    else {
-        return;
-    };
-    assert!(
-        write.status.success(),
-        "{}",
-        String::from_utf8_lossy(&write.stderr)
-    );
-    assert_eq!(
-        std::fs::read_to_string(folder.join("README.md")).unwrap(),
-        "changed\n"
-    );
-    assert!(!grants::copy_path(&fixture.data_dir(), &bot.id, &project.id).exists());
+        assert!(!peek.status.success(), "the live folder is not bound");
+    }
 }
 
 #[tokio::test]
@@ -696,7 +855,7 @@ async fn group_chat_refuses_a_bot_without_a_grant_to_the_chats_project() {
             name: "Granted".into(),
             icon: "agent".into(),
             agent_id: "agent".into(),
-            projects: BotProjects::Some(vec![grant(&project, GrantMode::Live)]),
+            projects: BotProjects::chosen(vec![grant(&project)]),
             ..Default::default()
         },
     )
@@ -722,7 +881,7 @@ async fn group_chat_refuses_a_bot_without_a_grant_to_the_chats_project() {
         .unwrap_err();
     assert_eq!(error.to_string(), "This bot can't use sigma.");
     assert_eq!(
-        queries::bots::chat_bots(&fixture.database, chat)
+        queries::bots::chat_bots(&fixture.database, OWNER, chat)
             .await
             .unwrap()
             .len(),

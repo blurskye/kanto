@@ -31,7 +31,7 @@ async fn questions_http_answer_once_only_by_chat_owner() {
     let other = identity.issue_session("other", now).await.unwrap().token;
     let chat = store.create_chat("Question fixture").await.unwrap();
     sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values('question-run',$1,$2,'running','running')")
-        .bind(chat).bind(json!({"execution_principal":"owner"}).to_string()).execute(pool).await.unwrap();
+        .bind(chat).bind(json!({"execution_principal":"owner","chat_id":chat,"prompt":"Question fixture"}).to_string()).execute(pool).await.unwrap();
     let questions =
         json!([{"question":"Which color?", "options":[{"label":"Red"},{"label":"Blue"}]}]);
     sqlx::query("insert into pending_questions(id,chat_id,run_id,tool_call_id,questions_json,created_at,status) values('question-id',$1,'question-run','call',$2,$3,'pending')")
@@ -78,12 +78,18 @@ async fn questions_http_answer_once_only_by_chat_owner() {
             .unwrap();
     assert_eq!(stored.status, QuestionStatus::Answered);
     assert_eq!(stored.answers, Some(vec![vec!["Green".into()]]));
-    assert!(!app
-        .oneshot(request(&owner, answer))
-        .await
-        .unwrap()
-        .status()
-        .is_success());
+    let replay = app.clone().oneshot(request(&owner, answer)).await.unwrap();
+    assert!(replay.status().is_success(), "{:?}", replay.status());
+    let replay: PendingQuestion =
+        serde_json::from_slice(&to_bytes(replay.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    assert_eq!(replay, stored);
+    assert_eq!(
+        app.oneshot(request(&owner, json!([["Red"]])))
+            .await
+            .unwrap()
+            .status(),
+        axum::http::StatusCode::CONFLICT
+    );
     let events = kanto_runtime::runs::events::events_after(&store.database, "question-run", 0)
         .await
         .unwrap();
@@ -125,7 +131,8 @@ async fn bots_asks_http_only_the_owner_can_answer_and_first_answer_wins() {
     for (token, allow, status) in [
         (&other, true, 403),
         (&owner, false, 200),
-        (&owner, true, 200),
+        (&owner, false, 200),
+        (&owner, true, 409),
     ] {
         let request = Request::builder()
             .method("POST")

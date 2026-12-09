@@ -14,7 +14,7 @@ where
         scope: GitScope,
         authority: A,
     ) -> Result<Self> {
-        Self::open_with_lock(resources, runtime, principal, scope, authority, true).await
+        Self::open_repository(resources, runtime, principal, scope, authority, true).await
     }
     pub(super) async fn open_read(
         resources: &'a RuntimeResources,
@@ -23,9 +23,31 @@ where
         scope: GitScope,
         authority: A,
     ) -> Result<Self> {
-        Self::open_with_lock(resources, runtime, principal, scope, authority, false).await
+        Self::open_repository(resources, runtime, principal, scope, authority, false).await
     }
-    async fn open_with_lock(
+    pub(super) async fn open_checkout(
+        resources: &'a RuntimeResources,
+        runtime: &str,
+        principal: &'a Principal,
+        scope: GitScope,
+        authority: A,
+    ) -> Result<Self> {
+        Self::open_bound(resources, runtime, principal, scope, authority, false).await
+    }
+    async fn open_repository(
+        resources: &'a RuntimeResources,
+        runtime: &str,
+        principal: &'a Principal,
+        scope: GitScope,
+        authority: A,
+        mutation: bool,
+    ) -> Result<Self> {
+        let mut bench =
+            Self::open_bound(resources, runtime, principal, scope, authority, mutation).await?;
+        bench.git_version = bench.fixed(&["--version"]).await?;
+        Ok(bench)
+    }
+    async fn open_bound(
         resources: &'a RuntimeResources,
         runtime: &str,
         principal: &'a Principal,
@@ -61,8 +83,8 @@ where
         };
         let root = std::fs::read_link(format!("/proc/self/fd/{}", lease.as_raw_fd()))?;
         ensure!(root.is_absolute(), "Project directory is unavailable.");
-        let repository = context::Repository::open(&projects, principal, &root, &lease).await?;
-        let mut bench = Self {
+        let repository = Repository::open(&projects, principal, &root, &lease).await?;
+        let bench = Self {
             resources,
             principal,
             scope,
@@ -78,7 +100,6 @@ where
         };
         bench.authorize().await?;
         bench.metadata_safety().await?;
-        bench.git_version = bench.fixed(&["--version"]).await?;
         Ok(bench)
     }
     pub(super) async fn authorize(&self) -> Result<()> {
@@ -124,14 +145,14 @@ where
         Ok(())
     }
     pub(super) fn invocation(&self, args: &[String]) -> Result<String> {
-        let git = ["/run/current-system/sw/bin/git", "/usr/bin/git", "/bin/git"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).is_file())
+        let git = crate::execution::command::system_tool("git")
             .context("Install system Git on this runtime.")?;
         // Explicit metadata/work tree; fixed executable; no prompts, global config, hooks,
         // replacement objects, lazy fetch, fsmonitor, external diff, signing or pagers.
         let mut words = vec![
-            git.to_owned(),
+            git.to_str()
+                .context("System Git path must be UTF-8")?
+                .to_owned(),
             format!("--git-dir={}", self.git_dir().display()),
             "--no-pager".into(),
         ];
@@ -158,12 +179,19 @@ where
         words.extend_from_slice(args);
         // Do not ask Git to rediscover/follow the .git or commondir pointer. Both
         // resolved locations were pinned through grants and revalidated above.
-        Ok(format!("GIT_COMMON_DIR={} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_OPTIONAL_LOCKS=0 LC_ALL=C {}",
-            quote(self.common_dir().to_str().context("Git common directory must be UTF-8")?), words.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")))
+        Ok(format!(
+            "GIT_COMMON_DIR={} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_OPTIONAL_LOCKS=0 LC_ALL=C {}",
+            quote(
+                self.common_dir()
+                    .to_str()
+                    .context("Git common directory must be UTF-8")?
+            ),
+            words.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" ")
+        ))
     }
-    pub(super) async fn command_observed(
+    pub(super) async fn run_command(
         &self,
-        command: String,
+        request: &crate::execution::command::CheckedCommand,
         input: Option<Vec<u8>>,
     ) -> Result<crate::execution::command::CommandResult> {
         self.authorize().await?;
@@ -176,6 +204,35 @@ where
                 }
             }
         };
+        let authority = self.effect_authority();
+        let repository = self.repository.clone();
+        let root = self.root.clone();
+        let standalone = self.standalone_write;
+        let lease = std::sync::Arc::new(self.lease.try_clone()?);
+        let before_spawn: crate::projects::effect::LiveAuthority = std::sync::Arc::new(move || {
+            let authority = authority.clone();
+            let repository = repository.clone();
+            let root = root.clone();
+            let lease = lease.clone();
+            Box::pin(async move {
+                authority().await?;
+                repository.recheck(&root, &lease, standalone).await?;
+                authority().await
+            })
+        });
+        crate::execution::command::run_authorized_with_input(
+            &self.resources.handles.lifecycle,
+            self.lease.try_clone()?,
+            request,
+            input,
+            before_spawn,
+            crate::execution::engine::host(),
+            stop,
+        )
+        .await
+    }
+
+    pub(super) fn effect_authority(&self) -> crate::projects::effect::LiveAuthority {
         let resources = self.resources.clone();
         let principal = self.principal.clone();
         let scope = self.scope.clone();
@@ -184,23 +241,21 @@ where
         let from_run = gate.is_some();
         let revision = self.policy_revision;
         let repository = self.repository.clone();
-        let root = self.root.clone();
-        let lease = std::sync::Arc::new(self.lease.try_clone()?);
-        let before_spawn: crate::projects::effect::LiveAuthority = std::sync::Arc::new(move || {
+        std::sync::Arc::new(move || {
             let resources = resources.clone();
             let principal = principal.clone();
             let scope = scope.clone();
             let authority = authority.clone();
             let gate = gate.clone();
             let repository = repository.clone();
-            let root = root.clone();
-            let lease = lease.clone();
             Box::pin(async move {
                 authority().await?;
                 context::authorize_scope(&resources, &principal, &scope).await?;
-                Projects::new(resources.store.database.clone())
+                let projects = Projects::new(resources.store.database.clone());
+                projects
                     .authorize(&principal, &scope.project_directory_id)
                     .await?;
+                repository.authorize(&projects, &principal).await?;
                 if let Some(gate) = gate {
                     gate.recheck().await?;
                 }
@@ -233,27 +288,11 @@ where
                 }
                 authority().await?;
                 let projects = Projects::new(resources.store.database.clone());
-                repository.authorize(&projects, &principal).await?;
-                repository.recheck(&root, &lease).await
+                repository.authorize(&projects, &principal).await
             })
-        });
-        crate::execution::command::run_authorized_with_input(
-            &self.resources.handles.lifecycle,
-            self.lease.try_clone()?,
-            &RunCommand {
-                command,
-                cwd: ".".into(),
-                timeout_seconds: Some(30),
-                background: false,
-                notify: None,
-            },
-            input,
-            before_spawn,
-            crate::execution::engine::host(),
-            stop,
-        )
-        .await
+        })
     }
+
     pub(super) async fn command(&self, command: String) -> Result<String> {
         self.command_with_input(command, None).await
     }
@@ -263,20 +302,15 @@ where
         command: String,
         input: Option<Vec<u8>>,
     ) -> Result<String> {
-        operations::checked_command(self.command_observed(command, input).await?)
+        let request = command_request(command)?;
+        operations::checked_command(self.run_command(&request, input).await?)
     }
     pub(super) fn pipeline(&self, script: String) -> Result<String> {
-        let bash = [
-            "/run/current-system/sw/bin/bash",
-            "/usr/bin/bash",
-            "/bin/bash",
-        ]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).is_file())
-        .context("Install system Bash for bounded Git pipelines with truthful exit status.")?;
+        let bash = crate::execution::command::system_tool("bash")
+            .context("Install system Bash for bounded Git pipelines with truthful exit status.")?;
         Ok(format!(
             "{} --noprofile --norc -o pipefail -c {}",
-            quote(bash),
+            quote(bash.to_str().context("System Bash path must be UTF-8")?),
             quote(&script)
         ))
     }
@@ -287,6 +321,18 @@ where
         self.git(&args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
             .await
     }
+}
+
+pub(super) fn command_request(
+    command: String,
+) -> Result<crate::execution::command::CheckedCommand> {
+    crate::execution::command::CheckedCommand::new(RunCommand {
+        command,
+        cwd: ".".into(),
+        timeout_seconds: Some(30),
+        background: false,
+        notify: None,
+    })
 }
 
 pub(super) fn quote(value: &str) -> String {

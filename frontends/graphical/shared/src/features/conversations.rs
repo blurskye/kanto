@@ -1,4 +1,5 @@
 //! Root conversation navigation; chat sessions retain local buffers, not authority.
+pub(crate) mod botchat;
 pub(crate) mod browse;
 pub(crate) mod composer;
 pub(crate) mod history;
@@ -17,20 +18,13 @@ use crate::features::conversations::state::SidebarChat;
 use crate::models::AppState;
 use dioxus::prelude::*;
 use kanto_client::{connection::ClientError, conversations::ConversationConnection};
-use kanto_contracts::conversations::sessions::DefaultRuntimeSelection;
 
-fn show_action_failure(mut app: Signal<AppState>, message: &'static str) {
-    app.write().ui.shortcut_status = Some(message.into());
-    super::shortcuts::clear_shortcut_status(app);
+const FORK_FAILURE: &str = "Couldn't fork the chat.";
+pub(crate) const OPEN_FAILURE: &str = "Couldn't open the chat.";
+
+pub(crate) fn show_open_failure(app: Signal<AppState>) {
+    crate::features::notice::show(app, OPEN_FAILURE);
 }
-
-fn clear_action_failure(mut app: Signal<AppState>, message: &'static str) {
-    if app.peek().ui.shortcut_status.as_deref() == Some(message) {
-        app.write().ui.shortcut_status = None;
-    }
-}
-
-const FORK_FAILURE: &str = "Couldn't fork the chat. Try again.";
 
 pub(crate) fn fork(mut app: Signal<AppState>, through: i64) {
     chat_sessions::prepare(app);
@@ -38,7 +32,7 @@ pub(crate) fn fork(mut app: Signal<AppState>, through: i64) {
         return;
     }
     let source = run_view::capture(app);
-    clear_action_failure(app, FORK_FAILURE);
+    crate::features::notice::withdraw(app, FORK_FAILURE);
     app.write().chat.conversation_pending = true;
     source.clone().spawn(async move {
         let result = async {
@@ -76,7 +70,7 @@ pub(crate) fn fork(mut app: Signal<AppState>, through: i64) {
         if result.is_err() && source.authority_current() {
             app.write().chat.conversation_pending = false;
             if source.current() {
-                show_action_failure(app, FORK_FAILURE);
+                crate::features::notice::show(app, FORK_FAILURE);
             }
         }
     });
@@ -103,17 +97,14 @@ mod navigation_tests {
                 state
             });
             use_hook(move || fork(app, 17));
-            rsx! { crate::routes::ShortcutStatus { app } }
+            rsx! { crate::features::notice::NoticeHost { app } }
         }
         let mut dom = VirtualDom::new(root);
         dom.rebuild_in_place();
         dom.render_immediate_to_vec();
         let html = dioxus::ssr::render(&dom);
-        assert_eq!(html.matches("class=\"kanto-toast ").count(), 1);
-        assert!(
-            html.contains("Couldn&#39;t fork the chat. Try again."),
-            "{html}"
-        );
+        assert_eq!(html.matches("class=\"kanto-toast\"").count(), 1);
+        assert!(html.contains("Couldn&#39;t fork the chat."), "{html}");
     }
 
     #[test]
@@ -148,30 +139,100 @@ pub(crate) fn start_new_chat(app: Signal<AppState>) {
 }
 
 /// True only when the new-chat destination is active and safe to change.
-pub(crate) fn try_start_new_chat(app: Signal<AppState>) -> bool {
+pub(crate) fn try_start_new_chat(mut app: Signal<AppState>) -> bool {
     if chat_sessions::state::blocker(&app.peek()).is_some() {
         return false;
     }
-    navigate(app, 0, chat_sessions::state::activate);
+    if let Err(error) = navigate(app, 0, chat_sessions::state::activate) {
+        crate::features::notice::show(app, error);
+        return false;
+    }
     app.peek().chat.selected_chat == 0
         && app.peek().chat_sessions.active_key()
             == chat_sessions::Key::capture(&app.peek(), 0).as_ref()
 }
 
-pub(crate) fn load_chat_by_id(app: Signal<AppState>, chat_id: usize) {
-    load(app, chat_id, chat_sessions::state::activate);
+pub(crate) fn load_chat_by_id(mut app: Signal<AppState>, chat_id: usize) -> bool {
+    if let Err(error) = try_load_chat_by_id(app, chat_id) {
+        crate::features::notice::show(app, error);
+        return false;
+    }
+    true
+}
+
+pub(crate) fn try_load_chat_by_id(
+    app: Signal<AppState>,
+    chat_id: usize,
+) -> Result<(), &'static str> {
+    load(app, chat_id, chat_sessions::state::activate, None)
 }
 
 /// Opens a chat picked from a list (sidebar, search, dashboard). An untouched
 /// New chat tab gives its place to the chat instead of staying open beside it.
-pub(crate) fn open_listed_chat(app: Signal<AppState>, chat_id: usize) {
-    load(app, chat_id, chat_sessions::state::open_in_place);
+pub(crate) fn open_listed_chat(mut app: Signal<AppState>, chat_id: usize) -> bool {
+    if let Err(error) = load(app, chat_id, chat_sessions::state::open_in_place, None) {
+        crate::features::notice::show(app, error);
+        return false;
+    }
+    true
+}
+
+/// Run a follow-up only after the authenticated transcript is installed and visible.
+pub(crate) fn open_dashboard_chat(
+    app: Signal<AppState>,
+    chat_id: usize,
+    phone_dashboard: Option<Signal<bool>>,
+    opened: impl FnOnce() + 'static,
+) -> Result<(), &'static str> {
+    let activate: Activate = if phone_dashboard.is_some() {
+        chat_sessions::state::activate
+    } else {
+        chat_sessions::state::open_in_place
+    };
+    let router = try_consume_context::<dioxus::router::RouterContext>();
+    let viewport = try_consume_context::<crate::Viewport>();
+    let frame_width = try_consume_context::<crate::features::workspace::FrameWidth>();
+    let opened = move || {
+        let layout = crate::routes::adaptive_layout(viewport);
+        let phone = layout == crate::routes::AdaptiveLayout::Mobile;
+        let visible = {
+            let state = app.peek();
+            let chat_route = router.is_none_or(|router| {
+                matches!(
+                    router.current::<crate::routes::AppRoute>(),
+                    crate::routes::AppRoute::Chat {}
+                )
+            });
+            chat_route
+                && state.ui.active_modal.is_none()
+                && crate::features::projects::editor::showing(&state).is_none()
+                && !crate::features::workspace::replaces_conversation(&state, phone, frame_width)
+                && phone_dashboard.map_or_else(
+                    || {
+                        !state.ui.desktop_scheduled
+                            && !crate::features::workspace::tabs::showing(&state)
+                    },
+                    |dashboard| {
+                        !state.ui.sidebar_open && dashboard.try_peek().is_ok_and(|open| !*open)
+                    },
+                )
+        };
+        if visible {
+            opened();
+        }
+    };
+    load(app, chat_id, activate, Some(Box::new(opened)))
 }
 
 type Activate = fn(&mut AppState, usize) -> Result<bool, &'static str>;
 
-fn load(app: Signal<AppState>, chat_id: usize, activate: Activate) {
-    let changed = navigate(app, chat_id, activate);
+fn load(
+    app: Signal<AppState>,
+    chat_id: usize,
+    activate: Activate,
+    opened: Option<Box<dyn FnOnce()>>,
+) -> Result<(), &'static str> {
+    let changed = navigate(app, chat_id, activate)?;
     let retry_current = {
         let state = app.peek();
         state.chat.selected_chat == chat_id
@@ -179,8 +240,9 @@ fn load(app: Signal<AppState>, chat_id: usize, activate: Activate) {
             && chat_sessions::state::blocker(&state).is_none()
     };
     if chat_id > 0 && (changed || retry_current) {
-        read_selected_chat(app, true);
+        read_selected_chat(app, true, opened);
     }
+    Ok(())
 }
 
 // Existing explicit Delete invalidates this legacy VIEW-cache address only.
@@ -190,34 +252,39 @@ fn transcript_scope(runtime_id: &str, chat_id: usize) -> String {
     format!("transcript::{runtime_id}::{chat_id}")
 }
 
-fn navigate(mut app: Signal<AppState>, chat_id: usize, activate: Activate) -> bool {
+fn navigate(
+    mut app: Signal<AppState>,
+    chat_id: usize,
+    activate: Activate,
+) -> Result<bool, &'static str> {
     chat_sessions::prepare(app);
     // Repeated New/current-tab activation is a no-op even during IME/admission.
-    if app.peek().chat.selected_chat == chat_id
-        && chat_sessions::Key::capture(&app.peek(), chat_id).as_ref()
-            == app.peek().chat_sessions.active_key()
-    {
-        return false;
+    let already_active = {
+        let state = app.peek();
+        state.chat.selected_chat == chat_id
+            && chat_sessions::Key::capture(&state, chat_id).as_ref()
+                == state.chat_sessions.active_key()
+    };
+    if already_active && !crate::features::workspace::tabs::showing(&app.peek()) {
+        return Ok(false);
     }
-    let blocker = chat_sessions::state::blocker(&app.peek());
-    if let Some(error) = blocker {
-        app.write().chat.submission_notice = Some(error.into());
-        return false;
+    if let Some(error) = chat_sessions::state::blocker(&app.peek()) {
+        return Err(error);
     }
-    chat_sessions::freeze_live(app);
-    let result = app.with_mut(|state| activate(state, chat_id));
-    match result {
-        Ok(changed) => {
-            if changed {
-                crate::primitives::focus::current().invalidate();
-            }
-            changed
-        }
-        Err(error) => {
-            app.write().chat.submission_notice = Some(error.into());
-            false
-        }
+    let changed = if already_active {
+        false
+    } else {
+        chat_sessions::freeze_live(app);
+        app.with_mut(|state| activate(state, chat_id))?
+    };
+    crate::features::projects::editor::show_chat(app);
+    if app.peek().ui.desktop_scheduled {
+        app.write().ui.desktop_scheduled = false;
     }
+    if changed {
+        crate::primitives::focus::current().invalidate();
+    }
+    Ok(changed)
 }
 
 fn denied(error: &ClientError) -> bool {
@@ -227,14 +294,43 @@ fn denied(error: &ClientError) -> bool {
     )
 }
 
+fn transcript_rejected(error: &ClientError) -> bool {
+    denied(error) || *error == ClientError::InvalidResponse
+}
+
+fn refresh_context_usage(source: &run_view::Source) {
+    let mut app = source.app;
+    let refresh = app.peek().chat.history.generation.clone();
+    let source = source.clone();
+    source.clone().spawn(async move {
+        let current =
+            || source.transcript_current() && app.peek().chat.history.generation == refresh;
+        let result = history::quiet_read(current, || async {
+            source
+                .transcript_endpoint()?
+                .load_chat_context_usage(source.chat_id)
+                .await
+        })
+        .await;
+        if current() {
+            if let Ok(usage) = result {
+                app.write().chat.context_usage = usage;
+            }
+        }
+    });
+}
+
 /// Revalidate the selected resource without replacing its unsent editor owner.
 /// Disk cache is never rendered before this authenticated request succeeds.
 pub(crate) fn reload_selected_chat(app: Signal<AppState>) {
-    read_selected_chat(app, false);
+    read_selected_chat(app, false, None);
 }
 
-fn read_selected_chat(mut app: Signal<AppState>, user_started: bool) {
-    const OPEN_FAILURE: &str = "Couldn't open the chat. Try again.";
+fn read_selected_chat(
+    mut app: Signal<AppState>,
+    user_started: bool,
+    opened: Option<Box<dyn FnOnce()>>,
+) {
     let chat_id = app.peek().chat.selected_chat;
     if chat_id == 0 {
         return;
@@ -242,60 +338,47 @@ fn read_selected_chat(mut app: Signal<AppState>, user_started: bool) {
     let Some(key) = chat_sessions::Key::capture(&app.peek(), chat_id) else {
         return;
     };
-    app.write().chat.loading_chat = true;
+    let load = app.with_mut(|state| {
+        state.chat.loading_chat = true;
+        state.chat.transcript_load = Default::default();
+        state.chat.runtime_unread = true;
+        state.chat.runtime_read_failed = false;
+        state.chat.transcript_load.clone()
+    });
     let source = run_view::capture(app);
     let binding = app.peek().auth.binding.clone();
     source.clone().spawn(async move {
         let result = async {
-            let endpoint = source.endpoint()?;
-            futures_util::try_join!(
-                endpoint.transcript_page(
+            source
+                .transcript_endpoint()?
+                .transcript_page(
                     kanto_contracts::conversations::transcript::TranscriptRequest {
                         chat_id: chat_id as i64,
                         before: None,
                         through: i64::MAX,
                         limit: kanto_contracts::conversations::transcript::PAGE_SIZE,
-                    }
-                ),
-                endpoint.load_chat_runtime(chat_id as i64),
-                endpoint.load_chat_context_usage(chat_id as i64),
-            )
+                    },
+                )
+                .await
         }
         .await;
+        if source.owns_transcript() && app.peek().chat.transcript_load != load {
+            return;
+        }
         // A stale denial still revokes ONLY its affected retained private view.
         // It must not wipe B's current draft/history when A was rejected late.
-        if result.as_ref().err().is_some_and(denied) && source.authority_current() {
+        if result.as_ref().err().is_some_and(transcript_rejected) && source.authority_current() {
             app.with_mut(|state| chat_sessions::state::revoke(state, &key));
-            if source.current() {
+            if source.transcript_current() {
                 chat_sessions::clear_live();
             }
         }
-        if !source.current() {
+        if !source.transcript_current() {
             source.release_loading();
             return;
         }
         match result {
-            Ok((rows, saved_runtime, context_usage)) => {
-                if rows
-                    .entries
-                    .iter()
-                    .any(|e| e.message.chat_id != chat_id as i64 || e.message.id <= 0)
-                    || rows.entries.len()
-                        > kanto_contracts::conversations::transcript::PAGE_SIZE as usize
-                    || saved_runtime
-                        .as_ref()
-                        .is_some_and(|r| r.chat_id != chat_id as i64)
-                    || context_usage
-                        .as_ref()
-                        .is_some_and(|c| c.chat_id != chat_id as i64)
-                {
-                    app.with_mut(|state| chat_sessions::state::revoke(state, &key));
-                    chat_sessions::clear_live();
-                    if user_started {
-                        show_action_failure(app, OPEN_FAILURE);
-                    }
-                    return;
-                }
+            Ok(rows) => {
                 // Web acknowledges after its New divider captures the opening boundary.
                 // Other platforms mark only the rows this authenticated read opened.
                 #[cfg(not(target_arch = "wasm32"))]
@@ -311,13 +394,13 @@ fn read_selected_chat(mut app: Signal<AppState>, user_started: bool) {
                             .and_then(|activity| activity.summary.as_ref())
                             .and_then(|summary| summary.seen_through)
                             .is_none_or(|seen| seen < through);
-                        needs_mark.then_some((source.endpoint().ok()?.clone(), through))
+                        needs_mark.then_some((source.transcript_endpoint().ok()?.clone(), through))
                     });
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((endpoint, through)) = seen {
                     let owner = source.clone();
                     source.spawn(async move {
-                        if endpoint.mark_seen(chat_id as i64, through).await.is_ok()
+                        if endpoint.mark_read(chat_id as i64, through).await.is_ok()
                             && owner.authority_current()
                         {
                             app.with_mut(|state| {
@@ -339,21 +422,9 @@ fn read_selected_chat(mut app: Signal<AppState>, user_started: bool) {
                 app.with_mut(|state| {
                     crate::features::conversations::history::replace(state, rows, i64::MAX);
                     state.chat.loading_chat = false;
-                    state.chat.context_usage = context_usage;
-                    // Local pins may have changed while the read was pending;
-                    // Source.current checks runtime/account edit identities.
-                    if let Some(runtime) = saved_runtime {
-                        state.apply_runtime_selection(&DefaultRuntimeSelection {
-                            agent_id: runtime.agent_id,
-                            model_selection: runtime.model_selection,
-                            provider_id: runtime.provider_id,
-                            model_id: runtime.model_id,
-                            thinking_variant: runtime.thinking_variant,
-                        });
-                    } else {
-                        state.restore_empty_runtime();
-                    }
+                    state.chat.context_usage = None;
                 });
+                refresh_context_usage(&source);
                 // Captured verified owner + actual returned project, never sidebar
                 // label/prompt-derived scope. The bounded cache is a write-through
                 // optimization; offline reads do not grant access to private text.
@@ -369,12 +440,14 @@ fn read_selected_chat(mut app: Signal<AppState>, user_started: bool) {
                     return;
                 }
                 drop(current);
-                crate::features::conversations::run::resume_chat_run(app, chat_id as i64);
+                if let Some(opened) = opened {
+                    opened();
+                }
             }
             Err(error) => {
                 app.write().chat.loading_chat = false;
                 if user_started {
-                    show_action_failure(
+                    crate::features::notice::show(
                         app,
                         crate::features::errors::client_message(&error, OPEN_FAILURE),
                     );

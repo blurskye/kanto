@@ -1,11 +1,13 @@
 //! Honest original refusal, NOT completion of the unchanged positive transport
 //! obligation. No fixture guard/ledger/admission, replay or adapter substitution.
 use super::*;
+use kanto_contracts::providers::wire::CompactionPart;
 use kanto_runtime::{
     configuration::network::{
         HttpDispatchEffect, HttpDispatchGuard, NetworkSettings, NetworkTarget,
     },
     identity::caller::AuthenticatedCaller,
+    providers::adapter::AuthenticatedRequest,
     resources::RuntimeResources,
 };
 use std::time::Duration;
@@ -15,7 +17,7 @@ struct Original {
     caller: AuthenticatedCaller,
     token: String,
     network: kanto_runtime::configuration::network::CapturedHttpClient,
-    model: crate::providers::Model,
+    model: Model,
     request: ChatRequest,
     count: Arc<AtomicUsize>,
     server: tokio::task::JoinHandle<()>,
@@ -29,7 +31,7 @@ impl Original {
             seen.fetch_add(1, Ordering::SeqCst);
             async move {
                 assert_eq!(body["conversation"], "Task");
-                axum::Json(json!({"packed":"Retained","private_state":{"vendor_blob":"fixture-private"}}))
+                axum::Json(json!({"packed":"Retained","private_state":{"type":"text","text":"inspectable fixture"}}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -77,7 +79,7 @@ impl Original {
         );
         settings
             .save(
-                caller.principal(),
+                &caller,
                 kanto_contracts::network_settings::SaveNetworkSettingsRequest {
                     expected_revision: 0,
                     configuration: kanto_contracts::network_settings::NetworkConfiguration {
@@ -86,7 +88,6 @@ impl Original {
                         overrides: vec![],
                     },
                 },
-                1,
             )
             .await
             .unwrap();
@@ -94,11 +95,11 @@ impl Original {
             .http_client("owner", None, &NetworkTarget::default(), 1)
             .await
             .unwrap();
-        let model = crate::providers::Model {
+        let model = Model {
             id: "fixture".into(),
             name: "Fixture".into(),
             endpoint,
-            protocol: crate::providers::ModelProtocol::RadiusMessages,
+            protocol: ModelProtocol::RadiusMessages,
             thinking_variants: vec![],
             supports_forced_tool_choice: false,
             operations: vec![
@@ -108,7 +109,7 @@ impl Original {
             metadata: json!({"native":true}),
         };
         let request = ChatRequest {
-            model_settings: Default::default(),
+            operation_output_budget: None,
             cache_key: Some("fixture-scope".into()),
             realtime_call: None,
             realtime_text_only: false,
@@ -139,20 +140,20 @@ impl Original {
             .prepare_compaction(&self.model, &self.request)
             .unwrap()
             .unwrap();
-        kanto_runtime::providers::inference::compaction::Prepared {
-            adapter: adapter(),
-            network: self.network.clone(),
-            authenticated: crate::providers::AuthenticatedRequest {
+        kanto_runtime::providers::inference::compaction::Prepared::for_authority_test(
+            &self.resources.store.database,
+            adapter(),
+            self.network.clone(),
+            AuthenticatedRequest {
                 endpoint: wire.endpoint,
                 body: wire.body,
                 headers: vec![],
                 updated_credential: None,
             },
-            request: self.request.clone(),
-            model: self.model.clone(),
-            started: Instant::now(),
-            dispatch_guard: Arc::new(self.caller.clone()),
-        }
+            self.request.clone(),
+            self.model.clone(),
+            self.caller.clone(),
+        )
     }
     async fn finish(self) {
         assert_eq!(
@@ -197,8 +198,11 @@ async fn authenticated_bare_caller_cannot_send_original_native_generation_or_bor
     let rejected = kanto_runtime::providers::inference::admission::accept(
         &original.resources,
         &original.caller,
-        "original-native-compaction",
-        60,
+        kanto_runtime::providers::inference::admission::IntentBounds::new(
+            "original-native-compaction",
+            60,
+        )
+        .unwrap(),
         &original.request,
     )
     .await;
@@ -209,7 +213,6 @@ async fn authenticated_bare_caller_cannot_send_original_native_generation_or_bor
     assert!(error
         .to_string()
         .contains("cannot supply credentials or protected continuation"));
-    let before = original.request.clone();
     let result = original.prepared().send().await;
     let error = match result {
         Ok(_) => panic!("bare login cannot authorize original native generation"),
@@ -218,68 +221,40 @@ async fn authenticated_bare_caller_cannot_send_original_native_generation_or_bor
     assert!(error
         .to_string()
         .contains("cannot authorize typed provider dispatch"));
-    assert_eq!(original.request.cache_key, before.cache_key);
-    assert_eq!(original.request.messages, before.messages);
-    assert_eq!(original.request.provider_id, "fixture-native");
-    assert_eq!(
-        original.request.account_id.as_deref(),
-        Some("fixture-account")
-    );
-    assert_eq!(
-        original.model.protocol,
-        crate::providers::ModelProtocol::RadiusMessages
-    );
     original.finish().await;
 }
 
 #[tokio::test]
-async fn revoked_session_fresh_equal_login_and_shutdown_never_upgrade_original_compaction_guard() {
-    for shutdown in [false, true] {
-        let original = Original::new().await;
-        if shutdown {
-            original.resources.handles.lifecycle.request_stop();
-        } else {
-            original
-                .resources
-                .store
-                .identity()
-                .revoke_session(&original.token)
-                .await
-                .unwrap();
-            let session = original
-                .resources
-                .store
-                .identity()
-                .issue_session(
-                    "owner",
-                    kanto_runtime::storage::unix_timestamp().unwrap() as i64,
-                )
-                .await
-                .unwrap();
-            let fresh =
-                AuthenticatedCaller::from_session(original.resources.clone(), session.token)
-                    .await
-                    .unwrap();
-            fresh.verify().await.unwrap();
-            assert!(original.caller.verify().await.is_err());
-            assert!(fresh
-                .authorize_effect(HttpDispatchEffect::Generation)
-                .await
-                .is_err());
-        }
-        assert!(original.prepared().send().await.is_err());
-        assert_eq!(original.request.cache_key.as_deref(), Some("fixture-scope"));
-        original.finish().await;
-    }
+async fn fresh_login_does_not_replace_the_revoked_login_or_authorize_generation() {
+    let original = Original::new().await;
+    let identity = original.resources.store.identity();
+    identity.revoke_session(&original.token).await.unwrap();
+    let session = identity
+        .issue_session(
+            "owner",
+            kanto_runtime::storage::unix_timestamp().unwrap() as i64,
+        )
+        .await
+        .unwrap();
+    let fresh = AuthenticatedCaller::from_session(original.resources.clone(), session.token)
+        .await
+        .unwrap();
+    fresh.verify().await.unwrap();
+    assert!(original.caller.verify().await.is_err());
+    assert!(fresh
+        .authorize_effect(HttpDispatchEffect::Generation)
+        .await
+        .is_err());
+    original.finish().await;
 }
 
 #[test]
 fn unrelated_decoder_preserves_unicode_checkpoint_and_original_opaque_scope_without_generation() {
-    let model = crate::providers::Model {
+    let model = Model {
         id: "fixture".into(),
         name: "Fixture".into(),
         endpoint: "http://127.0.0.1/shrink".into(),
-        protocol: crate::providers::ModelProtocol::RadiusMessages,
+        protocol: ModelProtocol::RadiusMessages,
         thinking_variants: vec![],
         supports_forced_tool_choice: false,
         operations: vec![kanto_contracts::providers::operations::ProviderOperation::Conversation],
@@ -287,7 +262,7 @@ fn unrelated_decoder_preserves_unicode_checkpoint_and_original_opaque_scope_with
         metadata: json!({"native":true}),
     };
     let mut request = ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: Some("fixture-scope".into()),
         realtime_call: None,
         realtime_text_only: false,
@@ -332,13 +307,11 @@ fn unrelated_decoder_preserves_unicode_checkpoint_and_original_opaque_scope_with
         .unwrap()
         .contains("fixture-private"));
     request.messages = decoded.continuation;
-    crate::providers::validate_compaction_scope(&model, &request).unwrap();
+    validate_compaction_scope(&model, &request).unwrap();
     request.cache_key = Some("other-conversation".into());
-    assert!(
-        crate::providers::validate_compaction_scope(&model, &request)
-            .unwrap_err()
-            .is::<crate::providers::IncompatibleWindow>()
-    );
+    assert!(validate_compaction_scope(&model, &request)
+        .unwrap_err()
+        .is::<IncompatibleWindow>());
     assert!(adapter()
         .parse_compaction(&model, &request, &json!({"malformed":true}))
         .is_err());

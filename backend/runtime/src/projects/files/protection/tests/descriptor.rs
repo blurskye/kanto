@@ -1,6 +1,10 @@
 //! Actual Directory consumer probes, not guard-only constructor tests.
 use super::*;
-use kanto_contracts::tools::project::*;
+use crate::projects::listing;
+use kanto_contracts::{
+    projects::file_tree::{DirectoryTarget, ListDirectory},
+    tools::project::*,
+};
 fn setup() -> (Fixture, std::sync::Arc<Directory>) {
     let fixture = Fixture::new();
     for name in ["private", "project"] {
@@ -18,25 +22,26 @@ fn setup() -> (Fixture, std::sync::Arc<Directory>) {
     (fixture, directory)
 }
 #[test]
-fn actual_descriptor_read_page_list_search_glob_write_preview_edit_deny_late_hardlinks() {
+fn actual_descriptor_read_page_list_search_glob_write_edit_deny_late_hardlinks() {
     let (f, directory) = setup();
     std::fs::hard_link(f.0.join("private/record"), f.0.join("project/alias")).unwrap();
     assert!(directory.read("alias").is_err());
-    assert!(directory
-        .read_page(&ReadFile {
-            path: "alias".into(),
-            offset: 1,
-            limit: 10
-        })
-        .is_err());
-    assert!(directory
-        .find_files(&FindFiles {
-            path: ".".into(),
-            pattern: "*".into(),
-            max_results: 10,
-            max_depth: Some(1)
-        })
-        .is_err());
+    let range = crate::projects::read::PageRange::try_from(&ReadFile {
+        path: "alias".into(),
+        offset: 1,
+        limit: 10,
+    })
+    .unwrap();
+    assert!(directory.read_page("alias", range).is_err());
+    let request = ListDirectory {
+        target: DirectoryTarget {
+            project_directory_id: "fixture".into(),
+            path: String::new(),
+        },
+        cursor: None,
+        limit: 1,
+    };
+    assert!(listing::scan(&directory, request).is_err());
     assert!(directory
         .search_files(&SearchFiles {
             pattern: "private".into(),
@@ -55,14 +60,18 @@ fn actual_descriptor_read_page_list_search_glob_write_preview_edit_deny_late_har
         })
         .is_err());
     assert!(directory.write("alias", "do not replace").is_err());
-    assert!(directory
-        .write_with_preview("alias", "no misleading preview")
-        .is_err());
+    {
+        let _lease = directory.mutation_lease().unwrap();
+        assert!(directory
+            .write_file_locked("alias", "do not replace".into())
+            .is_err());
+    }
     assert!(directory
         .edit_files(&EditFiles {
             patch: "*** Update File: alias
 -private 日本
-+overwritten"
++overwritten
+*** End Patch"
                 .into()
         })
         .is_err());
@@ -130,7 +139,8 @@ fn guarded_normal_read_create_edit_preserves_exact_bytes_and_original_project_ha
         .edit_files(&EditFiles {
             patch: "*** Update File: nested/text
 - 保持
-+ 変更"
++ 変更
+*** End Patch"
                 .into(),
         })
         .unwrap();
@@ -143,7 +153,17 @@ fn guarded_normal_read_create_edit_preserves_exact_bytes_and_original_project_ha
     std::fs::rename(f.0.join("project"), f.0.join("retained-project")).unwrap();
     std::fs::create_dir(f.0.join("project")).unwrap();
     std::fs::write(f.0.join("project/replacement"), "unrelated").unwrap();
-    assert_eq!(directory.find_files(&FindFiles { path: ".".into(), pattern: "*".into(), max_results: 10, max_depth: Some(1) }).unwrap(), "nested/\n[Search incomplete; unsafe/non-UTF-8 names, unreadable entries or scan limits may omit results. Narrow path or pattern.]");
+    assert_eq!(
+        directory
+            .find_files(&FindFiles {
+                path: ".".into(),
+                pattern: "*".into(),
+                max_results: 10,
+                max_depth: Some(1),
+            })
+            .unwrap(),
+        "nested/"
+    );
     assert_eq!(
         directory.read("nested/text").unwrap().as_bytes(),
         " 変更\r\n👩‍💻e\u{301}\n\n".as_bytes()

@@ -1,6 +1,7 @@
 //! Provider account settings: rows, usage summaries and OAuth status.
 mod accounts;
 mod desktop;
+mod sign_in;
 mod state;
 use crate::features::provider_catalog::state::ProviderAccount;
 use crate::features::provider_catalog::state::ProviderAccountStatus;
@@ -10,8 +11,11 @@ pub(crate) use accounts::ProvidersAccountsPanel;
 use dioxus::prelude::*;
 use kanto_client::{connection::ClientError, providers::ProviderAccountsConnection};
 use kanto_contracts::providers::accounts::{OAuthAttemptView, UpdateProviderAccountRequest};
+pub(crate) use sign_in::{use_connect, Connect, SignInDialog};
 pub(crate) use state::Refreshes;
-use state::{new_operation_id, RetainedRefresh};
+use state::RetainedRefresh;
+
+const REFRESH_ERROR: &str = "Couldn't refresh the models.";
 
 #[component]
 pub(crate) fn ProviderUsageSummary(
@@ -138,9 +142,9 @@ impl ProviderAction {
         }
         Some(
             match self {
-                Self::SignIn => "Couldn't sign in. Try again.",
-                Self::Claim => "Couldn't add the account. Try again.",
-                Self::Remove => "Couldn't remove the connection. Try again.",
+                Self::SignIn => "Couldn't sign in.",
+                Self::Claim => "Couldn't add the account.",
+                Self::Remove => "Couldn't remove the connection.",
             }
             .into(),
         )
@@ -157,7 +161,6 @@ pub(crate) fn SettingsOAuthStatus(
     let mut redirect_url = use_signal(String::new);
     let mut forwarding = use_signal(|| false);
     let mut submitted_attempt = use_signal(|| Option::<String>::None);
-    let mut forward_error = use_signal(|| Option::<String>::None);
     let mut edit = use_signal(crate::features::draft::Activity::default);
     let id = attempt.id.clone();
     let mut forward = move || {
@@ -175,7 +178,6 @@ pub(crate) fn SettingsOAuthStatus(
         let submitted = edit().edit;
         submitted_attempt.set(Some(id.clone()));
         forwarding.set(true);
-        forward_error.set(None);
         let request = crate::features::connections::capture(app).oauth_redirect(id.clone(), value);
         spawn(async move {
             let result = request.await;
@@ -192,7 +194,11 @@ pub(crate) fn SettingsOAuthStatus(
                         redirect_url.set(String::new());
                         on_forwarded.call(());
                     }
-                    Err(error) => forward_error.set(ProviderAction::SignIn.failure(error)),
+                    Err(error) => {
+                        if let Some(message) = ProviderAction::SignIn.failure(error) {
+                            crate::features::notice::show(app, message);
+                        }
+                    }
                 }
             }
             if let Ok(mut busy) = forwarding.try_write() {
@@ -201,6 +207,7 @@ pub(crate) fn SettingsOAuthStatus(
         });
     };
     let mut forward_key = forward.clone();
+    let verification_uri = attempt.verification_uri;
     let code = attempt.user_code.clone().unwrap_or_default();
     let browser_flow = attempt.status == "browser_authorization_required";
     rsx! {
@@ -212,19 +219,18 @@ pub(crate) fn SettingsOAuthStatus(
                             strong { class: "text-[13px] font-medium text-kanto-primary", "Authorize in your browser" }
                             span { class: "text-[11px] leading-[1.45] text-kanto-muted", "Finish sign-in in your browser." }
                         }
-                        if let Some(uri) = attempt.verification_uri.clone() {
+                        if let Some(uri) = verification_uri.as_deref() {
                             Anchor { class: "shrink-0 text-xs text-kanto-accent no-underline hover:underline", href: "{uri}", target: "_blank", rel: "noreferrer", "Open sign-in page" }
                         }
                     }
                     Div { class: "grid gap-1.5",
                         label { class: "text-[11px] font-medium text-kanto-secondary", r#for: "oauth-redirect-url", "Using a remote computer? Paste the address your browser ends on." }
                         Div { class: "flex gap-2 max-[620px]:grid",
-                            Input { id: "oauth-redirect-url", class: "min-h-9 min-w-0 flex-1 rounded-lg border border-kanto-border bg-kanto-input px-2.5 text-xs text-kanto-primary outline-none placeholder:text-kanto-muted focus:border-kanto-accent max-[760px]:min-h-11", r#type: "password", placeholder: "http://localhost:…/callback?code=…", value: "{redirect_url}", oninput: move |event: FormEvent| { edit.write().edited(); redirect_url.set(event.value()); forward_error.set(None); },
+                            Input { id: "oauth-redirect-url", class: "min-h-9 min-w-0 flex-1 rounded-lg border border-kanto-border bg-kanto-input px-2.5 text-xs text-kanto-primary outline-none placeholder:text-kanto-muted focus:border-kanto-accent max-[760px]:min-h-11", r#type: "password", placeholder: "http://localhost:…/callback?code=…", value: "{redirect_url}", oninput: move |event: FormEvent| { edit.write().edited(); redirect_url.set(event.value()); },
                                 oncompositionstart: move |_| edit.write().composition(true), oncompositionupdate: move |_| edit.write().composition(true), oncompositionend: move |_| edit.write().composition(false),
                                 onkeydown: move |event: KeyboardEvent| { if crate::features::draft::submit_key(&event) { event.prevent_default(); forward_key(); } } }
                             Button { class: "min-h-9 cursor-pointer rounded-lg border-0 bg-kanto-primary px-3 text-xs font-semibold text-kanto-inverse hover:opacity-90 disabled:cursor-default disabled:opacity-40 max-[760px]:min-h-11", r#type: "button", disabled: !origin.read().current() || forwarding() || submitted_attempt().as_deref() == Some(attempt.id.as_str()) || redirect_url().trim().is_empty(), onclick: move |event: MouseEvent| { event.prevent_default(); forward(); }, if forwarding() { "Finishing…" } else { "Finish sign-in" } }
                         }
-                        if let Some(message) = forward_error() { span { class: "text-[11px] text-kanto-danger", role: "alert", "{message}" } }
                     }
                 }
             } else if attempt.status == "device_code_required" {
@@ -232,11 +238,11 @@ pub(crate) fn SettingsOAuthStatus(
                     Div { class: "grid gap-1",
                         span { class: "text-[11px] text-kanto-muted", "Enter this code" }
                         strong { class: "text-[17px] tracking-[0.08em] text-kanto-primary", "{code}" }
-                        if let Some(uri) = attempt.verification_uri.clone() {
+                        if let Some(uri) = verification_uri.as_deref() {
                             span { class: "text-[11px] text-kanto-muted", "at {uri}" }
                         }
                     }
-                    if let Some(uri) = attempt.verification_uri {
+                    if let Some(uri) = verification_uri.as_deref() {
                         Anchor { class: "text-xs text-kanto-accent no-underline hover:underline", href: "{uri}", target: "_blank", rel: "noreferrer", "Open sign-in page" }
                     }
                 }
@@ -268,7 +274,6 @@ pub(crate) fn ProviderAccountRow(
     #[props(default)] on_edit: Option<EventHandler<String>>,
     on_refresh: EventHandler<String>,
     on_toggle_enabled: EventHandler<String>,
-    #[props(default)] on_remove: Option<EventHandler<String>>,
 ) -> Element {
     // Legacy shell props are still accepted but never rendered as a global
     // account default or selection action.
@@ -276,7 +281,6 @@ pub(crate) fn ProviderAccountRow(
     let account_id = account.id.clone();
     let refresh_id = account.id.clone();
     let enabled_id = account.id.clone();
-    let remove_id = account.id.clone();
     let provider = kanto_contracts::providers::inventory::find_provider(&account.provider_id);
     let provider_label =
         kanto_frontend_shared::presentation::connection_methods::provider_connection_label(
@@ -287,7 +291,11 @@ pub(crate) fn ProviderAccountRow(
     let provider_logo_svg = provider
         .map(|provider| provider.logo_svg)
         .unwrap_or(kanto_contracts::providers::metadata::UNKNOWN_PROVIDER_LOGO_SVG);
-    let status_label = if !account.credential_present {
+    let claim = account.status == ProviderAccountStatus::ClaimRequired;
+    let refresh_roster = account.status == ProviderAccountStatus::Claimed;
+    let status_label = if refresh_roster {
+        Some("Claimed")
+    } else if !account.credential_present {
         Some("Reconnect required")
     } else if account.status == ProviderAccountStatus::Ready {
         None
@@ -297,25 +305,25 @@ pub(crate) fn ProviderAccountRow(
 
     rsx! {
         Div { class: "settings-connection-row min-h-11 border-b border-kanto-border px-3 py-2",
-            Button { class: "settings-provider-open", disabled: busy || blocked || on_edit.is_none() || account.status == ProviderAccountStatus::ClaimRequired,
+            Button { class: "settings-provider-open", disabled: busy || blocked || on_edit.is_none() || claim || refresh_roster,
                 onclick: move |_| if let Some(edit) = on_edit { edit.call(account_id.clone()); },
             ProviderLogo { logo_svg: provider_logo_svg }
             Div { class: "settings-connection-copy grid min-w-0 gap-1 [&_>div]:flex [&_>div]:items-center [&_>div]:gap-2 [&_strong]:text-[13px] [&_strong]:font-medium [&_strong]:text-kanto-primary [&_>span]:text-[11px] [&_>span]:text-kanto-muted",
                 Div {
                     strong { "{account.label}" }
                 }
-                span { "{provider_label}" if let Some(detail) = &account.detail { " · {detail}" } if let Some(status) = status_label { " · {status}" } }
+                // The provider, or nothing for one this app no longer knows;
+                // a problem shows on its own, never chained.
+                if provider.is_some() { span { class: "truncate", "{provider_label}" } }
+                if let Some(status) = status_label { span { "{status}" } }
             }
             }
             Input { r#type: "checkbox", role: "switch", aria_label: "Enable {account.label}", checked: account.status != ProviderAccountStatus::Disabled,
-                disabled: busy || blocked || account.status == ProviderAccountStatus::ClaimRequired,
+                disabled: busy || blocked || claim || refresh_roster,
                 onchange: move |_| on_toggle_enabled.call(enabled_id.clone()) }
-            if account.status == ProviderAccountStatus::ClaimRequired {
-                Button { class: "kanto-button", disabled: busy || blocked, onclick: move |_| on_refresh.call(refresh_id.clone()), "Claim account" }
-            }
-            if let Some(remove) = on_remove {
-                Button { class: "kanto-button text-kanto-danger", aria_label: "Remove {account.label}", disabled: busy || blocked,
-                    onclick: move |_| remove.call(remove_id.clone()), "Remove" }
+            if claim || refresh_roster {
+                Button { class: "kanto-button", disabled: busy || blocked, onclick: move |_| on_refresh.call(refresh_id.clone()),
+                    if refresh_roster { "Refresh account list" } else { "Claim account" } }
             }
         }
     }
@@ -354,13 +362,11 @@ pub(crate) fn set_active_account(app: &mut Signal<AppState>, id: &str) {
         }
     });
 }
-const REFRESH_ERROR: &str = "Couldn't refresh the models. Try again.";
 
 pub(crate) fn refresh_account(
     app: &mut Signal<AppState>,
     id: &str,
     mut action: Signal<Option<String>>,
-    mut error: Signal<Option<String>>,
     mut refreshes: Signal<Refreshes>,
 ) {
     if action.peek().is_some() {
@@ -377,9 +383,10 @@ pub(crate) fn refresh_account(
         .as_ref()
         .is_some_and(|key| refreshes.peek().get(key).is_some_and(|r| !r.confirmed))
     {
-        error.set(Some(
-            "The refresh may not have finished. Check if it worked.".into(),
-        ));
+        crate::features::notice::show(
+            *app,
+            "The refresh may not have finished. Check if it worked.",
+        );
         return;
     }
     let app = *app;
@@ -394,15 +401,30 @@ pub(crate) fn refresh_account(
         return;
     };
     action.set(Some(account.id.clone()));
-    error.set(None);
     let operation = crate::features::connections::capture(app);
+    const ROSTER_ERROR: &str = "Account claimed. Couldn't refresh the account list.";
     if account.status == ProviderAccountStatus::ClaimRequired {
         let request = operation.claim(account.provider_id, account.id);
         spawn(async move {
-            if let Err(failure) = request.await {
-                if let Ok(mut error) = error.try_write() {
-                    *error = ProviderAction::Claim.failure(failure);
-                }
+            let message = match request.await {
+                Ok(Ok(())) => None,
+                Ok(Err(_)) => Some(ROSTER_ERROR.to_owned()),
+                Err(failure) => ProviderAction::Claim.failure(failure),
+            };
+            if let Some(message) = message {
+                crate::features::notice::show(app, message);
+            }
+            if let Ok(mut action) = action.try_write() {
+                *action = None;
+            }
+        });
+        return;
+    }
+    if account.status == ProviderAccountStatus::Claimed {
+        let request = operation.accounts(account.provider_id);
+        spawn(async move {
+            if request.await.is_err() {
+                crate::features::notice::show(app, ROSTER_ERROR);
             }
             if let Ok(mut action) = action.try_write() {
                 *action = None;
@@ -413,37 +435,63 @@ pub(crate) fn refresh_account(
     let source = crate::features::run_view::capture(app);
     let key = (account.provider_id.clone(), account.id.clone());
     spawn(async move {
-        let result = async {
-            let rows = source
-                .endpoint()?
-                .list_provider_accounts(account.provider_id.clone())
-                .await?;
-            if !source.current() {
-                return Err(kanto_client::connection::ClientError::StaleContext);
+        let rows = match source.endpoint() {
+            Ok(endpoint) => {
+                endpoint
+                    .list_provider_accounts(account.provider_id.clone())
+                    .await
             }
-            let revision = rows
-                .iter()
-                .find(|r| r.id == account.id)
-                .and_then(|r| r.revision)
-                .ok_or(kanto_client::connection::ClientError::InvalidResponse)?;
-            let request = kanto_contracts::providers::accounts::RefreshProviderAccountRequest {
-                provider_id: account.provider_id,
-                account_id: account.id,
-                operation_id: new_operation_id(),
-                expected_revision: revision,
-            };
-            refreshes.write().insert(
-                key.clone(),
-                RetainedRefresh {
-                    request: request.clone(),
-                    source: source.clone(),
-                    confirmed: false,
-                },
-            );
-            operation.refresh(request).await
+            Err(failure) => Err(failure),
+        };
+        if !source.current() {
+            action.set(None);
+            return;
         }
-        .await;
-        match result {
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(failure) => {
+                if !matches!(failure, ClientError::StaleContext) {
+                    crate::features::notice::show(
+                        app,
+                        format!("Couldn't load accounts: {failure}"),
+                    );
+                }
+                action.set(None);
+                return;
+            }
+        };
+        let Some(revision) = rows
+            .iter()
+            .find(|r| r.id == account.id)
+            .and_then(|r| r.revision)
+        else {
+            crate::features::notice::show(app, "Reload the account list before refreshing.");
+            action.set(None);
+            return;
+        };
+        let operation_id = match crate::features::connections::new_account_operation_id() {
+            Ok(id) => id,
+            Err(_) => {
+                crate::features::notice::show(app, "Couldn't prepare the account refresh.");
+                action.set(None);
+                return;
+            }
+        };
+        let request = kanto_contracts::providers::accounts::RefreshProviderAccountRequest {
+            provider_id: account.provider_id,
+            account_id: account.id,
+            operation_id,
+            expected_revision: revision,
+        };
+        refreshes.write().insert(
+            key.clone(),
+            RetainedRefresh {
+                request: request.clone(),
+                source: source.clone(),
+                confirmed: false,
+            },
+        );
+        match operation.refresh(request).await {
             Ok(_) => {
                 if let Some(retained) = refreshes.write().get_mut(&key) {
                     retained.confirmed = true;
@@ -451,10 +499,15 @@ pub(crate) fn refresh_account(
             }
             Err(ClientError::StaleContext) => {}
             Err(failure) if source.current() => {
-                if failure.definitely_rejected() || matches!(failure, ClientError::Conflict) {
+                if kanto_client::providers::refresh_was_rejected(&failure) {
                     refreshes.write().remove(&key);
+                    crate::features::notice::show(app, failure.to_string());
+                } else {
+                    crate::features::notice::show(
+                        app,
+                        "Couldn't confirm the refresh. Check if it worked.",
+                    );
                 }
-                error.set(Some(REFRESH_ERROR.into()));
             }
             Err(_) => {}
         }
@@ -467,7 +520,6 @@ pub(crate) fn toggle_account_enabled(
     app: &mut Signal<AppState>,
     id: &str,
     mut action: Signal<Option<String>>,
-    mut error: Signal<Option<String>>,
 ) {
     if action.peek().is_some() {
         return;
@@ -485,7 +537,6 @@ pub(crate) fn toggle_account_enabled(
     };
     let enabled = account.status == ProviderAccountStatus::Disabled;
     action.set(Some(account.id.clone()));
-    error.set(None);
     let operation = crate::features::connections::capture(app);
     let reload = crate::features::connections::capture(app);
     let source = crate::features::run_view::capture(app);
@@ -506,7 +557,7 @@ pub(crate) fn toggle_account_enabled(
                 .ok_or(kanto_client::connection::ClientError::InvalidResponse)?;
             // Already in the wanted state, e.g. changed from another device.
             if saved.enabled == enabled {
-                return Err(kanto_client::connection::ClientError::Conflict);
+                return reload.accounts(provider.clone()).await.map(|_| ());
             }
             let expected_revision = saved
                 .revision
@@ -514,25 +565,29 @@ pub(crate) fn toggle_account_enabled(
             let request = UpdateProviderAccountRequest {
                 region: saved.region.clone(),
                 method: saved.method.clone(),
-                operation_id: new_operation_id(),
+                operation_id: crate::features::connections::new_account_operation_id()?,
                 expected_revision,
                 id: account.id,
                 provider_id: account.provider_id,
                 label: saved.label.clone(),
                 enabled,
             };
-            with_timeout(operation.update(request)).await
+            with_timeout(operation.update(request)).await.map(|_| ())
         }
         .await;
         if let Err(failure) = result {
-            if failure != kanto_client::connection::ClientError::StaleContext {
+            if failure != ClientError::StaleContext {
                 let _ = reload.accounts(provider).await;
-                let already = failure == kanto_client::connection::ClientError::Conflict;
-                if !already && source.authority_current() {
-                    error.set(Some(format!(
-                        "Couldn't turn {label} {}. Try again.",
-                        if enabled { "on" } else { "off" }
-                    )));
+                if source.authority_current() {
+                    let message = if failure == ClientError::Conflict {
+                        "This account changed elsewhere.".to_owned()
+                    } else {
+                        format!(
+                            "Couldn't turn {label} {}.",
+                            if enabled { "on" } else { "off" }
+                        )
+                    };
+                    crate::features::notice::show(app, message);
                 }
             }
         }
@@ -557,7 +612,6 @@ fn remove_account(
     app: Signal<AppState>,
     id: &str,
     mut pending: Signal<bool>,
-    mut error: Signal<Option<String>>,
     on_removed: impl FnOnce() + 'static,
 ) {
     let Some(account) = app
@@ -571,7 +625,6 @@ fn remove_account(
         return;
     };
     pending.set(true);
-    error.set(None);
     let request =
         crate::features::connections::capture(app).delete(account.provider_id, account.id);
     spawn(async move {
@@ -579,7 +632,11 @@ fn remove_account(
         pending.set(false);
         match result {
             Ok(_) => on_removed(),
-            Err(failure) => error.set(ProviderAction::Remove.failure(failure)),
+            Err(failure) => {
+                if let Some(message) = ProviderAction::Remove.failure(failure) {
+                    crate::features::notice::show(app, message);
+                }
+            }
         }
     });
 }
@@ -594,15 +651,9 @@ mod tests {
             message: "raw sentinel".into(),
         };
         for (action, message) in [
-            (ProviderAction::SignIn, "Couldn't sign in. Try again."),
-            (
-                ProviderAction::Claim,
-                "Couldn't add the account. Try again.",
-            ),
-            (
-                ProviderAction::Remove,
-                "Couldn't remove the connection. Try again.",
-            ),
+            (ProviderAction::SignIn, "Couldn't sign in."),
+            (ProviderAction::Claim, "Couldn't add the account."),
+            (ProviderAction::Remove, "Couldn't remove the connection."),
         ] {
             assert_eq!(action.failure(refused.clone()).as_deref(), Some(message));
         }

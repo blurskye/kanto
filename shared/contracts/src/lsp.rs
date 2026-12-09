@@ -15,8 +15,6 @@ pub struct LspServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub file_extensions: Vec<String>,
-    #[serde(default)]
-    pub working_dir: Option<String>,
 }
 
 /// A language server the daemon knows how to set up. `path` is where it is installed on the

@@ -14,6 +14,7 @@ use kanto_iroh_transport::{
     application::{ApplicationRequest, ApplicationResponse, ApplicationService, ResponseHead},
     ControlRequest, EndpointId,
 };
+use kanto_runtime::machines::MachineAccessError;
 use tower::ServiceExt;
 
 #[derive(Clone)]
@@ -41,11 +42,10 @@ impl ApplicationRpc {
         &self,
         peer: EndpointId,
         auth: &ControlRequest,
-    ) -> anyhow::Result<VerifiedDevice> {
-        anyhow::ensure!(
-            auth.protocol_version == kanto_iroh_transport::PROTOCOL_VERSION,
-            "Unsupported device protocol."
-        );
+    ) -> Result<VerifiedDevice, u16> {
+        if auth.protocol_version != kanto_iroh_transport::PROTOCOL_VERSION {
+            return Err(400);
+        }
         let authority = self
             .machines
             .service
@@ -53,37 +53,50 @@ impl ApplicationRpc {
                 &peer.to_string(),
                 &auth.device_id,
                 &auth.device_secret,
-                now().map_err(|_| anyhow::anyhow!("Clock is unavailable."))?,
+                now().map_err(|status| status.as_u16())?,
             )
-            .await?;
+            .await
+            .map_err(verification_status)?;
         self.machines
             .service
             .require_admin(authority.principal())
-            .await?;
+            .await
+            .map_err(verification_status)?;
         Ok(VerifiedDevice::from_device(authority))
     }
 }
 
+fn verification_status(error: anyhow::Error) -> u16 {
+    match error.downcast_ref::<MachineAccessError>() {
+        Some(MachineAccessError::DeviceProofRefused(_)) => 401,
+        Some(MachineAccessError::AdminRequired) => 403,
+        None => 500,
+    }
+}
+
 impl ApplicationService for ApplicationRpc {
-    async fn authorized(&self, peer: EndpointId, auth: &ControlRequest) -> bool {
-        auth.protocol_version == kanto_iroh_transport::PROTOCOL_VERSION
-            && self.verified(peer, auth).await.is_ok()
+    fn cancel_on_disconnect(&self, request: &ApplicationRequest) -> bool {
+        // Preview fetches a source without installing anything. Do not cancel
+        // other handlers whose work may already be changing durable state.
+        request.method == "POST"
+            && request.path.split('?').next() == Some("/api/settings/skills/preview")
+    }
+
+    async fn authorized(&self, peer: EndpointId, auth: &ControlRequest) -> Result<(), u16> {
+        self.verified(peer, auth).await.map(|_| ())
     }
 
     async fn handle(&self, peer: EndpointId, request: ApplicationRequest) -> ApplicationResponse {
-        let Ok(verified) = self.verified(peer, &request.auth).await else {
-            return ApplicationResponse::error(403);
+        let verified = match self.verified(peer, &request.auth).await {
+            Ok(verified) => verified,
+            Err(status) => return ApplicationResponse::error(status),
         };
-        if !kanto_iroh_transport::application::valid_request(&request) {
-            return ApplicationResponse::error(400);
-        }
-        // The registered router is the application operation allowlist. Retired
-        // admission URLs are never a device fallback, even with valid pairing.
-        if matches!(
-            request.path.split('?').next(),
-            Some("/api/agent/run/start" | "/api/tasks/submit")
-        ) {
-            return ApplicationResponse::error(404);
+        use kanto_iroh_transport::application::RequestError;
+        if let Err(error) = request.validate() {
+            return ApplicationResponse::error(match error {
+                RequestError::Invalid => 400,
+                RequestError::TooLarge => 413,
+            });
         }
         let device = crate::machines::VerifiedProfileDevice(request.auth.device_id.clone());
         let built = Request::builder()

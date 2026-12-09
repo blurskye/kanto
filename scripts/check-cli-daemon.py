@@ -19,7 +19,53 @@ import tempfile
 import termios
 import time
 
+from fixture_ports import managed_loopback_port
+from fixture_process import report_cleanup_errors, stop_child
 from tests.cli_provider_fixture import check_runs, check_thinking
+
+
+def stop_fixture_daemons(data, daemon, env, errors):
+    # Readiness might have failed before the private socket existed. CWD is
+    # only a filter: the launch environment identifies the fixture instance.
+    command = [os.fsencode(daemon), b'--managed-daemon', b'']
+    required_env = {os.fsencode(f'{key}={env[key]}')
+                    for key in ('KANTO_DATA_DIR', 'KANTO_DAEMON_PORT')}
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid() or Path(os.readlink(entry / 'cwd')) != data:
+                continue
+            pidfd = os.pidfd_open(int(entry.name))
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+        except OSError as error:
+            errors.append(error)
+            continue
+        try:
+            try:
+                if (Path(os.readlink(entry / 'cwd')) != data
+                        or (entry / 'cmdline').read_bytes().split(b'\0') != command
+                        or not required_env.issubset((entry / 'environ').read_bytes().split(b'\0'))):
+                    continue
+            except OSError:
+                # Missing or unreadable evidence is not proof of ownership.
+                continue
+            # Use the pinned process handle for both signals and exit detection,
+            # including the case where the CLI that spawned it is already gone.
+            poll = select.poll()
+            poll.register(pidfd, select.POLLIN)
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            if not poll.poll(10_000):
+                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                if not poll.poll(5_000):
+                    errors.append(TimeoutError(f'Fixture daemon {entry.name} did not exit'))
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        except OSError as error:
+            errors.append(error)
+        finally:
+            os.close(pidfd)
 
 
 def main():
@@ -29,12 +75,17 @@ def main():
     parser.add_argument('--checks', choices=['all', 'thinking'], default='all',
                         help='all runs every CLI/daemon check; thinking runs only the reasoning roundtrip')
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix='kanto-cli-daemon-'))
+    try:
+        pidfd = os.pidfd_open(os.getpid())
+        try:
+            signal.pidfd_send_signal(pidfd, 0)
+        finally:
+            os.close(pidfd)
+    except (AttributeError, OSError) as error:
+        parser.error(f'CLI fixture needs working pidfds to clean up its detached daemon: {error}')
+    port = managed_loopback_port()
+    root = Path(tempfile.mkdtemp(prefix='kanto-cli-daemon-')).resolve()
     print(f'CLI evidence: {root}', flush=True)
-    # A conflict is not permission to inspect/kill/contact an existing listener.
-    for family, address in [(socket.AF_INET, ('127.0.0.1', 8192)), (socket.AF_INET6, ('::1', 8192))]:
-        with socket.socket(family) as sock:
-            sock.bind(address)
     env = {k: v for k, v in os.environ.items() if k in ('PATH', 'LANG', 'SSL_CERT_FILE', 'NIX_SSL_CERT_FILE')}
     for key in ['HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR']:
         path = root / key.lower()
@@ -43,12 +94,12 @@ def main():
     data = root / 'data'
     data.mkdir(mode=0o700)
     (root / 'workspace').mkdir(mode=0o700)
-    env.update(KANTO_DATA_DIR=str(data), KANTO_DAEMON_EXE=str(args.daemon.resolve(strict=True)),
+    daemon = args.daemon.resolve(strict=True)
+    env.update(KANTO_DATA_DIR=str(data), KANTO_DAEMON_EXE=str(daemon), KANTO_DAEMON_PORT=str(port),
                KANTO_WORKSPACE_ROOT=str(root / 'workspace'), TERM='xterm-256color', NO_COLOR='1')
     client = root / 'kanto'
     shutil.copy2(args.client.resolve(strict=True), client)
     owned = []
-    pid = None
     password = 'private CLI fixture password'
 
     def run(*arguments, success=True, override=None):
@@ -60,12 +111,12 @@ def main():
         return result
 
     def post(route, payload, cookie=None, native=False):
-        conn = http.client.HTTPConnection('localhost', 8192, timeout=10)
+        conn = http.client.HTTPConnection('localhost', port, timeout=10)
         if native:
             stream = socket.socket(socket.AF_UNIX)
             stream.connect(str(data / 'daemon.sock'))
             conn.sock = stream
-        headers = {'Content-Type': 'application/json', 'Origin': 'http://localhost:8192'}
+        headers = {'Content-Type': 'application/json', 'Origin': f'http://localhost:{port}'}
         if cookie:
             headers['Authorization' if native else 'Cookie'] = ('Bearer ' if native else '') + cookie
         conn.request('POST', route, json.dumps(payload), headers)
@@ -200,9 +251,6 @@ def main():
                 assert process.wait(timeout=20) == 0
                 assert termios.tcgetattr(slave) == before
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
                 os.close(master)
                 os.close(slave)
             assert 'TUI created this goal' in run('goal', '--chat', str(chat + 1)).stdout
@@ -242,7 +290,7 @@ def main():
         assert not (data / 'daemon.sock').exists()
         with socket.socket() as foreign:
             foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            foreign.bind(('127.0.0.1', 8192))
+            foreign.bind(('127.0.0.1', port))
             foreign.listen()
             foreign.settimeout(0.2)
             assert 'Port is occupied' in run('sessions', success=False).stderr
@@ -279,19 +327,19 @@ def main():
         else:
             print('PASS: real CLI local sign-in and long streamed Unicode reasoning exact through stream, SQLite transcript and authenticated reload after daemon restart (--checks thinking). No paid inference or desktop acceptance.')
     finally:
-        for process in owned:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=10)
-        # Even a failed readiness test may have spawned a daemon. Match only this
-        # random owned installation CWD, never arbitrary PID files/user processes.
-        for entry in Path('/proc').iterdir():
-            if entry.name.isdigit():
+        errors = []
+        try:
+            for process in owned:
                 try:
-                    if Path(os.readlink(entry / 'cwd')) == data:
-                        os.kill(int(entry.name), signal.SIGTERM)
-                except (FileNotFoundError, PermissionError, ProcessLookupError):
-                    pass
+                    stop_child(process)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    errors.append(error)
+        finally:
+            try:
+                stop_fixture_daemons(data, daemon, env, errors)
+            except OSError as error:
+                errors.append(error)
+            report_cleanup_errors(errors)
 
 
 if __name__ == '__main__':

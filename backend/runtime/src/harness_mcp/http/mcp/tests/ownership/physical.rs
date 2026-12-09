@@ -148,6 +148,7 @@ async fn assert_unknown_once(
             database,
             request.chat_id(),
             run,
+            crate::runs::lifecycle::TerminalStatus::Interrupted,
             "Run interrupted by a backend restart; accepted work was not replayed.",
         ))
         .await
@@ -547,32 +548,33 @@ async fn actual_mcp_owner_abort_keeps_generic_before_tool_detached_hook_custody_
     let mut draft = crate::hooks::tests::draft(HookEventKind::BeforeTool);
     draft.timeout_seconds = 5;
     draft.filter.tool_kinds = vec!["list_projects".into()];
+    draft.scope = HookScope::Project {
+        directory_id: project.clone(),
+    };
     draft.action = HookAction::Check {
         check: HookCheck::Command {
             command: HookCommand {
                 executable: "/bin/sh".into(),
                 arguments: vec!["-c".into(), COMMAND.into()],
-                directory_id: project.clone(),
                 cwd: ".".into(),
                 secrets: vec![],
             },
         },
     };
     let definition = bounded(crate::hooks::save(
-        &f.resources.store.database,
-        f.caller.principal(),
+        &f.caller,
         HookSaveRequest {
             id: "physical-check".into(),
             expected_revision: 0,
             mutation_id: "save-physical-check".into(),
             draft,
         },
+        &Default::default(),
     ))
     .await
     .unwrap();
     let definition = bounded(crate::hooks::enable(
-        &f.resources.store.database,
-        f.caller.principal(),
+        &f.caller,
         HookEnableRequest {
             id: definition.id,
             expected_revision: definition.revision,

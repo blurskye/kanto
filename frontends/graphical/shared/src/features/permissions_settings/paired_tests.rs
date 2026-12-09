@@ -18,9 +18,8 @@ fn transport() -> Transport {
                 internet: true,
                 rules: vec![ToolRule {
                     tool: "paired_fixture_rule".into(),
-                    enabled: false,
-                    granted: false,
-                    rule: RuleChoice::Block,
+                    approval: ToolApproval::Off,
+                    previous_approval: None,
                     projects: Some(vec![]),
                     paths: None,
                     programs: None,
@@ -39,13 +38,12 @@ async fn actual_permissions_panel_reads_original_pair_without_converting_catalog
     assert!(probe.borrow().app.unwrap().peek().auth.binding.is_none());
     let rendered = dioxus::ssr::render(&dom);
     assert!(rendered.contains("paired_fixture_rule"));
-    for tool in ["browser", "lsp", "generate_media"] {
+    for tool in ["browser", "lsp", "generate_media", "start_workflow"] {
         assert!(
             rendered.contains(&format!("value=\"{tool}\"")),
             "{tool} missing from switches"
         );
     }
-    assert!(!rendered.contains("start_workflow"));
     assert!(rendered.contains("role=\"switch\""));
     let calls = transport.calls.borrow();
     let at = calls

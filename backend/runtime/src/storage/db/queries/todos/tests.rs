@@ -13,7 +13,7 @@ async fn database() -> Database {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("create table messages (id integer primary key autoincrement, chat_id integer not null, tool_name text, tool_success integer, tool_presentation_json text)")
+    sqlx::query("create table messages (id integer primary key autoincrement, chat_id integer not null, content text not null, tool_name text, tool_success integer, tool_presentation_json text)")
         .execute(pool)
         .await
         .unwrap();
@@ -54,10 +54,11 @@ async fn a_fork_takes_the_list_its_copied_transcript_ends_with() {
             json!([{"content":"failed","status":"pending"}]),
         ),
     ] {
-        sqlx::query("insert into messages(chat_id,tool_name,tool_success,tool_presentation_json) values(8,$1,$2,$3)")
+        sqlx::query("insert into messages(chat_id,tool_name,tool_success,content,tool_presentation_json) values(8,$1,$2,$3,$4)")
             .bind(name)
             .bind(ok)
-            .bind(json!({"arguments": {"todos": todos}}).to_string())
+            .bind(todos.to_string())
+            .bind(json!({"arguments": {"todos": "<1 items>"}}).to_string())
             .execute(pool)
             .await
             .unwrap();

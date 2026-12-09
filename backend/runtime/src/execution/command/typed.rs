@@ -2,10 +2,15 @@
 use super::*;
 use crate::credentials::named::SecretEnvironment;
 use crate::execution::engine::{secret_pairs, Place, SecretDelivery, SECRETS_FD, SECRETS_REFUSED};
+use crate::projects::files::descriptor_path;
 use anyhow::bail;
+use kanto_contracts::secrets::valid_command_environment_slot;
 use std::path::Component;
 
 pub const STDIN_LIMIT: usize = 256 * 1024;
+#[cfg(target_os = "linux")]
+pub(crate) const FORMATTER_STDOUT_LIMIT: usize =
+    6 * kanto_contracts::projects::editor::MAX_FILE_BYTES + 1024;
 pub const ARGUMENT_BYTES_LIMIT: usize = 64 * 1024;
 pub const ARGUMENT_COUNT_LIMIT: usize = 128;
 const ENVIRONMENT_BYTES_LIMIT: usize = 128 * 1024;
@@ -18,7 +23,9 @@ pub struct TypedInvocation {
     arguments: Vec<String>,
     cwd: String,
     stdin_json: Vec<u8>,
+    event: Value,
     timeout_seconds: u64,
+    stdout_limit: usize,
 }
 impl TypedInvocation {
     pub fn new(
@@ -27,6 +34,49 @@ impl TypedInvocation {
         cwd: String,
         stdin_json: Vec<u8>,
         timeout_seconds: u64,
+    ) -> Result<Self> {
+        Self::with_limits(
+            executable,
+            arguments,
+            cwd,
+            stdin_json,
+            timeout_seconds,
+            STDIN_LIMIT,
+            OUTPUT_LIMIT,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn formatter(
+        executable: PathBuf,
+        arguments: Vec<String>,
+        cwd: String,
+        stdin_json: Vec<u8>,
+        timeout_seconds: u64,
+    ) -> Result<Self> {
+        use kanto_contracts::{hooks::MAX_METADATA_BYTES, projects::editor::MAX_FILE_BYTES};
+
+        // JSON can encode one byte as six (e.g. control characters). Leave
+        // room for escaped file identity and revision, event metadata and keys.
+        Self::with_limits(
+            executable,
+            arguments,
+            cwd,
+            stdin_json,
+            timeout_seconds,
+            6 * MAX_FILE_BYTES + 2 * MAX_METADATA_BYTES,
+            FORMATTER_STDOUT_LIMIT,
+        )
+    }
+
+    fn with_limits(
+        executable: PathBuf,
+        arguments: Vec<String>,
+        cwd: String,
+        stdin_json: Vec<u8>,
+        timeout_seconds: u64,
+        stdin_limit: usize,
+        stdout_limit: usize,
     ) -> Result<Self> {
         let path = executable.to_str().context("Executable must be UTF-8.")?;
         ensure!(
@@ -58,20 +108,25 @@ impl TypedInvocation {
             "Typed checks require a timeout from 1 to 300 seconds within the accepted work budget."
         );
         ensure!(
-            !stdin_json.is_empty() && stdin_json.len() <= STDIN_LIMIT,
-            "Typed JSON stdin must contain 1–262144 bytes."
+            !stdin_json.is_empty() && stdin_json.len() <= stdin_limit,
+            "Typed JSON stdin must contain 1–{stdin_limit} bytes."
         );
         // Validate but do not reserialize: exact whitespace, Unicode and CRLF
         // belong to the captured event/input. Parser errors can quote content.
-        let json = serde_json::from_slice::<Value>(&stdin_json)
+        let event = serde_json::from_slice::<Value>(&stdin_json)
             .map_err(|_| anyhow::anyhow!("Typed stdin is not valid bounded JSON."))?;
-        ensure!(json.is_object(), "Typed stdin must be a JSON event object.");
+        ensure!(
+            event.is_object(),
+            "Typed stdin must be a JSON event object."
+        );
         Ok(Self {
             executable,
             arguments,
             cwd,
             stdin_json,
+            event,
             timeout_seconds,
+            stdout_limit,
         })
     }
 }
@@ -106,6 +161,35 @@ impl Invocation {
             Self::Typed(request) => request.timeout_seconds,
         }
     }
+    pub(super) fn stdout_limit(&self) -> usize {
+        match self {
+            Self::Shell(..) => OUTPUT_LIMIT,
+            Self::Typed(request) => request.stdout_limit,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn container(&self) -> Option<&engine::podman::Container> {
+        match self {
+            Self::Shell(_, _, engine) => engine.container(),
+            Self::Typed(_) => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn container_exec(
+        &self,
+        container: &engine::podman::Container,
+        session: &engine::podman::Session,
+        place: &Place,
+        secrets: Option<&SecretEnvironment>,
+    ) -> Result<Command> {
+        let Self::Shell(request, input, _) = self else {
+            bail!("Container commands need a shell invocation.");
+        };
+        container.exec(session, place, &request.command, input.is_some(), secrets)
+    }
+
     pub(super) fn apply_arguments(&self, command: &mut Command, place: &Place) -> Result<()> {
         match self {
             Self::Shell(request, input, engine) => {
@@ -127,30 +211,38 @@ impl Invocation {
         }
         Ok(())
     }
-    /// `apply_arguments` for a command that also receives saved secrets. The
-    /// engine decides how they arrive; one that cannot receive them refuses, so
-    /// they are never dropped silently. The returned file must stay open until spawn.
-    pub(super) fn apply_arguments_with_secrets(
+    /// Add local argv and deliver any validated bindings through the engine's
+    /// selected lane. The returned file must stay open until spawn.
+    pub(super) fn apply_local_arguments(
         &self,
         command: &mut Command,
         place: &Place,
-        secrets: &SecretEnvironment,
+        secrets: Option<&SecretEnvironment>,
     ) -> Result<Option<File>> {
-        use std::io::{Seek, Write};
+        let Some(secrets) = secrets.filter(|secrets| !secrets.is_empty()) else {
+            self.apply_arguments(command, place)?;
+            return Ok(None);
+        };
         let Self::Shell(request, input, engine) = self else {
+            secrets.apply_to(command);
             self.apply_arguments(command, place)?;
             return Ok(None);
         };
         match engine.secret_delivery() {
             SecretDelivery::Environment => {
+                secrets.apply_to(command);
                 self.apply_arguments(command, place)?;
                 Ok(None)
             }
             SecretDelivery::Unsupported => bail!("{SECRETS_REFUSED}"),
+            #[cfg(target_os = "linux")]
+            SecretDelivery::ContainerStdin => bail!("Use the owned container command runner."),
             #[cfg(not(target_os = "linux"))]
             SecretDelivery::ArgsFile => bail!("{SECRETS_REFUSED}"),
             #[cfg(target_os = "linux")]
             SecretDelivery::ArgsFile => {
+                use std::io::{Seek, Write};
+
                 let memory =
                     rustix::fs::memfd_create("kanto-secrets", rustix::fs::MemfdFlags::CLOEXEC)
                         .context("Saved secrets could not be prepared. No command started.")?;
@@ -158,11 +250,16 @@ impl Invocation {
                 file.write_all(&secret_pairs(secrets.values()))?;
                 file.rewind()?;
                 let source = std::os::fd::AsRawFd::as_raw_fd(&file);
-                // SAFETY: after fork, only the async-signal-safe dup2 syscall. The copy
-                // has no close-on-exec flag, so the sandbox launcher can read it.
+                // SAFETY: after fork, only async-signal-safe descriptor operations.
                 unsafe {
                     command.pre_exec(move || {
-                        if libc::dup2(source, SECRETS_FD) < 0 {
+                        let result = if source == SECRETS_FD {
+                            // dup2(source, source) would leave CLOEXEC set.
+                            libc::fcntl(source, libc::F_SETFD, 0)
+                        } else {
+                            libc::dup2(source, SECRETS_FD)
+                        };
+                        if result < 0 {
                             return Err(std::io::Error::last_os_error());
                         }
                         Ok(())
@@ -196,12 +293,13 @@ impl Invocation {
         // This catches accidental exact-value copies, not arbitrary encodings;
         // configured argv and public event metadata must be nonsecret by design.
         let safe = |text: &str| environment.redact_output(text) == text;
-        let event = serde_json::from_slice::<Value>(&request.stdin_json)
-            .map_err(|_| anyhow::anyhow!("Typed stdin validation failed. No command started."))?;
-        ensure!(safe(request.executable.to_str().unwrap_or("")) && safe(&request.cwd)
-            && request.arguments.iter().all(|arg| safe(arg))
-            && !json_contains_secret(&event, environment),
-            "A resolved credential appeared in executable/argv/cwd/event input. Use only its protected environment binding. No command started.");
+        ensure!(
+            safe(request.executable.to_str().unwrap_or(""))
+                && safe(&request.cwd)
+                && request.arguments.iter().all(|arg| safe(arg))
+                && !json_contains_secret(&request.event, environment),
+            "A resolved credential appeared in executable/argv/cwd/event input. Use only its protected environment binding. No command started."
+        );
         Ok(())
     }
     pub(super) fn into_input(self) -> Input {
@@ -253,74 +351,19 @@ pub async fn run_typed(
     .await
 }
 
-/// Only secret custody can construct SecretEnvironment. Validate its exact
-/// slots again at this physical boundary before restoring our fixed manager
-/// environment. Never format the populated Command, env values or argv.
-pub(super) fn apply_environment(
-    command: &mut Command,
-    environment: &SecretEnvironment,
-) -> Result<()> {
-    command.env_clear();
-    environment.apply_to(command);
-    validate_environment(command)?;
-    super::supervisor_environment(command);
-    Ok(())
-}
-fn valid_effect_environment_slot(name: &str) -> bool {
-    crate::credentials::named::valid_environment_slot(name)
-        && ![
-            "DBUS_",
-            "XDG_",
-            "SYSTEMD_",
-            "CREDENTIALS_",
-            "LISTEN_",
-            "NOTIFY_",
-            "WATCHDOG_",
-            "LC_",
-            "MALLOC_",
-            "GLIBC_",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
-        && !matches!(
-            name,
-            "LANG"
-                | "LANGUAGE"
-                | "TZ"
-                | "LOCPATH"
-                | "GCONV_PATH"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "PAGER"
-                | "SYSTEMD_PAGER"
-                | "PYTHONSTARTUP"
-                | "PYTHONINSPECT"
-                | "PYTHONWARNINGS"
-                | "PERLIO"
-                | "RUBYLIB"
-                | "BASHOPTS"
-                | "SHELLOPTS"
-        )
-}
-fn validate_environment(command: &Command) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
+pub(super) fn validate_environment(environment: &SecretEnvironment) -> Result<()> {
     let mut total = 0usize;
-    let mut count = 0usize;
-    for (name, value) in command.as_std().get_envs() {
-        let name = name.to_str().context("Environment slot is invalid.")?;
-        let value = value
-            .context("Environment binding is unavailable.")?
-            .as_bytes();
-        ensure!(valid_effect_environment_slot(name) && !value.contains(&0),
-            "Environment binding is a process/supervisor-control slot or contains NUL. No command started.");
-        count += 1;
+    for (index, (name, value)) in environment.values().enumerate() {
+        ensure!(
+            valid_command_environment_slot(name) && !value.contains('\0'),
+            "Environment binding is a process/supervisor-control slot or contains NUL. No command started."
+        );
         total = total
             .saturating_add(name.len())
             .saturating_add(value.len())
             .saturating_add(2);
         ensure!(
-            count <= 32 && total <= ENVIRONMENT_BYTES_LIMIT,
+            index < 32 && total <= ENVIRONMENT_BYTES_LIMIT,
             "Scoped environment exceeds its byte/count bounds. No command started."
         );
     }
@@ -387,29 +430,6 @@ impl LeaseDirectory {
             cwd,
         })
     }
-}
-
-#[cfg(target_os = "linux")]
-fn descriptor_path(file: &File) -> Result<PathBuf> {
-    Ok(std::fs::read_link(format!(
-        "/proc/self/fd/{}",
-        file.as_raw_fd()
-    ))?)
-}
-
-#[cfg(target_os = "macos")]
-fn descriptor_path(file: &File) -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let mut path = [0u8; libc::MAXPATHLEN as usize];
-    // SAFETY: F_GETPATH writes at most MAXPATHLEN bytes to the live buffer.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let len = path
-        .iter()
-        .position(|byte| *byte == 0)
-        .context("Project path is too long.")?;
-    Ok(std::ffi::OsStr::from_bytes(&path[..len]).into())
 }
 
 #[cfg(target_os = "macos")]

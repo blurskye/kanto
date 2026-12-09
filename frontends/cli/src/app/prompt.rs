@@ -5,10 +5,13 @@ use super::{
     run_output::{consume_run, Answers},
     PromptOptions, StartedPrompt,
 };
-use crate::connection::{self, Session};
+use crate::connection::{self, Session, Target};
 use kanto_client::{conversations::ConversationConnection, projects::ProjectConnection};
 use kanto_contracts::{
-    conversations::transcript::{TranscriptRequest, PAGE_SIZE},
+    conversations::{
+        sessions::DefaultRuntimeSelection,
+        transcript::{TranscriptRequest, PAGE_SIZE},
+    },
     providers::ThinkingVariant,
     runs::{AgentChatIntent, AgentRunMode},
 };
@@ -16,6 +19,7 @@ use std::io::Write;
 
 pub(super) async fn run_prompt(
     session: &Session,
+    target: &Target,
     options: PromptOptions,
     output: &mut impl Write,
     error: &mut impl Write,
@@ -24,6 +28,7 @@ pub(super) async fn run_prompt(
     let started = submit_prompt(session, options, error).await?;
     consume_run(
         session,
+        target,
         &started.run_id,
         started.chat_id,
         started.json,
@@ -47,43 +52,44 @@ pub(super) async fn submit_prompt(
         chat_id: options.chat_id,
         requested: options.access,
     };
-    let access_scope = access
-        .prepare(session)
-        .await
-        .map_err(|e| anyhow::anyhow!("Couldn't set access: {e}. Nothing was sent."))?;
-    let selection = continuation_or_default_runtime(session, options.chat_id).await?;
-    let project_directory = if options.chat_id <= 0 {
+    anyhow::ensure!(
+        access.chat_id >= 0,
+        kanto_client::connection::ClientError::InvalidRequest
+    );
+    let saved = if access.chat_id > 0 {
+        session
+            .connection()
+            .load_chat_runtime(access.chat_id)
+            .await
+            .map_err(|e| anyhow::anyhow!("Couldn't load chat settings: {e}. Nothing was sent."))?
+    } else {
+        None
+    };
+    let access_scope = access.resolve(saved.as_ref().and_then(|row| row.access_scope));
+    let (selection, worktree) = match saved {
+        Some(saved) => (
+            Some(DefaultRuntimeSelection {
+                agent_id: saved.agent_id,
+                provider_id: saved.provider_id,
+                model_id: saved.model_id,
+                thinking_variant: saved.thinking_variant,
+                model_selection: saved.model_selection,
+            }),
+            saved.worktree,
+        ),
+        None => (session.connection().load_default_runtime().await?, None),
+    };
+    // An existing chat keeps the project it is bound to; only a new chat gets the
+    // selected or invocation directory.
+    let project_directory = if options.chat_id == 0 {
         Some(connection::project_for_run(session).await?)
     } else {
         None
     };
-    if !options.files.is_empty() {
-        writeln!(error, "Attached files are sent to the model provider.")?;
-    }
-    // A continuation's files go to the chat's own project, where its run is admitted.
-    let upload_project = if options.chat_id > 0 && !options.files.is_empty() {
-        chat_project_directory(session, options.chat_id).await?
-    } else {
-        project_directory.clone().unwrap_or_default()
-    };
-    let attachments = crate::attachments::upload(
-        session,
-        upload_project,
-        (options.chat_id > 0).then_some(options.chat_id),
-        std::mem::take(&mut options.files),
-    )
-    .await?;
+    let files = std::mem::take(&mut options.files);
     let json = options.json;
-    // An existing chat keeps the project it is bound to; only a new chat gets the
-    // selected or invocation directory.
-    let intent_project = project_directory;
-    let request = prompt_intent(
-        options,
-        intent_project,
-        selection,
-        attachments.into_iter().map(|a| a.file.id).collect(),
-        access_scope,
-    )?;
+    let mut request = prompt_intent(options, project_directory, selection, vec![], access_scope)?;
+    request.worktree = worktree;
     if let (Some(provider), Some(account), Some(model)) = (
         &request.preferred_provider_id,
         &request.preferred_account_id,
@@ -103,6 +109,21 @@ pub(super) async fn submit_prompt(
             writeln!(error, "{}", super::run_output::one_line(notice, usize::MAX))?;
         }
     }
+    if !files.is_empty() {
+        // A continuation's files go to the chat's project, where its run is admitted.
+        let chat_id = (request.chat_id > 0).then_some(request.chat_id);
+        let upload_project = match chat_id {
+            Some(chat_id) => chat_project_directory(session, chat_id).await?,
+            None => request.project_directory_id.clone().unwrap_or_default(),
+        };
+        writeln!(error, "Attached files are sent to the model provider.")?;
+        request.attachment_ids =
+            crate::attachments::upload(session, upload_project, chat_id, files)
+                .await?
+                .into_iter()
+                .map(|attachment| attachment.file.id)
+                .collect();
+    }
     let submitted = kanto_contracts::runs::submissions::SubmitComposerRun {
         reference,
         intent: request,
@@ -110,11 +131,16 @@ pub(super) async fn submit_prompt(
     };
     // Keep exact intent/attachments/access/default capture until original ACK or
     // bounded read reconciliation. Never substitute active/latest chat lookup.
-    let admission = original::submit_once(session, &submitted)
-        .await
-        .map_err(|error| {
-            original::Unconfirmed::new(session.clone(), submitted.clone(), json, error)
-        })?;
+    let admission =
+        original::submit_once(session, &submitted)
+            .await
+            .map_err(|error| match error {
+                original::SubmitError::Refused(error) => anyhow::Error::from(error),
+                original::SubmitError::Unconfirmed(error) => {
+                    original::Unconfirmed::new(session.clone(), submitted.clone(), json, error)
+                        .into()
+                }
+            })?;
     if admission.startup == kanto_contracts::runs::submissions::ComposerStartup::BoundaryFailed {
         writeln!(
             error,
@@ -157,38 +183,17 @@ async fn chat_project_directory(session: &Session, chat_id: i64) -> anyhow::Resu
     };
     Ok(workspace.directory_id)
 }
-/// An existing chat continues with its saved runtime, as the TUI does. The machine
-/// default applies to a new chat or to a chat that has no saved runtime yet.
-async fn continuation_or_default_runtime(
-    session: &Session,
-    chat_id: i64,
-) -> anyhow::Result<Option<kanto_contracts::conversations::sessions::DefaultRuntimeSelection>> {
-    if chat_id > 0 {
-        if let Some(saved) = session.connection().load_chat_runtime(chat_id).await? {
-            return Ok(Some(
-                kanto_contracts::conversations::sessions::DefaultRuntimeSelection {
-                    agent_id: saved.agent_id,
-                    provider_id: saved.provider_id,
-                    model_id: saved.model_id,
-                    thinking_variant: saved.thinking_variant,
-                    model_selection: saved.model_selection,
-                },
-            ));
-        }
-    }
-    Ok(session.connection().load_default_runtime().await?)
-}
 fn prompt_intent(
     options: PromptOptions,
     project_directory: Option<String>,
-    selection: Option<kanto_contracts::conversations::sessions::DefaultRuntimeSelection>,
+    selection: Option<DefaultRuntimeSelection>,
     attachment_ids: Vec<String>,
     access_scope: kanto_contracts::runs::access::AccessScope,
 ) -> anyhow::Result<AgentChatIntent> {
     let new_chat = options.chat_id <= 0;
     let explicit_agent = options.agent.is_some();
-    let (prompt, mode) = match kanto_frontend_shared::commands::plan::parse(&options.prompt) {
-        Some(prompt) if !prompt.trim().is_empty() => (prompt, AgentRunMode::Plan),
+    let (prompt, mode) = match kanto_contracts::plan_command::parse(&options.prompt) {
+        Some(prompt) if !prompt.trim().is_empty() => (prompt.to_owned(), AgentRunMode::Plan),
         Some(_) => anyhow::bail!("/plan requires a request."),
         None => (options.prompt, AgentRunMode::Build),
     };

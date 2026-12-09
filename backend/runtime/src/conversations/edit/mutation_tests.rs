@@ -1,11 +1,13 @@
 use crate::conversations::edit::apply;
-use crate::storage::installed::DurableStore;
+use crate::storage::{db::test_support::TestDirectory, installed::DurableStore};
 use kanto_contracts::conversations::edit::{ChatAction, ChatEdit};
 
 #[tokio::test]
 async fn rename_and_confirmed_delete_are_scoped_atomic_and_keep_saved_files() {
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.migrate().await.unwrap();
+    let root = TestDirectory::new();
+    let store = DurableStore::connect_at("sqlite::memory:", &root)
+        .await
+        .unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
     for (id, role) in [("owner", "admin"), ("member", "user")] {
         sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values($1,$1,$2,true,1,1)").bind(id).bind(role).execute(pool).await.unwrap();
@@ -86,26 +88,31 @@ async fn rename_and_confirmed_delete_are_scoped_atomic_and_keep_saved_files() {
         .fetch_one(pool)
         .await
         .unwrap();
-    let logs = std::env::temp_dir().join(format!("kanto-deleted-logs-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir(&logs).unwrap();
-    let deleted_log = logs.join("job-deleted.log");
-    let retained_log = logs.join("job-retained.log");
-    std::fs::write(&deleted_log, "deleted output").unwrap();
-    std::fs::write(&retained_log, "retained output").unwrap();
-    sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values('retained',$1,'{}','completed','completed')").bind(other).execute(pool).await.unwrap();
-    for (job, chat, run, path) in [
-        ("job-deleted", id, "active", &deleted_log),
-        ("job-retained", other, "retained", &retained_log),
-    ] {
-        sqlx::query("insert into background_jobs(id,chat_id,started_by_run_id,principal,command,cwd,notify,status,started_at,output_path) values($1,$2,$3,'owner','echo output','.','exit','exited',1,$4)").bind(job).bind(chat).bind(run).bind(path.to_str().unwrap()).execute(pool).await.unwrap();
-    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let (deleted_log, retained_log) = {
+        let logs = root.join("background-jobs");
+        std::fs::create_dir(&logs).unwrap();
+        let deleted_id = "job-00000000000000000000000000000001";
+        let retained_id = "job-00000000000000000000000000000002";
+        let deleted_log = logs.join(format!("{deleted_id}.log"));
+        let retained_log = logs.join(format!("{retained_id}.log"));
+        std::fs::write(&deleted_log, "deleted output").unwrap();
+        std::fs::write(&retained_log, "retained output").unwrap();
+        sqlx::query("insert into agent_runs(id,chat_id,request_json,status,lifecycle_status) values('retained',$1,'{}','completed','completed')").bind(other).execute(pool).await.unwrap();
+        for (job, chat, run) in [(deleted_id, id, "active"), (retained_id, other, "retained")] {
+            sqlx::query("insert into background_jobs(id,chat_id,started_by_run_id,principal,command,cwd,notify,status,started_at) values($1,$2,$3,'owner','echo output','.','exit','exited',1)").bind(job).bind(chat).bind(run).execute(pool).await.unwrap();
+        }
+        (deleted_log, retained_log)
+    };
     assert!(apply(&store, &owner, &request).await.unwrap());
-    assert!(!deleted_log.exists());
-    assert_eq!(
-        std::fs::read_to_string(&retained_log).unwrap(),
-        "retained output"
-    );
-    std::fs::remove_dir_all(logs).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        assert!(!deleted_log.exists());
+        assert_eq!(
+            std::fs::read_to_string(&retained_log).unwrap(),
+            "retained output"
+        );
+    }
     assert!(
         !apply(&store, &owner, &request).await.unwrap(),
         "repeat delete is not a new success"
@@ -159,7 +166,6 @@ async fn rename_and_confirmed_delete_are_scoped_atomic_and_keep_saved_files() {
 #[tokio::test]
 async fn deleting_a_chat_removes_its_finished_worker_chats_but_not_live_ones() {
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.migrate().await.unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
     sqlx::query("insert into users(id,username,role,enabled,created_at,updated_at) values('owner','owner','admin',true,1,1)").execute(pool).await.unwrap();
     let identity = store.identity();

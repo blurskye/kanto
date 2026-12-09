@@ -1,5 +1,6 @@
 use super::*;
 use crate::features::provider_catalog::state::ProviderAccount;
+use dioxus::prelude::*;
 use kanto_contracts::{
     configuration::{Configuration, StoredAgent},
     providers::catalog::{
@@ -56,6 +57,7 @@ fn state() -> AppState {
             revision: 1,
             usage: None,
             models: vec![CatalogModelView {
+                family: None,
                 id: "model".into(),
                 label: "Fixture model".into(),
                 protocol: ModelProtocol::OpenAiResponses,
@@ -214,23 +216,29 @@ fn specialist_changes_preserve_explicit_model_and_reasoning_pins() {
 }
 
 #[test]
-fn model_selection_keeps_unavailable_reasoning_until_user_changes_it() {
+fn model_selection_holds_effort_to_a_level_the_model_offers() {
     let mut app = state();
     app.bots.draft.thinking_variant = "Max".into();
     app.bots.draft.model = "old-model".into();
     select_model(&mut app, "provider", "model");
     assert_eq!(app.bots.draft.model, "model");
-    assert_eq!(app.bots.draft.thinking_variant, "Max");
-    assert_eq!(
-        model_status(&app, &app.bots.draft),
-        ModelStatus::UnavailableReasoning
-    );
+    // The model offers High only: Max isn't kept, and effort is never empty.
+    assert_eq!(app.bots.draft.thinking_variant, "High");
+    assert_eq!(model_status(&app, &app.bots.draft), ModelStatus::Configured);
     select_model(&mut app, "provider", "not-in-catalog");
     assert_eq!(app.bots.draft.model, "model");
-    for default in ["", "Default"] {
-        app.bots.draft.thinking_variant = default.into();
-        assert_eq!(model_status(&app, &app.bots.draft), ModelStatus::Configured);
-    }
+    // Only offered levels can be picked.
+    select_effort(&mut app, "Max".into());
+    assert_eq!(app.bots.draft.thinking_variant, "High");
+    app.bots.draft.thinking_variant = "Low".into();
+    select_effort(&mut app, "High".into());
+    assert_eq!(app.bots.draft.thinking_variant, "High");
+    // A model whose levels aren't known yet keeps what was chosen.
+    app.account_catalogs.clear();
+    app.bots.draft.thinking_variant = "Max".into();
+    assert_eq!(effort(&app, &app.bots.draft), "Max");
+    app.bots.draft.thinking_variant = ThinkingVariant::Default.label().into();
+    assert_eq!(effort(&app, &app.bots.draft), "");
 }
 
 #[test]
@@ -257,7 +265,7 @@ fn identity_can_be_saved_offline_but_new_bots_require_a_saved_main_agent() {
     );
 }
 
-/// The phone's own bot page.
+/// The phone's bot page: every section on one page.
 fn scene() -> Element {
     let app = use_signal(state);
     rsx! { crate::components::shared::bots::BotPage { app, on_close: |_| {} } }
@@ -269,8 +277,19 @@ fn render(component: fn() -> Element) -> String {
     dioxus::ssr::render(&dom)
 }
 
+fn phone(initial: AppState) -> Element {
+    let app = use_signal(move || initial.clone());
+    rsx! { crate::components::shared::bots::BotPage { app, on_close: |_| {} } }
+}
+
+fn render_phone(initial: AppState) -> String {
+    let mut dom = VirtualDom::new_with_props(phone, initial);
+    dom.rebuild_in_place();
+    dioxus::ssr::render(&dom)
+}
+
 /// The wide layout's bot page in Settings › Bots, holding the draft as
-/// `bots::open_page` leaves it.
+/// `bots::open_page` leaves it. It opens on Overview.
 fn desktop(initial: AppState) -> Element {
     let app = use_signal(move || {
         let mut state = initial.clone();
@@ -278,7 +297,7 @@ fn desktop(initial: AppState) -> Element {
         state
     });
     let connections = crate::features::connectors::desktop::use_connections(app);
-    rsx! { crate::features::settings::bots::BotDetail { app, connections, on_close: |_| {}, on_link: |_| {} } }
+    rsx! { crate::features::settings::bots::BotPage { app, connections, compact: false, on_close: |_| {}, on_link: |_| {} } }
 }
 
 fn render_desktop(initial: AppState) -> String {
@@ -287,39 +306,61 @@ fn render_desktop(initial: AppState) -> String {
     dioxus::ssr::render(&dom)
 }
 
+fn in_order(html: &str, texts: &[&str]) {
+    let mut from = 0;
+    for text in texts {
+        let at = html[from..]
+            .find(text)
+            .unwrap_or_else(|| panic!("Missing {text} after byte {from}: {html}"));
+        from += at + text.len();
+    }
+}
+
 #[test]
-fn phone_bot_page_shows_command_choices_without_a_caption() {
-    {
-        let html = render(scene);
-        for text in [
-            "settings-modal-backdrop",
-            "<h2>New bot</h2>",
-            "avatar-camera",
-            "image/*,.svg",
-            "What this bot does and how it works.",
-            "Bot model",
-            "Bot reasoning",
-            ">Cancel</button>",
-            "Run commands",
-        ] {
-            assert!(html.contains(text), "Missing {text}: {html}");
-        }
-        assert!(!html.contains("role=\"status\""));
-        assert!(!html.contains("<select"));
-        assert!(!html.contains("Connect accounts in Settings"));
-        assert!(!html.contains("Added to the agent"));
-        assert!(!html.contains("Identity &#38; instructions"));
-        assert!(!html.contains("Upload photo"));
-        assert!(!html.contains("Use default avatar"));
-        assert_eq!(html.matches("<h2>New bot</h2>").count(), 1);
-        assert!(
-            html.find("<h2>New bot</h2>").unwrap() < html.find("class=\"avatar-editor\"").unwrap()
-        );
-        assert!(html.contains("Allowed"));
-        assert!(html.contains("Ask first"));
-        assert!(!html.contains("Ask first uses read-only tools. Choose Auto to allow changes."));
-        assert!(!html.contains("approval requests"));
-        assert!(html.find("Bot reasoning").unwrap() < html.find("bot-instructions").unwrap());
+fn phone_bot_page_shows_every_section_in_the_mock_order() {
+    let html = render(scene);
+    for text in [
+        "aria-label=\"New bot\"",
+        "<h1>New bot</h1>",
+        "avatar-camera",
+        "image/*,.svg",
+        "Name your bot",
+        "What Teammate does and how it works.",
+        "aria-label=\"Bot agent\"",
+        "aria-label=\"Bot model\"",
+        "aria-label=\"Bot effort\"",
+        "aria-label=\"Any project\"",
+        "Copies any project it needs",
+        "No secrets yet",
+        "Uses its browser",
+        "Ask before risky commands",
+        ">Add bot<",
+    ] {
+        assert!(html.contains(text), "Missing {text}: {html}");
+    }
+    assert_eq!(html.matches("aria-label=\"Any project\"").count(), 1);
+    assert!(!html.contains("All other projects"), "{html}");
+    in_order(
+        &html,
+        &[
+            "Instructions",
+            "Model",
+            "Projects",
+            "Secrets",
+            "Browser",
+            "Where it runs",
+        ],
+    );
+    for text in [
+        "<select",
+        ">Cancel<",
+        "Schedules",
+        "Runs it on a timer",
+        "class=\"sk-note bot-problem\"",
+        "class=\"settings-modal-backdrop",
+        "Model default",
+    ] {
+        assert!(!html.contains(text), "Unexpected {text}: {html}");
     }
 }
 
@@ -338,8 +379,13 @@ fn bot(app: &AppState) -> kanto_contracts::bots::Bot {
         thinking_variant: draft.thinking_variant,
         engine: draft.engine,
         ask_first: draft.ask_first,
-        secrets: Vec::new(),
+        tag: draft.tag.clone(),
+        browser: draft.browser,
+        secrets: draft.secrets,
         projects: draft.projects,
+        memory: draft
+            .memory
+            .unwrap_or_else(kanto_contracts::memory::MemoryLayers::bot_default),
         revision: 1,
         created_at: 1,
     }
@@ -347,13 +393,32 @@ fn bot(app: &AppState) -> kanto_contracts::bots::Bot {
 
 fn editing_state() -> AppState {
     let mut app = state();
-    let opened = bot(&app);
+    let mut opened = bot(&app);
+    // New bots start with nothing; the saved bot asks first so newer copies differ.
+    opened.ask_first = vec![kanto_contracts::bots::BotScope::Commands];
     app.bots.draft = BotDraft::from_bot(&opened);
     app.bots.editing = Some(opened.id.clone());
     app.bots.items = vec![opened];
     app.bots.draft_epoch = 7;
     app.ui.active_modal = Some(crate::models::ModalView::CreateBot);
     app
+}
+
+#[test]
+fn an_edit_preserves_the_bots_memory_and_machine_secret_grants() {
+    use kanto_contracts::{bots::SecretGrant, memory::MemoryLayers};
+
+    let mut saved = bot(&state());
+    saved.memory = MemoryLayers::OFF;
+    saved.secrets = vec![SecretGrant {
+        id: "team-key".into(),
+    }];
+    let mut draft = BotDraft::from_bot(&saved);
+    draft.name = "Renamed".into();
+    let request = draft.update_request(saved.id.clone()).unwrap();
+    assert_eq!(request.draft.id, None);
+    assert_eq!(request.draft.memory, Some(saved.memory));
+    assert_eq!(request.draft.secrets, saved.secrets);
 }
 
 #[test]
@@ -375,7 +440,7 @@ fn stale_bot_editor_keeps_original_revision_and_unsaved_fields_on_conflict() {
         vec![kanto_contracts::bots::BotScope::Commands]
     );
     app.bots.saving = true;
-    super::super::publish_save_error(
+    let failure = super::super::publish_save_error(
         &mut app,
         kanto_client::connection::ClientError::Conflict,
         &Some("saved-bot".into()),
@@ -385,12 +450,8 @@ fn stale_bot_editor_keeps_original_revision_and_unsaved_fields_on_conflict() {
     assert_eq!(app.bots.draft.revision, Some(1));
     assert!(app.bots.save_conflict);
     assert!(!app.bots.saving);
-    assert!(app
-        .bots
-        .save_error
-        .as_ref()
-        .unwrap()
-        .contains("Reload to see the latest version"));
+    // The page shows the conflict with its Reload button, not a notice.
+    assert!(failure.is_none());
     assert!(app.ui.active_modal == Some(crate::models::ModalView::CreateBot));
 }
 
@@ -399,14 +460,19 @@ fn explicit_bot_reload_replaces_conflicted_fields_and_revision() {
     let mut app = editing_state();
     app.bots.draft.instructions = "Unsaved local instructions".into();
     app.bots.save_conflict = true;
-    app.bots.save_error = Some("Conflict".into());
     app.bots.reloading = true;
     let draft = app.bots.draft.clone();
     let mut newer = app.bots.items[0].clone();
     newer.revision = 2;
     newer.instructions = "Newer saved instructions".into();
     newer.ask_first = vec![];
-    super::super::publish_reloaded(&mut app, Ok(vec![newer.clone()]), "saved-bot", 7, &draft);
+    assert!(!super::super::publish_reloaded(
+        &mut app,
+        Ok(vec![newer.clone()]),
+        "saved-bot",
+        7,
+        &draft
+    ));
     assert!(app.bots.draft == BotDraft::from_bot(&newer));
     assert_eq!(app.bots.draft_epoch, 8);
     assert_eq!(
@@ -419,7 +485,6 @@ fn explicit_bot_reload_replaces_conflicted_fields_and_revision() {
     );
     assert!(!app.bots.save_conflict);
     assert!(!app.bots.reloading);
-    assert!(app.bots.save_error.is_none());
     assert!(app.ui.active_modal == Some(crate::models::ModalView::CreateBot));
 }
 
@@ -434,15 +499,12 @@ fn failed_or_missing_bot_reload_preserves_unsaved_fields() {
         app.bots.save_conflict = true;
         app.bots.reloading = true;
         let draft = app.bots.draft.clone();
-        super::super::publish_reloaded(&mut app, result, "saved-bot", 7, &draft);
+        let failed = super::super::publish_reloaded(&mut app, result, "saved-bot", 7, &draft);
+        assert!(failed);
         assert!(app.bots.draft == draft);
         assert_eq!(app.bots.draft.revision, Some(1));
         assert!(app.bots.save_conflict);
         assert!(!app.bots.reloading);
-        assert_eq!(
-            app.bots.save_error.as_deref(),
-            Some("Couldn't reload the bot. Try again.")
-        );
     }
 }
 
@@ -460,21 +522,19 @@ fn failed_bot_list_retains_the_roster_without_feedback() {
     super::super::publish_list(&mut app, Err(refused()));
     assert_eq!(app.bots.items[0].id, "saved-bot");
     assert!(!app.bots.loaded && !app.bots.loading && app.bots.read_failed);
-    assert!(app.bots.save_error.is_none() && app.ui.shortcut_status.is_none());
+    assert!(app.ui.notice.text().is_none());
 }
 
 #[test]
-fn failed_bot_save_renders_only_the_safe_action_error() {
+fn failed_bot_save_returns_only_the_safe_message_for_the_notice() {
     let mut app = editing_state();
     let draft = app.bots.draft.clone();
-    super::super::publish_save_error(&mut app, refused(), &Some("saved-bot".into()), 7);
+    let failure =
+        super::super::publish_save_error(&mut app, refused(), &Some("saved-bot".into()), 7);
     assert!(app.bots.draft == draft);
+    assert_eq!(failure.as_deref(), Some("Couldn't save this bot."));
     let html = render_desktop(app);
-    assert_eq!(
-        html.matches("Couldn&#39;t save this bot.").count(),
-        1,
-        "{html}"
-    );
+    assert!(!html.contains("Couldn&#39;t save this bot."), "{html}");
     assert!(!html.contains("PRIVATE-SENTINEL"));
 }
 
@@ -485,13 +545,13 @@ fn failed_bot_delete_uses_the_toast_and_keeps_the_roster() {
         use_hook(move || {
             super::super::publish_removed(app, "saved-bot", Err(refused()));
             assert_eq!(app.peek().bots.items[0].id, "saved-bot");
-            assert!(!app.peek().bots.read_failed && app.peek().bots.save_error.is_none());
+            assert!(!app.peek().bots.read_failed);
             assert_eq!(
-                app.peek().ui.shortcut_status.as_deref(),
-                Some("Couldn't delete the bot. Try again.")
+                app.peek().ui.notice.text(),
+                Some("Couldn't delete the bot.")
             );
         });
-        rsx! { crate::routes::ShortcutStatus { app } }
+        rsx! { crate::features::notice::NoticeHost { app } }
     });
 }
 
@@ -507,14 +567,14 @@ fn bot_reload_does_not_replace_a_reopened_editor() {
     let current = app.bots.draft.clone();
     super::super::publish_reloaded(&mut app, Ok(vec![newer]), "saved-bot", 7, &old_draft);
     assert!(app.bots.draft == current);
-    super::super::publish_save_error(
+    let failure = super::super::publish_save_error(
         &mut app,
         kanto_client::connection::ClientError::Conflict,
         &Some("saved-bot".into()),
         7,
     );
     assert!(!app.bots.save_conflict);
-    assert!(app.bots.save_error.is_none());
+    assert!(failure.is_none());
 }
 
 fn conflicted() -> AppState {
@@ -536,19 +596,59 @@ fn conflict_scene() -> Element {
 
 #[test]
 fn conflicted_bot_layouts_offer_reload_and_show_unsaved_instructions() {
+    // An added bot's own words sit in its prompt stack, which loads from the
+    // backend; the draft keeps them (see the stale editor test above).
     let html = render(conflict_scene);
-    assert!(html.contains("Unsaved instructions stay visible"));
-    assert!(html.contains("Reload to see the latest version"));
-    assert!(html.contains("Reload saved bot (discard these edits)"));
-    assert!(html.contains(&format!("<h2>{}</h2>", conflicted().bots.items[0].name)));
+    assert!(html.contains("Reload to see the latest version"), "{html}");
+    assert!(html.contains("Reload saved bot"));
+    assert!(html.contains(&format!("<h1>{}</h1>", conflicted().bots.items[0].name)));
+    assert_eq!(
+        conflicted().bots.draft.instructions,
+        "Unsaved instructions stay visible"
+    );
 
     let mut app = conflicted();
     app.bots.page_open = true;
     let html = render_desktop(app);
-    assert!(html.contains("Unsaved instructions stay visible"), "{html}");
-    assert!(html.contains("Reload to see the latest version"));
+    assert!(html.contains("Reload to see the latest version"), "{html}");
     assert!(html.contains("Reload saved bot"));
-    assert!(!html.contains("discard these edits"));
+}
+
+#[test]
+fn a_new_bots_own_words_show_in_its_stack() {
+    let mut app = state();
+    app.bots.draft.instructions = "Unsaved instructions stay visible".into();
+    for html in [render_phone(app.clone()), render_desktop(app)] {
+        assert!(html.contains("Unsaved instructions stay visible"), "{html}");
+        assert!(
+            html.contains("System prompt") && html.contains("Reminder prompt"),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn rebinding_a_bot_keeps_the_unsent_draft_and_its_runtime() {
+    let mut app = state();
+    app.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+        runtime_id: "a".repeat(32),
+        principal_id: "owner".into(),
+        session_id: "b".repeat(64),
+    });
+    crate::features::chat_sessions::state::synchronize(&mut app);
+    let mut first = bot(&app);
+    first.id = "first-bot".into();
+    assert!(super::super::bind_new_chat(&mut app, &first));
+    app.chat.input = "Unsent message".into();
+    let mut second = first.clone();
+    second.id = "second-bot".into();
+    second.model = "other-model".into();
+
+    assert!(super::super::bind_new_chat(&mut app, &first));
+    assert!(!super::super::bind_new_chat(&mut app, &second));
+    assert_eq!(app.chat.input, "Unsent message");
+    assert_eq!(app.bots.pending_chat_bot.as_deref(), Some("first-bot"));
+    assert_eq!(app.effective_model(), first.model);
 }
 
 #[test]
@@ -605,14 +705,14 @@ fn acknowledged_edit_updates_one_roster_row_without_closing_another_surface() {
     saved.name = "Updated bot".into();
     app.bots.read_failed = true;
     app.bots.saving = true;
-    // The user has closed the edit form and opened agent configuration.
-    app.ui.active_modal = Some(crate::models::ModalView::Agents);
+    // The user has closed the edit form and opened search.
+    app.ui.active_modal = Some(crate::models::ModalView::Search);
     app.bots.editing = None;
     let draft = app.bots.draft.clone();
     super::super::publish_saved(&mut app, saved, &Some("saved-bot".into()), &draft);
     assert_eq!(app.bots.items.len(), 1);
     assert_eq!(app.bots.items[0].name, "Updated bot");
-    assert!(app.ui.active_modal == Some(crate::models::ModalView::Agents));
+    assert!(app.ui.active_modal == Some(crate::models::ModalView::Search));
     assert!(app.bots.read_failed);
     assert!(!app.bots.saving);
 }
@@ -651,158 +751,144 @@ fn opening_bot_setup_does_not_clear_a_failed_roster_fetch() {
 }
 
 #[test]
-fn bots_new_look_rolls_a_different_face_in_the_wide_editor_only() {
-    use kanto_frontend_shared::presentation::bot_face::bot_face;
-    let mut dom = VirtualDom::new(|| {
-        let app = use_signal(state);
-        use_hook(move || {
-            super::super::open_create(app, Some("first".into()));
-            let created = app.peek().bots.draft.avatar_seed.clone();
-            assert_eq!(
-                created.len(),
-                8,
-                "a new bot's face is chosen before it saves"
-            );
-            let mut app = app;
-            app.write().bots.editing = Some("old-bot".into());
-            app.write().bots.draft.avatar_seed.clear();
-            assert_eq!(super::super::draft_look(&app.peek()), "old-bot");
-            super::super::new_look(app);
-            let rolled = app.peek().bots.draft.avatar_seed.clone();
-            let (before, after) = (bot_face("old-bot"), bot_face(&rolled));
-            assert_ne!(before.color, after.color);
-            assert!(before.shape != after.shape || before.eyes != after.eyes);
-            app.write().bots.saving = true;
-            super::super::new_look(app);
-            assert_eq!(
-                app.peek().bots.draft.avatar_seed,
-                rolled,
-                "no New look while saving"
-            );
-        });
-        rsx! {}
-    });
-    dom.rebuild_in_place();
+fn phone_bot_page_is_its_own_modal_layer_over_the_drawer() {
+    // The open navigation drawer is aria-modal too; this page must stack above
+    // it (and leave it inert), as the mock's BotPage covers the drawer.
+    let html = render(scene);
+    let page = html
+        .split('>')
+        .find(|tag| tag.contains("class=\"settings-release kanto-bot-page"))
+        .expect("the phone bot page");
+    for attribute in [
+        "role=\"dialog\"",
+        "aria-modal=\"true\"",
+        "aria-label=\"New bot\"",
+    ] {
+        assert!(page.contains(attribute), "Missing {attribute}: {page}");
+    }
+    let back = html
+        .split('>')
+        .find(|tag| tag.contains("class=\"phone-settings-back"))
+        .expect("the Back button");
+    assert!(
+        back.contains("autofocus"),
+        "Escape needs focus inside: {back}"
+    );
+}
 
-    for (wide, html) in [(false, render(scene)), (true, render_desktop(state()))] {
-        assert_eq!(html.contains("aria-label=\"New look\""), wide, "{html}");
-        assert_eq!(html.contains("avatar-editor square"), wide);
-        assert_eq!(html.contains("class=\"bot-avatar"), wide);
-        assert!(html.contains("data-avatar-host=\"true\""));
+#[test]
+fn bot_page_shows_its_face_until_a_picture_is_chosen() {
+    for html in [render(scene), render_desktop(state())] {
+        assert!(html.contains("avatar-editor square"), "{html}");
+        assert!(
+            html.contains("class=\"bot-avatar"),
+            "the bot's face: {html}"
+        );
+        assert!(!html.contains("New look"), "{html}");
+        assert!(!html.contains(">Gradient<"), "{html}");
     }
 }
 
 #[test]
-fn wide_new_bot_page_shows_identity_model_engine_and_approvals() {
+fn wide_new_bot_page_opens_on_overview_with_add_and_cancel() {
     let html = render_desktop(state());
     for text in [
         "aria-label=\"New bot\"",
-        "Identity",
+        ">Overview<",
+        ">Access<",
+        ">Runs<",
+        "Name your bot",
         "Instructions",
-        "What this bot does and how it works.",
+        "What Teammate does and how it works.",
+        "Runs with",
         "aria-label=\"Bot agent\"",
         "aria-label=\"Bot model\"",
-        "aria-label=\"Bot thinking\"",
-        "Runs on",
-        "This computer",
-        "Your commands run on this computer.",
-        "Projects",
-        "Chosen projects",
-        "Secrets",
-        "Ask first",
-        "Run commands",
-        "Allowed",
-        ">Add<",
+        "aria-label=\"Bot effort\"",
+        ">Add bot<",
         ">Cancel<",
     ] {
         assert!(html.contains(text), "Missing {text}: {html}");
     }
     for text in [
         "<select",
-        "Remove bot",
-        "Also for this bot",
-        ">Connections<",
-        "bot-problem",
+        "class=\"sk-note bot-problem\"",
+        "Where it runs",
+        "All other projects",
+        "See full prompt",
+        "Model default",
     ] {
         assert!(!html.contains(text), "Unexpected {text}: {html}");
     }
 }
 
 #[test]
-fn wide_saved_bot_page_adds_connections_links_and_remove() {
+fn an_added_bot_saves_as_it_goes_and_links_its_schedules() {
     let html = render_desktop(editing_state());
+    for text in ["aria-label=\"Teammate\"", "Instructions", ">Overview<"] {
+        assert!(html.contains(text), "Missing {text}: {html}");
+    }
     for text in [
-        "aria-label=\"Teammate\"",
-        "Connections",
-        "Add connection",
-        "Also for this bot",
-        "Hooks",
-        "Schedules",
+        "<select",
+        ">Add bot<",
+        ">Cancel<",
         "Memory",
-        "Browser profile",
         "Export transcripts",
-        "Remove bot",
-        ">Save<",
+    ] {
+        assert!(!html.contains(text), "Unexpected {text}: {html}");
+    }
+    let html = render_phone(editing_state());
+    for text in [
+        "Connections",
+        "aria-label=\"Schedules\"",
+        ">Add schedule<",
+        "Where it runs",
     ] {
         assert!(html.contains(text), "Missing {text}: {html}");
     }
-    assert!(!html.contains("<select"));
+    assert!(!html.contains(">Add bot<"), "{html}");
 }
 
 #[test]
-fn wide_bot_page_shows_only_the_chosen_engines_fields() {
+fn bot_page_shows_only_the_chosen_engines_fields() {
     let with = |kind: &str| {
         let mut app = state();
         app.bots.draft.engine = new_engine(kind);
-        render_desktop(app)
+        render_phone(app)
     };
     let html = with("sandbox");
-    assert!(html.contains("Sandbox (bwrap)") && html.contains("aria-label=\"Network\""));
-    assert!(!html.contains("bot-line"));
-    assert!(!html.contains("Container image"));
+    assert!(
+        html.contains("Sandbox") && html.contains("aria-label=\"Network\""),
+        "{html}"
+    );
+    assert!(!html.contains("debian:stable") && !html.contains("Disk image"));
 
     let html = with("container");
-    assert!(html.contains("aria-label=\"Container image\"") && html.contains("debian:stable"));
-    assert!(html.contains("Your commands run in a container on this computer."));
+    for text in [
+        "Podman",
+        "aria-label=\"Network\"",
+        "Desktop starts when needed, stops when idle",
+    ] {
+        assert!(html.contains(text), "Missing {text}: {html}");
+    }
     assert!(!html.contains("Disk image"));
 
     let html = with("virtual_machine");
-    for text in [
-        "Download Debian",
-        "Download Arch",
-        "Your own",
-        "aria-label=\"CPUs\"",
+    assert!(html.contains("Virtual machine"));
+    for removed in [
+        "Disk image",
+        "CPUs",
         "In MB",
-        "Your commands run in a virtual machine.",
+        "Remote port",
+        "SSH key secret",
     ] {
-        assert!(html.contains(text), "Missing {text}: {html}");
+        assert!(
+            !html.contains(removed),
+            "{removed} is not an engine setting"
+        );
     }
-    assert!(
-        !html.contains("Disk image path"),
-        "the path shows only for your own image"
-    );
-    let mut app = state();
-    app.bots.draft.engine = EngineConfig::VirtualMachine {
-        image: VmImage::Path(String::new()),
-        cpus: 2,
-        memory_mb: 4096,
-    };
-    assert!(render_desktop(app).contains("~/vms/dev.qcow2"));
-
-    let html = with("remote");
-    for text in [
-        "build.example.com",
-        "aria-label=\"Remote port\"",
-        "Add the key under Secrets first",
-        "Your commands run on another computer.",
-    ] {
-        assert!(html.contains(text), "Missing {text}: {html}");
-    }
-    assert!(
-        !html.contains("SSH key secret"),
-        "no picker without saved keys"
-    );
     assert!(!html.contains("aria-label=\"Network\""));
+    // Asking before risky commands is one switch for every engine.
+    assert!(html.contains("Ask before risky commands"));
 }
 
 #[test]
@@ -818,52 +904,25 @@ fn wide_bot_page_names_what_stops_the_bot_from_running() {
 }
 
 #[test]
-fn engines_start_with_their_own_fields_and_reject_unusable_ones() {
+fn engine_picker_has_the_four_supported_settings_shapes() {
+    assert_eq!(
+        ENGINE_KINDS,
+        ["sandbox", "host", "container", "virtual_machine"]
+    );
     for kind in ENGINE_KINDS {
         assert_eq!(new_engine(kind).kind(), kind);
     }
-    for kind in ["host", "sandbox", "container", "virtual_machine"] {
-        assert!(
-            engine_problem(&new_engine(kind)).is_none(),
-            "{kind} starts usable"
-        );
-    }
-    // A remote computer has no sensible default host or user.
     assert_eq!(
-        engine_problem(&new_engine("remote")),
-        Some("Add the host and user.")
-    );
-    let remote = EngineConfig::Remote {
-        host: "build".into(),
-        port: 0,
-        user: "kanto".into(),
-        key_secret: String::new(),
-    };
-    assert!(engine_problem(&remote).unwrap().contains("65535"));
-    let container = EngineConfig::Container {
-        image: " ".into(),
-        network: false,
-    };
-    assert_eq!(
-        engine_problem(&container),
-        Some("Choose a container image.")
-    );
-    let vm = |image, cpus, memory_mb| EngineConfig::VirtualMachine {
-        image,
-        cpus,
-        memory_mb,
-    };
-    assert_eq!(
-        engine_problem(&vm(VmImage::Path(String::new()), 2, 4096)),
-        Some("Choose a disk image.")
+        new_engine("container"),
+        EngineConfig::Container {
+            network: true,
+            desktop: true
+        }
     );
     assert_eq!(
-        engine_problem(&vm(VmImage::Debian, 0, 4096)),
-        Some("Use 1 to 64 CPUs.")
+        new_engine("virtual_machine"),
+        EngineConfig::VirtualMachine {}
     );
-    assert!(engine_problem(&vm(VmImage::Arch, 2, 256))
-        .unwrap()
-        .contains("512"));
 }
 
 #[test]
@@ -904,4 +963,92 @@ fn the_wide_page_owns_the_draft_until_saved_or_closed() {
         rsx! {}
     });
     dom.rebuild_in_place();
+}
+
+#[test]
+fn the_delete_confirm_names_what_goes_with_the_bot() {
+    use crate::features::bots::removal_text;
+    use kanto_contracts::bots::BotBelongings;
+    let goes = |schedules, channels, secrets| BotBelongings {
+        schedules,
+        channels,
+        secrets,
+        projects: 0,
+    };
+    assert_eq!(
+        removal_text(&goes(0, 0, 0)),
+        "Its chats stay. It stops answering."
+    );
+    assert_eq!(
+        removal_text(&goes(1, 0, 0)),
+        "Its chats stay. Deleted with it: 1 schedule."
+    );
+    assert_eq!(
+        removal_text(&goes(2, 1, 3)),
+        "Its chats stay. Deleted with it: 2 schedules, 1 channel link and 3 secrets."
+    );
+}
+
+#[test]
+fn projects_a_bot_made_lead_its_projects_with_made_by() {
+    use crate::features::projects::state::SidebarItem;
+    let mut app = editing_state();
+    app.projects.items = vec![
+        SidebarItem {
+            id: 3,
+            directory_id: None,
+            title: "Garden log".into(),
+            location: None,
+            made_by: Some("saved-bot".into()),
+        },
+        SidebarItem {
+            id: 4,
+            directory_id: None,
+            title: "Taxes".into(),
+            location: None,
+            made_by: None,
+        },
+    ];
+    app.projects.registered = vec![
+        kanto_contracts::projects::ProjectDirectory {
+            id: "dir-3".into(),
+            label: "Garden log".into(),
+            path: "/p/garden".into(),
+            record_id: Some(3),
+        },
+        kanto_contracts::projects::ProjectDirectory {
+            id: "dir-given".into(),
+            label: "Reading list".into(),
+            path: "/p/reading".into(),
+            record_id: None,
+        },
+    ];
+    use kanto_contracts::bots::ProjectGrant;
+    // Even a redundant explicit grant must leave the maker row visible once.
+    app.bots.draft.projects.rows = vec![
+        ProjectGrant::new("dir-given".into()),
+        ProjectGrant::new("dir-3".into()),
+    ];
+    assert_eq!(
+        crate::features::settings::bots::made_projects(&app, "saved-bot"),
+        vec![(Some("dir-3".to_owned()), "Garden log".to_owned())]
+    );
+    let html = render_phone(app);
+    in_order(
+        &html,
+        &[
+            "Projects",
+            "Garden log",
+            "Made by Teammate",
+            "Reading list",
+            "Works in its own copy",
+            "aria-label=\"Any project\"",
+        ],
+    );
+    assert_eq!(html.matches(">Garden log<").count(), 1, "{html}");
+    assert!(
+        html.contains("badged-icon"),
+        "the folder with the bot's face: {html}"
+    );
+    assert!(!html.contains("Taxes"), "{html}");
 }

@@ -4,6 +4,7 @@ pub(crate) mod command_picker;
 pub(crate) mod copy_button;
 pub(crate) mod dropdown;
 pub(crate) mod icons;
+pub(crate) mod loading;
 pub(crate) mod markdown;
 pub(crate) mod modals;
 pub(crate) mod sheet;

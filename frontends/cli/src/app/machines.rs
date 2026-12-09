@@ -1,9 +1,10 @@
 //! `kanto machines`: this computer's list of paired machines. Listing and
 //! removing only touch the local pairing records; pairing talks to the other
 //! machine through the same client code the desktop and Android apps use.
+use super::run_output::one_line;
 use crate::cli::MachineCommand;
 use kanto_client::machines_client;
-use kanto_contracts::machines::{ClaimRemoteOwnerRequest, SavedMachine};
+use kanto_contracts::machines::{ClaimRemoteOwnerRequest, RemoteServerProfile, SavedMachine};
 use std::io::{IsTerminal, Read, Write};
 
 /// What a first pairing calls this computer when `--name` is not given.
@@ -30,7 +31,12 @@ fn list(machines: &[SavedMachine], output: &mut impl Write) -> anyhow::Result<()
         )?;
     }
     for saved in machines {
-        writeln!(output, "{} · {}", saved.profile.label, saved.profile.id)?;
+        writeln!(
+            output,
+            "{} · {}",
+            one_line(&saved.profile.label, usize::MAX),
+            one_line(&saved.profile.id, usize::MAX)
+        )?;
     }
     Ok(())
 }
@@ -57,23 +63,19 @@ async fn pair(
     );
     let device_name = name.unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned());
     let found = machines_client::inspect_ticket(&ticket).await?;
-    writeln!(
-        error,
-        "Found {} ({}).",
-        found.server_name, found.endpoint_fingerprint
-    )?;
+    let server_name = one_line(&found.server_name, usize::MAX);
+    let fingerprint = one_line(&found.endpoint_fingerprint, usize::MAX);
+    writeln!(error, "Found {server_name} ({fingerprint}).")?;
     // A brand-new machine has no administrator yet: this pairing creates one,
     // exactly as the desktop and Android apps do.
     let profile = if found.purpose == "bootstrap_owner" && !found.owner_configured {
         anyhow::ensure!(
             std::io::stdin().is_terminal(),
-            "{} has no administrator yet; run this in a terminal to create one.",
-            found.server_name
+            "{server_name} has no administrator yet; run this in a terminal to create one."
         );
         writeln!(
             error,
-            "{} has no administrator yet. Create one to pair.",
-            found.server_name
+            "{server_name} has no administrator yet. Create one to pair."
         )?;
         write!(error, "Administrator username: ")?;
         error.flush()?;
@@ -98,19 +100,34 @@ async fn pair(
     } else {
         machines_client::pair_device(&ticket, device_name).await?
     };
-    writeln!(output, "Paired with {}.", profile.label)?;
+    print_pairing(&profile, output)
+}
+
+fn print_pairing(profile: &RemoteServerProfile, output: &mut impl Write) -> anyhow::Result<()> {
     writeln!(
         output,
-        "Run commands there with --machine \"{}\", or press Alt+M in the terminal app.",
-        profile.label
+        "Paired with {}.",
+        one_line(&profile.label, usize::MAX)
     )?;
+    if profile.id.starts_with("srv_")
+        && profile
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        writeln!(
+            output,
+            "Run commands there with --machine {}, or press Alt+M in the terminal app.",
+            profile.id
+        )?;
+    }
     Ok(())
 }
 
 fn remove(choice: &str, output: &mut impl Write) -> anyhow::Result<()> {
     let saved = crate::connection::find_paired(choice)?;
     machines_client::forget(&saved.profile.id)?;
-    let label = saved.profile.label;
+    let label = one_line(&saved.profile.label, usize::MAX);
     writeln!(
         output,
         "Removed {label} from this computer; to revoke its access too, remove this computer in {label}'s Settings > Access & devices."
@@ -132,7 +149,6 @@ fn read_line(input: &mut impl Read) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanto_contracts::machines::RemoteServerProfile;
 
     #[test]
     fn listing_names_each_machine_and_its_id() {
@@ -157,6 +173,25 @@ mod tests {
         let mut output = Vec::new();
         list(&[saved], &mut output).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), "Build box · srv_a\n");
+    }
+
+    #[test]
+    fn pairing_command_uses_the_local_id_not_the_display_name() {
+        let profile = RemoteServerProfile {
+            id: "srv_a-b".into(),
+            label: "Build box & tools".into(),
+            endpoint_id: "endpoint".into(),
+            endpoint_fingerprint: "end…oint".into(),
+            device_id: "device".into(),
+            user_id: "owner".into(),
+            role: "admin".into(),
+        };
+        let mut output = Vec::new();
+        print_pairing(&profile, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Paired with Build box & tools.\nRun commands there with --machine srv_a-b, or press Alt+M in the terminal app.\n"
+        );
     }
 
     #[test]

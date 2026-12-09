@@ -8,7 +8,7 @@ use crate::{
 use dioxus::prelude::*;
 use kanto_client::connection::ClientError;
 
-pub(crate) fn insert(mut app: Signal<AppState>, dictation: Dictation) {
+pub(crate) fn insert(app: Signal<AppState>, dictation: Dictation) {
     let Some(owner) = chat_sessions::active_owner(&app.peek()) else {
         return;
     };
@@ -34,18 +34,22 @@ pub(crate) fn insert(mut app: Signal<AppState>, dictation: Dictation) {
             crate::platform::input::insertion::insert(editor, dom_id, expected, text).await
         }
         .await;
-        let media = dictation.media();
-        // The text is in the message, or the notice says it was not added.
-        if let Err(error) = result {
-            if dictation.can_insert() && chat_sessions::active_owner(&app.peek()) == Some(owner) {
-                app.write().chat.submission_notice = Some(match error {
-                    InsertError::Refused(_) => "Couldn’t add the dictation to your message.".into(),
+        match result {
+            Ok(()) => dictation.finish_insertion(),
+            Err(error) => {
+                let message = match error {
+                    InsertError::Refused(_) => "Couldn’t add the dictation to your message.",
                     InsertError::Unconfirmed => {
-                        "Check your message — the dictation may not have been added.".into()
+                        "Check your message — the dictation may not have been added."
                     }
-                });
+                };
+                let shown = dictation.can_insert()
+                    && chat_sessions::active_owner(&app.peek()) == Some(owner);
+                dictation.finish_insertion();
+                if shown {
+                    crate::features::notice::show(app, message);
+                }
             }
         }
-        crate::features::media_interaction::finish_dictation(media);
     });
 }

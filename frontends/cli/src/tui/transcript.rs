@@ -197,6 +197,7 @@ struct Block {
     received_chars: u64,
     snapshot: Option<TranscriptEntry>,
     presentation_loaded: bool,
+    captured: kanto_contracts::conversations::captured_syntax::CapturedMetadata,
     syntax: Vec<kanto_contracts::conversations::captured_syntax::CapturedSyntaxView>,
     start: usize,
     len: usize,
@@ -235,6 +236,7 @@ impl Block {
             received_chars: chars,
             snapshot: None,
             presentation_loaded: false,
+            captured: Default::default(),
             syntax: Vec::new(),
             start: 0,
             len: 0,
@@ -250,6 +252,14 @@ impl Block {
     }
 }
 
+type ScriptKey = (Option<String>, String);
+
+#[derive(Default)]
+struct ScriptRows {
+    parents: HashSet<BlockId>,
+    children: HashSet<BlockId>,
+}
+
 pub(crate) struct Transcript {
     origin: Option<Session>,
     no_color: bool,
@@ -257,6 +267,8 @@ pub(crate) struct Transcript {
     thinking: ThinkingView,
     codemode_calls: CodemodeCallView,
     script_output_open: HashSet<BlockId>,
+    scripts: HashMap<ScriptKey, ScriptRows>,
+    script_links: HashMap<BlockId, (ScriptKey, bool)>,
     opened_runs: HashSet<BlockId>,
     open_activity: HashMap<BlockId, bool>,
     focused_activity: Option<BlockId>,
@@ -278,10 +290,12 @@ pub(crate) struct Transcript {
     live_started: bool,
     canonical_through: Option<i64>,
     saved_todos: Option<Vec<kanto_contracts::todos::Todo>>,
+    todo_sequence: i64,
     projection: Option<RunProjection>,
     retry_activity: Option<String>,
     failed_turn: Option<(BlockId, super::retry::FailedTurn)>,
     question_input: Option<questions::QuestionInput>,
+    bot_ask_target: Option<(BlockId, String)>,
     bot_ask_failure: Option<(BlockId, String)>,
     projected: HashMap<usize, BlockId>,
     /// Live blocks that just arrived or finished, for a brief highlight.
@@ -297,6 +311,8 @@ impl Transcript {
             thinking: ThinkingView::Full,
             codemode_calls: CodemodeCallView::Tools,
             script_output_open: HashSet::new(),
+            scripts: HashMap::new(),
+            script_links: HashMap::new(),
             opened_runs: HashSet::new(),
             open_activity: HashMap::new(),
             focused_activity: None,
@@ -318,10 +334,12 @@ impl Transcript {
             live_started: false,
             canonical_through: None,
             saved_todos: None,
+            todo_sequence: 0,
             projection: None,
             retry_activity: None,
             failed_turn: None,
             question_input: None,
+            bot_ask_target: None,
             bot_ask_failure: None,
             projected: HashMap::new(),
             arrived: Vec::new(),
@@ -424,11 +442,14 @@ impl Transcript {
             "Transcript belongs to another chat."
         );
         self.live_sequence = ticket.accepted_sequence;
+        self.todo_sequence = 0;
         self.replay_sequence = 0;
         self.live_started = false;
         self.clear_failed_turn();
         self.start_projection(&ticket);
+        self.question_input = None;
         self.run = Some(ticket);
+        self.refresh_bot_ask_target();
         Ok(())
     }
     /// Snapshot adoption is explicit and preflighted, not bind_run's blind
@@ -437,11 +458,11 @@ impl Transcript {
     pub(crate) fn install_observation(
         &mut self,
         snapshot: &super::observation::RunSnapshot,
-    ) -> anyhow::Result<super::observation::RunResume> {
-        anyhow::ensure!(
-            snapshot.valid() && self.origin.is_some(),
-            "Couldn't read the run's updates."
-        );
+    ) -> anyhow::Result<(
+        super::observation::RunResume,
+        Option<(i64, super::usage_limit::Notice)>,
+    )> {
+        anyhow::ensure!(self.origin.is_some(), "Couldn't read the run's updates.");
         anyhow::ensure!(
             self.blocks
                 .iter()
@@ -481,7 +502,7 @@ impl Transcript {
         )?;
         let unbound_live = self.has_unbound_live(&reconciled);
         anyhow::ensure!(
-            !unbound_live || (same_run && snapshot.run.replay_after <= snapshot.applied_cursor),
+            !unbound_live || (same_run && snapshot.run.replay_after <= snapshot.applied_cursor()),
             "Could not match the live answer to saved history; your text was kept."
         );
         if same_run {
@@ -495,8 +516,11 @@ impl Transcript {
                 "Saved history went backwards; your text was not changed."
             );
         }
-        // Every check has passed, so superseded live blocks can now give way to
-        // the canonical rows that this page installs.
+        // Move the full notice before retiring its live row so any in-flight
+        // stopped-run read can still find it by run ID.
+        let limit = self
+            .live_usage_limit(&superseded)
+            .and_then(|id| self.take_usage_limit_notice(&snapshot.history, id));
         self.retire_superseded(&superseded);
         let ticket = RunTicket {
             run_id: snapshot.ticket.run_id.clone(),
@@ -519,11 +543,14 @@ impl Transcript {
             self.bind_run(ticket.clone())?;
         }
         self.canonical_through = Some(snapshot.run.transcript_message_id);
-        Ok(super::observation::RunResume {
-            ticket,
-            after_sequence: snapshot.run.replay_after,
-            replay_through: snapshot.run.snapshot_sequence,
-        })
+        Ok((
+            super::observation::RunResume {
+                ticket,
+                after_sequence: snapshot.run.replay_after,
+                replay_through: snapshot.run.snapshot_sequence,
+            },
+            limit,
+        ))
     }
     pub(crate) fn run_projection(&self) -> Option<&RunProjection> {
         self.projection.as_ref()
@@ -541,8 +568,6 @@ impl Transcript {
 
     pub(crate) fn display_rows(
         &self,
-        agent: Option<&str>,
-        model: Option<&str>,
         spinner: &str,
         copy: bool,
         running: bool,
@@ -589,26 +614,18 @@ impl Transcript {
                         .is_some_and(|tool| tool.presentation().question.is_some()) => {}
                 Kind::Reasoning | Kind::Answer | Kind::Tool if add_speaker => {
                     add_speaker = false;
-                    if let Some(agent) = agent {
-                        let mut spans = vec![Span::styled(
-                            display_text(agent),
+                    // Saved transcript entries don't record the producing agent/model.
+                    rows.push(SourceLine {
+                        anchor: SourceAnchor {
+                            line: usize::MAX - 4,
+                            ..anchor
+                        },
+                        line: Line::from(Span::styled(
+                            "Assistant",
                             style(theme::PURPLE, self.no_color).add_modifier(Modifier::BOLD),
-                        )];
-                        if let Some(model) = model {
-                            spans.push(Span::styled(
-                                format!(" {}", display_text(model)),
-                                style(MUTED, self.no_color),
-                            ));
-                        }
-                        rows.push(SourceLine {
-                            anchor: SourceAnchor {
-                                line: usize::MAX - 4,
-                                ..anchor
-                            },
-                            line: Line::from(spans),
-                            layout: SourceLayout::Plain,
-                        });
-                    }
+                        )),
+                        layout: SourceLayout::Plain,
+                    });
                 }
                 _ => {}
             }
@@ -740,6 +757,16 @@ impl Transcript {
     pub(crate) fn load_todos(&mut self, todos: Vec<kanto_contracts::todos::Todo>) {
         self.saved_todos = Some(todos);
     }
+    pub(super) fn load_run_todos(
+        &mut self,
+        through: i64,
+        todos: Vec<kanto_contracts::todos::Todo>,
+    ) {
+        if self.todo_sequence <= through {
+            self.load_todos(todos);
+            self.todo_sequence = through;
+        }
+    }
     /// Saved chat state is independent of which transcript pages are loaded.
     pub(crate) fn todos(&self) -> Vec<kanto_contracts::todos::Todo> {
         if let Some(todos) = &self.saved_todos {
@@ -780,38 +807,104 @@ impl Transcript {
             self.rerender(i);
         }
     }
+    fn script_link(b: &Block) -> Option<(ScriptKey, bool)> {
+        let tool = b.tool.as_ref()?;
+        if tool.name == "exec" && !tool.call_id.is_empty() {
+            Some(((b.run_id.clone(), tool.call_id.clone()), true))
+        } else {
+            let parent = tool.presentation().parent_call_id.as_ref()?;
+            Some(((b.run_id.clone(), parent.clone()), false))
+        }
+    }
+
+    fn update_script_link(
+        &mut self,
+        id: BlockId,
+        link: Option<(ScriptKey, bool)>,
+    ) -> HashSet<BlockId> {
+        let unchanged = self.script_links.get(&id) == link.as_ref();
+        let mut affected = HashSet::new();
+        if !unchanged {
+            if let Some((key, parent)) = self.script_links.remove(&id) {
+                let rows = self.scripts.get_mut(&key).unwrap();
+                if parent {
+                    rows.parents.remove(&id);
+                    affected.extend(rows.children.iter().copied());
+                } else {
+                    rows.children.remove(&id);
+                }
+                affected.extend(rows.parents.iter().copied());
+                if rows.parents.is_empty() && rows.children.is_empty() {
+                    self.scripts.remove(&key);
+                }
+            }
+        }
+        if let Some((key, parent)) = link {
+            let rows = self.scripts.entry(key.clone()).or_default();
+            if !unchanged {
+                if parent {
+                    rows.parents.insert(id);
+                    affected.extend(rows.children.iter().copied());
+                } else {
+                    rows.children.insert(id);
+                }
+                self.script_links.insert(id, (key, parent));
+            }
+            if !parent || !unchanged {
+                affected.extend(rows.parents.iter().copied());
+            }
+        }
+        affected.remove(&id);
+        affected
+    }
+
+    fn is_script(&self, b: &Block) -> bool {
+        self.codemode_calls == CodemodeCallView::Script
+            && b.tool.as_ref().is_some_and(|tool| tool.name == "exec")
+    }
+
     fn script(&self, b: &Block) -> Option<tool_views::Script> {
-        let tool = b.tool.as_ref()?.projection();
-        if self.codemode_calls != CodemodeCallView::Script || !tool_views::is_exec(&tool) {
+        if !self.is_script(b) {
             return None;
         }
-        let calls = self
-            .blocks
-            .iter()
-            .filter(|child| child.run_id == b.run_id)
-            .filter_map(|child| child.tool.as_ref())
-            .filter(|child| child.presentation().parent_call_id.as_deref() == Some(&tool.id))
+        let tool = b.tool.as_ref()?;
+        let mut calls = self
+            .script_links
+            .get(&b.id)
+            .and_then(|(key, _)| self.scripts.get(key))
+            .filter(|rows| rows.parents.len() == 1)
+            .into_iter()
+            .flat_map(|rows| &rows.children)
+            .map(|id| self.index[id])
+            .collect::<Vec<_>>();
+        calls.sort_unstable();
+        let calls = calls
+            .into_iter()
+            .filter_map(|i| self.blocks[i].tool.as_ref())
             .map(ToolDisplay::projection)
             .collect::<Vec<_>>();
-        let mut script = tool_views::script(&tool, &calls);
+        let mut script = tool_views::script(&tool.projection(), &calls);
         if calls.is_empty() {
             script.calls.clear();
         }
         Some(script)
     }
+
     fn script_child(&self, b: &Block) -> bool {
         self.codemode_calls == CodemodeCallView::Script
-            && b.tool
-                .as_ref()
-                .and_then(|tool| tool.presentation().parent_call_id.as_deref())
-                .is_some_and(|parent| {
-                    self.blocks.iter().any(|candidate| {
-                        candidate.run_id == b.run_id
-                            && candidate.tool.as_ref().is_some_and(|tool| {
-                                tool.call_id == parent && tool_views::is_exec(&tool.projection())
-                            })
-                    })
-                })
+            && b.tool.as_ref().is_some_and(|tool| {
+                tool.presentation()
+                    .bot_asks
+                    .iter()
+                    .all(|ask| ask.answer.is_some())
+            })
+            && self.script_links.get(&b.id).is_some_and(|(key, parent)| {
+                !*parent
+                    && self
+                        .scripts
+                        .get(key)
+                        .is_some_and(|rows| rows.parents.len() == 1)
+            })
     }
     pub(crate) fn toggle_script_output(&mut self, target: &ToolTarget) -> bool {
         if !self.current_tool(target) || self.script(self.block(target.block).unwrap()).is_none() {
@@ -852,7 +945,7 @@ impl Transcript {
                 .filter(|&i| {
                     let b = &self.blocks[i];
                     !(b.kind == Kind::Answer && !b.streaming && b.received_chars == 0)
-                        && self.script(b).is_none()
+                        && !self.is_script(b)
                         && !self.script_child(b)
                 })
                 .collect();
@@ -867,6 +960,7 @@ impl Transcript {
                             kind: presentation.kind,
                             title: presentation.title.as_str(),
                             target: presentation.target.as_deref(),
+                            file_count: kanto_frontend_shared::tool_fold::file_count(presentation),
                             failed: tool::failed(tool) || tool.state == ToolState::Unknown,
                             visible: !tool.presentation_known()
                                 || kanto_frontend_shared::tool_fold::visible(presentation),
@@ -1035,6 +1129,11 @@ impl Transcript {
             .collect();
         self.blocks = blocks;
         self.lines = lines;
+        let mut affected = HashSet::new();
+        for &id in &retired {
+            affected.extend(self.update_script_link(id, None));
+        }
+        self.rerender_script_rows(affected);
         self.calls.retain(|_, id| !retired.contains(id));
         if let Some(projection) = &mut self.projection {
             for (&index, id) in &self.projected {
@@ -1061,6 +1160,7 @@ impl Transcript {
                 self.reading = ReadingPosition::FollowLatest;
             }
         }
+        self.refresh_bot_ask_target();
         self.refold();
     }
     /// Also used by ordinary chat opening/history reads: those paths cannot
@@ -1089,40 +1189,58 @@ impl Transcript {
         settled: Option<&str>,
         page: &kanto_contracts::conversations::transcript::TranscriptPage,
     ) -> Option<(i64, super::usage_limit::Notice)> {
-        // The server persists a plain error marker rather than the stop payload.
-        // Transfer the live notice only when this page supplies one new marker.
-        let live = self
-            .blocks
-            .iter()
-            .find(|block| {
-                is_unbound_live(block)
-                    && block.run_id.as_deref() == settled
-                    && block.source() == LIMIT_MARKER
-                    && self.usage_limits.contains_key(&block.id)
-            })
-            .map(|block| block.id);
-        let mut markers = page.entries.iter().filter(|entry| {
-            entry.message.role == "error"
-                && entry.message.content == LIMIT_MARKER
-                && !self.stored.contains_key(&entry.message.id)
-        });
-        let replace = live.and_then(|id| {
-            let canonical = markers.next()?.message.id;
-            if markers.next().is_some() {
-                return None;
-            }
-            self.usage_limits
-                .remove(&id)
-                .map(|notice| (canonical, notice))
-        });
+        let belongs = |block: &Block| is_unbound_live(block) && block.run_id.as_deref() == settled;
+        let live = self.live_usage_limit(&belongs);
+        let limit = live.and_then(|id| self.take_usage_limit_notice(page, id));
         let interruption = self.projection.as_ref().and_then(|run| run.ending)
             == Some(kanto_frontend_shared::conversations::ending::RunEnding::Interrupted);
         self.retire_superseded(&|block| {
-            is_unbound_live(block)
-                && block.run_id.as_deref() == settled
-                && (block.kind != Kind::Error || interruption || Some(block.id) == live)
+            belongs(block) && (block.kind != Kind::Error || interruption || Some(block.id) == live)
         });
-        replace
+        limit
+    }
+
+    fn live_usage_limit(&self, retiring: &dyn Fn(&Block) -> bool) -> Option<BlockId> {
+        self.blocks
+            .iter()
+            .find(|block| {
+                retiring(block)
+                    && block.source() == LIMIT_MARKER
+                    && self.usage_limits.contains_key(&block.id)
+            })
+            .map(|block| block.id)
+    }
+
+    fn take_usage_limit_notice(
+        &mut self,
+        page: &kanto_contracts::conversations::transcript::TranscriptPage,
+        live: BlockId,
+    ) -> Option<(i64, super::usage_limit::Notice)> {
+        let run = self.block(live)?.run_id.as_deref()?;
+        let canonical = page
+            .entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .usage_limit
+                    .as_ref()
+                    .is_some_and(|limit| limit.run_id == run)
+            })
+            .or_else(|| {
+                let mut markers = page.entries.iter().filter(|entry| {
+                    entry.usage_limit.is_none()
+                        && entry.message.role == "error"
+                        && entry.message.content == LIMIT_MARKER
+                        && !self.stored.contains_key(&entry.message.id)
+                });
+                let marker = markers.next()?;
+                markers.next().is_none().then_some(marker)
+            })?;
+        let mut notice = self.usage_limits.remove(&live)?;
+        if let Some(saved) = &canonical.usage_limit {
+            notice.record_saved_resume(&saved.state);
+        }
+        Some((canonical.message.id, notice))
     }
     fn validate_page_retiring(
         &self,
@@ -1160,6 +1278,13 @@ impl Transcript {
         self.insert(self.blocks.len(), block);
     }
 
+    fn same_saved_source(old: &TranscriptEntry, new: &TranscriptEntry) -> bool {
+        old.message.role == new.message.role
+            && old.message.content == new.message.content
+            && old.content_chars == new.content_chars
+            && old.tool_call_id == new.tool_call_id
+    }
+
     fn validate_retained_entry(&self, entry: &TranscriptEntry) -> anyhow::Result<()> {
         if let Some(retained) = self
             .stored
@@ -1172,7 +1297,10 @@ impl Transcript {
             );
             anyhow::ensure!(
                 (retained.kind == Kind::User && retained.snapshot.is_none())
-                    || retained.snapshot.as_ref() == Some(entry)
+                    || retained
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|old| Self::same_saved_source(old, entry))
                     || retained.received_chars <= entry.message.content.chars().count() as u64,
                 "Saved text changed. What you see was kept."
             );
@@ -1189,10 +1317,7 @@ impl Transcript {
         );
         let message = &entry.message;
         anyhow::ensure!(
-            message.chat_id > 0
-                && message.id > 0
-                && message.role != "provider_context"
-                && message.provider_payload_json.is_none(),
+            message.chat_id > 0 && message.id > 0 && message.role != "provider_context",
             "Couldn't read a message in this chat."
         );
         anyhow::ensure!(
@@ -1216,7 +1341,7 @@ impl Transcript {
             "user" => Kind::User,
             "thinking" => Kind::Reasoning,
             "tool" => Kind::Tool,
-            "system" => Kind::Notice,
+            "system" | kanto_client::conversations::UNSUPPORTED_TRANSCRIPT_ROLE => Kind::Notice,
             "error" => Kind::Error,
             _ => Kind::Answer,
         };
@@ -1234,6 +1359,7 @@ impl Transcript {
         block.expected_chars = entry.content_chars;
         block.received_chars = received_chars;
         if kind == Kind::Tool {
+            block.captured = syntax::captured_metadata(message.tool_presentation_json.as_deref());
             block.tool = Some(ToolDisplay::restored_observed(
                 entry.tool_call_id.clone().unwrap_or_default(),
                 message.tool_name.clone().unwrap_or_else(|| "tool".into()),
@@ -1249,14 +1375,42 @@ impl Transcript {
             self.remember_failed_turn(&block, None);
         }
         if let Some(&i) = self.index.get(&id) {
-            block.revision = self.blocks[i].revision + 1;
-            block.expanded = self.blocks[i].expanded;
-            block.child_label = self.blocks[i].child_label.take();
-            block.start = self.blocks[i].start;
-            block.len = self.blocks[i].len;
-            block.run_id = self.blocks[i].run_id.clone();
-            block.sent_at = self.blocks[i].sent_at.clone();
-            block.thought_duration = self.blocks[i].thought_duration;
+            let old = &mut self.blocks[i];
+            let new_entry = block.snapshot.as_ref().unwrap();
+            let same_source = old
+                .snapshot
+                .as_ref()
+                .is_some_and(|entry| Self::same_saved_source(entry, new_entry));
+            let same_presentation = old.snapshot.as_ref().is_some_and(|entry| {
+                entry.presentation_deferred == new_entry.presentation_deferred
+                    && entry.message.tool_presentation_json
+                        == new_entry.message.tool_presentation_json
+                    && entry.message.tool_target == new_entry.message.tool_target
+                    && entry.message.tool_name == new_entry.message.tool_name
+                    && entry.message.tool_success == new_entry.message.tool_success
+            });
+            if same_source {
+                block.received_chars = old.received_chars;
+                block.markdown = std::mem::take(&mut old.markdown);
+                if same_presentation && old.presentation_loaded {
+                    block.tool = old.tool.take();
+                    block.presentation_loaded = true;
+                } else if let (Some(new_tool), Some(old_tool)) = (&mut block.tool, &mut old.tool) {
+                    new_tool.output = std::mem::take(&mut old_tool.output);
+                }
+                if same_presentation {
+                    block.captured = std::mem::take(&mut old.captured);
+                    block.syntax = std::mem::take(&mut old.syntax);
+                }
+            }
+            block.revision = old.revision + u64::from(!same_source || !same_presentation);
+            block.expanded = old.expanded;
+            block.child_label = old.child_label.take();
+            block.start = old.start;
+            block.len = old.len;
+            block.run_id = old.run_id.clone();
+            block.sent_at = old.sent_at.clone();
+            block.thought_duration = old.thought_duration;
             self.blocks[i] = block;
             self.refresh(i);
         } else {
@@ -1390,6 +1544,7 @@ impl Transcript {
             let id = candidates[0];
             let i = self.index[&id];
             self.blocks[i].run_id = Some(ticket.run_id.clone());
+            self.refresh(i);
             id
         } else {
             let id = self.allocate();
@@ -1462,7 +1617,17 @@ impl Transcript {
         self.refresh(i);
     }
     fn refresh(&mut self, i: usize) {
+        let b = &self.blocks[i];
+        let affected = self.update_script_link(b.id, Self::script_link(b));
         self.rerender(i);
+        if self.blocks[i].kind == Kind::Tool
+            || self
+                .bot_ask_target
+                .as_ref()
+                .is_some_and(|(id, _)| *id == self.blocks[i].id)
+        {
+            self.refresh_bot_ask_target();
+        }
         // A block next to a tool call can start or end a run.
         let touches_tool = [i.checked_sub(1), Some(i), i.checked_add(1)]
             .into_iter()
@@ -1471,10 +1636,13 @@ impl Transcript {
         if touches_tool {
             self.refold();
         }
+        self.rerender_script_rows(affected);
+    }
+    fn rerender_script_rows(&mut self, affected: HashSet<BlockId>) {
         if self.codemode_calls == CodemodeCallView::Script {
-            for parent in 0..self.blocks.len() {
-                if self.script(&self.blocks[parent]).is_some() {
-                    self.rerender(parent);
+            for id in affected {
+                if let Some(&i) = self.index.get(&id) {
+                    self.rerender(i);
                 }
             }
         }
@@ -1646,14 +1814,18 @@ impl Transcript {
                 }
                 row.anchor.line = usize::MAX - 10 - index;
                 row.layout = SourceLayout::ToolHeader {
-                    trailing: if ask.answer.is_none() {
+                    trailing: if self
+                        .bot_ask_target
+                        .as_ref()
+                        .is_some_and(|(block, id)| *block == b.id && id == &ask.id)
+                    {
                         let retry = self
                             .bot_ask_failure
                             .as_ref()
-                            .is_some_and(|(_, id)| id == &ask.id);
+                            .is_some_and(|(block, id)| *block == b.id && id == &ask.id);
                         Line::styled(
                             if retry {
-                                "Couldn't answer the request. Try again."
+                                "Couldn't answer the request."
                             } else {
                                 "Alt+A Allow · Alt+D Deny"
                             },
@@ -1908,17 +2080,36 @@ impl Transcript {
             block.tool.iter().flat_map(move |tool| {
                 tool.presentation().bot_asks.iter().filter_map(move |ask| {
                     let run = self.run.as_ref()?;
-                    (ask.answer.is_none() && ask.chat_id == run.chat_id && ask.run_id == run.run_id)
+                    (ask.answer.is_none()
+                        && tool.presentation().question.is_none()
+                        && ask.chat_id == run.chat_id
+                        && ask.run_id == run.run_id
+                        && !ask.id.is_empty()
+                        && ask.call_id.as_deref().unwrap_or(&ask.id) == tool.call_id)
                         .then_some((block.id, ask))
                 })
             })
         })
     }
 
-    pub(super) fn pending_bot_ask(&self) -> Option<&str> {
-        self.waiting_bot_asks()
+    fn refresh_bot_ask_target(&mut self) {
+        let next = self
+            .waiting_bot_asks()
             .min_by_key(|(_, ask)| (ask.created_at, ask.id.as_str()))
-            .map(|(_, ask)| ask.id.as_str())
+            .map(|(block, ask)| (block, ask.id.clone()));
+        if self.bot_ask_target != next {
+            let old = std::mem::replace(&mut self.bot_ask_target, next);
+            let new = self.bot_ask_target.as_ref().map(|(block, _)| *block);
+            for block in old.map(|(block, _)| block).into_iter().chain(new) {
+                if let Some(&index) = self.index.get(&block) {
+                    self.rerender(index);
+                }
+            }
+        }
+    }
+
+    pub(super) fn pending_bot_ask(&self) -> Option<&str> {
+        self.bot_ask_target.as_ref().map(|(_, id)| id.as_str())
     }
 
     pub(super) fn bot_ask_answer_failed(&mut self, id: String) {
@@ -2011,6 +2202,18 @@ impl Transcript {
             }
         }
     }
+    pub(super) fn block_copy_min_bytes(&self, target: &BlockTarget) -> Option<u64> {
+        if self.block_target(target.block).as_ref() != Some(target) {
+            return None;
+        }
+        let block = self.block(target.block)?;
+        if block.kind == Kind::Error {
+            return Some(TURN_FAILED.len() as u64);
+        }
+        let remaining = block.expected_chars.saturating_sub(block.received_chars);
+        Some((block.source().len() as u64).saturating_add(remaining))
+    }
+
     /// Apply the authorized tool_presentation read only to its original message
     /// and source revision. Root validates RequestOwner/session before this call.
     pub(crate) fn apply_presentation(
@@ -2025,6 +2228,7 @@ impl Transcript {
         let i = self.index[&target.block];
         let b = &mut self.blocks[i];
         b.tool.as_mut().unwrap().apply_presentation(&raw)?;
+        b.captured = syntax::captured_metadata(Some(&raw));
         b.presentation_loaded = true;
         b.revision += 1;
         b.syntax.clear();

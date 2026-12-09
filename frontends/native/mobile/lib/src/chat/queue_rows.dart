@@ -14,10 +14,12 @@ class QueueRows extends StatelessWidget {
     super.key,
     required this.controller,
     required this.maxHeight,
+    this.onEditRefused,
   });
 
   final ChatController controller;
   final double maxHeight;
+  final VoidCallback? onEditRefused;
 
   @override
   Widget build(BuildContext context) {
@@ -33,25 +35,25 @@ class QueueRows extends StatelessWidget {
           container: true,
           child: Container(
             margin: const EdgeInsets.symmetric(horizontal: 16),
-            padding: const EdgeInsets.all(6),
+            padding: const EdgeInsets.fromLTRB(6, 4, 6, 4),
             constraints: BoxConstraints(maxHeight: maxHeight),
             decoration: BoxDecoration(
-              color: colors.panel,
+              color: colors.content,
               border: Border.all(color: colors.border),
-              borderRadius: BorderRadius.circular(16),
+              borderRadius: BorderRadius.circular(14.4),
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  padding: const EdgeInsets.only(left: 8),
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 28),
+                    constraints: const BoxConstraints(minHeight: 32),
                     child: Row(
                       children: [
                         Expanded(
                           child: Text(
-                            '${queue.paused ? 'Paused' : 'Queued'} · ${queue.messages.length}',
+                            '${queue.messages.length} ${queue.paused ? 'paused' : 'queued'}',
                             style: TextStyle(
                               color: colors.textMuted,
                               fontSize: 12,
@@ -59,31 +61,10 @@ class QueueRows extends StatelessWidget {
                           ),
                         ),
                         if (queue.paused)
-                          TextButton(
+                          _ResumeButton(
                             onPressed: status.running || queue.sending != null
                                 ? null
                                 : controller.resumeQueue,
-                            style: TextButton.styleFrom(
-                              minimumSize: const Size(0, 32),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                              ),
-                              backgroundColor: colors.raised,
-                              foregroundColor: colors.textPrimary,
-                              disabledForegroundColor: colors.textMuted,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              animationDuration: phoneMotionDuration(
-                                context,
-                                0,
-                              ),
-                            ),
-                            child: const Text(
-                              'Resume',
-                              style: TextStyle(fontSize: 13),
-                            ),
                           ),
                       ],
                     ),
@@ -108,9 +89,15 @@ class QueueRows extends StatelessWidget {
                             remove: queue.sending == entry.id
                                 ? null
                                 : () => controller.removeQueued(entry),
-                            edit: queue.sending == entry.id
+                            beginEdit: queue.sending == entry.id
                                 ? null
-                                : (text) => controller.editQueued(entry, text),
+                                : () => controller.beginQueuedEdit(entry),
+                            finishEdit: (text) {
+                              if (!controller.finishQueuedEdit(entry, text)) {
+                                onEditRefused?.call();
+                              }
+                            },
+                            cancelEdit: () => controller.cancelQueuedEdit(entry),
                           ),
                       ],
                     ),
@@ -131,13 +118,17 @@ class _QueueRow extends StatefulWidget {
     required this.item,
     this.send,
     this.remove,
-    this.edit,
+    this.beginEdit,
+    required this.finishEdit,
+    required this.cancelEdit,
   });
 
   final QueuedMessage item;
   final VoidCallback? send;
   final VoidCallback? remove;
-  final ValueChanged<String>? edit;
+  final bool Function()? beginEdit;
+  final ValueChanged<String> finishEdit;
+  final VoidCallback cancelEdit;
 
   @override
   State<_QueueRow> createState() => _QueueRowState();
@@ -149,6 +140,7 @@ class _QueueRowState extends State<_QueueRow> {
 
   @override
   void dispose() {
+    if (_editing) widget.cancelEdit();
     _text.dispose();
     super.dispose();
   }
@@ -156,15 +148,20 @@ class _QueueRowState extends State<_QueueRow> {
   void _finish() {
     if (!mounted || !_editing) return;
     setState(() => _editing = false);
-    widget.edit?.call(_text.text);
+    widget.finishEdit(_text.text);
   }
 
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
-    final message = QuotedMessage.parse(widget.item.text).text;
+    final message = QuotedMessage.parse(widget.item.text);
+    final preview = message.text.trim().isNotEmpty
+        ? message.text
+        : message.quotes.isNotEmpty
+        ? message.quotes.first.label
+        : widget.item.files.map((file) => file.name).join(' · ');
     final style = TextStyle(color: colors.textSecondary, fontSize: 14);
-    final shape = BorderRadius.circular(10);
+    final shape = BorderRadius.circular(10.8);
     return SizedBox(
       height: 44,
       child: _editing
@@ -211,9 +208,10 @@ class _QueueRowState extends State<_QueueRow> {
                     button: true,
                     child: InkWell(
                       borderRadius: shape,
-                      onTap: widget.edit == null
+                      onTap: widget.beginEdit == null
                           ? null
                           : () {
+                              if (!widget.beginEdit!()) return;
                               _text.text = widget.item.text;
                               setState(() => _editing = true);
                             },
@@ -224,11 +222,7 @@ class _QueueRowState extends State<_QueueRow> {
                         child: Align(
                           alignment: Alignment.centerLeft,
                           child: Text(
-                            message.isEmpty && widget.item.files.isNotEmpty
-                                ? widget.item.files
-                                      .map((file) => file.name)
-                                      .join(' · ')
-                                : message,
+                            preview,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: style,
@@ -241,48 +235,105 @@ class _QueueRowState extends State<_QueueRow> {
                 _action(
                   'Send now',
                   widget.send,
-                  const WebIcon.paperPlane(size: 16),
+                  const WebIcon.send(size: 14),
                   colors,
-                  shape,
+                  fill: colors.raised,
                 ),
                 _action(
                   'Remove',
                   widget.remove,
-                  const WebIcon.close(size: 16),
+                  const WebIcon.close(size: 14),
                   colors,
-                  shape,
                 ),
               ],
             ),
     );
   }
 
+  /// A composer-style round action: a 32 circle in a 44 touch square.
   Widget _action(
     String label,
     VoidCallback? onTap,
     Widget icon,
-    KantoColors colors,
-    BorderRadius shape,
-  ) => Semantics(
+    KantoColors colors, {
+    Color? fill,
+  }) => Semantics(
     label: label,
     button: true,
     enabled: onTap != null,
     child: InkWell(
       onTap: onTap,
-      borderRadius: shape,
-      hoverColor: colors.hover,
-      highlightColor: colors.selected,
+      customBorder: const CircleBorder(),
+      splashFactory: NoSplash.splashFactory,
+      highlightColor: colors.hover,
       child: SizedBox.square(
         dimension: 44,
         child: Center(
-          child: DefaultTextStyle(
-            style: TextStyle(
-              color: onTap == null ? colors.textMuted : colors.textSecondary,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: fill ?? Colors.transparent,
+              shape: BoxShape.circle,
             ),
-            child: icon,
+            child: SizedBox.square(
+              dimension: 32,
+              child: Center(
+                child: DefaultTextStyle(
+                  style: TextStyle(
+                    color: onTap == null
+                        ? colors.textMuted
+                        : colors.textSecondary,
+                  ),
+                  child: icon,
+                ),
+              ),
+            ),
           ),
         ),
       ),
     ),
   );
+}
+
+/// The paused queue's Resume: the composer's blue pill, grey while a run or
+/// a send is in flight.
+class _ResumeButton extends StatelessWidget {
+  const _ResumeButton({required this.onPressed});
+
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final enabled = onPressed != null;
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: 'Resume',
+      excludeSemantics: true,
+      child: InkWell(
+        onTap: onPressed,
+        borderRadius: BorderRadius.circular(16),
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: colors.hover,
+        child: AnimatedContainer(
+          duration: phoneMotionDuration(context, 120),
+          height: 32,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: enabled ? colors.accent : colors.raised,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: Text(
+            'Resume',
+            style: TextStyle(
+              color: enabled ? Colors.white : colors.textMuted,
+              fontSize: 13,
+              fontWeight: FontWeight.w500,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

@@ -1,5 +1,6 @@
 use crate::primitives::controls::{Button, Div, Input};
 use dioxus::prelude::*;
+use std::rc::Rc;
 pub(crate) mod mobile;
 
 #[derive(Clone, PartialEq)]
@@ -29,28 +30,37 @@ pub(crate) fn Dropdown(
     /// Shown while nothing is chosen, instead of "Select…".
     #[props(default)]
     placeholder: Option<String>,
+    /// Phone only: draw the trigger as a settings value row with this title
+    /// (and icon), the chosen value and a chevron on its right.
+    #[props(default)]
+    row: Option<String>,
+    #[props(default)] row_icon: Option<String>,
+    /// Phone only: the row's muted line under its title.
+    #[props(default)]
+    row_meta: Option<String>,
     on_change: EventHandler<String>,
 ) -> Element {
     let layout = crate::routes::use_adaptive_layout();
     let has_host = try_consume_context::<mobile::Pickers>().is_some();
     if layout() == crate::routes::AdaptiveLayout::Mobile && has_host {
-        rsx! { mobile::Trigger { value, options, aria_label, searchable, on_mounted, placeholder, disabled, busy, on_change } }
+        rsx! { mobile::Trigger { value, options, aria_label, searchable, on_mounted, placeholder, disabled, busy, row, row_icon, row_meta, on_change } }
     } else {
-        rsx! { DesktopDropdown { value, options, aria_label, class, searchable, on_mounted, placeholder, disabled, busy, on_change } }
+        rsx! { DesktopDropdown { value, options: Rc::new(options), aria_label, class, searchable, on_mounted, placeholder, disabled, busy, on_change } }
     }
 }
 
 #[component]
-fn DesktopDropdown(
+pub(crate) fn DesktopDropdown(
     value: String,
-    options: Vec<DropdownOption>,
+    options: Rc<Vec<DropdownOption>>,
+    #[props(default)] unavailable_label: Option<String>,
     aria_label: String,
     #[props(default)] class: String,
     #[props(default)] searchable: bool,
     #[props(default)] on_mounted: Option<EventHandler<MountedEvent>>,
     #[props(default)] placeholder: Option<String>,
-    disabled: bool,
-    busy: bool,
+    #[props(default)] disabled: bool,
+    #[props(default)] busy: bool,
     on_change: EventHandler<String>,
 ) -> Element {
     let mut open = use_signal(|| false);
@@ -60,35 +70,40 @@ fn DesktopDropdown(
     let selected_label = options
         .iter()
         .find(|option| option.value == value)
-        .map(|option| option.label.clone())
+        .map(|option| trigger_label(&option.label, &aria_label))
         .unwrap_or_else(|| {
             if value.is_empty() {
                 placeholder.clone().unwrap_or_else(|| "Select…".to_owned())
             } else {
-                "Unavailable".to_owned()
+                unavailable_label.unwrap_or_else(|| "Unavailable".to_owned())
             }
         });
     let selected_index = options
         .iter()
         .position(|option| option.value == value)
         .unwrap_or(0);
-    let needle = query().trim().to_lowercase();
-    let mut previous_group = String::new();
-    let options = options
-        .into_iter()
-        .filter(|option| needle.is_empty() || option.label.to_lowercase().contains(&needle))
-        .map(|option| {
-            let (group, display) = command_option_parts(&option.label, &aria_label);
-            let starts_group = group != previous_group;
-            previous_group.clone_from(&group);
-            VisibleOption {
-                value: option.value,
-                display,
-                group,
-                starts_group,
-            }
-        })
-        .collect::<Vec<_>>();
+    let expanded = open() && !disabled;
+    let options = if expanded {
+        let needle = query().trim().to_lowercase();
+        let mut previous_group = String::new();
+        options
+            .iter()
+            .filter(|option| needle.is_empty() || option.label.to_lowercase().contains(&needle))
+            .map(|option| {
+                let (group, display) = command_option_parts(&option.label, &aria_label);
+                let starts_group = group != previous_group;
+                previous_group.clone_from(&group);
+                VisibleOption {
+                    value: option.value.clone(),
+                    display,
+                    group,
+                    starts_group,
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let has_options = !options.is_empty();
     let keyboard_options = options.clone();
     let trigger_options = options.clone();
@@ -105,7 +120,6 @@ fn DesktopDropdown(
         "dropdown-menu-in kanto-dropdown absolute right-0 top-[calc(100%+5px)] z-[100] min-w-full w-max max-w-[min(28rem,calc(100vw-24px))] origin-top-right"
     };
     let search_placeholder = format!("Search {}…", aria_label.to_lowercase());
-    let expanded = open() && !disabled;
 
     rsx! {
         Div { class: root_class,
@@ -284,6 +298,12 @@ fn restore_mounted_focus(element: Option<MountedEvent>) {
     if let Some(element) = element {
         crate::primitives::focus::current().restore_element(element);
     }
+}
+
+/// What a closed picker shows: a model alone, as the mock's model picker does
+/// ("Ridge 14B"); its provider is the group it is listed under when open.
+fn trigger_label(label: &str, aria_label: &str) -> String {
+    command_option_parts(label, aria_label).1
 }
 
 fn command_option_parts(label: &str, aria_label: &str) -> (String, String) {

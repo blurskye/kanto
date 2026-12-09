@@ -59,7 +59,7 @@ fn parse_legacy_window(
     period: Period,
 ) -> Option<Window> {
     let raw = raw?.as_object()?;
-    let used_percent = raw.get("utilization")?.as_f64()?;
+    let used_percent = percent(raw.get("utilization")?)?;
     Some(Window {
         id: id.to_owned(),
         label: label.to_owned(),
@@ -79,7 +79,7 @@ fn parse_legacy_window(
 
 fn parse_limit(raw: &Value, index: usize) -> Option<Window> {
     let kind = raw.get("kind").and_then(Value::as_str)?;
-    let used_percent = raw.get("percent").and_then(Value::as_f64)?;
+    let used_percent = percent(raw.get("percent")?)?;
     let model = raw
         .pointer("/scope/model/display_name")
         .and_then(Value::as_str)
@@ -123,21 +123,35 @@ fn parse_limit(raw: &Value, index: usize) -> Option<Window> {
     })
 }
 
+fn percent(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|n| (0.0..=100.0).contains(n))
+}
+
 fn parse_extra_usage(raw: Option<&Value>) -> Option<payg::Snapshot> {
     let raw = raw?.as_object()?;
     if raw.get("is_enabled").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let limit_cents = raw.get("monthly_limit").and_then(Value::as_f64)?;
-    let used_cents = raw.get("used_credits").and_then(Value::as_f64)?;
-    let currency = raw.get("currency").and_then(Value::as_str).unwrap_or("USD");
+    let nonnegative = |value: &Value| value.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
+    let limit_cents = nonnegative(raw.get("monthly_limit")?)?;
+    let used_cents = nonnegative(raw.get("used_credits")?)?;
+    let currency = match raw.get("currency") {
+        None => "USD",
+        Some(value) => {
+            let code = value.as_str()?.trim();
+            if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+                return None;
+            }
+            code
+        }
+    };
     let limit = limit_cents / 100.0;
     let used = used_cents / 100.0;
     Some(payg::Snapshot {
         budgets: vec![Budget {
             id: "extra-usage".to_owned(),
             label: "extra usage".to_owned(),
-            currency: currency.to_owned(),
+            currency: currency.to_ascii_uppercase(),
             limit,
             used,
             remaining: (limit - used).max(0.0),

@@ -1,11 +1,17 @@
 import 'package:flutter/material.dart';
 
-import '../color_tokens.dart';
-import 'phone_settings_detail.dart';
+import '../mock_icons.dart';
 import 'focus_settings_dialog.dart';
-import 'phone_preferences.dart';
 import 'notification_delivery.dart';
+import 'phone_preferences.dart';
+import 'phone_settings_detail.dart';
+import 'phone_settings_dropdown.dart';
+import 'settings_widgets.dart';
 
+/// Notifications: whether this phone may show them, which events notify, and
+/// quiet hours. The mock's DevicePanel 'notifications' section on a phone is
+/// the spec. The schedule and reset rows are the desktop mock's; the phone
+/// delivers both, so they stay.
 class NotificationsPage extends StatefulWidget {
   const NotificationsPage({super.key});
 
@@ -14,279 +20,248 @@ class NotificationsPage extends StatefulWidget {
 }
 
 class _NotificationsPageState extends State<NotificationsPage> {
-  bool _more = false;
+  static const _sameTimes = "Start and end can't be the same.";
+
+  static const _kinds = [
+    ('completion', 'check'),
+    ('bot_ask', 'shield'),
+    ('question', 'help'),
+    ('failure', 'x'),
+    ('low_quota', 'gauge'),
+    ('schedule', 'calendar'),
+    ('reset_expiry', 'clock'),
+  ];
+
   final _feedback = PhoneSettingsFeedback();
+  String? _quietError;
+  bool _reconnecting = false;
 
   Future<void> _allow(NotificationDelivery delivery, String permission) async {
     final finish = _feedback.begin(context);
     final opened = permission == 'denied'
         ? await delivery.requestPermission()
         : await delivery.openSettings();
-    finish(opened ? null : "Couldn't open notification settings. Try again.");
+    finish(opened ? null : "Couldn't open notification settings.");
   }
 
-  String _kind(String label) => switch (label) {
-    'Mute notifications at set times' => 'quiet',
-    'Sound' => 'sound',
-    _ => notificationLabels.entries.firstWhere((e) => e.value == label).key,
-  };
+  Future<void> _reconnect(NotificationDelivery delivery) async {
+    if (_reconnecting) return;
+    final finish = _feedback.begin(context);
+    setState(() => _reconnecting = true);
+    var ok = true;
+    for (final machineId in delivery.endedMachines.toList()) {
+      if (!await delivery.reconnect(machineId)) ok = false;
+    }
+    if (!mounted) return;
+    setState(() => _reconnecting = false);
+    finish(ok ? null : "Couldn't reconnect.");
+  }
 
-  Widget _switch(String label) {
-    final colors = KantoColors.of(context);
-    final preferences = PhonePreferencesScope.maybeOf(context);
-    final saved = preferences?.value;
-    final value = saved?.notifications ?? defaultNotifications;
-    final kind = _kind(label);
-    final checked = notificationEnabled(value, kind);
-    final enabled =
-        NotificationDeliveryScope.maybeOf(context)?.permission == 'granted' &&
-        saved != null;
-    void toggle() => _feedback.save(
-      context,
-      preferences!,
-      saved!.copyWith(notifications: changeNotification(value, kind, !checked)),
-    );
-    return Semantics(
-      label: label,
-      toggled: checked,
-      enabled: enabled,
-      child: InkWell(
-        onTap: enabled ? toggle : null,
-        child: SizedBox(
-          height: 62,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 11),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(label, style: const TextStyle(fontSize: 13)),
-                ),
-                SizedBox(
-                  width: 44,
-                  height: 44,
-                  child: Center(
-                    child: Opacity(
-                      opacity: enabled ? 1 : .5,
-                      child: Container(
-                        width: 34,
-                        height: 20,
-                        padding: const EdgeInsets.all(3),
-                        alignment: checked
-                            ? Alignment.centerRight
-                            : Alignment.centerLeft,
-                        decoration: BoxDecoration(
-                          color: checked ? colors.textPrimary : colors.border,
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: Container(
-                          width: 14,
-                          height: 14,
-                          decoration: BoxDecoration(
-                            color: checked
-                                ? focusSettingsBackground(context)
-                                : colors.textMuted,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+  void _toggle(PhonePreferences preferences, String kind, bool enabled) =>
+      _feedback.save(
+        context,
+        preferences,
+        (current) => current.copyWith(
+          notifications: changeNotification(
+            current.notifications ?? defaultNotifications,
+            kind,
+            enabled,
           ),
         ),
-      ),
-    );
-  }
+      );
 
-  Widget _group(List<String> labels) {
-    final colors = KantoColors.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: colors.panel,
-        border: Border.all(color: colors.border),
-        borderRadius: BorderRadius.circular(13),
-      ),
-      padding: EdgeInsets.symmetric(horizontal: labels.length > 1 ? 12 : 0),
-      child: Column(
-        children: [
-          for (var index = 0; index < labels.length; index++)
-            Stack(
-              children: [
-                _switch(labels[index]),
-                if (index > 0)
-                  Positioned(
-                    top: 0,
-                    left: 12,
-                    right: 12,
-                    child: Divider(
-                      height: 1,
-                      thickness: 1,
-                      color: colors.border,
-                    ),
-                  ),
-              ],
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _section(String title, Widget child, {double bottom = 20}) => Padding(
-    padding: EdgeInsets.only(bottom: bottom),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(9, 6, 0, 13),
-          child: Text(
-            title,
-            style: TextStyle(
-              fontSize: 11,
-              height: 1.2,
-              fontWeight: FontWeight.w500,
-              color: KantoColors.of(context).textMuted,
-            ),
+  /// Quiet hours on or off, or new times: `null` start and end turn it off.
+  Future<void> _setQuiet(
+    PhonePreferences preferences, {
+    required bool on,
+    int? start,
+    int? end,
+  }) async {
+    if (on && start != null && start == end) {
+      setState(() => _quietError = _sameTimes);
+      return;
+    }
+    setState(() => _quietError = null);
+    final finish = _feedback.begin(context);
+    var failure = PhoneSettingsFeedback.saveFailure;
+    final ok = await preferences.update(
+      (current) {
+        final quiet = current.notifications ?? defaultNotifications;
+        final from = start ?? quiet.quietStart;
+        final to = end ?? quiet.quietEnd;
+        if (on && from != null && from == to) return null;
+        return current.copyWith(
+          notifications: changeNotification(
+            quiet,
+            'quiet',
+            on,
+            start: from,
+            end: to,
           ),
-        ),
-        child,
-      ],
-    ),
-  );
+        );
+      },
+      onRejected: (_) => failure = _sameTimes,
+    );
+    if (!mounted) return;
+    if (!ok && failure == _sameTimes) {
+      setState(() => _quietError = _sameTimes);
+      finish(null);
+      return;
+    }
+    finish(ok ? null : failure);
+  }
 
-  String _time(int minute) =>
-      '${(minute ~/ 60).toString().padLeft(2, '0')}:${(minute % 60).toString().padLeft(2, '0')}';
+  static String _time(int minute) =>
+      '${(minute ~/ 60).toString().padLeft(2, '0')}:'
+      '${(minute % 60).toString().padLeft(2, '0')}';
+
+  /// Every quarter hour, keeping a saved time that is off the grid.
+  static List<DropdownMenuItem<int>> _times(int current) {
+    final minutes = {for (var m = 0; m < 24 * 60; m += 15) m, current}.toList()
+      ..sort();
+    return [
+      for (final minute in minutes)
+        DropdownMenuItem(value: minute, child: Text(_time(minute))),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
     final delivery = NotificationDeliveryScope.maybeOf(context);
     final preferences = PhonePreferencesScope.maybeOf(context);
-    final quiet = preferences?.value?.notifications;
+    final saved = preferences?.value;
+    final value = saved?.notifications ?? defaultNotifications;
     final permission = delivery?.permission ?? 'unavailable';
+    final askable = permission == 'denied';
+    final blocked = permission == 'settings' || permission == 'channel_blocked';
+    final disconnected = delivery != null && delivery.endedMachines.isNotEmpty;
+    // Which events notify can be picked before the system allows them.
+    final ready = preferences != null && saved != null;
+    final quietStart = value.quietStart;
+    final quietEnd = value.quietEnd;
     return PhoneSettingsDetail(
       title: 'Notifications',
       surfaceColor: focusSettingsBackground(context),
-      topPadding: 14,
       children: [
-        if (permission == 'denied' || permission == 'settings')
-          PhoneSettingsCard(
-            children: [
-              PhoneSettingsTile(
-                title: 'Allow notifications',
-                trailing: TextButton(
-                  onPressed: () => _allow(delivery!, permission),
-                  child: Text(
-                    permission == 'denied' ? 'Allow' : 'Open settings',
-                  ),
-                ),
-              ),
-            ],
-          ),
-        _section(
-          'Notify me about',
-          _group([
-            for (final kind in const [
-              'completion',
-              'question',
-              'bot_ask',
-              'failure',
-              'low_quota',
-            ])
-              notificationLabels[kind]!,
-          ]),
-        ),
-        _section(
-          'Quiet hours',
-          Column(
-            children: [
-              _group(const ['Mute notifications at set times']),
-              if (quiet?.quietStart != null) ...[
-                Row(
-                  children: [
-                    for (final start in [true, false])
-                      Expanded(
-                        child: TextButton(
-                          onPressed: () async {
-                            final minute =
-                                (start ? quiet?.quietStart : quiet?.quietEnd) ??
-                                1320;
-                            _feedback.begin(context);
-                            final selected = await showTimePicker(
-                              context: context,
-                              initialTime: TimeOfDay(
-                                hour: minute ~/ 60,
-                                minute: minute % 60,
-                              ),
-                            );
-                            if (selected == null || !context.mounted) return;
-                            final current = preferences!.value!;
-                            final saved = current.notifications!;
-                            final next = selected.hour * 60 + selected.minute;
-                            if (next ==
-                                (start ? saved.quietEnd : saved.quietStart)) {
-                              return;
-                            }
-                            await _feedback.save(
-                              context,
-                              preferences,
-                              current.copyWith(
-                                notifications: changeNotification(
-                                  saved,
-                                  'quiet',
-                                  true,
-                                  start: start ? next : saved.quietStart,
-                                  end: start ? saved.quietEnd : next,
-                                ),
-                              ),
-                            );
-                          },
-                          child: Text(
-                            '${start ? 'Start' : 'End'} ${_time((start ? quiet?.quietStart : quiet?.quietEnd) ?? 1320)}',
-                          ),
+        if (askable || blocked || disconnected)
+          PhoneSettingsSection(
+            title: 'Delivery',
+            child: Column(
+              children: [
+                if (askable || blocked)
+                  PhoneSettingsCard(
+                    iconRows: true,
+                    children: [
+                      PhoneSettingsTile(
+                        title: blocked
+                            ? 'Notifications are blocked'
+                            : 'Allow notifications',
+                        subtitle: blocked
+                            ? 'Turn them on in your system settings.'
+                            : null,
+                        iconWidget: const MockIcon('bell', size: 14.4),
+                        trailing: PhoneRowButton(
+                          label: blocked ? 'Open settings' : 'Allow',
+                          primary: true,
+                          onPressed: () => _allow(delivery!, permission),
                         ),
                       ),
-                  ],
-                ),
+                    ],
+                  ),
+                if ((askable || blocked) && disconnected)
+                  const SizedBox(height: 10.8),
+                if (disconnected)
+                  PhoneSettingsCard(
+                    iconRows: true,
+                    children: [
+                      PhoneSettingsTile(
+                        title: 'Notifications are disconnected',
+                        iconWidget: const MockIcon('error', size: 14.4),
+                        trailing: PhoneRowButton(
+                          label: 'Reconnect',
+                          onPressed: _reconnecting
+                              ? null
+                              : () => _reconnect(delivery),
+                        ),
+                      ),
+                    ],
+                  ),
               ],
+            ),
+          ),
+        PhoneSettingsSection(
+          title: 'Notify me about',
+          child: PhoneSettingsCard(
+            iconRows: true,
+            children: [
+              for (final (kind, icon) in _kinds)
+                SettingsSwitchRow(
+                  key: ValueKey(kind),
+                  title: notificationLabels[kind]!,
+                  icon: icon,
+                  value: notificationEnabled(value, kind),
+                  onChanged: ready
+                      ? (on) => _toggle(preferences, kind, on)
+                      : null,
+                ),
             ],
           ),
-          bottom: 26,
         ),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            style: TextButton.styleFrom(
-              foregroundColor: colors.textMuted,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              textStyle: const TextStyle(
-                fontFamily: 'Phone Sans',
-                fontSize: 12,
+        PhoneSettingsSection(
+          title: 'Quiet hours',
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              PhoneSettingsCard(
+                iconRows: true,
+                children: [
+                  SettingsSwitchRow(
+                    title: 'Mute notifications at set times',
+                    icon: 'moon',
+                    value: quietStart != null,
+                    onChanged: ready
+                        ? (on) => _setQuiet(preferences, on: on)
+                        : null,
+                  ),
+                  if (quietStart != null && quietEnd != null) ...[
+                    PhoneSettingsDropdown<int>(
+                      row: true,
+                      title: 'From',
+                      icon: 'clock',
+                      initialValue: quietStart,
+                      items: _times(quietStart),
+                      onChanged: ready
+                          ? (minute) => _setQuiet(
+                              preferences,
+                              on: true,
+                              start: minute,
+                              end: quietEnd,
+                            )
+                          : null,
+                    ),
+                    PhoneSettingsDropdown<int>(
+                      row: true,
+                      title: 'Until',
+                      icon: 'clock',
+                      initialValue: quietEnd,
+                      items: _times(quietEnd),
+                      onChanged: ready
+                          ? (minute) => _setQuiet(
+                              preferences,
+                              on: true,
+                              start: quietStart,
+                              end: minute,
+                            )
+                          : null,
+                    ),
+                  ],
+                ],
               ),
-            ),
-            onPressed: () => setState(() => _more = !_more),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  _more ? Icons.arrow_drop_down : Icons.arrow_right,
-                  size: 16,
-                ),
-                const SizedBox(width: 0),
-                const Text('More notifications'),
-              ],
-            ),
+              if (_quietError case final error?)
+                SettingsNote(error, isError: true),
+            ],
           ),
         ),
-        if (_more) ...[
-          _group(const [
-            'Scheduled prompt results',
-            'Expiring reset benefits',
-            'Sound',
-          ]),
-          const SizedBox(height: 12),
-        ],
       ],
     );
   }

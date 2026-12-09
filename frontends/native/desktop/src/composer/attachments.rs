@@ -16,7 +16,9 @@ use gpui::{
     SharedString,
 };
 use kanto_client::{
-    attachments::AttachmentConnection, connection::ClientError, native::NativeConnection,
+    attachments::{AttachmentConnection, UploadUpdate},
+    connection::ClientError,
+    native::NativeConnection,
     projects::ProjectConnection,
 };
 use kanto_contracts::{
@@ -24,10 +26,10 @@ use kanto_contracts::{
     projects::PrepareChatWorkspace,
 };
 use std::{
-    io::Read,
+    io::{Read, Seek},
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
 };
@@ -43,8 +45,7 @@ pub struct Chip {
     pub content_type: String,
     /// The picked image's bytes, or the daemon's preview of a stored image.
     pub image: Option<Arc<Image>>,
-    /// Set when the chip is removed. A running upload checks it before each chunk.
-    cancel: Arc<AtomicBool>,
+    upload: Arc<UploadControl>,
 }
 
 #[derive(Clone)]
@@ -58,6 +59,28 @@ pub enum ChipState {
     /// The upload did not finish. The chip stays until it is removed, and it holds
     /// the send, as the web does.
     Failed,
+    /// The file may be stored, but the reply did not confirm it.
+    Unconfirmed,
+}
+
+/// Removal and the final upload request compete for the same transition.
+#[derive(Default)]
+pub struct UploadControl(AtomicU8);
+
+const UPLOADING: u8 = 0;
+const CANCELLED: u8 = 1;
+const PUBLISHING: u8 = 2;
+
+impl UploadControl {
+    pub fn accept(&self, update: UploadUpdate) -> bool {
+        match update {
+            UploadUpdate::Uploading { .. } => self.0.load(Ordering::Relaxed) == UPLOADING,
+            UploadUpdate::Publishing { .. } => self
+                .0
+                .compare_exchange(UPLOADING, PUBLISHING, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok(),
+        }
+    }
 }
 
 impl Chip {
@@ -70,7 +93,7 @@ impl Chip {
             state: ChipState::Preparing,
             content_type: file.content_type.clone(),
             image: file.image.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
+            upload: Arc::default(),
         }
     }
 
@@ -83,18 +106,33 @@ impl Chip {
             state: ChipState::Stored(file.id),
             content_type: file.content_type,
             image: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            upload: Arc::default(),
         }
     }
 
-    /// The flag the chip's upload checks between chunks.
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        self.cancel.clone()
+    pub fn upload_control(&self) -> Arc<UploadControl> {
+        self.upload.clone()
     }
 
-    /// Stop the chip's upload if one is running. Called when the chip is removed.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+    fn uploading_now(&self) -> bool {
+        matches!(
+            self.state,
+            ChipState::Preparing | ChipState::Uploading { .. }
+        )
+    }
+
+    pub(crate) fn publishing(&self) -> bool {
+        self.uploading_now() && self.upload.0.load(Ordering::Relaxed) == PUBLISHING
+    }
+
+    /// Cancel a running upload before removing its chip. A commit in flight wins.
+    pub fn can_remove(&self) -> bool {
+        !self.uploading_now()
+            || self
+                .upload
+                .0
+                .compare_exchange(UPLOADING, CANCELLED, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 }
 
@@ -109,16 +147,34 @@ pub struct PickedFile {
 }
 
 impl PickedFile {
-    #[cfg(target_os = "linux")]
-    pub(super) fn open_clipboard(path: &Path, limit: u64) -> std::io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.len() > limit {
-            return Err(std::io::ErrorKind::InvalidData.into());
+    fn open(path: &Path, limit: Option<u64>) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        let opened = if limit.is_some() {
+            crate::local_file::open_regular_no_follow(path)
+        } else {
+            crate::local_file::open_regular(path)
+        };
+        #[cfg(not(unix))]
+        let opened = crate::local_file::open_regular(path);
+        let (mut file, size) = opened?;
+
+        if limit.is_some_and(|limit| size > limit) {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+
+        let content_type = content_type(path);
+        let mut image = None;
+        if limit.is_none() && size <= MAX_THUMBNAIL_BYTES {
+            if let Some(format) = image_format(&content_type) {
+                let mut bytes = Vec::new();
+                let read = (&mut file)
+                    .take(MAX_THUMBNAIL_BYTES + 1)
+                    .read_to_end(&mut bytes);
+                file.rewind()?;
+                if read.is_ok() && bytes.len() as u64 <= MAX_THUMBNAIL_BYTES {
+                    image = Some(Arc::new(Image::from_bytes(format, bytes)));
+                }
+            }
         }
         Ok(Self {
             name: path
@@ -126,38 +182,34 @@ impl PickedFile {
                 .ok_or(std::io::ErrorKind::InvalidData)?
                 .to_string_lossy()
                 .into_owned(),
-            content_type: content_type(path),
-            size: meta.len(),
-            image: None,
-            file,
-        })
-    }
-
-    pub fn open(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let content_type = content_type(path);
-        // An image picked from disk shows its own bytes as the thumbnail, as the web does.
-        let image = image_format(&content_type)
-            .filter(|_| {
-                file.metadata()
-                    .is_ok_and(|meta| meta.len() <= MAX_THUMBNAIL_BYTES)
-            })
-            .and_then(|format| {
-                std::fs::read(path)
-                    .ok()
-                    .map(|bytes| Arc::new(Image::from_bytes(format, bytes)))
-            });
-        Ok(Self {
-            name: path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default(),
             content_type,
-            size: file.metadata()?.len(),
+            size,
             image,
             file,
         })
     }
+}
+
+/// Open files off the UI and network threads. Clipboard paths also have a total
+/// size limit and do not follow final symlinks.
+pub(crate) async fn acquire_files(
+    paths: Vec<std::path::PathBuf>,
+    mut limit: Option<u64>,
+) -> std::io::Result<Vec<PickedFile>> {
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| {
+                let file = PickedFile::open(&path, limit)?;
+                if let Some(remaining) = &mut limit {
+                    *remaining -= file.size;
+                }
+                Ok(file)
+            })
+            .collect()
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// The type sent with a picked file, from its name, as the platform's MIME table gives
@@ -242,9 +294,13 @@ pub async fn upload(
     chat_id: i64,
     folder: String,
     file: PickedFile,
-    progress: impl FnMut(u64, u64) -> bool,
+    progress: impl FnMut(UploadUpdate) -> bool,
 ) -> Result<Attachment, ClientError> {
-    let mut source = file.file;
+    use tokio::io::AsyncReadExt;
+
+    let source = Arc::new(tokio::sync::Mutex::new(tokio::fs::File::from_std(
+        file.file,
+    )));
     connection
         .upload_attachment_stream(
             UploadStart {
@@ -255,15 +311,18 @@ pub async fn upload(
                 size: file.size,
             },
             move |_offset| {
-                let mut chunk = vec![0; ATTACHMENT_CHUNK_BYTES];
-                let read = source
-                    .read(&mut chunk)
-                    .map(|count| {
-                        chunk.truncate(count);
-                        chunk
-                    })
-                    .map_err(|_| ClientError::InvalidRequest);
-                std::future::ready(read)
+                let source = source.clone();
+                async move {
+                    let mut chunk = vec![0; ATTACHMENT_CHUNK_BYTES];
+                    let count = source
+                        .lock()
+                        .await
+                        .read(&mut chunk)
+                        .await
+                        .map_err(|_| ClientError::InvalidRequest)?;
+                    chunk.truncate(count);
+                    Ok(chunk)
+                }
             },
             progress,
         )
@@ -323,9 +382,12 @@ pub fn remove_sent(chips: &mut Vec<Chip>, sent: &[String]) {
     chips.retain(|chip| !matches!(&chip.state, ChipState::Stored(id) if sent.contains(id)));
 }
 
-/// Whole percent of a transfer. It stays at 99 until the server confirms the file.
-fn percent(done: u64, total: u64) -> u64 {
-    (done as u128 * 100 / total as u128).min(99) as u64
+/// Whole percent of a transfer with a known, nonzero total. It stays below 100
+/// until the server confirms the file.
+fn percent(done: u64, total: u64) -> Option<u64> {
+    (done as u128 * 100)
+        .checked_div(total as u128)
+        .map(|value| value.min(99) as u64)
 }
 
 impl Composer {
@@ -370,12 +432,6 @@ impl Composer {
 
 fn chip_view(chip: &Chip, theme: Theme, cx: &mut Context<Composer>) -> impl IntoElement {
     let key = chip.key;
-    let busy = match chip.state {
-        ChipState::Preparing => Some(0),
-        ChipState::Uploading { done, total } => Some(percent(done, total)),
-        _ => None,
-    };
-    let failed = matches!(chip.state, ChipState::Failed);
     div()
         .id(SharedString::from(format!("attachment-chip-{key}")))
         .relative()
@@ -384,42 +440,42 @@ fn chip_view(chip: &Chip, theme: Theme, cx: &mut Context<Composer>) -> impl Into
             chip.size,
             &chip.content_type,
             chip.image.clone(),
-            busy,
-            failed,
+            Some(&chip.state),
             theme,
         ))
-        .child(
-            div()
-                .id(SharedString::from(format!("attachment-remove-{key}")))
-                .absolute()
-                .top(px(6.))
-                .right(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.))
-                .h(px(22.))
-                .rounded_full()
-                .bg(theme.panel)
-                .cursor_pointer()
-                .hover(move |style| style.bg(theme.hover))
-                .child(icons::icon(icons::CLOSE, px(12.), theme.muted))
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    cx.emit(ComposerEvent::RemoveAttachment(key))
-                })),
-        )
+        .when(!chip.publishing(), |tile| {
+            tile.child(
+                div()
+                    .id(SharedString::from(format!("attachment-remove-{key}")))
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded_full()
+                    .bg(theme.panel)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(theme.hover))
+                    .child(icons::icon(icons::CLOSE, px(12.), theme.muted))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ComposerEvent::RemoveAttachment(key))
+                    })),
+            )
+        })
 }
 
 /// A file as the web's card: a 104px image with its thumbnail, or a 196px document card
-/// with an icon, the name and the size. A busy card shows its percentage on a scrim, and a
-/// failed one a mark. `busy` is `Some` while the file moves.
+/// with an icon, the name and the size. An upload shows a scrim, with a percentage
+/// when its total is known or a mark if it failed.
 pub fn tile(
     name: &str,
     size: u64,
     content_type: &str,
     image: Option<Arc<Image>>,
-    busy: Option<u64>,
-    failed: bool,
+    state: Option<&ChipState>,
     theme: Theme,
 ) -> Div {
     let body = if content_type.starts_with("image/") {
@@ -470,7 +526,9 @@ pub fn tile(
                             .mt(px(4.))
                             .text_size(px(11.))
                             .text_color(theme.muted)
-                            .child(format!("{} KB", size.div_ceil(1024))),
+                            .child(
+                                kanto_frontend_shared::presentation::saved_files::size_label(size),
+                            ),
                     ),
             )
     };
@@ -483,10 +541,17 @@ pub fn tile(
         .rounded(px(12.))
         .bg(theme.raised)
         .child(body);
-    if failed {
-        card = card.child(scrim().child("!"));
-    } else if let Some(percent) = busy {
-        card = card.child(scrim().child(format!("{percent}%")));
+    match state {
+        Some(ChipState::Failed) => card = card.child(scrim().child("!")),
+        Some(ChipState::Unconfirmed) => {
+            card = card.child(scrim().child("Check Saved files"));
+        }
+        Some(ChipState::Preparing) => card = card.child(scrim()),
+        Some(ChipState::Uploading { done, total }) => {
+            let label = percent(*done, *total).map(|p| format!("{p}%"));
+            card = card.child(scrim().children(label));
+        }
+        _ => {}
     }
     card
 }
@@ -508,6 +573,12 @@ fn scrim() -> Div {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn acquisition_refuses_a_directory_descriptor() {
+        assert!(PickedFile::open(Path::new("."), None).is_err());
+    }
+
     fn chip(state: ChipState) -> Chip {
         Chip {
             content_type: String::new(),
@@ -516,7 +587,7 @@ mod tests {
             name: "report.pdf".into(),
             size: 2048,
             state,
-            cancel: Arc::new(AtomicBool::new(false)),
+            upload: Arc::default(),
         }
     }
 
@@ -547,8 +618,13 @@ mod tests {
 
     #[test]
     fn progress_stays_below_done_until_the_server_confirms() {
-        assert_eq!(percent(2047, 2048), 99);
-        assert_eq!(percent(0, 10), 0);
+        assert_eq!(percent(2047, 2048), Some(99));
+        assert_eq!(percent(0, 10), Some(0));
+    }
+
+    #[test]
+    fn an_empty_file_has_no_percentage() {
+        assert_eq!(percent(0, 0), None);
     }
 
     #[test]

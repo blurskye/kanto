@@ -9,6 +9,11 @@ struct Piece {
     text: Arc<str>,
     range: Range<usize>,
 }
+impl Piece {
+    fn as_str(&self) -> &str {
+        &self.text[self.range.clone()]
+    }
+}
 #[derive(Clone, Debug)]
 pub(super) struct Text {
     pieces: Vec<Piece>,
@@ -67,27 +72,6 @@ impl Text {
         }
         None
     }
-    fn fragments(&self, range: Range<usize>) -> Vec<Piece> {
-        let mut out = Vec::new();
-        let mut offset = 0;
-        for piece in &self.pieces {
-            let end = offset + piece.range.len();
-            let from = range.start.max(offset);
-            let through = range.end.min(end);
-            if from < through {
-                out.push(Piece {
-                    text: piece.text.clone(),
-                    range: (piece.range.start + from - offset)
-                        ..(piece.range.start + through - offset),
-                });
-            }
-            offset = end;
-            if offset >= range.end {
-                break;
-            }
-        }
-        out
-    }
     fn chunks(&self, range: Range<usize>) -> impl Iterator<Item = &str> {
         let from = range.start;
         let through = range.end;
@@ -115,7 +99,7 @@ impl Text {
         }
         out
     }
-    fn window(&self, range: Range<usize>) -> Cow<'_, str> {
+    pub(super) fn window(&self, range: Range<usize>) -> Cow<'_, str> {
         if range.is_empty() {
             return Cow::Borrowed("");
         }
@@ -227,6 +211,97 @@ impl Text {
                 .min(self.len.max(GRAPHEME_WINDOW_BYTES));
         }
     }
+    // Keep the piece position across windows, so reloading near either end
+    // of an edited document does not have to walk all preceding pieces.
+    fn grapheme_window(
+        &self,
+        range: Range<usize>,
+        index: &mut usize,
+        offset: &mut usize,
+    ) -> (usize, Cow<'_, str>) {
+        while range.start < *offset {
+            *index -= 1;
+            *offset -= self.pieces[*index].range.len();
+        }
+        while range.start >= *offset + self.pieces[*index].range.len() {
+            *offset += self.pieces[*index].range.len();
+            *index += 1;
+        }
+
+        let first = self.pieces[*index].as_str();
+        let first_end = *offset + first.len();
+        if range.end <= first_end {
+            return (*offset, Cow::Borrowed(first));
+        }
+
+        let mut from = range.start - *offset;
+        while !first.is_char_boundary(from) {
+            from -= 1;
+        }
+        let start = *offset + from;
+        let mut chunk = String::with_capacity(range.end - start);
+        chunk.push_str(&first[from..]);
+        let mut end = first_end;
+        for piece in &self.pieces[*index + 1..] {
+            let piece = piece.as_str();
+            let mut through = (range.end - end).min(piece.len());
+            while !piece.is_char_boundary(through) {
+                through += 1;
+            }
+            chunk.push_str(&piece[..through]);
+            end += through;
+            if end >= range.end {
+                break;
+            }
+        }
+        (start, Cow::Owned(chunk))
+    }
+
+    pub fn graphemes_from<'a, T: 'a>(
+        &'a self,
+        mut byte: usize,
+        reverse: bool,
+        mut map: impl FnMut(&str) -> T + 'a,
+    ) -> impl Iterator<Item = (usize, T)> + 'a {
+        assert!(self.boundary(byte), "grapheme walk requires a valid offset");
+        let mut index = 0;
+        let mut offset = 0;
+        let mut start = byte;
+        let mut window = Cow::Borrowed("");
+        let mut cursor = GraphemeCursor::new(byte, self.len, true);
+        std::iter::from_fn(move || {
+            let mut radius = GRAPHEME_WINDOW_BYTES;
+            loop {
+                let boundary = if reverse {
+                    cursor.prev_boundary(&window, start)
+                } else {
+                    cursor.next_boundary(&window, start)
+                };
+                match boundary {
+                    Ok(Some(next)) => {
+                        let from = byte.min(next);
+                        let end = byte.max(next);
+                        byte = next;
+                        return Some((from, map(&window[from - start..end - start])));
+                    }
+                    Ok(None) => return None,
+                    Err(GraphemeIncomplete::InvalidOffset) => {
+                        unreachable!("validated contiguous grapheme window")
+                    }
+                    Err(_) => {
+                        // Keep seams inside a contiguous window. If Unicode
+                        // needs more context, retry from the last boundary.
+                        let range =
+                            byte.saturating_sub(radius)..byte.saturating_add(radius).min(self.len);
+                        (start, window) = self.grapheme_window(range, &mut index, &mut offset);
+                        cursor = GraphemeCursor::new(byte, self.len, true);
+                        radius = radius.saturating_mul(2);
+                    }
+                }
+            }
+        })
+    }
+
     pub fn previous(&self, byte: usize) -> usize {
         self.grapheme_query(byte, |cursor, chunk, start| {
             cursor.prev_boundary(chunk, start)
@@ -257,56 +332,87 @@ impl Text {
             self.next(byte)
         }
     }
-    /// The caller validates bounds/boundaries and applies a batch right-to-left.
-    pub fn replace(&mut self, range: Range<usize>, inserted: &str) {
-        let mut pieces = self.fragments(0..range.start);
-        if !inserted.is_empty() {
-            pieces.push(Piece {
-                text: Arc::from(inserted),
-                range: 0..inserted.len(),
-            });
-        }
-        pieces.extend(self.fragments(range.end..self.len));
-        // Coalesce adjacent fragments of the same immutable allocation.
-        let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            if let Some(last) = merged.last_mut() {
+    /// Apply sorted, non-overlapping ranges in the original text's coordinates.
+    /// The caller has validated their bounds, UTF-8 boundaries and final size.
+    pub fn replace_ranges(
+        &mut self,
+        mut ranges: impl Iterator<Item = Range<usize>>,
+        inserted: &str,
+    ) {
+        let inserted: Arc<str> = Arc::from(inserted);
+        let newlines: Vec<_> = inserted
+            .bytes()
+            .enumerate()
+            .filter_map(|(i, byte)| (byte == b'\n').then_some(i + 1))
+            .collect();
+        let mut old_pieces = self
+            .pieces
+            .iter()
+            .scan(0, |offset, piece| {
+                let start = *offset;
+                *offset += piece.range.len();
+                Some((start, *offset, piece))
+            })
+            .peekable();
+        let mut old_lines = self.lines.iter().copied().skip(1).peekable();
+        let mut pieces: Vec<Piece> = Vec::with_capacity(self.pieces.len());
+        let mut append_piece = |piece: Piece| {
+            if let Some(last) = pieces.last_mut() {
                 if Arc::ptr_eq(&last.text, &piece.text) && last.range.end == piece.range.start {
                     last.range.end = piece.range.end;
-                    continue;
+                    return;
                 }
             }
-            merged.push(piece);
+            pieces.push(piece);
+        };
+        let mut lines = Vec::with_capacity(self.lines.len());
+        lines.push(0);
+        let (mut from, mut len) = (0, 0);
+        loop {
+            let range = ranges.next();
+            let through = range.as_ref().map_or(self.len, |range| range.start);
+            while let Some(&(start, end, piece)) = old_pieces.peek() {
+                if start >= through {
+                    break;
+                }
+                let kept_start = from.max(start);
+                let kept_end = through.min(end);
+                if kept_start < kept_end {
+                    append_piece(Piece {
+                        text: piece.text.clone(),
+                        range: (piece.range.start + kept_start - start)
+                            ..(piece.range.start + kept_end - start),
+                    });
+                }
+                if end > through {
+                    break;
+                }
+                old_pieces.next();
+            }
+            // A line start survives if the newline just before it survives.
+            while let Some(&start) = old_lines.peek() {
+                if start > through {
+                    break;
+                }
+                old_lines.next();
+                if start > from {
+                    lines.push(len + start - from);
+                }
+            }
+            len += through - from;
+            let Some(range) = range else { break };
+            if !inserted.is_empty() {
+                append_piece(Piece {
+                    text: inserted.clone(),
+                    range: 0..inserted.len(),
+                });
+                lines.extend(newlines.iter().map(|offset| len + *offset));
+                len += inserted.len();
+            }
+            from = range.end;
         }
-        let shift = inserted.len() as isize - range.len() as isize;
-        let mut lines: Vec<_> = self
-            .lines
-            .iter()
-            .copied()
-            .take_while(|start| *start <= range.start)
-            .collect();
-        lines.extend(
-            inserted
-                .bytes()
-                .enumerate()
-                .filter_map(|(i, b)| (b == b'\n').then_some(range.start + i + 1)),
-        );
-        lines.extend(
-            self.lines
-                .iter()
-                .copied()
-                .filter(|start| *start > range.end)
-                .map(|start| {
-                    start
-                        .checked_add_signed(shift)
-                        .expect("validated text length")
-                }),
-        );
-        self.len = self
-            .len
-            .checked_add_signed(shift)
-            .expect("validated text length");
-        self.pieces = merged;
+        self.pieces = pieces;
         self.lines = lines;
+        self.len = len;
     }
 }

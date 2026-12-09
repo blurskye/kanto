@@ -2,20 +2,18 @@
 //! Choosing a row attaches that file and closes the dialog, as the web's list does.
 
 use crate::theme::px;
-use crate::{icons, motion, net, session::Session, single_line::SingleLine, theme::Theme};
+use crate::{icons, motion, net, session::Session, theme::Theme};
 use gpui::{
     div, hsla, prelude::*, rgba, ClickEvent, Context, EventEmitter, FocusHandle, Hsla, Image,
-    KeyDownEvent, MouseButton, Render, SharedString, Task, Window, WindowAppearance,
+    KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, Task, Window, WindowAppearance,
 };
 use kanto_client::{
     attachments::AttachmentConnection, connection::ClientError, projects::ProjectConnection,
 };
-use kanto_contracts::attachments::{Attachment, StoredAttachment};
+use kanto_contracts::attachments::{Attachment, StoredAttachment, ATTACHMENT_PAGE_ROWS};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-/// The daemon answers a listing in pages of this many files. A full page may be
-/// followed by more.
-const PAGE: usize = 256;
+const THUMBNAIL_BATCH_SIZE: usize = 16;
 
 pub enum SavedFilesEvent {
     /// A row was chosen: attach this file to the chat.
@@ -27,6 +25,12 @@ pub enum SavedFilesEvent {
 /// The folder a chat's files are in.
 struct Folder {
     directory_id: String,
+}
+
+struct Listing {
+    folder: Option<Folder>,
+    rows: Vec<Attachment>,
+    more: bool,
 }
 
 pub struct SavedFiles {
@@ -42,7 +46,15 @@ pub struct SavedFiles {
     /// Whether the folder may hold files after the last one listed.
     more: bool,
     loading: bool,
+    listing_failed: bool,
+    preview_cursor: usize,
+    previews: Option<Task<()>>,
+    refresh_pending: bool,
     focus: FocusHandle,
+    close_focus: FocusHandle,
+    file_focus: Vec<FocusHandle>,
+    more_focus: FocusHandle,
+    scroll: ScrollHandle,
     focus_pending: bool,
     _load: Option<Task<()>>,
 }
@@ -50,20 +62,24 @@ pub struct SavedFiles {
 impl EventEmitter<SavedFilesEvent> for SavedFiles {}
 
 impl SavedFiles {
-    /// Fetch the thumbnails of the saved images that do not have one yet.
     fn load_thumbnails(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.as_ref() else {
             return;
         };
+        if self.previews.is_some() {
+            return;
+        }
         let directory = folder.directory_id.clone();
-        let ids: Vec<String> = self
-            .files
-            .iter()
-            .filter(|file| {
-                file.content_type.starts_with("image/") && !self.thumbnails.contains_key(&file.id)
-            })
-            .map(|file| file.id.clone())
-            .collect();
+        let mut ids = Vec::new();
+        for file in &self.files[self.preview_cursor..] {
+            self.preview_cursor += 1;
+            if file.content_type.starts_with("image/") {
+                ids.push(file.id.clone());
+                if ids.len() == THUMBNAIL_BATCH_SIZE {
+                    break;
+                }
+            }
+        }
         if ids.is_empty() {
             return;
         }
@@ -79,15 +95,16 @@ impl SavedFiles {
             }
             found
         });
-        cx.spawn(async move |this, cx| {
+        self.previews = Some(cx.spawn(async move |this, cx| {
             let found = request.await;
             this.update(cx, |saved, cx| {
+                saved.previews = None;
                 saved.thumbnails.extend(found);
+                saved.load_thumbnails(cx);
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 
     pub fn new(
@@ -105,46 +122,119 @@ impl SavedFiles {
             files: Vec::new(),
             more: false,
             loading: false,
+            listing_failed: false,
+            preview_cursor: 0,
+            previews: None,
+            refresh_pending: false,
             focus: cx.focus_handle(),
+            close_focus: cx.focus_handle(),
+            file_focus: Vec::new(),
+            more_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             focus_pending: true,
             _load: None,
         };
-        saved.load(cx);
+        saved.read_listing(None, cx);
         saved
     }
 
-    /// Read the chat's folder and its first page of files. A new chat has no folder.
-    fn load(&mut self, cx: &mut Context<Self>) {
-        if self.chat_id.is_some() {
+    pub(crate) fn refresh(&mut self, runtime: &str, cx: &mut Context<Self>) {
+        if self.session.runtime_id != runtime {
+            return;
+        }
+        if self.loading {
+            self.refresh_pending = true;
+        } else {
             self.read_listing(None, cx);
         }
     }
 
+    fn listed_through(&self) -> Option<(String, String)> {
+        Some((
+            self.folder.as_ref()?.directory_id.clone(),
+            self.files.last()?.id.clone(),
+        ))
+    }
+
     /// Read the page after the last file listed.
-    fn load_more(&mut self, cx: &mut Context<Self>) {
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(folder), Some(last)) = (&self.folder, self.files.last()) else {
             return;
         };
         if !self.loading {
+            // More is removed while the next page loads; keep focus in the dialog.
+            window.focus(&self.focus);
             self.read_listing(Some((folder.directory_id.clone(), last.id.clone())), cx);
         }
     }
 
-    fn read_listing(&mut self, after: Option<(String, String)>, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if key.key == "escape" {
+            cx.emit(SavedFilesEvent::Close);
+            cx.stop_propagation();
+        } else if key.key == "tab"
+            && !key.modifiers.control
+            && !key.modifiers.alt
+            && !key.modifiers.platform
+        {
+            let tiles = self.file_focus.len();
+            let count = 1 + tiles + usize::from(self.more && !self.loading && tiles > 0);
+            let current = if self.close_focus.is_focused(window) {
+                Some(0)
+            } else if self.more_focus.is_focused(window) {
+                Some(tiles + 1)
+            } else {
+                self.file_focus
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+                    .map(|index| index + 1)
+            };
+            let next = if key.modifiers.shift {
+                current.map_or(count - 1, |index| (index + count - 1) % count)
+            } else {
+                current.map_or(0, |index| (index + 1) % count)
+            };
+            if next == 0 {
+                window.focus(&self.close_focus);
+            } else {
+                let index = next - 1;
+                window.focus(self.file_focus.get(index).unwrap_or(&self.more_focus));
+                self.scroll.scroll_to_item(index);
+                cx.notify();
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn read_listing(&mut self, mut after: Option<(String, String)>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.chat_id else { return };
         self.loading = true;
+        self.listing_failed = false;
+        cx.notify();
         let connection = self.session.connection.clone();
         let project_id = self.project_id;
         self._load = Some(cx.spawn(async move |this, cx| {
             let mut delay = Duration::from_secs(1);
             loop {
                 let connection = connection.clone();
-                let cursor = after.clone();
-                let Ok(request) = this.update(cx, |_, cx| {
+                let Ok(request) = this.update(cx, |saved, cx| {
+                    // Refresh before retrying a failed page, even if the change came during backoff.
+                    if std::mem::take(&mut saved.refresh_pending) {
+                        after = None;
+                        delay = Duration::from_secs(1);
+                    }
+                    let cursor = after.clone();
+                    let through = saved.listed_through();
+                    let loaded = saved.files.len();
                     net::spawn(cx, async move {
                         if let Some((directory, file)) = cursor {
                             let rows = connection.attachments_page(directory, Some(file)).await?;
-                            return Ok((None, rows));
+                            return Ok(Listing {
+                                more: rows.len() == ATTACHMENT_PAGE_ROWS as usize,
+                                folder: None,
+                                rows,
+                            });
                         }
                         // A project chat's files are in its project's folder, as the web lists them.
                         let folder = match project_id {
@@ -166,57 +256,108 @@ impl SavedFiles {
                             }
                         };
                         let Some(folder) = folder else {
-                            return Ok((None, Vec::new()));
+                            return Ok(Listing {
+                                folder: None,
+                                rows: Vec::new(),
+                                more: false,
+                            });
                         };
-                        let rows = connection
-                            .attachments_page(folder.directory_id.clone(), None)
-                            .await?;
-                        Ok::<_, ClientError>((Some(folder), rows))
+                        let through = through
+                            .as_ref()
+                            .filter(|(directory, _)| directory == &folder.directory_id)
+                            .map(|(_, id)| id.as_str());
+                        let mut rows = Vec::new();
+                        let mut next = None;
+                        let more = loop {
+                            let page = connection
+                                .attachments_page(folder.directory_id.clone(), next)
+                                .await?;
+                            let full = page.len() == ATTACHMENT_PAGE_ROWS as usize;
+                            next = page.last().map(|row| row.file.id.clone());
+                            let before_boundary =
+                                next.as_deref()
+                                    .zip(through)
+                                    .is_some_and(|(last, boundary)| last != boundary)
+                                    && !rows.iter().chain(page.iter()).any(|row: &Attachment| {
+                                        Some(row.file.id.as_str()) == through
+                                    })
+                                    && rows.len() + page.len() < loaded;
+                            rows.extend(page);
+                            if !full || !before_boundary {
+                                break full;
+                            }
+                        };
+                        Ok::<_, ClientError>(Listing {
+                            folder: Some(folder),
+                            rows,
+                            more,
+                        })
                     })
                 }) else {
                     return;
                 };
                 let result = request.await;
                 let applied = this.update(cx, |saved, cx| {
-                    let applied = saved.apply_listing(result, after.is_some());
-                    if applied {
+                    let retry = saved.apply_listing(result, after.is_some());
+                    let refresh = saved.refresh_pending;
+                    if !retry {
+                        saved.loading = refresh;
                         saved.load_thumbnails(cx);
                         cx.notify();
                     }
-                    applied
+                    (retry, refresh)
                 });
-                if !matches!(applied, Ok(false)) {
-                    return;
+                match applied {
+                    Ok((_, true)) => {}
+                    Ok((true, false)) => {
+                        cx.background_executor().timer(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(30));
+                    }
+                    _ => return,
                 }
-                // Retry only a failed read; keep the same cursor until it succeeds.
-                cx.background_executor().timer(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(30));
             }
         }));
     }
 
-    fn apply_listing(
-        &mut self,
-        result: Result<(Option<Folder>, Vec<Attachment>), ClientError>,
-        append: bool,
-    ) -> bool {
-        let Ok((folder, rows)) = result else {
-            return false;
+    fn apply_listing(&mut self, result: Result<Listing, ClientError>, append: bool) -> bool {
+        let Listing { folder, rows, more } = match result {
+            Err(error) if transient_listing_error(&error) => return true,
+            Err(_) => {
+                self.loading = false;
+                self.listing_failed = true;
+                return false;
+            }
+            Ok(page) => page,
         };
         self.loading = false;
-        self.more = rows.len() == PAGE;
+        self.more = more;
         if !append {
             self.folder = folder;
             self.files.clear();
+            self.preview_cursor = 0;
         }
         self.files.extend(rows.into_iter().map(|row| row.file));
-        true
+        false
     }
+}
+
+fn transient_listing_error(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Offline
+            | ClientError::Rejected(408 | 425 | 429 | 500..=599)
+            | ClientError::Refused {
+                status: 408 | 425 | 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 impl Render for SavedFiles {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
+        self.file_focus
+            .resize_with(self.files.len(), || cx.focus_handle());
         if std::mem::take(&mut self.focus_pending) {
             window.focus(&self.focus);
         }
@@ -246,21 +387,27 @@ impl Render for SavedFiles {
                             .child("Saved"),
                     )
                     .child(
-                        div()
-                            .id("saved-files-close")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(theme.hover))
-                            .child(icons::icon(icons::CLOSE, px(16.), theme.muted))
-                            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                cx.emit(SavedFilesEvent::Close)
-                            })),
+                        motion::feedback(
+                            div().id("saved-files-close"),
+                            gpui::transparent_black(),
+                            theme.hover,
+                            theme.hover,
+                            theme.motion,
+                        )
+                        .focus_outline(theme.secondary)
+                        .with_focus_handle(&self.close_focus)
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .child(icons::icon(icons::CLOSE, px(16.), theme.muted))
+                        .on_click(
+                            cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(SavedFilesEvent::Close)),
+                        ),
                     ),
             )
             .child(self.scope(theme))
@@ -268,11 +415,7 @@ impl Render for SavedFiles {
         let scrim = div()
             .id("saved-files-scrim")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.emit(SavedFilesEvent::Close);
-                }
-            }))
+            .on_key_down(cx.listener(Self::on_key_down))
             .absolute()
             .top(px(0.))
             .left(px(0.))
@@ -318,8 +461,38 @@ impl SavedFiles {
 
     /// The rows, or the line that says why there are none. The wording is the web's.
     fn contents(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.loading && self.folder.is_none() {
-            return div().into_any_element();
+        let status = if self.loading {
+            Some(crate::motion::loading("Loading files", theme).into_any_element())
+        } else if self.listing_failed {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(note("Couldn't load files.".into(), theme.muted))
+                    .child(
+                        div()
+                            .id("saved-files-retry")
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme.secondary)
+                            .hover(move |style| style.text_color(theme.text))
+                            .child("Retry")
+                            .on_click(cx.listener(|saved, _: &ClickEvent, window, cx| {
+                                if saved.listed_through().is_some() {
+                                    saved.load_more(window, cx);
+                                } else {
+                                    saved.read_listing(None, cx);
+                                }
+                            })),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+        if self.folder.is_none() && status.is_some() {
+            return div().children(status).into_any_element();
         }
         if self.folder.is_none() {
             return note(
@@ -332,36 +505,55 @@ impl SavedFiles {
             return note("No saved files here".to_owned(), theme.muted).into_any_element();
         }
         // The web's saved gallery: a grid of the same cards the composer shows.
-        let mut list =
-            div()
-                .id("saved-files-list")
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.))
-                .max_h(px(420.))
-                .overflow_y_scroll()
-                .children(self.files.iter().map(|file| {
-                    file_tile(file, self.thumbnails.get(&file.id).cloned(), theme, cx)
-                }));
-        if self.more && !self.loading {
+        let mut list = div()
+            .id("saved-files-list")
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.))
+            .max_h(px(420.))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .children(
+                self.files
+                    .iter()
+                    .zip(&self.file_focus)
+                    .map(|(file, focus)| {
+                        file_tile(
+                            file,
+                            self.thumbnails.get(&file.id).cloned(),
+                            focus,
+                            theme,
+                            cx,
+                        )
+                    }),
+            );
+        if self.more && !self.loading && !self.listing_failed {
             list = list.child(
-                div()
-                    .id("saved-files-more")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .h(px(32.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .text_color(theme.secondary)
-                    .hover(move |style| style.bg(theme.hover))
-                    .child("More")
-                    .on_click(cx.listener(|saved, _: &ClickEvent, _, cx| saved.load_more(cx))),
+                motion::feedback(
+                    div().id("saved-files-more"),
+                    gpui::transparent_black(),
+                    theme.hover,
+                    theme.hover,
+                    theme.motion,
+                )
+                .focus_outline(theme.secondary)
+                .with_focus_handle(&self.more_focus)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(32.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(theme.secondary)
+                .child("More")
+                .on_click(cx.listener(|saved, _: &ClickEvent, window, cx| {
+                    saved.load_more(window, cx);
+                })),
             );
         }
-        list.into_any_element()
+        div().child(list).children(status).into_any_element()
     }
 }
 
@@ -379,25 +571,34 @@ fn note(text: String, color: Hsla) -> gpui::Div {
 fn file_tile(
     file: &StoredAttachment,
     thumbnail: Option<Arc<Image>>,
+    focus: &FocusHandle,
     theme: Theme,
     cx: &mut Context<SavedFiles>,
 ) -> impl IntoElement {
     let attach = file.clone();
-    div()
-        .id(SharedString::from(format!("saved-file-{}", file.id)))
-        .cursor_pointer()
-        .child(super::tile(
-            &file.name,
-            file.size,
-            &file.content_type,
-            thumbnail,
-            None,
-            false,
-            theme,
-        ))
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+    motion::feedback(
+        div().id(SharedString::from(format!("saved-file-{}", file.id))),
+        gpui::transparent_black(),
+        theme.hover,
+        theme.hover,
+        theme.motion,
+    )
+    .focus_outline(theme.secondary)
+    .with_focus_handle(focus)
+    .cursor_pointer()
+    .child(super::tile(
+        &file.name,
+        file.size,
+        &file.content_type,
+        thumbnail,
+        None,
+        theme,
+    ))
+    .on_click(
+        cx.listener(move |_, _: &ClickEvent, _, cx| {
             cx.emit(SavedFilesEvent::Attach(attach.clone()))
-        }))
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -409,6 +610,7 @@ mod tests {
     #[gpui::test]
     fn failed_reads_keep_rows_and_cursor_until_the_same_read_succeeds(cx: &mut TestAppContext) {
         let session = Session {
+            machine: None,
             connection: HttpConnection::new("http://localhost:9", "test")
                 .unwrap()
                 .into(),
@@ -435,13 +637,20 @@ mod tests {
                 saved.files = vec![row.file.clone()];
                 saved.more = true;
                 saved.loading = true;
-                assert!(!saved.apply_listing(Err(ClientError::Offline), append));
+                assert!(saved.apply_listing(Err(ClientError::Offline), append));
                 assert_eq!(saved.files, [row.file.clone()]);
                 assert!(saved.more && saved.loading);
 
                 let mut next = row.clone();
                 next.file.id = "new".into();
-                assert!(saved.apply_listing(Ok((None, vec![next])), append));
+                assert!(!saved.apply_listing(
+                    Ok(Listing {
+                        folder: None,
+                        rows: vec![next],
+                        more: false
+                    }),
+                    append
+                ));
                 assert_eq!(saved.files.last().unwrap().id, "new");
                 assert_eq!(saved.files.len(), if append { 2 } else { 1 });
                 assert!(!saved.more && !saved.loading);

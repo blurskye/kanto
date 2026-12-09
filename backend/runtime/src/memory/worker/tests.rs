@@ -6,7 +6,7 @@ use crate::{
 };
 use kanto_contracts::memory::MemorySettingsSnapshot;
 use kanto_contracts::memory::{
-    MemoryKind, MemoryLifecycle, MemoryMode, MemoryScope, MemorySettings, StoredMemory,
+    MemoryKind, MemoryLayers, MemoryLifecycle, MemoryScope, MemorySettings, StoredMemory,
 };
 
 async fn fixture(enabled: bool) -> RuntimeResources {
@@ -19,14 +19,14 @@ async fn fixture(enabled: bool) -> RuntimeResources {
 }
 async fn settings(resources: &RuntimeResources, enabled: bool) {
     let mode = if enabled {
-        MemoryMode::Direct
+        MemoryLayers::LEARNER
     } else {
-        MemoryMode::Off
+        MemoryLayers::OFF
     };
     save_settings(resources, mode, Some(embedding::LOCAL_MINILM_ID)).await;
 }
 // Saves the memory settings through the same revision-checked writer the runtime uses.
-async fn save_settings(resources: &RuntimeResources, mode: MemoryMode, descriptor: Option<&str>) {
+async fn save_settings(resources: &RuntimeResources, mode: MemoryLayers, descriptor: Option<&str>) {
     let mut tx = resources.store.database.write_transaction().await.unwrap();
     let revision = crate::storage::db::queries::settings_context_memory::captured_settings(&mut tx)
         .await
@@ -37,7 +37,7 @@ async fn save_settings(resources: &RuntimeResources, mode: MemoryMode, descripto
         &MemorySettingsSnapshot {
             revision,
             settings: MemorySettings {
-                mode,
+                layers: mode,
                 embedding_descriptor: descriptor.map(str::to_owned),
                 ..Default::default()
             },
@@ -85,18 +85,14 @@ async fn state(
         .await
         .unwrap()
 }
-async fn wait_for(resources: &RuntimeResources, id: &str, expected: &str, attempts: i64) {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let (status, count, _) = state(resources, id, 1).await;
-            if status == expected && count == attempts {
-                break;
-            }
+async fn wait_for_erasure(resources: &RuntimeResources, id: &str, version: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state(resources, id, version).await.0 != "committed" {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("the owned worker did not settle the queued job");
+    .expect("unready indexing or disabled memory stranded erasure");
 }
 async fn stop(resources: &RuntimeResources, worker: Worker) {
     resources.handles.lifecycle.request_stop();
@@ -109,7 +105,11 @@ async fn stop(resources: &RuntimeResources, worker: Worker) {
 
 #[tokio::test]
 async fn erasure_runs_in_off_file_and_with_a_full_batch_of_unready_upserts() {
-    for mode in [MemoryMode::Off, MemoryMode::File, MemoryMode::Direct] {
+    for mode in [
+        MemoryLayers::OFF,
+        MemoryLayers::FOLDER,
+        MemoryLayers::LEARNER,
+    ] {
         let resources = fixture(true).await;
         for n in 0..BATCH_SIZE {
             queue(
@@ -139,13 +139,7 @@ async fn erasure_runs_in_off_file_and_with_a_full_batch_of_unready_upserts() {
             .unwrap();
         save_settings(&resources, mode, Some(embedding::LOCAL_MINILM_ID)).await;
         let worker = Worker::start(&resources.run_context());
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while state(&resources, "forgotten", 2).await.0 != "committed" {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("unready indexing or disabled memory stranded erasure");
+        wait_for_erasure(&resources, "forgotten", 2).await;
         stop(&resources, worker).await;
         assert!(!resources.data_dir.join("embedding-models").exists());
         assert!(vector_store::search(
@@ -155,7 +149,7 @@ async fn erasure_runs_in_off_file_and_with_a_full_batch_of_unready_upserts() {
             embedding::LOCAL_MINILM_DIMENSIONS,
             vec![1.0; embedding::LOCAL_MINILM_DIMENSIONS],
             5,
-            0
+            None,
         )
         .unwrap()
         .is_empty());
@@ -183,21 +177,24 @@ async fn erasure_runs_in_off_file_and_with_a_full_batch_of_unready_upserts() {
 async fn enabling_memory_without_a_model_keeps_jobs_pending_and_shutdown_stops_the_loop() {
     let resources = fixture(false).await;
     queue(&resources, "missing-model", 1, MemoryLifecycle::Active).await;
+    queue(&resources, "off-erasure", 1, MemoryLifecycle::Deleted).await;
     let worker = Worker::start(&resources.run_context());
-    tokio::time::sleep(IDLE_INTERVAL * 2).await;
+    wait_for_erasure(&resources, "off-erasure", 1).await;
     assert_eq!(
         state(&resources, "missing-model", 1).await,
         ("pending".into(), 0, None)
     );
+
     settings(&resources, true).await;
-    tokio::time::sleep(IDLE_INTERVAL * 4).await;
+    queue(&resources, "direct-erasure", 1, MemoryLifecycle::Deleted).await;
+    wait_for_erasure(&resources, "direct-erasure", 1).await;
     assert_eq!(
         state(&resources, "missing-model", 1).await,
         ("pending".into(), 0, None)
     );
+
     stop(&resources, worker).await;
-    queue(&resources, "after-stop", 1, MemoryLifecycle::Active).await;
-    tokio::time::sleep(IDLE_INTERVAL * 2).await;
+    queue(&resources, "after-stop", 1, MemoryLifecycle::Deleted).await;
     assert_eq!(
         state(&resources, "after-stop", 1).await,
         ("pending".into(), 0, None)

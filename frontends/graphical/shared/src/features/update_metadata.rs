@@ -30,6 +30,7 @@ pub(crate) struct Updates {
     pub outcome: Signal<Option<UpdateOutcome>>,
     pub pending: Signal<bool>,
     pub error: Signal<Option<String>>,
+    pub intent_error: Signal<Option<String>>,
     pub ready: Signal<bool>,
     intent_pending: Signal<bool>,
     pub licences: Signal<Option<InstalledLicences>>,
@@ -51,6 +52,7 @@ fn use_update_state(frontend: Option<InstalledBuild>) -> Updates {
         outcome: Signal::new(None),
         pending: Signal::new(false),
         error: Signal::new(None),
+        intent_error: Signal::new(None),
         ready: Signal::new(false),
         intent_pending: Signal::new(false),
         licences: Signal::new(None),
@@ -75,25 +77,8 @@ pub(crate) fn provide_packaged(app: Signal<AppState>) -> Updates {
 pub(crate) fn provide(app: Signal<AppState>, frontend: Option<InstalledBuild>) -> Updates {
     let mut updates = use_update_state(frontend);
     use_future(move || async move {
-        match super::appearance::retry_device_read(|| store::load(Record::UpdateIntent)).await {
-            Ok(raw) => {
-                match raw
-                    .as_ref()
-                    .map(|r| serde_json::from_str::<Option<RetainedIntent>>(r))
-                    .transpose()
-                {
-                    Ok(intent) => {
-                        updates.retained.set(intent.flatten());
-                        updates.raw.set(raw);
-                        updates.ready.set(true);
-                    }
-                    Err(_) => updates.error.set(Some(
-                        "Saved update choice couldn't be read. Nothing was installed.".into(),
-                    )),
-                }
-            }
-            Err(e) => updates.error.set(Some(e)),
-        }
+        let result = super::appearance::retry_device_read(load_intent).await;
+        updates.finish_intent_read(result);
     });
     // Machine/user/session epochs are observed, not display labels. Retained
     // unknown intent stays bound to its original owner; no automatic apply.
@@ -122,6 +107,7 @@ impl Updates {
         self.check.set(None);
         self.preview.set(None);
         self.outcome.set(None);
+        self.error.set(None);
         self.pending.set(false);
     }
     pub(crate) fn current(self) -> bool {
@@ -270,6 +256,17 @@ impl Updates {
         let Some(epoch) = self.start(source.clone()) else {
             return;
         };
+        self.preview.set(None);
+        if self.retained.peek().is_none()
+            && self.outcome.peek().as_ref().is_some_and(|outcome| {
+                matches!(
+                    outcome,
+                    UpdateOutcome::Applied { .. } | UpdateOutcome::Blocked { .. }
+                )
+            })
+        {
+            self.outcome.set(None);
+        }
         Runtime::current().spawn(self.owner, async move {
             let result = match endpoint(&source) {
                 Ok(e) => e.preview_update(view.revision, candidate_id).await,
@@ -341,11 +338,13 @@ impl Updates {
             self.intent_pending.set(false);
             let raw = match result {
                 Ok(raw) => raw,
-                Err(e) => {
+                Err(_) => {
                     self.ready.set(false);
+                    self.intent_error.set(Some(
+                        "Couldn't save the update choice. Check for a pending update before trying again.".into(),
+                    ));
                     if self.accepts(&source, &epoch) {
                         self.pending.set(false);
-                        self.error.set(Some(e));
                     }
                     return;
                 }
@@ -457,41 +456,48 @@ impl Updates {
     pub(crate) fn intent_in_flight(self) -> bool {
         (self.intent_pending)()
     }
-    pub(crate) fn read_retained_intent(mut self, app: Signal<AppState>) {
-        let source = capture(app);
-        let Some(epoch) = self.start(source.clone()) else {
+    pub(crate) fn read_retained_intent(mut self) {
+        if *self.pending.peek() || *self.intent_pending.peek() || *self.ready.peek() {
             return;
-        };
+        }
+        self.intent_pending.set(true);
         Runtime::current().spawn(self.owner, async move {
-            let result = store::load(Record::UpdateIntent).await.and_then(|raw| {
-                let intent = raw
-                    .as_ref()
-                    .map(|r| {
-                        serde_json::from_str::<Option<RetainedIntent>>(r)
-                            .map_err(|_| "Saved update choice couldn't be read.".to_owned())
-                    })
-                    .transpose()?
-                    .flatten();
-                Ok((intent, raw))
-            });
-            if !self.accepts(&source, &epoch) {
-                return;
-            }
-            self.pending.set(false);
-            match result {
-                Ok((intent, raw)) => {
-                    self.retained.set(intent);
-                    self.raw.set(raw);
-                    self.ready.set(true);
-                    self.error.set(None);
-                }
-                Err(e) => {
-                    self.ready.set(false);
-                    self.error.set(Some(e));
-                }
-            }
+            let result = load_intent().await;
+            self.finish_intent_read(result);
+            self.intent_pending.set(false);
         });
     }
+
+    fn finish_intent_read(
+        &mut self,
+        result: Result<(Option<RetainedIntent>, Option<String>), String>,
+    ) {
+        match result {
+            Ok((intent, raw)) => {
+                self.retained.set(intent);
+                self.raw.set(raw);
+                self.intent_error.set(None);
+                self.ready.set(true);
+            }
+            Err(error) => {
+                self.ready.set(false);
+                self.intent_error.set(Some(error));
+            }
+        }
+    }
+}
+
+async fn load_intent() -> Result<(Option<RetainedIntent>, Option<String>), String> {
+    let raw = store::load(Record::UpdateIntent)
+        .await
+        .map_err(|_| "Couldn't read the saved update choice.".to_owned())?;
+    let intent = raw
+        .as_deref()
+        .map(serde_json::from_str::<Option<RetainedIntent>>)
+        .transpose()
+        .map_err(|_| "Saved update choice damaged. Ask the installer to repair it.".to_owned())?
+        .flatten();
+    Ok((intent, raw))
 }
 #[cfg(test)]
 mod tests;

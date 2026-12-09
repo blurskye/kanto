@@ -5,6 +5,7 @@
 //! machine event stream.
 use crate::models::AppState;
 use dioxus::prelude::*;
+use futures_util::{stream, StreamExt};
 use kanto_client::{bots::BotConnection, conversations::ConversationConnection};
 use kanto_contracts::conversations::{
     sessions::StoredChatSummary,
@@ -21,6 +22,20 @@ pub(crate) struct Thread {
     pub updated_at: Option<i64>,
     /// The last thing said in it, flattened to one line; empty when nothing was.
     pub preview: String,
+    /// Answers that landed since you last read it. The server does not send
+    /// this count yet, so it stays 0 and the row's unread pill stays hidden.
+    pub unread: u32,
+}
+
+/// The second line of a bot or group row: what a bot is running ("Running ·
+/// Morning price check"), else the last thing said, else "No chats yet". A
+/// group row passes `running: false`; its spinner face says it is working.
+pub(crate) fn row_detail(thread: Option<&Thread>, running: bool) -> String {
+    match thread {
+        Some(thread) if running => format!("Running · {}", thread.chat.title),
+        Some(thread) if !thread.preview.is_empty() => thread.preview.clone(),
+        _ => "No chats yet".to_owned(),
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -29,6 +44,9 @@ pub(crate) struct Latest {
     pub threads: BTreeMap<String, Thread>,
     /// Chats with more than one bot, newest first.
     pub groups: Vec<Thread>,
+    /// When you last wrote to each row, by row key ("bot:<id>", "group:<chat>"),
+    /// unix seconds. What a bot does on its own never moves its row.
+    pub asked: BTreeMap<String, i64>,
 }
 
 /// One line of plain text: markdown marks dropped, whitespace collapsed.
@@ -51,6 +69,17 @@ pub(crate) fn last_words(entries: &[TranscriptEntry]) -> String {
         .map(|message| one_line(&message.content))
         .find(|text| !text.is_empty())
         .unwrap_or_default()
+}
+
+/// When you last wrote in this page, unix seconds; 0 when you did not.
+pub(crate) fn last_asked(entries: &[TranscriptEntry]) -> i64 {
+    entries
+        .iter()
+        .rev()
+        .map(|entry| &entry.message)
+        .find(|message| message.role == "user")
+        .and_then(|message| message.created_at)
+        .unwrap_or(0)
 }
 
 /// Chats with more than one bot, newest first.
@@ -83,8 +112,8 @@ pub(crate) fn use_latest(app: Signal<AppState>) -> Memo<Latest> {
         let source = crate::features::run_view::capture(app);
         async move {
             let endpoint = source.endpoint().ok()?;
-            let chats = endpoint.list_chats().await.ok()?;
-            let words = |chat_id: i64| async move {
+            let chats = endpoint.all_chats().await.ok()?;
+            let page = |chat_id: i64| async move {
                 endpoint
                     .transcript_page(TranscriptRequest {
                         chat_id,
@@ -93,9 +122,10 @@ pub(crate) fn use_latest(app: Signal<AppState>) -> Memo<Latest> {
                         limit: PAGE_SIZE,
                     })
                     .await
-                    .map(|page| last_words(&page.entries))
+                    .map(|page| (last_words(&page.entries), last_asked(&page.entries)))
                     .unwrap_or_default()
             };
+            let activity = endpoint.bot_activity().await.unwrap_or_default();
             let thread = |chat: &StoredChatSummary, preview: String| Thread {
                 chat: crate::features::conversations::state::sidebar_chat_from_store(chat.clone()),
                 bot_ids: chat.bot_ids.clone(),
@@ -103,25 +133,40 @@ pub(crate) fn use_latest(app: Signal<AppState>) -> Memo<Latest> {
                     &chat.updated_at,
                 ),
                 preview,
+                unread: 0,
             };
-            let owned = futures_util::future::join_all(bots.iter().map(|(id, _)| async move {
-                let chat_id = endpoint.bot_thread(id.clone()).await.ok().flatten()?;
-                Some((id.clone(), chat_id, words(chat_id).await))
-            }))
-            .await;
+            let owned = stream::iter(&bots)
+                .map(|(id, _)| async move {
+                    let chat_id = endpoint.bot_thread(id.clone()).await.ok().flatten()?;
+                    Some((id.clone(), chat_id, page(chat_id).await.0))
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<_>>()
+                .await;
+            let by_id: BTreeMap<_, _> = chats.iter().map(|chat| (chat.id, chat)).collect();
             let mut latest = Latest::default();
+            latest.asked = activity
+                .into_iter()
+                .map(|row| (format!("bot:{}", row.bot_id), row.last_user_message_at))
+                .collect();
             for (id, chat_id, preview) in owned.into_iter().flatten() {
-                if let Some(chat) = chats.iter().find(|chat| chat.id == chat_id) {
+                if let Some(chat) = by_id.get(&chat_id) {
                     latest.threads.insert(id, thread(chat, preview));
                 }
             }
             let grouped = groups(&chats);
-            let previews =
-                futures_util::future::join_all(grouped.iter().map(|chat| words(chat.id))).await;
+            let previews = stream::iter(&grouped)
+                .map(|chat| page(chat.id))
+                .buffered(4)
+                .collect::<Vec<_>>()
+                .await;
             latest.groups = grouped
                 .into_iter()
                 .zip(previews)
-                .map(|(chat, preview)| thread(chat, preview))
+                .map(|(chat, (preview, asked))| {
+                    latest.asked.insert(format!("group:{}", chat.id), asked);
+                    thread(chat, preview)
+                })
                 .collect();
             if !source.authority_current() {
                 return None;
@@ -141,11 +186,38 @@ pub(crate) fn use_latest(app: Signal<AppState>) -> Memo<Latest> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanto_contracts::conversations::sessions::StoredMessage;
+    use kanto_contracts::conversations::transcript::TranscriptMessage;
+
+    #[test]
+    fn a_row_says_working_then_its_last_words_then_no_chats() {
+        let thread = Thread {
+            chat: crate::features::conversations::state::SidebarChat {
+                id: 4,
+                title: "T".into(),
+                project_id: None,
+            },
+            bot_ids: vec!["a".into()],
+            updated_at: Some(10),
+            preview: "Done".into(),
+            unread: 0,
+        };
+        assert_eq!(row_detail(Some(&thread), true), "Running · T");
+        assert_eq!(row_detail(Some(&thread), false), "Done");
+        let silent = Thread {
+            preview: String::new(),
+            ..thread
+        };
+        assert_eq!(row_detail(Some(&silent), false), "No chats yet");
+        assert_eq!(row_detail(None, false), "No chats yet");
+    }
 
     fn entry(role: &str, content: &str) -> TranscriptEntry {
         TranscriptEntry {
-            message: StoredMessage {
+            signed_out: None,
+            message: TranscriptMessage {
+                created_at: None,
+                reminder_prompt_names: Vec::new(),
+                sender: None,
                 steered: false,
                 attachments: Vec::new(),
                 id: 1,
@@ -157,7 +229,6 @@ mod tests {
                 tool_target: None,
                 tool_success: None,
                 tool_presentation_json: None,
-                provider_payload_json: None,
                 bot_id: None,
             },
             content_chars: content.chars().count() as u64,
@@ -189,6 +260,11 @@ mod tests {
     #[test]
     fn only_chats_with_several_bots_are_groups_newest_first() {
         let chat = |id: i64, at: &str, bots: &[&str]| StoredChatSummary {
+            started_by: None,
+            running_since: None,
+            queued: false,
+            unread: 0,
+            order: None,
             id,
             title: format!("Chat {id}"),
             updated_at: at.into(),

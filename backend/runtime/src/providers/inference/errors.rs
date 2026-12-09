@@ -3,10 +3,17 @@ use reqwest::header::HeaderMap;
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
 
-use kanto_contracts::providers::ProviderFailureReason;
+use super::ProviderHttpError;
+use kanto_contracts::providers::{
+    wire::{ChatStreamEvent, FinishReason},
+    ProviderFailureReason,
+};
 
 pub(crate) fn failure_reason(raw: &Value, status: Option<u16>) -> ProviderFailureReason {
-    let error = raw.get("error").unwrap_or(raw);
+    let error = raw
+        .get("error")
+        .filter(|error| error.is_object())
+        .unwrap_or(raw);
     let codes = [error.get("type"), error.get("code")];
     let has = |expected: &[&str]| {
         codes
@@ -68,8 +75,46 @@ pub(crate) fn failure_reason(raw: &Value, status: Option<u16>) -> ProviderFailur
     }
 }
 
-pub(crate) fn retry_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+pub(crate) fn stream_failure(
+    raw: &Value,
+    reason: ProviderFailureReason,
+) -> (ProviderHttpError, [ChatStreamEvent; 2]) {
+    let retryable = matches!(
+        reason,
+        ProviderFailureReason::RateLimit | ProviderFailureReason::Overloaded
+    );
+    let generic = match reason {
+        ProviderFailureReason::QuotaExceeded => "Provider credit limit reached.",
+        ProviderFailureReason::RateLimit => "Provider rate limit exceeded.",
+        ProviderFailureReason::Overloaded => "Provider is temporarily overloaded.",
+        ProviderFailureReason::Authentication => "Provider rejected the credential.",
+        ProviderFailureReason::Other => "Provider stream request failed.",
+    };
+    // Keep only the normal message field here. The transport owns exact
+    // credential redaction BEFORE shortening or publishing this event.
+    let message = raw
+        .pointer("/error/message")
+        .or_else(|| raw.get("message"))
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(generic)
+        .to_owned();
+    let failure = ProviderHttpError {
+        message: generic.into(),
+        retryable,
+        context_too_long: false,
+        reason,
+        status: None,
+        retry_after: retry_after(&HeaderMap::new(), raw, SystemTime::now(), reason),
+        authentication_rejected: false,
+    };
+    let events = [
+        ChatStreamEvent::Error { message, retryable },
+        ChatStreamEvent::Finish {
+            reason: FinishReason::Error,
+        },
+    ];
+    (failure, events)
 }
 
 fn delay(value: &str, milliseconds: bool, now: SystemTime, limit: Duration) -> Option<Duration> {

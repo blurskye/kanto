@@ -10,7 +10,7 @@
 //! Segment identity is the durable event high-water, never message content. The
 //! receipt a materialization appends covers exactly the deltas scanned for it
 //! (the captured delta high-water is rechecked inside the write transaction,
-//! under the same run-row lock event writers take), so a delta appended after
+//! under the SQLite writer reservation), so a delta appended after
 //! the scan is never acknowledged without its text. Repeated and competing
 //! recoveries converge on exactly one row per receipt; a failed write leaves
 //! the caller able to retry. Only durable deltas are materialized; received text
@@ -36,92 +36,107 @@ use kanto_contracts::runs::AgentEvent;
 pub const LEGACY_RECOVERY_LABEL: &str = "Recovered reasoning (may also appear earlier):\n\n";
 
 /// Event rows read per page while reconstructing one unmaterialized segment.
-const REASONING_PAGE: i64 = 64;
+const SEGMENT_PAGE: i64 = 64;
+const LAST_EVENT: &str =
+    "select coalesce((select sequence from agent_run_events where run_id=$1 order by sequence desc limit 1),0)";
 
-const RECEIPT_HIGH_WATER: &str = "select coalesce(max(sequence),0) from agent_run_events where run_id=$1 and json_extract(event_json,'$.type')='thinking_completed'";
-const DELTA_HIGH_WATER: &str = "select coalesce(max(sequence),0) from agent_run_events where run_id=$1 and json_extract(event_json,'$.type')='thinking_delta'";
+#[derive(Clone, Copy)]
+enum Segment {
+    Answer,
+    Reasoning,
+}
 
-/// One unmaterialized segment: the durable protocol it belongs to, the receipt
-/// high-water it started after, the exact delta boundary scanned, and the
-/// received text.
+impl Segment {
+    fn event_types(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Answer => ("assistant_message_completed", "assistant_delta"),
+            Self::Reasoning => ("thinking_completed", "thinking_delta"),
+        }
+    }
+}
+
 struct ScannedSegment {
-    protocol: i64,
+    kind: Segment,
+    last_event: i64,
     receipt_high_water: i64,
     delta_high_water: i64,
     delta_count: usize,
     text: String,
 }
 
-/// The last durable completion receipt and the reasoning deltas received after
-/// it. Deliberately scoped to the segment boundary: a completed turn's deltas
-/// are never re-read during recovery.
-async fn scan_pending_segment(database: &Database, run_id: &str) -> anyhow::Result<ScannedSegment> {
-    let pool = database.pool();
+async fn reasoning_protocol(database: &Database, run_id: &str) -> anyhow::Result<i64> {
     let protocol: i64 = sqlx::query_scalar("select reasoning_protocol from agent_runs where id=$1")
         .bind(run_id)
-        .fetch_optional(pool)
+        .fetch_optional(database.pool())
         .await?
         .ok_or_else(|| anyhow::anyhow!("Agent run was not found while materializing reasoning."))?;
-    // Only the two defined durable protocols may be acknowledged. An unknown
-    // version (a newer writer, or a downgraded binary) fails closed before any
-    // row or receipt: inferring compatibility from `>= 1` would acknowledge
-    // deltas under semantics this build does not know.
     anyhow::ensure!(
         matches!(protocol, 0 | 1),
         "Unsupported durable reasoning protocol {protocol}; refusing to materialize or acknowledge reasoning under unknown semantics."
     );
-    let receipt_high_water: i64 = sqlx::query_scalar(RECEIPT_HIGH_WATER)
+    Ok(protocol)
+}
+
+/// Read the durable tail in pages without holding the SQLite writer.
+async fn scan_pending_segment(
+    database: &Database,
+    run_id: &str,
+    kind: Segment,
+) -> anyhow::Result<ScannedSegment> {
+    let pool = database.pool();
+    let (receipt, delta) = kind.event_types();
+    let last_event: i64 = sqlx::query_scalar(LAST_EVENT)
         .bind(run_id)
         .fetch_one(pool)
         .await?;
+    let receipt_high_water: i64 = sqlx::query_scalar(
+        "select coalesce(max(sequence),0) from agent_run_events where run_id=$1 and sequence<=$2 and json_extract(event_json,'$.type')=$3",
+    )
+    .bind(run_id)
+    .bind(last_event)
+    .bind(receipt)
+    .fetch_one(pool)
+    .await?;
     let mut cursor = receipt_high_water;
-    let mut delta_high_water = 0i64;
-    let mut delta_count = 0usize;
+    let mut delta_high_water = 0;
+    let mut delta_count = 0;
     let mut text = String::new();
     loop {
         let page: Vec<(i64, String)> = sqlx::query_as(
-            "select sequence,event_json from agent_run_events where run_id=$1 and sequence>$2 and json_extract(event_json,'$.type')='thinking_delta' order by sequence limit $3",
+            "select sequence,event_json from agent_run_events where run_id=$1 and sequence>$2 and sequence<=$3 and json_extract(event_json,'$.type')=$4 order by sequence limit $5",
         )
         .bind(run_id)
         .bind(cursor)
-        .bind(REASONING_PAGE)
+        .bind(last_event)
+        .bind(delta)
+        .bind(SEGMENT_PAGE)
         .fetch_all(pool)
         .await?;
-        if page.is_empty() {
-            break;
-        }
-        for (sequence, raw) in &page {
-            cursor = *sequence;
-            delta_high_water = *sequence;
+        let more = page.len() as i64 == SEGMENT_PAGE;
+        for (sequence, raw) in page {
+            cursor = sequence;
+            delta_high_water = sequence;
             delta_count += 1;
-            match serde_json::from_str::<AgentEvent>(raw)? {
-                AgentEvent::ThinkingDelta { text: delta } => text.push_str(&delta),
-                other => anyhow::bail!("Reasoning stream contained an unexpected event: {other:?}"),
+            match (kind, serde_json::from_str::<AgentEvent>(&raw)?) {
+                (Segment::Answer, AgentEvent::AssistantDelta { text: delta })
+                | (Segment::Reasoning, AgentEvent::ThinkingDelta { text: delta }) => {
+                    text.push_str(&delta);
+                }
+                _ => anyhow::bail!("Output stream contained an unexpected event."),
             }
         }
-        if (page.len() as i64) < REASONING_PAGE {
+        if !more {
             break;
         }
     }
     Ok(ScannedSegment {
-        protocol,
+        kind,
+        last_event,
         receipt_high_water,
         delta_high_water,
         delta_count,
         text,
     })
-}
-
-/// Serialize event writers on the run row before reading the next sequence.
-async fn lock_run(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    run_id: &str,
-) -> anyhow::Result<()> {
-    sqlx::query("update agent_runs set attempt=attempt where id=$1")
-        .bind(run_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
 }
 
 /// The conversation the run actually belongs to. Transcript writes are tied to
@@ -137,15 +152,6 @@ async fn run_chat_id(
         .ok_or_else(|| anyhow::anyhow!("Agent run was not found while materializing reasoning."))
 }
 
-async fn append_event_locked(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    run_id: &str,
-    event: &AgentEvent,
-) -> anyhow::Result<i64> {
-    super::events::append_agent_event_in_transaction(tx, run_id, &serde_json::to_string(event)?)
-        .await
-}
-
 /// Append in the same transaction as the completion markers.
 async fn insert_message(
     tx: &mut crate::storage::db::Transaction<'_>,
@@ -157,7 +163,7 @@ async fn insert_message(
 ) -> anyhow::Result<i64> {
     let id = super::super::conversations::save_message_in(
         tx,
-        &kanto_contracts::conversations::sessions::StoredMessage {
+        &crate::conversations::StoredMessage {
             steered: false,
             bot_id: None,
             id: 0,
@@ -175,6 +181,14 @@ async fn insert_message(
     )
     .await?;
     super::super::conversations::attribute_to_run(tx, id, run_id).await?;
+    // History can use the exact saved answer, never a later run's chat tail.
+    if role == "assistant" && !content.trim().is_empty() {
+        sqlx::query("update agent_runs set answer_message_id=$2 where id=$1")
+            .bind(run_id)
+            .bind(id)
+            .execute(&mut **tx.transaction_mut())
+            .await?;
+    }
     Ok(id)
 }
 
@@ -191,17 +205,11 @@ pub async fn persist_thinking_segment(
     text: &str,
 ) -> anyhow::Result<()> {
     let mut owner = database.write_transaction().await?;
-    lock_run(owner.transaction_mut(), run_id).await?;
     let chat_id = run_chat_id(owner.transaction_mut(), run_id).await?;
     if !text.is_empty() {
         insert_message(&mut owner, run_id, chat_id, "thinking", text, None).await?;
     }
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::ThinkingCompleted,
-    )
-    .await?;
+    super::events::append_in(&mut owner, run_id, AgentEvent::ThinkingCompleted).await?;
     owner.commit().await?;
     Ok(())
 }
@@ -220,7 +228,6 @@ pub async fn persist_promoted_answer(
         "A promoted answer carries the received reasoning text."
     );
     let mut owner = database.write_transaction().await?;
-    lock_run(owner.transaction_mut(), run_id).await?;
     let chat_id = run_chat_id(owner.transaction_mut(), run_id).await?;
     insert_message(
         &mut owner,
@@ -231,24 +238,9 @@ pub async fn persist_promoted_answer(
         Some(provider_payload_json),
     )
     .await?;
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::ThinkingPromotedToAnswer,
-    )
-    .await?;
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::ThinkingCompleted,
-    )
-    .await?;
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::AssistantMessageCompleted,
-    )
-    .await?;
+    super::events::append_in(&mut owner, run_id, AgentEvent::ThinkingPromotedToAnswer).await?;
+    super::events::append_in(&mut owner, run_id, AgentEvent::ThinkingCompleted).await?;
+    super::events::append_in(&mut owner, run_id, AgentEvent::AssistantMessageCompleted).await?;
     owner.commit().await?;
     Ok(())
 }
@@ -262,7 +254,6 @@ pub async fn persist_answer_segment(
     provider_payload_json: Option<&str>,
 ) -> anyhow::Result<()> {
     let mut owner = database.write_transaction().await?;
-    lock_run(owner.transaction_mut(), run_id).await?;
     let chat_id = run_chat_id(owner.transaction_mut(), run_id).await?;
     if !text.is_empty() || provider_payload_json.is_some() {
         insert_message(
@@ -275,12 +266,7 @@ pub async fn persist_answer_segment(
         )
         .await?;
     }
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::AssistantMessageCompleted,
-    )
-    .await?;
+    super::events::append_in(&mut owner, run_id, AgentEvent::AssistantMessageCompleted).await?;
     owner.commit().await?;
     Ok(())
 }
@@ -288,80 +274,42 @@ pub async fn persist_answer_segment(
 /// Preserve only durable answer deltas after the last completed answer.
 /// The physical run owner calls this after the producer has stopped.
 pub async fn materialize_pending_answer(database: &Database, run_id: &str) -> anyhow::Result<bool> {
-    let mut owner = database.write_transaction().await?;
-    lock_run(owner.transaction_mut(), run_id).await?;
-    let deltas: Vec<String> = sqlx::query_scalar(
-        "select event_json from agent_run_events where run_id=$1 and sequence>coalesce((select max(sequence) from agent_run_events where run_id=$1 and json_extract(event_json,'$.type')='assistant_message_completed'),0) and json_extract(event_json,'$.type')='assistant_delta' order by sequence",
-    )
-    .bind(run_id)
-    .fetch_all(&mut **owner.transaction_mut())
-    .await?;
-    if deltas.is_empty() {
-        owner.rollback().await?;
-        return Ok(false);
-    }
-    let mut text = String::new();
-    for raw in deltas {
-        if let AgentEvent::AssistantDelta { text: delta } = serde_json::from_str(&raw)? {
-            text.push_str(&delta);
+    loop {
+        let segment = scan_pending_segment(database, run_id, Segment::Answer).await?;
+        if segment.delta_count == 0 {
+            return Ok(false);
+        }
+        if commit_scanned_segment(database, run_id, &segment).await? {
+            return Ok(true);
         }
     }
-    let chat_id = run_chat_id(owner.transaction_mut(), run_id).await?;
-    if !text.is_empty() {
-        insert_message(&mut owner, run_id, chat_id, "assistant", &text, None).await?;
-    }
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::AssistantMessageCompleted,
-    )
-    .await?;
-    owner.commit().await?;
-    Ok(true)
 }
 
-/// Commit one scanned segment, or roll back when the durable boundary moved.
-///
-/// The recheck compares both the receipt high-water and the captured delta
-/// high-water under the run-row write lock, so a delta appended after the scan
-/// either joins this text (by rescan) or is refused, never acknowledged by a
-/// receipt that does not cover it. Returns `false` after rolling back.
+/// Commit one scanned segment under the SQLite writer reservation, or roll
+/// back if the run appended anything after the scan's indexed event boundary.
 async fn commit_scanned_segment(
     database: &Database,
     run_id: &str,
     segment: &ScannedSegment,
 ) -> anyhow::Result<bool> {
     let mut owner = database.write_transaction().await?;
-    lock_run(owner.transaction_mut(), run_id).await?;
-    let receipt_now: i64 = sqlx::query_scalar(RECEIPT_HIGH_WATER)
+    let last_event: i64 = sqlx::query_scalar(LAST_EVENT)
         .bind(run_id)
         .fetch_one(&mut **owner.transaction_mut())
         .await?;
-    let delta_now: i64 = sqlx::query_scalar(DELTA_HIGH_WATER)
-        .bind(run_id)
-        .fetch_one(&mut **owner.transaction_mut())
-        .await?;
-    if receipt_now != segment.receipt_high_water || delta_now != segment.delta_high_water {
-        // A competing materializer closed this segment or new deltas arrived
-        // after the scan; neither may be acknowledged by this receipt.
+    if last_event != segment.last_event {
         owner.rollback().await?;
         return Ok(false);
     }
     let chat_id = run_chat_id(owner.transaction_mut(), run_id).await?;
+    let (role, completed) = match segment.kind {
+        Segment::Answer => ("assistant", AgentEvent::AssistantMessageCompleted),
+        Segment::Reasoning => ("thinking", AgentEvent::ThinkingCompleted),
+    };
     if !segment.text.is_empty() {
-        let text = if segment.protocol == 1 {
-            segment.text.clone()
-        } else {
-            format!("{LEGACY_RECOVERY_LABEL}{}", segment.text)
-        };
-        insert_message(&mut owner, run_id, chat_id, "thinking", &text, None).await?;
+        insert_message(&mut owner, run_id, chat_id, role, &segment.text, None).await?;
     }
-    append_event_locked(
-        owner.transaction_mut(),
-        run_id,
-        &AgentEvent::ThinkingCompleted,
-    )
-    .await?;
+    super::events::append_in(&mut owner, run_id, completed).await?;
     owner.commit().await?;
     Ok(true)
 }
@@ -369,20 +317,20 @@ async fn commit_scanned_segment(
 /// Materialize the segment received after the last completion receipt, if any.
 ///
 /// Safe for repeated and competing recoveries: the write transaction rechecks
-/// the receipt and delta high-water and rolls back when another writer or a new
-/// delta moved the boundary, then re-reads. Returns `false` when nothing was
-/// pending. A failure leaves the durable deltas intact and must never be
-/// reported as successful completion.
+/// the run's event boundary and rolls back if it moved, then re-reads.
+/// Returns `false` when nothing was pending. A failure leaves the durable
+/// deltas intact and must never be reported as successful completion.
 pub async fn materialize_pending_reasoning(
     database: &Database,
     run_id: &str,
 ) -> anyhow::Result<bool> {
+    let protocol = reasoning_protocol(database, run_id).await?;
     loop {
-        let segment = scan_pending_segment(database, run_id).await?;
+        let mut segment = scan_pending_segment(database, run_id, Segment::Reasoning).await?;
         if segment.delta_count == 0 {
             return Ok(false);
         }
-        if segment.receipt_high_water == 0 && segment.protocol == 0 {
+        if segment.receipt_high_water == 0 && protocol == 0 {
             // Explicit legacy diagnostic: the deltas are real and are labeled
             // as recovered, but a pre-atomic row without a receipt may already
             // exist and cannot be associated retroactively.
@@ -392,6 +340,9 @@ pub async fn materialize_pending_reasoning(
                 delta_count = segment.delta_count,
                 "Materializing labeled legacy reasoning; a pre-atomic transcript row may already exist and is not retroactively associated"
             );
+        }
+        if protocol == 0 && !segment.text.is_empty() {
+            segment.text.insert_str(0, LEGACY_RECOVERY_LABEL);
         }
         if commit_scanned_segment(database, run_id, &segment).await? {
             return Ok(true);
@@ -591,7 +542,7 @@ mod tests {
         let fixture = Fixture::sqlite().await;
         seed_run(&fixture, "run", 1).await;
         append_delta(&fixture, "run", "ONE").await;
-        let scanned = scan_pending_segment(&fixture.database, "run")
+        let scanned = scan_pending_segment(&fixture.database, "run", Segment::Reasoning)
             .await
             .unwrap();
         assert_eq!(scanned.delta_count, 1);

@@ -1,4 +1,4 @@
-use super::ProviderAccount;
+use super::{service, ProviderAccount};
 use crate::storage::db::{queries::providers::*, Database};
 
 async fn database() -> Database {
@@ -311,9 +311,8 @@ async fn tool_bindings_pin_the_model_revision_of_a_valid_observation() {
 
 #[tokio::test]
 async fn tool_binding_changes_do_not_invalidate_the_model_catalog() {
-    let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
-    let database = &fixture.database;
-    crate::storage::db::test_support::seed_user(database, "owner").await;
+    let (_root, resources, caller, _) = service::late_authorization_tests::fixture().await;
+    let database = &resources.store.database;
     reserve_account(database, "owner", &fixture_account("acct_1", "openai"), 10)
         .await
         .unwrap();
@@ -335,7 +334,7 @@ async fn tool_binding_changes_do_not_invalidate_the_model_catalog() {
         .await
         .unwrap();
     assert!(
-        crate::providers::accounts::scoped::set_tool_binding(database, "owner", &binding, 11)
+        crate::providers::accounts::scoped::set_tool_binding(&caller, &binding, None, 11)
             .await
             .is_err()
     );
@@ -355,7 +354,7 @@ async fn tool_binding_changes_do_not_invalidate_the_model_catalog() {
         .execute(pool)
         .await
         .unwrap();
-    crate::providers::accounts::scoped::set_tool_binding(database, "owner", &binding, 12)
+    crate::providers::accounts::scoped::set_tool_binding(&caller, &binding, None, 12)
         .await
         .unwrap();
     let after = publication_payload(database, "owner", "acct_1")
@@ -364,7 +363,7 @@ async fn tool_binding_changes_do_not_invalidate_the_model_catalog() {
         .unwrap();
     assert_eq!(after, before);
     // Saving the same binding is also unrelated to model selection.
-    crate::providers::accounts::scoped::set_tool_binding(database, "owner", &binding, 13)
+    crate::providers::accounts::scoped::set_tool_binding(&caller, &binding, None, 13)
         .await
         .unwrap();
     assert_eq!(
@@ -381,7 +380,6 @@ async fn tool_binding_changes_do_not_invalidate_the_model_catalog() {
             .unwrap(),
         binding
     );
-    std::fs::remove_dir_all(&fixture.root).unwrap();
 }
 
 #[tokio::test]
@@ -514,7 +512,7 @@ async fn inference_boundary_rejects_disabled_or_demoted_actor_before_account_rea
         .await
         .unwrap();
     let request = kanto_contracts::providers::wire::ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -575,14 +573,10 @@ async fn inference_boundary_rejects_disabled_or_demoted_actor_before_account_rea
 }
 
 #[tokio::test]
-async fn startup_binds_tools_for_accounts_signed_in_before_and_keeps_set_bindings() {
-    let fixture = crate::storage::db::test_support::Fixture::sqlite().await;
-    let database = &fixture.database;
-    crate::storage::db::test_support::seed_user(database, "owner").await;
+async fn publishing_an_observation_binds_only_unbound_tools() {
+    let (_root, resources, caller, _) = service::late_authorization_tests::fixture().await;
+    let database = &resources.store.database;
     reserve_account(database, "owner", &fixture_account("acct_1", "openai"), 10)
-        .await
-        .unwrap();
-    publish_account_observation(database, "owner", "acct_1", "{\"models\":[]}", 0, true)
         .await
         .unwrap();
     let off = super::ProviderToolBinding {
@@ -592,14 +586,24 @@ async fn startup_binds_tools_for_accounts_signed_in_before_and_keeps_set_binding
         enabled: false,
         authorization_policy: "account_enabled".into(),
     };
-    crate::providers::accounts::scoped::set_tool_binding(database, "owner", &off, 11)
+    crate::providers::accounts::scoped::set_tool_binding(&caller, &off, None, 11)
         .await
         .unwrap();
     assert!(tool_binding(database, "openai__web_search")
         .await
         .unwrap()
         .is_none());
-    crate::providers::accounts::scoped::bind_signed_in_tools(database)
+    let observation = super::observation::Observation {
+        model_revision: 0,
+        models: vec![],
+        usage: kanto_contracts::providers::usage::ProviderUsage {
+            subscription_quota: kanto_contracts::providers::quota::Status::Unavailable,
+            payg: kanto_contracts::providers::payg::Status::Unavailable,
+        },
+        cached_at: 12,
+        account_label: None,
+    };
+    super::scoped::publish_account_observation(database, "owner", "openai", "acct_1", &observation)
         .await
         .unwrap();
     let search = tool_binding(database, "openai__web_search")
@@ -615,5 +619,4 @@ async fn startup_binds_tools_for_accounts_signed_in_before_and_keeps_set_binding
             .unwrap()
             .enabled
     );
-    std::fs::remove_dir_all(&fixture.root).unwrap();
 }

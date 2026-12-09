@@ -1,16 +1,15 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 
 import 'bridge.dart';
 import 'chat/pending_sends.dart';
 import 'chats/chats_screen.dart';
+import 'color_tokens.dart';
+import 'loading_spinner.dart';
 import 'pairing/pairing_screen.dart';
 import 'rust/api.dart' as api;
-import 'settings/phone_preferences.dart';
 import 'settings/notification_delivery.dart';
+import 'settings/phone_preferences.dart';
 import 'theme.dart';
-import 'color_tokens.dart';
 
 class KantoApp extends StatefulWidget {
   const KantoApp({super.key, required this.bridge});
@@ -21,9 +20,12 @@ class KantoApp extends StatefulWidget {
   State<KantoApp> createState() => _KantoAppState();
 }
 
-class _KantoAppState extends State<KantoApp> {
-  Timer? _retry;
-  int _retryMilliseconds = 500;
+class _KantoAppState extends State<KantoApp> with WidgetsBindingObserver {
+  /// Unconfirmed sends live for the app, so a reopened chat still finds them.
+  final PendingSends _pendingSends = PendingSends();
+  List<api.MachineSummary>? _machines;
+  bool _filesReady = false;
+  bool _startupFailed = false;
 
   late final PhonePreferences _preferences = PhonePreferences(widget.bridge);
 
@@ -35,27 +37,46 @@ class _KantoAppState extends State<KantoApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _load();
   }
 
   Future<void> _load() async {
-    if (!mounted) return;
-    try {
-      await widget.bridge.initialize();
-    } catch (_) {
-      if (!mounted) return;
-      _retry = Timer(Duration(milliseconds: _retryMilliseconds), _load);
-      if (_retryMilliseconds < 4000) _retryMilliseconds *= 2;
-      return;
+    List<api.MachineSummary>? machines;
+    for (var delay = 500; mounted && machines == null; delay *= 2) {
+      try {
+        if (!_filesReady) {
+          await widget.bridge.initialize();
+          _filesReady = true;
+        }
+        if (!mounted) return;
+        machines = await widget.bridge.pairedMachines();
+      } catch (_) {
+        if (!mounted) return;
+        if (delay == 4000) {
+          setState(() => _startupFailed = true);
+          return;
+        }
+        await Future<void>.delayed(Duration(milliseconds: delay));
+      }
     }
+    if (!mounted || machines == null) return;
+    await _preferences.load(waitForRetry: true);
     if (!mounted) return;
-    await _preferences.load();
-    if (mounted) await _notifications.start();
+    setState(() => _machines = machines);
+    await _notifications.start();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && _machines != null) {
+      _notifications.refreshPermission();
+    }
   }
 
   @override
   void dispose() {
-    _retry?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _notifications.dispose();
     _preferences.dispose();
     super.dispose();
@@ -79,8 +100,6 @@ class _KantoAppState extends State<KantoApp> {
                 appearance: KantoColors.forAppearance(
                   false,
                   palette: value?.themeLight,
-                  accent: value?.accent,
-                  diff: value?.diffColors,
                 ),
                 compact: value?.compact ?? false,
               ),
@@ -89,23 +108,71 @@ class _KantoAppState extends State<KantoApp> {
                 appearance: KantoColors.forAppearance(
                   true,
                   palette: value?.themeDark,
-                  accent: value?.accent,
-                  diff: value?.diffColors,
                 ),
                 compact: value?.compact ?? false,
               ),
               themeMode: _themeMode(value?.theme),
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: TextScaler.linear((value?.scale ?? 100) / 100),
-                ),
-                child: child ?? const SizedBox.shrink(),
-              ),
-              home: Startup(bridge: widget.bridge),
+              builder: (context, child) {
+                final scale = (value?.scale ?? 100) / 100;
+                final content = child ?? const SizedBox.shrink();
+                final media = MediaQuery.of(context);
+                return MediaQuery(
+                  data: scale == 1
+                      ? media
+                      : media.copyWith(
+                          textScaler: _AppTextScaler(media.textScaler, scale),
+                        ),
+                  child: content,
+                );
+              },
+              home: _home(),
             );
           },
         ),
       ),
+    );
+  }
+
+  Widget _home() {
+    final machines = _machines;
+    if (machines == null) {
+      return Scaffold(
+        body: Center(
+          child: _startupFailed
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 24),
+                      child: Text(
+                        "Couldn't read saved phone data.",
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        if (!_startupFailed) return;
+                        setState(() => _startupFailed = false);
+                        _load();
+                      },
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                )
+              : const LoadingSpinner('Loading', inline: true),
+        ),
+      );
+    }
+    if (machines.isEmpty) {
+      return PairingScreen(
+        bridge: widget.bridge,
+        onPaired: (machine) => setState(() => _machines = [machine]),
+      );
+    }
+    return ChatsScreen(
+      bridge: widget.bridge,
+      pendingSends: _pendingSends,
+      initialMachines: machines,
     );
   }
 }
@@ -116,72 +183,24 @@ ThemeMode _themeMode(api.PhoneTheme? theme) => switch (theme) {
   _ => ThemeMode.system,
 };
 
-/// Opens on the saved runtime, or on pairing when none is saved.
-class Startup extends StatefulWidget {
-  const Startup({super.key, required this.bridge});
+class _AppTextScaler extends TextScaler {
+  const _AppTextScaler(this.platform, this.factor);
 
-  final KantoBridge bridge;
-
-  @override
-  State<Startup> createState() => _StartupState();
-}
-
-class _StartupState extends State<Startup> {
-  /// Unconfirmed sends live for the app, so a reopened chat still finds them.
-  final PendingSends _pendingSends = PendingSends();
-  final Completer<bool> _paired = Completer<bool>();
-  Timer? _retry;
-  int _retryMilliseconds = 500;
-  bool _hasMachine = false;
+  final TextScaler platform;
+  final double factor;
 
   @override
-  void initState() {
-    super.initState();
-    _check();
-  }
-
-  Future<void> _check() async {
-    if (!mounted) return;
-    try {
-      await widget.bridge.initialize();
-      if (!mounted) return;
-      final machines = await widget.bridge.pairedMachines();
-      if (mounted) _paired.complete(machines.isNotEmpty);
-    } catch (_) {
-      if (!mounted) return;
-      _retry = Timer(Duration(milliseconds: _retryMilliseconds), _check);
-      if (_retryMilliseconds < 4000) _retryMilliseconds *= 2;
-    }
-  }
+  double scale(double fontSize) => platform.scale(fontSize) * factor;
 
   @override
-  void dispose() {
-    _retry?.cancel();
-    super.dispose();
-  }
+  double get textScaleFactor => scale(14) / 14;
 
   @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<bool>(
-      future: _paired.future,
-      builder: (context, snapshot) {
-        if (!snapshot.hasData) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-          );
-        }
-        if (_hasMachine || snapshot.data == true) {
-          return ChatsScreen(
-            bridge: widget.bridge,
-            pendingSends: _pendingSends,
-          );
-        }
-        return PairingScreen(
-          bridge: widget.bridge,
-          onPaired: (api.MachineSummary machine) =>
-              setState(() => _hasMachine = true),
-        );
-      },
-    );
-  }
+  bool operator ==(Object other) =>
+      other is _AppTextScaler &&
+      platform == other.platform &&
+      factor == other.factor;
+
+  @override
+  int get hashCode => Object.hash(platform, factor);
 }

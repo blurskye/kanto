@@ -22,22 +22,20 @@ pub async fn load_workflow_definition(reference: Reference) -> Result<WorkflowVi
         .map_err(error)
 }
 
-#[post("/api/workflows/definitions/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/workflows/definitions/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_workflow_definition(
     request: SaveWorkflow,
 ) -> Result<WorkflowView, ServerFnError> {
-    let resources = crate::resources::current().map_err(|_| unavailable())?;
-    kanto_runtime::workflows::save(&resources.store.database, &principal, request)
+    kanto_runtime::workflows::save(&caller, request)
         .await
         .map_err(error)
 }
 
-#[post("/api/workflows/definitions/retire", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/workflows/definitions/retire", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn retire_workflow_definition(
     reference: Reference,
 ) -> Result<WorkflowView, ServerFnError> {
-    let resources = crate::resources::current().map_err(|_| unavailable())?;
-    kanto_runtime::workflows::retire(&resources.store.database, &principal, reference)
+    kanto_runtime::workflows::retire(&caller, reference)
         .await
         .map_err(error)
 }
@@ -60,8 +58,9 @@ fn unavailable() -> ServerFnError {
 fn error(failure: kanto_runtime::workflows::Failure) -> ServerFnError {
     use kanto_runtime::workflows::Failure;
     let code = match &failure {
-        Failure::Invalid(_) => 400,
+        Failure::Invalid(_) | Failure::InvalidTask(_) => 400,
         Failure::Forbidden => 403,
+        Failure::NotFound => 404,
         Failure::Conflict => 409,
         Failure::Unavailable => 503,
     };
@@ -78,23 +77,31 @@ fn error(failure: kanto_runtime::workflows::Failure) -> ServerFnError {
 pub async fn start_workflow(
     input: StartWorkflow,
 ) -> Result<kanto_contracts::tasks::TaskHandle, ServerFnError> {
-    kanto_runtime::tasks::validate(&input.task).map_err(|e| ServerFnError::ServerError {
-        code: 400,
-        message: e.to_string(),
-        details: None,
-    })?;
     let resources = crate::agent_runtime::run_context().await?;
     if caller.principal() != &*principal || !caller.runtime_matches(&resources) {
-        return Err(ServerFnError::new(
-            "This request is for a different machine.",
-        ));
+        return Err(error(kanto_runtime::workflows::Failure::Forbidden));
     }
     let context = resources
         .run_context()
         .with_authenticated_admission(caller.0);
     kanto_runtime::workflows::start(&context, &principal, input)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(
+            |failure| match failure.downcast::<kanto_runtime::workflows::Failure>() {
+                Ok(failure) => error(failure),
+                Err(failure)
+                    if failure.is::<kanto_runtime::tasks::InvalidInput>()
+                        || kanto_runtime::runs::admission::is_refusal(&failure) =>
+                {
+                    ServerFnError::ServerError {
+                        code: 400,
+                        message: failure.to_string(),
+                        details: None,
+                    }
+                }
+                Err(failure) => ServerFnError::new(failure.to_string()),
+            },
+        )
 }
 
 #[post("/api/workflows/runs/inspect", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
@@ -102,25 +109,28 @@ pub async fn inspect_workflow_run(run_id: String) -> Result<WorkflowRunView, Ser
     let resources = crate::resources::current().map_err(|_| unavailable())?;
     kanto_runtime::workflows::inspect(&resources.store.database, &principal, &run_id)
         .await
-        .map_err(|e| ServerFnError::new(e.to_string()))
+        .map_err(
+            |failure| match failure.downcast::<kanto_runtime::workflows::Failure>() {
+                Ok(failure) => error(failure),
+                Err(failure) => ServerFnError::new(failure.to_string()),
+            },
+        )
 }
 
 /// Pause and resume share one persisted flag on the existing run.
-#[post("/api/workflows/runs/pause", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/workflows/runs/pause", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn pause_workflow_run(
     run_id: String,
     paused: bool,
 ) -> Result<WorkflowRunView, ServerFnError> {
-    let resources = crate::resources::current().map_err(|_| unavailable())?;
-    kanto_runtime::workflows::set_paused(&resources.store.database, &principal, &run_id, paused)
+    kanto_runtime::workflows::set_paused(&caller, &run_id, paused)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
 }
 
-#[post("/api/workflows/runs/stop", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/workflows/runs/stop", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn stop_workflow_run(run_id: String) -> Result<WorkflowRunView, ServerFnError> {
-    let resources = crate::agent_runtime::run_context().await?;
-    kanto_runtime::workflows::stop(&resources.run_context(), &principal, &run_id)
+    kanto_runtime::workflows::stop(&caller, &run_id)
         .await
         .map_err(|e| ServerFnError::new(e.to_string()))
 }

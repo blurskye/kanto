@@ -8,7 +8,7 @@ whether to emit a write. Previously it used the old flag, so switching from
 controlled to locally owned text emitted one stale write, while a deliberate
 external reset to an equal VDOM value was deferred until another render.
 
-Kanto's Linux WebView controls suppress asynchronous echoes of native input and
+Kanto's text controls suppress asynchronous echoes of native input and
 mark only deliberate external replacements volatile. Using the current flag is
 necessary both to preserve the first keystrokes and to clear/restore drafts.
 Static volatility (all other existing controls) is unchanged. No JavaScript or

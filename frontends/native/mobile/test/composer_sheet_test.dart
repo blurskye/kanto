@@ -1,17 +1,19 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/action_feedback.dart';
 import 'package:kanto/src/color_tokens.dart';
-import 'package:kanto/src/composer/advanced_model_settings_page.dart';
 import 'package:kanto/src/composer/choice_page.dart';
 import 'package:kanto/src/composer/composer_sheet.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/settings_screen.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
-FakeBridge _bridge([FakeBridge? fake]) {
+FakeBridge _bridge({FakeBridge? fake, bool pinned = true}) {
   final bridge = fake ?? FakeBridge();
   bridge.agentChoices = const [
     api.AgentChoice(
@@ -55,10 +57,18 @@ FakeBridge _bridge([FakeBridge? fake]) {
       ],
     ),
   ];
-  bridge.runtime = const api.ChatRuntime(
+  bridge.runtime = api.ChatRuntime(
     agentId: 'main',
     providerId: 'openai',
     modelId: 'gpt-5',
+    modelSelection: pinned
+        ? const api.PhoneModelSelection_Direct(
+            providerId: 'openai',
+            accountId: 'a1',
+            modelId: 'gpt-5',
+            protocol: api.PhoneModelProtocol.openAiResponses,
+          )
+        : null,
     effort: 'low',
     access: api.AccessChoice.workspaceWrite,
   );
@@ -66,14 +76,14 @@ FakeBridge _bridge([FakeBridge? fake]) {
 }
 
 class _FlakyChoices extends FakeBridge {
-  final firstCatalogRead = Completer<List<api.ProviderModels>>();
+  final firstCatalogRead = Completer<api.ModelMenu>();
   bool waitForCatalog = false;
   int modelReads = 0;
   int runtimeReads = 0;
   int writes = 0;
 
   @override
-  Future<List<api.ProviderModels>> modelMenu(String machineId) async {
+  Future<api.ModelMenu> modelMenu(String machineId) async {
     if (++modelReads == 1 && waitForCatalog) return firstCatalogRead.future;
     return super.modelMenu(machineId);
   }
@@ -181,18 +191,15 @@ void main() {
     expect(row('Use agent default').color, Colors.transparent);
   });
 
-  for (final (error, message) in [
-    (StateError('Machine changed'), 'Machine changed.'),
-    (StateError('Shortcut page changed'), 'Shortcut page changed.'),
-    ('The draft changed. Reopen the chat.', 'The draft changed. Reopen the chat.'),
-  ]) {
+  for (final error in StaleAction.values) {
+    final message = error.message;
     testWidgets('choice shows one stale action toast: $message', (tester) async {
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
             body: ChoicePage<String>(
               title: 'Agent',
-              failureText: "Couldn't change the agent. Try again.",
+              failureText: "Couldn't change the agent.",
               items: const [ChoiceItem(value: 'main', label: 'Main')],
               selected: null,
               onPick: (_) async => throw error,
@@ -205,8 +212,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(message), findsOneWidget);
       expect(find.textContaining('StateError'), findsNothing);
-      expect(find.text("Couldn't change the agent. Try again."), findsNothing);
+      expect(find.text("Couldn't change the agent."), findsNothing);
       await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
       expect(find.text(message), findsNothing);
     });
   }
@@ -217,29 +225,6 @@ void main() {
     expect(find.text('Main'), findsOneWidget);
     expect(find.text('GPT-5'), findsOneWidget);
     expect(find.text('Low'), findsOneWidget);
-  });
-
-  testWidgets('Advanced opens for the inherited catalog model', (tester) async {
-    final bridge = _bridge();
-    expect(bridge.runtime?.modelSelection, isNull);
-    await _openSheet(tester, bridge);
-    final advanced = find.text('Advanced model settings');
-    await tester.ensureVisible(advanced);
-    await tester.tap(advanced);
-    await tester.pumpAndSettle();
-    final page = tester.widget<AdvancedModelSettingsPage>(
-      find.byType(AdvancedModelSettingsPage),
-    );
-    expect(
-      page.model,
-      const api.PhoneModelSelection_Direct(
-        providerId: 'openai',
-        accountId: 'a1',
-        modelId: 'gpt-5',
-        protocol: api.PhoneModelProtocol.openAiResponses,
-      ),
-    );
-    expect(page.chatId, 3);
   });
 
   testWidgets(
@@ -271,6 +256,7 @@ void main() {
           accountId: 'a2',
           accountLabel: 'Other account',
           ready: true,
+          catalogRevision: 9,
           models: bridge.modelChoices.single.models,
         ),
       ];
@@ -297,14 +283,14 @@ void main() {
     tester,
   ) async {
     final bridge = _FlakyChoices()..waitForCatalog = true;
-    _bridge(bridge);
+    _bridge(fake: bridge);
     await _openSheet(tester, bridge);
     bridge.firstCatalogRead.completeError(StateError('Private catalog detail'));
     await tester.pump();
     expect(bridge.modelReads, 1);
     expect(find.text('Main'), findsOneWidget);
     expect(find.textContaining('Private catalog detail'), findsNothing);
-    expect(find.text("Couldn't change the model. Try again."), findsNothing);
+    expect(find.text("Couldn't change the model."), findsNothing);
 
     await tester.pump(const Duration(milliseconds: 500));
     expect(bridge.modelReads, 2);
@@ -316,7 +302,7 @@ void main() {
     tester,
   ) async {
     final bridge = _FlakyChoices();
-    _bridge(bridge);
+    _bridge(fake: bridge);
     await _openSheet(tester, bridge);
     await tester.tap(find.text('Model'));
     await tester.pumpAndSettle();
@@ -327,13 +313,14 @@ void main() {
 
     expect(bridge.writes, 1);
     expect(bridge.runtimeSaves, isEmpty);
-    expect(find.text("Couldn't change the model. Try again."), findsOneWidget);
+    expect(find.text("Couldn't change the model."), findsOneWidget);
     expect(find.textContaining('Private write detail'), findsNothing);
     expect(
       tester.widget<EditableText>(find.byType(EditableText)).controller.text,
       'Mini',
     );
 
+    await dismissBanner(tester);
     await tester.tap(find.widgetWithText(TextButton, 'Mini'));
     await tester.pumpAndSettle();
     expect(bridge.writes, 2);
@@ -341,7 +328,7 @@ void main() {
     expect(bridge.runtimeReads, 2);
     expect(find.text('Access'), findsOneWidget);
     expect(find.text('Mini'), findsOneWidget);
-    expect(find.text("Couldn't change the model. Try again."), findsNothing);
+    expect(find.text("Couldn't change the model."), findsNothing);
     expect(find.textContaining('Private refresh detail'), findsNothing);
 
     await tester.pump(const Duration(milliseconds: 500));
@@ -359,7 +346,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: ComposerSheet(
-            bridge: _bridge(bridge),
+            bridge: _bridge(fake: bridge),
             machineId: 'm1',
             chatId: 3,
             onAttached: attached.add,
@@ -387,10 +374,8 @@ void main() {
     expect(find.text('Files'), findsOneWidget);
   });
 
-  testWidgets('an effort pick saves the effort and keeps the model', (
-    tester,
-  ) async {
-    final bridge = _bridge();
+  testWidgets('an effort pick saves without pinning the chat', (tester) async {
+    final bridge = _bridge(pinned: false);
     await _openSheet(tester, bridge);
     await tester.tap(find.text('Effort'));
     await tester.pumpAndSettle();
@@ -402,6 +387,7 @@ void main() {
       effort: 'high',
       modelChanged: false,
     ));
+    expect(bridge.runtime?.modelSelection, isNull);
   });
 
   testWidgets('access labels save the choice and update the summary', (
@@ -417,9 +403,7 @@ void main() {
     expect(page.items.map((item) => item.value), api.AccessChoice.values);
     for (final option in bridge.accessOptions) {
       expect(find.text(option.title), findsOneWidget);
-      final detail = option.choice == api.AccessChoice.workspaceWrite
-          ? 'Edits and runs commands in the project.'
-          : option.hint;
+      final detail = option.hint;
       expect(find.text(detail), findsOneWidget);
     }
     await tester.tap(find.text('Full access'));
@@ -428,7 +412,7 @@ void main() {
     expect(find.text('Full access'), findsOneWidget);
   });
 
-  testWidgets('the settings landing lists the sections and opens a row', (
+  testWidgets('settings list Shortcuts once a mouse is attached', (
     tester,
   ) async {
     await tester.pumpWidget(
@@ -437,11 +421,25 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Data & maintenance'), findsOneWidget);
-    await tester.tap(find.text('Keyboard shortcuts'));
+    expect(find.text('App'), findsOneWidget);
+    expect(find.text('Shortcuts'), findsNothing);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(380, 830));
+    addTearDown(mouse.removePointer);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Shortcuts'));
     await tester.pumpAndSettle();
     expect(find.text('Search keybindings'), findsOneWidget);
-    expect(find.text('Add keybinding'), findsOneWidget);
-    expect(find.text('All commands'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Expand tool results'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    // The add row closes the last group's card.
+    await tester.scrollUntilVisible(
+      find.text('Add keybinding'),
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
   });
 }

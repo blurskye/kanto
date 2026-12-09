@@ -5,7 +5,6 @@ pub mod explorer;
 mod history;
 pub mod input;
 pub mod language;
-pub mod link;
 pub mod panel;
 pub mod popups;
 pub mod problems;
@@ -24,19 +23,22 @@ use crate::{
     theme::{px, Theme},
 };
 use gpui::{
-    div, prelude::*, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Entity, FocusHandle,
-    FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Render, ScrollWheelEvent, SharedString, Subscription, Window,
+    canvas, div, prelude::*, AnyElement, Bounds, ClickEvent, Context, CursorStyle, Entity,
+    FocusHandle, FontWeight, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, ScrollWheelEvent, SharedString, Subscription, Window,
 };
 use gpui::{hsla, point, BoxShadow, Point};
-use kanto_client::{project_editor::EditorConnection, projects::ProjectConnection};
-use kanto_contracts::projects::editor::{FileSnapshot, FileTarget, SaveOutcome};
+use kanto_client::{
+    connection::ClientError, project_editor::EditorConnection, projects::ProjectConnection,
+};
+use kanto_contracts::projects::editor::{FileRevision, FileSnapshot, FileTarget, SaveOutcome};
 use kanto_frontend_shared::{
     conversations::chips::ChipKind,
     editor::{Buffer, SaveTicket},
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::rc::Rc;
 use tabs::{FileKey, FileTabs};
 use text_area::{CodeArea, Geometry};
@@ -47,14 +49,45 @@ const SIDE_MIN: f32 = 160.;
 const SIDE_MAX: f32 = 480.;
 /// The height of the file tabs.
 const TAB_HEIGHT: f32 = 36.;
-const OPEN_FAILED: &str = "Couldn't open the file. Try again.";
-const SAVE_FAILED: &str = "Couldn't save the file. Try again.";
+const OPEN_FAILED: &str = "Couldn't open the file.";
+const SAVE_FAILED: &str = "Couldn't save the file.";
+const DISK_READ_FAILED: &str = "Couldn't read the file on disk.";
 
 /// One open file: its text once it has loaded.
 enum FileState {
     Loading,
     Ready(Box<Buffer>),
     NotOpened,
+}
+
+#[derive(Default)]
+struct PendingSave {
+    next: Option<SaveTicket>,
+    close: bool,
+}
+
+/// A save that may have reached the disk: the file is checked there before it saves again.
+struct SaveIssue {
+    unconfirmed: Option<FileRevision>,
+    review: DiskReview,
+}
+
+enum DiskReview {
+    Needed,
+    Reading,
+    Inspecting(FileSnapshot),
+}
+
+impl SaveIssue {
+    fn checkpoint_for_adoption(&self) -> Option<&FileSnapshot> {
+        match self {
+            Self {
+                unconfirmed,
+                review: DiskReview::Inspecting(file),
+            } if unconfirmed.as_ref() != Some(&file.revision) => Some(file),
+            _ => None,
+        }
+    }
 }
 
 /// One project's editor. It shows the project's files and the open files in tabs.
@@ -74,8 +107,11 @@ pub struct EditorTab {
     selecting: bool,
     /// The unsaved file whose close the user is asked about, with its open's number.
     close_prompt: Option<(FileKey, u64)>,
+    deferred_closes: VecDeque<u64>,
+    pending_saves: HashMap<u64, PendingSave>,
+    save_issues: HashMap<u64, SaveIssue>,
+    ime_selection: Option<Range<usize>>,
     /// A message for the user, such as a refused edit or a failed save.
-    notice: Option<String>,
     /// Where the code area was painted last.
     geometry: Cell<Option<Geometry>>,
     /// The caret's rectangle at the last paint, for the input method's candidate window.
@@ -85,11 +121,12 @@ pub struct EditorTab {
     /// Names this editor to the runtime: this process and a counter, unique to the editor.
     epoch: String,
     /// Where a definition sent the user, until that file is open: its path, line and column.
-    pending_reveal: Option<(String, u32, u32)>,
+    pending_reveals: HashMap<u64, (u32, u32)>,
     /// Where the pointer was when its hover was asked for, in window coordinates.
     hover_anchor: Option<Point<Pixels>>,
-    /// The hover card's bounds at its last paint, in window coordinates.
-    hover_size: Rc<Cell<Option<Bounds<Pixels>>>>,
+    hover_target: Option<usize>,
+    hover_wait: Option<gpui::Task<()>>,
+    completion_scroll: gpui::ScrollHandle,
     /// The bottom panel: Problems and the Terminal.
     panel: panel::Panel,
     /// The terminal in the panel.
@@ -100,8 +137,13 @@ pub struct EditorTab {
     /// What the status bar knows about the repository.
     git: status::Git,
     history: history::History,
-    tree_open: bool,
+    /// The file tree's state. A narrow pane shows it only when asked for or with no file open,
+    /// and opening a file puts it away; a wide one shows it until it is closed.
+    tree: Tree,
     quick: Option<(Entity<quick_file::QuickFile>, Subscription)>,
+    /// A file opened from the Explorer: the editor takes focus on its next draw, since a narrow
+    /// pane puts the tree (and the row that had focus) away.
+    focus_on_draw: bool,
 }
 
 impl EditorTab {
@@ -142,7 +184,10 @@ impl EditorTab {
         let explorer_events = cx.subscribe(
             &explorer,
             |this, _, event: &explorer::ExplorerEvent, cx| match event {
-                explorer::ExplorerEvent::Open(path) => this.open_path(path.clone(), cx),
+                explorer::ExplorerEvent::Open(path) => {
+                    this.open_path(path.clone(), cx);
+                    this.focus_on_draw = true;
+                }
             },
         );
         let picker = cx.new(|_| {
@@ -162,18 +207,25 @@ impl EditorTab {
             resizing: None,
             selecting: false,
             close_prompt: None,
-            notice: None,
+            deferred_closes: VecDeque::new(),
+            pending_saves: HashMap::new(),
+            save_issues: HashMap::new(),
+            ime_selection: None,
             geometry: Cell::new(None),
             caret: Cell::new(None),
             languages: HashMap::new(),
             epoch: language::new_epoch(),
-            pending_reveal: None,
+            pending_reveals: HashMap::new(),
             hover_anchor: None,
-            hover_size: Rc::new(Cell::new(None)),
+            hover_target: None,
+            hover_wait: None,
+            completion_scroll: gpui::ScrollHandle::new(),
             panel: panel::Panel {
                 open: false,
                 tab: panel::PanelTab::Terminal,
                 height: panel::DEFAULT_HEIGHT,
+                bounds: Default::default(),
+                available_height: Default::default(),
                 drag: None,
             },
             terminal,
@@ -181,9 +233,13 @@ impl EditorTab {
             _explorer_events: explorer_events,
             git: status::Git::new(picker, cx),
             history: history::History::default(),
-            tree_open: true,
+            tree: Tree::default(),
             quick: None,
+            focus_on_draw: false,
         };
+        cx.on_release(Self::close_documents_on_release).detach();
+        cx.observe_global::<language::LanguageSettingsChanged>(Self::language_settings_changed)
+            .detach();
         tab.load_label(cx);
         tab.load_branch(cx);
         tab
@@ -227,13 +283,12 @@ impl EditorTab {
             project: self.project.clone(),
             path,
         };
-        let previous = self.files.active();
-        let index = self.files.open_or_focus(key, || FileState::NotOpened);
-        if previous != Some(index) {
-            self.notice = None;
+        if self.files.active() != self.files.position(&key) {
+            self.leave_file(cx);
         }
+        let index = self.files.open_or_focus(key, || FileState::NotOpened);
+        self.tree.shown_narrow = false;
         self.load_unopened(index, cx);
-        self.apply_pending_reveal(cx);
         self.drive(cx);
         cx.notify();
     }
@@ -278,21 +333,21 @@ impl EditorTab {
         if !matches!(state, FileState::Loading) {
             return;
         }
-        *state = match result {
-            Ok(file) => match Buffer::open(file) {
-                Ok(buffer) => FileState::Ready(Box::new(buffer)),
-                Err(_) => FileState::NotOpened,
-            },
-            Err(_) => FileState::NotOpened,
+        *state = match result.map(Buffer::open) {
+            Ok(Ok(buffer)) => FileState::Ready(Box::new(buffer)),
+            _ => {
+                crate::toast::show(OPEN_FAILED, cx);
+                FileState::NotOpened
+            }
         };
         self.start_language(number, cx);
-        self.apply_pending_reveal(cx);
+        self.apply_pending_reveal(number, cx);
         cx.notify();
     }
 
     fn activate_file(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.files.active() != Some(index) {
-            self.notice = None;
+            self.leave_file(cx);
         }
         self.files.activate(index);
         self.load_unopened(index, cx);
@@ -300,37 +355,94 @@ impl EditorTab {
         cx.notify();
     }
 
+    fn first_unsaved_file(&self) -> Option<usize> {
+        self.files
+            .iter()
+            .enumerate()
+            .position(|(index, (_, state))| {
+                let Some(number) = self.files.number(index) else {
+                    return false;
+                };
+                matches!(state, FileState::Ready(buffer) if buffer.dirty() || buffer.composing())
+                    || self.pending_saves.contains_key(&number)
+                    || self.needs_disk_review(number)
+            })
+    }
+
+    pub(crate) fn has_unsaved_files(&self) -> bool {
+        self.first_unsaved_file().is_some()
+    }
+
+    pub(crate) fn prompt_unsaved_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.first_unsaved_file() {
+            self.activate_file(index, cx);
+            self.close_file(index, window, cx);
+        }
+    }
+
+    fn leave_file(&mut self, cx: &mut Context<Self>) {
+        self.cancel_preedit();
+        self.dismiss_popups(cx);
+    }
+
     /// Close a file's tab. A file with unsaved changes asks first, through the close prompt.
     fn close_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, state)) = self.files.get(index) else {
+        self.focus(window);
+        self.request_file_close(index, cx);
+        cx.notify();
+    }
+
+    fn request_file_close(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (Some(number), Some((key, state))) = (self.files.number(index), self.files.get(index))
+        else {
             return;
         };
-        let key = key.clone();
-        let dirty = matches!(state, FileState::Ready(buffer) if buffer.dirty());
-        if dirty {
-            self.close_prompt = self.files.number(index).map(|number| (key, number));
-            // The prompt answers Escape, which only the editor's key context handles.
-            window.focus(&self.focus);
+        if let Some(save) = self.pending_saves.get_mut(&number) {
+            save.close = true;
+        } else if matches!(state, FileState::Ready(buffer) if buffer.dirty() || buffer.composing())
+            || self.needs_disk_review(number)
+        {
+            if let Some((_, prompted)) = &self.close_prompt {
+                if *prompted != number && !self.deferred_closes.contains(&number) {
+                    self.deferred_closes.push_back(number);
+                }
+            } else {
+                self.close_prompt = Some((key.clone(), number));
+            }
         } else {
             self.remove_open(index, cx);
-            self.notice = None;
         }
-        cx.notify();
+    }
+
+    fn recheck_deferred_closes(&mut self, cx: &mut Context<Self>) {
+        while self.close_prompt.is_none() {
+            let Some(number) = self.deferred_closes.pop_front() else {
+                break;
+            };
+            if let Some(index) = self.files.index_of(number) {
+                self.request_file_close(index, cx);
+            }
+        }
     }
 
     /// Remove an open file from the tabs, and close its document in the runtime.
     fn remove_open(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.files.active() == Some(index) {
+            self.leave_file(cx);
+        }
         if let Some(number) = self.files.number(index) {
+            self.pending_reveals.remove(&number);
+            self.save_issues.remove(&number);
             self.close_language(number, cx);
         }
         self.files.close(index);
+        self.drive(cx);
     }
 
     /// Close the open with `key` and `number`, if it is still in the tabs.
     fn close_open(&mut self, key: &FileKey, number: u64, cx: &mut Context<Self>) {
         if let Some(index) = self.files.position_of(key, number) {
             self.remove_open(index, cx);
-            self.notice = None;
         }
     }
 
@@ -342,6 +454,7 @@ impl EditorTab {
         if let Some(index) = self.files.position_of(&key, number) {
             self.save_file(index, true, cx);
         }
+        self.recheck_deferred_closes(cx);
         cx.notify();
     }
 
@@ -350,12 +463,14 @@ impl EditorTab {
         if let Some((key, number)) = self.close_prompt.take() {
             self.close_open(&key, number, cx);
         }
+        self.recheck_deferred_closes(cx);
         cx.notify();
     }
 
     /// The prompt's Cancel, and Escape: keep the file open.
     fn cancel_close(&mut self, cx: &mut Context<Self>) {
         self.close_prompt = None;
+        self.recheck_deferred_closes(cx);
         cx.notify();
     }
 
@@ -441,42 +556,58 @@ impl EditorTab {
     /// Save the active file through the runtime. The buffer takes the saved text only when the
     /// runtime confirms it.
     fn save_active(&mut self, cx: &mut Context<Self>) {
+        if self.close_prompt.is_some() {
+            return;
+        }
         if let Some(index) = self.files.active() {
             self.save_file(index, false, cx);
         }
     }
 
-    /// Save the file at `index` through the runtime. `then_close` closes its tab once the save is
-    /// confirmed.
+    /// Save the requested snapshot, or keep it for after the current write settles.
     fn save_file(&mut self, index: usize, then_close: bool, cx: &mut Context<Self>) {
-        let Some(number) = self.files.number(index) else {
+        let (Some(number), Some((key, FileState::Ready(buffer)))) =
+            (self.files.number(index), self.files.get(index))
+        else {
             return;
         };
-        let Some((key, FileState::Ready(buffer))) = self.files.get(index) else {
+        if self.needs_disk_review(number) {
+            self.activate_file(index, cx);
             return;
-        };
-        self.notice = None;
+        }
         let key = key.clone();
-        let ticket = match buffer.save_ticket() {
-            Ok(ticket) => ticket,
-            Err(_) => {
-                self.notice = Some(SAVE_FAILED.to_owned());
-                cx.notify();
-                return;
-            }
+        let Ok(ticket) = buffer.save_ticket() else {
+            crate::toast::show(SAVE_FAILED, cx);
+            return;
         };
+        if let Some(save) = self.pending_saves.get_mut(&number) {
+            save.next = Some(ticket);
+            save.close |= then_close;
+        } else {
+            self.send_save(key, number, ticket, then_close, cx);
+        }
+    }
+
+    fn send_save(
+        &mut self,
+        key: FileKey,
+        number: u64,
+        ticket: SaveTicket,
+        close: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_issues.remove(&number);
+        self.pending_saves
+            .insert(number, PendingSave { next: None, close });
         let request = ticket.request.clone();
         let connection = self.session.connection.clone();
-        net::run(
-            cx,
-            async move {
-                connection
-                    .save_file(request)
-                    .await
-                    .map_err(|_| SAVE_FAILED.to_owned())
-            },
-            move |tab, result, cx| tab.save_done(key, number, ticket, result, then_close, cx),
-        );
+        let pending = net::spawn(cx, async move { connection.save_file(request).await });
+        cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            let _ = this.update(cx, |tab, cx| tab.save_done(key, number, ticket, result, cx));
+        })
+        .detach();
+        cx.notify();
     }
 
     fn save_done(
@@ -484,32 +615,230 @@ impl EditorTab {
         key: FileKey,
         number: u64,
         ticket: SaveTicket,
-        result: Result<SaveOutcome, String>,
-        then_close: bool,
+        result: Result<SaveOutcome, ClientError>,
         cx: &mut Context<Self>,
     ) {
-        // An answer for a tab that was closed since the save began has nothing to show.
+        let Some(pending) = self.pending_saves.remove(&number) else {
+            return;
+        };
         let Some(index) = self.files.position_of(&key, number) else {
             return;
         };
         match result {
-            Ok(SaveOutcome::Saved { file }) => {
-                // Edits made while the save was in flight keep the file open.
-                let clean = self.buffer_for(&key, number).is_some_and(|buffer| {
-                    buffer.acknowledge(&ticket, &file);
-                    !buffer.dirty() && !buffer.composing()
-                });
-                if then_close && clean {
-                    self.close_open(&key, number, cx);
+            Ok(SaveOutcome::Saved { file })
+                if self
+                    .buffer_for(&key, number)
+                    .is_some_and(|buffer| buffer.acknowledge(&ticket, &file)) =>
+            {
+                if let Some(mut next) = pending.next {
+                    if next.content_id != ticket.content_id {
+                        next.request.expected_revision = file.revision;
+                        self.send_save(key, number, next, pending.close, cx);
+                        return;
+                    }
+                }
+                if pending.close {
+                    self.request_file_close(index, cx);
                 }
             }
-            Ok(SaveOutcome::Conflict { .. }) | Err(_) => {
-                if self.files.active() == Some(index) {
-                    self.notice = Some(SAVE_FAILED.to_owned());
-                }
+            Err(error) if error.definitely_rejected() => crate::toast::show(SAVE_FAILED, cx),
+            result => {
+                // A read of the old revision cannot rule out a write still in flight.
+                let unconfirmed = (!matches!(result, Ok(SaveOutcome::Conflict { .. })))
+                    .then_some(ticket.request.expected_revision);
+                self.save_issues.insert(
+                    number,
+                    SaveIssue {
+                        unconfirmed,
+                        review: DiskReview::Needed,
+                    },
+                );
             }
         }
         cx.notify();
+    }
+
+    fn needs_disk_review(&self, number: u64) -> bool {
+        self.save_issues.contains_key(&number)
+    }
+
+    fn reviewing_disk(&self) -> bool {
+        matches!(
+            self.active_number()
+                .and_then(|number| self.save_issues.get(&number)),
+            Some(SaveIssue {
+                review: DiskReview::Inspecting(_),
+                ..
+            })
+        )
+    }
+
+    fn read_disk_for_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(number), Some(buffer)) = (self.active_number(), self.active_buffer()) else {
+            return;
+        };
+        let target = buffer.target.clone();
+        let Some(SaveIssue { review, .. }) = self.save_issues.get_mut(&number) else {
+            return;
+        };
+        if !matches!(review, DiskReview::Needed) {
+            return;
+        }
+        *review = DiskReview::Reading;
+        self.focus(window);
+        self.cancel_preedit();
+        let connection = self.session.connection.clone();
+        net::run(
+            cx,
+            async move {
+                connection
+                    .open_file(target)
+                    .await
+                    .map_err(|_| OPEN_FAILED.to_owned())
+            },
+            move |tab, result, cx| {
+                let Some(SaveIssue { review, .. }) = tab.save_issues.get_mut(&number) else {
+                    return;
+                };
+                if !matches!(review, DiskReview::Reading) {
+                    return;
+                }
+                let inspecting = result.is_ok();
+                *review = match result {
+                    Ok(file) => DiskReview::Inspecting(file),
+                    Err(_) => {
+                        crate::toast::show(DISK_READ_FAILED, cx);
+                        DiskReview::Needed
+                    }
+                };
+                if inspecting && tab.active_number() == Some(number) {
+                    tab.cancel_preedit();
+                    tab.end_drag();
+                    tab.dismiss_popups(cx);
+                }
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    fn adopt_disk_checkpoint(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(number) = self.active_number() else {
+            return false;
+        };
+        let Some(issue) = self.save_issues.remove(&number) else {
+            return false;
+        };
+        if issue.checkpoint_for_adoption().is_some_and(|file| {
+            self.apply(
+                |buffer| buffer.adopt_checkpoint(buffer.revision(), file),
+                cx,
+            )
+        }) {
+            true
+        } else {
+            self.save_issues.insert(number, issue);
+            false
+        }
+    }
+
+    fn cancel_disk_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(number) = self.active_number() else {
+            return false;
+        };
+        let Some(SaveIssue { review, .. }) = self.save_issues.get_mut(&number) else {
+            return false;
+        };
+        if !matches!(review, DiskReview::Inspecting(_)) {
+            return false;
+        }
+        *review = DiskReview::Needed;
+        self.focus(window);
+        cx.notify();
+        true
+    }
+
+    fn disk_review(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let issue = self.save_issues.get(&self.active_number()?)?;
+        let SaveIssue {
+            review: DiskReview::Inspecting(file),
+            ..
+        } = issue
+        else {
+            return None;
+        };
+        let can_adopt = issue.checkpoint_for_adoption().is_some();
+        let draft = self.active_buffer()?.source();
+        let pane = |id: &'static str, title: &'static str, text: String| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(title)
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .whitespace_nowrap()
+                        .child(text),
+                )
+        };
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .gap(px(12.))
+                        .child(pane("editor-review-disk", "On disk", file.content.clone()))
+                        .child(pane("editor-review-draft", "Your draft", draft)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            outline_button("editor-review-cancel", "Cancel", theme).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_disk_review(window, cx);
+                                }),
+                            ),
+                        )
+                        .items_center()
+                        .when(can_adopt, |row| {
+                            row.child(
+                                outline_button(
+                                    "editor-review-adopt",
+                                    "Keep draft and allow saving",
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, window, cx| {
+                                        if this.adopt_disk_checkpoint(cx) {
+                                            this.focus(window);
+                                        }
+                                    },
+                                )),
+                            )
+                        })
+                        .when(!can_adopt, |row| {
+                            row.child("The save is still unconfirmed.")
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     fn buffer_for(&mut self, key: &FileKey, number: u64) -> Option<&mut Buffer> {
@@ -551,7 +880,7 @@ impl EditorTab {
         if !self.in_chat {
             return None;
         }
-        if self.panel.open && self.panel.tab == panel::PanelTab::Terminal {
+        if self.panel.visible_height().is_some() && self.panel.tab == panel::PanelTab::Terminal {
             if let Some(chip) = self.terminal.read(cx).selection_for_chat(window) {
                 return Some(chip);
             }
@@ -659,16 +988,22 @@ impl EditorTab {
         self.end_panel_drag();
     }
 
-    fn open_quick(&mut self, cx: &mut Context<Self>) {
+    fn dismiss_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick = None;
+        self.focus(window);
+        cx.notify();
+    }
+
+    fn open_quick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_preedit();
         let session = self.session.clone();
         let project = self.project.clone();
         let quick = cx.new(|cx| quick_file::QuickFile::new(session, project, cx));
-        let subscription = cx.subscribe(&quick, |this, _, event, cx| {
+        let subscription = cx.subscribe_in(&quick, window, |this, _, event, window, cx| {
             if let quick_file::QuickFileEvent::Open(path) = event {
                 this.open_path(path.clone(), cx);
             }
-            this.quick = None;
-            cx.notify();
+            this.dismiss_quick(window, cx);
         });
         self.quick = Some((quick, subscription));
         cx.notify();
@@ -678,7 +1013,13 @@ impl EditorTab {
         let list = div().flex_1().min_h_0().child(if self.history.shown {
             self.history_view(theme, cx)
         } else {
-            self.explorer.clone().into_any_element()
+            crate::panes::region(
+                &self.explorer.read(cx).focus_handle(),
+                crate::panes::Kind::Plain,
+                theme.accent,
+                div().size_full().child(self.explorer.clone()),
+            )
+            .into_any_element()
         });
         let panel = div()
             .flex_none()
@@ -759,8 +1100,8 @@ impl EditorTab {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(theme.hover))
                                     .child(icons::icon(icons::SEARCH, px(14.), theme.secondary))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.open_quick(cx)
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.open_quick(window, cx)
                                     })),
                             )
                             .child(div().flex_1())
@@ -784,16 +1125,18 @@ impl EditorTab {
                     }),
             )
             .child(list)
-            .child(
-                div()
-                    .flex_none()
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .pr(px(8.))
-                    .child(self.terminal_toggle(theme, cx)),
-            );
+            .when(self.panel.controls_fit(), |panel| {
+                panel.child(
+                    div()
+                        .flex_none()
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(8.))
+                        .child(self.terminal_toggle(theme, cx)),
+                )
+            });
         let handle = div()
             .id("editor-resize")
             .flex_none()
@@ -829,11 +1172,14 @@ impl EditorTab {
             .flex_col()
             .child(self.file_tabs(theme, cx))
             .child(div().flex_none().h(px(1.)).w_full().bg(theme.line));
-        let notice = if matches!(self.active_state(), Some(FileState::NotOpened)) {
-            Some(OPEN_FAILED)
-        } else {
-            self.notice.as_deref()
-        };
+        let issue = self
+            .active_number()
+            .and_then(|number| self.save_issues.get(&number));
+        let notice = issue.and_then(|issue| match issue.review {
+            DiskReview::Needed => Some("Check the file on disk before saving."),
+            DiskReview::Reading => Some("Reading the file on disk…"),
+            DiskReview::Inspecting(_) => None,
+        });
         if let Some(notice) = notice {
             column = column.child(
                 div()
@@ -845,15 +1191,47 @@ impl EditorTab {
                     .py(px(4.))
                     .text_size(px(12.))
                     .text_color(theme.danger)
-                    .child(notice.to_owned()),
+                    .child(notice)
+                    .when(
+                        matches!(
+                            issue,
+                            Some(SaveIssue {
+                                review: DiskReview::Needed,
+                                ..
+                            })
+                        ),
+                        |row| {
+                            row.gap(px(8.)).child(
+                                outline_button("editor-compare", "Compare", theme).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.read_disk_for_review(window, cx)
+                                    }),
+                                ),
+                            )
+                        },
+                    ),
             );
         }
-        column = column
-            .child(div().flex_1().min_h_0().child(self.body(theme, window, cx)))
+        let mut workspace = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.measure_panel_space(cx))
+            .child(crate::panes::exact_region(
+                &self.focus,
+                theme.accent,
+                div().flex_1().min_h_0().child(
+                    self.disk_review(theme, cx)
+                        .unwrap_or_else(|| self.body(theme, window, cx)),
+                ),
+            ))
             .child(self.status_bar(theme, cx));
-        if self.panel.open {
-            column = column.child(self.panel_view(theme, cx));
+        if let Some(height) = self.panel.visible_height() {
+            workspace = workspace.child(self.panel_view(height, theme, cx));
         }
+        column = column.child(workspace);
         column = column.when_some(self.quick.as_ref(), |column, (quick, _)| {
             column.child(
                 div()
@@ -867,9 +1245,8 @@ impl EditorTab {
                             .inset_0()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                                    this.quick = None;
-                                    cx.notify();
+                                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                                    this.dismiss_quick(window, cx)
                                 }),
                             ),
                     )
@@ -892,12 +1269,12 @@ impl EditorTab {
         let active = self.files.active();
         let mut strip = div()
             .id("editor-file-tabs")
-            .flex_none()
-            .h(px(TAB_HEIGHT))
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_row()
-            .overflow_x_hidden()
-            .bg(theme.content);
+            .overflow_x_hidden();
         for (index, (key, state)) in self.files.iter().enumerate() {
             let selected = active == Some(index);
             let dirty = matches!(state, FileState::Ready(buffer) if buffer.dirty());
@@ -951,7 +1328,7 @@ impl EditorTab {
                 ))
                 .child(div().min_w_0().single_line().child(name))
                 .when(dirty, |tab| {
-                    tab.child(div().size(px(7.)).rounded_full().bg(gpui::rgb(0xe7bb72)))
+                    tab.child(div().size(px(7.)).rounded_full().bg(theme.accent))
                 })
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.activate_file(index, cx)),
@@ -978,25 +1355,31 @@ impl EditorTab {
                     .child(slot),
             );
         }
-        strip.child(div().flex_1()).child(
-            div()
-                .id("editor-toggle-tree")
-                .size(px(28.))
-                .my_auto()
-                .rounded(px(6.))
-                .when(self.tree_open, |button| button.bg(theme.selected))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(theme.hover))
-                .child(icons::icon(icons::PANEL, px(14.), theme.secondary))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.tree_open = !this.tree_open;
-                    cx.notify();
-                })),
-        )
+        div()
+            .flex_none()
+            .h(px(TAB_HEIGHT))
+            .flex()
+            .items_center()
+            .bg(theme.content)
+            .child(strip)
+            .when(!self.panel.controls_fit(), |bar| {
+                bar.child(div().flex_none().child(self.terminal_toggle(theme, cx)))
+            })
+            .child(
+                div()
+                    .id("editor-toggle-tree")
+                    .size(px(28.))
+                    .rounded(px(6.))
+                    .when(self.tree_shown(), |button| button.bg(theme.selected))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.hover))
+                    .child(icons::icon(icons::PANEL, px(14.), theme.secondary))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx))),
+            )
     }
 
     /// The area under the tabs: the code, or the empty editor.
@@ -1009,9 +1392,15 @@ impl EditorTab {
                 };
                 let area =
                     div()
+                        .id("editor-code-area")
                         .size_full()
                         .relative()
                         .cursor(CursorStyle::IBeam)
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            if !*hovered {
+                                this.clear_hover(cx);
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1038,7 +1427,10 @@ impl EditorTab {
                     })
                     .into_any_element()
             }
-            Some(FileState::Loading | FileState::NotOpened) => div().into_any_element(),
+            Some(FileState::Loading) => crate::motion::loading("Opening file", theme)
+                .size_full()
+                .into_any_element(),
+            Some(FileState::NotOpened) => div().into_any_element(),
             None => div()
                 .size_full()
                 .flex()
@@ -1049,16 +1441,125 @@ impl EditorTab {
                 .p(px(24.))
                 .child(div().text_size(px(14.)).child("No file open"))
                 .child(
-                    outline_button(("editor-empty-search", 0usize), "Go to file…", theme)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_quick(cx))),
+                    outline_button(("editor-empty-search", 0usize), "Go to file…", theme).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.open_quick(window, cx)),
+                    ),
                 )
                 .into_any_element(),
         }
     }
 }
 
+/// A pane at most this wide shows the file tree only on request.
+const NARROW_PANE: f32 = 600.;
+
+#[derive(Default)]
+struct Tree {
+    /// The pane's width at the last paint.
+    width: Rc<Cell<Pixels>>,
+    /// Asked for in a narrow pane.
+    shown_narrow: bool,
+    /// Closed in a wide pane.
+    hidden_wide: bool,
+}
+
+impl EditorTab {
+    fn narrow_pane(&self) -> bool {
+        let width = self.tree.width.get();
+        width > px(0.) && width <= px(NARROW_PANE)
+    }
+
+    pub(super) fn tree_shown(&self) -> bool {
+        if self.narrow_pane() {
+            self.tree.shown_narrow || self.files.active().is_none()
+        } else {
+            !self.tree.hidden_wide
+        }
+    }
+
+    /// The leader's Editor keys (mock leaderGroups), under the rules of the Files button, Go to
+    /// file, the file tabs and the Terminal button.
+    pub(crate) fn leader_command(
+        &mut self,
+        command: crate::navigation::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::navigation::Command;
+        let blocked = self.quick.is_some() || self.close_prompt.is_some();
+        match command {
+            Command::Files => {
+                // A narrow pane with no file open always shows the tree.
+                if self.narrow_pane() && self.files.active().is_none() {
+                    return;
+                }
+                self.toggle_tree(cx);
+                if self.tree_shown() {
+                    self.explorer.read(cx).focus(window);
+                } else {
+                    self.focus(window);
+                }
+            }
+            Command::GoToFile if !blocked => self.open_quick(window, cx),
+            Command::PreviousFile | Command::NextFile if !blocked => {
+                let count = self.files.iter().count();
+                let Some(at) = self.files.active().filter(|_| count > 1) else {
+                    return;
+                };
+                let next = if command == Command::PreviousFile {
+                    (at + count - 1) % count
+                } else {
+                    (at + 1) % count
+                };
+                self.activate_file(next, cx);
+                self.focus(window);
+            }
+            Command::CloseFile if !blocked => {
+                if let Some(index) = self.files.active() {
+                    self.close_file(index, window, cx);
+                }
+            }
+            Command::TerminalBelow => self.toggle_terminal_below(window, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        if self.narrow_pane() {
+            self.tree.shown_narrow = !self.tree.shown_narrow;
+        } else {
+            self.tree.hidden_wide = !self.tree.hidden_wide;
+        }
+        cx.notify();
+    }
+
+    /// Note the pane's width; crossing the narrow line draws again with or without the tree.
+    fn measure_width(&self, cx: &Context<Self>) -> impl IntoElement {
+        let width = self.tree.width.clone();
+        let editor = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, _| {
+                let narrow = |width: Pixels| width > px(0.) && width <= px(NARROW_PANE);
+                let previous = width.replace(bounds.size.width);
+                if narrow(previous) != narrow(bounds.size.width) {
+                    window.on_next_frame(move |_, cx| {
+                        let _ = editor.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    }
+}
+
 impl Render for EditorTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drive_rendered_diagnostics(cx);
+        if std::mem::take(&mut self.focus_on_draw) {
+            self.focus(window);
+        }
         let theme = Theme::for_appearance(window.appearance());
         let active = self.active_file_path();
         self.explorer
@@ -1084,13 +1585,15 @@ impl Render for EditorTab {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_pointer(cx)),
             );
         let workspace = div()
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_row()
             .child(self.file_column(theme, window, cx))
-            .when(self.tree_open, |row| row.child(self.explorer(theme, cx)));
-        input::bind_actions(root, cx).child(workspace)
+            .when(self.tree_shown(), |row| row.child(self.explorer(theme, cx)))
+            .child(self.measure_width(cx));
+        input::bind_actions(root, self.reviewing_disk(), cx).child(workspace)
     }
 }
 
@@ -1132,7 +1635,6 @@ fn file_name(path: &str) -> &str {
 mod tests {
     use super::*;
     use kanto_client::http::HttpConnection;
-    use kanto_contracts::projects::editor::FileRevision;
 
     pub(super) fn with_editor_file(
         cx: &mut gpui::TestAppContext,
@@ -1140,10 +1642,14 @@ mod tests {
     ) {
         static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
             std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
-        cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
+        cx.update(|cx| {
+            cx.set_global(net::Runtime(RUNTIME.handle().clone()));
+            crate::toast::install(cx);
+        });
         cx.new(|cx| {
             let mut tab = EditorTab::new(
                 Session {
+                    machine: None,
                     runtime_id: "test".into(),
                     connection: HttpConnection::new("http://localhost:9", "test-token")
                         .unwrap()
@@ -1209,26 +1715,96 @@ mod tests {
             );
             assert_eq!(tab.active_buffer().unwrap().source(), "draft");
             assert!(tab.active_buffer().unwrap().dirty());
-            assert!(tab.notice.is_none());
+            assert!(crate::toast::shown(cx).is_none());
         });
     }
 
     #[gpui::test]
-    fn a_failed_save_keeps_the_buffer_and_shows_the_action_line(cx: &mut gpui::TestAppContext) {
+    fn deferred_close_checks_dirty_state_after_save_ack(cx: &mut gpui::TestAppContext) {
+        with_editor_file(cx, |tab, cx| {
+            let key = tab.files.get(0).unwrap().0.clone();
+            let number = tab.files.number(0).unwrap();
+            let buffer = tab.active_buffer_mut().unwrap();
+            let ticket = buffer.save_ticket().unwrap();
+            buffer.undo(buffer.revision()).unwrap();
+            assert!(!buffer.dirty());
+
+            tab.pending_saves.insert(number, PendingSave::default());
+            tab.request_file_close(0, cx);
+            assert_eq!(tab.files.active(), Some(0));
+            assert!(tab.close_prompt.is_none());
+            let file = FileSnapshot {
+                target: ticket.request.target.clone(),
+                revision: FileRevision("1".repeat(64)),
+                content: ticket.request.content.clone(),
+            };
+            tab.save_done(
+                key.clone(),
+                number,
+                ticket,
+                Ok(SaveOutcome::Saved { file }),
+                cx,
+            );
+            assert!(tab.active_buffer().unwrap().dirty());
+            assert_eq!(tab.close_prompt, Some((key, number)));
+        });
+    }
+
+    #[gpui::test]
+    fn comparing_the_old_checkpoint_does_not_clear_an_unconfirmed_save(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        with_editor_file(cx, |tab, cx| {
+            let key = tab.files.get(0).unwrap().0.clone();
+            let number = tab.files.number(0).unwrap();
+            let buffer = tab.active_buffer_mut().unwrap();
+            let ticket = buffer.save_ticket().unwrap();
+            buffer.undo(buffer.revision()).unwrap();
+
+            let file = FileSnapshot {
+                target: ticket.request.target.clone(),
+                revision: ticket.request.expected_revision.clone(),
+                content: buffer.source(),
+            };
+            tab.pending_saves.insert(number, PendingSave::default());
+            tab.save_done(key.clone(), number, ticket, Err(ClientError::Offline), cx);
+            assert!(!tab.active_buffer().unwrap().dirty());
+            tab.request_file_close(0, cx);
+            assert_eq!(tab.close_prompt, Some((key.clone(), number)));
+            tab.cancel_close(cx);
+
+            let Some(SaveIssue { review, .. }) = tab.save_issues.get_mut(&number) else {
+                panic!("unconfirmed save should require a disk review");
+            };
+            *review = DiskReview::Inspecting(file);
+            assert!(!tab.adopt_disk_checkpoint(cx));
+            tab.request_file_close(0, cx);
+            assert_eq!(tab.close_prompt, Some((key, number)));
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_save_keeps_the_buffer_and_says_so_in_the_toast(cx: &mut gpui::TestAppContext) {
         with_editor_file(cx, |tab, cx| {
             let (key, _) = tab.files.get(0).unwrap();
             let ticket = tab.active_buffer().unwrap().save_ticket().unwrap();
-            tab.save_done(
-                key.clone(),
-                tab.files.number(0).unwrap(),
-                ticket,
-                Err(String::new()),
-                true,
-                cx,
+            let key = key.clone();
+            let number = tab.files.number(0).unwrap();
+            tab.pending_saves.insert(
+                number,
+                PendingSave {
+                    next: None,
+                    close: true,
+                },
             );
+            tab.save_done(key, number, ticket, Err(ClientError::Forbidden), cx);
             assert_eq!(tab.active_buffer().unwrap().source(), "draft");
             assert!(tab.active_buffer().unwrap().dirty());
-            assert_eq!(tab.notice.as_deref(), Some(SAVE_FAILED));
+            assert!(!tab.save_issues.contains_key(&number));
+            assert_eq!(
+                crate::toast::shown(cx).as_deref(),
+                Some("Couldn't save the file.")
+            );
         });
     }
 }

@@ -28,10 +28,6 @@ impl<'a> Row<'a> {
         }
     }
 
-    fn is_step(self) -> bool {
-        matches!(self, Self::Thinking { .. } | Self::Tool { .. })
-    }
-
     /// Keep active work, evidence of a problem and cards with their own actions.
     pub fn pinned(self) -> bool {
         match self {
@@ -56,8 +52,10 @@ pub struct Fold {
     /// Everything from the first step to the last, in order.
     pub members: Range<usize>,
     pub steps: usize,
+    /// Tool calls, subagents included; thinking is not counted.
+    pub tools: usize,
     pub live: bool,
-    pub worked_ms: Option<u64>,
+    pub tool_ms: Option<u64>,
 }
 
 /// A user message or a stopped-run notice starts a new stretch of work.
@@ -71,62 +69,95 @@ pub fn activity_folds(rows: &[Row<'_>], running: bool) -> Vec<Fold> {
             None => end,
         };
         let live = running && end == rows.len();
-        let turn = &rows[start..end];
-        if let Some(first) = turn.iter().position(|row| row.is_step()) {
-            let last = turn.iter().rposition(|row| row.is_step()).unwrap();
-            let members = start + first..start + last + 1;
-            // Some layouts keep the script and its calls as separate rows.
-            let parents: HashSet<_> = turn
-                .iter()
-                .flat_map(|row| row.calls())
-                .filter_map(|tool| tool.id.rsplit_once(":js:").map(|(parent, _)| parent))
-                .collect();
-            let counted = turn.iter().copied().filter(|row| !matches!(
-                row, Row::Tool { call, children: [] } if tool_views::is_exec(call) && parents.contains(call.id.as_str())
-            ));
-            let tools = counted.clone().map(|row| row.calls().len()).sum::<usize>();
-            if live || tools > 0 {
-                let thoughts = turn
-                    .iter()
-                    .filter(|row| matches!(row, Row::Thinking { has_text: true }))
-                    .count();
-                folds.push(Fold {
-                    members,
-                    steps: tools + thoughts,
-                    live,
-                    worked_ms: worked_milliseconds(counted),
-                });
-            }
-        } else if live {
-            folds.push(Fold {
-                members: end..end,
-                steps: 0,
-                live,
-                worked_ms: None,
-            });
+        if let Some(mut fold) = turn_fold(rows[start..end].iter().copied().map(step), live) {
+            fold.members = start + fold.members.start..start + fold.members.end;
+            folds.push(fold);
         }
         start = next;
     }
     folds
 }
 
-/// Stored transcripts record tool durations, but not the turn's start and end.
-fn worked_milliseconds<'a>(turn: impl Iterator<Item = Row<'a>>) -> Option<u64> {
+#[derive(Clone, Copy)]
+pub enum Step<'a> {
+    Other,
+    Thinking(bool),
+    Tool {
+        id: &'a str,
+        script: bool,
+        calls: usize,
+        tool_ms: Option<u64>,
+    },
+}
+
+fn step(row: Row<'_>) -> Step<'_> {
     fn recorded(tool: &ToolCall) -> Option<u64> {
         tool_views::duration_ms(tool, tool_views::presentation(tool).as_ref())
     }
-    let total = turn
-        .filter_map(|row| match row {
-            Row::Tool { call, children } => recorded(call).or_else(|| {
+    match row {
+        Row::Thinking { has_text } => Step::Thinking(has_text),
+        Row::Tool { call, children } => Step::Tool {
+            id: &call.id,
+            script: children.is_empty() && tool_views::is_exec(call),
+            calls: row.calls().len(),
+            tool_ms: recorded(call).or_else(|| {
                 children
                     .iter()
                     .filter_map(recorded)
                     .reduce(u64::saturating_add)
             }),
-            _ => None,
-        })
-        .reduce(u64::saturating_add);
-    total.filter(|ms| *ms > 0)
+        },
+        _ => Step::Other,
+    }
+}
+
+/// Fold the activity within one turn. Surfaces supply their own turn boundaries.
+pub fn turn_fold<'a>(rows: impl Iterator<Item = Step<'a>>, live: bool) -> Option<Fold> {
+    let mut parents = HashSet::new();
+    let mut scripts = Vec::new();
+    let mut members = None::<Range<usize>>;
+    let mut tools = 0;
+    let mut thoughts = 0;
+    let mut tool_ms = 0u64;
+    let mut end = 0;
+    for (index, row) in rows.enumerate() {
+        end = index + 1;
+        match row {
+            Step::Other => continue,
+            Step::Thinking(has_text) => thoughts += has_text as usize,
+            Step::Tool {
+                id,
+                script,
+                calls,
+                tool_ms: recorded,
+            } => {
+                if let Some((parent, _)) = id.rsplit_once(":js:") {
+                    parents.insert(parent);
+                }
+                let recorded = recorded.unwrap_or(0);
+                if script {
+                    scripts.push((id, calls, recorded));
+                } else {
+                    tools += calls;
+                    tool_ms = tool_ms.saturating_add(recorded);
+                }
+            }
+        }
+        members.get_or_insert(index..end).end = end;
+    }
+    for (id, calls, recorded) in scripts {
+        if !parents.contains(id) {
+            tools += calls;
+            tool_ms = tool_ms.saturating_add(recorded);
+        }
+    }
+    (live || tools > 0).then(|| Fold {
+        members: members.unwrap_or(end..end),
+        steps: tools + thoughts,
+        tools,
+        live,
+        tool_ms: (tool_ms > 0).then_some(tool_ms),
+    })
 }
 
 pub fn duration(milliseconds: u64) -> String {
@@ -142,9 +173,54 @@ pub fn duration(milliseconds: u64) -> String {
 
 pub fn fold_summary(fold: &Fold) -> String {
     let word = if fold.steps == 1 { "step" } else { "steps" };
-    match fold.worked_ms {
+    match fold.tool_ms {
         Some(ms) => format!("Worked for {} · {} {word}", duration(ms), fold.steps),
         None => format!("Worked · {} {word}", fold.steps),
+    }
+}
+
+/// Work this quick (one tool or less, no subagent, under ten seconds) folds
+/// away once the reply lands.
+const QUICK_MS: u64 = 10_000;
+
+/// A bot chat's one quiet line for what it did on the way to its reply.
+#[derive(Debug, PartialEq, Eq)]
+pub struct WorkSummary {
+    /// "Used 3 tools", "Ran 1 subagent and 2 tools", "Ran 2 subagents".
+    pub label: String,
+    /// "24s"; only past ten seconds.
+    pub time: Option<String>,
+    /// Says nothing worth a line once done.
+    pub quick: bool,
+}
+
+pub fn work_summary(rows: &[Row<'_>], fold: &Fold) -> WorkSummary {
+    fn plural(count: usize, word: &str) -> String {
+        format!("{count} {word}{}", if count == 1 { "" } else { "s" })
+    }
+    let agents = rows
+        .get(fold.members.clone())
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|row| row.calls())
+        .filter(|tool| tool.name == "subagent_start")
+        .count();
+    let calls = fold.tools.saturating_sub(agents);
+    let label = match (agents, calls) {
+        (0, 0) => "Thought it over".to_owned(),
+        (0, calls) => format!("Used {}", plural(calls, "tool")),
+        (agents, 0) => format!("Ran {}", plural(agents, "subagent")),
+        (agents, calls) => format!(
+            "Ran {} and {}",
+            plural(agents, "subagent"),
+            plural(calls, "tool")
+        ),
+    };
+    let ms = fold.tool_ms.unwrap_or(0);
+    WorkSummary {
+        label,
+        time: (ms >= QUICK_MS).then(|| duration(ms)),
+        quick: agents == 0 && calls <= 1 && ms < QUICK_MS,
     }
 }
 
@@ -219,13 +295,49 @@ mod tests {
         assert_eq!(
             fold_summary(&Fold {
                 steps: 1,
-                worked_ms: None,
+                tools: 1,
+                tool_ms: None,
                 members: 0..1,
                 live: false
             }),
             "Worked · 1 step"
         );
         assert!(folds[1].live && folds[1].members.is_empty());
+    }
+
+    #[test]
+    fn a_bot_work_line_counts_tools_and_subagents_and_folds_quick_work() {
+        let read = tool("file_read", ToolStatus::Succeeded, Some(2_000));
+        let write = tool("file_write", ToolStatus::Succeeded, Some(12_000));
+        let spawn = tool("subagent_start", ToolStatus::Succeeded, None);
+        let row = |call| Row::Tool {
+            call,
+            children: &[],
+        };
+        let quick = [Row::User, row(&read), Row::Answer];
+        let summary = work_summary(&quick, &activity_folds(&quick, false)[0]);
+        assert_eq!(
+            summary,
+            WorkSummary {
+                label: "Used 1 tool".into(),
+                time: None,
+                quick: true
+            }
+        );
+        let long = [Row::User, row(&read), row(&write), Row::Answer];
+        let summary = work_summary(&long, &activity_folds(&long, false)[0]);
+        assert_eq!(summary.label, "Used 2 tools");
+        assert_eq!(summary.time.as_deref(), Some("14s"));
+        assert!(!summary.quick);
+        let agents = [Row::User, row(&spawn), row(&read), Row::Answer];
+        let summary = work_summary(&agents, &activity_folds(&agents, false)[0]);
+        assert_eq!(summary.label, "Ran 1 subagent and 1 tool");
+        assert!(!summary.quick);
+        let only = [Row::User, row(&spawn), row(&spawn), Row::Answer];
+        assert_eq!(
+            work_summary(&only, &activity_folds(&only, false)[0]).label,
+            "Ran 2 subagents"
+        );
     }
 
     #[test]
@@ -286,7 +398,6 @@ mod tests {
             presentation_json: None,
             arguments_json: String::new(),
             details: String::new(),
-            success: status == ToolStatus::Succeeded,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Protected-supervisor acceptance probes for installed hooks. They run real hook processes
 //! under a non-root user-systemd supervisor, so they are ignored by default and run explicitly.
 use super::*;
+use crate::accepted_fixture;
 use crate::{
     hooks::{self, native},
     identity::caller::AuthenticatedCaller,
@@ -11,8 +12,8 @@ use crate::{
 };
 use kanto_contracts::{hooks::*, providers::wire::ToolCall, runs::AgentChatIntent};
 use serde_json::json;
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
+const NORMAL_TIMEOUT: u16 = 30;
+
 struct Accepted {
     fixture: Fixture,
     resources: RuntimeResources,
@@ -86,36 +87,39 @@ impl Accepted {
         &mut self,
         kind: HookEventKind,
         action: HookAction,
+        timeout_seconds: u16,
         installation: &HookInstallation,
     ) -> native::NativeHooks {
         assert!(
             self.request.is_none(),
             "Hooks must be saved before acceptance."
         );
-        let owner = Principal::verified("owner".into(), "admin".into());
         let mut draft = hooks::tests::draft(kind);
         draft.action = action;
-        draft.timeout_seconds = 3;
+        // A hook for the fixture's project, so its command runs there on this computer.
+        draft.scope = HookScope::Project {
+            directory_id: self.project.clone(),
+        };
+        draft.timeout_seconds = timeout_seconds;
         draft.filter.tool_kinds = if kind == HookEventKind::BeforeTool {
             vec!["file_patch".into()]
         } else {
             vec![]
         };
         hooks::save(
-            &self.fixture.database,
-            &owner,
+            &self.caller,
             HookSaveRequest {
                 id: "actual-check".into(),
                 expected_revision: 0,
                 mutation_id: "save".into(),
                 draft,
             },
+            &Default::default(),
         )
         .await
         .unwrap();
         hooks::enable(
-            &self.fixture.database,
-            &owner,
+            &self.caller,
             HookEnableRequest {
                 id: "actual-check".into(),
                 expected_revision: 1,
@@ -175,7 +179,6 @@ impl Accepted {
                 .unwrap()
                 .into(),
             arguments: vec!["-c".into(), script.into()],
-            directory_id: self.project.clone(),
             cwd: ".".into(),
             secrets: vec![],
         }
@@ -257,6 +260,7 @@ async fn real_command_check_denial_blocks_native_file_effect_and_withholds_all_p
                     ),
                 },
             },
+            NORMAL_TIMEOUT,
             &installation,
         )
         .await;
@@ -309,16 +313,23 @@ async fn cancellation_of_real_running_quality_check_is_distinct_and_does_not_rel
 ) {
     let mut accepted = Accepted::new().await;
     let installation = command_installation(accepted.resources.clone());
+    let cleanup = command::Probe::new(command::Stage::Cleanup);
+    accepted
+        .resources
+        .handles
+        .lifecycle
+        .install_command_probe(cleanup.clone());
     let hooks = accepted
         .hook(
             HookEventKind::BeforeSuccess,
             HookAction::Check {
                 check: HookCheck::Command {
                     command: accepted.python(
-                        "import sys,time; sys.stdin.buffer.read(); open('started','w').write('owned fixture marker'); time.sleep(30)",
+                        "import os,pathlib,sys,time; sys.stdin.buffer.read(); p=pathlib.Path('starting'); p.write_text(str(os.getpid())); p.rename('started'); time.sleep(60)",
                     ),
                 },
             },
+            NORMAL_TIMEOUT,
             &installation,
         )
         .await;
@@ -327,8 +338,9 @@ async fn cancellation_of_real_running_quality_check_is_distinct_and_does_not_rel
             .gate(hooks.lifecycle_event(HookEventKind::BeforeSuccess, None))
             .await
     });
-    let until = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !accepted.fixture.root.join("project/started").exists() {
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
+    let marker = accepted.fixture.root.join("project/started");
+    while !marker.exists() {
         if job.is_finished() {
             match job.await.unwrap() {
                 Ok(_) => panic!("Real quality check passed without starting its process."),
@@ -341,9 +353,30 @@ async fn cancellation_of_real_running_quality_check_is_distinct_and_does_not_rel
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let pid: u32 = std::fs::read_to_string(marker).unwrap().parse().unwrap();
+    let process = std::path::PathBuf::from(format!("/proc/{pid}"));
+    assert!(process.exists(), "Fixture child did not stay running.");
+    let directory = &accepted.directory;
+    assert!(directory.mutation_lease().is_err());
+
     crate::runs::cancellation::request_cancellation(&accepted.fixture.database, "hook-run")
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), cleanup.reached())
+        .await
+        .expect("Cancelled command did not begin cleanup.");
+    let child_alive = process.exists();
+    let lease_unavailable = directory.mutation_lease().is_err();
+    cleanup.release();
+    assert!(
+        child_alive,
+        "Cleanup probe did not observe the running child."
+    );
+    assert!(
+        lease_unavailable,
+        "Process lease released before child cleanup."
+    );
+
     assert!(tokio::time::timeout(Duration::from_secs(10), job)
         .await
         .unwrap()
@@ -354,11 +387,11 @@ async fn cancellation_of_real_running_quality_check_is_distinct_and_does_not_rel
         HookInvocationState::Cancelled
     );
     assert_eq!(accepted.resources.handles.lifecycle.outstanding(), 0);
-    let directory = Projects::new(accepted.fixture.database.clone())
-        .open_frozen("owner", &accepted.project)
-        .await
-        .unwrap();
     let _lease = directory.mutation_lease().unwrap();
+    assert!(
+        !process.exists(),
+        "Process lease released before child exit."
+    );
     assert_eq!(directory.read("file").unwrap(), "original 日本\r\n");
 }
 /// Replaces only the captured text, so a passing hook proves the real process read stdin.
@@ -374,6 +407,7 @@ async fn native_file_edit_publishes_real_formatter_output_for_closed_disk_file()
             HookAction::ManagedFormatter {
                 command: accepted.python(FORMATTER),
             },
+            NORMAL_TIMEOUT,
             &installation,
         )
         .await;
@@ -402,12 +436,13 @@ print(json.dumps({'schema_version':1,'formatted_content':content.replace('unform
             HookAction::ManagedFormatter {
                 command: accepted.python(script),
             },
+            NORMAL_TIMEOUT,
             &installation,
         )
         .await;
     let external_edit = async {
         let project = accepted.fixture.root.join("project");
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             while !project.join("formatter-started").exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -433,9 +468,25 @@ print(json.dumps({'schema_version':1,'formatted_content':content.replace('unform
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires protected non-root user-systemd: actual managed formatter process"]
 async fn formatter_bad_output_or_timeout_never_overwrites_the_agent_edit() {
-    for script in [
-        "import sys; sys.stdin.buffer.read(); print('not a formatter response')",
-        "import sys,time; sys.stdin.buffer.read(); time.sleep(30)",
+    const PROTOCOL: &str = "Formatter must return schema_version=1 and formatted_content JSON within the output limit. Process output is withheld; no edit published.";
+    const TIMEOUT: &str =
+        "Hook timed out; physical owner reports settled cleanup. Earlier effects remain.";
+    for (script, seconds, summary) in [
+        (
+            "import sys; sys.stdin.buffer.read(); print('not a formatter response')",
+            NORMAL_TIMEOUT,
+            PROTOCOL,
+        ),
+        (
+            r#"import sys; sys.stdin.buffer.read(); print('{"schema_version":2,"formatted_content":"wrong"}')"#,
+            NORMAL_TIMEOUT,
+            PROTOCOL,
+        ),
+        (
+            "import pathlib,sys,time; sys.stdin.buffer.read(); pathlib.Path('timeout-started').touch(); time.sleep(30)",
+            3,
+            TIMEOUT,
+        ),
     ] {
         let mut accepted = Accepted::new().await;
         let installation = command_installation(accepted.resources.clone());
@@ -445,6 +496,7 @@ async fn formatter_bad_output_or_timeout_never_overwrites_the_agent_edit() {
                 HookAction::ManagedFormatter {
                     command: accepted.python(script),
                 },
+                seconds,
                 &installation,
             )
             .await;
@@ -453,6 +505,10 @@ async fn formatter_bad_output_or_timeout_never_overwrites_the_agent_edit() {
         let activity = accepted.activity().await;
         assert_eq!(activity.len(), 1);
         assert_eq!(activity[0].state, HookInvocationState::Warned);
+        assert_eq!(activity[0].summary, summary);
+        if summary == TIMEOUT {
+            assert!(accepted.fixture.root.join("project/timeout-started").exists());
+        }
         assert_eq!(accepted.resources.handles.lifecycle.outstanding(), 0);
     }
 }

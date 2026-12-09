@@ -160,37 +160,6 @@ fn path_risk(
     None
 }
 
-fn allowlisted(words: &[&str], in_project: bool) -> bool {
-    match words {
-        ["pwd" | "echo", ..] => true,
-        ["ls" | "cat" | "head" | "tail" | "wc", args @ ..] => !args
-            .iter()
-            .any(|arg| matches!(*arg, "-f" | "-F" | "--follow")),
-        ["rg" | "grep", args @ ..] => !args.iter().any(|arg| {
-            arg.starts_with("--pre") || arg.starts_with("--file") || arg.starts_with("-f")
-        }),
-        ["find", args @ ..] => !args.iter().any(|arg| {
-            arg.starts_with('-')
-                && !matches!(
-                    *arg,
-                    "-name" | "-iname" | "-path" | "-type" | "-maxdepth" | "-mindepth" | "-print"
-                )
-        }),
-        ["git", "status" | "diff" | "log" | "show", args @ ..] => !args
-            .iter()
-            .any(|arg| arg.starts_with("--e") || arg.starts_with("--o") || arg.starts_with("--t")),
-        ["git", "branch"] | ["git", "branch", "--list" | "-a" | "-r"] => true,
-        ["cargo", "build" | "test" | "check" | "fmt" | "clippy", ..]
-        | ["npm" | "pnpm" | "yarn" | "bun", "test", ..]
-        | ["npm" | "pnpm" | "yarn" | "bun", "run", "build" | "lint" | "test", ..]
-        | ["pytest", ..]
-        | ["go", "test" | "build", ..]
-        | ["make"]
-        | ["make", "test" | "build"] => in_project,
-        _ => false,
-    }
-}
-
 fn segment_risk(
     words: &[&str],
     cwd: &Path,
@@ -246,7 +215,11 @@ fn segment_risk(
             return Some(risk);
         }
     }
-    (!allowlisted(words, roots.iter().any(|root| cwd.starts_with(root)))).then_some(Other)
+    // Host shell reads and project commands can reach files or execute code
+    // outside the project. Only builtins that don't open project files skip review.
+    let builtin = matches!(words, ["pwd"] | ["echo", ..]);
+    let expands_paths = args.iter().any(|arg| arg.contains(['*', '?', '[']));
+    (!builtin || expands_paths).then_some(Other)
 }
 
 pub(crate) fn needs_review(
@@ -259,6 +232,7 @@ pub(crate) fn needs_review(
         return Some(RiskKind::Other);
     };
     let mut words = Vec::new();
+    let mut redirects = false;
     let mut iter = tokens.into_iter();
     loop {
         match iter.next() {
@@ -267,6 +241,7 @@ pub(crate) fn needs_review(
                 let Some(Token::Word(path)) = iter.next() else {
                     return Some(RiskKind::Other);
                 };
+                redirects = true;
                 if let Some(risk) = path_risk(path, cwd, project_roots, data_dir, write) {
                     return Some(risk);
                 }
@@ -279,7 +254,7 @@ pub(crate) fn needs_review(
                     return Some(risk);
                 }
                 if separator.is_none() {
-                    return None;
+                    return redirects.then_some(RiskKind::Other);
                 }
                 words.clear();
             }
@@ -331,15 +306,15 @@ mod tests {
     }
 
     #[test]
-    fn only_plain_project_and_read_only_commands_skip_the_reviewer() {
+    fn only_plain_builtins_without_redirection_skip_the_reviewer() {
         use RiskKind::*;
         let root = PathBuf::from("/projects/kanto");
         for (command, expected) in [
-            (
-                "ls | head -n 2; cargo test && echo 'done' > result.txt",
-                None,
-            ),
-            ("git diff -- src/lib.rs", None),
+            ("pwd && echo done", None),
+            ("cat src/lib.rs", Some(Other)),
+            ("git diff -- src/lib.rs", Some(Other)),
+            ("echo done > result.txt", Some(Other)),
+            ("cargo test", Some(Other)),
             ("cargo test > ../result.txt", Some(OutsideProject)),
             ("rm -rf ..", Some(BroadDelete)),
             ("cat ~/.ssh/config", Some(Credentials)),

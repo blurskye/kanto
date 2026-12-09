@@ -187,6 +187,7 @@ async fn setup(db: &Database, allowed: Option<bool>) {
             verified_subject: Some("shared".into()),
             revision: 1,
             observed_at: time,
+            observed_at_millis: None,
             fresh_until: time + 60,
             source: "adapter".into(),
             ordinary_usage_allowed: allowed,
@@ -327,9 +328,24 @@ async fn recovery_requires_the_original_provider_subject() {
             .state,
         ResetState::Confirmed
     );
-    sample.revision = 3;
+    assert!(
+        crate::storage::db::queries::providers::delete_account(&db, "fixture", "account-a")
+            .await
+            .unwrap()
+    );
+    assert!(!owner.verify_recovery("owner", &request).await.unwrap());
+    // The fixture's new observation follows the effect without waiting for a clock tick.
+    sqlx::query(
+        "update provider_reset_operations set effect_at=$1 where operation_id='subject-reset'",
+    )
+    .bind(sample.observed_at - 1)
+    .execute(db.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    sample.account_id = "account-b".into();
+    sample.revision = 2;
     sample.verified_subject = Some("shared".into());
-    sqlx::query("update provider_account_scopes set revision=3 where account_id='account-a'")
+    sqlx::query("update provider_account_scopes set revision=2 where account_id='account-b'")
         .execute(db.sqlite_pool().unwrap())
         .await
         .unwrap();
@@ -337,6 +353,15 @@ async fn recovery_requires_the_original_provider_subject() {
         .record_quota("owner", &sample)
         .await
         .unwrap();
+    assert_eq!(
+        owner
+            .inspect("owner", &request.operation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ResetState::RecoveryVerified
+    );
     assert!(owner.verify_recovery("owner", &request).await.unwrap());
 }
 
@@ -512,9 +537,12 @@ async fn authority_lost_at_the_writer_records_no_effect_and_sends_nothing() {
 }
 #[test]
 fn support_names_only_the_installed_codex_bridge() {
-    assert!(matches!(support("openai"), ResetSupport::Supported { .. }));
     assert!(matches!(
-        support("other"),
+        support("openai", "codex_signin"),
+        ResetSupport::Supported { .. }
+    ));
+    assert!(matches!(
+        support("other", ""),
         ResetSupport::Unavailable { evidence: None, .. }
     ));
 }

@@ -32,7 +32,6 @@ impl Owner {
         }
         match self.screen {
             Screen::Rows => self.rows_input(event, pin),
-            Screen::File => self.file_input(event),
             Screen::Record => self.record_input(event),
         }
     }
@@ -44,7 +43,6 @@ impl Owner {
                 self.visible = false;
                 return Some(Action::Closed);
             }
-            Screen::File => {}
             Screen::Record => {
                 if !self.record_unsaved() {
                     self.edit = None;
@@ -86,13 +84,13 @@ impl Owner {
             Row::Mode => {
                 if matches!(event, Event::Key(key) if key.code == KeyCode::Char(' ')) {
                     self.mode = if self.mode.enabled() {
-                        MemoryMode::Off
+                        MemoryLayers::OFF
                     } else {
                         let saved = self.saved_mode();
                         if saved.enabled() {
                             saved
                         } else {
-                            MemoryMode::Direct
+                            MemoryLayers::FOLDER
                         }
                     };
                     self.clamp();
@@ -117,17 +115,11 @@ impl Owner {
                     self.agent_model = choices[next as usize].clone();
                 }
             }
-            Row::Budget => type_into(&mut self.budget, event, false, 10, |c| c.is_ascii_digit()),
-            Row::File => {
-                if enter(event) {
-                    self.screen = Screen::File;
-                }
-            }
             Row::Search => {
                 if enter(event) {
                     return self.refresh(self.query.text().to_owned(), None);
                 }
-                type_into(&mut self.query, event, false, 256, |_| true);
+                type_into(&mut self.query, event, None, 256, |_| true);
             }
             Row::Memory(index) => return self.memory_key(index, event),
             Row::Draft => {
@@ -155,7 +147,7 @@ impl Owner {
         if let Some(sent) = self.lost.clone() {
             return Some(Action::Request(Operation::Check(sent)));
         }
-        if matches!(row, Row::Mode | Row::AgentModel | Row::Budget) {
+        if matches!(row, Row::Mode | Row::AgentModel) {
             if self.settings_dirty() || self.content_unsaved() {
                 self.status =
                     "Save or discard your edits (Ctrl+D) before the saved settings are read."
@@ -166,7 +158,12 @@ impl Owner {
                 query: self.shown_query.clone(),
             }));
         }
-        self.refresh(self.shown_query.clone(), None)
+        let query = if row == Row::Search {
+            self.query.text().to_owned()
+        } else {
+            self.shown_query.clone()
+        };
+        self.refresh(query, None)
     }
     fn refresh(&mut self, query: String, after: Option<String>) -> Option<Action> {
         Some(Action::Request(Operation::Refresh(Read {
@@ -176,11 +173,8 @@ impl Owner {
         })))
     }
     fn more_memories(&mut self) -> Option<Action> {
-        let after = self.records.last().map(|memory| memory.id.clone());
-        if !self.more || after.is_none() {
-            return None;
-        }
-        self.refresh(self.shown_query.clone(), after)
+        let after = self.next_after.clone()?;
+        self.refresh(self.shown_query.clone(), Some(after))
     }
     fn memory_key(&mut self, index: usize, event: &Event) -> Option<Action> {
         let Event::Key(key) = event else {
@@ -224,61 +218,6 @@ impl Owner {
         self.screen = Screen::Record;
     }
 
-    fn file_input(&mut self, event: &Event) -> Option<Action> {
-        let Some(file) = self.file.as_mut() else {
-            self.screen = Screen::Rows;
-            return None;
-        };
-        if let Event::Key(key) = event {
-            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-            // A file that differs from the typed text is offered next to it; choose before typing.
-            if file.incoming.is_some() {
-                match key.code {
-                    KeyCode::Char('y') => file.use_incoming(),
-                    KeyCode::Char('n') => file.keep_text(),
-                    _ => {}
-                }
-                self.sync_file_editor();
-                self.status.clear();
-                return None;
-            }
-            match key.code {
-                KeyCode::F(5) => return self.refresh(String::new(), None),
-                KeyCode::Char('s') if ctrl => {
-                    if file.can_save() {
-                        return Some(Action::Request(Operation::SaveFile {
-                            expected: file.loaded.clone(),
-                            text: file.text.clone(),
-                        }));
-                    }
-                    self.status = if file.dirty() {
-                        REVIEW_CHANGE
-                    } else {
-                        "No changes to save."
-                    }
-                    .into();
-                    return None;
-                }
-                KeyCode::Char('d') if ctrl => {
-                    file.text = file.loaded.clone();
-                    file.state = FileState::Ready;
-                    self.sync_file_editor();
-                    self.status = "File edits discarded.".into();
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        let before = self.file_editor.revision();
-        type_into(&mut self.file_editor, event, true, MAX_FILE_BYTES, |_| true);
-        if self.file_editor.revision() != before {
-            if let Some(file) = self.file.as_mut() {
-                file.text = self.file_editor.text().to_owned();
-            }
-        }
-        None
-    }
-
     fn record_input(&mut self, event: &Event) -> Option<Action> {
         if let Event::Key(key) = event {
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -297,6 +236,7 @@ impl Owner {
         // Only the text field has several lines; Up, Down and Enter move between the others.
         let (field, last) = (edit.selected, RecordEdit::FIELDS - 1);
         let text = field == 4;
+        let columns = text.then_some(self.editor_columns.get());
         if let Event::Key(key) = event {
             match key.code {
                 KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -322,14 +262,14 @@ impl Owner {
                 }
                 _ => {
                     if let Some(editor) = edit.editor() {
-                        type_into(editor, event, text, MAX_FIELD_BYTES, |_| true);
+                        type_into(editor, event, columns, MAX_FIELD_BYTES, |_| true);
                     }
                 }
             }
             return None;
         }
         if let Some(editor) = edit.editor() {
-            type_into(editor, event, text, MAX_FIELD_BYTES, |_| true);
+            type_into(editor, event, columns, MAX_FIELD_BYTES, |_| true);
         }
         None
     }
@@ -354,10 +294,11 @@ fn enter(event: &Event) -> bool {
 fn type_into(
     editor: &mut Editor,
     event: &Event,
-    multiline: bool,
+    columns: Option<u16>,
     limit: usize,
     accept: fn(char) -> bool,
 ) {
+    let multiline = columns.is_some();
     match event {
         Event::Paste(text) => {
             let text: String = if multiline {
@@ -378,8 +319,10 @@ fn type_into(
                 KeyCode::Char('u') if ctrl && multiline => {}
                 KeyCode::Char(c) if !ctrl && !accept(c) => {}
                 KeyCode::Enter if multiline && editor.text().len() < limit => editor.insert("\n"),
-                KeyCode::Up if multiline => editor.vertical(-1, TEXT_COLUMNS),
-                KeyCode::Down if multiline => editor.vertical(1, TEXT_COLUMNS),
+                KeyCode::Up | KeyCode::Down if multiline => {
+                    let step = if key.code == KeyCode::Up { -1 } else { 1 };
+                    editor.vertical(step, columns.unwrap());
+                }
                 _ => super::super::input::edit_key(editor, key, limit),
             }
         }

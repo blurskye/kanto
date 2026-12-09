@@ -2,7 +2,10 @@
 use super::*;
 use crate::configuration::network::{HttpDispatchEffect, HttpDispatchGuard};
 use crate::providers::usage_reporting::{AttemptObservation, UsageReporting};
-use kanto_contracts::providers::usage::reporting::{AttemptView, Origin, Outcome, Route, Tokens};
+use kanto_contracts::providers::{
+    catalog::ModelProtocol,
+    usage::reporting::{AttemptView, Origin, Outcome, Route, Subset, Tokens},
+};
 use std::{pin::Pin, sync::Arc, time::Instant};
 
 struct SearchDispatch {
@@ -39,32 +42,56 @@ pub(super) async fn combine(
         .execution_principal
         .as_deref()
         .context("Run has no principal")?;
-    if input.account_id.is_none() {
-        input.account_id = crate::providers::accounts::observation::owned_accounts(
+    use crate::providers::inference::client::selected_model;
+    let model = if input.account_id.is_some() {
+        selected_model(database, &input, principal, None).await?
+    } else {
+        let accounts = crate::providers::accounts::observation::owned_accounts(
             database,
             principal,
             &input.provider_id,
         )
-        .await?
-        .into_iter()
-        .find(|account| account.enabled && account.credential_present)
-        .map(|account| account.id);
-    }
-    let model =
-        crate::providers::inference::client::selected_model(database, &input, principal, None)
-            .await?;
+        .await?;
+        let mut selected = None;
+        for account in accounts.into_iter().filter(|account| account.enabled) {
+            let Some(adapter) =
+                crate::providers::adapters::find_adapter(&input.provider_id, &account.method)
+            else {
+                continue;
+            };
+            if adapter.requires_credential() && !account.credential_present {
+                continue;
+            }
+            input.account_id = Some(account.id);
+            if let Ok(model) = selected_model(database, &input, principal, None).await {
+                selected = Some(model);
+                break;
+            }
+        }
+        selected.context("Search answer model is unavailable on any enabled account.")?
+    };
     let authority = crate::tools::dispatch::current_effect_authority()
         .context("Search answer requires the run's authority")?;
     authority().await?;
-    ensure!(
-        crate::storage::db::queries::tasks::reserve_shared_effect(database, run, true, false)
-            .await?
-            == Some(true),
-        "The chat's model request limit has been reached."
-    );
     let started = Instant::now();
     let now = i64::try_from(crate::storage::unix_timestamp()?)?;
     let id = uuid::Uuid::new_v4().to_string();
+    let account_id = input
+        .account_id
+        .as_ref()
+        .context("Search answer account is unavailable")?;
+    let mut tx = database.write_transaction().await?;
+    let account_label = crate::storage::db::queries::providers::usage_reporting::account_label_in(
+        &mut tx,
+        principal,
+        &input.provider_id,
+        account_id,
+    )
+    .await?;
+    ensure!(
+        crate::storage::db::queries::tasks::reserve_model_effect_in(&mut tx, run).await?,
+        "The chat's model request limit has been reached."
+    );
     let mut observation = AttemptObservation {
         principal_id: principal.into(),
         attempt: AttemptView {
@@ -81,11 +108,8 @@ pub(super) async fn combine(
             origin: Origin::Tool,
             route: Route {
                 provider_id: input.provider_id.clone(),
-                account_id: input
-                    .account_id
-                    .clone()
-                    .context("Search answer account is unavailable")?,
-                account_label: String::new(),
+                account_id: account_id.clone(),
+                account_label,
                 model_id: input.model_id.clone(),
                 protocol: model.protocol.label().into(),
                 pool_id: None,
@@ -100,11 +124,13 @@ pub(super) async fn combine(
             generation_ms: None,
             tokens: Tokens::default(),
             costs: Vec::new(),
+            cost_parts: None,
             failover_reason: None,
         },
     };
+    UsageReporting::record_attempt_in(&mut tx, &observation).await?;
+    tx.commit().await?;
     let reporting = UsageReporting::new(database.clone());
-    reporting.record_attempt(&observation).await?;
     let result = crate::providers::inference::client::send_chat(
         database,
         credentials,
@@ -128,17 +154,27 @@ pub(super) async fn combine(
         .ok()
         .and_then(|response| response.usage.clone())
         .unwrap_or_default();
+    // The non-stream Anthropic normalizer already includes both cache counts in input.
+    let cache_semantics = if model.protocol == ModelProtocol::AnthropicMessages {
+        Subset::Included
+    } else {
+        Subset::Unknown
+    };
     observation.attempt.tokens = Tokens {
         input: usage.input_tokens,
         output: usage.output_tokens,
         cached_input: usage.cache_read_tokens,
         cache_write: usage.cache_write_tokens,
+        cached_input_semantics: cache_semantics,
+        cache_write_semantics: cache_semantics,
         source: "Provider search answer request".into(),
         ..Default::default()
     };
     // Use the same token pricing as other side requests, without replacing the
     // chat's active context-window counters.
     let pricing = model.pricing();
+    observation.attempt.cost_parts =
+        crate::runs::usage::catalog_cost_parts(&observation.attempt.tokens, &pricing);
     let read = usage.cache_read_tokens.unwrap_or(0);
     let write = usage.cache_write_tokens.unwrap_or(0);
     let cost = usage

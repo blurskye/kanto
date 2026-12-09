@@ -15,7 +15,7 @@ use kanto_client::{
 };
 use kanto_contracts::browser::{
     BrowserGrant, BrowserResult, BrowserSessionAction, BrowserSessionRequest, BrowserSessionView,
-    BrowserVideoAnswer,
+    BrowserVideoAnswer, BrowserVideoRequest,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -104,16 +104,8 @@ pub(super) async fn grant(
     ticket: &Ticket,
     profile: String,
     grant: BrowserGrant,
-) -> Outcome<BrowserSessionView> {
-    match ticket.settle(
-        ticket
-            .client
-            .set_browser_grant(profile.clone(), grant)
-            .await,
-    )? {
-        Ok(_) => session(ticket, profile, BrowserSessionAction::View).await,
-        Err(error) => Ok(Err(error)),
-    }
+) -> Outcome<BrowserGrant> {
+    ticket.settle(ticket.client.set_browser_grant(profile, grant).await)
 }
 
 /// The picture and event stream for a running profile. Dropping it stops reading only.
@@ -127,15 +119,9 @@ pub(super) async fn events(
 /// The runtime's answer to a live video offer for a running profile.
 pub(super) async fn video(
     ticket: &Ticket,
-    profile: String,
-    input_offer: String,
+    request: BrowserVideoRequest,
 ) -> Outcome<BrowserVideoAnswer> {
-    ticket.settle(
-        ticket
-            .client
-            .browser_session_video(profile, input_offer)
-            .await,
-    )
+    ticket.settle(ticket.client.browser_session_video(request).await)
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Provider consent, authorized memory sources and embedding jobs.
 use super::super::settings_context_memory as settings;
+use super::original_operations::OriginalConsentUnavailable;
 use crate::storage::db::{Database, Transaction};
 use kanto_contracts::{
     memory::MemorySettingsSnapshot,
@@ -74,11 +75,10 @@ pub(crate) async fn model_in(
     settings::authorize(tx, principal, None).await?;
     let payload: Option<String> = sqlx::query_scalar("select s.observation from provider_account_scopes s join provider_accounts a on a.id=s.account_id where s.principal_id=$1 and a.id=$2 and a.provider_id=$3 and a.enabled=1 and s.valid=1")
         .bind(principal).bind(&binding.account_id).bind(&binding.provider_id).fetch_optional(&mut **tx.transaction_mut()).await?.flatten();
-    let payload = payload
-        .filter(|s| s.len() <= 4 * 1024 * 1024)
-        .ok_or(SelectionUnavailable)?;
-    let observation: crate::providers::accounts::observation::Observation =
-        serde_json::from_str(&payload)?;
+    let payload = payload.ok_or(SelectionUnavailable)?;
+    let observation =
+        crate::providers::accounts::observation::Observation::from_persisted(&payload)
+            .map_err(|_| SelectionUnavailable)?;
     let model = observation
         .models
         .into_iter()
@@ -119,8 +119,7 @@ pub(crate) async fn select_in(
     );
     // Off/File do not use embeddings. Retaining an unchanged selection must
     // not prevent disabling memory after its account has been disconnected.
-    if !value.settings.mode.uses_records()
-        && current.settings.provider_embedding.as_ref() == Some(binding)
+    if !value.settings.layers.agent && current.settings.provider_embedding.as_ref() == Some(binding)
     {
         return Ok(());
     }
@@ -146,14 +145,14 @@ pub(crate) async fn queue_in(
     principal: &str,
     value: &MemorySettingsSnapshot,
 ) -> anyhow::Result<()> {
-    if value.settings.mode.uses_records() && value.settings.provider_embedding.is_some() {
+    if value.settings.layers.agent && value.settings.provider_embedding.is_some() {
         // Rebind only jobs that have never been claimed. A changed setting must
         // never recreate an uncertain/already paid request for the same space.
         sqlx::query("update embedding_jobs set settings_revision=$2 where embedding_space=$1 and state='pending' and not exists(select 1 from memory_embedding_requests r where r.job_id=embedding_jobs.id)")
             .bind(&value.settings.embedding_descriptor).bind(value.revision).execute(&mut **tx.transaction_mut()).await?;
         // Reembedding is limited to owned user records and project/session records
         // with explicit sources. Every source is reauthorized at claim and send.
-        sqlx::query("insert or ignore into embedding_jobs(id,memory_id,memory_version,embedding_space,action,state) select 'provider_reembed_'||m.id||'_'||m.version||'_'||$1||'_'||$3,m.id,m.version,$1,'upsert','pending' from memory_versions m join memory_embedding_source_principals owned on owned.memory_id=m.id and owned.memory_version=m.version and owned.principal_id=$2 join(select id,max(version) version from memory_versions group by id) l on l.id=m.id and l.version=m.version where m.lifecycle='active' and not exists(select 1 from embedding_jobs prior where prior.memory_id=m.id and prior.memory_version=m.version and prior.embedding_space=$1 and prior.action='upsert') and ((m.scope_kind='user' and m.owner_id=$2) or (m.scope_kind='workspace' and exists(select 1 from project_owners p where p.project_id=m.scope_id and p.principal_id=$2) and not exists(select 1 from project_owners p where p.project_id=m.scope_id and p.principal_id<>$2)) or (m.scope_kind='session' and exists(select 1 from json_each(m.sources_json) j where json_extract(j.value,'$.chat_id')=m.scope_id)))")
+        sqlx::query("insert or ignore into embedding_jobs(id,memory_id,memory_version,embedding_space,action,state) select 'provider_reembed_'||m.id||'_'||m.version||'_'||$1||'_'||$3,m.id,m.version,$1,'upsert','pending' from memory_versions m join memory_embedding_source_principals owned on owned.memory_id=m.id and owned.memory_version=m.version and owned.principal_id=$2 join(select id,max(version) version from memory_versions group by id) l on l.id=m.id and l.version=m.version where m.lifecycle='active' and not exists(select 1 from embedding_jobs prior where prior.memory_id=m.id and prior.memory_version=m.version and prior.embedding_space=$1 and prior.action='upsert') and ((m.scope_kind='user' and ((m.bot_scope=0 and m.owner_id=$2) or (m.bot_scope=1 and exists(select 1 from bots b where b.id=m.owner_id and b.principal_id=$2)))) or (m.scope_kind='workspace' and exists(select 1 from project_owners p where p.project_id=m.scope_id and p.principal_id=$2) and not exists(select 1 from project_owners p where p.project_id=m.scope_id and p.principal_id<>$2)) or (m.scope_kind='session' and exists(select 1 from json_each(m.sources_json) j where json_extract(j.value,'$.chat_id')=m.scope_id)))")
             .bind(&value.settings.embedding_descriptor).bind(principal).bind(value.revision).execute(&mut **tx.transaction_mut()).await?;
     }
     Ok(())
@@ -215,7 +214,7 @@ pub(crate) async fn require_request_in(
     require_settings_owner(tx, principal, &current).await?;
     anyhow::ensure!(
         current.revision == request.settings_revision
-            && current.settings.mode.uses_records()
+            && current.settings.layers.agent
             && current.settings.embedding_descriptor.as_deref() == Some(space.id.as_str())
             && current.settings.provider_embedding.as_ref() == Some(&space.consent),
         "Embedding consent or settings changed."
@@ -281,13 +280,48 @@ pub(crate) async fn claim_job(
         return Ok(None);
     };
     let space = space_in(&mut tx, &space_id).await?;
-    let memory = require_source(&mut tx, &space.principal, &memory_id, version).await?;
-    let epochs = source_epochs(&mut tx, &space.principal, &memory).await?;
+    let current = settings::captured_settings(&mut tx).await?;
+    if current.revision != revision
+        || !current.settings.layers.agent
+        || current.settings.embedding_descriptor.as_deref() != Some(space.id.as_str())
+        || current.settings.provider_embedding.as_ref() != Some(&space.consent)
+    {
+        return Ok(None);
+    }
+    let source = async {
+        let memory = require_source(&mut tx, &space.principal, &memory_id, version).await?;
+        let epochs = source_epochs(&mut tx, &space.principal, &memory).await?;
+        Ok::<_, anyhow::Error>((memory, epochs))
+    }
+    .await;
+    let (memory, epochs) = match source {
+        Ok(source) => source,
+        Err(error) if error.is::<sqlx::Error>() => return Err(error),
+        Err(_) => {
+            sqlx::query("update embedding_jobs set state='failed',error='Memory source is no longer authorized; no provider request was sent.' where id=$1 and state='pending'")
+                .bind(job)
+                .execute(&mut **tx.transaction_mut())
+                .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+    };
     let id = format!("memory-embedding-{}", uuid::Uuid::new_v4());
     sqlx::query("update embedding_jobs set state='leased',attempts=attempts+1 where id=$1 and state='pending'").bind(job).execute(&mut **tx.transaction_mut()).await?;
     sqlx::query("insert into memory_embedding_requests(id,principal_id,space_id,settings_revision,job_id,memory_id,memory_version,state,created_at,source_epochs) values($1,$2,$3,$4,$5,$6,$7,'accepted',$8,$9)")
         .bind(&id).bind(&space.principal).bind(&space.id).bind(revision).bind(job).bind(memory_id).bind(version).bind(crate::providers::usage_reporting::now()).bind(epochs).execute(&mut **tx.transaction_mut()).await?;
-    let (request, _, _) = require_request_in(&mut tx, &id, &space.principal).await?;
+    let request = match require_request_in(&mut tx, &id, &space.principal).await {
+        Ok((request, _, _)) => request,
+        Err(error)
+            if error.is::<OriginalConsentUnavailable>() || error.is::<SelectionUnavailable>() =>
+        {
+            // The request is still accepted, so no provider call was sent.
+            settle_in(&mut tx, &id, "failed").await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     tx.commit().await?;
     Ok(Some((request, space, memory)))
 }
@@ -316,7 +350,7 @@ pub(crate) async fn claim_query(
     Ok(request)
 }
 pub(crate) async fn pending(database: &Database, limit: usize) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar("select j.id from embedding_jobs j join memory_embedding_spaces s on s.id=j.embedding_space join memory_versions m on m.id=j.memory_id and m.version=j.memory_version join memory_embedding_source_principals owned on owned.memory_id=m.id and owned.memory_version=m.version and owned.principal_id=s.principal_id join memory_settings p on p.id=1 and p.embedding_descriptor=s.id and p.revision=j.settings_revision and p.mode in ('direct','agent') where j.state='pending' and j.action='upsert' and m.lifecycle='active' and not exists(select 1 from memory_versions later where later.id=m.id and later.version>m.version) order by j.created_at,j.id limit $1")
+    Ok(sqlx::query_scalar("select j.id from embedding_jobs j join memory_embedding_spaces s on s.id=j.embedding_space join memory_versions m on m.id=j.memory_id and m.version=j.memory_version join memory_embedding_source_principals owned on owned.memory_id=m.id and owned.memory_version=m.version and owned.principal_id=s.principal_id join memory_settings p on p.id=1 and p.embedding_descriptor=s.id and p.revision=j.settings_revision and p.agent_enabled=1 where j.state='pending' and j.action='upsert' and m.lifecycle='active' and not exists(select 1 from memory_versions later where later.id=m.id and later.version>m.version) order by j.created_at,j.id limit $1")
         .bind(limit as i64).fetch_all(database.pool()).await?)
 }
 pub(crate) async fn dispatch_in(
@@ -365,10 +399,21 @@ pub(crate) async fn published(
     let visible = require_source(&mut tx, principal, id, version as i64)
         .await
         .is_ok();
-    let published: bool=sqlx::query_scalar("select exists(select 1 from embedding_jobs j join memory_embedding_requests r on r.id=j.vector_generation where j.memory_id=$1 and j.memory_version=$2 and j.embedding_space=$3 and j.state='committed' and r.state='completed' and r.principal_id=$4)")
-        .bind(id).bind(version as i64).bind(space).bind(principal).fetch_one(&mut **tx.transaction_mut()).await?;
+    let published = has_publication_in(&mut tx, principal, space, id, version).await?;
     tx.rollback().await?;
     Ok(visible && published)
+}
+
+/// Check the durable publication, even when the source is no longer visible.
+pub(crate) async fn has_publication_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    space: &str,
+    id: &str,
+    version: u64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("select exists(select 1 from embedding_jobs j join memory_embedding_requests r on r.id=j.vector_generation where j.memory_id=$1 and j.memory_version=$2 and j.embedding_space=$3 and j.state='committed' and r.state='completed' and r.principal_id=$4)")
+        .bind(id).bind(version as i64).bind(space).bind(principal).fetch_one(&mut **tx.transaction_mut()).await?)
 }
 
 pub(crate) async fn recover(database: &Database) -> anyhow::Result<u64> {
@@ -410,21 +455,40 @@ pub(crate) struct Deletion {
     pub embedding_space: String,
     pub memory_id: String,
     pub memory_version: i64,
-    pub dimensions: i64,
-}
-pub(crate) async fn deletions(database: &Database, limit: usize) -> anyhow::Result<Vec<Deletion>> {
-    Ok(sqlx::query_as("select j.id,j.embedding_space,j.memory_id,j.memory_version,json_extract(s.binding_json,'$.dimensions') as dimensions from embedding_jobs j join memory_embedding_spaces s on s.id=j.embedding_space where j.action='delete' and j.state='pending' order by j.created_at,j.id limit $1")
-        .bind(limit as i64).fetch_all(database.pool()).await?)
-}
-pub(crate) async fn finish_deletion(database: &Database, id: &str) -> anyhow::Result<()> {
-    sqlx::query("update embedding_jobs set state='committed',error=null where id=$1 and action='delete' and state='pending'").bind(id).execute(database.pool()).await?;
-    Ok(())
+    pub binding_json: Vec<u8>,
 }
 
-/// A refused preflight never claimed or sent this job. Record the refusal so an
-/// inaccessible source cannot starve later eligible work in the bounded batch.
-pub(crate) async fn refuse_unclaimed(database: &Database, id: &str) -> anyhow::Result<()> {
-    sqlx::query("update embedding_jobs set state='failed',error='Source, consent or account is no longer authorized; no provider request was sent.' where id=$1 and state='pending' and not exists(select 1 from memory_embedding_requests r where r.job_id=embedding_jobs.id)")
-        .bind(id).execute(database.pool()).await?;
+const ERASURE_RETRY_SECONDS: i64 = 3600;
+
+pub(crate) async fn deletions(database: &Database, limit: usize) -> anyhow::Result<Vec<Deletion>> {
+    let retry_before = i64::try_from(crate::storage::unix_timestamp()?)? - ERASURE_RETRY_SECONDS;
+    // New jobs have SQLite timestamps; attempted jobs store Unix seconds.
+    Ok(sqlx::query_as(
+        "select j.id,j.embedding_space,j.memory_id,j.memory_version,
+                cast(s.binding_json as blob) as binding_json
+         from embedding_jobs j join memory_embedding_spaces s on s.id=j.embedding_space
+         where j.action='delete'
+           and (j.state='pending' or (j.state='failed' and cast(j.updated_at as integer)<=$2))
+         order by case when j.state='failed' then cast(j.updated_at as integer)+$3
+                       else coalesce(unixepoch(j.updated_at),cast(j.updated_at as integer))
+                  end,j.id
+         limit $1",
+    )
+    .bind(limit as i64)
+    .bind(retry_before)
+    .bind(ERASURE_RETRY_SECONDS)
+    .fetch_all(database.pool())
+    .await?)
+}
+
+pub(crate) async fn finish_deletion(
+    database: &Database,
+    id: &str,
+    erased: bool,
+) -> anyhow::Result<()> {
+    let now = crate::storage::unix_timestamp()?.to_string();
+    // Failed erasures stay visible and retry slowly, without shielding other memories.
+    sqlx::query("update embedding_jobs set state=case when $2 then 'committed' when attempts>=2 then 'failed' else 'pending' end,attempts=min(attempts+1,3),error=case when $2 then null else 'Could not erase old memory vectors.' end,updated_at=$3 where id=$1 and action='delete' and state in ('pending','failed')")
+        .bind(id).bind(erased).bind(now).execute(database.pool()).await?;
     Ok(())
 }

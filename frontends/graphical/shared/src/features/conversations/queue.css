@@ -16,6 +16,8 @@
     gap: 4px;
 }
 .composer-queue-head { min-height: 24px; justify-content: space-between; padding: 0 6px; }
+/* The count follows its label, as the dashboard's "Done 1". */
+.composer-queue-count { margin-left: 6px; color: var(--muted); }
 .composer-queue ol { display: grid; gap: 2px; max-height: 132px; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .composer-queue-row { min-height: 26px; padding: 0 4px; border-radius: 6px; }
 .composer-queue-row:hover, .composer-queue-row:focus-within { background: var(--hover); }

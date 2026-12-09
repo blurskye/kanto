@@ -50,6 +50,7 @@ struct Admission {
     requested_chat: i64,
     run_id: String,
     chat_id: i64,
+    run_unavailable: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -83,12 +84,12 @@ pub(crate) struct State {
 /// Clear received private facts, not the original owner's unsent editor/input.
 pub(crate) fn clear_rendered(chat: &mut ChatState) {
     chat.messages.clear();
+    chat.unsent_retry = None;
     chat.opened_tool_runs.clear();
     chat.tool_overrides.clear();
     chat.history = Default::default();
     chat.goal = None;
     chat.goal_pending = None;
-    chat.goal_status = None;
     chat.context_usage = None;
     chat.pending_run_chat_id = None;
     chat.run_activity = None;
@@ -96,17 +97,56 @@ pub(crate) fn clear_rendered(chat: &mut ChatState) {
     chat.live_failed_run = None;
     chat.queue.pause_waiting();
     chat.loading_chat = false;
+    chat.runtime_unread = false;
+    chat.runtime_read_failed = false;
 }
 
-fn private_buffer(chat: &ChatState) -> bool {
+pub(crate) fn private_buffer(chat: &ChatState) -> bool {
     !chat.input.is_empty()
         || !chat.queue.is_empty()
+        || !chat.question_drafts.is_empty()
         || !chat.attachments.is_empty()
         || chat.attachment_uploads > 0
         || chat.draft_activity.composing
         || chat.pending_submission.is_some()
         || chat.conversation_pending
         || chat.goal_pending.is_some()
+}
+
+pub(crate) fn chat_deletion_blocker(state: &AppState, id: usize) -> Option<&'static str> {
+    let key = Key::capture(state, id)?;
+    let entry = state.chat_sessions.entries.iter().find(|e| e.key == key);
+    let chat = if state.chat.selected_chat == id {
+        Some(&state.chat)
+    } else {
+        entry.and_then(|e| e.snapshot.as_ref().map(|snapshot| &snapshot.chat))
+    };
+    if chat.is_some_and(|chat| chat.attachment_uploads > 0) {
+        return Some("Couldn't delete the chat while a file is uploading.");
+    }
+    if chat.is_some_and(private_buffer)
+        || super::pending_send::unresolved_for_chat(state, id as i64)
+    {
+        return Some("Couldn't delete the chat while it has an unsent draft.");
+    }
+    None
+}
+
+/// The bot (if any) that owns the unsent New chat buffer.
+pub(crate) fn new_chat_draft_bot(state: &AppState) -> Option<Option<&str>> {
+    let key = Key::capture(state, 0)?;
+    let entry = state
+        .chat_sessions
+        .entries
+        .iter()
+        .find(|entry| entry.key == key)?;
+    let (chat, bot) = if state.chat_sessions.active == Some(entry.owner) {
+        (&state.chat, state.bots.pending_chat_bot.as_deref())
+    } else {
+        let snapshot = entry.snapshot.as_ref()?;
+        (&snapshot.chat, snapshot.bot.as_deref())
+    };
+    (!untouched_new_chat_buffer(state, entry, chat)).then_some(bot)
 }
 
 /// Native machine/logout owners MUST call this before destroying the retained
@@ -196,6 +236,27 @@ fn remember_active(state: &mut AppState) {
         .push((key.runtime, key.principal, owner));
 }
 
+pub(crate) fn retire_from_drafts(
+    state: &mut AppState,
+    directory: &str,
+    scratch_chat: Option<usize>,
+    id: &str,
+) {
+    let owner = state.auth.owner_identity();
+    for entry in &mut state.chat_sessions.entries {
+        if let Some(snapshot) = &mut entry.snapshot {
+            let matches_directory = match snapshot.directory.as_deref() {
+                Some(selected) => selected == directory,
+                None => scratch_chat == Some(entry.key.chat),
+            };
+            if matches_directory && snapshot.binding == owner {
+                // A background chat's draft drops the file quietly.
+                crate::features::attachments::retire_from_draft(&mut snapshot.chat, id);
+            }
+        }
+    }
+}
+
 fn retain_active(state: &mut AppState) {
     let Some(owner) = state.chat_sessions.active else {
         return;
@@ -208,6 +269,8 @@ fn retain_active(state: &mut AppState) {
     else {
         return;
     };
+    // The transcript reader follows the active view, not the retained editor.
+    state.chat.loading_chat = false;
     // Binding belongs to the outgoing entry, not the possibly newly selected principal.
     entry.snapshot = Some(Snapshot {
         chat: std::mem::take(&mut state.chat),
@@ -219,8 +282,8 @@ fn retain_active(state: &mut AppState) {
     });
 }
 
-/// Only this verified owner's untouched, closed views can be forgotten. Tool
-/// models live outside this store, so visited workspaces keep their owners.
+/// Only this verified owner's untouched, closed views can be forgotten. A
+/// mounted tool or a pending browser close still needs its chat owner.
 fn reclaim_closed(state: &mut AppState) {
     let Some(binding) = state.auth.owner_identity() else {
         return;
@@ -241,16 +304,14 @@ fn reclaim_closed(state: &mut AppState) {
                         && snapshot.chat.pending_run_chat_id.is_none()
                         && snapshot.chat.run_activity.is_none()
                         && entry.admission.as_ref().is_none_or(|admission| {
-                            snapshot.chat.last_run_ending.is_some_and(|(chat, ending)| {
-                                chat == admission.chat_id && ending.is_durable()
-                            })
+                            admission.run_unavailable
+                                || snapshot.chat.last_run_ending.is_some_and(|(chat, ending)| {
+                                    chat == admission.chat_id && ending.is_durable()
+                                })
                         })
                 })
                 && !super::pending_send::pending_for_owner(state, entry.owner)
-                && !state.workspace.entries.iter().any(|workspace| {
-                    workspace.scope.owner == Some(entry.owner)
-                        && workspace.tabs.iter().any(|tab| tab.visited)
-                })
+                && !state.workspace.retains_tools(entry.owner)
         })
         .map(|entry| entry.owner)
         .collect::<Vec<_>>();
@@ -262,6 +323,7 @@ fn reclaim_closed(state: &mut AppState) {
         .chat_sessions
         .last_active
         .retain(|(_, _, owner)| !owners.contains(owner));
+    state.workspace.forget_owners(&owners);
 }
 
 fn allocate(state: &mut AppState, key: Key) -> Result<EditorOwner, &'static str> {
@@ -308,7 +370,7 @@ pub(crate) fn synchronize(state: &mut AppState) {
             }
             Err(error) => {
                 state.chat_sessions.binding = state.auth.owner_identity();
-                state.chat.submission_notice = Some(error.into());
+                state.ui.notice.show(error.into());
             }
         }
         return;
@@ -493,15 +555,17 @@ fn untouched_new_chat(state: &AppState) -> bool {
         .entries
         .iter()
         .find(|entry| entry.owner == owner)
-        .is_some_and(|entry| {
-            entry.key.chat == 0
-                && entry.admission.is_none()
-                && state.chat.selected_chat == 0
-                && state.chat.messages.is_empty()
-                && !private_buffer(&state.chat)
-                && state.chat.draft_activity.accepts(&entry.initial_edit)
-                && !super::pending_send::pending_for_owner(state, owner)
-        })
+        .is_some_and(|entry| untouched_new_chat_buffer(state, entry, &state.chat))
+}
+
+fn untouched_new_chat_buffer(state: &AppState, entry: &Entry, chat: &ChatState) -> bool {
+    entry.key.chat == 0
+        && entry.admission.is_none()
+        && chat.selected_chat == 0
+        && chat.messages.is_empty()
+        && !private_buffer(chat)
+        && chat.draft_activity.accepts(&entry.initial_edit)
+        && !super::pending_send::pending_for_owner(state, entry.owner)
 }
 
 /// Matching durable admission moves the same stable editor owner exactly once.
@@ -579,8 +643,29 @@ pub(crate) fn record_admission(
         requested_chat: retained.chat_id,
         run_id: started.run_id.clone(),
         chat_id: started.chat_id,
+        run_unavailable: false,
     });
     true
+}
+
+/// Releases the reclamation hold without discarding the original admission proof.
+pub(crate) fn mark_run_unavailable(state: &mut AppState, chat_id: i64, run_id: &str) {
+    let Some(owner) = state.chat_sessions.active else {
+        return;
+    };
+    let Some(key) = Key::capture(state, chat_id as usize) else {
+        return;
+    };
+    if let Some(admission) = state
+        .chat_sessions
+        .entries
+        .iter_mut()
+        .find(|entry| entry.owner == owner && entry.key == key)
+        .and_then(|entry| entry.admission.as_mut())
+        .filter(|admission| admission.chat_id == chat_id && admission.run_id == run_id)
+    {
+        admission.run_unavailable = true;
+    }
 }
 
 pub(crate) fn matches_admission<B: Clone + Into<OwnerIdentity>>(
@@ -662,20 +747,122 @@ pub(super) fn send_unchanged(state: &AppState, send: &super::pending_send::Send)
             && (!send.clears || chat.attachments == send.retained.attachments)
     })
 }
-pub(super) fn send_notice(
+pub(super) fn refuse_send(
     state: &mut AppState,
     owner: EditorOwner,
     ticket: &Edit,
-    notice: Option<&str>,
-    release: bool,
+    model_unavailable: Option<(String, String)>,
 ) {
     if let Some(chat) = original_chat_mut(state, owner, ticket) {
-        if release {
-            chat.pending_submission = None;
-        }
+        chat.pending_submission = None;
         chat.pending_run_chat_id = None;
         chat.run_activity = None;
-        chat.submission_notice = notice.map(Into::into);
+        // The refusal speaks through the one toast, never a line in the
+        // layout; a gone model opens the picker instead.
+        chat.submission_notice = None;
+        if model_unavailable.is_some() {
+            chat.model_unavailable = model_unavailable;
+        }
+    }
+}
+/// The runtime refused a send because its account is signed out; Retry waits
+/// until that account is signed in again. `saved`: the runtime kept the
+/// message in its chat, with "<Provider> is signed out" under it, so it leaves
+/// the composer if it is still what was sent, and a new chat opens on it.
+/// `None` (a message with files): the composer keeps it. Nothing is restored,
+/// so the composer never empties and fills again.
+pub(super) fn refuse_signed_out(
+    state: &mut AppState,
+    send: &super::pending_send::Send,
+    account_id: &str,
+    saved: Option<kanto_contracts::runs::submissions::UnsentMessage>,
+) {
+    let unchanged = send.clears && send_unchanged(state, send);
+    refuse_send(state, send.owner, &send.ticket, None);
+    mark_signed_out(state, account_id);
+    let Some(saved) = saved else {
+        return;
+    };
+    let active = state.chat_sessions.active == Some(send.owner);
+    let Some(entry) = state
+        .chat_sessions
+        .entries
+        .iter_mut()
+        .find(|e| e.owner == send.owner)
+    else {
+        return;
+    };
+    let new_chat = send.retained.chat_id == 0 && entry.key.chat == 0 && saved.chat_id > 0;
+    if new_chat {
+        entry.key.chat = saved.chat_id as usize;
+    }
+    let chat = if active {
+        Some(&mut state.chat)
+    } else {
+        entry.snapshot.as_mut().map(|snapshot| &mut snapshot.chat)
+    };
+    if let Some(chat) = chat {
+        if new_chat && chat.selected_chat == 0 {
+            chat.selected_chat = saved.chat_id as usize;
+        }
+        if unchanged {
+            chat.clear_attachments();
+        }
+    }
+    if new_chat {
+        crate::features::projects::state::invalidate_chat_list_epoch(state);
+        if !state
+            .projects
+            .chats
+            .iter()
+            .any(|chat| chat.id == saved.chat_id as usize)
+        {
+            let title = send
+                .retained
+                .prompt
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim();
+            state.projects.chats.insert(
+                0,
+                crate::features::conversations::state::SidebarChat {
+                    id: saved.chat_id as usize,
+                    title: title.chars().take(80).collect(),
+                    project_id: send.pinned_project,
+                },
+            );
+        }
+    }
+    if unchanged {
+        edit(state, send.owner, String::new());
+    }
+}
+
+/// The runtime just said this account can't run.
+pub(crate) fn mark_signed_out(state: &mut AppState, account_id: &str) {
+    if let Some(account) = state
+        .auth
+        .accounts
+        .iter_mut()
+        .find(|a| !account_id.is_empty() && a.id == account_id)
+    {
+        account.credential_present = false;
+    }
+}
+
+/// A Retry on a kept message settled, wherever its chat now is.
+pub(crate) fn end_unsent_retry(state: &mut AppState, message_id: i64) {
+    let snapshots = state
+        .chat_sessions
+        .entries
+        .iter_mut()
+        .filter_map(|e| e.snapshot.as_mut())
+        .map(|snapshot| &mut snapshot.chat);
+    for chat in std::iter::once(&mut state.chat).chain(snapshots) {
+        if chat.unsent_retry == Some(message_id) {
+            chat.unsent_retry = None;
+        }
     }
 }
 /// An accepted original can settle only its retained owner and native ticket,
@@ -733,6 +920,7 @@ pub(crate) fn finish_send(
         requested_chat: send.retained.chat_id,
         chat_id: started.chat_id,
         run_id: started.run_id.clone(),
+        run_unavailable: false,
     });
     if entry.key.chat == 0 && !collision {
         entry.key.chat = started.chat_id as usize;
@@ -770,6 +958,7 @@ pub(crate) fn finish_send(
                 attachments: send.retained.attachments.clone(),
                 tool: None,
                 persisted: false,
+                reminder_names: Vec::new(),
             });
         chat.pending_run_chat_id = Some(started.chat_id);
         chat.run_activity = Some("Thinking".into());
@@ -784,7 +973,7 @@ pub(crate) fn finish_send(
     chat.submission_notice = if collision {
         Some("Your message was sent in another tab.".into())
     } else if admission.startup == ComposerStartup::BoundaryFailed {
-        Some("Your message was sent but the run didn’t start. Try again.".into())
+        Some("Message sent. The run is waiting to start.".into())
     } else {
         None
     };
@@ -862,9 +1051,38 @@ pub(crate) fn composition(state: &mut AppState, owner: EditorOwner, active: bool
     }
 }
 
+/// A settled run cannot accept answers, even in a closed chat.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn settle_run_questions(state: &mut AppState, run_id: &str) {
+    let Some(owner) = state.auth.owner_identity() else {
+        return;
+    };
+    if state
+        .chat_sessions
+        .active_key()
+        .is_some_and(|key| key.belongs_to(&owner))
+    {
+        state
+            .chat
+            .question_drafts
+            .retain(|_, (question, _)| question.run_id != run_id);
+    }
+    for entry in &mut state.chat_sessions.entries {
+        if entry.key.belongs_to(&owner) {
+            if let Some(snapshot) = &mut entry.snapshot {
+                snapshot
+                    .chat
+                    .question_drafts
+                    .retain(|_, (question, _)| question.run_id != run_id);
+            }
+        }
+    }
+}
+
 /// A denied transcript read retires only that resource's received private facts.
 pub(crate) fn revoke(state: &mut AppState, key: &Key) {
     if state.chat_sessions.active_key() == Some(key) {
+        state.chat.question_drafts.clear();
         clear_rendered(&mut state.chat);
     }
     for entry in state
@@ -874,15 +1092,20 @@ pub(crate) fn revoke(state: &mut AppState, key: &Key) {
         .filter(|e| e.key == *key)
     {
         if let Some(snapshot) = &mut entry.snapshot {
+            snapshot.chat.question_drafts.clear();
             clear_rendered(&mut snapshot.chat);
         }
     }
 }
 
-pub(crate) fn close(
-    state: &mut AppState,
-    owner: EditorOwner,
-) -> Result<Option<usize>, &'static str> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Close {
+    Unchanged,
+    Closed,
+    Switched(usize),
+}
+
+pub(crate) fn close(state: &mut AppState, owner: EditorOwner) -> Result<Close, &'static str> {
     if let Some(reason) = blocker(state) {
         return Err(reason);
     }
@@ -897,7 +1120,7 @@ pub(crate) fn close(
         .find(|e| e.owner == owner && e.key.belongs_to(&binding))
         .ok_or("This tab is for another machine or account.")?;
     if !entry.open {
-        return Ok(None);
+        return Ok(Close::Unchanged);
     }
     let next = if state.chat_sessions.active == Some(owner) {
         state
@@ -913,7 +1136,7 @@ pub(crate) fn close(
     };
     // Closing the sole unsent draft leaves it selected: never synthesize another.
     if next == Some(entry.key.chat) {
-        return Ok(None);
+        return Ok(Close::Unchanged);
     }
     if let Some(chat) = next {
         activate(state, chat)?;
@@ -926,7 +1149,7 @@ pub(crate) fn close(
         .unwrap()
         .open = false;
     reclaim_closed(state);
-    Ok(next)
+    Ok(next.map_or(Close::Closed, Close::Switched))
 }
 
 /// Edit tickets and attachment epochs of every open editor for this owner. The
@@ -972,6 +1195,21 @@ pub(crate) fn remember_access_intent(
         .find(|e| e.owner == owner)
     {
         entry.access_intent = Some(scope);
+    }
+}
+/// Drops the active editor's access intent, so the chat follows its
+/// project's remembered access again (an empty chat moved to a new project).
+pub(crate) fn forget_access_intent(state: &mut AppState) {
+    let Some(owner) = super::active_owner(state) else {
+        return;
+    };
+    if let Some(entry) = state
+        .chat_sessions
+        .entries
+        .iter_mut()
+        .find(|e| e.owner == owner)
+    {
+        entry.access_intent = None;
     }
 }
 pub(crate) fn retained_access_intent(

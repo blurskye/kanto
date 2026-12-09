@@ -21,9 +21,18 @@ impl<T: Transport> ServiceConnection<T> {
                 serde_json::to_value(&answer).map_err(|_| ClientError::InvalidRequest)?,
             )
             .await?;
+        // The server can redact answer text without changing the number of selections.
+        let matches_shape = result.answers.as_ref().is_some_and(|answers| {
+            answers.len() == answer.answers.len()
+                && answers
+                    .iter()
+                    .zip(&answer.answers)
+                    .all(|(saved, sent)| saved.len() == sent.len())
+        });
         if result.id != answer.question_id
-            || result.answers.as_ref() != Some(&answer.answers)
             || result.status != QuestionStatus::Answered
+            || result.answered_at.is_none()
+            || !matches_shape
         {
             return Err(ClientError::InvalidResponse);
         }

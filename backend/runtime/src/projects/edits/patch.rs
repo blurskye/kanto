@@ -13,8 +13,8 @@
 //! ```
 //!
 //! Models trained on other tools get small things wrong, so the parser accepts
-//! a missing Begin/End line, a shell heredoc around the patch, and new-file
-//! lines without their `+`.
+//! a missing Begin line, an apply_patch heredoc around the patch, and new-file
+//! lines without their `+`. The End line is required.
 
 pub const MAX_BYTES: usize = 512 * 1024;
 pub const MAX_FILES: usize = 32;
@@ -81,28 +81,22 @@ pub fn parse(text: &str) -> Result<Vec<PatchOp>, String> {
     let mut targets = std::collections::HashSet::new();
     let text = text.replace("\r\n", "\n");
     let mut lines: Vec<&str> = text.trim_matches('\n').split('\n').collect();
-    // `apply_patch <<'EOF' ... EOF`, as Codex models sometimes write it.
-    if lines.first().is_some_and(|l| l.contains("<<")) {
-        lines.remove(0);
-        if lines.last().is_some_and(|l| {
-            l.trim()
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c == '\'' || c == '"')
-                && !l.trim().is_empty()
-        }) {
-            lines.pop();
+    if let Some(delimiter) = lines.first().and_then(|&line| heredoc_delimiter(line)) {
+        if lines.pop() != Some(delimiter) || lines.is_empty() {
+            return Err("Unclosed apply_patch heredoc.".into());
         }
+        lines.remove(0);
     }
     if lines.first().is_some_and(|l| l.trim() == "*** Begin Patch") {
         lines.remove(0);
     }
-    if lines.last().is_some_and(|l| l.trim() == "*** End Patch") {
-        lines.pop();
+    if !lines.pop().is_some_and(|l| l.trim() == "*** End Patch") {
+        return Err("End the patch with '*** End Patch'.".into());
     }
     let mut ops = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let line = lines[i].trim_end();
+        let line = lines[i];
         if line.trim().is_empty() {
             i += 1;
             continue;
@@ -126,16 +120,24 @@ pub fn parse(text: &str) -> Result<Vec<PatchOp>, String> {
             if !body.is_empty() {
                 content.push('\n');
             }
-            ops.push(PatchOp::Add { path, content });
+            ops.push(PatchOp::Add {
+                path: path.to_owned(),
+                content,
+            });
         } else if let Some(path) = header(line, "Delete File") {
-            ops.push(PatchOp::Delete { path });
+            ops.push(PatchOp::Delete {
+                path: path.to_owned(),
+            });
             i += 1;
         } else if let Some(path) = header(line, "Update File") {
             i += 1;
             let mut move_to = None;
             if i < lines.len() {
-                if let Some(to) = header(lines[i].trim_end(), "Move to") {
-                    move_to = Some(to);
+                if let Some(to) = header(lines[i], "Move to") {
+                    if same_path(path, to) {
+                        return Err(format!("{path}: choose a different move destination."));
+                    }
+                    move_to = Some(to.to_owned());
                     i += 1;
                 }
             }
@@ -197,11 +199,11 @@ pub fn parse(text: &str) -> Result<Vec<PatchOp>, String> {
                     .retain(|&(new, old)| new < chunk.new.len() && old < chunk.old.len());
             }
             chunks.retain(|c| !(c.old.is_empty() && c.new.is_empty()));
-            if chunks.is_empty() {
+            if chunks.is_empty() && move_to.is_none() {
                 return Err(format!("{path}: the update has no changes."));
             }
             ops.push(PatchOp::Update {
-                path,
+                path: path.to_owned(),
                 move_to,
                 chunks,
             });
@@ -228,18 +230,46 @@ pub fn parse(text: &str) -> Result<Vec<PatchOp>, String> {
     Ok(ops)
 }
 
-fn header(line: &str, kind: &str) -> Option<String> {
-    let rest = line.strip_prefix("***")?.trim_start();
-    let path = rest
-        .strip_prefix(kind)?
+fn heredoc_delimiter(line: &str) -> Option<&str> {
+    let delimiter = line
+        .trim()
+        .strip_prefix("apply_patch")?
         .trim_start()
-        .strip_prefix(':')?
+        .strip_prefix("<<")?
         .trim();
-    (!path.is_empty()).then(|| path.trim_matches('"').trim_matches('`').to_owned())
+    let delimiter = if let Some(quoted) = delimiter.strip_prefix('\'') {
+        quoted.strip_suffix('\'')?
+    } else if let Some(quoted) = delimiter.strip_prefix('"') {
+        quoted.strip_suffix('"')?
+    } else {
+        delimiter
+    };
+    (!delimiter.is_empty()
+        && delimiter
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(delimiter)
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    use std::path::{Component, Path};
+    Path::new(a)
+        .components()
+        .filter(|c| *c != Component::CurDir)
+        .eq(Path::new(b)
+            .components()
+            .filter(|c| *c != Component::CurDir))
+}
+
+fn header<'a>(line: &'a str, kind: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix("***")?.trim_start();
+    let path = rest.strip_prefix(kind)?.trim_start().strip_prefix(':')?;
+    // One optional separator belongs to the header, not the filename.
+    let path = path.strip_prefix(' ').unwrap_or(path);
+    (!path.is_empty()).then_some(path)
 }
 
 fn is_header(line: &str) -> bool {
-    let line = line.trim_end();
     ["Add File", "Delete File", "Update File"]
         .iter()
         .any(|kind| header(line, kind).is_some())
@@ -286,9 +316,9 @@ mod tests {
 
     #[test]
     fn accepts_common_slips() {
-        // No Begin/End, a heredoc, a bare new-file body and a chunk without @@.
+        // No Begin, a heredoc, a bare new-file body and a chunk without @@.
         let ops = parse(
-            "apply_patch <<'EOF'\n*** Add File: n.txt\nplain\n*** Update File: m.txt\n-a\n+b\nEOF",
+            "apply_patch <<'EOF'\n*** Add File: n.txt\nplain\n*** Update File: m.txt\n-a\n+b\n*** End Patch\nEOF",
         )
         .unwrap();
         assert_eq!(
@@ -306,12 +336,14 @@ mod tests {
     #[test]
     fn keeps_blank_lines_the_model_marked() {
         let ops =
-            parse("*** Add File: f\n+one\n+\n\n*** Update File: g\n@@\n-x\n+y\n \n\n").unwrap();
+            parse("*** Add File: f\n+one\n+\n\n*** Update File: g\n@@\n-x\n+y\n \n\n*** End Patch")
+                .unwrap();
         assert!(matches!(&ops[0], PatchOp::Add { content, .. } if content == "one\n\n"));
         assert!(
             matches!(&ops[1], PatchOp::Update { chunks, .. } if chunks[0].old == ["x", ""] && chunks[0].new == ["y", ""])
         );
-        let twice = parse("*** Add File: f\n+one\n*** Update File: f\n-one\n+two").unwrap();
+        let twice =
+            parse("*** Add File: f\n+one\n*** Update File: f\n-one\n+two\n*** End Patch").unwrap();
         assert_eq!(paths(&twice), ["f"]);
     }
 
@@ -320,7 +352,9 @@ mod tests {
         let patch: String = (0..20_000)
             .map(|n| format!("*** Add File: {n}\n+x\n"))
             .collect();
-        assert!(parse(&patch).unwrap_err().contains("32 files"));
+        assert!(parse(&format!("{patch}*** End Patch"))
+            .unwrap_err()
+            .contains("32 files"));
         assert!(parse(&"x".repeat(MAX_BYTES + 1))
             .unwrap_err()
             .contains("512 KiB"));
@@ -331,7 +365,7 @@ mod tests {
         for kind in ["Add File", "Update File", "Delete File"] {
             let context = format!("*** {kind}: notes.txt");
             let ops = parse(&format!(
-                "*** Update File: README.md\n@@\n-before\n+after\n {context}\n"
+                "*** Update File: README.md\n@@\n-before\n+after\n {context}\n*** End Patch"
             ))
             .unwrap();
             assert_eq!(ops.len(), 1);
@@ -345,12 +379,15 @@ mod tests {
 
     #[test]
     fn explains_what_is_wrong() {
-        assert!(parse("").unwrap_err().contains("no files"));
-        assert!(parse("*** Frob File: x").unwrap_err().contains("Expected"));
-        assert!(parse("*** Update File: x\n@@\nno prefix")
+        assert!(parse("").unwrap_err().contains("End Patch"));
+        assert!(parse("*** End Patch").unwrap_err().contains("no files"));
+        assert!(parse("*** Frob File: x\n*** End Patch")
+            .unwrap_err()
+            .contains("Expected"));
+        assert!(parse("*** Update File: x\n@@\nno prefix\n*** End Patch")
             .unwrap_err()
             .contains("prefix"));
-        assert!(parse("*** Update File: x\n")
+        assert!(parse("*** Update File: x\n*** End Patch")
             .unwrap_err()
             .contains("no changes"));
     }

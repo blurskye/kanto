@@ -1,8 +1,7 @@
-//! Settings › Chat: the composer, and how a transcript shows tool calls, thinking and
-//! codemode scripts, over a preview drawn by the chat's own row code.
+//! Settings › Chat: composer and transcript preferences, with a preview of tool calls
+//! drawn by the chat's own row code.
 
 use super::{
-    general::with_feedback,
     layout::{card, group, page, row, row_text, segment, segments, switch},
     prefs, Settings,
 };
@@ -15,11 +14,13 @@ use kanto_contracts::device_preferences::{
 use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind};
 use kanto_frontend_shared::conversations::run_projection::{ToolCall, ToolStatus};
 
-const SAVE_ERROR: &str = "Couldn't save the chat settings. Try again.";
+pub(super) const PASTE_FILES: &str = "Paste files as attachments";
+pub(super) const THINKING: &str = "Show thinking";
 
-pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> impl IntoElement {
+const SAVE_ERROR: &str = "Couldn't save the chat settings.";
+
+pub fn render(theme: Theme, cx: &mut Context<Settings>) -> impl IntoElement {
     let current = prefs::current();
-    let feedback = &settings.preference_feedback;
     let send = choices(
         "send-with",
         &[
@@ -31,80 +32,34 @@ pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> 
         theme,
         cx,
     );
-    let composer =
-        card(theme)
-            .child(with_feedback(
-                false,
-                row(theme, false)
-                    .child(row_text("Send with", "", theme))
-                    .child(send),
-                feedback,
-                "send-with",
-                theme,
-            ))
-            .when(crate::composer::clipboard_files::available(), |card| {
-                card.child(with_feedback(
-                    false,
-                    row(theme, false)
-                        .child(row_text("Paste files as attachments", "", theme))
-                        .child(switch("paste-files", current.paste_files, theme).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                let mut next = prefs::current();
-                                next.paste_files = !next.paste_files;
-                                this.save_preference("paste-files", SAVE_ERROR, next, cx);
-                            }),
-                        )),
-                    feedback,
-                    "paste-files",
-                    theme,
-                ))
-            })
-            .child(composer_toggle(
-                "composer-bottom",
-                "Composer at the bottom",
-                "Also in empty chats",
-                current.composer_bottom,
-                |prefs| &mut prefs.composer_bottom,
-                theme,
-                cx,
-            ))
-            .child(composer_toggle(
-                "composer-motion",
-                "Composer motion",
-                "",
-                current.composer_motion,
-                |prefs| &mut prefs.composer_motion,
-                theme,
-                cx,
-            ))
-            .child(with_feedback(
-                true,
+    let paste = crate::composer::clipboard_files::available();
+    let composer = card(theme)
+        .child(
+            row(theme, !paste)
+                .child(row_text("Send with", "", theme))
+                .child(send),
+        )
+        .when(paste, |card| {
+            card.child(
                 row(theme, true)
-                    .child(row_text("Copy buttons", "", theme))
-                    .child(switch("copy-actions", current.allow_copy, theme).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let current = prefs::current();
+                    .child(row_text(PASTE_FILES, "", theme))
+                    .child(switch("paste-files", current.paste_files, theme).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.save_preference(
-                                "copy-actions",
                                 SAVE_ERROR,
-                                prefs::Prefs {
-                                    allow_copy: !current.allow_copy,
-                                    ..current
-                                },
+                                move |prefs| prefs.paste_files = !current.paste_files,
                                 cx,
                             );
                         }),
                     )),
-                feedback,
-                "copy-actions",
-                theme,
-            ));
+            )
+        });
     let tools = choices(
         "tool-calls",
         &[
-            (ToolCallView::Full, "Full"),
+            (ToolCallView::Compressed, "Compact"),
             (ToolCallView::Minimal, "Minimal"),
-            (ToolCallView::Compressed, "Compressed"),
+            (ToolCallView::Full, "Full"),
         ],
         current.tool_calls,
         |prefs, value| prefs.tool_calls = value,
@@ -113,9 +68,10 @@ pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> 
     );
     let thinking = choices(
         "thinking",
+        // A marker, the thought while it streams, or always shown.
         &[
-            (ThinkingView::Compressed, "Compressed"),
-            (ThinkingView::Compact, "Compact"),
+            (ThinkingView::Compressed, "Compact"),
+            (ThinkingView::Compact, "Minimal"),
             (ThinkingView::Full, "Full"),
         ],
         current.thinking,
@@ -126,8 +82,8 @@ pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> 
     let codemode = choices(
         "codemode-calls",
         &[
-            (CodemodeCallView::Tools, "Tools"),
             (CodemodeCallView::Script, "Script"),
+            (CodemodeCallView::Tools, "Tools"),
         ],
         current.codemode_calls,
         |prefs, value| prefs.codemode_calls = value,
@@ -135,75 +91,58 @@ pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> 
         cx,
     );
     let transcript = card(theme)
-        .child(with_feedback(
-            false,
-            row(theme, false)
-                .child(row_text("Tool calls", "", theme))
-                .child(tools),
-            feedback,
-            "tool-calls",
-            theme,
-        ))
-        .child(with_feedback(
-            false,
-            row(theme, false)
-                .child(row_text("Thinking", "", theme))
-                .child(thinking),
-            feedback,
-            "thinking",
-            theme,
-        ))
-        .child(with_feedback(
-            true,
-            row(theme, true)
-                .child(row_text("Codemode calls", "", theme))
-                .child(codemode),
-            feedback,
-            "codemode-calls",
-            theme,
-        ))
         .child(
-            div()
-                .px(px(14.))
-                .pt(px(8.))
-                .pb(px(12.))
-                .border_t_1()
-                .border_color(theme.line)
-                .child(tool_preview(
-                    theme,
-                    current.tool_calls,
-                    current.codemode_calls,
-                    preview_calls(),
-                )),
-        );
+            row(theme, false)
+                .child(row_text("Show tool calls", "", theme))
+                .child(tools),
+        )
+        .child(
+            row(theme, false)
+                .child(row_text(THINKING, "", theme))
+                .child(thinking),
+        )
+        .child(
+            row(theme, true)
+                .child(row_text("Show scripts as", "", theme))
+                .child(codemode),
+        )
+        // Like the mock: the calls as tools, then the same work as its script, whatever is picked.
+        .child(preview_box(
+            tool_preview(
+                theme,
+                current.tool_calls,
+                CodemodeCallView::Tools,
+                preview_calls(),
+            ),
+            theme,
+        ))
+        .child(preview_box(
+            tool_preview(
+                theme,
+                current.tool_calls,
+                CodemodeCallView::Script,
+                preview_calls(),
+            ),
+            theme,
+        ));
     page()
         .child(group("Composer", composer))
-        .child(group("Transcript", transcript))
+        .child(group("Tool calls", transcript))
 }
 
-fn composer_toggle(
-    id: &'static str,
-    label: &'static str,
-    caption: &'static str,
-    enabled: bool,
-    field: fn(&mut prefs::Prefs) -> &mut bool,
-    theme: Theme,
-    cx: &mut Context<Settings>,
-) -> Div {
-    row(theme, false)
-        .child(row_text(label, caption, theme))
-        .child(switch(id, enabled, theme).on_click(cx.listener(
-            move |this, _: &ClickEvent, _, cx| {
-                let mut next = prefs::current();
-                let value = field(&mut next);
-                *value = !*value;
-                this.save_preference(id, SAVE_ERROR, next, cx);
-            },
-        )))
+/// One preview under the rows, split from what is above by a hairline.
+fn preview_box(preview: gpui::AnyElement, theme: Theme) -> Div {
+    div()
+        .px(px(14.))
+        .pt(px(8.))
+        .pb(px(12.))
+        .border_t_1()
+        .border_color(theme.line)
+        .child(preview)
 }
 
 /// A segmented choice that saves the picked value.
-fn choices<V: Copy + PartialEq + 'static>(
+fn choices<V: Copy + PartialEq + Send + 'static>(
     id: &'static str,
     options: &[(V, &'static str)],
     selected: V,
@@ -216,9 +155,7 @@ fn choices<V: Copy + PartialEq + 'static>(
         group = group.child(
             segment((id, index), label, value == selected, theme).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
-                    let mut next = prefs::current();
-                    set(&mut next, value);
-                    this.save_preference(id, SAVE_ERROR, next, cx);
+                    this.save_preference(SAVE_ERROR, move |prefs| set(prefs, value), cx);
                 },
             )),
         );
@@ -232,7 +169,8 @@ const PREVIEW_PATH: &str = "research/pipeline.py";
 const PREVIEW_BEFORE: &str = "def window(rows):\n    return rows[-7:]\n";
 const PREVIEW_AFTER: &str = "def window(rows):\n    if len(rows) < 7:\n        raise ValueError(\"incomplete window\")\n    return rows[-7:]\n";
 const PREVIEW_TEST: &str = "bun test v1.3.4\n\ntests/pipeline.test.ts:\n✓ keeps the last seven rows\n✓ rejects an incomplete window\n✓ keeps citations with each claim\n✓ lists both sources when they disagree\n\n 4 pass\n 0 fail\nRan 4 tests across 1 file. [182ms]";
-const PREVIEW_SCRIPT: &str = "const source = await file.read(\"research/pipeline.py\");\nawait file.patch(\"research/pipeline.py\", guard(source));\nreturn (await shell.execute(\"bun test\")).summary;";
+const PREVIEW_SCRIPT: &str = "const source = await file.read(\"research/pipeline.py\");\nawait file.patch(\"research/pipeline.py\", { find: \"return rows[-7:]\", replace: guard });\nconst run = await shell.execute(\"bun test\");\nreturn { passed: run.exit === 0 };\n";
+const PREVIEW_RESULT: &str = "{ passed: true }";
 const PREVIEW_EXEC: &str = "preview";
 
 fn preview_call(
@@ -254,7 +192,6 @@ fn preview_call(
         .ok(),
         arguments_json: "{}".into(),
         details,
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: Some(duration_ms),
     }
@@ -283,7 +220,7 @@ pub(super) fn preview_calls() -> Vec<ToolCall> {
     let audit = serde_json::json!({
         "version": 1,
         "code": PREVIEW_SCRIPT,
-        "model": { "text": "4 pass, 0 fail" },
+        "model": { "text": PREVIEW_RESULT },
         "calls": [],
     });
     vec![
@@ -302,12 +239,15 @@ pub(super) fn preview_calls() -> Vec<ToolCall> {
         preview_call(
             "preview:js:1",
             "file_read",
-            made(
-                ToolPresentationKind::Read,
-                "Read",
-                PREVIEW_PATH,
-                "file.read",
-            ),
+            ToolPresentation {
+                script_result: Some("2 lines".into()),
+                ..made(
+                    ToolPresentationKind::Read,
+                    "Read",
+                    PREVIEW_PATH,
+                    "file.read",
+                )
+            },
             read,
             100,
         ),
@@ -330,12 +270,15 @@ pub(super) fn preview_calls() -> Vec<ToolCall> {
         preview_call(
             "preview:js:3",
             "command_run",
-            made(
-                ToolPresentationKind::Command,
-                "Run",
-                "bun test",
-                "shell.execute",
-            ),
+            ToolPresentation {
+                script_result: Some("4 passed".into()),
+                ..made(
+                    ToolPresentationKind::Command,
+                    "Run",
+                    "bun test",
+                    "shell.execute",
+                )
+            },
             PREVIEW_TEST.into(),
             1400,
         ),
@@ -360,10 +303,16 @@ mod tests {
     fn the_preview_script_lists_the_methods_its_calls_used() {
         let calls = preview_calls();
         let script = tool_views::script(&calls[0], &calls[1..]);
-        assert_eq!(script.code, PREVIEW_SCRIPT);
-        assert_eq!(script.output, "4 pass, 0 fail");
+        assert_eq!(script.code.as_deref(), Some(PREVIEW_SCRIPT));
+        assert_eq!(script.output, PREVIEW_RESULT);
         let names: Vec<_> = script.calls.iter().map(|call| call.name.as_str()).collect();
         assert_eq!(names, ["file.read", "file.patch", "shell.execute"]);
+        let results: Vec<_> = script
+            .calls
+            .iter()
+            .map(|call| call.result.as_deref())
+            .collect();
+        assert_eq!(results, [Some("2 lines"), None, Some("4 passed")]);
         assert!(calls[1..]
             .iter()
             .all(|call| tool_views::parent_call_id(call).as_deref() == Some(PREVIEW_EXEC)));

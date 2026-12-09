@@ -1,53 +1,71 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kanto/src/grabber_sheet.dart';
 import 'package:kanto/src/settings/browser_profiles_page.dart';
+import 'package:kanto/src/settings/phone_settings_detail.dart';
 import 'package:kanto/src/settings/phone_settings_dropdown.dart';
 import 'package:kanto/src/theme.dart';
 
-import 'support/fake_bridge.dart';
+import 'support/banner.dart';
+import 'support/browser_profiles_fixture.dart';
 
-class BrowserProfilesFixture extends FakeBridge {
-  int revision = 5;
-  String defaultId = 'personal';
-  String? agent;
-  final profiles = {'personal': 'Personal', 'work': 'Work'};
-  Completer<void> reply = Completer<void>();
-  final writes = <Map<String, dynamic>>[];
-
-  @override
-  Future<String> phoneBrowserProfiles(String machineId) async => jsonEncode({
-    'revision': revision,
-    'default_profile': defaultId,
-    'agent_profile': agent,
-    'profiles': [
-      for (final profile in profiles.entries) {'id': profile.key, 'name': profile.value},
-    ],
-  });
-
-  @override
-  Future<String> phoneChangeBrowserProfiles(String machineId, String requestJson) async {
-    final request = jsonDecode(requestJson) as Map<String, dynamic>;
-    writes.add(request);
-    await reply.future;
-    final change = request['change'] as Map<String, dynamic>;
-    final id = change['id'] as String?;
-    switch (change['action']) {
-      case 'create': profiles['new'] = change['name'] as String;
-      case 'rename': profiles[id!] = change['name'] as String;
-      case 'set_default': defaultId = id!;
-      case 'set_agent': agent = id;
-      case 'delete': profiles.remove(id);
-    }
-    revision++;
-    return phoneBrowserProfiles(machineId);
-  }
+Future<void> _pumpPage(WidgetTester tester, BrowserProfilesFixture bridge) async {
+  tester.view.physicalSize = const Size(390, 1200);
+  tester.view.devicePixelRatio = 1;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  await tester.pumpWidget(MaterialApp(
+    theme: kantoTheme(Brightness.light),
+    home: BrowserProfilesPage(bridge: bridge, machineId: 'a'),
+  ));
+  await tester.pumpAndSettle();
 }
 
 void main() {
-  testWidgets('a rejected agent profile stays selected and clears on edit', (
+  testWidgets('clear browsing data asks first, then says it cleared', (
+    tester,
+  ) async {
+    final bridge = BrowserProfilesFixture();
+    await _pumpPage(tester, bridge);
+    expect(find.text('Browsing data'), findsOneWidget);
+
+    await tester.tap(find.text('Clear browsing data'));
+    await tester.pumpAndSettle();
+    expect(find.text('Clear browsing data?'), findsOneWidget);
+    expect(
+      find.text(
+        'Saved pages and history in the Kanto browser are removed. '
+        'Sign-ins stay.',
+      ),
+      findsOneWidget,
+    );
+    // The confirm sheet closes on a tap outside it.
+    await tester.tapAt(const Offset(10, 10));
+    await tester.pumpAndSettle();
+    expect(bridge.browsingDataClears, 0);
+
+    await tester.tap(find.text('Clear browsing data'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(bridge.browsingDataClears, 1);
+    expect(find.text('Cleared'), findsOneWidget);
+  });
+
+  testWidgets('a failed clear says so in one line', (tester) async {
+    final bridge = BrowserProfilesFixture()..clearBrowsingDataFails = true;
+    await _pumpPage(tester, bridge);
+    await tester.tap(find.text('Clear browsing data'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Clear'));
+    await tester.pumpAndSettle();
+    expect(find.text("Couldn't clear browsing data."), findsOneWidget);
+    expect(find.textContaining('private detail'), findsNothing);
+  });
+
+  testWidgets('an unconfirmed agent change keeps the selection and says so', (
     tester,
   ) async {
     final bridge = BrowserProfilesFixture();
@@ -59,27 +77,25 @@ void main() {
     final picker = find.byType(PhoneSettingsDropdown<String>);
     await tester.tap(picker);
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ListTile, 'Work').last);
+    await tester.tap(find.widgetWithText(PhoneSheetRow, 'Work'));
     await tester.pumpAndSettle();
     bridge.reply.completeError(StateError('private detail'));
     await tester.pumpAndSettle();
     expect(find.text('Separate session (signed out)'), findsOneWidget);
-    final error = find.text("Couldn't change the agent profile. Try again.");
-    expect(error, findsOneWidget);
-    await tester.tap(find.text('Add profile'));
-    await tester.pumpAndSettle();
-    expect(find.text('New profile'), findsOneWidget);
-    expect(error, findsNothing);
+    expect(bannerWith("Couldn't confirm the profile change."), findsOneWidget);
+    await waitOutBanner(tester);
+    expect(banner, findsNothing);
+    expect(find.text('Separate session (signed out)'), findsOneWidget);
   });
 
   const cases = [
-    ('create', 'Save', "Couldn't save the profile. Try again."),
-    ('rename', 'Save', "Couldn't save the profile. Try again."),
-    ('set_default', 'Make default', "Couldn't change the default profile. Try again."),
-    ('delete', 'Delete', "Couldn't delete the profile. Try again."),
-    ('set_agent', 'Agent profile', "Couldn't change the agent profile. Try again."),
+    ('create', 'Save'),
+    ('rename', 'Save'),
+    ('set_default', 'Make default'),
+    ('delete', 'Delete'),
+    ('set_agent', 'Agent profile'),
   ];
-  for (final (action, label, failure) in cases) {
+  for (final (action, label) in cases) {
     for (final succeeds in [false, true]) {
       testWidgets('$action profile: pending and completion ($succeeds)', (tester) async {
         final bridge = BrowserProfilesFixture();
@@ -88,6 +104,14 @@ void main() {
           home: BrowserProfilesPage(bridge: bridge, machineId: 'a'),
         ));
         await tester.pumpAndSettle();
+        final staleDelete = action == 'delete' && !succeeds;
+        Future<void>? refresh;
+        if (staleDelete) {
+          bridge.refreshGate = Completer<void>();
+          refresh = tester.widget<PhoneSettingsDetail>(
+            find.byType(PhoneSettingsDetail),
+          ).onRefresh!();
+        }
         Finder control;
         if (action == 'set_agent') {
           control = find.byType(PhoneSettingsDropdown<String>);
@@ -109,6 +133,14 @@ void main() {
           await tester.tap(control);
           if (action == 'delete') {
             await tester.pumpAndSettle();
+            expect(find.text('Delete Work?'), findsOneWidget);
+            if (staleDelete) {
+              bridge.revision = 6;
+              bridge.profiles['work'] = 'Renamed work';
+              bridge.refreshGate!.complete();
+              await refresh;
+              await tester.pumpAndSettle();
+            }
             await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
           }
         }
@@ -123,14 +155,29 @@ void main() {
           PhoneSettingsDropdown<String>(:final onChanged) => onChanged,
           _ => throw StateError('Wrong control'),
         }, isNull);
-        if (succeeds) {
+        if (succeeds || staleDelete) {
           bridge.reply.complete();
         } else {
           bridge.reply.completeError(StateError('private detail'));
         }
         await tester.pumpAndSettle();
-        expect(find.text(failure), succeeds ? findsNothing : findsOneWidget);
+        final message = switch (action) {
+          'set_agent' => "Couldn't confirm the profile change.",
+          'set_default' => "Couldn't change the default profile.",
+          'delete' when staleDelete =>
+            'Profiles changed. Review them before trying again.',
+          'delete' => "Couldn't delete the profile.",
+          _ => "Couldn't save the profile.",
+        };
+        expect(find.text(message), succeeds ? findsNothing : findsOneWidget);
         expect(find.textContaining('private detail'), findsNothing);
+        if (staleDelete) {
+          expect(bridge.profiles['work'], 'Renamed work');
+          await tester.tap(control);
+          await tester.pumpAndSettle();
+          expect(find.text('Delete Renamed work?'), findsOneWidget);
+          expect(bridge.writes, hasLength(1));
+        }
         if (!succeeds) return;
         switch (action) {
           case 'create' || 'rename': expect(find.text('Research').hitTestable(), findsOneWidget);

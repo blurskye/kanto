@@ -1,7 +1,10 @@
 //! Human run projection, terminal results and bounded progress output.
 
 use super::*;
-use crate::app::parse_thinking;
+use crate::app::{
+    parse_thinking,
+    tests::{local_target, stream_frame},
+};
 use kanto_contracts::{providers::ThinkingVariant, runs::AgentEvent};
 
 fn pending_question() -> kanto_contracts::runs::questions::PendingQuestion {
@@ -13,6 +16,7 @@ fn pending_question() -> kanto_contracts::runs::questions::PendingQuestion {
         chat_id: 7,
         run_id: "run".into(),
         tool_call_id: "ask".into(),
+        handoff: None,
         questions: vec![Question {
             question: "Which release?".into(),
             header: None,
@@ -57,22 +61,16 @@ fn waiting_run(
 /// Stream bytes as the daemon writes them: one server binary frame per event.
 fn stream_of(events: &[kanto_contracts::runs::AgentEvent]) -> Vec<u8> {
     use kanto_contracts::runs::SequencedAgentEvent;
-    let mut bytes = Vec::new();
-    for (index, event) in events.iter().enumerate() {
-        let payload = serde_json::to_vec(&SequencedAgentEvent {
-            sequence: index as i64 + 1,
-            event: event.clone(),
+    events
+        .iter()
+        .enumerate()
+        .flat_map(|(index, event)| {
+            stream_frame(SequencedAgentEvent {
+                sequence: index as i64 + 1,
+                event: event.clone(),
+            })
         })
-        .unwrap();
-        if payload.len() < 126 {
-            bytes.extend([0x82, payload.len() as u8]);
-        } else {
-            bytes.extend([0x82, 126]);
-            bytes.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        }
-        bytes.extend(payload);
-    }
-    bytes
+        .collect()
 }
 
 #[test]
@@ -92,12 +90,22 @@ fn a_pending_question_is_visible_and_returns_a_recoverable_handoff() {
         _ => ScriptReply::Json(404, serde_json::json!(null)),
     });
     let session = fixture_session(&daemon.origin);
-    for json in [false, true] {
+    for (json, target, command) in [
+        (false, local_target(), "kanto"),
+        (
+            true,
+            Target::Paired {
+                machine: "srv_test".into(),
+            },
+            "kanto --machine srv_test",
+        ),
+    ] {
         let mut output = Vec::new();
         let mut error = Vec::new();
         let failure = runtime()
             .block_on(consume_run(
                 &session,
+                &target,
                 "run",
                 7,
                 json,
@@ -111,8 +119,11 @@ fn a_pending_question_is_visible_and_returns_a_recoverable_handoff() {
             failure.contains("waiting for your answer, not stopped"),
             "{failure}"
         );
-        assert!(failure.contains("kanto tui"), "{failure}");
-        assert!(failure.contains("kanto resume --chat 7"), "{failure}");
+        assert!(failure.contains(&format!("{command} tui")), "{failure}");
+        assert!(
+            failure.contains(&format!("{command} resume --chat 7")),
+            "{failure}"
+        );
         let visible = String::from_utf8(error).unwrap();
         assert!(visible.contains("Which release?"));
         assert!(visible.contains("1) Stable"));
@@ -124,10 +135,18 @@ fn a_pending_question_is_visible_and_returns_a_recoverable_handoff() {
 fn a_question_answered_at_the_terminal_is_sent_and_the_run_continues() {
     use crate::app::tests::{fixture_session, runtime, ScriptReply, ScriptedDaemon};
     use kanto_contracts::runs::{questions::QuestionStatus, AgentEvent};
-    let question = pending_question();
+    let mut question = pending_question();
+    question.questions[0].multi_select = true;
+    question.questions[0].allow_other = true;
+    let mut second = question.questions[0].clone();
+    second.question = "Which build?".into();
+    question.questions.push(second);
     let mut answered = question.clone();
     answered.status = QuestionStatus::Answered;
-    answered.answers = Some(vec![vec!["Preview".into()]]);
+    answered.answers = Some(vec![
+        vec!["Preview".into(), "Canary, nightly".into()],
+        vec!["999".into()],
+    ]);
     answered.answered_at = Some(2);
     let stream = stream_of(&[
         AgentEvent::QuestionUpdated {
@@ -150,12 +169,13 @@ fn a_question_answered_at_the_terminal_is_sent_and_the_run_continues() {
         _ => ScriptReply::Json(404, serde_json::json!(null)),
     });
     let session = fixture_session(&daemon.origin);
-    let mut input = std::io::Cursor::new(b"2\n".to_vec());
+    let mut input = std::io::Cursor::new(b"\xff\n2\nCanary, nightly\n\n999\n".to_vec());
     let mut output = Vec::new();
     let mut error = Vec::new();
     runtime()
         .block_on(consume_run(
             &session,
+            &local_target(),
             "run",
             7,
             false,
@@ -172,13 +192,17 @@ fn a_question_answered_at_the_terminal_is_sent_and_the_run_continues() {
         .1
         .clone();
     assert_eq!(sent["question_id"], "question");
-    assert_eq!(sent["answers"], serde_json::json!([["Preview"]]));
+    assert_eq!(
+        sent["answers"],
+        serde_json::json!([["Preview", "Canary, nightly"], ["999"]])
+    );
     let visible = String::from_utf8(error).unwrap();
+    assert!(visible.contains("isn't valid UTF-8"), "{visible}");
     assert!(visible.contains("kanto: answer sent"), "{visible}");
 }
 
 #[test]
-fn a_question_raised_during_a_script_call_is_answered_the_same_way() {
+fn a_question_with_a_lost_answer_reply_can_finish_after_observed_resolution() {
     use crate::app::tests::{fixture_session, runtime, ScriptReply, ScriptedDaemon};
     use kanto_contracts::runs::{questions::QuestionStatus, AgentEvent};
     let mut question = pending_question();
@@ -202,14 +226,25 @@ fn a_question_raised_during_a_script_call_is_answered_the_same_way() {
         },
         AgentEvent::RunCompleted,
     ]);
-    let active = waiting_run(&question);
+    let mut active = waiting_run(&question);
+    active.snapshot_sequence = 2;
+    let mut resolved = active.clone();
+    resolved.pending_questions.clear();
+    resolved.snapshot_sequence = 3;
+    let submitted = std::sync::atomic::AtomicBool::new(false);
     let daemon = ScriptedDaemon::start(move |path, _| match path {
         kanto_contracts::daemon::observation::RUN_EVENTS => ScriptReply::Stream(stream.clone()),
         kanto_contracts::daemon::observation::RUN_SNAPSHOT => {
-            ScriptReply::Json(200, serde_json::to_value(&active).unwrap())
+            let snapshot = if submitted.load(std::sync::atomic::Ordering::SeqCst) {
+                &resolved
+            } else {
+                &active
+            };
+            ScriptReply::Json(200, serde_json::to_value(snapshot).unwrap())
         }
         "/api/agent/run/question/answer" => {
-            ScriptReply::Json(200, serde_json::to_value(&answered).unwrap())
+            submitted.store(true, std::sync::atomic::Ordering::SeqCst);
+            ScriptReply::Lost
         }
         _ => ScriptReply::Json(404, serde_json::json!(null)),
     });
@@ -220,6 +255,7 @@ fn a_question_raised_during_a_script_call_is_answered_the_same_way() {
     runtime()
         .block_on(consume_run(
             &session,
+            &local_target(),
             "run",
             7,
             false,
@@ -236,6 +272,13 @@ fn a_question_raised_during_a_script_call_is_answered_the_same_way() {
         .1
         .clone();
     assert_eq!(sent["answers"], serde_json::json!([["Stable"]]));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|(path, _)| path == kanto_contracts::daemon::observation::RUN_SNAPSHOT)
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -380,29 +423,34 @@ fn a_question_replayed_after_its_run_finished_does_not_stop_the_command() {
     let mut finished = waiting_run(&question);
     finished.status = RunLifecycleState::Completed;
     finished.pending_questions = Vec::new();
-    let daemon = ScriptedDaemon::start(move |path, _| match path {
-        kanto_contracts::daemon::observation::RUN_EVENTS => ScriptReply::Stream(stream.clone()),
-        kanto_contracts::daemon::observation::RUN_SNAPSHOT => {
-            ScriptReply::Json(200, serde_json::to_value(&finished).unwrap())
-        }
-        _ => ScriptReply::Json(404, serde_json::json!(null)),
-    });
-    let session = fixture_session(&daemon.origin);
-    let mut output = Vec::new();
-    let mut error = Vec::new();
-    runtime()
-        .block_on(consume_run(
-            &session,
-            "run",
-            7,
-            false,
-            None,
-            &mut output,
-            &mut error,
-        ))
-        .unwrap();
-    let visible = String::from_utf8(error).unwrap();
-    assert!(!visible.contains("waiting for your answer"), "{visible}");
+    for snapshot_available in [true, false] {
+        let stream = stream.clone();
+        let finished = finished.clone();
+        let daemon = ScriptedDaemon::start(move |path, _| match path {
+            kanto_contracts::daemon::observation::RUN_EVENTS => ScriptReply::Stream(stream.clone()),
+            kanto_contracts::daemon::observation::RUN_SNAPSHOT if snapshot_available => {
+                ScriptReply::Json(200, serde_json::to_value(&finished).unwrap())
+            }
+            _ => ScriptReply::Json(404, serde_json::json!(null)),
+        });
+        let session = fixture_session(&daemon.origin);
+        let mut output = Vec::new();
+        let mut error = Vec::new();
+        runtime()
+            .block_on(consume_run(
+                &session,
+                &local_target(),
+                "run",
+                7,
+                false,
+                None,
+                &mut output,
+                &mut error,
+            ))
+            .unwrap();
+        let visible = String::from_utf8(error).unwrap();
+        assert!(!visible.contains("waiting for your answer"), "{visible}");
+    }
 }
 
 #[test]

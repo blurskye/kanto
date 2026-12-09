@@ -3,28 +3,42 @@ use super::*;
 use crate::providers::accounts::observation::Observation;
 use kanto_contracts::providers::{catalog::*, metadata::Model, payg, quota, usage::ProviderUsage};
 
-pub(crate) async fn fixture() -> Database {
-    let db = Database::connect("sqlite::memory:").await.unwrap();
-    crate::storage::db::queries::identity::migrate(&db)
+pub(crate) struct Fixture {
+    pub(crate) owner: crate::identity::caller::AuthenticatedCaller,
+    storage: crate::storage::db::test_support::Fixture,
+}
+
+impl std::ops::Deref for Fixture {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.storage.database
+    }
+}
+
+pub(crate) async fn fixture() -> Fixture {
+    let storage = crate::storage::db::test_support::Fixture::sqlite().await;
+    let db = &storage.database;
+    for id in ["owner", "other", "disabled"] {
+        crate::storage::db::test_support::seed_user(db, id).await;
+    }
+    sqlx::query("update users set enabled=0 where id='disabled'")
+        .execute(db.pool())
         .await
         .unwrap();
-    crate::storage::db::queries::providers::create_provider_tables(&db)
+    for (run, owner) in [("run", "owner"), ("other-run", "other")] {
+        crate::storage::db::queries::runs::fixture::insert_agent_run(
+            db,
+            run,
+            1,
+            &serde_json::json!({"execution_principal":owner}).to_string(),
+        )
         .await
         .unwrap();
-    sqlx::query("insert into users values('owner','owner','admin',true,0,0),('other','other','admin',true,0,0),('disabled','disabled','admin',false,0,0)").execute(db.pool()).await.unwrap();
-    sqlx::query("create table agent_runs(id text primary key, lifecycle_status text, cancel_requested_at integer, request_json text, chat_id integer not null default 1)").execute(db.pool()).await.unwrap();
-    sqlx::query("insert into agent_runs(id,lifecycle_status,cancel_requested_at,request_json) values('run','running',null,'{\"execution_principal\":\"owner\"}'),('other-run','running',null,'{\"execution_principal\":\"other\"}')").execute(db.pool()).await.unwrap();
-    crate::storage::db::migrations::provider_pools::migrate(&db)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::provider_operations::migrate(&db)
-        .await
-        .unwrap();
-    crate::storage::db::migrations::provider_usage::migrate(&db)
-        .await
-        .unwrap();
+        crate::runs::lifecycle::mark_running(db, run).await.unwrap();
+    }
     seed_account(
-        &db,
+        db,
         "owner",
         "openai",
         "a",
@@ -32,7 +46,7 @@ pub(crate) async fn fixture() -> Database {
     )
     .await;
     seed_account(
-        &db,
+        db,
         "owner",
         "claude",
         "b",
@@ -40,14 +54,22 @@ pub(crate) async fn fixture() -> Database {
     )
     .await;
     seed_account(
-        &db,
+        db,
         "other",
         "openai",
         "foreign",
         model("gpt-6", ModelProtocol::OpenAiResponses),
     )
     .await;
-    db
+    let store = crate::storage::installed::DurableStore::from_test_database(
+        db.clone(),
+        storage.root.clone(),
+    );
+    let resources = crate::resources::RuntimeResources::from_store(store, &storage.root).unwrap();
+    let owner = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
+    Fixture { owner, storage }
 }
 /// Extra tables/grant used by foreground-media reservation fixtures.
 pub(crate) async fn media_project(database: &Database) {
@@ -262,7 +284,7 @@ async fn pressure_and_uncertainty_survive_transactions_without_double_settlement
     assert!(begin_dispatch(&mut tx, "owner", "r", "run").await.unwrap());
     assert!(!begin_dispatch(&mut tx, "owner", "r", "run").await.unwrap());
     assert!(
-        settle(&mut tx, "owner", "r", "unknown", false, None, None, 2)
+        settle(&mut tx, "owner", "r", "unknown", false, false, None, None, 2)
             .await
             .unwrap()
     );
@@ -281,16 +303,32 @@ async fn pressure_and_uncertainty_survive_transactions_without_double_settlement
             .unwrap(),
         "retained uncertainty holds no live slot"
     );
-    assert!(
-        settle(&mut tx, "owner", "r", "completed", false, None, Some(13), 3)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !settle(&mut tx, "owner", "r", "completed", false, None, Some(13), 4)
-            .await
-            .unwrap()
-    );
+    assert!(settle(
+        &mut tx,
+        "owner",
+        "r",
+        "completed",
+        false,
+        false,
+        None,
+        Some(13),
+        3
+    )
+    .await
+    .unwrap());
+    assert!(!settle(
+        &mut tx,
+        "owner",
+        "r",
+        "completed",
+        false,
+        false,
+        None,
+        Some(13),
+        4
+    )
+    .await
+    .unwrap());
     assert_eq!(
         pressure(&mut tx, Some("a"), None, None)
             .await
@@ -339,7 +377,7 @@ async fn startup_closes_abandoned_slots_by_dispatch_state() {
             .active,
         2
     );
-    end_abandoned_in(&mut tx, 2).await.unwrap();
+    end_abandoned_in(&mut tx, 101).await.unwrap();
     tx.commit().await.unwrap();
     let mut tx = db.transaction().await.unwrap();
     let never = attempts(&mut tx, "owner", "logical-a").await.unwrap();
@@ -356,9 +394,10 @@ async fn startup_closes_abandoned_slots_by_dispatch_state() {
     assert_eq!((p.active, p.tokens), (0, 20));
     tx.commit().await.unwrap();
     let query = super::super::usage_reporting::tests::query();
-    let first = super::super::usage_reporting::report_rows(&db, "owner", &query)
+    let (first, truncated) = super::super::usage_reporting::report_rows(&db, "owner", &query)
         .await
         .unwrap();
+    assert!(!truncated);
     for row in &first {
         assert_eq!(
             row.outcome,
@@ -373,13 +412,13 @@ async fn startup_closes_abandoned_slots_by_dispatch_state() {
     }
     assert_eq!(first.len(), 2);
     let mut tx = db.write_transaction().await.unwrap();
-    end_abandoned_in(&mut tx, 3).await.unwrap();
+    end_abandoned_in(&mut tx, 102).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(
         super::super::usage_reporting::report_rows(&db, "owner", &query)
             .await
             .unwrap(),
-        first
+        (first, false)
     );
 }
 #[tokio::test]
@@ -405,6 +444,7 @@ async fn an_original_durable_dispatch_marker_cannot_be_refunded_as_volatile_unse
         "original-unsent",
         "not_sent",
         true,
+        false,
         None,
         Some(0),
         2
@@ -429,6 +469,7 @@ async fn an_original_durable_dispatch_marker_cannot_be_refunded_as_volatile_unse
         "original-dispatched",
         "not_sent",
         true,
+        false,
         None,
         Some(0),
         3
@@ -447,6 +488,7 @@ async fn an_original_durable_dispatch_marker_cannot_be_refunded_as_volatile_unse
         "original-dispatched",
         "unknown",
         false,
+        false,
         None,
         None,
         3
@@ -459,6 +501,7 @@ async fn an_original_durable_dispatch_marker_cannot_be_refunded_as_volatile_unse
         "original-dispatched",
         "not_sent",
         true,
+        false,
         None,
         Some(0),
         4
@@ -540,4 +583,86 @@ async fn reservation_and_pool_writes_roll_back_together() {
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn account_removal_drops_only_its_targets_and_revises_affected_pools() {
+    let db = fixture().await;
+    let mut view = pool("impacted");
+    view.configuration.members = ["a", "b"]
+        .map(|account| PoolMember {
+            provider_id: "openai".into(),
+            account_id: account.into(),
+            enabled: true,
+            priority: 1,
+            weight: 1,
+        })
+        .to_vec();
+    view.configuration.aliases = ["one", "two"]
+        .map(|slug| AliasDraft {
+            id: Some(slug.into()),
+            slug: slug.into(),
+            label: slug.into(),
+            declared_identity: "same".into(),
+            requirements: Default::default(),
+            targets: ["a", "b"]
+                .map(|account| TargetDraft {
+                    id: Some(format!("{slug}-{account}")),
+                    provider_id: "openai".into(),
+                    account_id: account.into(),
+                    model_id: "model".into(),
+                    protocol: ModelProtocol::OpenAiResponses,
+                    enabled: true,
+                    priority: None,
+                    weight: None,
+                })
+                .to_vec(),
+        })
+        .to_vec();
+
+    let mut tx = db.write_transaction().await.unwrap();
+    assert!(save(&mut tx, "owner", &view, 0, 1, "save").await.unwrap());
+    assert!(save(&mut tx, "other", &pool("unrelated"), 0, 1, "save")
+        .await
+        .unwrap());
+    assert_eq!(
+        account_route_count_in(&mut tx, "other", "openai", "a")
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        account_route_count_in(&mut tx, "owner", "openai", "a")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        remove_account_in(&mut tx, "owner", "openai", "a", 2)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        account_route_count_in(&mut tx, "owner", "openai", "a")
+            .await
+            .unwrap(),
+        0
+    );
+    let updated = load(&mut tx, "owner", &view.id).await.unwrap().unwrap();
+    assert_eq!(updated.revision, 2);
+    assert_eq!(updated.configuration.members[0].account_id, "b");
+    for alias in updated.configuration.aliases {
+        assert_eq!(alias.targets.len(), 1);
+        assert_eq!(alias.targets[0].account_id, "b");
+    }
+    assert_eq!(
+        load(&mut tx, "other", "unrelated")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision,
+        1
+    );
+    tx.commit().await.unwrap();
 }

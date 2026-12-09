@@ -1,4 +1,5 @@
 use super::*;
+use kanto_contracts::providers::wire::completes_turn;
 
 fn frame(value: Value) -> String {
     format!("data: {value}\n\n")
@@ -6,7 +7,7 @@ fn frame(value: Value) -> String {
 
 #[test]
 fn multiline_events_wait_for_blank_lines_across_chunk_splits() {
-    for newline in ["\n", "\r\n"] {
+    for newline in ["\n", "\r\n", "\r"] {
         let wire = format!("event: message{newline}data: {{\"choices\":[{newline}: comment{newline}data: {{\"delta\":{{\"content\":\"hello\"}}}}]}}{newline}{newline}");
         for split in 0..=wire.len() {
             let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
@@ -61,24 +62,44 @@ fn completed_lines_and_pending_tools_are_bounded() {
             }
             _ => json!({"type":"toolcall_delta","contentIndex":index,"delta":text}),
         };
+        let start = |index| match protocol {
+            ModelProtocol::AnthropicMessages => Some(json!({
+                "type":"content_block_start","index":index,
+                "content_block":{"type":"tool_use","id":"c","name":"read","input":{}}
+            })),
+            ModelProtocol::RadiusMessages => Some(json!({
+                "type":"toolcall_start","contentIndex":index,"id":"c","toolName":"read"
+            })),
+            _ => None,
+        };
         let mut parser = ProtocolStreamParser::new(protocol, vec![]);
+        if let Some(event) = start(0) {
+            parser.push(&frame(event)).unwrap();
+        }
+        let identity_bytes = parser
+            .tool_calls
+            .get(&0)
+            .map_or(0, |call| call.id.len() + call.name.len());
+        let argument_bytes = MAX_PENDING_TOOL_BYTES - identity_bytes;
         let fragment = "x".repeat(16 * 1024);
-        for _ in 0..MAX_PENDING_TOOL_BYTES / fragment.len() {
+        for _ in 0..argument_bytes / fragment.len() {
             parser.push(&frame(argument(0, &fragment))).unwrap();
         }
+        let tail = &fragment[..argument_bytes % fragment.len()];
+        parser.push(&frame(argument(0, tail))).unwrap();
         assert!(parser.push(&frame(argument(0, "x"))).is_err());
-        assert_eq!(
-            parser.tool_calls[&0].arguments.len(),
-            MAX_PENDING_TOOL_BYTES
-        );
+        assert_eq!(parser.tool_calls[&0].arguments.len(), argument_bytes);
         assert!(parser.finish().unwrap().is_empty());
         let mut parser = ProtocolStreamParser::new(protocol, vec![]);
         for index in 0..MAX_PENDING_TOOL_CALLS {
+            if let Some(event) = start(index) {
+                parser.push(&frame(event)).unwrap();
+            }
             parser.push(&frame(argument(index, "x"))).unwrap();
         }
-        assert!(parser
-            .push(&frame(argument(MAX_PENDING_TOOL_CALLS, "x")))
-            .is_err());
+        let overflow =
+            start(MAX_PENDING_TOOL_CALLS).unwrap_or_else(|| argument(MAX_PENDING_TOOL_CALLS, "x"));
+        assert!(parser.push(&frame(overflow)).is_err());
         assert_eq!(parser.tool_calls.len(), MAX_PENDING_TOOL_CALLS);
     }
 }
@@ -103,7 +124,7 @@ fn semantic_terminals_stop_input_but_keep_final_usage_and_tools() {
         (
             ModelProtocol::AnthropicMessages,
             frame(
-                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"answer"}}),
             ) + &frame(
                 json!({"type":"message_delta","usage":{"input_tokens":12,"output_tokens":3},"delta":{"stop_reason":"end_turn"}}),
             ),
@@ -231,6 +252,49 @@ fn refusals_preserve_public_text_and_prevent_reasoning_promotion() {
         }));
         assert!(parser.finish().unwrap().is_empty());
     }
+    let earlier_and_later = json!({"type":"message","role":"assistant","content":[
+        {"type":"refusal","refusal":"First. "},
+        {"type":"refusal","refusal":"Second."}
+    ]});
+    let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiResponses, vec![]);
+    let events = parser
+        .push(&frame(json!({
+            "type":"response.refusal.delta","output_index":0,"content_index":1,"delta":"Second"
+        })))
+        .unwrap();
+    assert!(events.is_empty(), "the earlier part might be final-only");
+    let events = parser
+        .push(&frame(json!({
+            "type":"response.output_text.delta","output_index":1,"content_index":0,"delta":" After."
+        })))
+        .unwrap();
+    assert!(events.is_empty(), "later text must not overtake a refusal");
+    let later_text = json!({"type":"message","role":"assistant","content":[
+        {"type":"output_text","text":" After."}
+    ]});
+    let events = parser
+        .push(&frame(json!({
+            "type":"response.completed","response":{"output":[earlier_and_later,later_text]}
+        })))
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![
+            ChatStreamEvent::Delta {
+                text: "First. ".into(),
+            },
+            ChatStreamEvent::Delta {
+                text: "Second.".into(),
+            },
+            ChatStreamEvent::Delta {
+                text: " After.".into(),
+            },
+            ChatStreamEvent::Finish {
+                reason: FinishReason::ContentFilter,
+            },
+        ]
+    );
+
     let response = super::super::extract::normalize_response(
         ModelProtocol::OpenAiResponses,
         &json!({"status":"completed","output":[item]}),
@@ -247,11 +311,16 @@ fn provider_error_envelopes_preserve_prefix_and_safe_classification() {
         (
             ModelProtocol::OpenAiCompatible,
             json!({"choices":[{"delta":{"content":"answer 字"}}]}),
+            json!({"type":"error","code":"rate_limit_exceeded","message":"secret-token"}),
+        ),
+        (
+            ModelProtocol::OpenAiCompatible,
+            json!({"choices":[{"delta":{"content":"answer 字"}}]}),
             json!({"error":{"code":"rate_limit_exceeded","message":"secret-token"}}),
         ),
         (
             ModelProtocol::AnthropicMessages,
-            json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"answer 字"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"answer 字"}}),
             json!({"type":"error","error":{"type":"overloaded_error","message":"secret-token"}}),
         ),
     ] {
@@ -281,7 +350,7 @@ fn provider_error_envelopes_preserve_prefix_and_safe_classification() {
                     text: "answer 字".into()
                 }));
             }
-            assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::Error { message, retryable: true } if message == "[redacted]")));
+            assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::Error { message, retryable: false } if message == "[REDACTED]")));
             assert!(!serde_json::to_string(&events)
                 .unwrap()
                 .contains("secret-token"));
@@ -312,7 +381,7 @@ fn anthropic_final_usage_keeps_cache_inclusive_input() {
         assert!(matches!(
             events[0],
             ChatStreamEvent::Usage {
-                input_tokens: Some(1210) | None,
+                input_tokens: Some(1210),
                 output_tokens: Some(30),
                 cache_read_tokens: Some(1000),
                 cache_write_tokens: Some(200)
@@ -352,11 +421,12 @@ fn anthropic_replay_appends_many_multilingual_fragments_exactly() {
     capture.push(protocol, &json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}})).unwrap();
     let fragment = "思考 🦀 آخر\r\n";
     for _ in 0..10000 {
-        capture.push(protocol, &json!({"type":"content_block_delta","index":0,"delta":{"thinking":fragment,"signature":"sig"}})).unwrap();
+        capture.push(protocol, &json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":fragment}})).unwrap();
+        capture.push(protocol, &json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}})).unwrap();
         capture
             .push(
                 protocol,
-                &json!({"type":"content_block_delta","index":1,"delta":{"text":fragment}}),
+                &json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":fragment}}),
             )
             .unwrap();
     }
@@ -396,10 +466,7 @@ fn function_call_finish_requires_delivered_tools() {
     ] {
         let reason = normalize_finish_reason("function_call");
         assert_eq!(reason, FinishReason::ToolCalls);
-        assert!(!crate::providers::inference::framing::completes_turn(
-            Some(&reason),
-            0
-        ));
+        assert!(!completes_turn(Some(&reason), 0));
         let raw = json!({"choices":[{"message":{"tool_calls":[{"id":"c","function":{"name":"read","arguments":"{}"}}]},"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"function_call"}]});
         let mut parser = ProtocolStreamParser::new(protocol, vec![]);
         let mut events = parser.push(&frame(raw.clone())).unwrap();
@@ -447,37 +514,71 @@ fn missing_tool_indexes_still_enforce_pending_call_bound() {
     for index in 0..MAX_PENDING_TOOL_CALLS {
         parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"id":format!("c{index}"),"function":{"name":"read"}}]}}]}))).unwrap();
     }
-    assert!(parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"id":"overflow","function":{"name":"read"}}]}}]}))).is_err());
+    let events = parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"id":"overflow","function":{"name":"read"}}]}}]}))).unwrap();
+    assert_eq!(events.len(), MAX_PENDING_TOOL_CALLS + 1);
+    assert!(events[..MAX_PENDING_TOOL_CALLS]
+        .iter()
+        .all(|event| matches!(event, ChatStreamEvent::ToolCallStart { .. })));
+    assert!(matches!(events.last(), Some(ChatStreamEvent::Error { .. })));
+    assert_eq!(parser.tool_calls.len(), MAX_PENDING_TOOL_CALLS);
+    assert!(parser.finish().unwrap().is_empty());
 }
 
 #[test]
 fn missing_tool_identity_rejects_ambiguous_sparse_delta() {
     let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
     parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}},{"index":1,"id":"b","function":{"name":"write"}}]}}]}))).unwrap();
-    let error = parser
-        .push(&frame(
-            json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}),
-        ))
-        .unwrap_err();
-    assert!(error.to_string().contains("ambiguous"));
+    assert_ambiguous_tool_delta(
+        &mut parser,
+        json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}),
+        2,
+    );
     assert!(parser.finish().unwrap().is_empty());
 }
 
 #[test]
-fn repeated_tool_names_do_not_change_argument_fragments() {
-    let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
-    for arguments in ["{\"path\":", "\"x\"}"] {
-        parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":arguments}}]}}]}))).unwrap();
+fn equal_chat_name_deltas_append_but_alibaba_full_names_do_not() {
+    for (protocol, offered, name) in [
+        (
+            ModelProtocol::OpenAiCompatible,
+            &["read", "readread"][..],
+            "readread",
+        ),
+        (
+            ModelProtocol::AlibabaChatCompletions,
+            &["read", "readread"][..],
+            "read",
+        ),
+        (
+            ModelProtocol::AlibabaChatCompletions,
+            &["readread"][..],
+            "read",
+        ),
+    ] {
+        let tools = offered
+            .iter()
+            .map(|&name| ToolDefinition {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            })
+            .collect();
+        let mut parser = ProtocolStreamParser::new(protocol, tools);
+        for arguments in ["{\"path\":", "\"x\"}"] {
+            parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":arguments}}]}}]}))).unwrap();
+        }
+        let events = parser.finish().unwrap();
+        assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::ToolCallStart { name: observed, .. } if observed == name)));
+        assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::ToolCall { call } if call.name == name && call.arguments == json!({"path":"x"}))));
     }
-    let events = parser.finish().unwrap();
-    assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::ToolCall { call } if call.name == "read" && call.arguments == json!({"path":"x"}))));
 }
 
 #[test]
-fn tool_events_wait_for_id_and_publish_buffered_arguments_once() {
+fn tool_events_wait_for_the_complete_name_and_publish_buffered_arguments_once() {
     let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
     assert!(parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]}))).unwrap().is_empty());
-    let events = parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"\"x\"}"}}]}}]}))).unwrap();
+    assert!(parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"\"x\"}"}}]}}]}))).unwrap().is_empty());
+    let events = parser.finish().unwrap();
     assert_eq!(
         events,
         vec![
@@ -488,14 +589,39 @@ fn tool_events_wait_for_id_and_publish_buffered_arguments_once() {
             ChatStreamEvent::ToolCallArgumentsDelta {
                 id: "a".into(),
                 delta: "{\"path\":\"x\"}".into()
-            }
+            },
+            ChatStreamEvent::ToolCall {
+                call: ToolCall {
+                    id: "a".into(),
+                    name: "read".into(),
+                    arguments: json!({"path":"x"}),
+                }
+            },
         ]
+    );
+}
+
+#[test]
+fn malformed_tool_name_is_not_published_and_keeps_public_text() {
+    let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
+    let events = parser
+        .push(&frame(json!({"choices":[{"delta":{
+            "content":"The public answer",
+            "tool_calls":[{"index":0,"id":"a","function":{"name":"invalid.name","arguments":"{}"}}]
+        }}]})))
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![ChatStreamEvent::Delta {
+            text: "The public answer".into(),
+        }]
     );
     assert!(parser
         .finish()
-        .unwrap()
-        .iter()
-        .any(|event| matches!(event, ChatStreamEvent::ToolCall { call } if call.id == "a")));
+        .unwrap_err()
+        .to_string()
+        .contains("invalid name"));
+    assert!(parser.finish().unwrap().is_empty());
 }
 
 #[test]
@@ -564,12 +690,27 @@ fn missing_tool_indexes_use_separate_batch_positions_before_ids() {
     assert_eq!(calls, vec![("a", "read"), ("b", "write")]);
 }
 
+fn assert_ambiguous_tool_delta(parser: &mut ProtocolStreamParser, delta: Value, starts: usize) {
+    let error = parser.openai_tool_indices(&delta).unwrap_err();
+    assert!(error.to_string().contains("ambiguous"));
+
+    let events = parser.push(&frame(delta)).unwrap();
+    assert_eq!(events.len(), starts + 1);
+    assert!(events[..starts]
+        .iter()
+        .all(|event| matches!(event, ChatStreamEvent::ToolCallStart { .. })));
+    assert!(matches!(events.last(), Some(ChatStreamEvent::Error { .. })));
+}
+
 #[test]
 fn anonymous_partial_tool_batches_are_rejected() {
     let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
     parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}},{"index":1,"id":"b","function":{"name":"read"}},{"index":2,"id":"c","function":{"name":"read"}}]}}]}))).unwrap();
-    let error = parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}},{"function":{"arguments":"{}"}}]}}]}))).unwrap_err();
-    assert!(error.to_string().contains("ambiguous"));
+    assert_ambiguous_tool_delta(
+        &mut parser,
+        json!({"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}},{"function":{"arguments":"{}"}}]}}]}),
+        3,
+    );
     assert!(parser
         .tool_calls
         .values()
@@ -585,10 +726,11 @@ fn anonymous_tool_deltas_cannot_reuse_id_matched_slots() {
     ] {
         let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
         parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}},{"index":1,"id":"b","function":{"name":"read"}}]}}]}))).unwrap();
-        let error = parser
-            .push(&frame(json!({"choices":[{"delta":{"tool_calls":calls}}]})))
-            .unwrap_err();
-        assert!(error.to_string().contains("ambiguous"));
+        assert_ambiguous_tool_delta(
+            &mut parser,
+            json!({"choices":[{"delta":{"tool_calls":calls}}]}),
+            2,
+        );
         assert!(parser
             .tool_calls
             .values()
@@ -601,8 +743,11 @@ fn anonymous_tool_deltas_cannot_reuse_id_matched_slots() {
 fn anonymous_tool_deltas_cannot_reuse_newly_allocated_slots() {
     let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiCompatible, vec![]);
     parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}}]}}]}))).unwrap();
-    let error = parser.push(&frame(json!({"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"arguments":"1"}},{"function":{"arguments":"2"}}]}}]}))).unwrap_err();
-    assert!(error.to_string().contains("ambiguous"));
+    assert_ambiguous_tool_delta(
+        &mut parser,
+        json!({"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"arguments":"1"}},{"function":{"arguments":"2"}}]}}]}),
+        1,
+    );
     assert_eq!(parser.tool_calls.len(), 1);
     assert!(parser.tool_calls[&0].arguments.is_empty());
     assert!(parser.finish().unwrap().is_empty());
@@ -631,7 +776,7 @@ fn pv3c_15_stream_error_explanations_reach_credential_redaction() {
             .into_iter()
             .map(|event| crate::providers::inference::public_stream_event(event, &headers))
             .collect::<Vec<_>>();
-        assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::Error { message, .. } if message == "Try another model: [redacted]")));
+        assert!(events.iter().any(|event| matches!(event, ChatStreamEvent::Error { message, .. } if message == "Try another model: [REDACTED]")));
     }
 }
 

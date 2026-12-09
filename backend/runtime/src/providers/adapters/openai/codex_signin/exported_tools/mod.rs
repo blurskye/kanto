@@ -3,7 +3,9 @@ use kanto_contracts::tools::ToolPresentationKind;
 use serde_json::{json, Value};
 
 use super::super::{ExportedToolContext, ExportedToolResult};
+use crate::providers::tool_sources;
 use serde_json::Map;
+use std::collections::HashMap;
 
 const WEB_SEARCH: &str = "openai__web_search";
 const WEB_RESEARCH: &str = "openai__web_research";
@@ -35,9 +37,9 @@ pub(super) fn definitions() -> Vec<ProviderExportedTool> {
                 "type":"object",
                 "properties":{
                     "search_query":{"type":"array","items":{"type":"object","properties":{"q":{"type":"string"},"recency":{"type":"integer","minimum":0},"domains":{"type":"array","items":{"type":"string"}}},"required":["q"]}},
-                    "open":{"type":"array","items":{"type":"object","properties":{"ref_id":{"type":"string"},"lineno":{"type":"number"}},"required":["ref_id"]}},
+                    "open":{"type":"array","items":{"type":"object","properties":{"ref_id":{"type":"string"},"lineno":{"type":"integer","minimum":0}},"required":["ref_id"]}},
                     "find":{"type":"array","items":{"type":"object","properties":{"ref_id":{"type":"string"},"pattern":{"type":"string"}},"required":["ref_id","pattern"]}},
-                    "click":{"type":"array","items":{"type":"object","properties":{"ref_id":{"type":"string"},"id":{"type":"number"}},"required":["ref_id","id"]}},
+                    "click":{"type":"array","items":{"type":"object","properties":{"ref_id":{"type":"string"},"id":{"type":"integer","minimum":0}},"required":["ref_id","id"]}},
                     "response_length":{"type":"string","enum":["short","medium","long"]}
                 }
             }),
@@ -77,22 +79,17 @@ pub(super) async fn execute(
         _ => anyhow::bail!("OpenAI Codex does not export tool `{tool_name}`"),
     };
     let response = run_command(client, &context, &command, stored_credential).await?;
-    validate_response(&response.raw, tool_name == WEB_RESEARCH)?;
+    let results = validate_response(&response.raw, tool_name == WEB_RESEARCH)?;
+    let (sources, accepted) = tool_sources::collect_results(results, 20);
     let output = if tool_name == WEB_SEARCH {
-        format_search(arguments, &response)
+        format_search(arguments, results)
     } else {
-        format_research(&response)
+        format_research(&response.raw, &sources, &accepted)
     };
     Ok(ExportedToolResult {
         ok: true,
         output,
-        sources: response
-            .raw
-            .get("results")
-            .and_then(Value::as_array)
-            .map(|results| {
-                crate::providers::tool_sources::from_results(&results[..results.len().min(20)])
-            }),
+        sources: Some(tool_sources::inline_preview(sources)),
         updated_credential: response.updated_credential,
     })
 }
@@ -103,18 +100,22 @@ struct SearchResponse {
 }
 
 fn search_command(arguments: &Value) -> anyhow::Result<Value> {
-    let query = required_string(arguments, "query")?;
-    let mut search = Map::from_iter([("q".to_owned(), Value::String(query))]);
-    if let Some(recency) = nonnegative_number(arguments, "recency")? {
-        search.insert("recency".to_owned(), recency);
+    Ok(json!({
+        "search_query": [search_entry(arguments, "query")?],
+        "response_length": response_length(arguments, ResponseLength::Short)?
+    }))
+}
+
+fn search_entry(arguments: &Value, query_key: &str) -> anyhow::Result<Map<String, Value>> {
+    let query = required_string(arguments, query_key)?;
+    let mut entry = Map::from_iter([("q".to_owned(), Value::String(query))]);
+    if let Some(recency) = nonnegative_integer(arguments, "recency")? {
+        entry.insert("recency".to_owned(), Value::from(recency));
     }
     if let Some(domains) = string_array(arguments, "domains")? {
-        search.insert("domains".to_owned(), Value::Array(domains));
+        entry.insert("domains".to_owned(), Value::Array(domains));
     }
-    Ok(json!({
-        "search_query": [Value::Object(search)],
-        "response_length": response_length(arguments, "short")?
-    }))
+    Ok(entry)
 }
 
 fn research_command(arguments: &Value) -> anyhow::Result<Value> {
@@ -130,20 +131,51 @@ fn research_command(arguments: &Value) -> anyhow::Result<Value> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("OpenAI web research `{key}` must be a non-empty array")
                 })?;
-            if values.iter().any(|value| !value.is_object()) {
-                anyhow::bail!("OpenAI web research `{key}` entries must be objects")
-            }
-            command.insert(key.to_owned(), value.clone());
+            let entries = values
+                .iter()
+                .map(|value| research_entry(key, value))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            command.insert(key.to_owned(), Value::Array(entries));
         }
     }
-    if command.is_empty() {
-        anyhow::bail!("OpenAI web research requires search_query, open, find, or click")
-    }
+    anyhow::ensure!(
+        !command.is_empty(),
+        "OpenAI web research requires search_query, open, find, or click"
+    );
     command.insert(
         "response_length".to_owned(),
-        Value::String(response_length(arguments, "long")?),
+        json!(response_length(arguments, ResponseLength::Long)?),
     );
     Ok(Value::Object(command))
+}
+
+fn research_entry(action: &str, value: &Value) -> anyhow::Result<Value> {
+    if action == "search_query" {
+        return search_entry(value, "q").map(Value::Object);
+    }
+    let ref_id = required_string(value, "ref_id")?;
+    Ok(match action {
+        "open" => {
+            let mut entry = json!({"ref_id": ref_id});
+            if let Some(lineno) = nonnegative_integer(value, "lineno")? {
+                entry["lineno"] = Value::from(lineno);
+            }
+            entry
+        }
+        "find" => {
+            let pattern = value
+                .get("pattern")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("OpenAI web tool requires a string `pattern`"))?;
+            json!({"ref_id": ref_id, "pattern": pattern})
+        }
+        "click" => {
+            let id = nonnegative_integer(value, "id")?
+                .ok_or_else(|| anyhow::anyhow!("OpenAI web tool requires `id`"))?;
+            json!({"ref_id": ref_id, "id": id})
+        }
+        _ => anyhow::bail!("Unknown OpenAI web research action"),
+    })
 }
 
 async fn session_id(
@@ -183,50 +215,45 @@ async fn run_command(
         "commands": command,
     });
 
-    let mut last_status = None;
-    for attempt in 0..=2 {
-        let mut request = client
-            .post(ENDPOINT)
-            .bearer_auth(&credential.access_token)
-            .header("originator", super::CODEX_ORIGINATOR)
-            .header(
-                "user-agent",
-                super::codex_user_agent(super::CODEX_CLIENT_VERSION),
-            )
-            .json(&payload);
-        if let Some(account_id) = credential.account_id.as_deref() {
-            request = request.header("chatgpt-account-id", account_id);
-        }
-        let response = request.send().await?;
-        let status = response.status();
-        if matches!(status.as_u16(), 502 | 503 | 504) && attempt < 2 {
-            tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt + 1))).await;
-            last_status = Some(status);
-            continue;
-        }
-        let raw = super::super::discovery::read_bounded_json(response).await?;
-        if !status.is_success() {
-            // The body can echo credentials or private text, so only the status is logged.
-            tracing::warn!(
-                status = status.as_u16(),
-                "OpenAI experimental web service request failed."
-            );
-            anyhow::bail!("OpenAI web service returned HTTP {status}")
-        }
-        return Ok(SearchResponse {
-            raw,
-            updated_credential: needs_persistence
-                .then(|| serde_json::to_string(&credential))
-                .transpose()?,
-        });
+    let mut request = client
+        .post(ENDPOINT)
+        .bearer_auth(&credential.access_token)
+        .header("originator", super::CODEX_ORIGINATOR)
+        .header(
+            "user-agent",
+            super::codex_user_agent(super::CODEX_CLIENT_VERSION),
+        )
+        .json(&payload);
+    if let Some(account_id) = credential.account_id.as_deref() {
+        request = request.header("chatgpt-account-id", account_id);
     }
-    anyhow::bail!(
-        "OpenAI web service returned HTTP {}",
-        last_status.map(|status| status.as_u16()).unwrap_or(503)
-    )
+    let response = client.send_tool(request).await?;
+    let status = response.status();
+    if matches!(status.as_u16(), 502 | 503 | 504) {
+        // The session ID identifies a chat, not an individual command.
+        anyhow::bail!("OpenAI web service returned HTTP {status}; the command may have run")
+    }
+    if !status.is_success() {
+        // The body can echo credentials or private text, so only the status is logged.
+        tracing::warn!(
+            status = status.as_u16(),
+            "OpenAI experimental web service request failed."
+        );
+        anyhow::bail!("OpenAI web service returned HTTP {status}")
+    }
+    let mut raw = super::super::discovery::read_bounded_json(response).await?;
+    crate::credentials::scrub::redact_json_strings(&mut raw, &|text| {
+        crate::providers::adapter::redact_exported_text(text, &credential.access_token)
+    })?;
+    Ok(SearchResponse {
+        raw,
+        updated_credential: needs_persistence
+            .then(|| serde_json::to_string(&credential))
+            .transpose()?,
+    })
 }
 
-fn validate_response(raw: &Value, research: bool) -> anyhow::Result<()> {
+fn validate_response(raw: &Value, research: bool) -> anyhow::Result<&[Value]> {
     anyhow::ensure!(raw.get("error").is_none(), "OpenAI web service failed.");
     let results = raw
         .get("results")
@@ -242,19 +269,13 @@ fn validate_response(raw: &Value, research: bool) -> anyhow::Result<()> {
             "OpenAI web research returned invalid output."
         );
     }
-    Ok(())
+    Ok(results)
 }
 
-fn format_search(arguments: &Value, response: &SearchResponse) -> String {
+fn format_search(arguments: &Value, results: &[Value]) -> String {
     let query = arguments
         .get("query")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    let results = response
-        .raw
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
         .unwrap_or_default();
     if results.is_empty() {
         return format!("No web search results found for: {query}");
@@ -283,31 +304,26 @@ fn format_search(arguments: &Value, response: &SearchResponse) -> String {
     format!("Search results for: {query}\n\n{entries}")
 }
 
-fn format_research(response: &SearchResponse) -> String {
-    let results = response
-        .raw
-        .get("results")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let output = response
-        .raw
-        .get("output")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mut formatted = replace_private_citations(output, &results);
-    let sources = results
-        .iter()
-        .filter_map(|result| {
-            let url = result.get("url")?.as_str()?;
-            let title = result.get("title").and_then(Value::as_str).unwrap_or(url);
-            Some(format!("- {title}: {url}"))
-        })
-        .take(20)
-        .collect::<Vec<_>>();
-    if !sources.is_empty() {
-        formatted.push_str("\n\nSources:\n");
-        formatted.push_str(&sources.join("\n"));
+fn format_research(
+    raw: &Value,
+    sources: &kanto_contracts::tools::ToolSources,
+    accepted: &[&Value],
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut refs = HashMap::new();
+    for (index, result) in accepted.iter().enumerate() {
+        if let Some(reference) = result.get("ref_id").and_then(Value::as_str) {
+            refs.entry(reference).or_insert(index + 1);
+        }
+    }
+    let output = raw.get("output").and_then(Value::as_str).unwrap_or_default();
+    let mut formatted = replace_private_citations(output, &refs);
+    if !sources.links.is_empty() {
+        formatted.push_str("\n\nSources:");
+        for (index, source) in sources.links.iter().enumerate() {
+            let _ = write!(formatted, "\n{}. {}: {}", index + 1, source.title, source.url);
+        }
     }
     if formatted.trim().is_empty() {
         "OpenAI web research returned no content.".to_owned()
@@ -316,7 +332,9 @@ fn format_research(response: &SearchResponse) -> String {
     }
 }
 
-fn replace_private_citations(output: &str, results: &[Value]) -> String {
+fn replace_private_citations(output: &str, refs: &HashMap<&str, usize>) -> String {
+    use std::fmt::Write as _;
+
     const START: &str = "\u{e200}cite\u{e202}";
     const END: char = '\u{e201}';
     let mut remaining = output;
@@ -328,14 +346,10 @@ fn replace_private_citations(output: &str, results: &[Value]) -> String {
             cleaned.push_str(citation);
             return cleaned;
         };
-        let reference = citation[..end].trim();
-        let number = results
-            .iter()
-            .position(|result| result.get("ref_id").and_then(Value::as_str) == Some(reference))
-            .map(|index| index + 1);
-        match number {
-            Some(number) => cleaned.push_str(&format!("[{number}]")),
-            None => cleaned.push_str(&format!("[{reference}]")),
+        for reference in citation[..end].split('\u{e202}') {
+            if let Some(number) = refs.get(reference.trim()) {
+                let _ = write!(cleaned, "[{number}]");
+            }
         }
         remaining = &citation[end + END.len_utf8()..];
     }
@@ -374,22 +388,44 @@ fn string_array(arguments: &Value, key: &str) -> anyhow::Result<Option<Vec<Value
     Ok((!values.is_empty()).then_some(values))
 }
 
-fn nonnegative_number(arguments: &Value, key: &str) -> anyhow::Result<Option<Value>> {
-    let Some(value) = arguments.get(key) else {
-        return Ok(None);
-    };
-    let number = value
-        .as_f64()
-        .filter(|number| number.is_finite() && *number >= 0.0 && number.fract() == 0.0)
-        .ok_or_else(|| anyhow::anyhow!("OpenAI web tool `{key}` must be a non-negative integer"))?;
-    Ok(Some(Value::from(number as u64)))
+fn nonnegative_integer(arguments: &Value, key: &str) -> anyhow::Result<Option<u64>> {
+    arguments
+        .get(key)
+        .map(|value| {
+            // Integer spellings are already exact. Decimal and exponent
+            // spellings must be whole and within the safe f64 integer range.
+            const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+            value
+                .as_u64()
+                .or_else(|| {
+                    let number = value.as_f64()?;
+                    ((0.0..=MAX_SAFE_INTEGER).contains(&number) && number.fract() == 0.0)
+                        .then_some(number as u64)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("OpenAI web tool `{key}` must be a non-negative integer")
+                })
+        })
+        .transpose()
 }
 
-fn response_length(arguments: &Value, default: &str) -> anyhow::Result<String> {
-    match arguments.get("response_length").and_then(Value::as_str) {
-        None => Ok(default.to_owned()),
-        Some(value @ ("short" | "medium" | "long")) => Ok(value.to_owned()),
-        Some(_) => anyhow::bail!("OpenAI web tool response_length must be short, medium, or long"),
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ResponseLength {
+    Short,
+    Medium,
+    Long,
+}
+
+fn response_length(arguments: &Value, default: ResponseLength) -> anyhow::Result<ResponseLength> {
+    let Some(value) = arguments.get("response_length") else {
+        return Ok(default);
+    };
+    match value.as_str() {
+        Some("short") => Ok(ResponseLength::Short),
+        Some("medium") => Ok(ResponseLength::Medium),
+        Some("long") => Ok(ResponseLength::Long),
+        _ => anyhow::bail!("OpenAI web tool response_length must be short, medium, or long"),
     }
 }
 
@@ -454,17 +490,57 @@ mod tests {
     #[test]
     fn replaces_private_citation_markers() {
         let output = "Result \u{e200}cite\u{e202}turn0search0\u{e201}.";
-        let results = vec![json!({"ref_id":"turn0search0","url":"https://example.com"})];
-        assert_eq!(replace_private_citations(output, &results), "Result [1].");
+        let mut results = vec![
+            json!({"ref_id":"missing-url"}),
+            json!({"ref_id":"turn0search0","url":"https://example.com"}),
+        ];
+        results.extend((2..=20).map(|n| {
+            json!({"url":format!("https://example.com/{n}"),"snippet":"字".repeat(320)})
+        }));
+        results[20]["ref_id"] = json!("last");
+        let raw = json!({
+            "output": format!("{output} Last \u{e200}cite\u{e202}last\u{e201}."),
+            "results": results
+        });
+        let results = validate_response(&raw, true).unwrap();
+        let (sources, accepted) = tool_sources::collect_results(results, 20);
+        let formatted = format_research(&raw, &sources, &accepted);
+        assert!(formatted.starts_with(
+            "Result [1]. Last [20].\n\nSources:\n1. https://example.com: https://example.com"
+        ));
+        assert!(formatted.ends_with("\n20. https://example.com/20: https://example.com/20"));
+        let preview = tool_sources::inline_preview(sources);
+        assert!(preview.more);
+        assert!(preview.links.len() < 20);
     }
 
     #[test]
     fn validates_search_query() {
         assert!(search_command(&json!({"query":""})).is_err());
-        let command =
-            search_command(&json!({"query":"Rust", "recency":7.0, "response_length":"short"}))
-                .unwrap();
-        assert_eq!(command["search_query"][0]["q"], "Rust");
-        assert_eq!(command["search_query"][0]["recency"], 7);
+        for recency in ["7", "7.0", "7e0"] {
+            let arguments = serde_json::from_str(&format!(
+                r#"{{"query":"Rust","recency":{recency},"response_length":"short"}}"#
+            ))
+            .unwrap();
+            let command = search_command(&arguments).unwrap();
+            assert_eq!(command["search_query"][0]["q"], "Rust");
+            assert_eq!(command["search_query"][0]["recency"], 7);
+        }
+        for recency in [
+            "7.5",
+            "-1",
+            "9007199254740993.0",
+            "18446744073709551616",
+            "1e30",
+        ] {
+            let arguments =
+                serde_json::from_str(&format!(r#"{{"query":"Rust","recency":{recency}}}"#)).unwrap();
+            assert!(search_command(&arguments).is_err(), "{recency}");
+        }
+        assert_eq!(
+            search_command(&json!({"query":"Rust","recency":9_007_199_254_740_993_u64}))
+                .unwrap()["search_query"][0]["recency"],
+            9_007_199_254_740_993_u64
+        );
     }
 }

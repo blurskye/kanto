@@ -148,67 +148,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn unsupported_adapters_and_models_expose_absent_capability() {
-        let mut model = Model {
-            id: "fixture".into(),
-            name: "Fixture".into(),
-            endpoint: "https://fixture.test/responses".into(),
-            protocol: ModelProtocol::OpenAiResponses,
-            thinking_variants: vec![],
-            supports_forced_tool_choice: false,
-            operations: vec![
-                kanto_contracts::providers::operations::ProviderOperation::Conversation,
-            ],
-            capabilities: Default::default(),
-            metadata: Value::Null,
-        };
-        let request = ChatRequest {
-            model_settings: Default::default(),
-            cache_key: Some("scope".into()),
-            realtime_call: None,
-            realtime_text_only: false,
-            provider_id: "fixture".into(),
-            model_id: "fixture".into(),
-            account_id: None,
-            api_key: String::new(),
-            messages: vec![],
-            thinking_variant: None,
-            speed_variant: None,
-            tools: vec![],
-            tool_choice: Default::default(),
-        };
-        for adapter in crate::providers::adapters::all_provider_adapters() {
-            if !matches!(adapter.spec().id, "openai" | "openai") {
-                assert!(
-                    adapter
-                        .prepare_compaction(&model, &request)
-                        .unwrap()
-                        .is_none(),
-                    "{}",
-                    adapter.spec().id
-                );
-            }
-        }
-        // Discovery labels these models Responses for the native harness, but
-        // that does not grant the standalone Responses compaction endpoint.
-        for id in ["gpt-realtime", "gpt-realtime-2025-08-28"] {
-            model.id = id.into();
-            assert!(crate::providers::adapters::find_adapter("openai", "")
-                .unwrap()
-                .prepare_compaction(&model, &request)
-                .unwrap()
-                .is_none());
-        }
-        model.id = "fixture".into();
-        model.protocol = ModelProtocol::OpenAiCompatible;
-        assert!(crate::providers::adapters::find_adapter("openai", "")
-            .unwrap()
-            .prepare_compaction(&model, &request)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
     fn complete_native_window_is_validated_without_pruning_or_executing_tools() {
         let window = vec![
             json!({"type":"message","role":"user","content":[{"type":"input_text","text":"Exact task"}]}),

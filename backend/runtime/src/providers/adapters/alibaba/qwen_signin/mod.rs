@@ -16,6 +16,7 @@ use super::{
     discovery::read_bounded_json, quota, AuthenticatedRequest, OAuthConnection,
     OAuthDeviceAuthorization, ProviderFuture, ProviderRemoteState,
 };
+use crate::providers::adapter::{device_code_field, device_code_timing, device_verification_uri};
 use base64::Engine as _;
 use rand::Rng as _;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,7 @@ impl ProviderAdapter for QwenOAuthAdapter {
     }
 
     fn output_limit_field(&self, model: &Model) -> Option<&'static str> {
-        crate::providers::model_settings::protocol_output_field(self.spec().id, model.protocol)
+        crate::providers::response_budget::protocol_output_field(self.spec().id, model.protocol)
     }
 
     fn prepare_request(
@@ -119,19 +120,16 @@ impl ProviderAdapter for QwenOAuthAdapter {
             if !status.is_success() {
                 anyhow::bail!("Qwen device authorization returned HTTP {status}")
             }
+            let (expires_in_seconds, poll_interval_seconds) = device_code_timing(&raw)?;
             let state = DeviceState {
-                device_code: required_string(&raw, "device_code")?,
+                device_code: device_code_field(&raw, "device_code", 4096)?.to_owned(),
                 verifier,
             };
             Ok(OAuthDeviceAuthorization {
-                verification_uri: required_string(&raw, "verification_uri")?,
-                user_code: required_string(&raw, "user_code")?,
-                expires_in_seconds: raw.get("expires_in").and_then(Value::as_u64).unwrap_or(900),
-                poll_interval_seconds: raw
-                    .get("interval")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(5)
-                    .max(1),
+                verification_uri: device_verification_uri(&raw, "chat.qwen.ai")?,
+                user_code: device_code_field(&raw, "user_code", 128)?.to_owned(),
+                expires_in_seconds,
+                poll_interval_seconds,
                 state: serde_json::to_string(&state)?,
                 enterprise_domain: None,
             })
@@ -145,7 +143,9 @@ impl ProviderAdapter for QwenOAuthAdapter {
     ) -> ProviderFuture<'a, OAuthConnection> {
         Box::pin(async move {
             let state: DeviceState = serde_json::from_str(&authorization.state)?;
-            let deadline = Instant::now() + Duration::from_secs(authorization.expires_in_seconds);
+            let deadline = Instant::now()
+                .checked_add(Duration::from_secs(authorization.expires_in_seconds))
+                .ok_or_else(|| anyhow::anyhow!("Invalid Qwen device authorization lifetime"))?;
             let mut interval = authorization.poll_interval_seconds.max(1);
             let credential = loop {
                 wait_for_token_poll(deadline, interval).await?;
@@ -167,7 +167,10 @@ impl ProviderAdapter for QwenOAuthAdapter {
                         interval = next_poll_interval(interval, &raw);
                         continue;
                     }
-                    Some(error) => anyhow::bail!("Qwen device authorization failed: {error}"),
+                    Some("access_denied") => anyhow::bail!("Qwen sign-in was declined"),
+                    Some("expired_token") => anyhow::bail!("Qwen device authorization expired"),
+                    Some("invalid_grant") => anyhow::bail!("Qwen rejected the sign-in code"),
+                    Some(_) => anyhow::bail!("Qwen device authorization failed"),
                     None if status.is_success() => break credential_from_response(&raw, None)?,
                     None => anyhow::bail!("Qwen token endpoint returned HTTP {status}"),
                 }
@@ -202,7 +205,7 @@ impl ProviderAdapter for QwenOAuthAdapter {
         Box::pin(async move {
             let (credential, rotated) = fresh_credential(client, stored_credential).await?;
             Ok(AuthenticatedRequest {
-                endpoint: prepared.endpoint,
+                endpoint: credential.resource_url.chat_endpoint(),
                 body: prepared.body,
                 headers: qwen_headers(&credential.access_token),
                 updated_credential: rotated
@@ -273,12 +276,59 @@ struct DeviceState {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+struct ResourceBase(String);
+
+impl ResourceBase {
+    fn parse(resource: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(resource.len() <= 256, "Qwen resource URL is too long");
+        let raw = if resource.contains("://") {
+            resource.to_owned()
+        } else {
+            format!("https://{resource}")
+        };
+        let mut url = url::Url::parse(&raw)
+            .map_err(|_| anyhow::anyhow!("Qwen returned an invalid resource URL"))?;
+        anyhow::ensure!(
+            url.scheme() == "https"
+                && url.port().is_none()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Qwen returned an unsafe resource URL"
+        );
+        let path = match (url.host_str(), url.path().trim_end_matches('/')) {
+            (Some("portal.qwen.ai"), "" | "/v1") => "/v1",
+            (Some("dashscope.aliyuncs.com"), "/compatible-mode" | "/compatible-mode/v1") => {
+                "/compatible-mode/v1"
+            }
+            _ => anyhow::bail!("Qwen returned an unknown resource endpoint"),
+        };
+        url.set_path(path);
+        Ok(Self(url.into()))
+    }
+
+    fn chat_endpoint(&self) -> String {
+        format!("{}/chat/completions", self.0)
+    }
+}
+
+impl TryFrom<String> for ResourceBase {
+    type Error = anyhow::Error;
+
+    fn try_from(resource: String) -> anyhow::Result<Self> {
+        Self::parse(&resource)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct StoredCredential {
     kind: String,
     access_token: String,
     refresh_token: String,
     expires_at: i64,
-    resource_url: String,
+    resource_url: ResourceBase,
 }
 
 async fn fresh_credential(
@@ -319,6 +369,17 @@ fn credential_from_response(
     raw: &Value,
     previous: Option<&StoredCredential>,
 ) -> anyhow::Result<StoredCredential> {
+    let resource_url = match raw.get("resource_url") {
+        Some(value) => ResourceBase::parse(
+            value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("Qwen returned an invalid resource URL"))?,
+        )?,
+        None => match previous {
+            Some(credential) => credential.resource_url.clone(),
+            None => ResourceBase::parse("portal.qwen.ai")?,
+        },
+    };
     Ok(StoredCredential {
         kind: "alibaba".to_owned(),
         access_token: required_string(raw, "access_token")?,
@@ -333,12 +394,7 @@ fn credential_from_response(
                 .and_then(Value::as_i64)
                 .unwrap_or(3600),
         ),
-        resource_url: raw
-            .get("resource_url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| previous.map(|value| value.resource_url.clone()))
-            .unwrap_or_else(|| "portal.qwen.ai".to_owned()),
+        resource_url,
     })
 }
 
@@ -346,7 +402,6 @@ async fn discover_remote(
     client: &crate::providers::data::AdapterClient,
     credential: &StoredCredential,
 ) -> anyhow::Result<ProviderRemoteState> {
-    let base = resource_base(&credential.resource_url)?;
     let source = client.get(MODEL_SOURCE).send().await?;
     if !source.status().is_success() {
         anyhow::bail!(
@@ -355,32 +410,17 @@ async fn discover_remote(
         )
     }
     const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-    let bytes = crate::providers::discovery::read_bounded_bytes(source, MAX_SOURCE_BYTES).await?;
+    let bytes =
+        crate::providers::inference::network::read_bounded_bytes(source, MAX_SOURCE_BYTES, None)
+            .await?;
     let text = std::str::from_utf8(&bytes)?;
     Ok(ProviderRemoteState {
-        models: parse_official_model_source(text, &format!("{base}/chat/completions"))?,
+        models: parse_official_model_source(text, &credential.resource_url.chat_endpoint())?,
         subscription_quota: quota::Status::Unavailable,
         payg: super::payg::Status::Unavailable,
         account_label: None,
         updated_credential: None,
-    })
-}
-
-fn resource_base(resource: &str) -> anyhow::Result<String> {
-    let raw = if resource.contains("://") {
-        resource.to_owned()
-    } else {
-        format!("https://{resource}")
-    };
-    let url = url::Url::parse(&raw)?;
-    if url.scheme() != "https" || url.host_str().is_none() {
-        anyhow::bail!("Qwen returned an unsafe resource URL")
-    }
-    let path = url.path().trim_end_matches('/');
-    Ok(if path.ends_with("/v1") {
-        raw.trim_end_matches('/').to_owned()
-    } else {
-        format!("{}/v1", raw.trim_end_matches('/'))
+        codex_usage: None,
     })
 }
 
@@ -395,10 +435,20 @@ fn parse_official_model_source(source: &str, endpoint: &str) -> anyhow::Result<V
     for object in body.split("},") {
         let id = extract_ts_string(object, "id");
         let Some(id) = id else { continue };
-        let name = extract_ts_string(object, "name").unwrap_or_else(|| id.clone());
+        let name = extract_ts_string(object, "name").unwrap_or(id);
+        // Even at six JSON bytes per input byte these bounds leave room for
+        // endpoints, metadata and usage in the persisted 4 MiB observation.
+        const MAX_MODELS: usize = 256;
+        const MAX_MODEL_FIELD_BYTES: usize = 512;
+        anyhow::ensure!(
+            models.len() < MAX_MODELS
+                && id.len() <= MAX_MODEL_FIELD_BYTES
+                && name.len() <= MAX_MODEL_FIELD_BYTES,
+            "Qwen official catalog exceeds the supported bound"
+        );
         models.push(Model {
-            name,
-            id,
+            name: name.to_owned(),
+            id: id.to_owned(),
             endpoint: endpoint.to_owned(),
             protocol: ModelProtocol::OpenAiCompatible,
             thinking_variants: vec![ThinkingVariant::Default],
@@ -416,13 +466,13 @@ fn parse_official_model_source(source: &str, endpoint: &str) -> anyhow::Result<V
     Ok(models)
 }
 
-fn extract_ts_string(object: &str, key: &str) -> Option<String> {
+fn extract_ts_string<'a>(object: &'a str, key: &str) -> Option<&'a str> {
     let after = object.split_once(&format!("{key}:"))?.1.trim_start();
     let quote = after.chars().next()?;
     if !matches!(quote, '\'' | '"') {
         return None;
     }
-    Some(after[1..].split_once(quote)?.0.to_owned())
+    Some(after[1..].split_once(quote)?.0)
 }
 
 fn random_base64url(bytes: usize) -> String {
@@ -503,6 +553,35 @@ mod tests {
             Instant::now().duration_since(start),
             Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn token_response_requires_a_known_inference_base() {
+        let token = |resource: &str| {
+            credential_from_response(
+                &serde_json::json!({"access_token": "test-token", "resource_url": resource}),
+                None,
+            )
+        };
+        let credential = token("portal.qwen.ai").unwrap();
+        assert_eq!(
+            credential.resource_url.chat_endpoint(),
+            "https://portal.qwen.ai/v1/chat/completions"
+        );
+        assert!(token("https://example.invalid/v1").is_err());
+        assert!(token("https://portal.qwen.ai:8443/v1").is_err());
+        assert!(token("https://portal.qwen.ai/v1?mode=test").is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_catalog_before_building_all_entries() {
+        let entries = "{ id: 'model', name: 'Model' },".repeat(257);
+        let source = format!("export const QWEN_OAUTH_MODELS = [{entries}];");
+        assert!(parse_official_model_source(
+            &source,
+            "https://portal.qwen.ai/v1/chat/completions"
+        )
+        .is_err());
     }
 
     #[test]

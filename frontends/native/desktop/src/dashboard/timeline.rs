@@ -1,23 +1,24 @@
 //! The dashboard's clock-owned window and real run lanes.
 use super::{
-    data::Scheduled, machine_matches, project_matches, upcoming, Dashboard, DashboardEvent,
+    action_button, data::Scheduled, elapsed_duration, upcoming, Dashboard, DashboardEvent,
 };
 use crate::{
-    motion,
+    icons, motion,
     settings::prefs,
     single_line::SingleLine,
     theme::{px, Theme, MONO},
 };
 use chrono::{Days, Local, NaiveDate, TimeZone, Timelike};
 use gpui::{
-    canvas, div, point, prelude::*, relative, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClickEvent, Context, Div, FontWeight, MouseButton, PathBuilder, SharedString, TextRun, Window,
+    canvas, div, point, prelude::*, relative, svg, Animation, AnimationExt, AnyElement, BoxShadow,
+    ClickEvent, Context, Div, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, SharedString, TextRun, Window,
 };
 use kanto_contracts::runs::{
     history::{RunKind, RunRecord},
     RunLifecycleState,
 };
-use std::{cell::Cell, collections::HashSet, rc::Rc, time::Duration};
+use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
 
 pub(super) struct TimeWindow {
     pub now: i64,
@@ -27,6 +28,16 @@ pub(super) struct TimeWindow {
     pub latest: i64,
     pub width: Rc<Cell<f32>>,
     day: Option<NaiveDate>,
+    zoom_span: i64,
+    center: Option<i64>,
+    day_bounds: (i64, i64),
+    drag: Option<Drag>,
+}
+/// A press on the timeline: where it started and the window's start then.
+struct Drag {
+    x: f32,
+    start: i64,
+    moved: bool,
 }
 impl TimeWindow {
     pub fn new(now: i64) -> Self {
@@ -38,35 +49,63 @@ impl TimeWindow {
             latest: 0,
             width: Rc::new(Cell::new(800.)),
             day: None,
+            zoom_span: 6 * 3600,
+            center: None,
+            day_bounds: (0, 0),
+            drag: None,
         };
         view.tick(now);
         view
     }
-    pub fn tick(&mut self, now: i64) {
-        self.now = now;
-        self.span = self.span.clamp(2 * 3600, 24 * 3600);
+    pub fn tick(&mut self, now: i64) -> bool {
         let today = local(now).date_naive();
-        self.earliest = Local
-            .from_local_datetime(
-                &(today - chrono::Duration::days(6))
-                    .and_hms_opt(0, 0, 0)
-                    .unwrap(),
-            )
-            .earliest()
-            .unwrap()
-            .timestamp();
-        self.latest = now + 12 * 3600;
+        let changed = today != local(self.now).date_naive();
+        self.latest = (now + 12 * 3600).max(day_start(today + Days::new(1)));
+        if self.day.is_some() && !changed {
+            self.now = now;
+            return false;
+        }
+        self.update_window(now);
+        true
+    }
+
+    fn update_window(&mut self, now: i64) {
+        let today = local(now).date_naive();
+        if today != local(self.now).date_naive() && self.day.is_none() {
+            self.center = None;
+        }
+        self.now = now;
+        self.earliest = day_start(today - Days::new(6));
+        let tomorrow = day_start(today + Days::new(1));
+        self.latest = (now + 12 * 3600).max(tomorrow);
         self.day = self
             .day
             .filter(|day| *day < today && *day >= local(self.earliest).date_naive());
-        let center = self.day.map_or(now, |day| {
-            Local
-                .from_local_datetime(&day.and_hms_opt(12, 0, 0).unwrap())
-                .earliest()
-                .map_or(now, |noon| noon.timestamp() + self.span / 4)
-        });
-        self.start = (center - (self.span as f64 * 0.78) as i64)
-            .clamp(self.earliest, self.latest - self.span);
+        if self.is_today() {
+            self.span = self.zoom_span;
+            let rolling_start = now - (self.span as f64 * 0.78) as i64;
+            let (start, end) = (
+                day_start(today).min(rolling_start),
+                tomorrow.max(rolling_start + self.span),
+            );
+            self.day_bounds = (start, end);
+            self.start = self
+                .center
+                .map_or(rolling_start, |center| center - self.span / 2)
+                .clamp(start, end - self.span);
+            return;
+        }
+        let day = self.selected_day();
+        let start = day_start(day);
+        let end = day_start(day + Days::new(1));
+        self.day_bounds = (start, end);
+        self.span = if self.zoom_span == 24 * 3600 {
+            end - start
+        } else {
+            self.zoom_span.min(end - start)
+        };
+        let center = self.center.unwrap_or(start + (end - start) / 2);
+        self.start = (center - self.span / 2).clamp(start, end - self.span);
     }
 
     pub fn selected_day(&self) -> NaiveDate {
@@ -88,24 +127,84 @@ impl TimeWindow {
     }
 
     fn step_day(&mut self, earlier: bool) {
-        let day = self.selected_day();
-        if earlier && day > local(self.earliest).date_naive() {
-            self.day = Some(day - Days::new(1));
-        } else if !earlier && !self.is_today() {
-            self.day = Some(day + Days::new(1));
+        let today = local(self.now).date_naive();
+        let oldest = local(self.earliest).date_naive();
+        let mut day = self.selected_day();
+        loop {
+            day = if earlier {
+                day - Days::new(1)
+            } else {
+                day + Days::new(1)
+            };
+            if day < oldest || day > today {
+                return;
+            }
+            if local(day_start(day)).date_naive() == day {
+                break;
+            }
         }
-        self.tick(self.now);
+        self.day = (day != today).then_some(day);
+        self.center = None;
+        self.update_window(self.now);
     }
 
     fn zoom(&mut self, factor: f64) {
-        self.span = (self.span as f64 * factor).round() as i64;
-        self.tick(self.now);
+        self.zoom_span =
+            ((self.zoom_span as f64 * factor).round() as i64).clamp(2 * 3600, 24 * 3600);
+        self.update_window(self.now);
     }
+
+    /// Back on the clock: today, with now four fifths across.
+    fn go_now(&mut self) {
+        self.day = None;
+        self.center = None;
+        self.update_window(self.now);
+    }
+
+    /// Whether the window follows the clock; a moved window or an earlier day shows "Now".
+    pub fn following(&self) -> bool {
+        self.day.is_none() && self.center.is_none()
+    }
+
+    fn begin_drag(&mut self, x: f32) {
+        self.drag = Some(Drag {
+            x,
+            start: self.start,
+            moved: false,
+        });
+    }
+
+    /// The pressed pointer at `x`: the window follows it within the day. True when it moved.
+    fn drag_to(&mut self, x: f32) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        if !drag.moved && (x - drag.x).abs() < 3. {
+            return false;
+        }
+        drag.moved = true;
+        let shift = ((drag.x - x) / self.width.get().max(1.) * self.span as f32) as i64;
+        let (start, end) = self.day_bounds;
+        let to = (drag.start + shift).clamp(start, (end - self.span).max(start));
+        self.center = Some(to + self.span / 2);
+        self.update_window(self.now);
+        true
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+    }
+
+    /// A press that moved is a drag, not a click on the bar under it.
+    fn dragged(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.moved)
+    }
+
     pub fn end(&self) -> i64 {
         self.start + self.span
     }
     fn at(&self, time: i64) -> f32 {
-        (time - self.start) as f32 / self.span as f32
+        time.saturating_sub(self.start) as f32 / self.span as f32
     }
     fn ticks(&self) -> Vec<i64> {
         let step = if self.span <= 3 * 3600 {
@@ -117,20 +216,77 @@ impl TimeWindow {
         } else {
             10800
         };
-        // Align to the viewer's local hours, including half-hour time zones.
-        let offset = i64::from(local(self.start).offset().local_minus_utc());
-        let first = (self.start + offset + step - 1).div_euclid(step) * step - offset;
-        (first..=self.end()).step_by(step as usize).collect()
+        let mut ticks = Vec::new();
+        let mut day = local(self.start).date_naive();
+        let last = local(self.end()).date_naive();
+        while day <= last {
+            for second in (0..86_400).step_by(step) {
+                let naive = day.and_hms_opt(0, 0, 0).expect("valid midnight")
+                    + chrono::Duration::seconds(second);
+                let instant = Local.from_local_datetime(&naive);
+                ticks.extend(
+                    [instant.earliest(), instant.latest()]
+                        .into_iter()
+                        .flatten()
+                        .map(|time| time.timestamp())
+                        .filter(|time| (self.start..=self.end()).contains(time)),
+                );
+            }
+            day = day
+                .checked_add_days(Days::new(1))
+                .expect("next calendar day");
+        }
+        ticks.sort_unstable();
+        ticks.dedup();
+        ticks
     }
 }
 pub(super) fn now() -> i64 {
     Local::now().timestamp()
 }
+// A skipped date has no interval; use the start of the next date instead.
+fn day_start(mut day: NaiveDate) -> i64 {
+    loop {
+        let midnight = day.and_hms_opt(0, 0, 0).expect("valid midnight");
+        if let Some(at) = Local.from_local_datetime(&midnight).earliest() {
+            return at.timestamp();
+        }
+        for minute in 1..1440 {
+            let time = midnight + chrono::Duration::minutes(minute);
+            if let Some(at) = Local.from_local_datetime(&time).earliest() {
+                return (1..60)
+                    .rev()
+                    .find_map(|second| {
+                        Local
+                            .from_local_datetime(&(time - chrono::Duration::seconds(second)))
+                            .earliest()
+                    })
+                    .unwrap_or(at)
+                    .timestamp();
+            }
+        }
+        day = day
+            .checked_add_days(Days::new(1))
+            .expect("next calendar day");
+    }
+}
+
 fn local(time: i64) -> chrono::DateTime<Local> {
     Local.timestamp_opt(time, 0).single().unwrap()
 }
 pub(super) fn clock(time: i64) -> String {
-    local(time).format("%H:%M").to_string()
+    Local
+        .timestamp_opt(time, 0)
+        .single()
+        .map(|at| at.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+pub(super) fn occurrence_time(time: i64, now: i64) -> String {
+    if local(time).date_naive() == local(now).date_naive() {
+        clock(time)
+    } else {
+        format!("{} {}", day_label(time, now), clock(time))
+    }
 }
 fn midnight(time: i64) -> bool {
     let at = local(time);
@@ -167,7 +323,7 @@ pub(super) fn pack_rows(ranges: &[(i64, i64)]) -> Vec<Vec<usize>> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 pub(super) struct GhostLayout {
-    pub labelled: HashSet<usize>,
+    pub labelled: HashMap<usize, bool>,
     pub later: Vec<usize>,
 }
 
@@ -181,7 +337,7 @@ pub(super) fn ghost_layout(
     let mut order: Vec<_> = (0..ghosts.len()).collect();
     order.sort_by_key(|&i| ghosts[i].1);
     let mut placed = Vec::new();
-    let mut labelled = HashSet::new();
+    let mut labelled = HashMap::new();
     let mut later = Vec::new();
     for i in order {
         let (machine, at, room) = ghosts[i];
@@ -192,9 +348,10 @@ pub(super) fn ghost_layout(
             later.push(i);
             continue;
         }
-        let fraction = (at - start) as f32 / (end - start) as f32;
+        let x = (at - start) as f32 / (end - start) as f32 * width;
         let room = room.min(width * 0.46);
-        let from = fraction * width - if fraction > 0.7 { room } else { 0. };
+        let flip = width - x < room;
+        let from = if flip { x - room } else { x };
         let to = from + room;
         if placed
             .iter()
@@ -203,90 +360,140 @@ pub(super) fn ghost_layout(
             later.push(i);
         } else {
             placed.push((machine, from, to));
-            labelled.insert(i);
+            labelled.insert(i, flip);
         }
     }
     GhostLayout { labelled, later }
 }
 
 impl Dashboard {
+    /// The day row: earlier and later day around the day's name, then Now and zoom on the right.
     pub(super) fn timeline_controls(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let button = |id: &'static str,
-                      glyph: &'static str,
+                      icon: &'static str,
                       label: &'static str,
                       enabled: bool,
                       change: fn(&mut TimeWindow),
                       cx: &mut Context<Self>| {
-            div()
+            let glyph = svg()
+                .path(icon)
+                .size(px(if icon == icons::KIT_RIGHT { 14. } else { 13. }));
+            let glyph = if id == "timeline-prev-day" {
+                glyph.with_transformation(gpui::Transformation::rotate(gpui::percentage(0.5)))
+            } else {
+                glyph
+            };
+            let control = div()
                 .id(id)
                 .size(px(24.))
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(15.))
-                .text_color(if enabled {
-                    theme.secondary
-                } else {
-                    theme.muted
-                })
-                .child(glyph)
+                .when(!enabled, |button| button.opacity(0.3))
+                .child(glyph.text_color(theme.muted))
                 .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(theme.hover))
-                        .tooltip(move |_, cx| cx.new(|_| GhostTooltip(label.into())).into())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            change(&mut this.time);
-                            cx.notify();
-                        }))
-                })
+                    button.tooltip(move |_, cx| cx.new(|_| GhostTooltip(label.into())).into())
+                });
+            action_button(control, enabled, theme, cx, move |this, cx| {
+                change(&mut this.time);
+                cx.notify();
+            })
         };
+        let now = motion::feedback(
+            div()
+                .id("timeline-now")
+                .h(px(24.))
+                .pl(px(8.))
+                .pr(px(10.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.accent.opacity(0.45))
+                .text_color(theme.accent)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .child(div().size(px(6.)).rounded_full().bg(theme.accent))
+                .child("Now")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.time.go_now();
+                    cx.notify();
+                })),
+            theme.accent.opacity(0.12),
+            theme.accent.opacity(0.2),
+            theme.accent.opacity(0.2),
+            true,
+        );
         div()
             .flex()
             .items_center()
-            .gap(px(4.))
-            .child(button(
-                "timeline-prev-day",
-                "‹",
-                "Earlier day",
-                self.time.selected_day() > local(self.time.earliest).date_naive(),
-                |time| time.step_day(true),
-                cx,
-            ))
+            .mb(px(8.))
             .child(
                 div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.time.label()),
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .ml(px(-6.))
+                    .child(button(
+                        "timeline-prev-day",
+                        icons::KIT_RIGHT,
+                        "Earlier day",
+                        self.time.selected_day() > local(self.time.earliest).date_naive(),
+                        |time| time.step_day(true),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .min_w(px(64.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
+                            .child(self.time.label()),
+                    )
+                    .child(button(
+                        "timeline-next-day",
+                        icons::KIT_RIGHT,
+                        "Later day",
+                        !self.time.is_today(),
+                        |time| time.step_day(false),
+                        cx,
+                    )),
             )
-            .child(button(
-                "timeline-next-day",
-                "›",
-                "Later day",
-                !self.time.is_today(),
-                |time| time.step_day(false),
-                cx,
-            ))
-            .child(div().flex_1())
-            .child(self.filter(theme, cx))
-            .child(self.machine_filter(theme, cx))
-            .child(button(
-                "timeline-zoom-out",
-                "−",
-                "Zoom out",
-                self.time.span < 24 * 3600,
-                |time| time.zoom(1.5),
-                cx,
-            ))
-            .child(button(
-                "timeline-zoom-in",
-                "+",
-                "Zoom in",
-                self.time.span > 2 * 3600,
-                |time| time.zoom(1. / 1.5),
-                cx,
-            ))
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(!self.time.following(), |row| row.child(now))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.))
+                            .child(button(
+                                "timeline-zoom-out",
+                                icons::KIT_MINUS,
+                                "Zoom out",
+                                true,
+                                |time| time.zoom(1.5),
+                                cx,
+                            ))
+                            .child(button(
+                                "timeline-zoom-in",
+                                icons::KIT_PLUS,
+                                "Zoom in",
+                                true,
+                                |time| time.zoom(1. / 1.5),
+                                cx,
+                            )),
+                    ),
+            )
     }
 
     pub(super) fn timeline(
@@ -303,17 +510,16 @@ impl Dashboard {
             .listing
             .iter()
             .flat_map(|listing| &listing.schedules)
-            .filter(|item| {
-                machine_matches(self.machine.as_deref(), &item.machine)
-                    && project_matches(&self.project, item.project.as_deref())
-                    && view.is_today()
-                    && upcoming(&item.schedule, view.now)
-            })
+            .filter(|item| view.is_today() && upcoming(&item.schedule, view.now))
             .map(|item| {
                 // upcoming excludes schedules without a next occurrence.
                 let at = item.schedule.next_at.unwrap();
-                let text: SharedString =
-                    format!("{} {}", clock(at), item.schedule.definition.name).into();
+                let text: SharedString = format!(
+                    "{} {}",
+                    occurrence_time(at, view.now),
+                    item.schedule.definition.name
+                )
+                .into();
                 let run = TextRun {
                     len: text.len(),
                     font: gpui::font(theme.sans),
@@ -325,7 +531,7 @@ impl Dashboard {
                 let line = window
                     .text_system()
                     .shape_line(text.clone(), px(11.5), &[run], None);
-                let room = (f32::from(line.width) + 16.).min(width * 0.46);
+                let room = (f32::from(line.width) + f32::from(px(16.))).min(width * 0.46);
                 (item, at, text, room)
             })
             .collect();
@@ -396,18 +602,18 @@ impl Dashboard {
         let mut lanes = div().relative().flex().flex_col();
         let mut count = 0;
         for machine in self.listing.iter().flat_map(|listing| &listing.machines) {
-            if !machine_matches(self.machine.as_deref(), &machine.id) {
-                continue;
-            }
             let runs: Vec<_> = self
                 .listing
                 .iter()
                 .flat_map(|listing| &listing.history)
-                .filter(|run| {
-                    run.machine == machine.id
-                        && project_matches(&self.project, run.project.as_deref())
-                        && run.record.created_at < view.end()
-                        && run.record.settled_at.unwrap_or(view.now) >= view.start
+                .filter_map(|run| {
+                    if run.machine != machine.id {
+                        return None;
+                    }
+                    let record = &run.record;
+                    let from = record.created_at.max(view.start);
+                    let to = record.settled_at.unwrap_or(view.now).min(view.end());
+                    (from < view.end() && to >= from).then_some((run, from, to))
                 })
                 .collect();
             let near: Vec<_> = ghosts
@@ -423,31 +629,28 @@ impl Dashboard {
             count += 1;
             let ranges: Vec<_> = runs
                 .iter()
-                .map(|run| {
-                    let run = &run.record;
-                    let end = run.settled_at.unwrap_or(view.now);
-                    let shown = (end - run.created_at.max(view.start)) as f32 * per_second;
-                    let outside = !inside(shown, &run.title) && run.created_at >= view.start;
-                    (
-                        run.created_at,
-                        end + if outside {
-                            ((7. * run.title.chars().count() as f32 + 16.) / per_second).ceil()
-                                as i64
-                        } else {
-                            0
-                        },
-                    )
+                .map(|(run, from, to)| {
+                    let shown = (*to - *from) as f32 * per_second;
+                    let outside =
+                        !inside(shown, &run.record.title) && run.record.created_at >= view.start;
+                    let label = if outside {
+                        ((7. * run.record.title.chars().count() as f32 + 16.) / per_second).ceil()
+                            as i64
+                    } else {
+                        0
+                    };
+                    (*from, (*to + label).min(view.end()))
                 })
                 .collect();
             let rows = pack_rows(&ranges);
             let height = (rows.len() + usize::from(!near.is_empty())).max(1) as f32 * 30. + 8.;
             let live = runs
                 .iter()
-                .filter(|run| run.record.status.is_active())
+                .filter(|(run, ..)| run.record.status.is_active())
                 .count();
             let done = runs
                 .iter()
-                .filter(|run| run.record.status == RunLifecycleState::Completed)
+                .filter(|(run, ..)| run.record.status == RunLifecycleState::Completed)
                 .count();
             let mut track = div()
                 .relative()
@@ -487,12 +690,11 @@ impl Dashboard {
             }
             for (row, indices) in rows.iter().enumerate() {
                 for &index in indices {
-                    let history = runs[index];
+                    let (history, from, to) = runs[index];
                     let record = &history.record;
-                    let end = record.settled_at.unwrap_or(view.now);
                     let cut = record.created_at < view.start;
-                    let shown =
-                        ((end - record.created_at.max(view.start)) as f32 * per_second).max(0.);
+                    let shown = (to - from) as f32 * per_second;
+                    let available = (view.end() - from) as f32 * per_second;
                     let title_inside = inside(shown, &record.title);
                     let session = history.session.clone();
                     let chat = record.chat_id;
@@ -505,7 +707,7 @@ impl Dashboard {
                     let bar = run_bar(
                         id,
                         record,
-                        shown.max(8.),
+                        shown.max(8.).min(available),
                         title_inside,
                         cut,
                         view.at(record.created_at) > 0.62,
@@ -515,10 +717,12 @@ impl Dashboard {
                         cx,
                     )
                     .absolute()
-                    .left(relative(view.at(record.created_at.max(view.start))))
+                    .left(relative(view.at(from)))
                     .top(px(row as f32 * 30. + 3.))
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(DashboardEvent::Open(session.clone(), chat, title.clone()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.time.dragged() {
+                            cx.emit(DashboardEvent::Open(session.clone(), chat, title.clone()))
+                        }
                     }))
                     .on_key_down(cx.listener(
                         move |_, event: &gpui::KeyDownEvent, _, cx| {
@@ -536,8 +740,9 @@ impl Dashboard {
                 }
             }
             for (index, (item, at, text, room)) in near {
-                let labelled = layout.labelled.contains(&index);
-                let flip = view.at(*at) > 0.7;
+                let anchor = layout.labelled.get(&index);
+                let labelled = anchor.is_some();
+                let flip = anchor.copied().unwrap_or(false);
                 let marker_width = if labelled { *room } else { 10. };
                 let offset = if !labelled {
                     -5.
@@ -555,7 +760,7 @@ impl Dashboard {
                     theme,
                     cx,
                 )
-                .w(px(marker_width))
+                .w(gpui::px(marker_width))
                 .h(px(24.))
                 .rounded(px(5.))
                 .flex()
@@ -563,11 +768,7 @@ impl Dashboard {
                 .text_size(px(11.5))
                 .timing(Duration::from_millis(150), motion::ease)
                 .focus_outline_style(2., 3., 5.);
-                let tooltip = if labelled {
-                    SharedString::from("Open Scheduled")
-                } else {
-                    text.clone()
-                };
+                let tooltip = text.clone();
                 let mut button =
                     button.tooltip(move |_, cx| cx.new(|_| GhostTooltip(tooltip.clone())).into());
                 if labelled {
@@ -598,7 +799,7 @@ impl Dashboard {
                         .w(px(2.))
                         .h(px(30.))
                         .rounded(px(1.))
-                        .left(px(if labelled {
+                        .left(gpui::px(if labelled {
                             if flip {
                                 marker_width - 1.
                             } else {
@@ -628,7 +829,7 @@ impl Dashboard {
                     div()
                         .absolute()
                         .left(relative(view.at(*at)))
-                        .ml(px(offset))
+                        .ml(gpui::px(offset))
                         .top(px(height - 34.))
                         .child(button),
                 );
@@ -678,7 +879,7 @@ impl Dashboard {
                     .text_center()
                     .text_size(px(12.))
                     .text_color(theme.muted)
-                    .child("Nothing has run yet."),
+                    .child("No runs in this time window."),
             );
         }
         let mut later = div()
@@ -761,11 +962,43 @@ impl Dashboard {
         )
         .absolute()
         .inset_0();
+        // A press and move pans the window, as in the mock; a press that moved opens nothing.
         div()
+            .id("timeline")
             .px(px(16.))
             .pt(px(12.))
             .pb(px(10.))
             .bg(theme.content)
+            .cursor(if self.time.dragged() {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::OpenHand
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, _| {
+                    this.time.begin_drag(f32::from(event.position.x));
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.time.drag_to(f32::from(event.position.x)) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.time.end_drag();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.time.end_drag();
+                    cx.notify();
+                }),
+            )
             .child(axis)
             .rounded(px(10.))
             .border_1()
@@ -789,8 +1022,11 @@ fn moving_between_days_and_zooming_keeps_the_selected_day() {
     assert_eq!(time.label(), "Yesterday");
     time.zoom(1.5);
     assert_eq!(time.span, 9 * 3600);
-    time.tick(now + 1);
+    assert!(!time.tick(now + 1));
     assert_eq!(time.selected_day(), today - Days::new(1));
+    time.zoom(10.);
+    assert_eq!(time.start, day_start(today - Days::new(1)));
+    assert_eq!(time.end(), day_start(today));
     for _ in 0..10 {
         time.step_day(true);
     }
@@ -799,6 +1035,10 @@ fn moving_between_days_and_zooming_keeps_the_selected_day() {
         time.step_day(false);
     }
     assert!(time.is_today());
+    let late = day_start(today + Days::new(1)) - 30 * 60;
+    let today = TimeWindow::new(late);
+    assert!(today.end() > day_start(today.selected_day() + Days::new(1)));
+    assert!(today.end() <= today.latest);
 }
 
 fn schedule_link(
@@ -808,19 +1048,28 @@ fn schedule_link(
     cx: &mut Context<Dashboard>,
 ) -> motion::Feedback {
     let session = item.session.clone();
-    let keyboard = session.clone();
+    let schedule = item.schedule.id.clone();
+    let keyboard = (session.clone(), schedule.clone());
     let clear = gpui::transparent_black();
     motion::feedback(
         div()
             .id(id)
             .relative()
             .cursor_pointer()
-            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                cx.emit(DashboardEvent::Schedules(session.clone()));
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.time.dragged() {
+                    this.navigate(
+                        DashboardEvent::Schedules(session.clone(), Some(schedule.clone())),
+                        cx,
+                    );
+                }
             }))
-            .on_key_down(cx.listener(move |_, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                    cx.emit(DashboardEvent::Schedules(keyboard.clone()));
+                    this.navigate(
+                        DashboardEvent::Schedules(keyboard.0.clone(), Some(keyboard.1.clone())),
+                        cx,
+                    );
                     cx.stop_propagation();
                 }
             })),
@@ -834,14 +1083,10 @@ fn schedule_link(
     .focus_outline_style(2., 3., 0.)
 }
 
-struct GhostTooltip(SharedString);
+pub(super) struct GhostTooltip(pub(super) SharedString);
 impl gpui::Render for GhostTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(6.))
-            .py(px(4.))
-            .text_size(px(11.))
-            .child(self.0.clone())
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::tooltip::body(self.0.clone(), window)
     }
 }
 
@@ -912,7 +1157,7 @@ fn run_bar(
     let mut fill = div()
         .relative()
         .flex_none()
-        .w(px(width))
+        .w(gpui::px(width))
         .h(px(24.))
         .rounded(px(7.))
         .when(cut, |fill| fill.rounded_tl(px(0.)).rounded_bl(px(0.)))
@@ -964,7 +1209,7 @@ fn run_bar(
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .w(px(width * 0.4))
+                .w(gpui::px(width * 0.4))
                 .bg(gpui::linear_gradient(
                     100.,
                     gpui::linear_color_stop(gpui::white().opacity(0.), 0.),
@@ -1008,14 +1253,7 @@ fn run_bar(
         } else {
             "Done"
         };
-        let elapsed = (record.settled_at.unwrap_or(now) - record.created_at).max(0);
-        let duration = if elapsed >= 3600 {
-            format!("{}h {:02}m", elapsed / 3600, elapsed % 3600 / 60)
-        } else if elapsed >= 60 {
-            format!("{}m {:02}s", elapsed / 60, elapsed % 60)
-        } else {
-            format!("{elapsed}s")
-        };
+        let duration = elapsed_duration(record.created_at, record.settled_at.unwrap_or(now));
         let detail = if live {
             record.step.as_deref()
         } else {
@@ -1087,7 +1325,7 @@ fn run_bar(
             div()
                 .absolute()
                 .top(px(29.))
-                .left(px(if flip { width } else { 0. }))
+                .left(gpui::px(if flip { width } else { 0. }))
                 .w_0()
                 .h_0()
                 .child(

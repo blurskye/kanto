@@ -7,63 +7,46 @@ use kanto_contracts::{
         accounts::ProviderAccountView, inventory::find_provider, metadata::ConnectionMethod,
     },
     runs::access::AccessScope,
-    tools::policy::{RuleChoice, ToolRule},
+    tools::policy::{ToolApproval, ToolRule},
 };
 use kanto_frontend_shared::presentation::{
     connection_methods::connection_label,
-    provider_accounts::{account_detail, account_status, pause_label},
+    provider_accounts::{account_detail, account_status_text, pause_label},
     tool_policy::rule_label,
     tool_summary::sentence_case_tool_name,
 };
 
 // Presentation groups only: saves still name the runtime's actual tool identities.
+const COMMAND_TOOLS: &[&str] = &[
+    "command_run",
+    "command_list",
+    "command_output",
+    "command_stop",
+];
+const EDIT_TOOLS: &[&str] = &["file_patch", "file_write"];
+const SEARCH_TOOLS: &[&str] = &["web_search", "web_fetch"];
+const SUBAGENT_TOOLS: &[&str] = &[
+    "subagent_start",
+    "subagent_list",
+    "subagent_message",
+    "subagent_stop",
+];
+
 const TOOL_GROUPS: [(&str, &[&str]); 6] = [
-    (
-        "Run commands",
-        &[
-            "command_run",
-            "command_list",
-            "command_output",
-            "command_stop",
-        ],
-    ),
-    ("Edit files", &["file_patch", "file_write"]),
-    ("Web search", &["web_search", "web_fetch"]),
+    ("Run commands", COMMAND_TOOLS),
+    ("Edit files", EDIT_TOOLS),
+    ("Web search", SEARCH_TOOLS),
     ("Browser", &["browser"]),
-    (
-        "Subagents",
-        &[
-            "subagent_start",
-            "subagent_list",
-            "subagent_message",
-            "subagent_stop",
-        ],
-    ),
+    ("Subagents", SUBAGENT_TOOLS),
     ("Todo list", &["todo_list", "todo_write"]),
 ];
 
 pub(super) const AGENT_TOOL_GROUPS: [(&str, &[&str]); 5] = [
     ("Read files", &["file_read", "glob", "grep"]),
-    ("Edit files", &["file_patch", "file_write"]),
-    (
-        "Run commands",
-        &[
-            "command_run",
-            "command_list",
-            "command_output",
-            "command_stop",
-        ],
-    ),
-    ("Search the web", &["web_search", "web_fetch"]),
-    (
-        "Start subagents",
-        &[
-            "subagent_start",
-            "subagent_list",
-            "subagent_message",
-            "subagent_stop",
-        ],
-    ),
+    ("Edit files", EDIT_TOOLS),
+    ("Run commands", COMMAND_TOOLS),
+    ("Search the web", SEARCH_TOOLS),
+    ("Start subagents", SUBAGENT_TOOLS),
 ];
 
 pub(super) fn agent_read_tools() -> Vec<String> {
@@ -182,6 +165,10 @@ impl Row {
     pub(super) fn selectable(&self) -> bool {
         !matches!(self.control, Control::Read | Control::Note)
     }
+}
+
+fn tool_status(rule: &ToolRule) -> &'static str {
+    rule_label(rule.approval)
 }
 
 fn hook_summary(draft: &HookDraft) -> String {
@@ -336,17 +323,6 @@ fn connect_choices(provider: &str) -> Option<&'static [ConnectionMethod]> {
         })
 }
 
-/// The method an account uses now. An unknown or empty id means the provider's first method.
-fn current_method(
-    account: &ProviderAccountView,
-    methods: &'static [ConnectionMethod],
-) -> &'static ConnectionMethod {
-    methods
-        .iter()
-        .find(|method| method.id == account.method)
-        .unwrap_or(&methods[0])
-}
-
 /// The "Connect with" choices for a provider: the method id is the value, and the label
 /// carries its hint so the choice explains itself.
 fn connect_options(provider: &str) -> Vec<Opt> {
@@ -386,18 +362,14 @@ fn connect_key(method: &ConnectionMethod, view: &ProviderAccountView) -> String 
 }
 
 fn account_value(view: &ProviderAccountView) -> String {
-    let state = if !view.credential_present {
-        "Reconnect required"
-    } else {
-        account_status(view).label()
-    };
+    let state = account_status_text(view);
     match account_detail(view) {
         Some(detail) => format!("{detail} · {state}"),
         None => state.to_owned(),
     }
 }
 
-fn attempt_rows(attempt: &Attempt) -> Vec<Row> {
+fn attempt_rows(attempt: &Attempt, busy: bool) -> Vec<Row> {
     let has_link = attempt
         .view
         .as_ref()
@@ -428,25 +400,35 @@ fn attempt_rows(attempt: &Attempt) -> Vec<Row> {
             Control::Action,
         ));
     }
+    if busy {
+        for row in &mut rows[1..] {
+            row.enabled = false;
+        }
+    }
     rows
 }
 
-fn rule_key(choice: RuleChoice) -> &'static str {
+fn rule_key(choice: ToolApproval) -> &'static str {
     match choice {
-        RuleChoice::Allow => "allow",
-        RuleChoice::Block => "block",
+        ToolApproval::Default => "allow",
+        ToolApproval::Off => "block",
+        ToolApproval::AlwaysAllow => "always_allow",
     }
 }
 
 fn rule_options() -> Vec<Opt> {
-    [RuleChoice::Allow, RuleChoice::Block]
-        .into_iter()
-        .map(|choice| Opt {
-            hint: None,
-            value: rule_key(choice).into(),
-            label: rule_label(choice).into(),
-        })
-        .collect()
+    [
+        ToolApproval::Default,
+        ToolApproval::AlwaysAllow,
+        ToolApproval::Off,
+    ]
+    .into_iter()
+    .map(|choice| Opt {
+        hint: None,
+        value: rule_key(choice).into(),
+        label: rule_label(choice).into(),
+    })
+    .collect()
 }
 
 const POOL_STRATEGIES: [(RoutingStrategy, &str); 5] = [
@@ -475,7 +457,6 @@ impl PoolRouting {
             Self::Strategy => "Pick accounts by",
             Self::Alternates => "Try other accounts",
             Self::Concurrency => "Requests at once",
-            Self::QueueWait => "Max queue wait",
             Self::Reset => "Use a saved reset",
         }
     }
@@ -494,7 +475,6 @@ impl PoolRouting {
                 .unwrap_or("")
                 .into(),
             Self::Concurrency => draft.limits.concurrent_operations.to_string(),
-            Self::QueueWait => draft.queue_deadline_seconds.to_string(),
             Self::Reset => POOL_RESETS
                 .iter()
                 .find(|(policy, _)| *policy == draft.reset_policy)
@@ -545,23 +525,6 @@ impl PoolRouting {
     }
 }
 
-fn agent_avatar_text(profile: &StoredAgent) -> String {
-    if profile.icon.is_empty() || profile.icon == "agent" || profile.icon.starts_with("data:") {
-        agent_initial(profile)
-    } else {
-        profile.icon.clone()
-    }
-}
-
-fn agent_initial(profile: &StoredAgent) -> String {
-    profile
-        .name
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_default()
-}
-
 impl Owner {
     /// Every row of the selected section, before the filter.
     pub(super) fn rows(&self, access: AccessScope) -> Vec<Row> {
@@ -594,11 +557,11 @@ impl Owner {
             Section::Appearance => vec![Row::choice(
                 Id::ReduceMotion,
                 "Reduce motion",
-                self.motion.choice.label(),
-                self.motion.choice.label(),
+                self.motion.label(),
+                self.motion.label(),
             )
             .hint("Use fewer animations")
-            .changed(self.motion.choice != MotionChoice::System)],
+            .changed(self.motion != MotionChoice::System)],
             Section::Editor => self.editor_rows(),
             Section::Network => self.network_rows(),
             Section::Machines => self.machine_rows(),
@@ -608,6 +571,30 @@ impl Owner {
             Section::Browser => self.browser.rows(),
             Section::Mcp | Section::Skills | Section::Memory | Section::Context => Vec::new(),
         };
+        if self.config_retry_available && !self.config_checking {
+            rows.push(Row::new(
+                Id::RetryConfig,
+                "Retry settings save",
+                "",
+                Control::Action,
+            ));
+        }
+        if self.tools_can_abandon && self.tools_request.is_some() && !self.tools_loading {
+            rows.push(Row::new(
+                Id::AbandonToolsSave,
+                "Stop checking tool settings",
+                "The save could not be confirmed",
+                Control::Action,
+            ));
+        }
+        if self.can_abandon_account_write() {
+            rows.push(Row::new(
+                Id::AbandonAccountWrite,
+                "Stop checking the account change",
+                "The change could not be confirmed",
+                Control::Action,
+            ));
+        }
         for row in &mut rows {
             row.error = self.error_of(&row.id);
         }
@@ -658,29 +645,64 @@ impl Owner {
         let mut rows = Vec::new();
         if state.importing {
             rows.push(Row::read("Import hooks", ""));
-            rows.push(Row::new(Id::HooksJson, "Hooks as JSON", "", Control::Text));
+            if state.retry.is_none() {
+                rows.push(Row::new(Id::HooksJson, "Hooks as JSON", "", Control::Text));
+            }
             if let Some(preview) = &state.preview {
                 for draft in preview {
                     rows.push(Row::read(&draft.name, hook_summary(draft)));
                 }
             }
-            rows.push(Row::new(Id::HooksCancel, "Cancel", "", Control::Action));
+            rows.push(Row::new(
+                Id::HooksCancel,
+                if state.retry.is_some() {
+                    "Back"
+                } else {
+                    "Cancel"
+                },
+                "",
+                Control::Action,
+            ));
             rows.push(if let Some(preview) = &state.preview {
                 Row::new(
                     Id::HooksCommit,
-                    format!("Import {}", preview.len()),
+                    if state.retry.is_some() {
+                        "Retry import".into()
+                    } else {
+                        format!("Import {}", preview.len())
+                    },
                     "",
                     Control::Action,
                 )
             } else {
                 Row::new(Id::HooksPreview, "Preview", "", Control::Action)
             });
+            if state.retry.is_some() {
+                rows.push(
+                    Row::new(
+                        Id::HooksDiscard,
+                        "Stop checking and discard",
+                        "",
+                        Control::Action,
+                    )
+                    .hint("The import may already have happened."),
+                );
+            }
         } else if let Some(page) = &state.page {
-            rows.push(Row::new(Id::HooksImport, "Import", "", Control::Action));
+            rows.push(Row::new(
+                Id::HooksImport,
+                if state.retry.is_some() {
+                    "Unconfirmed import"
+                } else {
+                    "Import"
+                },
+                "",
+                Control::Action,
+            ));
             for hook in page {
                 rows.push(
                     Row::read(&hook.draft.name, if hook.enabled { "On" } else { "Off" }).hint(
-                        crate::tui::views::shell::fit_text(&hook_summary(&hook.draft), 50),
+                        crate::tui::widgets::fit_text(&hook_summary(&hook.draft), 50),
                     ),
                 );
             }
@@ -740,7 +762,21 @@ impl Owner {
                 Control::Action,
             ));
             rows.push(Row::read(&view.name, &view.version));
-            rows.push(Row::read("On", if view.enabled { "On" } else { "Off" }));
+            rows.push(Row::toggle(Id::ExtensionEnabled, "Enabled", view.enabled));
+            if view.kind == ExtensionKind::Instructions {
+                rows.push(Row::toggle(
+                    Id::ExtensionInstructions,
+                    "Allow instructions",
+                    view.instructions_granted,
+                ));
+            }
+            for tool in &view.available_tools {
+                rows.push(Row::toggle(
+                    Id::ExtensionTool(tool.clone()),
+                    tool,
+                    view.allowed_tools.contains(tool),
+                ));
+            }
             rows.push(Row::new(Id::ExtensionUpdate, "Update", "", Control::Action));
             if !state.source.is_empty() {
                 rows.push(Row::new(Id::ExtensionCancel, "Cancel", "", Control::Action));
@@ -752,8 +788,9 @@ impl Owner {
                 Control::Action,
             ));
             if let Some(versions) = &state.versions {
+                // Configuring advances the reference without adding an install.
                 for revision in &versions.revisions {
-                    if *revision == view.reference.revision {
+                    if Some(revision) == versions.revisions.first() {
                         rows.push(Row::read(format!("Install {revision}"), "Current"));
                     } else {
                         rows.push(Row::new(
@@ -884,16 +921,21 @@ impl Owner {
                 &value.inference.model_id,
                 Control::Choice,
             ));
-            let project = value
-                .project_directory_id
-                .as_ref()
-                .and_then(|id| people.projects.iter().find(|p| &p.id == id));
-            rows.push(Row::new(
+            let project = value.project_directory_id.as_deref().map(|id| {
+                people
+                    .projects
+                    .iter()
+                    .find(|project| project.id == id)
+                    .map_or(id, |project| project.label.as_str())
+            });
+            let mut row = Row::new(
                 field(PersonField::Project),
                 "Project",
-                project.map_or("No project", |p| p.label.as_str()),
+                project.unwrap_or("No project"),
                 Control::Choice,
-            ));
+            );
+            row.enabled = people.options_loaded;
+            rows.push(row);
             rows.push(Row::read("Tools", ""));
             for (tool, label) in PERSON_TOOLS {
                 rows.push(Row::toggle(
@@ -1026,7 +1068,7 @@ impl Owner {
                 field(ConnectionField::Check),
                 "Check connection",
                 if inspection.check_failed {
-                    "Couldn't check. Try again."
+                    "Couldn't check."
                 } else if inspection.check.is_some() {
                     "Connection works."
                 } else {
@@ -1084,9 +1126,9 @@ impl Owner {
                         Control::Action,
                     ),
                 ];
-                rows[0].enabled = inspection.submitted.is_none();
-                rows[1].enabled = inspection.submitted.is_none();
-                rows[2].enabled = inspection.submitted.is_none()
+                rows[0].enabled = !inspection.test_locked();
+                rows[1].enabled = !inspection.test_locked();
+                rows[2].enabled = !inspection.test_locked()
                     && inspection.destination.is_some()
                     && !inspection.text.trim().is_empty()
                     && inspection.text.chars().count()
@@ -1101,6 +1143,16 @@ impl Owner {
                         .access
                         .actions
                         .contains(&ConnectorAction::SendText);
+                if inspection.test_finished() {
+                    let mut new_test = Row::new(
+                        field(ConnectionField::NewTest),
+                        "New test",
+                        "",
+                        Control::Action,
+                    );
+                    new_test.enabled = !inspection.reading;
+                    rows.insert(3, new_test);
+                }
                 rows
             }
             ConnectionTab::Activity => {
@@ -1159,10 +1211,11 @@ impl Owner {
             .iter()
             .find(|choice| match &profile.model_selection {
                 Some(selection) => &choice.selection == selection,
-                None => {
-                    matches!(&choice.selection, ModelSelection::Direct { provider_id, model_id, .. }
-                if provider_id == &profile.provider && model_id == &profile.model)
-                }
+                None => matches!(
+                    &choice.selection,
+                    ModelSelection::Direct { provider_id, model_id, .. }
+                        if provider_id == &profile.provider && model_id == &profile.model
+                ),
             })
     }
 
@@ -1192,7 +1245,7 @@ impl Owner {
                         }
                         Row::new(
                             Id::Agent(agent.id.clone()),
-                            format!("{} {}", agent_avatar_text(agent), agent.name),
+                            agent.name.clone(),
                             facts.join(" · "),
                             Control::Action,
                         )
@@ -1211,12 +1264,6 @@ impl Owner {
         let id = |field| Id::AgentField(draft.key.clone(), field);
         let mut rows = vec![
             Row::read("General", ""),
-            Row::new(
-                id(AgentField::Icon),
-                "Change avatar",
-                agent_avatar_text(profile),
-                Control::Choice,
-            ),
             Row::new(id(AgentField::Name), "Name", &profile.name, Control::Text),
             Row::toggle(id(AgentField::Main), "Use in chats", profile.is_main_agent),
             Row::toggle(
@@ -1236,7 +1283,9 @@ impl Owner {
             let model = self.agent_model(profile);
             let label = model.map_or_else(
                 || {
-                    if profile.model.is_empty() {
+                    if profile.model_selection.is_some() {
+                        "Model unavailable"
+                    } else if profile.model.is_empty() {
                         "Choose a model"
                     } else {
                         &profile.model
@@ -1304,10 +1353,12 @@ impl Owner {
                     .filter(|member| tools.iter().any(|tool| tool == **member))
                     .count()
             });
-            let mut row = Row::toggle(id(AgentField::ToolGroup(index)), *label, count > 0);
-            if count > 0 && count < members.len() {
-                row.value = "Custom".into();
-            }
+            let id = id(AgentField::ToolGroup(index));
+            let mut row = if count > 0 && count < members.len() {
+                Row::new(id, *label, "Mixed", Control::Action)
+            } else {
+                Row::toggle(id, *label, count > 0)
+            };
             row.enabled = draft.tool_mode == "custom"
                 && self.tools.as_ref().is_some_and(|view| {
                     count > 0
@@ -1486,22 +1537,12 @@ impl Owner {
             PoolRouting::Strategy,
             PoolRouting::Alternates,
             PoolRouting::Concurrency,
-            PoolRouting::QueueWait,
             PoolRouting::Reset,
         ] {
             let value = field.value(&editor.request.draft);
             let id = Id::PoolRouting(editor.key.clone(), field);
             rows.push(match field {
-                PoolRouting::Concurrency | PoolRouting::QueueWait => Row::new(
-                    id,
-                    field.label(),
-                    if field == PoolRouting::QueueWait {
-                        format!("{value} seconds")
-                    } else {
-                        value
-                    },
-                    Control::Text,
-                ),
+                PoolRouting::Concurrency => Row::new(id, field.label(), value, Control::Text),
                 _ => Row::choice(id, field.label(), &value, &value),
             });
         }
@@ -1740,13 +1781,11 @@ impl Owner {
             Row::choice(
                 Id::Codemode,
                 "Codemode",
-                codemode_key(config.preferences.codemode),
-                codemode_label(config.preferences.codemode),
+                codemode_key(config.preferences.model_rules.all.codemode()),
+                codemode_label(config.preferences.model_rules.all.codemode()),
             )
             .hint("Choose how the agent calls tools")
-            .changed(config.preferences.codemode != Codemode::default()),
-            Row::new(Id::ModelControls, "Model controls", "Open", Control::Action)
-                .hint("Fine-tune the model for this chat"),
+            .changed(config.preferences.model_rules.all.codemode() != Codemode::default()),
         ]
     }
 
@@ -1934,7 +1973,7 @@ impl Owner {
                 Row::new(
                     Id::ProgramField(ProgramField::Arguments),
                     "Arguments",
-                    draft.command.arguments.join(" "),
+                    super::program_arguments_text(&draft.command.arguments),
                     Control::Text,
                 ),
                 Row::new(
@@ -2124,9 +2163,10 @@ impl Owner {
                 Row::choice(
                     Id::RuleApproval,
                     "Rule",
-                    rule_key(rule.rule),
-                    rule_label(rule.rule),
+                    rule_key(rule.approval),
+                    rule_label(rule.approval),
                 ),
+                Row::read("Status", tool_status(&rule)),
             ];
             for target in RuleTarget::ALL {
                 let values = target.values(&mut rule);
@@ -2169,35 +2209,16 @@ impl Owner {
         for (index, (label, _)) in TOOL_GROUPS.iter().enumerate() {
             let id = Id::ToolGroup(index);
             let members = id.tool_members(view);
-            let values: Vec<_> = members
+            let mut statuses = members
                 .iter()
-                .map(|tool| {
-                    let rule = Self::tool_rule(view, tool);
-                    (rule.enabled, rule.rule)
-                })
-                .collect();
-            if let Some((enabled, approval)) = values.first() {
-                let uniform = values.iter().all(|value| value == &values[0]);
-                let changed = values
-                    .iter()
-                    .any(|(enabled, approval)| !enabled || *approval != RuleChoice::Allow);
-                rows.push(if uniform {
-                    let mut row = Row::new(
-                        id,
-                        *label,
-                        if !*enabled || *approval == RuleChoice::Block {
-                            "Block"
-                        } else {
-                            "Allow"
-                        },
-                        Control::Choice,
-                    )
-                    .changed(changed);
-                    row.hint = (!*enabled).then(|| "Off".into());
-                    row
+                .map(|tool| tool_status(&Self::tool_rule(view, tool)));
+            if let Some(first) = statuses.next() {
+                let status = if statuses.all(|status| status == first) {
+                    first
                 } else {
-                    Row::new(id, *label, "Mixed", Control::Choice).changed(changed)
-                });
+                    "Mixed"
+                };
+                rows.push(Row::new(id, *label, status, Control::Choice).changed(status != "Allow"));
             }
         }
         rows.push(Row::read("Tool rules", ""));
@@ -2210,22 +2231,14 @@ impl Owner {
                         .any(|(_, members)| members.contains(&tool.as_str()))
                 })
                 .map(|tool| {
-                    let rule = view.policy.rules.iter().find(|rule| &rule.tool == tool);
-                    let enabled = rule.is_none_or(|rule| rule.enabled);
-                    let approval = rule.map_or(RuleChoice::Allow, |rule| rule.rule);
-                    let mut row = Row::new(
+                    let status = tool_status(&Self::tool_rule(view, tool));
+                    Row::new(
                         Id::Tool(tool.clone()),
                         sentence_case_tool_name(tool),
-                        if !enabled || approval == RuleChoice::Block {
-                            "Block"
-                        } else {
-                            "Allow"
-                        },
+                        status,
                         Control::Choice,
                     )
-                    .changed(!enabled || approval != RuleChoice::Allow);
-                    row.hint = (!enabled).then(|| "Off".into());
-                    row
+                    .changed(status != "Allow")
                 }),
         );
         if view
@@ -2244,7 +2257,7 @@ impl Owner {
             rows.push(Row::new(
                 Id::ToolRule(rule.tool.clone()),
                 sentence_case_tool_name(&rule.tool),
-                rule_label(rule.rule),
+                tool_status(rule),
                 Control::Action,
             ));
         }
@@ -2259,17 +2272,30 @@ impl Owner {
             Control::Action,
         )];
         if let Some(attempt) = self.attempt() {
-            rows.extend(attempt_rows(attempt));
+            rows.extend(attempt_rows(
+                attempt,
+                self.accounts_writing || self.oauth_checking,
+            ));
         }
         let Some(groups) = self.groups() else {
             return rows;
         };
         let before = rows.len();
         for group in groups {
+            if group.load_failed {
+                let message = if group.accounts.is_ok() {
+                    "Couldn't refresh accounts"
+                } else {
+                    "Couldn't load accounts"
+                };
+                rows.push(Row::read(&group.label, message));
+            }
             match &group.accounts {
                 Ok(list) if list.is_empty() => {}
                 Ok(list) => {
-                    rows.push(Row::read(group.label.clone(), ""));
+                    if !group.load_failed {
+                        rows.push(Row::read(&group.label, ""));
+                    }
                     for view in list {
                         rows.push(Row::new(
                             Id::Account {
@@ -2287,16 +2313,24 @@ impl Owner {
                         }
                         // Only an account whose provider has more than one method can switch.
                         if let Some(methods) = connect_choices(&group.provider) {
-                            let current = current_method(view, methods);
-                            rows.push(Row::choice(
-                                Id::Connect {
-                                    provider: group.provider.clone(),
-                                    id: view.id.clone(),
+                            let id = Id::Connect {
+                                provider: group.provider.clone(),
+                                id: view.id.clone(),
+                            };
+                            rows.push(
+                                if let Some(method) =
+                                    methods.iter().find(|method| method.id == view.method)
+                                {
+                                    Row::choice(
+                                        id,
+                                        "Connect with",
+                                        &connect_key(method, view),
+                                        connection_label(method, &view.region),
+                                    )
+                                } else {
+                                    Row::new(id, "Connect with", "Not set", Control::Choice)
                                 },
-                                "Connect with",
-                                &connect_key(current, view),
-                                connection_label(current, &view.region),
-                            ));
+                            );
                         }
                     }
                 }
@@ -2472,7 +2506,7 @@ impl Owner {
                             label: tab.label().into(),
                         })
                         .collect(),
-                    ConnectionField::Destination if people.inspection.submitted.is_none() => people
+                    ConnectionField::Destination if !people.inspection.test_locked() => people
                         .connection
                         .definition
                         .draft
@@ -2514,14 +2548,18 @@ impl Owner {
                     PersonField::Model => people
                         .routes
                         .iter()
-                        .enumerate()
-                        .map(|(i, route)| Opt {
+                        .map(|route| Opt {
                             hint: None,
-                            value: i.to_string(),
+                            value: serde_json::to_string(&ExactInference {
+                                provider_id: route.provider.clone(),
+                                account_id: route.account.clone(),
+                                model_id: route.model.clone(),
+                            })
+                            .expect("model route contains only strings"),
                             label: route.label.clone(),
                         })
                         .collect(),
-                    PersonField::Project => std::iter::once(Opt {
+                    PersonField::Project if people.options_loaded => std::iter::once(Opt {
                         hint: None,
                         value: String::new(),
                         label: "No project".into(),
@@ -2541,35 +2579,6 @@ impl Owner {
                     return Vec::new();
                 };
                 match field {
-                    AgentField::Icon => {
-                        let mut choices = Vec::new();
-                        let initial = agent_initial(&draft.profile);
-                        if !initial.is_empty() {
-                            choices.push(Opt {
-                                hint: None,
-                                value: initial.clone(),
-                                label: initial,
-                            });
-                        }
-                        if !draft.profile.icon.is_empty()
-                            && !draft.profile.icon.starts_with("data:")
-                            && !choices
-                                .iter()
-                                .any(|choice| choice.value == draft.profile.icon)
-                        {
-                            choices.push(Opt {
-                                hint: None,
-                                value: draft.profile.icon.clone(),
-                                label: draft.profile.icon.clone(),
-                            });
-                        }
-                        choices.push(Opt {
-                            hint: None,
-                            value: String::new(),
-                            label: "Remove avatar".into(),
-                        });
-                        choices
-                    }
                     AgentField::Tools => [
                         ("all", "All tools"),
                         ("read", "Read only"),
@@ -2677,15 +2686,7 @@ impl Owner {
                     options.extend(
                         self.proxy_secrets
                             .iter()
-                            .filter(|secret| {
-                                secret.state == SecretState::Configured
-                                    && secret.definition.project_id.is_none()
-                                    && secret.definition.consumers.iter().any(|consumer| {
-                                        consumer.kind == SecretConsumerKind::ProxyPassword
-                                            && consumer.id == draft.endpoint.id
-                                            && consumer.slot == "password"
-                                    })
-                            })
+                            .filter(|secret| secret.can_supply_proxy_password(&draft.endpoint.id))
                             .map(|secret| Opt {
                                 hint: None,
                                 value: secret.reference.id.clone(),
@@ -2786,7 +2787,6 @@ impl Owner {
             Id::Connect { provider, .. } => connect_options(provider),
             Id::AddAccount => inventory()
                 .into_iter()
-                .filter(|group| group.sign_in != SignIn::Other)
                 .map(|group| Opt {
                     hint: None,
                     value: group.provider,
@@ -2836,17 +2836,15 @@ impl Owner {
                 label: pause_label(view).into(),
             });
         }
-        if group.sign_in != SignIn::Other {
-            options.push(Opt {
-                hint: None,
-                value: "signin".into(),
-                label: if view.credential_present {
-                    "Sign in again".into()
-                } else {
-                    "Sign in".into()
-                },
-            });
-        }
+        options.push(Opt {
+            hint: None,
+            value: "signin".into(),
+            label: if view.credential_present {
+                "Sign in again".into()
+            } else {
+                "Sign in".into()
+            },
+        });
         if !view.claim_required {
             options.push(Opt {
                 hint: None,
@@ -2874,15 +2872,6 @@ impl Owner {
             .iter()
             .find(|rule| rule.tool == tool)
             .cloned()
-            .unwrap_or_else(|| ToolRule {
-                tool: tool.to_owned(),
-                enabled: true,
-                granted: true,
-                rule: RuleChoice::Allow,
-                projects: None,
-                paths: None,
-                programs: None,
-                hosts: None,
-            })
+            .unwrap_or_else(|| ToolRule::unrestricted(tool.to_owned()))
     }
 }

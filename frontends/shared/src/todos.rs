@@ -2,8 +2,6 @@
 
 use kanto_contracts::todos::{Todo, TodoStatus};
 
-pub use kanto_contracts::todos::current;
-
 /// A finished list goes away; open and blocked items stay in view.
 pub fn worth_showing(todos: &[Todo]) -> bool {
     todos
@@ -79,29 +77,24 @@ pub fn from_tool_calls<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn write(items: serde_json::Value) -> (&'static str, String) {
-        ("todo_write", json!({ "todos": items }).to_string())
-    }
-
-    fn replay(calls: &[(&'static str, String)]) -> Vec<Todo> {
-        current(
-            calls
-                .iter()
-                .map(|(name, arguments)| (*name, arguments.as_str())),
-        )
+    fn todo(content: &str, status: TodoStatus) -> Todo {
+        Todo {
+            content: content.into(),
+            status,
+            active_form: None,
+            reason: None,
+        }
     }
 
     #[test]
-    fn the_latest_write_wins() {
-        let list = replay(&[
-            write(json!([{"content": "a", "status": "pending"}])),
-            write(
-                json!([{"content": "a", "status": "completed"}, {"content": "b", "status": "in_progress", "activeForm": "Doing b"}]),
-            ),
-        ]);
-        assert_eq!(list.len(), 2);
+    fn labels_and_progress_use_saved_todos() {
+        let list = [
+            todo("a", TodoStatus::Completed),
+            Todo {
+                active_form: Some("Doing b".into()),
+                ..todo("b", TodoStatus::InProgress)
+            },
+        ];
         assert_eq!(label(&list[1]), "Doing b");
         assert_eq!(label(&list[0]), "a");
         assert_eq!(progress(&list), "1 of 2 done");
@@ -109,39 +102,25 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_fills_only_a_list_with_nothing_open() {
-        let plan = (
-            "propose_plan",
-            json!({"objective": "o", "steps": [{"action": "step"}]}).to_string(),
-        );
-        assert_eq!(replay(std::slice::from_ref(&plan)).len(), 1);
-        let open = write(
-            json!([{"content": "keep", "status": "pending"}, {"content": "me", "status": "pending"}]),
-        );
-        assert_eq!(replay(&[open, plan.clone()])[0].content, "keep");
-        let done = write(json!([{"content": "old", "status": "completed"}]));
-        assert_eq!(replay(&[done, plan])[0].content, "step");
-    }
-
-    #[test]
     fn a_finished_list_is_not_shown_but_a_blocked_one_is() {
-        let finished = replay(&[write(json!([{"content": "a", "status": "completed"}]))]);
+        let finished = [todo("a", TodoStatus::Completed)];
         assert!(!worth_showing(&finished));
-        let blocked = replay(&[write(
-            json!([{"content": "a", "status": "blocked", "reason": "no key"}]),
-        )]);
+        let blocked = [Todo {
+            reason: Some("no key".into()),
+            ..todo("a", TodoStatus::Blocked)
+        }];
         assert!(worth_showing(&blocked));
         assert!(!worth_showing(&[]));
     }
 
     #[test]
     fn a_short_window_drops_finished_items_before_open_ones() {
-        let list = replay(&[write(json!([
-            {"content": "a", "status": "completed"},
-            {"content": "b", "status": "completed"},
-            {"content": "c", "status": "in_progress"},
-            {"content": "d", "status": "pending"}
-        ]))]);
+        let list = [
+            todo("a", TodoStatus::Completed),
+            todo("b", TodoStatus::Completed),
+            todo("c", TodoStatus::InProgress),
+            todo("d", TodoStatus::Pending),
+        ];
         let (shown, hidden) = window(&list, 3);
         assert_eq!(
             shown.iter().map(|t| t.content.as_str()).collect::<Vec<_>>(),

@@ -10,13 +10,14 @@ pub(super) struct InstructionMove {
     revision: i64,
     pub(super) agent_id: String,
     source: String,
+    source_agent_id: String,
     previous_prompt: String,
     pub(super) prompt: String,
 }
 
 impl InstructionMove {
     pub(super) fn prepare(configuration: &Configuration, agent_id: &str) -> Option<Self> {
-        let source = configuration.preferences.custom_instructions.clone();
+        let source = configuration.primary_agent_prompt_text().to_owned();
         if configuration.revision <= 0 || source.trim().is_empty() {
             return None;
         }
@@ -24,15 +25,16 @@ impl InstructionMove {
             .agents
             .iter()
             .find(|agent| agent.id == agent_id)?;
-        let prompt = match (source.trim(), agent.prompt.trim()) {
-            (source, "") => source.to_owned(),
-            (source, target) if source == target => agent.prompt.clone(),
-            (source, target) => format!("{source}\n\n{target}"),
+        let prompt = if agent.prompt.trim().is_empty() || agent.prompt == source {
+            source.clone()
+        } else {
+            format!("{source}\n\n{}", agent.prompt)
         };
         Some(Self {
             revision: configuration.revision,
             agent_id: agent.id.clone(),
             source,
+            source_agent_id: configuration.primary_prompt_agent().into(),
             previous_prompt: agent.prompt.clone(),
             prompt,
         })
@@ -40,7 +42,7 @@ impl InstructionMove {
 
     pub(super) fn apply(&self, configuration: &mut Configuration) -> bool {
         if configuration.revision != self.revision
-            || configuration.preferences.custom_instructions != self.source
+            || configuration.primary_agent_prompt_text() != self.source
         {
             return false;
         }
@@ -55,12 +57,12 @@ impl InstructionMove {
             return false;
         }
         agent.prompt = self.prompt.clone();
-        configuration.preferences.custom_instructions.clear();
+        configuration.set_primary_agent_prompt_text(String::new());
         true
     }
 
     pub(super) fn matches_draft(&self, app: &AppState) -> bool {
-        app.preferences.custom_instructions == self.source
+        app.preferences.prompts.personal_text(&self.source_agent_id) == self.source
             && app
                 .agents
                 .items
@@ -69,7 +71,9 @@ impl InstructionMove {
     }
 
     pub(super) fn accept(&self, app: &mut AppState) {
-        app.preferences.custom_instructions.clear();
+        app.preferences
+            .prompts
+            .set_personal_text(&self.source_agent_id, String::new());
         if let Some(agent) = app
             .agents
             .items
@@ -90,12 +94,7 @@ pub(crate) fn InstructionMigration(app: Signal<AppState>) -> Element {
     let Some(configuration) = snapshot.configuration.as_ref() else {
         return rsx! {};
     };
-    if configuration
-        .preferences
-        .custom_instructions
-        .trim()
-        .is_empty()
-    {
+    if configuration.primary_agent_prompt_text().trim().is_empty() {
         return rsx! {};
     }
     let pending = snapshot.configuration_pending || snapshot.configuration_edit.composing;
@@ -110,7 +109,7 @@ pub(crate) fn InstructionMigration(app: Signal<AppState>) -> Element {
             h2 { class: "m-0 text-sm font-medium", "Review existing shared instructions" }
             p { class: "m-0 text-xs text-kanto-muted", "These instructions apply to every agent on this machine. Move them to one agent to limit them." }
             label { class: "grid gap-2 text-xs", "Existing shared instructions",
-                Textarea { class: "kanto-field", readonly: true, value: configuration.preferences.custom_instructions.clone() }
+                Textarea { class: "kanto-field", readonly: true, value: configuration.primary_agent_prompt_text().to_owned() }
             }
             label { class: "grid gap-2 text-xs", "Move to agent",
                 select { class: "kanto-field", value: target(), disabled: pending,

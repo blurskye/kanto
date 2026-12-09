@@ -305,7 +305,6 @@ fn opt_in(state: &mut LanguageState) {
         file_extensions: vec!["rs".into()],
         configured_arguments: false,
         configured_environment: false,
-        configured_working_directory: false,
     });
     state.selected_server = Some("registered".into());
 }

@@ -184,6 +184,7 @@ fn unknown_cli_owner_offers_normal_inspection_and_eof_preserves_unknown_without_
     let result = rt.block_on(original::inspect_unconfirmed(
         Err(failure),
         &session,
+        &local_target(),
         &mut input,
         false,
         &mut Vec::new(),
@@ -228,20 +229,35 @@ fn original_status_wrong_chat_or_draft_cannot_acknowledge_cli_request() {
             _ => ScriptReply::Json(404, serde_json::Value::Null),
         });
         let session = fixture_session(&daemon.origin);
-        assert!(runtime()
+        use kanto_client::connection::ClientError;
+        let failure = runtime()
             .block_on(submit_prompt(
                 &session,
                 access_options(7, None),
-                &mut Vec::new()
+                &mut Vec::new(),
             ))
-            .is_err());
+            .err()
+            .expect("mismatched receipts cannot confirm the submission");
+        let unconfirmed = failure.downcast_ref::<original::Unconfirmed>().unwrap();
         assert_eq!(
-            daemon
-                .requests()
-                .iter()
-                .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
-                .count(),
-            1
+            std::error::Error::source(unconfirmed).and_then(|error| error.downcast_ref()),
+            Some(&ClientError::InvalidResponse)
+        );
+
+        let requests = daemon.requests();
+        let submitted: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path == "/api/v3/agent/composer/submit")
+            .collect();
+        let observed: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path == "/api/v3/agent/composer/submission/status")
+            .collect();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(observed.len(), 1);
+        assert_eq!(
+            observed[0].1["reference"],
+            submitted[0].1["submitted"]["reference"]
         );
     }
 }

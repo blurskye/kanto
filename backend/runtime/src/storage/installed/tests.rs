@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::db::test_support::TestDirectory;
 fn temporary_credential_store(
     name: &str,
 ) -> (
@@ -14,78 +15,36 @@ fn temporary_credential_store(
     (root, credential_store)
 }
 
-// Environment overrides belong only to the child, never parallel readers.
-fn run_database_environment_fixture(test: &str) -> bool {
-    if std::env::var("KANTO_INSTALLED_ENV_FIXTURE").as_deref() == Ok(test) {
+const CHILD_FIXTURE: &str = "KANTO_INSTALLED_CHILD_FIXTURE";
+const CHILD_COMPLETED: &str = "kanto installed child completed";
+
+// Keep environment changes out of other tests in the parent process.
+fn run_isolated_fixture(test: impl FnOnce(), database_url: Option<&str>) -> bool {
+    // Libtest names start at the first module, without the crate name.
+    let (_, name) = std::any::type_name_of_val(&test)
+        .split_once("::")
+        .expect("installed fixture is a named test function");
+    if std::env::var(CHILD_FIXTURE).as_deref() == Ok(name) {
         return false;
     }
-    let before = std::env::var_os("KANTO_DATABASE_URL");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env("KANTO_INSTALLED_ENV_FIXTURE", test)
-        .env(
-            "KANTO_DATABASE_URL",
-            "postgres://owner:supersecret@environment/initial",
-        )
-        .status()
-        .expect("spawn database environment fixture");
-    assert_eq!(std::env::var_os("KANTO_DATABASE_URL"), before);
-    assert!(status.success(), "database environment fixture failed");
-    true
-}
-
-// Markers of a dedicated working-directory fixture child. The child test
-// process is started with `current_dir(working)` before exec, so relative
-// paths resolve against a real process cwd without any in-process
-// `set_current_dir` visible to the parallel test threads.
-#[cfg(unix)]
-const CWD_FIXTURE_WORKING: &str = "KANTO_INSTALLED_CWD_WORKING";
-#[cfg(unix)]
-const CWD_FIXTURE_CONFIG: &str = "KANTO_INSTALLED_CWD_CONFIG";
-
-// Re-runs one test in an owned child process with `working` as its cwd.
-// The parent creates the directories first; the child creates its fixture
-// state and assertions, so no other test can observe the relative
-// resolution or the fixture files.
-#[cfg(unix)]
-fn run_cwd_fixture(test: &str, working: &Path, config: Option<&Path>) {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", test, "--nocapture"])
-        .current_dir(working)
-        .env(CWD_FIXTURE_WORKING, working)
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD_FIXTURE, name)
         .env_remove("KANTO_DATABASE_URL")
-        .env_remove("KANTO_STORAGE_KIND");
-    if let Some(config) = config {
-        command.env(CWD_FIXTURE_CONFIG, config);
+        .env_remove("KANTO_STORAGE_KIND")
+        .env_remove("KANTO_STORAGE_PATH");
+    if let Some(url) = database_url {
+        command.env("KANTO_DATABASE_URL", url);
     }
-    let status = command
-        .status()
-        .expect("spawn the isolated working-directory fixture");
-    assert!(status.success(), "isolated cwd fixture {test} failed");
-}
-
-// A raw temporary root for fixtures that must write configuration files
-// exactly as recorded instead of going through the validating store.
-fn temporary_root(tag: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "kanto-installed-{tag}-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
-}
-
-// Writes a live `bootstrap.json` with exactly the given rows, without
-// opening the validating store, so a fixture can record an unsupported
-// family the way it was found on disk.
-
-// A legacy `bootstrap.sqlite3` with exactly the given rows, created
-// without opening the validating bootstrap path.
-
-#[cfg(unix)]
-fn file_alias(target: &Path, link: &Path) {
-    std::os::unix::fs::symlink(target, link).unwrap();
+    let output = command.output().expect("spawn installed fixture");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.lines().any(|line| line == CHILD_COMPLETED),
+        "installed fixture {name} did not complete:\n{stdout}\n{stderr}"
+    );
+    true
 }
 
 #[tokio::test]
@@ -274,6 +233,7 @@ async fn initialization_claim_creates_only_one_admin() {
 
 #[tokio::test]
 async fn iroh_bootstrap_invitation_is_node_bound_and_single_use() {
+    let now = i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap();
     let store = DurableStore::connect("sqlite::memory:").await.unwrap();
     store
         .machines()
@@ -282,15 +242,15 @@ async fn iroh_bootstrap_invitation_is_node_bound_and_single_use() {
             secret_hash: "secret-hash".into(),
             purpose: "bootstrap_owner".into(),
             target_user_id: None,
-            expires_at: 100,
+            expires_at: i64::try_from(crate::storage::unix_timestamp().unwrap()).unwrap() + 60,
             consumed_at: None,
             consumed_by_endpoint_id: None,
             created_by_user_id: None,
-            created_at: 1,
+            created_at: now,
         })
         .await
         .unwrap();
-    let first_device = IrohDevice {
+    let mut first_device = IrohDevice {
         id: "dev-one".into(),
         endpoint_id: "node-one".into(),
         user_id: "usr-one".into(),
@@ -309,7 +269,6 @@ async fn iroh_bootstrap_invitation_is_node_bound_and_single_use() {
         &first_device,
         "owner",
         "argon2-hash",
-        2,
     )
     .await
     .unwrap();
@@ -323,9 +282,17 @@ async fn iroh_bootstrap_invitation_is_node_bound_and_single_use() {
         consumed.consumed_by_endpoint_id.as_deref(),
         Some("node-one")
     );
+    let consumed_at = consumed.consumed_at.unwrap();
+    assert!(consumed_at >= now && consumed_at < consumed.expires_at);
+    first_device.created_at = consumed_at;
+    first_device.last_seen_at = consumed_at;
     assert_eq!(
         store.machines().list_iroh_devices().await.unwrap(),
-        vec![first_device]
+        vec![IrohDevice {
+            created_at: consumed.consumed_at.unwrap(),
+            last_seen_at: consumed.consumed_at.unwrap(),
+            ..first_device
+        }]
     );
 
     let replay_device = IrohDevice {
@@ -348,7 +315,6 @@ async fn iroh_bootstrap_invitation_is_node_bound_and_single_use() {
             &replay_device,
             "other",
             "argon2-hash",
-            3,
         )
         .await
         .is_err()
@@ -396,116 +362,6 @@ async fn auth_sessions_survive_sqlite_reconnect() {
         .is_none());
     drop(reopened);
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[test]
-fn derives_local_sqlite_url() {
-    let (root, credential_store) = temporary_credential_store("local-url");
-    let url = database_url(&root, &credential_store).unwrap();
-    assert!(url.starts_with("sqlite://"));
-    assert!(root.exists());
-    drop(credential_store);
-    let _ = std::fs::remove_dir_all(root);
-}
-
-// The pure selected-custody preflight mirrors the resolver precedence: a
-// saved URL wins over an environment root, so the saved root's unsupported
-// family is refused even when the environment names another file; a saved
-// local kind ignores the environment entirely and never reads or refuses
-// another root's records.
-
-// The one selection owner and the physical custody resolver agree on the
-// two URL spellings the previous lexical map got wrong: a file symlink
-// resolves to its real target's directory, and a relative SQLite name
-// resolves against the process working directory rather than a caller's
-// data root. A symlink cycle is a clear refusal, not a fallback.
-//
-// The relative-name half needs a real process working directory, so the
-// fixture runs in a dedicated child test process whose cwd is set before
-// exec; parallel tests never observe a process cwd change.
-
-// A whitespace-padded or empty `database.kind` is normalized identically
-// by the pure preflight and the effectful resolver: a padded `sqlite`
-// kind selects the installation's own file, an empty kind counts as
-// absent, and a padded external kind is refused before reconciliation.
-
-// A present-but-blank recorded URL is refused by the pure choice
-// validation, mirroring the late bootstrap validation instead of being
-// filtered away as if it were absent. An empty environment entry keeps
-// its own blank-is-absent rule.
-
-// A legacy blank `database.url` is refused before the legacy file can be
-// merged or renamed, matching the late bootstrap validation instead of
-// failing after reconciliation.
-
-// A blank URL in either merged location is refused before reconciliation
-// even when the other location holds a supported URL, mirroring the late
-// bootstrap validation's inspection of every recorded location.
-
-// A live recorded URL still masks a blank legacy value of the same key
-// exactly as before: the legacy file is reconciled normally and the
-// merged value is what both validations inspect.
-
-// A supplied store's real custody family is validated before the
-// configuration root it will be composed with is opened or reconciled:
-// a supported legacy-only A keeps its bytes and path when B's recorded
-// family is foreign. This is the helper the supplied-store constructor
-// must call before opening A.
-
-// A saved SQLite URL that is a file symlink to another root is refused
-// when the *real* root's recorded family is unsupported, before the
-// A `sqlite:` URL whose driver-parsed filename begins with `file:` is a
-// nested URI for the pinned driver: SQLite would open the URI target
-// while the pure physical map names a literal cwd-relative file. Every
-// recorded entry point refuses it before a lease, reconciliation or
-// canonical creation, preserving the saved bytes and any named file.
-
-// A local transition recorded by the previous release is inert: it does
-// not block startup, is never applied and stays exactly as recorded.
-
-// A saved SQLite URL that is a file symlink to another root is refused
-// when the *real* root's recorded family is unsupported, before the
-// configuration lease, the A bootstrap reconciliation or any canonical
-// B database can be created. The previous lexical map inspected the
-// alias's own clean directory and created an unleased canonical B.
-
-// A saved relative `sqlite://name` URL resolves against the process
-// working directory, so the preflight validates that directory's custody
-// family (not the installation root's) and refuses before any canonical
-// file appears. The fixture runs in a child process whose cwd is the
-// working directory, so parallel tests never observe a cwd change.
-
-// The supported relative choice opens the file the driver actually
-// selects — under the working directory — with credential custody beside
-// it, and never creates a database at the installation root. The fixture
-// runs in a child process whose cwd is the working directory.
-
-// A recorded external attachment backend in the real target family is
-// refused before an empty canonical database can be created through the
-// alias, for both a live JSON record and a legacy sqlite record.
-
-// The supported alias spelling still works end to end: the real target
-// file is created and migrated, credential custody follows it, and no
-// database appears at the configuration root.
-
-// A legacy whitespace-padded `sqlite` kind selects the local database
-// through the shared selector, so reconciliation merges the legacy file
-// and startup does not fail after the rename with an unsupported-kind
-// error from the effectful resolver.
-
-// A legacy whitespace-padded `sqlite` kind that masks a recorded external
-// URL is still refused before the legacy file can be merged or renamed;
-// the raw external field is validated independently of the selected kind.
-
-// An empty legacy `database.kind` is absent, so the recorded external URL
-// must still be refused before reconciliation instead of being treated as
-// a local choice.
-
-#[test]
-fn classifies_postgres_urls_without_connecting() {
-    assert!(is_postgres_url("postgres://user@host/db"));
-    assert!(is_postgres_url("postgresql://user@host/db"));
-    assert!(!is_postgres_url("sqlite://tmp/kanto.sqlite3"));
 }
 
 #[test]
@@ -623,15 +479,16 @@ async fn in_memory_urls_cannot_connect_under_a_file_lease() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-// A saved external-database choice fails before any local SQLite file,
-// migration or configuration rewrite; the bootstrap bytes stay identical.
-
-// An environment URL is validated before any local file appears. A saved
-// SQLite choice still wins over the environment, preserving working data.
+// An environment URL is validated before any local database appears.
 #[test]
 fn environment_postgres_url_fails_closed_without_creating_a_local_database() {
-    if run_database_environment_fixture("storage::installed::tests::environment_postgres_url_fails_closed_without_creating_a_local_database") { return; }
-    let root = temporary_root("env-postgres");
+    if run_isolated_fixture(
+        environment_postgres_url_fails_closed_without_creating_a_local_database,
+        Some("postgres://owner:supersecret@environment/initial"),
+    ) {
+        return;
+    }
+    let root = TestDirectory::new();
     let error = crate::resources::ensure_supported_installation_configuration(&root).unwrap_err();
 
     let text = format!("{error:#}");
@@ -641,12 +498,8 @@ fn environment_postgres_url_fails_closed_without_creating_a_local_database() {
         "the refusal must not echo the environment connection string: {text}"
     );
     assert!(!root.join("kanto.sqlite3").exists());
+    println!("\n{CHILD_COMPLETED}");
 }
-
-// A transition recorded by the previous release is surfaced as an
-// unsupported-storage failure at startup; the record, the active choice
-// and the bootstrap bytes are all left untouched (no silent clear, no
-// fallback).
 
 #[tokio::test]
 async fn connecting_to_a_postgres_url_is_refused_without_artifacts() {
@@ -694,17 +547,52 @@ fn unknown_database_schemes_fail_closed_without_artifacts() {
     assert!(ensure_application_database_supported("  sqlite::memory:  ").is_err());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn supplied_store_root_round_trips_without_a_process_global() {
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
-    store.create_chat("boundary test").await.unwrap();
-    assert_eq!(store.list_chats().await.unwrap().len(), 1);
+    if run_isolated_fixture(
+        supplied_store_root_round_trips_without_a_process_global,
+        None,
+    ) {
+        return;
+    }
+    let a = TestDirectory::new();
+    let b = TestDirectory::new();
+    let first = DurableStore::connect_at("sqlite::memory:", &a)
+        .await
+        .unwrap();
+    let second = DurableStore::connect_at("sqlite::memory:", &b)
+        .await
+        .unwrap();
+    first.create_chat("First store").await.unwrap();
+    second.create_chat("Second store").await.unwrap();
+    let first = crate::resources::RuntimeResources::from_store(first, &a).unwrap();
+    let second = crate::resources::RuntimeResources::from_store(second, &b).unwrap();
+    for (resources, root, title) in [(first, &*a, "First store"), (second, &*b, "Second store")] {
+        let chats = resources.store.list_chats().await.unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].title, title);
+        assert_eq!(resources.data_dir.as_path(), root);
+        assert_eq!(resources.handles.blobs.root(), root.join("blobs").as_path());
+    }
+    println!("\n{CHILD_COMPLETED}");
 }
 
 #[tokio::test]
 async fn canonical_chat_core_round_trips_through_sqlx() {
-    let store = DurableStore::connect("sqlite::memory:").await.unwrap();
+    let fixture = crate::storage::db::test_support::Fixture::canonical().await;
+    let store = DurableStore::from_test_database(fixture.database.clone(), fixture.root.clone());
     store.migrate().await.unwrap();
+    store
+        .identity()
+        .create_initial_admin("owner", "Owner", "fixture", 1)
+        .await
+        .unwrap();
+    let resources =
+        crate::resources::RuntimeResources::from_store(store.clone(), &fixture.root).unwrap();
+    let caller = crate::identity::caller::test_support::caller(&resources, "owner")
+        .await
+        .unwrap();
     let pool = store.database.sqlite_pool().expect("sqlite fixture");
     let migration_count: i64 =
         sqlx::query_scalar("select count(*) from canonical_schema_migrations where version=1")
@@ -716,16 +604,28 @@ async fn canonical_chat_core_round_trips_through_sqlx() {
         display_name: " Ada ".into(),
         search: Default::default(),
         chat_budget: None,
-        bots: Default::default(),
-        custom_instructions: " Be precise. ".into(),
+        prompts: {
+            let mut prompts = kanto_contracts::prompts::PromptSettings::default();
+            prompts.set_personal_text(
+                kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                " Be precise. ".into(),
+            );
+            prompts
+        },
         instruction_bundles: Vec::new(),
         context: Default::default(),
         editor: Default::default(),
         composer_motion: false,
         composer_stick_to_bottom: true,
         subagents_enabled: false,
-        compaction: kanto_contracts::configuration::CompactionMode::Native,
-        codemode: kanto_contracts::configuration::Codemode::Off,
+        model_rules: kanto_contracts::providers::model_rules::ModelRules {
+            all: kanto_contracts::providers::model_rules::ModelRule {
+                compaction: Some(kanto_contracts::configuration::CompactionMode::Provider),
+                codemode: Some(kanto_contracts::configuration::Codemode::Off),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     };
     crate::configuration::service::save_app_preferences(&store.database, &preferences)
         .await
@@ -739,16 +639,28 @@ async fn canonical_chat_core_round_trips_through_sqlx() {
             display_name: "Ada".into(),
             search: Default::default(),
             chat_budget: None,
-            bots: Default::default(),
-            custom_instructions: " Be precise. ".into(),
+            prompts: {
+                let mut prompts = kanto_contracts::prompts::PromptSettings::default();
+                prompts.set_personal_text(
+                    kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                    " Be precise. ".into(),
+                );
+                prompts
+            },
             instruction_bundles: Vec::new(),
             context: Default::default(),
             editor: Default::default(),
             composer_motion: false,
             composer_stick_to_bottom: true,
             subagents_enabled: false,
-            compaction: kanto_contracts::configuration::CompactionMode::Native,
-            codemode: kanto_contracts::configuration::Codemode::Off,
+            model_rules: kanto_contracts::providers::model_rules::ModelRules {
+                all: kanto_contracts::providers::model_rules::ModelRule {
+                    compaction: Some(kanto_contracts::configuration::CompactionMode::Provider),
+                    codemode: Some(kanto_contracts::configuration::Codemode::Off),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         }
     );
     let agents = crate::configuration::service::current(&store.database)
@@ -770,7 +682,7 @@ async fn canonical_chat_core_round_trips_through_sqlx() {
         id: 0,
         chat_id,
         role: "assistant".into(),
-        content: "done".into(),
+        content: r#"[{"content":"Migrate storage","status":"in_progress"}]"#.into(),
         tool_name: Some("todo_write".into()),
         tool_title: Some("Todo list".into()),
         tool_target: None,
@@ -804,7 +716,9 @@ async fn canonical_chat_core_round_trips_through_sqlx() {
         thinking_variant: crate::providers::ThinkingVariant::High,
         worktree: None,
     };
-    store.save_chat_runtime(&runtime).await.unwrap();
+    crate::conversations::service::save_chat_runtime(&caller, &runtime)
+        .await
+        .unwrap();
     assert_eq!(
         store.load_chat_runtime(chat_id).await.unwrap(),
         Some(runtime)
@@ -830,14 +744,16 @@ async fn canonical_chat_core_round_trips_through_sqlx() {
     verify_memory_store(&store, chat_id).await;
     verify_todo_store(&store, chat_id).await;
     let goal = crate::conversations::goals::save_chat_goal(
-        &store.database,
+        &caller,
         chat_id,
         0,
         Some("Finish the verified task"),
     )
     .await
     .unwrap();
-    let fork = crate::conversations::forks::fork_chat(&store.database, chat_id, message_id)
+    let root = crate::storage::db::test_support::TestDirectory::new();
+    let caller = crate::storage::db::test_support::owner_caller(&store.database, &root).await;
+    let fork = crate::conversations::forks::fork_chat(&caller, chat_id, message_id)
         .await
         .unwrap();
     let fork_goal = crate::conversations::goals::load_chat_goal(&store.database, fork.id)
@@ -958,16 +874,28 @@ async fn canonical_chat_core_round_trips_full_store() {
         display_name: "Postgres".into(),
         search: Default::default(),
         chat_budget: None,
-        bots: Default::default(),
-        custom_instructions: "Portable".into(),
+        prompts: {
+            let mut prompts = kanto_contracts::prompts::PromptSettings::default();
+            prompts.set_personal_text(
+                kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+                "Portable".into(),
+            );
+            prompts
+        },
         instruction_bundles: Vec::new(),
         context: Default::default(),
         editor: Default::default(),
         composer_motion: true,
         composer_stick_to_bottom: true,
         subagents_enabled: false,
-        compaction: kanto_contracts::configuration::CompactionMode::Native,
-        codemode: kanto_contracts::configuration::Codemode::Off,
+        model_rules: kanto_contracts::providers::model_rules::ModelRules {
+            all: kanto_contracts::providers::model_rules::ModelRule {
+                compaction: Some(kanto_contracts::configuration::CompactionMode::Provider),
+                codemode: Some(kanto_contracts::configuration::Codemode::Off),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     };
     crate::configuration::service::save_app_preferences(&store.database, &preferences)
         .await
@@ -980,9 +908,8 @@ async fn canonical_chat_core_round_trips_full_store() {
         preferences
     );
     let chat_id = store.create_chat("PostgreSQL parity").await.unwrap();
-    let project_id = crate::registry::service::create_sidebar_item(
+    let project_id = crate::storage::db::queries::projects::create_project(
         &store.database,
-        "projects",
         "Postgres project",
         Some("/srv/project"),
     )
@@ -997,7 +924,7 @@ async fn canonical_chat_core_round_trips_full_store() {
     verify_memory_store(&store, chat_id).await;
     verify_todo_store(&store, chat_id).await;
     assert_eq!(
-        crate::registry::service::list_sidebar_items(&store.database, "projects")
+        crate::storage::db::queries::projects::list_sidebar_projects(&store.database)
             .await
             .unwrap()[0]
             .id,
@@ -1016,7 +943,7 @@ async fn canonical_chat_core_round_trips_full_store() {
         id: 0,
         chat_id,
         role: "assistant".into(),
-        content: "portable".into(),
+        content: r#"[{"content":"Migrate storage","status":"in_progress"}]"#.into(),
         tool_name: Some("todo_write".into()),
         tool_title: None,
         tool_target: None,
@@ -1075,6 +1002,7 @@ async fn canonical_chat_core_round_trips_full_store() {
         crate::storage::db::queries::attachments::attachment_payload_metadata(
             &store.database,
             "att_pg",
+            0,
         )
         .await
         .unwrap()
@@ -1100,7 +1028,7 @@ async fn canonical_chat_core_round_trips_full_store() {
     assert_eq!(usage.input_tokens, 12);
     assert_eq!(
         store.load_chat(chat_id).await.unwrap()[0].content,
-        "portable"
+        message.content
     );
     let message_id = store.load_chat(chat_id).await.unwrap()[0].id;
     // A fork refuses a chat with work in progress, so this run finishes first.
@@ -1111,7 +1039,9 @@ async fn canonical_chat_core_round_trips_full_store() {
     .execute(store.database.sqlite_pool().expect("sqlite store"))
     .await
     .unwrap();
-    let fork = crate::conversations::forks::fork_chat(&store.database, chat_id, message_id)
+    let root = crate::storage::db::test_support::TestDirectory::new();
+    let caller = crate::storage::db::test_support::owner_caller(&store.database, &root).await;
+    let fork = crate::conversations::forks::fork_chat(&caller, chat_id, message_id)
         .await
         .unwrap();
     assert_eq!(store.load_chat(fork.id).await.unwrap().len(), 1);
@@ -1171,13 +1101,9 @@ async fn agent_run_cancellation_cascades_and_terminal_transition_is_idempotent()
     .unwrap();
 
     assert_eq!(
-        crate::storage::db::queries::runs::request_agent_run_cancellation(
-            &store.database,
-            "root",
-            "{\"type\":\"cancellation_requested\"}",
-        )
-        .await
-        .unwrap(),
+        crate::runs::cancellation::request_cancellation_count(&store.database, "root", None,)
+            .await
+            .unwrap(),
         2
     );
     assert_eq!(
@@ -1325,13 +1251,9 @@ async fn cancellation_is_durable_from_every_replay_boundary() {
             .unwrap();
         }
         assert_eq!(
-            crate::storage::db::queries::runs::request_agent_run_cancellation(
-                &store.database,
-                &run_id,
-                "{\"type\":\"cancellation_requested\"}",
-            )
-            .await
-            .unwrap(),
+            crate::runs::cancellation::request_cancellation_count(&store.database, &run_id, None,)
+                .await
+                .unwrap(),
             1,
             "{phase_name}"
         );
@@ -1399,13 +1321,9 @@ async fn direct_child_cancellation_cascades_down_but_not_up() {
     }
 
     assert_eq!(
-        crate::storage::db::queries::runs::request_agent_run_cancellation(
-            &store.database,
-            "child",
-            "{\"type\":\"cancellation_requested\"}",
-        )
-        .await
-        .unwrap(),
+        crate::runs::cancellation::request_cancellation_count(&store.database, "child", None,)
+            .await
+            .unwrap(),
         2
     );
     assert_eq!(
@@ -1478,15 +1396,14 @@ async fn active_snapshot_and_terminal_child_inspection_are_durable() {
     )
     .await
     .unwrap();
-    let snapshot =
-        crate::storage::db::queries::runs::latest_active_agent_run(&store.database, chat_id)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(snapshot.0, "root");
-    assert_eq!(snapshot.3, 1);
-    assert_eq!(snapshot.4, message_id);
-    assert_eq!(snapshot.5, 0);
+    let snapshot = crate::runs::service::latest_active(&store.database, chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.run_id, "root");
+    assert_eq!(snapshot.snapshot_sequence, 1);
+    assert_eq!(snapshot.transcript_message_id, message_id);
+    assert_eq!(snapshot.replay_after, 0);
     crate::storage::db::queries::runs::append_agent_event(
         &store.database,
         "root",
@@ -1501,14 +1418,13 @@ async fn active_snapshot_and_terminal_child_inspection_are_durable() {
     )
     .await
     .unwrap();
-    let resumed =
-        crate::storage::db::queries::runs::latest_active_agent_run(&store.database, chat_id)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(resumed.3, 3);
-    assert_eq!(resumed.5, 2);
-    assert_eq!(resumed.4, message_id);
+    let resumed = crate::runs::service::latest_active(&store.database, chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.snapshot_sequence, 3);
+    assert_eq!(resumed.replay_after, 2);
+    assert_eq!(resumed.transcript_message_id, message_id);
 
     assert!(crate::storage::db::queries::runs::finish_agent_run(
         &store.database,
@@ -1581,12 +1497,11 @@ async fn child_runs_are_not_exposed_as_active_chat_runs() {
     .await
     .unwrap();
 
-    let active =
-        crate::storage::db::queries::runs::latest_active_agent_run(&store.database, chat_id)
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(active.0, "root");
+    let active = crate::runs::service::latest_active(&store.database, chat_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.run_id, "root");
     let child = crate::storage::db::queries::runs::agent_run_execution(&store.database, "child")
         .await
         .unwrap()

@@ -1,7 +1,10 @@
 //! Project-scoped stale-while-refresh metadata and bounded thumbnail custody.
 use super::*;
 use crate::platform::diagnostics::media as log;
-use std::{collections::VecDeque, rc::Rc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    rc::Rc,
+};
 
 // Iroh authenticates through the root's immutable connection and may not expose
 // an HTTP cookie binding. Never treat that native session as an empty gallery.
@@ -24,7 +27,7 @@ pub(crate) struct Cache {
     pub(crate) error: Option<String>,
     thumbnails: VecDeque<(String, Rc<selection::Image>)>,
     slots: Slots,
-    epoch: Edit,
+    thumbnail_reads: BTreeMap<String, Rc<Edit>>,
 }
 
 impl Cache {
@@ -55,32 +58,59 @@ fn discard_denied(data: &mut State, error: &ClientError) {
     ) {
         data.library.clear();
         data.library_more = false;
+        data.library_start = None;
         data.cache = Cache::default();
     }
 }
 
 pub(super) fn invalidate(state: &mut AppState) {
+    let current = scope(state);
+    let data = &mut state.attachment_state;
+    // The current read will discard its result and start a first-page read.
+    // Keep it alive to service that restart after this local change.
+    if data.library_restart && data.library_loading && current.is_some() && data.scope == current {
+        return;
+    }
     // Keep the last snapshot visible; only its in-flight refresh is invalidated.
-    state.attachment_state.operation = Edit::default();
-    state.attachment_state.library_loading = false;
+    data.operation = Edit::default();
+    data.library_loading = false;
+    data.library_restart = false;
 }
 
-pub(super) fn uploaded(state: &mut AppState, attachment: &Attachment) {
-    if scope(state).is_none()
-        || scope(state) != state.attachment_state.scope
-        || workspace::directory_id(state).as_ref() != Some(&attachment.project_directory_id)
+pub(super) fn retired(state: &mut AppState, directory: &str, id: &str) {
+    if !state
+        .attachment_state
+        .scope
+        .as_ref()
+        .is_some_and(|scope| scope.project == directory)
     {
         return;
     }
     invalidate(state);
-    if !state
-        .attachment_state
-        .library
-        .iter()
-        .any(|a| a.file.id == attachment.file.id)
+    let data = &mut state.attachment_state;
+    data.library.retain(|attachment| attachment.file.id != id);
+    data.cache.thumbnail_reads.remove(id);
+    data.cache.thumbnails.retain(|(key, _)| key != id);
+    data.cache.videos.remove(id);
+}
+
+pub(super) fn upload_needs_refresh(state: &mut AppState, attachment: &Attachment) -> bool {
+    let Some(scope) = scope(state) else {
+        return false;
+    };
+    if state.attachment_state.scope.as_ref() != Some(&scope)
+        || scope.project != attachment.project_directory_id
     {
-        state.attachment_state.library.insert(0, attachment.clone());
+        return false;
     }
+    // Only the server can place a new ID in the ordered window.
+    if state.attachment_state.library_loading {
+        state.attachment_state.library_restart = true;
+    } else {
+        state.attachment_state.library_start = None;
+        invalidate(state);
+    }
+    true
 }
 
 pub(crate) fn use_prefetch(app: Signal<AppState>) {
@@ -122,13 +152,22 @@ pub(super) async fn thumbnail(
     if let Some(image) = cached(&app.peek(), &file.id) {
         return Some(image);
     }
-    let epoch = app.peek().attachment_state.cache.epoch.clone();
-    let slots = app.peek().attachment_state.cache.slots.0.clone();
+    let (read, slots) = app.with_mut(|state| {
+        let cache = &mut state.attachment_state.cache;
+        // Only outstanding reads need to be invalidated on retirement.
+        cache
+            .thumbnail_reads
+            .retain(|_, read| Rc::strong_count(read) > 1);
+        let read = cache.thumbnail_reads.entry(file.id.clone()).or_default();
+        (read.clone(), cache.slots.0.clone())
+    });
+    let current = || {
+        let state = app.peek();
+        self::scope(&state).as_ref() == Some(&scope)
+            && state.attachment_state.cache.thumbnail_reads.get(&file.id) == Some(&read)
+    };
     let _permit = slots.acquire_arc().await;
-    if !source.authority_current()
-        || self::scope(&app.peek()).as_ref() != Some(&scope)
-        || app.peek().attachment_state.cache.epoch != epoch
-    {
+    if !source.authority_current() || !current() {
         return None;
     }
     if let Some(image) = cached(&app.peek(), &file.id) {
@@ -142,16 +181,10 @@ pub(super) async fn thumbnail(
         .attachment_preview(scope.project.clone(), file.id.clone(), false)
         .await
         .ok()?;
-    if !source.authority_current()
-        || self::scope(&app.peek()).as_ref() != Some(&scope)
-        || app.peek().attachment_state.cache.epoch != epoch
-        || preview.id != file.id
-    {
+    if !source.authority_current() || !current() {
         return None;
     }
-    let png = preview
-        .png_base64
-        .filter(|png| png.len() <= ATTACHMENT_PREVIEW_BYTES)?;
+    let png = preview.png_base64?;
     let image = selection::Image::data("image/png", &STANDARD.decode(png).ok()?);
     app.with_mut(|state| {
         if state.attachment_state.scope.as_ref() != Some(&scope) {
@@ -173,11 +206,21 @@ pub(crate) fn snapshot(state: &AppState) -> State {
 }
 
 pub(crate) fn restart(mut app: Signal<AppState>) {
-    if app.peek().attachment_state.library_loading {
-        return;
+    let source = run_view::capture(app);
+    let queued = app.with_mut(|state| {
+        let current = scope(state);
+        let data = &mut state.attachment_state;
+        if current.is_some() && data.scope == current && data.library_loading {
+            data.library_restart = true;
+            true
+        } else {
+            data.library_start = None;
+            false
+        }
+    });
+    if !queued {
+        load_from(app, source, false);
     }
-    app.write().attachment_state.library_start = None;
-    load(app, false);
 }
 
 fn bound_window(data: &mut State) {
@@ -188,8 +231,11 @@ fn bound_window(data: &mut State) {
     }
 }
 
-pub(crate) fn load(mut app: Signal<AppState>, append: bool) {
-    let source = run_view::capture(app);
+pub(crate) fn load(app: Signal<AppState>, append: bool) {
+    load_from(app, run_view::capture(app), append);
+}
+
+fn load_from(mut app: Signal<AppState>, source: run_view::Source, append: bool) {
     let Some(scope) = scope(&app.peek()) else {
         return;
     };
@@ -214,14 +260,22 @@ pub(crate) fn load(mut app: Signal<AppState>, append: bool) {
         }
         data.operation = edit.clone();
         data.library_loading = true;
+        data.library_restart = false;
         data.cache.error = None;
         (
             if append {
-                data.library.last().map(|a| a.file.id.clone())
+                data.library
+                    .last()
+                    .map(|a| a.file.id.clone())
+                    .or_else(|| data.library_start.clone())
             } else {
                 data.library_start.clone()
             },
-            if append { 1 } else { data.library.len().max(1) },
+            if append {
+                1
+            } else {
+                data.library.len().clamp(1, MAX_ROWS)
+            },
         )
     });
     log(format!(
@@ -243,11 +297,8 @@ pub(crate) fn load(mut app: Signal<AppState>, append: bool) {
                 {
                     return Err(ClientError::StaleContext);
                 }
-                let more = page.len() == 256;
+                let more = page.len() == ATTACHMENT_PAGE_ROWS;
                 let next = page.last().map(|a| a.file.id.clone());
-                if more && next == cursor {
-                    return Err(ClientError::InvalidResponse);
-                }
                 rows.extend(page);
                 if !more || rows.len() >= wanted {
                     return Ok((rows, more));
@@ -263,6 +314,18 @@ pub(crate) fn load(mut app: Signal<AppState>, append: bool) {
             log("saved list stale result discarded");
             return;
         }
+        if app.peek().attachment_state.library_restart {
+            app.with_mut(|s| {
+                let data = &mut s.attachment_state;
+                data.library_loading = false;
+                data.library_start = None;
+                if let Err(error) = &result {
+                    discard_denied(data, error);
+                }
+            });
+            load_from(app, source, false);
+            return;
+        }
         let prefetch = app.with_mut(|s| {
             let data = &mut s.attachment_state;
             data.library_loading = false;
@@ -275,14 +338,10 @@ pub(crate) fn load(mut app: Signal<AppState>, append: bool) {
                     ));
                     data.library_more = more;
                     data.cache.loaded = true;
-                    if !append {
-                        data.library = rows;
+                    if append {
+                        data.library.extend(rows);
                     } else {
-                        for row in rows {
-                            if !data.library.iter().any(|old| old.file.id == row.file.id) {
-                                data.library.push(row);
-                            }
-                        }
+                        data.library = rows;
                     }
                     bound_window(data);
                     data.cache

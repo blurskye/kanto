@@ -15,10 +15,13 @@ async fn worker(f: &Fixture) -> String {
     agent.provider = "custom".into();
     agent.model = "budget-model".into();
     agent.model_selection = None;
-    agent.default_thinking_variant = "Default".into();
+    // The custom fixture model does not expose configurable reasoning.
+    agent.default_thinking_variant = kanto_contracts::providers::ThinkingVariant::None
+        .label()
+        .into();
     agent.tail = None;
     agent.prompt = original_fixture::WORKER.into();
-    value.preferences.custom_instructions = original_fixture::CUSTOM.into();
+    value.set_primary_agent_prompt_text(original_fixture::CUSTOM.into());
     let saved =
         crate::configuration::service::save_verified(&f.resources, &f.caller, value.clone())
             .await
@@ -97,23 +100,22 @@ async fn child_with_contention(
                 .configuration
                 .as_ref()
                 .unwrap()
-                .preferences
-                .custom_instructions
+                .primary_agent_prompt_text()
                 .as_bytes(),
             original_fixture::CUSTOM.as_bytes()
         );
         assert_eq!(
             captured.instructions.as_deref().unwrap().as_bytes(),
-            original_fixture::worker_instructions(
+            original_fixture::worker_instructions(&[
                 original_fixture::CUSTOM,
                 original_fixture::WORKER
-            )
+            ])
             .as_bytes()
         );
         assert!(captured
             .memory_settings
             .as_ref()
-            .is_none_or(|v| !v.settings.mode.enabled()));
+            .is_none_or(|v| !v.settings.layers.agent));
         assert_eq!(
             lifecycle::status(db, &id).await.unwrap(),
             Some(kanto_contracts::runs::RunLifecycleState::Running)
@@ -180,7 +182,9 @@ async fn child_with_contention(
     })
     .await
     .unwrap();
-    assert_eq!(answer.unwrap(), "bounded answer 雪\r\n");
+    let answer = answer.unwrap();
+    assert_eq!(answer.output, "bounded answer 雪\r\n");
+    assert_eq!(answer.run_id, id);
     assert_eq!(
         lifecycle::status(db, &id).await.unwrap(),
         Some(kanto_contracts::runs::RunLifecycleState::Completed)

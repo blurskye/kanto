@@ -8,6 +8,7 @@
 //! underneath it, and forcing the runtime down reconciles the child from the
 //! already received evidence exactly once without replaying provider work.
 use super::*;
+use crate::accepted_fixture;
 use crate::attachments::blob_store::BlobStore;
 use crate::credentials::store::CredentialStore;
 use crate::credentials::CredentialCustody;
@@ -20,8 +21,6 @@ use kanto_contracts::runs::{AgentChatIntent, AgentRunMode};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[path = "../../tools/project/effect_tests/accepted_fixture.rs"]
-mod accepted_fixture;
 #[path = "../admission/delegated_connectors/tests/positive_fixture.rs"]
 pub(super) mod original_fixture;
 
@@ -190,7 +189,7 @@ async fn actual_child_execution_keeps_its_lease_until_provider_cleanup() {
         .await
         .unwrap();
     configuration.preferences.subagents_enabled = true;
-    configuration.preferences.custom_instructions = original_fixture::CUSTOM.into();
+    configuration.set_primary_agent_prompt_text(original_fixture::CUSTOM.into());
     configuration.agents.push(StoredAgent {
         tools: None,
         id: "worker".into(),
@@ -325,21 +324,18 @@ async fn actual_child_execution_keeps_its_lease_until_provider_cleanup() {
         stored.preferred_account_id.as_deref(),
         Some("child-account")
     );
-    assert_eq!(stored.model_settings_revision, Some(0));
     assert!(crate::runs::service::incomplete_snapshot_reason(&stored).is_none());
     let instructions = stored.instructions.as_deref().unwrap();
     assert_eq!(
         instructions.as_bytes(),
-        original_fixture::worker_instructions(original_fixture::CUSTOM, original_fixture::WORKER)
-            .as_bytes()
+        original_fixture::worker_instructions(&[original_fixture::WORKER]).as_bytes()
     );
     assert_eq!(
         stored
             .configuration
             .as_ref()
             .unwrap()
-            .preferences
-            .custom_instructions
+            .primary_agent_prompt_text()
             .as_bytes(),
         original_fixture::CUSTOM.as_bytes()
     );
@@ -348,7 +344,7 @@ async fn actual_child_execution_keeps_its_lease_until_provider_cleanup() {
     assert!(stored
         .memory_settings
         .as_ref()
-        .is_none_or(|memory| !memory.settings.mode.enabled()));
+        .is_none_or(|memory| !memory.settings.layers.agent));
     // Wait until the child attempt's capture has appended the received delta.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {

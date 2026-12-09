@@ -322,7 +322,10 @@ fn AttachmentTile(
     } else if let Some(percent) = percent {
         format!("Uploading {percent}%")
     } else if let Some((done, _)) = progress {
-        format!("Uploading · {} KB", done.div_ceil(1024))
+        format!(
+            "Uploading · {}",
+            kanto_frontend_shared::presentation::saved_files::size_label(done)
+        )
     } else {
         "Preparing file".to_string()
     };
@@ -357,7 +360,9 @@ fn AttachmentTile(
                 crate::components::shared::icons::MatchIcon { name: "file" }
                 Div { class: "attachment-document-label",
                     span { class: "composer-attachment-name", "{file.name}" }
-                    span { class: "composer-attachment-meta", "{file.size.div_ceil(1024)} KB" }
+                    span { class: "composer-attachment-meta",
+                        {kanto_frontend_shared::presentation::saved_files::size_label(file.size)}
+                    }
                 }
             }
             if busy || error.is_some() {
@@ -375,7 +380,7 @@ fn AttachmentTile(
             if removable {
                 Button { class: "composer-attachment-remove", r#type: "button", aria_label: "Remove {file.name}",
                     onclick: move |_| if let Some(key) = key { dismiss(app, key); } else { remove(app, &removing); },
-                    span { aria_hidden: "true", "×" }
+                    crate::components::shared::icons::LineIcon { size: 14, stroke: 1.8, path { d: "M18 6 6 18" } path { d: "m6 6 12 12" } }
                 }
             }
             if let Some(error) = error { span { class: "attachment-error-detail", role: "alert", "{error}" } }

@@ -9,7 +9,8 @@ pub(crate) struct Navigation {
     pub(crate) visited: Vec<SettingsTab>,
     pub(crate) page: DesktopPage,
     pub(crate) pages: Vec<DesktopPage>,
-    /// The list item open as its own page (`settings/<page>/<id>`), wide layout only.
+    /// The list item open as its own page (`settings/<page>/<id>`). The phone
+    /// keeps one only for sections that open items.
     pub(crate) item: Option<String>,
     pub(crate) section_open: bool,
     pub(crate) unknown_route: bool,
@@ -32,6 +33,7 @@ impl Navigation {
     }
     pub(crate) fn select(&mut self, tab: SettingsTab) {
         self.selected = tab;
+        self.item = None;
         if !self.visited.contains(&tab) {
             self.visited.push(tab);
         }
@@ -69,7 +71,10 @@ impl Navigation {
                 return;
             }
             match SettingsTab::parse(slug) {
-                Some(tab) => self.select(tab),
+                Some(tab) => {
+                    self.select(tab);
+                    self.item = item.filter(|_| tab.opens_items());
+                }
                 None => self.unknown_route = true,
             }
             self.section_open = section_route;

@@ -1,5 +1,5 @@
 //! Bounded cosmetic layout and browser tab ids; never authority or credentials.
-use super::{state::MAX_TABS, Scope, State, Tool};
+use super::{Scope, State, Tool};
 use crate::{
     models::AppState,
     platform::preferences::{self, Preference},
@@ -8,21 +8,41 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 3;
-const MAX_ENTRIES: usize = 12;
+pub(super) const MAX_ENTRIES: usize = 12;
 const MAX_BYTES: usize = preferences::MAX_BYTES;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Layout {
+pub(super) struct Layout {
     scope: Scope,
     width: Option<f64>,
-    /// Tool tabs in order. A New tab page is not saved.
+    /// Tool tabs in order.
     tabs: Vec<Tool>,
     /// Index of the selected tab in `tabs`.
     active: Option<usize>,
     #[serde(default)]
     browser_tabs: Vec<Option<super::web_tabs::Binding>>,
+    /// Whether you last opened or closed this chat's panel yourself.
+    #[serde(default)]
+    chosen: Option<bool>,
 }
-#[derive(Default, Serialize, Deserialize)]
+impl Layout {
+    pub(super) fn capture(entry: &super::state::Entry) -> Self {
+        Self {
+            scope: entry.scope.clone(),
+            width: entry.committed_width.map(|w| w.clamp(360.0, 16384.0)),
+            tabs: entry.tabs.iter().map(|tab| tab.tool).collect(),
+            active: entry.tabs.iter().position(|tab| tab.id == entry.active),
+            browser_tabs: entry
+                .tabs
+                .iter()
+                .map(|tab| tab.browser.binding.clone())
+                .collect(),
+            chosen: entry.chosen,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
@@ -33,15 +53,6 @@ impl Record {
         let invalid = || "Saved layout couldn't be read.".to_owned();
         if raw.len() > MAX_BYTES {
             return Err(invalid());
-        }
-        // Version 1 saved one section per chat, before workspace tabs. It is
-        // dropped rather than converted; the next layout change replaces it.
-        #[derive(Deserialize)]
-        struct Version {
-            version: u8,
-        }
-        if serde_json::from_str::<Version>(raw).is_ok_and(|v| v.version == 1) {
-            return Ok(Self::default());
         }
         let record: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
         if record.version != VERSION || record.entries.len() > MAX_ENTRIES {
@@ -63,12 +74,22 @@ impl Record {
                     .is_some_and(|w| !w.is_finite() || !(360.0..=16384.0).contains(&w))
                 || (!layout.browser_tabs.is_empty()
                     && layout.browser_tabs.len() != layout.tabs.len())
-                || layout.browser_tabs.iter().flatten().any(|binding| {
-                    binding.tab == 0 || !kanto_contracts::browser::valid_profile(&binding.profile)
-                })
-                || layout.tabs.len() > MAX_TABS
+                || layout
+                    .browser_tabs
+                    .iter()
+                    .enumerate()
+                    .any(|(slot, binding)| {
+                        binding.as_ref().is_some_and(|binding| {
+                            layout.tabs.get(slot) != Some(&Tool::Browser)
+                                || binding.tab == 0
+                                || !kanto_contracts::browser::valid_profile(&binding.profile)
+                                || layout.browser_tabs[..slot].iter().flatten().any(|other| {
+                                    other.profile == binding.profile && other.tab == binding.tab
+                                })
+                        })
+                    })
                 || layout.active.is_some_and(|i| i >= layout.tabs.len())
-                || Tool::ALL.into_iter().any(|tool| {
+                || Tool::ALL.into_iter().chain(Tool::PLACES).any(|tool| {
                     !tool.repeats() && layout.tabs.iter().filter(|t| **t == tool).count() > 1
                 })
                 || record.entries[..index]
@@ -94,16 +115,7 @@ impl Record {
             entries: entries
                 .into_iter()
                 .take(MAX_ENTRIES)
-                .map(|entry| {
-                    let tools = || entry.tabs.iter().filter(|tab| tab.tool.is_some());
-                    Layout {
-                        scope: entry.scope.clone(),
-                        width: entry.committed_width.map(|w| w.clamp(360.0, 16384.0)),
-                        tabs: tools().filter_map(|tab| tab.tool).collect(),
-                        active: tools().position(|tab| tab.id == entry.active),
-                        browser_tabs: tools().map(|tab| tab.browser.binding.clone()).collect(),
-                    }
-                })
+                .map(Layout::capture)
                 .collect(),
         };
         loop {
@@ -132,6 +144,8 @@ impl Record {
             if existing.is_some_and(|i| {
                 state.entries[i].open
                     || !state.entries[i].untouched()
+                    || (state.entries[i].scope.owner.is_some()
+                        && state.entries[i].layout_revision != 0)
                     || state.entries[i].layout_revision > before_await
             }) {
                 continue;
@@ -142,19 +156,16 @@ impl Record {
                 state.ensure(layout.scope)
             };
             entry.open = false;
+            entry.chosen = layout.chosen;
             entry.width = layout.width;
             entry.committed_width = layout.width;
             entry.tabs.clear();
-            let ids: Vec<_> = layout
-                .tabs
-                .iter()
-                .map(|tool| entry.push(Some(*tool)))
-                .collect();
+            let ids: Vec<_> = layout.tabs.iter().map(|tool| entry.push(*tool)).collect();
             for (id, binding) in ids.iter().zip(layout.browser_tabs) {
                 if let Some(tab) = entry
                     .tabs
                     .iter_mut()
-                    .find(|tab| tab.id == *id && tab.tool == Some(Tool::Browser))
+                    .find(|tab| tab.id == *id && tab.tool == Tool::Browser)
                 {
                     tab.browser.binding = binding;
                 }
@@ -167,15 +178,20 @@ impl Record {
                 .unwrap_or_default();
             applied = true;
         }
+        state.trim_cosmetic_layouts();
         applied
     }
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Status(pub Signal<Option<String>>);
+pub(super) struct Status {
+    pub error: Signal<Option<String>>,
+}
 
 pub(super) fn provide(app: Signal<AppState>) {
-    let mut status = use_context_provider(|| Status(Signal::new(None)));
+    let mut status = use_context_provider(|| Status {
+        error: Signal::new(None),
+    });
     // SSR has the same closed/default markup as hydration. No server-side
     // preference IO and no test access to a user's device directory.
     #[cfg(all(not(feature = "server"), not(test)))]
@@ -192,10 +208,7 @@ pub(super) fn provide(app: Signal<AppState>) {
                 }
             }
             Ok(None) => {}
-            Err(error) => {
-                status.0.set(Some(error));
-                return;
-            }
+            Err(error) => status.error.set(Some(error)),
         }
         let mut persisted = before_await;
         loop {
@@ -218,7 +231,7 @@ pub(super) fn provide(app: Signal<AppState>) {
             // Serialized saves cannot let an older disk write finish after a
             // newer one. Failed writes retain existing bytes and don't busy-retry.
             persisted = revision;
-            status.0.set(result.err());
+            status.error.set(result.err());
         }
     });
     #[cfg(any(feature = "server", test))]
@@ -245,9 +258,8 @@ mod tests {
         state.add(&scope, Tool::Terminal);
         state.add(&scope, Tool::Terminal);
         state.add(&scope, Tool::Browser);
-        state.launcher(&scope);
-        let editor = state.get(&scope).unwrap().tabs[2].id;
-        state.select(&scope, editor);
+        let browser = state.get(&scope).unwrap().tabs[2].id;
+        state.select(&scope, browser);
         state.commit_width(&scope, Some(712.0));
         let raw = Record::capture(&state).unwrap();
         assert!(!raw.contains("open"));
@@ -258,10 +270,11 @@ mod tests {
         assert!(!entry.open);
         assert_eq!(entry.width, Some(712.0));
         let labels: Vec<_> = entry.tabs.iter().map(|tab| tab.label()).collect();
+        assert_eq!(labels, ["Terminal", "Terminal 2", "Browser"]);
         assert_eq!(
-            labels,
-            ["Terminal", "Terminal 2", "Browser"],
-            "the New tab page is not saved"
+            entry.chosen,
+            Some(true),
+            "opening it yourself is remembered"
         );
         assert_eq!(entry.tool(), Some(Tool::Browser));
         assert!(entry.untouched());
@@ -307,7 +320,7 @@ mod tests {
             "tabs": [{"id": 2, "url": "https://example.com/", "title": "Example", "active": true}]
         }))
         .unwrap();
-        entry.sync_browser(&view);
+        entry.sync_browser(&view, false);
         assert_eq!(entry.tabs.len(), 1);
         assert_eq!(entry.tabs[0].browser.binding.as_ref().unwrap().tab, 2);
         assert_eq!(entry.tabs[0].label(), "Example");
@@ -329,6 +342,7 @@ mod tests {
                 tabs: vec![Tool::Terminal],
                 active: Some(0),
                 browser_tabs: Vec::new(),
+                chosen: None,
             }],
         };
         assert!(!record.restore(&mut state, token));
@@ -352,6 +366,7 @@ mod tests {
                     tabs: vec![Tool::Terminal],
                     active: Some(0),
                     browser_tabs: Vec::new(),
+                    chosen: None,
                 },
                 Layout {
                     scope: other.clone(),
@@ -359,6 +374,7 @@ mod tests {
                     tabs: vec![Tool::Browser],
                     active: Some(0),
                     browser_tabs: Vec::new(),
+                    chosen: None,
                 },
             ],
         };
@@ -376,20 +392,22 @@ mod tests {
         ] {
             assert!(Record::decode(raw).is_err());
         }
-        // A layout saved before workspace tabs is dropped without an error.
+        // Pre-tab layouts are unsupported, like any other old version.
         let old = r#"{"version":1,"entries":[{"scope":{"runtime_id":"r","principal_id":"p","chat_id":7,"project_directory_id":null},"width":null,"section":"git"}]}"#;
-        assert!(Record::decode(old).unwrap().entries.is_empty());
+        assert!(Record::decode(old).is_err());
         let layout = |tabs: Vec<Tool>, active| Layout {
             scope: scope(7),
             width: None,
             tabs,
             active,
             browser_tabs: Vec::new(),
+            chosen: None,
         };
         for bad in [
             layout(vec![Tool::Subagents, Tool::Subagents], None),
             layout(vec![Tool::Browser], Some(1)),
-            layout(vec![Tool::Terminal; MAX_TABS + 1], None),
+            // Only the record's size bounds how many tabs it keeps.
+            layout(vec![Tool::Terminal; MAX_BYTES], None),
         ] {
             let record = Record {
                 version: VERSION,
@@ -403,6 +421,7 @@ mod tests {
             tabs: vec![Tool::Browser],
             active: Some(0),
             browser_tabs: Vec::new(),
+            chosen: None,
         };
         let record = Record {
             version: VERSION,
@@ -454,6 +473,7 @@ mod tests {
                 tabs: vec![Tool::Terminal],
                 active: Some(0),
                 browser_tabs: Vec::new(),
+                chosen: None,
             }],
         };
         let before = state.layout_revision;

@@ -11,9 +11,7 @@ pub fn markdown(output: &str) -> String {
             .map(|(_, rest)| rest)
     }
     fn entry_markdown(details: &str, lines: &[&str]) -> String {
-        let mut lines = lines
-            .iter()
-            .map(|&line| line.strip_prefix("  ").unwrap_or(line));
+        let mut lines = lines.iter().copied();
         let title = lines.next().unwrap_or_default();
         let text = lines.collect::<Vec<_>>().join("\n");
         format!("**{title}**\n\n{text}\n\n_{details}_")
@@ -28,7 +26,7 @@ pub fn markdown(output: &str) -> String {
             }
             entry = Some((details, Vec::new()));
         } else if let Some((_, lines)) = entry.as_mut() {
-            lines.push(line);
+            lines.push(line.strip_prefix("  ").unwrap_or(line));
         } else if let Some(item) = line.strip_prefix("- ") {
             // A folder listing: `- mem_<id> v<n> · <kind>: <title>`.
             blocks.push(format!(
@@ -101,8 +99,8 @@ mod tests {
     #[test]
     fn memory_output_shows_text_without_ids() {
         assert_eq!(
-            markdown("mem_ab12 v2 · Preference · All my chats · top level · not pinned\n  Favourite colour\n  The user's favourite colour is **teal**."),
-            "**Favourite colour**\n\nThe user's favourite colour is **teal**.\n\n_Preference · All my chats · top level · not pinned_"
+            markdown("mem_ab12 v2 · Preference · All my chats · top level · not pinned\n  Favourite colour\n  The user's favourite colour is **teal**.\n  mem_body v3 · this is prose\n    indented"),
+            "**Favourite colour**\n\nThe user's favourite colour is **teal**.\nmem_body v3 · this is prose\n  indented\n\n_Preference · All my chats · top level · not pinned_"
         );
         assert_eq!(
             markdown("Saved mem_ab12 v1: Favourite colour"),

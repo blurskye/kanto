@@ -1,6 +1,8 @@
 //! Retained chat view state, history loading and transcript/tool inspection.
 use super::*;
 
+pub(super) const SNAPSHOT_FAILED: &str = "Couldn't load the chat. Use /reconcile to try again.";
+
 /// One view owner per retained session, not another application/client world.
 pub(super) struct ChatView {
     pub(super) transcript: Transcript,
@@ -17,7 +19,7 @@ pub(super) struct ChatView {
     pub(super) running_since: Option<std::time::Instant>,
     pub(super) cancel_requested: bool,
     pub(super) goal_pending: bool,
-    pub(super) goal_context: Option<ComposerContext>,
+    pub(super) goal_context: Option<(ComposerContext, Option<ModelPin>)>,
     pub(super) unknown_goal: Option<RequestOwner>,
     pub(super) focus: FocusTarget,
     pub(super) restore_focus: FocusTarget,
@@ -31,8 +33,13 @@ pub(super) struct ChatView {
     pub(super) through: i64,
     pub(super) content: BTreeMap<i64, BlockId>,
     pub(super) content_pending: bool,
+    pub(super) block_copy: Option<(super::transcript::BlockTarget, &'static str)>,
     pub(super) content_error: bool,
     pub(super) history_pending: bool,
+    pub(super) history_paging: bool,
+    pub(super) history_refresh_queued: bool,
+    pub(super) content_errors: BTreeMap<i64, u32>,
+    pub(super) snapshot_failed: bool,
     /// Captured read generation and attempt; at most two quiet retries per read.
     pub(super) history_read: (u64, u8),
     pub(super) content_read: (u64, u8),
@@ -40,26 +47,31 @@ pub(super) struct ChatView {
     pub(super) focused_tool: Option<BlockId>,
     /// Where the transcript was last painted and the block on each row, for mouse clicks.
     pub(super) painted: (ratatui::layout::Rect, Vec<Option<SourceAnchor>>),
+    pub(super) painted_copy: Vec<(ratatui::layout::Rect, SourceAnchor)>,
     pub(super) inspector: Option<(ToolTarget, ToolSource, Vec<SourceLine>, ReadingPosition)>,
     pub(super) inspection_read: Option<(u64, ToolTarget, ToolSource)>,
     pub(super) search: Option<String>,
     pub(super) history_visible: bool,
 }
 impl ChatView {
-    pub(super) fn new(session: &Session, no_color: bool) -> Self {
+    pub(super) fn new(
+        session: &Session,
+        no_color: bool,
+        device: &device_preferences::DeviceSettings,
+    ) -> Self {
         let mut transcript = Transcript::new(no_color);
-        transcript.set_tool_calls(super::device_preferences::tool_calls());
-        transcript.set_thinking(super::device_preferences::thinking());
-        transcript.set_codemode_calls(super::device_preferences::codemode_calls());
+        transcript.set_tool_calls(device.display.chat.tool_calls);
+        transcript.set_thinking(device.display.chat.thinking);
+        transcript.set_codemode_calls(device.display.chat.codemode_calls);
         transcript
             .bind_origin(session)
             .expect("new immutable transcript origin");
         Self {
             transcript,
-            palette: Palette::default(),
+            palette: Palette::with_favorites(device.favorites.clone()),
             picker_owner: None,
             folder: None,
-            settings: Default::default(),
+            settings: settings::SettingsOwner::with_device(device),
             model_pin: None,
             status: "idle".into(),
             failure: None,
@@ -81,13 +93,19 @@ impl ChatView {
             through: i64::MAX,
             content: BTreeMap::new(),
             content_pending: false,
+            block_copy: None,
             content_error: false,
             history_pending: false,
+            history_paging: false,
+            history_refresh_queued: false,
+            content_errors: BTreeMap::new(),
+            snapshot_failed: false,
             history_read: (0, 0),
             content_read: (0, 0),
             read_surface: None,
             focused_tool: None,
             painted: Default::default(),
+            painted_copy: Vec::new(),
             inspector: None,
             inspection_read: None,
             search: None,
@@ -97,6 +115,10 @@ impl ChatView {
 }
 
 impl Chat {
+    pub(super) fn can_stop_run(&self) -> bool {
+        self.transcript.running || self.run().is_some_and(|run| run.unresolved())
+    }
+
     /// OpenCode's component/prompt/index.tsx (MIT) treats a recalled prompt
     /// differently from a draft the user has edited. Kanto reads only this chat.
     pub(super) fn recall_prompt(&mut self, older: bool) -> Option<bool> {
@@ -173,7 +195,10 @@ impl TuiApp {
             let no_color = self.state.no_color;
             self.sessions.fresh_draft(
                 &session,
-                (ChatView::new(&session, no_color), WorkbenchOwner::default()),
+                (
+                    ChatView::new(&session, no_color, &self.device),
+                    WorkbenchOwner::default(),
+                ),
             )?;
         }
         if self.selected_id() != previous {
@@ -182,11 +207,16 @@ impl TuiApp {
         Ok(())
     }
     pub(super) fn refresh_chat(&mut self) -> anyhow::Result<()> {
+        self.refresh_active_browser_profiles()?;
         self.close_picker();
         let id = self.selected_id();
         let chat = self.selected_mut();
         chat.transcript.history_pending = false;
-        chat.transcript.content_pending = false;
+        chat.transcript.history_refresh_queued = false;
+        if !chat.has_view_request(chat.transcript.content_read.0) {
+            chat.transcript.content_pending = false;
+            chat.transcript.block_copy = None;
+        }
         if chat.transcript.focus == FocusTarget::Overlay {
             chat.transcript.focus = chat.transcript.restore_focus;
         }
@@ -198,7 +228,8 @@ impl TuiApp {
         } else if chat.pending().is_some_and(|send| send.uncertain) {
             self.inspect_original(id)?;
         }
-        self.refresh_subagent_bar(None)?;
+        self.prefetch_content(id)?;
+        self.refresh_subagent_bar()?;
         self.refresh_sidebar()
     }
     pub(super) fn handle_transcript(&mut self, event: &Event) -> anyhow::Result<bool> {
@@ -206,15 +237,30 @@ impl TuiApp {
             return Ok(true);
         };
         if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('p' | 'k' | 't' | 'o'))
+            && matches!(key.code, KeyCode::Char('p' | 'k' | 't' | 'o' | 'r'))
         {
-            return Ok(false); // global commands/thinking remain reachable while reading
+            return Ok(false); // app shortcuts still work while reading
         }
         let chat = self.selected_mut();
-        let selectable = chat
-            .transcript
-            .transcript
-            .reading_targets(chat.transcript.running);
+        if chat.transcript.read_surface.is_some() || chat.transcript.inspector.is_some() {
+            match key.code {
+                KeyCode::Up | KeyCode::Down => {
+                    chat.transcript.scroll_rows += if key.code == KeyCode::Down { 1 } else { -1 };
+                    return Ok(true);
+                }
+                KeyCode::PageUp | KeyCode::PageDown | KeyCode::End => return Ok(false),
+                KeyCode::Char('c' | 'i' | 'a' | 'b' | 'n')
+                    if chat.transcript.read_surface.is_none() => {}
+                _ => return Ok(true),
+            }
+        }
+        let selectable = if chat.transcript.inspector.is_some() {
+            Vec::new()
+        } else {
+            chat.transcript
+                .transcript
+                .reading_targets(chat.transcript.running)
+        };
         let targets = selectable
             .iter()
             .filter_map(|&id| chat.transcript.transcript.tool_target(id))
@@ -222,11 +268,6 @@ impl TuiApp {
         match key.code {
             KeyCode::Up | KeyCode::Down => {
                 if !selectable.is_empty() {
-                    if chat.transcript.inspector.is_some() {
-                        chat.transcript.scroll_rows +=
-                            if key.code == KeyCode::Down { 1 } else { -1 };
-                        return Ok(true);
-                    }
                     let current = selectable
                         .iter()
                         .position(|&target| Some(target) == chat.transcript.focused_tool);
@@ -291,11 +332,12 @@ impl TuiApp {
                 }
             }
             KeyCode::Char('c') if key.modifiers.is_empty() => {
-                if let Some(target) = chat
+                let reasoning = chat
                     .transcript
                     .focused_tool
-                    .and_then(|id| chat.transcript.transcript.reasoning_target(id))
-                {
+                    .filter(|_| chat.transcript.inspector.is_none())
+                    .and_then(|id| chat.transcript.transcript.reasoning_target(id));
+                if let Some(target) = reasoning {
                     self.copy_block(target, "Copy reasoning")?;
                     return Ok(true);
                 }
@@ -463,7 +505,10 @@ impl TuiApp {
         let session = self.state.connection.clone();
         let no_color = self.state.no_color;
         self.sessions.open_chat(&session, chat_id, || {
-            (ChatView::new(&session, no_color), WorkbenchOwner::default())
+            (
+                ChatView::new(&session, no_color, &self.device),
+                WorkbenchOwner::default(),
+            )
         })?;
         self.refresh_chat()
     }
@@ -473,7 +518,8 @@ impl TuiApp {
             .sessions
             .get(id)
             .ok_or(sessions::SessionError::MissingTab)?;
-        if chat.chat_id() <= 0
+        if chat.is_closed()
+            || chat.chat_id() <= 0
             || chat.pending().is_some()
             || chat.run().is_some_and(|run| run.unresolved())
             || chat.transcript.history_pending
@@ -485,9 +531,32 @@ impl TuiApp {
             return Ok(());
         }
         let owner = self.sessions.capture_request(id, RequestKind::View)?;
-        self.read_chat_snapshot(owner, 0);
+        if !self.read_chat_snapshot(owner.clone(), 0) {
+            let _ = self.sessions.finish_request(&owner);
+        }
         Ok(())
     }
+    pub(super) fn refresh_run_history(&mut self, id: TabId) -> anyhow::Result<()> {
+        let chat = self.sessions.get_mut(id).unwrap();
+        if chat.transcript.history_pending {
+            chat.transcript.history_refresh_queued = true;
+            return Ok(());
+        }
+        self.load_initial_history(id)
+    }
+
+    pub(super) fn flush_run_history_refresh(&mut self, id: TabId) -> anyhow::Result<()> {
+        let Some(chat) = self.sessions.get_mut(id) else {
+            return Ok(());
+        };
+        if !chat.transcript.history_pending
+            && std::mem::take(&mut chat.transcript.history_refresh_queued)
+        {
+            self.load_initial_history(id)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn load_binding(&mut self, id: TabId) -> anyhow::Result<()> {
         let Some(runtime) = self.state.runtime.clone() else {
             return Ok(());
@@ -543,7 +612,9 @@ impl TuiApp {
         if self.state.runtime.is_none() {
             return Ok(());
         }
-        let chat = self.sessions.get(id).unwrap();
+        let Some(chat) = self.sessions.get(id) else {
+            return Ok(());
+        };
         if chat.is_closed() || chat.transcript.content_pending {
             return Ok(());
         }
@@ -551,7 +622,10 @@ impl TuiApp {
             .transcript
             .content
             .values()
-            .find_map(|block| chat.transcript.transcript.next_content_request(*block));
+            .filter_map(|block| chat.transcript.transcript.next_content_request(*block))
+            .find(|request| {
+                chat.transcript.content_errors.get(&request.message_id) != Some(&request.offset)
+            });
         let Some(request) = request else {
             return Ok(());
         };
@@ -561,15 +635,26 @@ impl TuiApp {
     }
 
     pub(super) fn retry_chat_snapshot(&mut self, owner: RequestOwner) {
-        let attempt = self.sessions.with_request(&owner, |chat| {
-            chat.transcript.history_pending = false;
-            chat.transcript.history_read.1 + 1
-        });
-        if let Some(attempt) = attempt {
-            if !self.read_chat_snapshot(owner.clone(), attempt) {
-                let _ = self.sessions.finish_request(&owner);
-            }
+        let attempt = self
+            .sessions
+            .with_request(&owner, |chat| {
+                if chat.transcript.history_read.0 != owner.request_generation {
+                    return None;
+                }
+                chat.transcript.history_pending = false;
+                Some(chat.transcript.history_read.1 + 1)
+            })
+            .flatten();
+        if attempt.is_some_and(|attempt| self.read_chat_snapshot(owner.clone(), attempt)) {
+            return;
         }
+        if attempt.is_some_and(|attempt| attempt > 2) {
+            self.sessions.with_request(&owner, |chat| {
+                chat.transcript.snapshot_failed = true;
+                chat.transcript.status = SNAPSHOT_FAILED.into();
+            });
+        }
+        let _ = self.sessions.finish_request(&owner);
     }
 
     pub(super) fn read_tool_presentation(
@@ -629,6 +714,7 @@ impl TuiApp {
                 }
                 chat.transcript.history_read = (owner.request_generation, attempt);
                 chat.transcript.history_pending = true;
+                chat.transcript.history_paging = false;
                 true
             }) != Some(true)
         {
@@ -666,6 +752,7 @@ impl TuiApp {
                 }
                 chat.transcript.history_read = (owner.request_generation, attempt);
                 chat.transcript.history_pending = true;
+                chat.transcript.history_paging = true;
                 true
             }) != Some(true)
         {
@@ -698,19 +785,19 @@ impl TuiApp {
         };
         if attempt > 2
             || self.sessions.with_request(&owner, |chat| {
-                if !chat.transcript.content.values().any(|block| {
-                    chat.transcript
-                        .transcript
-                        .next_content_request(*block)
-                        .as_ref()
-                        == Some(&request)
-                }) || (attempt > 0 && chat.transcript.content_read.0 != owner.request_generation)
+                let view = &mut chat.transcript;
+                if view
+                    .content
+                    .get(&request.message_id)
+                    .and_then(|block| view.transcript.next_content_request(*block))
+                    .as_ref()
+                    != Some(&request)
+                    || (attempt > 0 && view.content_read.0 != owner.request_generation)
                 {
                     return false;
                 }
                 chat.transcript.content_read = (owner.request_generation, attempt);
                 chat.transcript.content_pending = true;
-                chat.transcript.content_error = false;
                 true
             }) != Some(true)
         {
@@ -781,7 +868,7 @@ pub(super) fn inspection_failed(view: &mut ChatView, target: ToolTarget, source:
                 line: usize::MAX - 1,
                 byte: 0,
             },
-            line: ratatui::text::Line::from("Couldn't open details. Try again."),
+            line: ratatui::text::Line::from("Couldn't open details."),
             layout: projection::SourceLayout::Plain,
         });
     }
@@ -789,24 +876,25 @@ pub(super) fn inspection_failed(view: &mut ChatView, target: ToolTarget, source:
 }
 
 pub(super) fn refresh_inspector(view: &mut ChatView) {
-    if let Some((target, source, lines, _)) = &mut view.inspector {
-        if let Some(current) = view.transcript.tool_target(target.block) {
-            if current.chat_id == target.chat_id
-                && current.message_id == target.message_id
-                && current.run_id == target.run_id
-                && current.call_id == target.call_id
-            {
-                if let Ok(mut updated) = inspector_lines(&view.transcript, &current, *source) {
-                    if let Some(failure) =
-                        lines.iter().find(|line| line.anchor.line == usize::MAX - 1)
-                    {
-                        updated.push(failure.clone());
-                    }
-                    *target = current;
-                    *lines = updated;
-                }
-            }
+    let Some((target, source, lines, _)) = &mut view.inspector else {
+        return;
+    };
+    let Some(current) = view.transcript.tool_target(target.block).filter(|current| {
+        current.chat_id == target.chat_id
+            && current.message_id == target.message_id
+            && current.run_id == target.run_id
+            && current.call_id == target.call_id
+    }) else {
+        view.inspector = None;
+        view.inspection_read = None;
+        return;
+    };
+    if let Ok(mut updated) = inspector_lines(&view.transcript, &current, *source) {
+        if let Some(failure) = lines.iter().find(|line| line.anchor.line == usize::MAX - 1) {
+            updated.push(failure.clone());
         }
+        *target = current;
+        *lines = updated;
     }
 }
 pub(super) fn show_read_surface(chat: &mut Chat, text: &str) {

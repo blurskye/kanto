@@ -48,7 +48,7 @@ async fn isolated_formatter_publication_uses_checkout_and_keeps_concurrent_edits
     let _lock = directory.mutation_lease().unwrap();
     assert_eq!(
         guarded_publish(&directory, &captured, "formatted").unwrap(),
-        HookEffectResult::Passed
+        HookEffectResult::Formatted
     );
     assert_eq!(
         std::fs::read_to_string(root.join("file.rs")).unwrap(),
@@ -79,6 +79,10 @@ fn managed_formatter_publishes_exact_bytes_when_disk_still_matches_capture() {
     let _lease = directory.mutation_lease().unwrap();
     assert_eq!(
         guarded_publish(&directory, &input(original), proposed).unwrap(),
+        HookEffectResult::Formatted
+    );
+    assert_eq!(
+        guarded_publish(&directory, &input(proposed), proposed).unwrap(),
         HookEffectResult::Passed
     );
     assert_eq!(
@@ -99,14 +103,39 @@ fn changed_disk_before_publication_is_a_conflict_and_keeps_newer_bytes() {
 }
 #[test]
 fn formatter_protocol_is_exact_and_never_accepts_extra_diagnostic_fields_as_file_content() {
-    let output: FormatterOutput =
-        serde_json::from_str(r#"{"schema_version":1,"formatted_content":"日本\r\né\n"}"#).unwrap();
+    let valid = r#"{"schema_version":1,"formatted_content":"日本\r\né\n"}"#;
+    let output = parse_output(valid, false, false).unwrap();
     assert_eq!(
         output.formatted_content.as_bytes(),
         "日本\r\né\n".as_bytes()
     );
-    assert!(serde_json::from_str::<FormatterOutput>(
-        r#"{"schema_version":1,"formatted_content":"x","stdout":"fixture-secret"}"#
+    assert!(parse_output(
+        r#"{"schema_version":1,"formatted_content":"x","stdout":"fixture-secret"}"#,
+        false,
+        false,
     )
     .is_err());
+    assert!(parse_output(
+        r#"{"schema_version":2,"formatted_content":"x"}"#,
+        false,
+        false,
+    )
+    .is_err());
+    assert!(parse_output(valid, true, false).is_err());
+    assert!(parse_output(valid, false, true).is_err());
+
+    let full = serde_json::json!({
+        "schema_version": 1,
+        "formatted_content": "\u{0001}".repeat(MAX_FILE_BYTES),
+    })
+    .to_string();
+    assert_eq!(
+        parse_output(&full, false, false)
+            .unwrap()
+            .formatted_content
+            .len(),
+        MAX_FILE_BYTES
+    );
+    let oversized = " ".repeat(command::FORMATTER_STDOUT_LIMIT) + valid;
+    assert!(parse_output(&oversized, false, false).is_err());
 }

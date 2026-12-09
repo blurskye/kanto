@@ -1,87 +1,239 @@
 //! Machine defaults are saved independently of the active chat's runtime selection.
-use super::super::layout::{alert, card, note, outline_button, row, row_text, select};
-use super::super::models::{read_catalogs, retry_read};
+use super::super::layout::{card, row, row_icon, row_text};
+use super::super::models::retry_read;
 use crate::{
-    dropdown, icons,
+    composer::{Composer, ComposerEvent, ComposerState, ModelCatalogStatus, RuntimeView},
+    icons,
     session::Session,
-    theme::{px, Theme},
+    theme::Theme,
 };
-use gpui::{div, prelude::*, AnyElement, ClickEvent, Context, Render, Task, Window};
-use kanto_client::{configuration::ConfigurationConnection, connection::ClientError};
+use futures_util::{stream, StreamExt};
+use gpui::{prelude::*, Context, Entity, Render, Subscription, Task, Window};
+use kanto_client::{
+    configuration::ConfigurationConnection, connection::ClientError, native::NativeConnection,
+    providers::pools::PoolsConnection,
+};
 use kanto_contracts::{
     configuration::Configuration,
     conversations::sessions::DefaultRuntimeSelection,
-    providers::{catalog::AccountCatalog, ThinkingVariant},
+    providers::{
+        catalog::{AccountCatalog, CatalogModelView, ModelCapabilities, ModelProtocol},
+        inventory::find_provider,
+        operations::ProviderOperation,
+        pools::{
+            AliasDraft, CapabilityRequirements, ModelSelection, PoolView, PreflightPool,
+            RoutePreflight, RouteUnavailable,
+        },
+        ThinkingVariant,
+    },
 };
 
-const SAVE_ERROR: &str = "Couldn't save the default models. Try again.";
+const SAVE_ERROR: &str = "Couldn't save defaults";
+const UNCONFIRMED: &str = "Couldn't confirm defaults";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Choice {
-    Agent,
-    Model,
-    Thinking,
+/// The saved model as a pick: its pin, or the provider and model saved before pins.
+fn model_pick(selection: &DefaultRuntimeSelection) -> Pick {
+    match &selection.model_selection {
+        Some(pin) => Pick::Model(pin.clone()),
+        None => Pick::UnpinnedModel(selection.provider_id.clone(), selection.model_id.clone()),
+    }
 }
 
-impl Choice {
-    fn value(self, selection: &DefaultRuntimeSelection) -> String {
-        match self {
-            Self::Agent => selection.agent_id.clone(),
-            Self::Model => format!("{}\n{}", selection.provider_id, selection.model_id),
-            Self::Thinking => selection.thinking_variant.label().into(),
-        }
+/// The effort shown and saved: the saved level, else Medium when the model lists it or lists
+/// none, else the model's first. Never "Default".
+pub(in crate::settings) fn shown_effort(
+    saved: ThinkingVariant,
+    levels: &[ThinkingVariant],
+) -> ThinkingVariant {
+    if saved != ThinkingVariant::Default {
+        return saved;
     }
+    if levels.is_empty() || levels.contains(&ThinkingVariant::Medium) {
+        return ThinkingVariant::Medium;
+    }
+    levels[0]
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Pick {
+    Agent(String),
+    Model(ModelSelection),
+    UnpinnedModel(String, String),
+    Thinking(ThinkingVariant),
+}
+
+fn has_model(selection: &DefaultRuntimeSelection) -> bool {
+    selection.model_selection.is_some()
+        || (!selection.provider_id.trim().is_empty() && !selection.model_id.trim().is_empty())
+}
+
+pub(in crate::settings) fn reasoning(capabilities: &ModelCapabilities) -> &[ThinkingVariant] {
+    capabilities
+        .reasoning
+        .value()
+        .filter(|value| value.supported && value.wire_format.value().is_some())
+        .map_or(&[], |value| value.variants.as_slice())
+}
+
+// A default outlasts current cooldowns, usage limits and capacity pressure.
+fn usable_for_thinking(route: &RoutePreflight) -> bool {
+    use RouteUnavailable::{
+        CoolingDown, PoolLimit, QuotaExhausted, QuotaRankingUnavailable, SharedCapacity,
+    };
+
+    route.reasons.iter().all(|reason| {
+        matches!(
+            reason,
+            CoolingDown | PoolLimit | QuotaExhausted | QuotaRankingUnavailable | SharedCapacity
+        )
+    })
+}
+
+async fn pool_thinking(
+    connection: &NativeConnection,
+    selection: ModelSelection,
+    pool: &PoolView,
+    alias_id: &str,
+) -> Vec<ThinkingVariant> {
+    use ThinkingVariant::{High, Low, Max, Medium, Minimal, XHigh};
+
+    let Some(alias) = pool
+        .configuration
+        .aliases
+        .iter()
+        .find(|alias| alias.id.as_deref() == Some(alias_id))
+    else {
+        return Vec::new();
+    };
+    if alias.requirements.operation != ProviderOperation::Conversation {
+        return Vec::new();
+    }
+    let preflight = |reasoning| {
+        let request = PreflightPool {
+            selection: selection.clone(),
+            requirements: CapabilityRequirements {
+                reasoning,
+                ..CapabilityRequirements::default()
+            },
+        };
+        async move { retry_read(|| connection.preflight_pool(request.clone())).await }
+    };
+    let Ok(base) = preflight(None).await else {
+        return Vec::new();
+    };
+    let usable: Vec<_> = base
+        .routes
+        .iter()
+        .filter(|route| usable_for_thinking(route))
+        .map(|route| &route.target_id)
+        .collect();
+    if usable.is_empty() {
+        return Vec::new();
+    }
+    // Admission picks a representative before it validates thinking. Every route that
+    // can be the representative must support the level; unusable routes don't count.
+    let levels = [
+        ThinkingVariant::None,
+        Minimal,
+        Low,
+        Medium,
+        High,
+        XHigh,
+        Max,
+    ]
+    .into_iter()
+    .filter(|level| {
+        alias
+            .requirements
+            .reasoning
+            .is_none_or(|saved| saved == *level)
+    });
+    stream::iter(levels)
+        .map(|level| {
+            let usable = &usable;
+            let check = preflight(Some(level));
+            async move {
+                let view = check.await.ok()?;
+                usable
+                    .iter()
+                    .all(|target| {
+                        view.routes
+                            .iter()
+                            .any(|route| &route.target_id == *target && usable_for_thinking(route))
+                    })
+                    .then_some(level)
+            }
+        })
+        .buffered(3)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
 pub(super) struct DefaultsPanel {
     session: Session,
     configuration: Option<Configuration>,
-    catalogs: Vec<AccountCatalog>,
-    last_model_label: Option<(String, String)>,
-    catalog_read: Option<Task<()>>,
+    catalogs: Vec<(AccountCatalog, String)>,
+    last_model_label: Option<(Pick, String)>,
+    pool: Option<PoolView>,
+    pool_thinking: Option<(ModelSelection, Vec<ThinkingVariant>)>,
+    pool_read: Option<Task<()>>,
     configuration_read: Option<Task<()>>,
-    menu: Option<Choice>,
+    refresh_pending: bool,
     saving: bool,
-    rejected: Option<(Choice, String)>,
+    /// Whether the account catalogs have been read once.
+    catalog_status: ModelCatalogStatus,
+    /// The composer's runtime picker: Agent, Model and Effort.
+    picker: Entity<Composer>,
+    _picks: Subscription,
 }
 impl DefaultsPanel {
-    pub(super) fn new(session: Session, _cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(session: Session, cx: &mut Context<Self>) -> Self {
+        let picker = cx.new(Composer::field);
+        let picks = cx.subscribe(&picker, Self::picker_event);
         Self {
             session,
             configuration: None,
             catalogs: Vec::new(),
             last_model_label: None,
-            catalog_read: None,
+            pool: None,
+            pool_thinking: None,
+            pool_read: None,
             configuration_read: None,
-            menu: None,
+            refresh_pending: false,
             saving: false,
-            rejected: None,
+            catalog_status: ModelCatalogStatus::Loading,
+            picker,
+            _picks: picks,
         }
     }
-    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.read_configuration(cx);
-        let connection = self.session.connection.clone();
-        let read = crate::net::spawn(cx, async move { read_catalogs(&connection).await });
-        self.catalog_read = Some(cx.spawn(async move |this, cx| {
-            let result = read.await;
-            this.update(cx, |page, cx| {
-                page.finish_catalog_read(result);
-                cx.notify();
-            })
-            .ok();
-        }));
+    pub(super) fn apply_catalogs(
+        &mut self,
+        catalogs: Option<Vec<(AccountCatalog, String)>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_catalog_read(catalogs);
+        cx.notify();
     }
 
-    fn finish_catalog_read(&mut self, result: Result<Vec<AccountCatalog>, ClientError>) {
-        if let Ok(catalogs) = result {
-            self.remember_model_label();
-            self.catalogs = catalogs;
-            self.remember_model_label();
+    fn finish_catalog_read(&mut self, catalogs: Option<Vec<(AccountCatalog, String)>>) {
+        match catalogs {
+            Some(catalogs) => {
+                self.remember_model_label();
+                self.catalogs = catalogs;
+                self.remember_model_label();
+                self.catalog_status = ModelCatalogStatus::Ready;
+            }
+            None if self.catalogs.is_empty() => {
+                self.catalog_status = ModelCatalogStatus::Incomplete;
+            }
+            None => {}
         }
     }
 
-    fn read_configuration(&mut self, cx: &mut Context<Self>) {
-        if self.saving {
+    pub(super) fn read_configuration(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.configuration_read.is_some() {
+            self.refresh_pending = true;
             return;
         }
         let connection = self.session.connection.clone();
@@ -89,13 +241,19 @@ impl DefaultsPanel {
             retry_read(|| connection.load_configuration()).await
         });
         self.configuration_read = Some(cx.spawn(async move |this, cx| {
-            if let Ok(configuration) = read.await {
-                this.update(cx, |page, cx| {
+            let result = read.await;
+            this.update(cx, |page, cx| {
+                page.configuration_read = None;
+                if let Ok(configuration) = result {
                     page.apply_configuration(configuration);
+                    page.read_saved_pool(cx);
                     cx.notify();
-                })
-                .ok();
-            }
+                }
+                if std::mem::take(&mut page.refresh_pending) {
+                    page.read_configuration(cx);
+                }
+            })
+            .ok();
         }));
     }
 
@@ -107,23 +265,63 @@ impl DefaultsPanel {
         {
             return;
         }
-        let previous = self.selection();
         self.configuration = Some(configuration);
         self.remember_model_label();
-        if self.rejected.as_ref().is_some_and(|(choice, value)| {
-            let saved = choice.value(&self.selection());
-            saved != choice.value(&previous) || saved == *value
-        }) {
-            self.rejected = None;
-        }
+    }
+
+    fn read_saved_pool(&mut self, cx: &mut Context<Self>) {
+        self.pool_read = None;
+        let Some(ModelSelection::PoolAlias {
+            pool_id,
+            alias_id,
+            revision,
+        }) = self.selection().model_selection
+        else {
+            self.pool = None;
+            self.pool_thinking = None;
+            return;
+        };
+        let connection = self.session.connection.clone();
+        let read = crate::net::spawn(cx, async move {
+            let pool = retry_read(|| connection.load_pool(pool_id.clone()))
+                .await
+                .ok();
+            let pin = ModelSelection::PoolAlias {
+                pool_id,
+                alias_id: alias_id.clone(),
+                revision,
+            };
+            let levels = match &pool {
+                Some(pool)
+                    if pool.revision == revision && !pool.retired && !pool.configuration.paused =>
+                {
+                    pool_thinking(&connection, pin.clone(), pool, &alias_id).await
+                }
+                _ => Vec::new(),
+            };
+            (pool, pin, levels)
+        });
+        self.pool_read = Some(cx.spawn(async move |this, cx| {
+            let (pool, pin, levels) = read.await;
+            this.update(cx, |page, cx| {
+                if let Some(pool) = pool {
+                    page.pool = Some(pool);
+                    page.remember_model_label();
+                }
+                page.pool_thinking = Some((pin, levels));
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn remember_model_label(&mut self) {
-        let value = Choice::Model.value(&self.selection());
-        if let Some(label) = self.option_label(Choice::Model, &value) {
+        let value = model_pick(&self.selection());
+        if let Some(label) = self.model_label(&value) {
             self.last_model_label = Some((value, label));
         }
     }
+
     fn selection(&self) -> DefaultRuntimeSelection {
         self.configuration
             .as_ref()
@@ -136,7 +334,7 @@ impl DefaultsPanel {
                 thinking_variant: ThinkingVariant::Default,
             })
     }
-    fn choose(&mut self, choice: Choice, value: String, cx: &mut Context<Self>) {
+    fn choose(&mut self, value: Pick, cx: &mut Context<Self>) {
         let Some(mut configuration) = self.configuration.clone() else {
             return;
         };
@@ -144,22 +342,43 @@ impl DefaultsPanel {
             return;
         }
         let mut next = self.selection();
-        match choice {
-            Choice::Agent => next.agent_id = value.clone(),
-            Choice::Model => {
-                let Some((provider, model)) = value.split_once('\n') else {
-                    return;
-                };
-                next.provider_id = provider.into();
-                next.model_id = model.into();
-                next.model_selection = None;
+        match value {
+            Pick::Agent(agent_id) => next.agent_id = agent_id,
+            Pick::Model(pin @ ModelSelection::Direct { .. }) => {
+                if let ModelSelection::Direct {
+                    provider_id,
+                    model_id,
+                    ..
+                } = &pin
+                {
+                    next.provider_id.clone_from(provider_id);
+                    next.model_id.clone_from(model_id);
+                }
+                let route_changed = next.model_selection.as_ref() != Some(&pin);
+                next.model_selection = Some(pin);
+                let levels: Vec<_> = self
+                    .thinking_options(&next)
+                    .into_iter()
+                    .filter(|level| *level != ThinkingVariant::Default)
+                    .collect();
+                if route_changed && !levels.contains(&next.thinking_variant) {
+                    // A level the new model lists, or none for a model without levels.
+                    next.thinking_variant = if levels.is_empty() {
+                        ThinkingVariant::Default
+                    } else {
+                        shown_effort(ThinkingVariant::Default, &levels)
+                    };
+                }
             }
-            Choice::Thinking => next.thinking_variant = ThinkingVariant::from_label(&value),
+            Pick::Thinking(variant) => next.thinking_variant = variant,
+            _ => return,
+        }
+        if !has_model(&next) {
+            crate::toast::show("Choose a model first", cx);
+            return;
         }
         configuration.default_runtime = Some(next);
-        self.menu = None;
         self.saving = true;
-        self.rejected = None;
         self.configuration_read = None;
         let connection = self.session.connection.clone();
         let save = crate::net::spawn(cx, async move {
@@ -171,9 +390,15 @@ impl DefaultsPanel {
         cx.spawn(async move |this, cx| {
             let result = save.await;
             this.update(cx, |page, cx| {
-                if page.finish_save(choice, value, result) {
+                let failure = page.finish_save(result);
+                if let Some(failure) = failure {
+                    crate::toast::show(failure, cx);
+                }
+                if std::mem::take(&mut page.refresh_pending) || failure.is_some() {
                     // Re-read the actual saved choice, never repeat a write.
                     page.read_configuration(cx);
+                } else {
+                    page.read_saved_pool(cx);
                 }
                 cx.notify();
             })
@@ -182,226 +407,272 @@ impl DefaultsPanel {
         .detach();
         cx.notify();
     }
-    fn finish_save(
-        &mut self,
-        choice: Choice,
-        value: String,
-        result: Result<Configuration, ClientError>,
-    ) -> bool {
+
+    /// Takes the saved defaults, or names why the save failed.
+    fn finish_save(&mut self, result: Result<Configuration, ClientError>) -> Option<&'static str> {
         self.saving = false;
         match result {
             Ok(configuration) => {
                 self.apply_configuration(configuration);
-                false
+                None
             }
-            Err(error) => {
-                if error.definitely_rejected() || error == ClientError::Conflict {
-                    self.rejected = Some((choice, value));
-                }
-                true
+            Err(error) if !error.definitely_rejected() && error != ClientError::Conflict => {
+                Some(UNCONFIRMED)
             }
+            Err(_) => Some(SAVE_ERROR),
         }
     }
 
-    fn toggle_menu(&mut self, choice: Choice) {
-        self.menu = (self.menu != Some(choice)).then_some(choice);
-        if self.menu == Some(choice) && self.feedback(choice).is_some() {
-            self.rejected = None;
+    fn direct_model(
+        &self,
+        provider: &str,
+        account: &str,
+        model: &str,
+        protocol: ModelProtocol,
+    ) -> Option<(&CatalogModelView, &str)> {
+        let (catalog, label) = self
+            .catalogs
+            .iter()
+            .find(|(c, _)| c.provider_id == provider && c.account_id == account)?;
+        let model = catalog
+            .models
+            .iter()
+            .find(|m| m.id == model && m.protocol == protocol && m.is_conversation())?;
+        Some((model, label))
+    }
+
+    fn unpinned_model(&self, provider: &str, model: &str) -> Option<&CatalogModelView> {
+        self.catalogs
+            .iter()
+            .filter(|(catalog, _)| catalog.provider_id == provider)
+            .flat_map(|(catalog, _)| &catalog.models)
+            .find(|m| m.id == model && m.is_conversation())
+    }
+
+    fn pool_alias(&self, pool_id: &str, alias_id: &str) -> Option<(&PoolView, &AliasDraft)> {
+        let pool = self.pool.as_ref().filter(|pool| pool.id == pool_id)?;
+        let alias = pool
+            .configuration
+            .aliases
+            .iter()
+            .find(|alias| alias.id.as_deref() == Some(alias_id))?;
+        Some((pool, alias))
+    }
+
+    fn model_label(&self, value: &Pick) -> Option<String> {
+        match value {
+            Pick::Model(ModelSelection::Direct {
+                provider_id,
+                account_id,
+                model_id,
+                protocol,
+            }) => {
+                let (model, _) = self.direct_model(provider_id, account_id, model_id, *protocol)?;
+                Some(model.label.clone())
+            }
+            Pick::Model(ModelSelection::PoolAlias {
+                pool_id, alias_id, ..
+            }) => {
+                let (pool, alias) = self.pool_alias(pool_id, alias_id)?;
+                Some(format!("{} · {}", pool.configuration.label, alias.label))
+            }
+            Pick::UnpinnedModel(provider, model) => {
+                Some(self.unpinned_model(provider, model)?.label.clone())
+            }
+            _ => None,
         }
     }
 
-    fn feedback(&self, choice: Choice) -> Option<&'static str> {
-        self.rejected
-            .as_ref()
-            .filter(|(at, _)| *at == choice)
-            .map(|_| SAVE_ERROR)
-    }
-
-    fn options(&self, choice: Choice) -> Vec<(String, String)> {
-        match choice {
-            Choice::Agent => self
-                .configuration
+    fn thinking_options(&self, selection: &DefaultRuntimeSelection) -> Vec<ThinkingVariant> {
+        match &selection.model_selection {
+            Some(ModelSelection::Direct {
+                provider_id,
+                account_id,
+                model_id,
+                protocol,
+            }) => self
+                .direct_model(provider_id, account_id, model_id, *protocol)
+                .map_or_else(Vec::new, |(model, _)| {
+                    reasoning(&model.capabilities).to_vec()
+                }),
+            Some(pin @ ModelSelection::PoolAlias { .. }) => self
+                .pool_thinking
                 .as_ref()
-                .map(|c| {
-                    c.agents
-                        .iter()
-                        .filter(|a| a.is_main_agent)
-                        .map(|a| (a.id.clone(), a.name.clone()))
-                        .collect()
+                .filter(|(selection, _)| selection == pin)
+                .map_or_else(Vec::new, |(_, levels)| levels.clone()),
+            None => self
+                .unpinned_model(&selection.provider_id, &selection.model_id)
+                .map_or_else(Vec::new, |model| reasoning(&model.capabilities).to_vec()),
+        }
+    }
+
+    fn control_label(&self, value: &Pick) -> Option<String> {
+        match value {
+            Pick::Thinking(level) => Some(level.label().into()),
+            Pick::Agent(_) => None,
+            _ => self
+                .model_label(value)
+                .or_else(|| {
+                    self.last_model_label
+                        .as_ref()
+                        .filter(|(id, _)| id == value)
+                        .map(|(_, label)| label.clone())
                 })
-                .unwrap_or_default(),
-            Choice::Model => {
-                let mut models: Vec<_> = self
-                    .catalogs
-                    .iter()
-                    .flat_map(|c| {
-                        c.models
-                            .iter()
-                            .filter(|m| m.is_conversation())
-                            .map(move |m| {
-                                (
-                                    format!("{}\n{}", c.provider_id, m.id),
-                                    format!("{} · {}", m.label, c.provider_id),
-                                )
-                            })
-                    })
-                    .collect();
-                models.sort();
-                models.dedup();
-                models
-            }
-            Choice::Thinking => self
-                .catalogs
-                .iter()
-                .filter(|c| c.provider_id == self.selection().provider_id)
-                .flat_map(|c| &c.models)
-                .find(|m| m.id == self.selection().model_id)
-                .and_then(|m| match &m.capabilities.reasoning {
-                    kanto_contracts::providers::catalog::CapabilityStatus::Available { value } => {
-                        Some(
-                            value
-                                .variants
-                                .iter()
-                                .map(|v| (v.label().into(), v.label().into()))
-                                .collect(),
-                        )
+                .or_else(|| match value {
+                    Pick::Model(ModelSelection::Direct {
+                        provider_id,
+                        account_id,
+                        model_id,
+                        ..
+                    }) => Some(format!("{model_id} · {provider_id} / {account_id}")),
+                    Pick::Model(ModelSelection::PoolAlias {
+                        pool_id, alias_id, ..
+                    }) => Some(format!("{pool_id} / {alias_id}")),
+                    Pick::UnpinnedModel(provider, model) if !model.is_empty() => {
+                        Some(format!("{model} · {provider}"))
                     }
                     _ => None,
-                })
-                .unwrap_or_default(),
+                }),
         }
     }
-    fn option_label(&self, choice: Choice, value: &str) -> Option<String> {
-        self.options(choice)
-            .into_iter()
-            .find(|(id, _)| id == value)
-            .map(|(_, label)| label)
-    }
 
-    fn control_label(&self, choice: Choice, value: &str) -> String {
-        self.option_label(choice, value)
-            .unwrap_or_else(|| match choice {
-                Choice::Model if value != "\n" => self
-                    .last_model_label
-                    .as_ref()
-                    .filter(|(id, _)| id == value)
-                    .map_or_else(|| "Model".to_owned(), |(_, label)| label.clone()),
-                Choice::Thinking => value.to_owned(),
-                _ => "Not set".to_owned(),
+    /// Every account's chat models, by name, for the picker's Model list.
+    fn model_choices(&self) -> Vec<crate::composer::ModelChoice> {
+        let mut models: Vec<_> = self
+            .catalogs
+            .iter()
+            .flat_map(|(catalog, account)| {
+                let provider = find_provider(&catalog.provider_id)
+                    .map_or(catalog.provider_id.as_str(), |entry| entry.label);
+                catalog
+                    .models
+                    .iter()
+                    .filter(|model| model.is_conversation())
+                    .map(move |model| crate::composer::ModelChoice {
+                        speeds: Vec::new(),
+                        selection: Some(ModelSelection::Direct {
+                            provider_id: catalog.provider_id.clone(),
+                            account_id: catalog.account_id.clone(),
+                            model_id: model.id.clone(),
+                            protocol: model.protocol,
+                        }),
+                        id: model.id.clone(),
+                        label: model.label.clone(),
+                        notice: None,
+                        account_label: Some(format!("{provider} · {account}")),
+                        stale: false,
+                        context_window: None,
+                        efforts: effort_choices(reasoning(&model.capabilities)),
+                    })
             })
+            .collect();
+        models.sort_by(|a, b| {
+            a.label
+                .cmp(&b.label)
+                .then(a.account_label.cmp(&b.account_label))
+        });
+        models
     }
 
-    fn control_disabled(&self, choice: Choice) -> bool {
-        choice == Choice::Thinking && self.options(choice).is_empty()
+    /// What the picker shows: the saved agent, model and effort, the effort always a level.
+    fn picker_state(&self) -> ComposerState {
+        let selection = self.selection();
+        let agents: Option<Vec<_>> = self.configuration.as_ref().map(|configuration| {
+            configuration
+                .agents
+                .iter()
+                .filter(|agent| agent.is_main_agent)
+                .map(|agent| crate::composer::Choice {
+                    id: agent.id.clone(),
+                    label: agent.name.clone(),
+                })
+                .collect()
+        });
+        let agent = agents.as_ref().and_then(|agents| {
+            agents
+                .iter()
+                .find(|agent| agent.id == selection.agent_id)
+                .cloned()
+        });
+        let (provider, id) = match &selection.model_selection {
+            Some(ModelSelection::PoolAlias {
+                pool_id, alias_id, ..
+            }) => ("Pools".to_owned(), format!("{pool_id}/{alias_id}")),
+            Some(ModelSelection::Direct {
+                provider_id,
+                model_id,
+                ..
+            }) => (provider_id.clone(), model_id.clone()),
+            None => (selection.provider_id.clone(), selection.model_id.clone()),
+        };
+        let model = crate::composer::Choice {
+            id,
+            label: self
+                .control_label(&model_pick(&selection))
+                .unwrap_or_else(|| "Choose a model".to_owned()),
+        };
+        let levels: Vec<_> = self
+            .thinking_options(&selection)
+            .into_iter()
+            .filter(|level| *level != ThinkingVariant::Default)
+            .collect();
+        let effort = shown_effort(selection.thinking_variant, &levels).label();
+        ComposerState {
+            runtime: RuntimeView {
+                agent,
+                provider,
+                model: Some(model),
+                model_selection: selection.model_selection.clone(),
+                effort: Some(crate::composer::Choice {
+                    id: effort.to_owned(),
+                    label: effort.to_owned(),
+                }),
+            },
+            models: Some(self.model_choices()),
+            model_catalog: self.catalog_status,
+            agents,
+            ..ComposerState::default()
+        }
     }
 
-    fn control(
-        &self,
-        choice: Choice,
-        value: String,
-        cx: &mut Context<Self>,
-        theme: Theme,
-    ) -> AnyElement {
-        let options = self.options(choice);
-        let label = self.control_label(choice, &value);
-        let available = !self.control_disabled(choice);
-        if !available {
-            return select(
-                "default-thinking",
-                234.,
-                &[label.into()],
-                Some(0),
-                false,
-                true,
-                theme,
-                cx,
-                |_, _, _| {},
-                |_, _, _| {},
-            );
+    /// A pick in the picker saves that part of the defaults.
+    fn picker_event(&mut self, _: Entity<Composer>, event: &ComposerEvent, cx: &mut Context<Self>) {
+        match event {
+            ComposerEvent::Agent(id) => self.choose(Pick::Agent(id.clone()), cx),
+            ComposerEvent::Model(selection) => self.choose(Pick::Model(selection.clone()), cx),
+            ComposerEvent::Effort(label) => match ThinkingVariant::from_label(label) {
+                ThinkingVariant::Default => {}
+                level => self.choose(Pick::Thinking(level), cx),
+            },
+            _ => {}
         }
-        let mut control = div().w(px(234.)).flex_none().child(
-            div()
-                .id(("default-control", choice as usize))
-                .h(px(31.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme.line)
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(13.))
-                .text_color(if available { theme.text } else { theme.muted })
-                .when(
-                    available && !self.saving && self.configuration.is_some(),
-                    |s| {
-                        s.cursor_pointer()
-                            .hover(move |s| s.bg(theme.hover))
-                            .active(move |s| s.bg(theme.selected))
-                    },
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if available && !this.saving && this.configuration.is_some() {
-                        this.toggle_menu(choice);
-                        cx.notify();
-                    }
-                }))
-                .child(label)
-                .when(available, |s| s.child("⌄")),
-        );
-        if self.menu == Some(choice) {
-            let mut menu = dropdown::surface(theme).w(px(300.));
-            for (index, (id, label)) in options.into_iter().enumerate() {
-                menu = menu.child(
-                    outline_button(("default-option", index), &label, theme)
-                        .w_full()
-                        .border_0()
-                        .justify_start()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.choose(choice, id.clone(), cx)
-                        })),
-                );
-            }
-            if self.options(choice).is_empty() {
-                menu = menu.child(note("Not set", theme));
-            }
-            control = control.child(menu);
-        }
-        control.into_any_element()
     }
+}
+
+/// A model's levels as picker rows, without "Default".
+fn effort_choices(levels: &[ThinkingVariant]) -> Vec<crate::composer::Choice> {
+    levels
+        .iter()
+        .filter(|level| !matches!(level, ThinkingVariant::Default | ThinkingVariant::None))
+        .map(|level| crate::composer::Choice {
+            id: level.label().to_owned(),
+            label: level.label().to_owned(),
+        })
+        .collect()
 }
 
 impl Render for DefaultsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        let selection = self.selection();
-        let mut rows = card(theme);
-        for (choice, label, glyph) in [
-            (Choice::Agent, "Agent", icons::SET_AGENTS),
-            (Choice::Model, "Model", icons::SET_MEMORY),
-            (Choice::Thinking, "Thinking", icons::SET_DIAGNOSTICS),
-        ] {
-            rows = rows.child(
-                row(theme, choice == Choice::Thinking)
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .rounded(px(6.))
-                            .bg(theme.raised)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icons::icon(glyph, px(16.), theme.text)),
-                    )
-                    .child(row_text(label, "", theme))
-                    .children(
-                        self.feedback(choice)
-                            .map(|message| alert(message.to_owned(), theme)),
-                    )
-                    .child(self.control(choice, choice.value(&selection), cx, theme)),
-            );
-        }
-        rows
+        let state = self.picker_state();
+        self.picker
+            .update(cx, |picker, cx| picker.set_state(state, cx));
+        card(theme).child(
+            row(theme, true)
+                .child(row_icon(icons::SET_CHAT, theme))
+                .child(row_text("New chats start with", "", theme))
+                .child(self.picker.clone()),
+        )
     }
 }
 
@@ -409,12 +680,24 @@ impl Render for DefaultsPanel {
 mod tests {
     use super::*;
     #[gpui::test]
-    fn thinking_select_is_disabled_without_levels(cx: &mut gpui::TestAppContext) {
+    fn effort_is_a_real_level_without_levels(cx: &mut gpui::TestAppContext) {
         let page = cx.new(|cx| DefaultsPanel::new(crate::settings::tests::session(), cx));
         page.read_with(cx, |page, _| {
-            assert!(page.control_disabled(Choice::Thinking));
-            assert!(!page.control_disabled(Choice::Model));
+            let state = page.picker_state();
+            let effort = state.runtime.effort.expect("an effort");
+            assert_eq!(effort.label, "Medium");
         });
+        assert_eq!(
+            shown_effort(
+                ThinkingVariant::Default,
+                &[ThinkingVariant::Low, ThinkingVariant::High]
+            ),
+            ThinkingVariant::Low
+        );
+        assert_eq!(
+            shown_effort(ThinkingVariant::High, &[ThinkingVariant::Low]),
+            ThinkingVariant::High
+        );
     }
 
     #[gpui::test]
@@ -428,21 +711,18 @@ mod tests {
                 models: Vec::new(),
                 usage: None,
             };
-            page.finish_catalog_read(Ok(vec![catalog]));
-            page.last_model_label = Some(("provider\nmodel".into(), "Known model".into()));
-            page.finish_catalog_read(Err(ClientError::Offline));
-            assert_eq!(page.catalogs[0].account_id, "account");
-            assert_eq!(
-                page.control_label(Choice::Model, "provider\nmodel"),
-                "Known model"
-            );
-            assert_eq!(page.feedback(Choice::Model), None);
+            page.finish_catalog_read(Some(vec![(catalog, "Test account".into())]));
+            let pin = Pick::UnpinnedModel("provider".into(), "model".into());
+            page.last_model_label = Some((pin.clone(), "Known model".into()));
+            page.finish_catalog_read(None);
+            assert_eq!(page.catalogs[0].0.account_id, "account");
+            assert_eq!(page.control_label(&pin).as_deref(), Some("Known model"));
             page
         });
     }
 
     #[gpui::test]
-    fn rejected_default_keeps_the_saved_choice_and_marks_only_that_control(
+    fn rejected_default_keeps_the_saved_choice_and_names_the_failure(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.new(|cx| {
@@ -455,32 +735,17 @@ mod tests {
                 ..Configuration::default()
             };
             page.apply_configuration(configuration.clone());
-            assert!(page.finish_save(
-                Choice::Model,
-                "provider\nrequested".into(),
-                Err(ClientError::Forbidden)
-            ));
+            assert_eq!(
+                page.finish_save(Err(ClientError::Forbidden)),
+                Some(SAVE_ERROR)
+            );
             page.apply_configuration(configuration);
             assert_eq!(page.selection(), saved);
-            assert_eq!(page.rejected.as_ref().unwrap().1, "provider\nrequested");
-            assert_eq!(page.feedback(Choice::Model), Some(SAVE_ERROR));
-            page.toggle_menu(Choice::Agent);
-            assert_eq!(page.feedback(Choice::Model), Some(SAVE_ERROR));
-            page.toggle_menu(Choice::Model);
-            assert_eq!(page.feedback(Choice::Model), None);
-
-            page.finish_save(
-                Choice::Model,
-                "provider\nrequested".into(),
-                Err(ClientError::Forbidden),
+            assert_eq!(
+                page.finish_save(Err(ClientError::Offline)),
+                Some(UNCONFIRMED)
             );
-            saved.model_id = "other".into();
-            page.apply_configuration(Configuration {
-                revision: 2,
-                default_runtime: Some(saved),
-                ..Configuration::default()
-            });
-            assert_eq!(page.feedback(Choice::Model), None);
+            assert_eq!(page.selection(), saved);
             page
         });
     }

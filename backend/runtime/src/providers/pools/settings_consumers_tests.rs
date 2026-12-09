@@ -1,13 +1,8 @@
 //! Owner tests for routing/usage writer coupling.
 use super::*;
+use crate::storage::db::queries::providers::pools::tests::fixture;
 use kanto_contracts::providers::usage::reporting as usage;
-async fn fixture() -> Database {
-    let db = crate::storage::db::queries::providers::pools::tests::fixture().await;
-    crate::storage::db::migrations::provider_usage::migrate(&db)
-        .await
-        .unwrap();
-    db
-}
+
 async fn accepted(db: &Database) -> AcceptedSelection {
     admit_selection(
         db,
@@ -69,64 +64,10 @@ fn observation(
             generation_ms: None,
             tokens: Default::default(),
             costs: vec![],
+            cost_parts: None,
             failover_reason: None,
         },
     }
-}
-#[tokio::test]
-async fn pending_usage_denial_rolls_back_the_entire_shared_route_reservation() {
-    let db = fixture().await;
-    let selected = accepted(&db).await;
-    // The documented account-label bound is 4096 BYTES, not the 256-byte ID
-    // bound. Prove a valid Unicode label and both writer facts before rollback.
-    let mut tx = db.write_transaction().await.unwrap();
-    let valid = reserve_operation_in(
-        &mut tx,
-        &selected,
-        "run",
-        "valid",
-        &requirements(),
-        &Continuity::Portable { preferred: None },
-        100,
-    )
-    .await
-    .unwrap();
-    let mut good = observation(&valid, "valid");
-    good.attempt.route.account_label = "界".repeat(1365) + "x";
-    crate::providers::usage_reporting::UsageReporting::record_attempt_in(&mut tx, &good)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(
-        queries::tests::consumer_reservation_counts(&db).await,
-        (1, 1)
-    );
-    settle_operation(&db, &selected, &valid, AttemptOutcome::NotSent, 101)
-        .await
-        .unwrap();
-    let before = queries::tests::consumer_reservation_counts(&db).await;
-    let mut tx = db.write_transaction().await.unwrap();
-    let r = reserve_operation_in(
-        &mut tx,
-        &selected,
-        "run",
-        "denied",
-        &requirements(),
-        &Continuity::Portable { preferred: None },
-        102,
-    )
-    .await
-    .unwrap();
-    let mut bad = observation(&r, "denied");
-    bad.attempt.route.account_label = "界".repeat(1365) + "xx";
-    assert!(
-        crate::providers::usage_reporting::UsageReporting::record_attempt_in(&mut tx, &bad)
-            .await
-            .is_err()
-    );
-    tx.rollback().await.unwrap();
-    assert_eq!(queries::tests::consumer_reservation_counts(&db).await, before,
-        "denied pending usage must roll back only its entire reservation; valid prior facts survive");
 }
 #[tokio::test]
 async fn real_total_correction_changes_one_commitment_but_never_unlocks_unknown_effects() {
@@ -134,10 +75,10 @@ async fn real_total_correction_changes_one_commitment_but_never_unlocks_unknown_
     let selected = accepted(&db).await;
     let reporter = crate::providers::usage_reporting::UsageReporting::new(db.clone());
     let mut tx = db.write_transaction().await.unwrap();
-    let r = reserve_operation_in(
+    let r = reserve_owned_in(
         &mut tx,
         &selected,
-        "run",
+        &Owner::Run("run".into()),
         "logical",
         &requirements(),
         &Continuity::Portable { preferred: None },

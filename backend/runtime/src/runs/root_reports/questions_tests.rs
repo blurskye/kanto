@@ -11,6 +11,15 @@ pub(super) async fn start_run_and_wait_for_question(
     mode: AgentRunMode,
     prompt: &str,
 ) -> PendingQuestion {
+    start_question_with_access(h, mode, prompt, AccessScope::ReadOnly).await
+}
+
+async fn start_question_with_access(
+    h: &Harness,
+    mode: AgentRunMode,
+    prompt: &str,
+    access_scope: AccessScope,
+) -> PendingQuestion {
     accepted_fixture::queue(
         &h.resources,
         &h.caller,
@@ -19,7 +28,7 @@ pub(super) async fn start_run_and_wait_for_question(
             chat_id: 1,
             prompt: prompt.into(),
             mode,
-            access_scope: AccessScope::ReadOnly,
+            access_scope,
             preferred_provider_id: Some("custom".into()),
             preferred_account_id: Some(ACCOUNT.into()),
             preferred_model_id: Some(MODEL.into()),
@@ -50,14 +59,15 @@ pub(super) async fn start_run_and_wait_for_question(
 pub(super) async fn pending_question(h: &Harness) -> Option<PendingQuestion> {
     let run = crate::runs::service::latest_active(h.database(), 1)
         .await
-        .ok()??;
+        .expect("load the active run while waiting for a question")?;
     run.pending_questions.into_iter().next()
 }
 
 #[tokio::test]
 async fn ask_user_waits_without_spending_budget_and_delivers_custom_answer_in_plan_mode() {
+    use crate::storage::db::queries::{runs::submissions::fixture::execution_facts, tasks};
+
     let h = Harness::start(false, 1, false).await;
-    accepted_fixture::consent(&h.resources, &h.caller, 10, 8, 5).await;
     let baseline = crate::device_notifications::page(
         h.database(),
         h.caller.principal(),
@@ -84,6 +94,7 @@ async fn ask_user_waits_without_spending_budget_and_delivers_custom_answer_in_pl
         .await
         .unwrap();
         assert_eq!(page.events.len(), 1);
+        assert_eq!(page.open_requests, [format!("question:{}", q.id)]);
         assert_eq!(
             page.events[0].kind,
             kanto_contracts::device_preferences::NotificationKind::Question
@@ -94,8 +105,27 @@ async fn ask_user_waits_without_spending_budget_and_delivers_custom_answer_in_pl
         .await
         .unwrap();
     assert_eq!(snapshot.pending_questions, vec![q.clone()]);
-    // Spend longer than the accepted deadline waiting, without altering its limits.
-    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    let deadline = execution_facts(h.database(), ROOT).await.deadline;
+    // Give the pending wait more elapsed time than the whole budget, without
+    // slowing startup or editing the accepted deadline.
+    let created_at = q.created_at - 3600;
+    sqlx::query("update pending_questions set created_at=$2 where id=$1 and status='pending'")
+        .bind(&q.id)
+        .bind(created_at)
+        .execute(h.database().sqlite_pool().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        tasks::model_budget_current(h.database(), ROOT, deadline + 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !crate::tasks::deadline::chat_expired(h.database(), ROOT, deadline + 1)
+            .await
+            .unwrap()
+    );
     assert_eq!(h.script.requests.lock().unwrap().len(), 1);
     assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Running));
     let answer = AnswerQuestion {
@@ -106,11 +136,52 @@ async fn ask_user_waits_without_spending_budget_and_delivers_custom_answer_in_pl
         .await
         .unwrap();
     assert_eq!(answered.status, QuestionStatus::Answered);
-    assert!(
-        crate::runs::questions::answer(&h.resources, &h.caller, answer)
-            .await
-            .is_err()
+    assert_eq!(execution_facts(h.database(), ROOT).await.deadline, deadline);
+    assert_eq!(
+        tasks::accepted_deadline(h.database(), ROOT).await.unwrap(),
+        Some(deadline + answered.answered_at.unwrap() - created_at)
     );
+    let repeated = crate::runs::questions::answer(&h.resources, &h.caller, answer.clone())
+        .await
+        .unwrap();
+    assert_eq!(repeated, answered);
+    let conflict = crate::runs::questions::answer(
+        &h.resources,
+        &h.caller,
+        AnswerQuestion {
+            answers: vec![vec!["Red".into()]],
+            ..answer
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(conflict.is::<crate::runs::questions::AnswerConflict>());
+    for _ in 0..2 {
+        let feed = crate::attention::feed(
+            h.database(),
+            h.caller.principal(),
+            Default::default(),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(!feed
+            .rows
+            .iter()
+            .any(|row| row.event_id == format!("question:{}", q.id)));
+        let page = crate::device_notifications::page(
+            h.database(),
+            h.caller.principal(),
+            "fixture-runtime",
+            kanto_contracts::device_notifications::NotificationPageRequest {
+                after: Some(baseline),
+                limit: 32,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(page.open_requests.is_empty());
+    }
     original_fixture::terminal(h.database(), ROOT).await;
     assert_eq!(
         h.status(ROOT).await,
@@ -133,10 +204,112 @@ async fn ask_user_waits_without_spending_budget_and_delivers_custom_answer_in_pl
 }
 
 #[tokio::test]
+async fn saved_secret_answers_are_redacted_before_the_row_and_event_are_written() {
+    use crate::credentials::named::NamedSecrets;
+    use kanto_contracts::secrets::{
+        SaveSecretRequest, SecretConsumer, SecretConsumerKind, SecretDefinition, SecretInput,
+    };
+
+    const VALUE: &str = "fixture-secret-in-answer";
+    let h = Harness::start(false, 1, false).await;
+    NamedSecrets::new(h.database().clone(), h.resources.credentials.clone())
+        .save(
+            h.caller.principal(),
+            SaveSecretRequest {
+                id: "fixture-secret".into(),
+                expected_revision: None,
+                definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
+                    name: "ANSWER_SECRET".into(),
+                    expires_at: None,
+                    consumers: vec![SecretConsumer {
+                        kind: SecretConsumerKind::ToolEnvironment,
+                        id: "command_run".into(),
+                        slot: "ANSWER_SECRET".into(),
+                    }],
+                },
+                replacement: Some(SecretInput::new(VALUE.into())),
+            },
+            crate::storage::unix_timestamp().unwrap() as i64,
+        )
+        .await
+        .unwrap();
+    let question = start_question_with_access(
+        &h,
+        AgentRunMode::Build,
+        "ASK-USER-SECRET-TEST",
+        AccessScope::AutoReview,
+    )
+    .await;
+    let ack = crate::runs::questions::answer(
+        &h.resources,
+        &h.caller,
+        AnswerQuestion {
+            question_id: question.id,
+            answers: vec![vec![VALUE.into()]],
+        },
+    )
+    .await
+    .unwrap();
+    let expected = Some(vec![vec!["[secret ANSWER_SECRET]".to_owned()]]);
+    assert_eq!(ack.answers, expected);
+    let stored =
+        crate::storage::db::queries::runs::questions::for_call(h.database(), ROOT, "question-call")
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(stored.answers, expected);
+    let events = crate::runs::events::events_after(h.database(), ROOT, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        kanto_contracts::runs::AgentEvent::QuestionUpdated { question }
+            if question.status == QuestionStatus::Answered && question.answers == expected
+    )));
+    original_fixture::terminal(h.database(), ROOT).await;
+    assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Completed));
+    h.close().await;
+}
+
+#[tokio::test]
 async fn asking_and_answering_a_question_touch_the_person_who_is_asked() {
+    use crate::storage::db::queries::runs::questions;
+
     let h = Harness::start(false, 1, false).await;
     let person = h.caller.principal().user_id().to_owned();
-    let q = start_question(&h, AgentRunMode::Build).await;
+    accepted_fixture::queue(
+        &h.resources,
+        &h.caller,
+        Harness::root_intent(None, AccessScope::ReadOnly),
+        ROOT,
+    )
+    .await;
+    assert!(lifecycle::mark_running(h.database(), ROOT).await.unwrap());
+    drop(h.database().signals().take_touched());
+
+    // There is no execution to resume or settle; both signals must come from
+    // the exact committed question write.
+    let q = PendingQuestion {
+        id: "attention-question".into(),
+        chat_id: 1,
+        run_id: ROOT.into(),
+        tool_call_id: "question-call".into(),
+        handoff: None,
+        questions: serde_json::from_value(json!([{
+            "question": "Allow?",
+            "options": [{"label": "Allow"}, {"label": "Refuse"}]
+        }]))
+        .unwrap(),
+        created_at: crate::storage::unix_timestamp().unwrap() as i64,
+        answers: None,
+        answered_at: None,
+        status: QuestionStatus::Pending,
+    };
+    let mut tx = h.database().write_transaction().await.unwrap();
+    questions::insert_in(&mut tx, &q).await.unwrap();
+    tx.commit().await.unwrap();
     assert!(h.database().signals().take_touched().contains(&person));
     crate::runs::questions::answer(
         &h.resources,
@@ -150,6 +323,95 @@ async fn asking_and_answering_a_question_touch_the_person_who_is_asked() {
     .unwrap();
     assert!(h.database().signals().take_touched().contains(&person));
     h.close().await;
+}
+
+#[tokio::test]
+async fn a_saved_secret_is_removed_before_settling_a_question() {
+    use crate::storage::db::queries::runs::questions;
+    use kanto_contracts::secrets::{
+        SaveSecretRequest, SecretConsumer, SecretDefinition, SecretInput,
+    };
+
+    let fixture = crate::runs::admission::original_authority::tests::fixture().await;
+    let db = &fixture.resources.store.database;
+    let accepted = fixture.queue("question-run").await;
+    assert!(crate::runs::lifecycle::mark_running(db, &accepted.run_id)
+        .await
+        .unwrap());
+
+    let secret = "5931";
+    let secrets = crate::credentials::named::NamedSecrets::new(
+        db.clone(),
+        fixture.resources.credentials.clone(),
+    );
+    secrets
+        .save(
+            fixture.caller.principal(),
+            SaveSecretRequest {
+                id: "question-token".into(),
+                expected_revision: None,
+                definition: SecretDefinition {
+                    owner: kanto_contracts::secrets::SecretOwner::You,
+                    metadata: None,
+                    name: "QUESTION_TOKEN".into(),
+                    consumers: vec![SecretConsumer::shell()],
+                    expires_at: None,
+                },
+                replacement: Some(SecretInput::new(secret.into())),
+            },
+            crate::storage::unix_timestamp().unwrap() as i64,
+        )
+        .await
+        .unwrap();
+
+    let question = PendingQuestion {
+        id: "secret-question".into(),
+        chat_id: accepted.chat_id,
+        run_id: accepted.run_id,
+        tool_call_id: "question-call".into(),
+        handoff: None,
+        questions: serde_json::from_value(json!([{
+            "question": "Which color?",
+            "options": [{"label": "Red"}, {"label": "Blue"}]
+        }]))
+        .unwrap(),
+        created_at: crate::storage::unix_timestamp().unwrap() as i64,
+        answers: None,
+        answered_at: None,
+        status: QuestionStatus::Pending,
+    };
+    let mut tx = db.write_transaction().await.unwrap();
+    questions::insert_in(&mut tx, &question).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let answered = crate::runs::questions::answer(
+        &fixture.resources,
+        &fixture.caller,
+        AnswerQuestion {
+            question_id: question.id,
+            answers: vec![vec![secret.into()]],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        answered.answers,
+        Some(vec![vec!["[secret QUESTION_TOKEN]".into()]])
+    );
+    let stored = questions::for_call(db, &question.run_id, &question.tool_call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.answers, answered.answers);
+    let events = crate::runs::events::events_after(db, &question.run_id, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().any(|(_, event)| matches!(
+        event,
+        kanto_contracts::runs::AgentEvent::QuestionUpdated { question }
+            if question.status == QuestionStatus::Answered && question.answers == answered.answers
+    )));
+    fixture.close().await;
 }
 
 #[tokio::test]
@@ -207,13 +469,24 @@ async fn dismissing_questions_resumes_the_run_without_an_answer() {
         &h.caller,
         DismissQuestion {
             run_id: ROOT.into(),
-            question_id: question.id,
+            question_id: question.id.clone(),
         },
     )
     .await
     .unwrap();
     assert_eq!(dismissed.status, QuestionStatus::Dismissed);
     assert_eq!(dismissed.answers, None);
+    let conflict = crate::runs::questions::answer(
+        &h.resources,
+        &h.caller,
+        AnswerQuestion {
+            question_id: question.id,
+            answers: vec![vec!["A".into()]],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(conflict.is::<crate::runs::questions::AnswerConflict>());
     original_fixture::terminal(h.database(), ROOT).await;
     assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Completed));
     let requests = h.script.requests.lock().unwrap().clone();
@@ -315,6 +588,7 @@ async fn ask_user_restart_cancels_question_without_replaying_model() {
         chat_id: request.chat_id(),
         run_id: ROOT.into(),
         tool_call_id: "question-call".into(),
+        handoff: None,
         questions: input.questions,
         created_at: crate::storage::unix_timestamp().unwrap() as i64,
         answers: None,
@@ -365,6 +639,8 @@ async fn bot_ask_restart_closes_the_wait_without_replaying_model() {
             name: "Fixture bot".into(),
             agent_id: "lead".into(),
             ask_first: vec![BotScope::Commands],
+            tag: None,
+            browser: false,
             ..Default::default()
         },
     )
@@ -405,6 +681,7 @@ async fn bot_ask_restart_closes_the_wait_without_replaying_model() {
         scope: BotScope::Commands,
         action: "run a command".into(),
         command: Some("git status".into()),
+        command_truncated: Some(false),
         created_at: crate::storage::unix_timestamp().unwrap() as i64,
         answer: None,
     };
@@ -451,4 +728,61 @@ async fn bot_ask_restart_closes_the_wait_without_replaying_model() {
         )));
     assert!(h.script.requests.lock().unwrap().is_empty());
     h.close().await;
+}
+
+#[tokio::test]
+async fn handoffs_are_persisted_in_attention_until_answered() {
+    use kanto_contracts::{attention::AttentionKind, runs::questions::HandoffTarget};
+    for (prompt, target) in [
+        ("HANDOFF-BROWSER", HandoffTarget::Browser),
+        ("HANDOFF-DESKTOP", HandoffTarget::Desktop),
+    ] {
+        let h = Harness::start(false, 1, false).await;
+        accepted_fixture::consent(&h.resources, &h.caller, 10, 8, 30).await;
+        let question = start_run_and_wait_for_question(&h, AgentRunMode::Plan, prompt).await;
+        let feed = crate::attention::feed(
+            h.database(),
+            h.caller.principal(),
+            Default::default(),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(feed.rows.iter().any(|row| matches!(&row.kind, AttentionKind::Question { question: pending } if pending.id == question.id && pending.handoff == Some(target))));
+        crate::runs::questions::answer(
+            &h.resources,
+            &h.caller,
+            AnswerQuestion {
+                question_id: question.id.clone(),
+                answers: vec![vec!["Done".into()]],
+            },
+        )
+        .await
+        .unwrap();
+        let feed = crate::attention::feed(
+            h.database(),
+            h.caller.principal(),
+            Default::default(),
+            i64::MAX,
+        )
+        .await
+        .unwrap();
+        assert!(!feed
+            .rows
+            .iter()
+            .any(|row| row.event_id == format!("question:{}", question.id)));
+        original_fixture::terminal(h.database(), ROOT).await;
+        assert_eq!(h.status(ROOT).await, Some(RunLifecycleState::Completed));
+        let requests = h.script.requests.lock().unwrap().clone();
+        let delivered: Vec<_> = requests
+            .iter()
+            .flat_map(|input| input["messages"].as_array().unwrap())
+            .filter(|message| {
+                message["role"] == "tool" && message["tool_call_id"] == "handoff-call"
+            })
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0]["content"], r#""Done?" = ["Done"]"#);
+        h.close().await;
+    }
 }

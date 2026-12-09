@@ -2,7 +2,7 @@
 
 This module owns only the fixture side of a native full-app run: one loopback
 OpenAI-compatible peer serving the shared long reasoning contract, plus helpers
-for exact transport-chunk ranges and clipboard text.
+for exact transport-chunk ranges.
 
 Not a production adapter: every completion is the deterministic
 ``tests.thinking_fixture`` text. The daemon still registers the account,
@@ -46,8 +46,9 @@ class LoopbackReasoningProvider:
     """Owned protocol peer kept alive across the whole desktop lifetime."""
 
     def __init__(self, hold=False, response=None, name='Owned native app reasoning fixture',
-                 model_id=MODEL_ID):
+                 model_id=MODEL_ID, efforts=('low', 'high')):
         self.model_id = model_id
+        self.efforts = list(efforts)
         self.hold = hold
         self.fault = None
         self.response = response
@@ -86,7 +87,7 @@ class LoopbackReasoningProvider:
                     # missing metadata correctly makes real routing refuse it.
                     'tool_call': True,
                     'reasoning': True,
-                    'reasoning_options': [{'type': 'effort', 'values': ['low', 'high']}],
+                    'reasoning_options': [{'type': 'effort', 'values': fixture.efforts}],
                 }]}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -129,7 +130,8 @@ class LoopbackReasoningProvider:
                         self.wfile.write(chunk)
                         self.wfile.flush()
                         if index == 0 and hold:
-                            fixture._release.wait(120)
+                            # True holds two minutes; a number holds that many seconds.
+                            fixture._release.wait(120 if hold is True else hold)
                         if index % 16 == 0:
                             time.sleep(0.002)
                 except (BrokenPipeError, ConnectionResetError):
@@ -158,22 +160,6 @@ class LoopbackReasoningProvider:
         }
 
 
-def read_clipboard(env, timeout=5):
-    # The native fixture owns an Xvfb display. A host command named xclip may
-    # actually be a Wayland compatibility wrapper, so use the existing X11
-    # reader directly rather than consulting the host's clipboard session.
-    from tests.x11_clipboard import read_utf8_clipboard
-    return read_utf8_clipboard(timeout, env.get('DISPLAY'))
-
-
-def record_clipboard(out, label, expected, observed):
-    row = {'label': label, 'expected_chars': len(expected), 'observed_chars': len(observed),
-           'passed': observed == expected}
-    with (out / 'clipboard-checks.jsonl').open('a') as checks:
-        checks.write(json.dumps(row) + '\n')
-    return row['passed']
-
-
 def read_message(data_root, role):
     import sqlite3
     with sqlite3.connect(f'file:{data_root}/kanto.sqlite3?mode=ro', uri=True) as db:
@@ -196,3 +182,17 @@ def read_chat_id(data_root):
     with sqlite3.connect(f'file:{data_root}/kanto.sqlite3?mode=ro', uri=True) as db:
         rows = db.execute('select id from chats order by id desc limit 1').fetchone()
     return rows[0] if rows else None
+def read_clipboard(env, timeout=5):
+    # The native fixture owns an Xvfb display. A host command named xclip may
+    # actually be a Wayland compatibility wrapper, so use the existing X11
+    # reader directly rather than consulting the host's clipboard session.
+    from tests.x11_clipboard import read_utf8_clipboard
+    return read_utf8_clipboard(timeout, env.get('DISPLAY'))
+
+
+def record_clipboard(out, label, expected, observed):
+    row = {'label': label, 'expected_chars': len(expected), 'observed_chars': len(observed),
+           'passed': observed == expected}
+    with (out / 'clipboard-checks.jsonl').open('a') as checks:
+        checks.write(json.dumps(row) + '\n')
+    return row['passed']

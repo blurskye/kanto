@@ -2,6 +2,9 @@
 use serde::{Deserialize, Serialize};
 pub mod media;
 pub const ATTACHMENT_CHUNK_BYTES: usize = 256 * 1024;
+pub const ATTACHMENT_PAGE_ROWS: usize = 256;
+/// Native image input is read whole for the model, unlike file storage.
+pub const MODEL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// Wire budget for a derived 256px PNG, not an uploaded-file limit.
 pub const ATTACHMENT_PREVIEW_BYTES: usize = 512 * 1024;
 /// Expanded projection's base64 budget, below the Iroh response envelope.
@@ -25,15 +28,32 @@ impl StoredAttachment {
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
         )
     }
+    pub fn exceeds_model_image_limit(&self) -> bool {
+        self.is_image() && self.size > MODEL_IMAGE_BYTES
+    }
     pub fn is_video(&self) -> bool {
         self.content_type.starts_with("video/")
     }
+    /// Whether this media type supports UTF-8 text paging.
     pub fn is_text(&self) -> bool {
-        self.content_type.starts_with("text/")
+        self.requires_utf8_on_send()
+            || self
+                .content_type
+                .split_once('/')
+                .is_some_and(|(_, subtype)| subtype.ends_with("+xml"))
+    }
+
+    /// Whether sending this attachment requires its bytes to be UTF-8.
+    pub fn requires_utf8_on_send(&self) -> bool {
+        let content_type = self.content_type.as_str();
+        content_type.starts_with("text/")
             || matches!(
-                self.content_type.as_str(),
+                content_type,
                 "application/json" | "application/xml" | "application/javascript"
             )
+            || content_type
+                .split_once('/')
+                .is_some_and(|(_, subtype)| subtype.ends_with("+json"))
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,78 +1,12 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import '../action_feedback.dart';
 import '../color_tokens.dart';
+import '../grabber_sheet.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
-
-/// Brief action feedback above the current screen or modal sheet.
-class ComposerActionToast {
-  static final _byRoute = Expando<ComposerActionToast>();
-
-  static ComposerActionToast forRoute(BuildContext context) {
-    final route = ModalRoute.of(context) ?? Overlay.of(context);
-    return _byRoute[route] ??= ComposerActionToast();
-  }
-
-  OverlayEntry? _entry;
-  Timer? _timer;
-
-  void show(BuildContext context, String message, {double bottomOffset = 0}) {
-    clear();
-    final colors = KantoColors.of(context);
-    final style = Theme.of(context).textTheme.bodySmall;
-    _entry = OverlayEntry(
-      builder: (context) => Positioned(
-        bottom:
-            18 +
-            bottomOffset +
-            MediaQuery.viewInsetsOf(context).bottom +
-            MediaQuery.paddingOf(context).bottom,
-        left: 16,
-        right: 16,
-        child: IgnorePointer(
-          child: Align(
-            child: Semantics(
-              liveRegion: true,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: colors.raised,
-                  border: Border.all(color: colors.border),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 17,
-                    vertical: 11,
-                  ),
-                  child: Text(
-                    message,
-                    style: style?.copyWith(
-                      color: colors.textPrimary,
-                      fontSize: 11,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-    Overlay.of(context).insert(_entry!);
-    _timer = Timer(const Duration(seconds: 4), clear);
-  }
-
-  void clear() {
-    _timer?.cancel();
-    _entry?.remove();
-    _entry?.dispose();
-    _entry = null;
-  }
-}
 
 /// One row of a choice list.
 class ChoiceItem<T> {
@@ -80,6 +14,7 @@ class ChoiceItem<T> {
     required this.value,
     required this.label,
     this.detail,
+    this.modelDetail,
     this.provider,
     this.logoSvg,
   });
@@ -87,6 +22,7 @@ class ChoiceItem<T> {
   final T value;
   final String label;
   final String? detail;
+  final String? modelDetail;
   final String? provider;
   final String? logoSvg;
 }
@@ -103,26 +39,32 @@ class ChoicePage<T> extends StatefulWidget {
     required this.selected,
     required this.onPick,
     this.searchable = false,
-    this.semiboldLabels = false,
     this.accessOptions = false,
+    this.emptyText = 'No results found.',
     required this.onBack,
+    this.backLink = true,
   });
 
   final String title;
 
-  /// The one-line toast shown when saving a pick fails.
+  /// The one-line banner shown when saving a pick fails.
   final String failureText;
   final List<ChoiceItem<T>> items;
   final T? selected;
   final bool searchable;
 
-  /// Draws the row labels semibold, as the web's effort list does.
-  final bool semiboldLabels;
   final bool accessOptions;
+
+  /// The line shown when nothing is left to pick.
+  final String emptyText;
   final Future<void> Function(T value) onPick;
 
   /// Returns to the sheet's main page.
   final VoidCallback onBack;
+
+  /// The '‹ Back' link of a page inside the composer's sheet. A sheet of its
+  /// own has a grabber and its title instead.
+  final bool backLink;
 
   @override
   State<ChoicePage<T>> createState() => _ChoicePageState<T>();
@@ -133,17 +75,9 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
   bool _busy = false;
   String? _provider;
   int? _keyboardIndex;
-  final _toast = ComposerActionToast();
-
-  @override
-  void dispose() {
-    _toast.clear();
-    super.dispose();
-  }
 
   Future<void> _pick(T value) async {
     if (_busy) return;
-    _toast.clear();
     setState(() => _busy = true);
     try {
       await widget.onPick(value);
@@ -151,11 +85,23 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
       if (!mounted) return;
       setState(() => _busy = false);
       if (ModalRoute.of(context)?.isCurrent != false) {
-        _toast.show(context, StaleAction.messageFor(error) ?? widget.failureText);
+        showPhoneBanner(
+          context,
+          StaleAction.messageFor(error) ?? widget.failureText,
+        );
       }
       return;
     }
-    if (mounted && ModalRoute.of(context)?.isCurrent != false) widget.onBack();
+    if (!mounted) return;
+    if (ModalRoute.of(context)?.isCurrent != false) {
+      widget.onBack();
+    } else {
+      setState(() => _busy = false);
+    }
+  }
+
+  void _back() {
+    if (!_busy) widget.onBack();
   }
 
   Widget _providerLogo(String provider, KantoColors colors) {
@@ -186,7 +132,8 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
           (item) =>
               (_provider == null || item.provider == _provider) &&
               (query.isEmpty ||
-                  '${item.label} ${item.detail ?? ''} ${item.provider ?? ''}'
+                  '${item.label} ${item.modelDetail ?? item.detail ?? ''} '
+                          '${item.provider ?? ''}'
                       .toLowerCase()
                       .contains(query)),
         )
@@ -200,21 +147,27 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
     final list = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            key: const ValueKey('choice-back'),
-            onPressed: widget.onBack,
-            style: TextButton.styleFrom(
-              foregroundColor: colors.textMuted,
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-            ),
-            child: const Text(
-              '‹ Back',
-              style: TextStyle(fontSize: 13.6, fontWeight: FontWeight.w400),
+        if (!widget.backLink)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: PhoneSheetTitle(widget.title),
+          )
+        else
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              key: const ValueKey('choice-back'),
+              onPressed: _busy ? null : _back,
+              style: TextButton.styleFrom(
+                foregroundColor: colors.textMuted,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+              ),
+              child: const Text(
+                '‹ Back',
+                style: TextStyle(fontSize: 13.6, fontWeight: FontWeight.w400),
+              ),
             ),
           ),
-        ),
         if (widget.searchable)
           Padding(
             padding: modelOptions
@@ -223,7 +176,6 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
             child: TextField(
               autofocus: true,
               onChanged: (value) {
-                _toast.clear();
                 setState(() {
                   _query = value;
                   _keyboardIndex = null;
@@ -287,7 +239,7 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
             padding: const EdgeInsets.only(top: 28),
             child: Center(
               child: Text(
-                'No results found.',
+                query.isEmpty ? widget.emptyText : 'No results found.',
                 style: TextStyle(color: colors.textMuted, fontSize: 13.6),
               ),
             ),
@@ -295,11 +247,12 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
         for (var index = 0; index < items.length; index++)
           _ChoiceRow(
             label: items[index].label,
-            detail: items[index].detail,
+            detail: modelOptions
+                ? items[index].modelDetail
+                : items[index].detail,
             keyboardCursor: index == _keyboardIndex,
             current: items[index].value == widget.selected,
             enabled: !_busy,
-            semibold: widget.semiboldLabels,
             accessOptions: widget.accessOptions,
             modelOptions: modelOptions,
             onTap: () => _pick(items[index].value),
@@ -310,7 +263,7 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
       bindings: {
         const SingleActivator(LogicalKeyboardKey.arrowDown): () => move(1),
         const SingleActivator(LogicalKeyboardKey.arrowUp): () => move(-1),
-        const SingleActivator(LogicalKeyboardKey.escape): widget.onBack,
+        const SingleActivator(LogicalKeyboardKey.escape): _back,
       },
       child: providers.isEmpty
           ? list
@@ -342,7 +295,6 @@ class _ChoicePageState<T> extends State<ChoicePage<T>> {
                                   minimumSize: const Size(40, 44),
                                 ),
                                 onPressed: () {
-                                  _toast.clear();
                                   setState(() {
                                     _provider = provider;
                                     _keyboardIndex = null;
@@ -372,7 +324,6 @@ class _ChoiceRow extends StatelessWidget {
     required this.current,
     required this.keyboardCursor,
     required this.enabled,
-    required this.semibold,
     required this.accessOptions,
     required this.modelOptions,
     required this.onTap,
@@ -383,7 +334,6 @@ class _ChoiceRow extends StatelessWidget {
   final bool current;
   final bool keyboardCursor;
   final bool enabled;
-  final bool semibold;
   final bool accessOptions;
   final bool modelOptions;
   final VoidCallback onTap;
@@ -431,22 +381,37 @@ class _ChoiceRow extends StatelessWidget {
             RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
           ),
         ),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                label,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: colors.textPrimary,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
+        child: Semantics(
+          label: detail == null ? label : '$label, $detail',
+          selected: current,
+          excludeSemantics: true,
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: colors.textPrimary,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    if (detail != null)
+                      Text(
+                        detail!,
+                        style: TextStyle(color: colors.textMuted, fontSize: 11),
+                      ),
+                  ],
                 ),
               ),
-            ),
-            if (current)
-              Icon(Icons.check_rounded, size: 15, color: colors.textPrimary),
-          ],
+              if (current)
+                Icon(Icons.check_rounded, size: 15, color: colors.textPrimary),
+            ],
+          ),
         ),
       );
     }

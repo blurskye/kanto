@@ -6,20 +6,21 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 
-import 'phone_settings_dropdown.dart';
-
 import '../bridge.dart';
-import '../composer/choice_page.dart' show ComposerActionToast;
-import '../icons.dart';
-import '../phone_motion.dart';
 import '../color_tokens.dart';
-import 'settings_icon.dart';
+import '../device_shortcuts.dart';
+import '../grabber_sheet.dart';
+import '../mock_icons.dart';
+import '../phone_banner.dart';
+import '../phone_motion.dart';
+import '../rust/api.dart' as api;
 import 'focus_settings_dialog.dart';
 import 'phone_settings_detail.dart';
-import 'settings_form_dialog.dart';
+import 'phone_settings_dropdown.dart';
 import 'settings_widgets.dart';
 
 const _maxBackupBytes = 8 * 1024 * 1024;
+const _chooseMachine = 'Choose a machine for agent or chat backups.';
 
 class BackupImportPage extends StatefulWidget {
   const BackupImportPage({
@@ -37,10 +38,9 @@ class BackupImportPage extends StatefulWidget {
 
 class _BackupImportPageState extends State<BackupImportPage> {
   late String? _machineId = widget.machineId;
-  String _scope = 'agents';
+  late String _scope = _machineId == null ? 'shortcuts' : 'agents';
   String? _bot;
   final _bots = ValueNotifier<List<dynamic>>([]);
-  final _toast = ComposerActionToast();
   Timer? _botRetry;
   int _botRead = 0;
   bool _busy = false;
@@ -65,15 +65,14 @@ class _BackupImportPageState extends State<BackupImportPage> {
   void dispose() {
     _botRetry?.cancel();
     _bots.dispose();
-    _toast.clear();
     super.dispose();
   }
 
   void _selectMachine(String? machine) {
-    _toast.clear();
     _botRead++;
     setState(() {
       _machineId = machine;
+      if (machine == null) _scope = 'shortcuts';
       _bot = null;
       _bots.value = [];
       _busy = false;
@@ -106,7 +105,6 @@ class _BackupImportPageState extends State<BackupImportPage> {
 
   Future<void> _export() async {
     if (_busy) return;
-    _toast.clear();
     final request = _botRead;
     bool current() => mounted && request == _botRead;
     setState(() {
@@ -149,7 +147,7 @@ class _BackupImportPageState extends State<BackupImportPage> {
       }
     } catch (_) {
       if (mounted && request == _botRead) {
-        _toast.show(context, "Couldn't create the export.");
+        showPhoneBanner(context, "Couldn't create the export.");
       }
     } finally {
       if (current()) setState(() => _busy = false);
@@ -157,10 +155,9 @@ class _BackupImportPageState extends State<BackupImportPage> {
   }
 
   Future<void> _import() async {
-    _toast.clear();
     final request = _botRead;
     final bridge = widget.bridge;
-    final machine = _machineId!;
+    final machine = _machineId;
     final imported = await showPhoneSheet<bool>(
       context: context,
       builder: (_) => _ImportSheet(
@@ -175,143 +172,83 @@ class _BackupImportPageState extends State<BackupImportPage> {
     }
   }
 
-  Widget _exportPicker({
-    Key? key,
-    required String title,
-    required Widget icon,
-    String? value,
-    String? placeholder,
-    required List<DropdownMenuItem<String>> items,
-    required ValueChanged<String?> onChanged,
-  }) => Column(
-    children: [
-      PhoneSettingsTile(
-        title: title,
-        referenceStyle: true,
-        padding: const EdgeInsets.symmetric(horizontal: 12),
-        iconWidget: icon,
-      ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
-        child: PhoneSettingsDropdown<String>(
-          key: key,
-          title: title,
-          initialValue: value,
-          hint: placeholder == null ? null : Text(placeholder),
-          decoration: const InputDecoration(
-            constraints: BoxConstraints.tightFor(height: 44),
-            contentPadding: EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          ),
-          items: items,
-          onChanged: _busy
-              ? null
-              : (value) {
-                  _toast.clear();
-                  onChanged(value);
-                },
-        ),
-      ),
-    ],
-  );
-
   @override
   Widget build(BuildContext context) => PhoneSettingsDetail(
     title: 'Import & export',
-    referenceStyle: true,
     surfaceColor: focusSettingsBackground(context),
     machinePicker: PhoneSettingsMachinePicker(
       bridge: widget.bridge,
       value: _machineId,
-      referenceStyle: true,
-      fontSize: 13,
       onChanged: _busy ? null : _selectMachine,
     ),
     children: [
-      if (_machineId == null)
-        const SettingsNote('No machine is chosen.')
-      else ...[
-        PhoneSettingsSection(
-          title: 'Export',
-          referenceStyle: true,
-          bottomSpacing: 22,
-          child: PhoneSettingsCard(
-            children: [
-              _exportPicker(
-                title: 'What to export',
-                icon: const SettingsIcon('Import & export'),
-                value: _scope,
-                items: const [
-                  DropdownMenuItem(
-                    value: 'agents',
-                    child: Text('Agent profiles'),
-                  ),
-                  DropdownMenuItem(value: 'chats', child: Text('Bot chats')),
-                  DropdownMenuItem(
-                    value: 'shortcuts',
-                    child: Text('Keyboard shortcuts'),
-                  ),
-                ],
-                onChanged: (value) => setState(() => _scope = value!),
-              ),
-              if (_scope == 'chats')
-                _exportPicker(
-                  key: ValueKey(_machineId),
-                  title: 'Bot',
-                  icon: const WebIcon.agent(size: 16),
-                  value: _bot,
-                  placeholder: 'Choose a bot',
-                  items: [
-                    for (final bot in _bots.value)
-                      DropdownMenuItem(
-                        value: bot['id'] as String,
-                        child: Text(bot['name'] as String),
-                      ),
-                  ],
-                  onChanged: (value) => setState(() => _bot = value),
+      if (_machineId == null) const SettingsNote(_chooseMachine),
+      PhoneSettingsCard(
+        iconRows: true,
+        children: [
+          PhoneSettingsDropdown<String>(
+            key: ValueKey(('scope', _machineId)),
+            row: true,
+            title: 'Export',
+            icon: 'layers',
+            initialValue: _scope,
+            items: [
+              if (_machineId != null) ...[
+                const DropdownMenuItem(
+                  value: 'agents',
+                  child: Text('Agent profiles'),
                 ),
-              PhoneSettingsTile(
-                title: 'Download export',
-                referenceStyle: true,
-                subtitle: 'Leaves out sign-ins, secrets and drafts',
-                trailing: FilledButton(
-                  onPressed: _busy || (_scope == 'chats' && _bot == null)
-                      ? null
-                      : _export,
-                  child: Text(_busy ? 'Exporting…' : 'Export'),
-                ),
+                const DropdownMenuItem(value: 'chats', child: Text('Bot chats')),
+              ],
+              const DropdownMenuItem(
+                value: 'shortcuts',
+                child: Text('Keyboard shortcuts'),
               ),
             ],
+            onChanged: _busy
+                ? null
+                : (value) {
+                    setState(() => _scope = value!);
+                  },
           ),
-        ),
-        PhoneSettingsSection(
-          title: 'Import',
-          referenceStyle: true,
-          bottomSpacing: 0,
-          child: PhoneSettingsCard(
-            children: [
-              PhoneSettingsTile(
-                title: 'Import an export',
-                referenceStyle: true,
-                subtitle: 'Agent profiles, bot chats or keyboard shortcuts',
-                iconWidget: const WebIcon.fileCode(size: 16),
-                trailing: OutlinedButton(
-                  onPressed: _busy ? null : _import,
-                  child: const Text('Import'),
-                ),
-              ),
-            ],
+          if (_scope == 'chats')
+            PhoneSettingsDropdown<String>(
+              key: ValueKey(('bot', _machineId)),
+              row: true,
+              title: 'Bot',
+              icon: 'bot',
+              initialValue: _bot,
+              hint: const Text('Choose a bot'),
+              items: [
+                for (final bot in _bots.value)
+                  DropdownMenuItem(
+                    value: bot['id'] as String,
+                    child: Text(bot['name'] as String),
+                  ),
+              ],
+              onChanged: _busy
+                  ? null
+                  : (value) {
+                      setState(() => _bot = value);
+                    },
+            ),
+          PhoneAddRow(
+            label: _busy ? 'Exporting…' : 'Export file',
+            icon: 'download',
+            onTap: _busy || (_scope == 'chats' && _bot == null)
+                ? null
+                : _export,
           ),
-        ),
-        if (_status != null) SettingsNote(_status!),
-        Text(
-          "This isn't a full restore. Providers, other settings and attachments aren't included.",
-          style: TextStyle(
-            fontSize: 12,
-            height: 1.4,
-            color: KantoColors.of(context).textMuted,
+          PhoneSettingsTile(
+            title: 'Import',
+            subtitle: 'From a Kanto export file',
+            iconWidget: const MockIcon('file', size: 14.4),
+            chevron: true,
+            onTap: _busy ? null : _import,
           ),
-        ),
-      ],
+        ],
+      ),
+      if (_status case final status?) SettingsNote(status),
     ],
   );
 }
@@ -325,7 +262,7 @@ class _ImportSheet extends StatefulWidget {
   });
 
   final KantoBridge bridge;
-  final String machineId;
+  final String? machineId;
   final ValueListenable<List<dynamic>> bots;
   final bool Function() isCurrent;
 
@@ -349,6 +286,8 @@ class _ImportSheetState extends State<_ImportSheet> {
   Map<String, dynamic>? _shortcutBaseline;
   bool get _shortcuts =>
       _backup != null && !_backup!.containsKey('format_version');
+  bool get _needsMachine =>
+      _backup != null && !_shortcuts && widget.machineId == null;
   String? _bot;
   String? _error;
   bool _busy = false;
@@ -356,6 +295,7 @@ class _ImportSheetState extends State<_ImportSheet> {
   bool _sent = false;
 
   bool get _chats =>
+      !_shortcuts &&
       _backup?['data'] is Map &&
       (_backup!['data'] as Map).containsKey('transcripts');
 
@@ -409,15 +349,13 @@ class _ImportSheetState extends State<_ImportSheet> {
         final page =
             jsonDecode(await widget.bridge.shortcutSettings())
                 as Map<String, dynamic>;
-        final rows = (page['rows'] as List<dynamic>)
-            .cast<Map<String, dynamic>>();
-        for (final entry in _backup!.entries) {
-          if (!rows.any(
-                (row) => row['id'] == entry.key && row['editable'] == true,
-              ) ||
-              entry.value is! List) {
-            throw const FormatException();
-          }
+        final Map<String, dynamic> projected;
+        try {
+          final preview = await widget.bridge.previewShortcutSettings(jsonEncode(_backup));
+          projected = jsonDecode(preview)['overrides'] as Map<String, dynamic>;
+        } catch (_) {
+          if (mounted) setState(() => _error = 'Invalid keyboard shortcuts.');
+          return;
         }
         if (mounted) {
           setState(() {
@@ -426,17 +364,24 @@ class _ImportSheetState extends State<_ImportSheet> {
             );
             _preview = {
               'can_apply': true,
-              'items': _backup!.length,
+              'items': projected.length,
               'messages': 0,
             };
           });
         }
         return;
       }
+      final machine = widget.machineId;
+      if (machine == null) {
+        if (mounted) {
+          setState(() => _error = _chooseMachine);
+        }
+        return;
+      }
       final preview =
           jsonDecode(
                 await widget.bridge.previewBackupImport(
-                  widget.machineId,
+                  machine,
                   jsonEncode({
                     'backup': _backup,
                     'destination_bot_id': _chats ? _bot : null,
@@ -457,7 +402,24 @@ class _ImportSheetState extends State<_ImportSheet> {
     }
   }
 
-  Future<void> _apply() async {
+  Future<void> _apply() => _submitImport(observeOnly: false);
+
+  Future<void> _checkImport() async {
+    if (_busy || !_unknown || !widget.isCurrent()) return;
+    setState(() => _busy = true);
+    try {
+      await _submitImport(observeOnly: true);
+      if (!mounted) return;
+      setState(() => _busy = false);
+      if (widget.isCurrent() && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(true);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _submitImport({required bool observeOnly}) async {
     final preview = _preview!;
     _sent = false;
     if (!widget.isCurrent()) throw const FormatException();
@@ -472,7 +434,10 @@ class _ImportSheetState extends State<_ImportSheet> {
         throw const FormatException();
       }
       _sent = true;
-      await widget.bridge.saveShortcutSettings(jsonEncode(_backup));
+      final shortcuts = DeviceShortcuts.of(widget.bridge);
+      if (!await shortcuts.save(jsonEncode(_backup))) {
+        unawaited(shortcuts.load().catchError((Object _) {}));
+      }
       return;
     }
     final collisions = _collisions.toList()
@@ -481,134 +446,187 @@ class _ImportSheetState extends State<_ImportSheet> {
       for (final collision in collisions)
         {'key': collision['key'], 'choice': _decisions[collision['key']['position']]},
     ];
+    final machine = widget.machineId;
+    if (machine == null) throw const FormatException();
     _sent = true;
-    final result =
-        jsonDecode(
-              await widget.bridge.applyBackupImport(
-                widget.machineId,
-                jsonEncode({
-                  'preview_id': preview['id'],
-                  'expected_revision': preview['revision'],
-                  'decisions': decisions,
-                  'observe_only': _unknown,
-                }),
-              ),
-            )
-            as Map<String, dynamic>;
-    final echoed = result['decisions'] as List<dynamic>;
-    if (echoed.length != decisions.length ||
-        !List.generate(decisions.length, (i) {
-          final expected = decisions[i];
-          final actual = echoed[i] as Map<String, dynamic>;
-          final key = expected['key'] as Map<String, dynamic>;
-          return actual['choice'] == expected['choice'] &&
-              key.entries.every((entry) => actual['key'][entry.key] == entry.value);
-        }).every((matches) => matches) ||
-        result['expected_revision'] != preview['revision'] ||
-        result['preview_id'] != preview['id'] ||
-        result['outcome'] != 'applied' ||
-        result['verified'] != true) {
+    final outcome = await widget.bridge.applyBackupImport(
+      machine,
+      jsonEncode({
+        'preview_id': preview['id'],
+        'expected_revision': preview['revision'],
+        'decisions': decisions,
+        'observe_only': observeOnly,
+      }),
+    );
+    if (outcome == api.BackupImportOutcome.refused) {
+      _sent = observeOnly;
       throw const FormatException();
     }
   }
 
   void _importFailed() {
     if (!widget.isCurrent()) return;
+    final sent = _sent;
     setState(() {
-      if (_sent) {
+      if (sent) {
         _unknown = true;
       } else {
         _preview = null;
-        _error = _reviewFailure;
+        _decisions.clear();
       }
     });
+    if (!sent) showPhoneBanner(context, "Couldn't import. Preview again.");
+  }
+
+  Future<void> _importNow() async {
+    if (_busy || !_ready || _unknown) return;
+    setState(() => _busy = true);
+    try {
+      await _apply();
+      if (!mounted) return;
+      setState(() => _busy = false);
+      Navigator.of(context).pop(true);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _importFailed();
+    }
+  }
+
+  /// The one footer action: Preview, then Import, then Check status after an
+  /// import that wasn't confirmed.
+  Widget _action() {
+    if (_unknown) {
+      return PhoneSheetAction(
+        label: _busy ? 'Checking…' : 'Check status',
+        onPressed: _busy || _shortcuts || !widget.isCurrent()
+            ? null
+            : _checkImport,
+      );
+    }
+    if (_preview != null) {
+      return PhoneSheetAction(
+        label: _busy ? 'Importing…' : 'Import',
+        onPressed: _busy || !_ready ? null : _importNow,
+      );
+    }
+    return PhoneSheetAction(
+      label: _busy ? 'Working…' : 'Preview',
+      onPressed:
+          _busy ||
+              _backup == null ||
+              _needsMachine ||
+              (_chats && _bot == null)
+          ? null
+          : _review,
+    );
   }
 
   @override
-  Widget build(BuildContext context) => SettingsFormDialog(
-    title: _filename == null ? 'Import file' : 'Import $_filename',
-    controllers: const [],
-    saveLabel: _unknown && !_shortcuts ? 'See what was imported' : 'Import',
-    onSave: !_busy && _ready && (!_unknown || !_shortcuts) ? _apply : null,
-    onFailure: _importFailed,
-    fields: [
-      OutlinedButton(
-        onPressed: _busy || _unknown ? null : _choose,
-        child: Text(_filename ?? 'Choose file'),
-      ),
-      if (_chats)
-        ValueListenableBuilder<List<dynamic>>(
-          valueListenable: widget.bots,
-          builder: (context, bots, _) => PhoneSettingsDropdown<String>(
-            initialValue: _bot,
-            decoration: const InputDecoration(
-              labelText: 'Add chats to',
-              hintText: 'Choose a bot',
-            ),
-            items: [
-              for (final bot in widget.isCurrent() ? bots : <dynamic>[])
-                DropdownMenuItem(
-                  value: bot['id'] as String,
-                  child: Text(bot['name'] as String),
+  Widget build(BuildContext context) {
+    final colors = KantoColors.of(context);
+    final preview = _preview;
+    return PopScope(
+      canPop: !_busy,
+      child: GrabberSheetBody(
+        footer: _action(),
+        children: [
+          const PhoneSheetTitle('Import'),
+          PhoneField(
+            label: 'File',
+            child: Row(
+              children: [
+                PhoneRowButton(
+                  label: 'Choose file',
+                  onPressed: _busy || _unknown ? null : _choose,
                 ),
-            ],
-            onChanged: _busy || _unknown || !widget.isCurrent()
-                ? null
-                : (value) => setState(() {
-                    _bot = value;
-                    _preview = null;
-                    _error = null;
-                  }),
-          ),
-        ),
-      if (_preview == null)
-        FilledButton(
-          onPressed:
-              _busy || _unknown || _backup == null || (_chats && _bot == null)
-              ? null
-              : _review,
-          child: Text(_busy ? 'Working…' : 'Preview'),
-        ),
-      if (_preview != null) ...[
-        PhoneSettingsCard(
-          children: [
-            PhoneSettingsTile(
-              title:
-                  '${_preview!['items']} items · ${_preview!['messages']} messages',
-              icon: Icons.check,
-            ),
-            for (final item in _collisions)
-              PhoneSettingsDropdown<String>(
-                key: ValueKey('import-${_preview!['id']}-${item['key']['position']}'),
-                initialValue: _decisions[item['key']['position']],
-                decoration: InputDecoration(labelText: item['name'] as String),
-                hint: const Text('Choose'),
-                items: [
-                  const DropdownMenuItem(value: 'skip', child: Text('Skip')),
-                  DropdownMenuItem(
-                    value: 'keep_both',
-                    child: Text('Keep both · ${item['copy_name']}', overflow: TextOverflow.ellipsis),
+                const SizedBox(width: 10.8),
+                Expanded(
+                  child: Text(
+                    _filename ?? 'No file chosen',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: colors.textMuted, fontSize: 12),
                   ),
+                ),
+              ],
+            ),
+          ),
+          if (_needsMachine)
+            const SettingsNote(_chooseMachine)
+          else if (_chats) ...[
+            const SizedBox(height: 14.4),
+            ValueListenableBuilder<List<dynamic>>(
+              valueListenable: widget.bots,
+              builder: (context, bots, _) => PhoneSettingsDropdown<String>(
+                initialValue: _bot,
+                title: 'Add chats to',
+                hint: const Text('Choose a bot'),
+                items: [
+                  for (final bot in widget.isCurrent() ? bots : <dynamic>[])
+                    DropdownMenuItem(
+                      value: bot['id'] as String,
+                      child: Text(bot['name'] as String),
+                    ),
                 ],
-                onChanged: _busy || _unknown
+                onChanged: _busy || _unknown || !widget.isCurrent()
                     ? null
-                    : (choice) {
-                        if (choice != null) {
-                          setState(() => _decisions[item['key']['position'] as int] = choice);
-                        }
-                      },
+                    : (value) => setState(() {
+                        _bot = value;
+                        _preview = null;
+                        _error = null;
+                      }),
               ),
+            ),
           ],
-        ),
-      ],
-      if (_unknown)
-        const SettingsNote("Couldn't confirm the import.", isError: true),
-      if (_error != null) SettingsNote(_error!, isError: true),
-      if (_preview?['can_apply'] != true || _unknown)
-        OutlinedButton(
-          onPressed: _busy ? null : () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-    ],
-  );
+          if (preview != null) ...[
+            const SizedBox(height: 14.4),
+            PhoneSettingsCard(
+              children: [
+                PhoneSettingsTile(
+                  title: _shortcuts
+                      ? '${preview['items']} custom shortcuts'
+                      : '${preview['items']} items, '
+                            '${preview['messages']} messages',
+                  subtitle: _shortcuts ? 'Replaces your shortcuts' : null,
+                ),
+                for (final item in _collisions)
+                  PhoneSettingsDropdown<String>(
+                    key: ValueKey(
+                      'import-${preview['id']}-${item['key']['position']}',
+                    ),
+                    row: true,
+                    title: item['name'] as String,
+                    initialValue: _decisions[item['key']['position']],
+                    hint: const Text('Choose'),
+                    items: [
+                      const DropdownMenuItem(value: 'skip', child: Text('Skip')),
+                      DropdownMenuItem(
+                        value: 'keep_both',
+                        child: Text('Keep both as ${item['copy_name']}'),
+                      ),
+                    ],
+                    onChanged: _busy || _unknown
+                        ? null
+                        : (choice) {
+                            if (choice != null) {
+                              setState(
+                                () => _decisions[item['key']['position']
+                                        as int] =
+                                    choice,
+                              );
+                            }
+                          },
+                  ),
+              ],
+            ),
+          ],
+          if (preview?['blocked_reason'] case final String reason)
+            SettingsNote(reason),
+          if (_unknown) const SettingsNote("Couldn't confirm the import."),
+          if (_error case final error?) SettingsNote(error),
+        ],
+      ),
+    );
+  }
 }

@@ -14,44 +14,19 @@ use kanto_contracts::providers::accounts::ProviderAccountView;
 use serde::{Deserialize, Serialize};
 
 /// Per-machine bootstrap cache scope. Cached payloads are local view state
-/// only; the fresh bootstrap always replaces them. Used by the paired native
-/// and Android shells (the browser loads through its own session connection).
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ),
-    all(target_os = "android", feature = "remote-client")
-))]
+/// only; the fresh bootstrap always replaces them.
+#[cfg(test)]
 pub(crate) fn cache_scope(runtime_id: &str) -> String {
     format!("bootstrap::{runtime_id}")
 }
 
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ),
-    all(target_os = "android", feature = "remote-client")
-))]
-pub(crate) fn cached_bootstrap(raw: &str) -> Option<AppBootstrap> {
+#[cfg(test)]
+pub(crate) fn cached_bootstrap(raw: &str) -> Option<DisplayCache> {
     serde_json::from_str(raw).ok()
 }
 
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    ),
-    all(target_os = "android", feature = "remote-client")
-))]
-pub(crate) fn encode_bootstrap(bootstrap: &AppBootstrap) -> Option<String> {
+#[cfg(test)]
+pub(crate) fn encode_bootstrap(bootstrap: &DisplayCache) -> Option<String> {
     serde_json::to_string(bootstrap).ok()
 }
 
@@ -167,12 +142,11 @@ pub(crate) async fn load_connected_bootstrap(
     use kanto_client::configuration::ConfigurationConnection;
     use kanto_client::{identity::IdentityConnection as _, projects::ProjectConnection as _};
     let status = connection.auth_status().await?;
-    let (configuration, directories, selected_project, projects, extensions) = futures_util::try_join!(
+    let (configuration, directories, selected_project, projects) = futures_util::try_join!(
         connection.load_configuration(),
         connection.projects(),
         connection.selected_project(),
         connection.list_projects(),
-        connection.list_installed_extensions(),
     )?;
     let mut bootstrap = AppBootstrap {
         principal_id: status.principal_id,
@@ -182,7 +156,6 @@ pub(crate) async fn load_connected_bootstrap(
         selected_project,
         chats: Vec::new(),
         projects,
-        extensions,
         configuration: Some(configuration),
         ..Default::default()
     };
@@ -218,26 +191,43 @@ pub(crate) async fn load_connected_bootstrap(
     Ok(bootstrap)
 }
 
+#[cfg(test)]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DisplayCache {
+    principal_id: Option<String>,
+    username: Option<String>,
+    machine_name: String,
+    directories: Vec<kanto_contracts::projects::ProjectDirectory>,
+    projects: Vec<StoredProject>,
+}
+
+#[cfg(test)]
+impl From<AppBootstrap> for DisplayCache {
+    fn from(bootstrap: AppBootstrap) -> Self {
+        Self {
+            principal_id: bootstrap.principal_id,
+            username: bootstrap.username,
+            machine_name: bootstrap
+                .configuration
+                .and_then(|c| c.machine_name)
+                .unwrap_or_default(),
+            directories: bootstrap.directories,
+            projects: bootstrap.projects,
+        }
+    }
+}
+
 /// Saved metadata is display-only, under this already verified original owner.
 /// Do not restore cached policy, model/account selections, memory, text or grants.
-#[cfg(any(
-    test,
-    all(target_os = "android", feature = "remote-client"),
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
+#[cfg(test)]
 pub(crate) fn display_cache(
     initial: &AppState,
-    bootstrap: AppBootstrap,
+    cached: DisplayCache,
     principal: &str,
 ) -> Option<AppState> {
-    if bootstrap.principal_id.as_deref() != Some(principal) {
+    if cached.principal_id.as_deref() != Some(principal) {
         return None;
     }
-    let cached = bootstrap.into_app_state();
     let mut state = initial.clone();
     if state.configuration.is_none()
         && state.machine_name.is_empty()
@@ -247,31 +237,37 @@ pub(crate) fn display_cache(
     {
         state.machine_name = cached.machine_name;
     }
-    state.auth.username = cached.auth.username;
-    state.projects.registered = cached.projects.registered;
-    state.projects.items = cached.projects.items;
+    state.auth.username = cached.username;
+    state.projects.registered = cached.directories;
+    state.projects.items = cached
+        .projects
+        .into_iter()
+        .filter_map(sidebar_project_from_store)
+        .collect();
     Some(state)
 }
 
-/// Merge a startup refresh without replacing the window's interaction owners.
-/// The initial snapshot is an edit guard, not an instruction to restore a draft.
-/// Returns true only when this reply initializes the untouched New-chat runtime.
-#[cfg(any(
-    test,
-    all(target_os = "android", feature = "remote-client"),
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
-pub(crate) fn refresh(state: &mut AppState, initial: &AppState, bootstrap: AppBootstrap) -> bool {
+#[cfg(test)]
+pub(crate) struct Refresh {
+    fresh: AppState,
+    configuration: bool,
+    project: bool,
+    runtime: bool,
+    pub(crate) initialized_runtime: bool,
+    pub(crate) selection_changed: bool,
+    pub(crate) authority_changed: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_refresh(
+    state: &AppState,
+    initial: &AppState,
+    bootstrap: AppBootstrap,
+) -> Option<Refresh> {
     if state.auth.principal_id.is_some() && state.auth.principal_id != bootstrap.principal_id {
-        state.ui.project_load_error =
-            Some("This machine's identity changed. Reopen it; your draft was kept.".into());
-        return false;
+        return None;
     }
-    let fresh = bootstrap.into_app_state();
+    let mut fresh = bootstrap.into_app_state();
     let refresh_configuration = state.configuration_edit == initial.configuration_edit
         && !state.configuration_pending
         && !state.configuration_edit.composing
@@ -286,7 +282,7 @@ pub(crate) fn refresh(state: &mut AppState, initial: &AppState, bootstrap: AppBo
     let runtime_untouched = state.runtime.selection_epoch == initial.runtime.selection_epoch
         && state.auth.selection_epoch == initial.auth.selection_epoch
         && state.default_runtime_edit == initial.default_runtime_edit;
-    // The verified native root mounts before metadata, so a typed draft can be
+    // The verified root mounts before metadata, so a typed draft can be
     // in the composer before the first saved model. Text/uploads are not a model choice.
     // An absent New-chat selection is the existing initialization marker; once
     // populated, later refreshes retain the ordinary draft/selection guards.
@@ -314,65 +310,107 @@ pub(crate) fn refresh(state: &mut AppState, initial: &AppState, bootstrap: AppBo
         && state.chat.pending_run_chat_id.is_none()
         && state.chat.run_activity.is_none()
         && !crate::features::chat_sessions::pending_send::has_pending(state);
-    state.auth.username = fresh.auth.username;
-    // A fresh paired refresh may keep only this mount's already verified
-    // opaque proof. A DTO/cache can never create one; cookie replacement clears
-    // it. The composition owner verifies the exact endpoint before this merge.
-    let paired = state.auth.paired_owner.clone().filter(|owner| {
-        let identity: crate::features::session::OwnerIdentity = owner.clone().into();
-        fresh.auth.binding.is_none()
-            && identity.is_valid()
-            && fresh.auth.principal_id.as_deref() == Some(identity.principal_id.as_str())
-    });
-    state.auth.principal_id = fresh.auth.principal_id;
-    state.auth.binding = fresh.auth.binding;
-    state.auth.paired_owner = paired;
-    state.auth.accounts = fresh.auth.accounts;
-    // Signing in again replaces the account; don't keep using the old one.
-    if let Some(id) = state.auth.active_account_id.clone() {
-        if !state
-            .auth
-            .accounts
-            .iter()
-            .any(|a| a.id == id && a.status == ProviderAccountStatus::Ready)
-        {
-            let provider = state.effective_provider();
-            state.auth.select_provider(&provider, true);
-        }
-    }
-    state.account_catalogs = fresh.account_catalogs;
-    state.persisted_selection = fresh.persisted_selection;
-    if refresh_configuration {
-        state.machine_name = fresh.machine_name;
-        state.configuration = fresh.configuration;
-        state.agents = fresh.agents;
-        state.preferences = fresh.preferences;
-    }
-    state.extensions = fresh.extensions;
-    state.projects.registered = fresh.projects.registered;
-    state.projects.items = fresh.projects.items;
     let refresh_project = state.chat.draft_activity == initial.chat.draft_activity
         && state.chat.selected_chat == initial.chat.selected_chat
         && state.projects.selected_id == initial.projects.selected_id
         && state.projects.pending.is_none()
         && state.chat.attachments.is_empty()
         && state.chat.attachment_uploads == 0;
-    if refresh_project {
-        state.projects.selected_id = fresh.projects.selected_id;
-        state.chat.pinned_project_id = crate::features::projects::selected_record(state);
+    // A fresh paired refresh may keep only this mount's already verified
+    // opaque proof. A DTO/cache can never create one; cookie replacement clears
+    // it. The composition owner verifies the exact endpoint before this merge.
+    fresh.auth.paired_owner = state.auth.paired_owner.clone().filter(|owner| {
+        let identity: crate::features::session::OwnerIdentity = owner.clone().into();
+        fresh.auth.binding.is_none()
+            && identity.is_valid()
+            && fresh.auth.principal_id.as_deref() == Some(identity.principal_id.as_str())
+    });
+    let refresh_runtime =
+        runtime_untouched && refresh_configuration && (refresh_project || initialize_runtime);
+    let mut account_epoch = state.auth.selection_epoch.clone();
+    let new_account = fresh.auth.active_account_id.take();
+    fresh.auth.active_account_id = state.auth.active_account_id.clone();
+    if fresh.auth.active_account_id.as_ref().is_some_and(|id| {
+        !fresh
+            .auth
+            .accounts
+            .iter()
+            .any(|account| &account.id == id && account.status == ProviderAccountStatus::Ready)
+    }) {
+        let epoch = fresh.auth.selection_epoch.clone();
+        fresh.auth.select_provider(&state.runtime.provider, true);
+        account_epoch = std::mem::replace(&mut fresh.auth.selection_epoch, epoch);
     }
-    if runtime_untouched && refresh_configuration && (refresh_project || initialize_runtime) {
-        state.runtime = fresh.runtime;
+    if refresh_runtime {
+        fresh.auth.active_account_id = new_account;
+    }
+    if !initialize_runtime {
+        fresh.auth.selection_epoch = account_epoch;
+    }
+
+    let authority_changed = fresh.auth.owner_identity() != state.auth.owner_identity()
+        || fresh.auth.principal_id != state.auth.principal_id;
+    let selection_changed = (refresh_runtime && {
+        let mut comparable = fresh.runtime.clone();
+        comparable.selection_epoch = state.runtime.selection_epoch.clone();
+        comparable.picker = state.runtime.picker;
+        comparable != state.runtime
+    }) || fresh.auth.active_account_id != state.auth.active_account_id;
+
+    Some(Refresh {
+        fresh,
+        configuration: refresh_configuration,
+        project: refresh_project,
+        runtime: refresh_runtime,
+        initialized_runtime: initialize_runtime,
+        selection_changed,
+        authority_changed,
+    })
+}
+
+#[cfg(test)]
+impl Refresh {
+    pub(crate) fn apply(self, state: &mut AppState, retired: bool) {
+        let fresh = self.fresh;
+        state.auth.username = fresh.auth.username;
+        state.auth.principal_id = fresh.auth.principal_id;
+        state.auth.binding = fresh.auth.binding;
+        state.auth.paired_owner = fresh.auth.paired_owner;
+        state.auth.accounts = fresh.auth.accounts;
         state.auth.active_account_id = fresh.auth.active_account_id;
-        state.empty_runtime = fresh.empty_runtime;
-        if initialize_runtime {
-            // Fence callbacks captured with the placeholder account/model while
-            // retaining the exact verified owner, root and file/draft custody.
+        // Retirement already invalidated the live epoch; never restore the old one.
+        if !retired {
             state.auth.selection_epoch = fresh.auth.selection_epoch;
         }
-        return initialize_runtime;
+        state.account_catalogs = fresh.account_catalogs;
+        state.persisted_selection = fresh.persisted_selection;
+        if self.configuration {
+            state.machine_name = fresh.machine_name;
+            state.configuration = fresh.configuration;
+            state.agents = fresh.agents;
+            state.preferences = fresh.preferences;
+        }
+        state.projects.registered = fresh.projects.registered;
+        state.projects.items = fresh.projects.items;
+        if self.project {
+            state.projects.selected_id = fresh.projects.selected_id;
+            state.chat.pinned_project_id = crate::features::projects::selected_record(state);
+        }
+        if self.runtime && self.selection_changed {
+            let picker = state.runtime.picker;
+            state.runtime = fresh.runtime;
+            state.runtime.picker = picker;
+        }
+        if self.runtime && (self.selection_changed || self.initialized_runtime) {
+            state.empty_runtime = fresh.empty_runtime;
+        }
     }
-    false
+}
+
+#[cfg(test)]
+pub(crate) fn changed_principal(state: &mut AppState) {
+    state.ui.project_load_error =
+        Some("This machine's identity changed. Reopen it; your draft was kept.".into());
 }
 
 impl AppBootstrap {
@@ -397,14 +435,13 @@ impl AppBootstrap {
         state.projects.items = self
             .projects
             .into_iter()
-            .map(sidebar_project_from_store)
+            .filter_map(sidebar_project_from_store)
             .collect();
         state.agents.items = self
             .configuration
             .as_ref()
             .map(|c| c.agents.iter().cloned().map(agent_from_store).collect())
             .unwrap_or_default();
-        state.extensions.installed = self.extensions;
         state.auth.accounts = self
             .accounts
             .into_iter()
@@ -454,7 +491,6 @@ pub(crate) struct AppBootstrap {
     pub(crate) accounts: Vec<ProviderAccountView>,
     pub(crate) chats: Vec<StoredChatSummary>,
     pub(crate) projects: Vec<StoredProject>,
-    pub(crate) extensions: Vec<kanto_contracts::extensions::InstalledExtensionSummary>,
     pub(crate) catalogs:
         Vec<crate::features::provider_catalog::selection::PersistedSelectionResponses>,
     pub(crate) selection:
@@ -491,6 +527,7 @@ pub(crate) fn saved_model_bootstrap_fixture() -> AppBootstrap {
         plan: None,
     };
     let model = CatalogModelView {
+        family: None,
         id: "kqa-echo-model".into(),
         label: "KQA echo fixture".into(),
         protocol: ModelProtocol::OpenAiCompatible,
@@ -550,6 +587,18 @@ pub(crate) fn saved_model_bootstrap_fixture() -> AppBootstrap {
 #[cfg(test)]
 mod cache_tests {
     use super::{cache_scope, cached_bootstrap, encode_bootstrap, AppBootstrap};
+    use crate::models::AppState;
+
+    fn refresh(state: &mut AppState, initial: &AppState, bootstrap: AppBootstrap) -> bool {
+        if let Some(refresh) = super::prepare_refresh(state, initial, bootstrap) {
+            let initialized = refresh.initialized_runtime;
+            refresh.apply(state, false);
+            initialized
+        } else {
+            super::changed_principal(state);
+            false
+        }
+    }
 
     #[tokio::test]
     async fn quiet_startup_read_recovers_with_cached_projects_and_drafts_intact() {
@@ -557,6 +606,7 @@ mod cache_tests {
         bootstrap
             .projects
             .push(kanto_contracts::conversations::sessions::StoredProject {
+                made_by: None,
                 id: 1,
                 title: "Saved project".into(),
                 location: None,
@@ -582,7 +632,7 @@ mod cache_tests {
         )
         .await
         .unwrap();
-        super::refresh(&mut state, &initial, fresh);
+        refresh(&mut state, &initial, fresh);
         assert_eq!(attempts.get(), 2);
         assert!(state.projects.items == projects);
         assert_eq!(state.chat.input, "keep my draft");
@@ -605,7 +655,7 @@ mod cache_tests {
         let chat = state.chat.clone();
         let runtime = state.runtime.clone();
         let ui = state.ui.clone();
-        super::refresh(&mut state, &initial, AppBootstrap::default());
+        refresh(&mut state, &initial, AppBootstrap::default());
         assert!(state.chat == chat);
         assert!(state.runtime == runtime);
         assert!(state.ui == ui);
@@ -637,7 +687,7 @@ mod cache_tests {
             let chat = state.chat.clone();
             let project_epoch = state.ui.project_selection_view.clone();
             let placeholder_epoch = state.runtime.selection_epoch.clone();
-            super::refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
+            refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
             assert!(state.chat == chat);
             assert_eq!(state.ui.project_selection_view, project_epoch);
             assert_eq!(state.projects.selected_id, initial.projects.selected_id);
@@ -666,7 +716,7 @@ mod cache_tests {
                 .as_mut()
                 .unwrap()
                 .model_id = "different-saved-default".into();
-            super::refresh(&mut state, &initial, later);
+            refresh(&mut state, &initial, later);
             assert!(state.runtime == runtime);
             assert_eq!(state.auth.selection_epoch, account_epoch);
             assert!(state.chat == chat);
@@ -708,7 +758,7 @@ mod cache_tests {
             let runtime = state.runtime.clone();
             let account = state.auth.active_account_id.clone();
             let chat = state.chat.clone();
-            super::refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
+            refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
             assert!(state.runtime == runtime);
             assert_eq!(state.auth.active_account_id, account);
             assert!(state.chat == chat);
@@ -724,7 +774,7 @@ mod cache_tests {
         state.chat.input = "typed before the reply".into();
         state.chat.draft_activity.edited();
         state.auth.active_account_id = Some("signed-out-account".into());
-        super::refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
+        refresh(&mut state, &initial, super::saved_model_bootstrap_fixture());
         assert_eq!(
             state.auth.active_account_id.as_deref(),
             Some("kqa-loopback")
@@ -738,7 +788,7 @@ mod cache_tests {
         initial.auth.principal_id = Some("owner".into());
         let mut state = initial.clone();
         state.chat.input = "keep".into();
-        super::refresh(
+        refresh(
             &mut state,
             &initial,
             AppBootstrap {
@@ -767,7 +817,10 @@ mod cache_tests {
         initial.configuration = Some(saved.clone());
         let mut state = initial.clone();
         state.machine_name = exact.into();
-        state.preferences.custom_instructions = exact.into();
+        state.preferences.prompts.set_personal_text(
+            kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+            exact.into(),
+        );
         let mut newer = saved.clone();
         newer.revision = 5;
         newer.machine_name = Some("Remote name".into());
@@ -776,18 +829,22 @@ mod cache_tests {
             configuration: Some(newer),
             ..Default::default()
         };
-        let cached = super::display_cache(&state, bootstrap.clone(), "owner").unwrap();
+        let cached = super::display_cache(&state, bootstrap.clone().into(), "owner").unwrap();
         assert_eq!(cached.machine_name.as_bytes(), exact.as_bytes());
-        super::refresh(&mut state, &initial, bootstrap);
+        refresh(&mut state, &initial, bootstrap);
         assert_eq!(state.machine_name.as_bytes(), exact.as_bytes());
         assert_eq!(
-            state.preferences.custom_instructions.as_bytes(),
+            state
+                .preferences
+                .prompts
+                .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
+                .as_bytes(),
             exact.as_bytes()
         );
         assert_eq!(state.configuration, initial.configuration);
         let mut current = initial.clone();
         current.configuration.as_mut().unwrap().revision = 6;
-        super::refresh(
+        refresh(
             &mut current,
             &initial,
             AppBootstrap {
@@ -800,20 +857,22 @@ mod cache_tests {
     }
 
     #[test]
-    fn configuration_is_the_only_cached_source_for_editable_settings() {
+    fn cache_omits_configuration_and_runtime_catalogs() {
         let bootstrap = super::saved_model_bootstrap_fixture();
-        let raw = encode_bootstrap(&bootstrap).unwrap();
+        let raw = encode_bootstrap(&bootstrap.into()).unwrap();
         let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        for duplicate in ["agents", "preferences", "default_runtime"] {
-            assert!(json.get(duplicate).is_none());
+        for private in [
+            "configuration",
+            "binding",
+            "accounts",
+            "catalogs",
+            "selection",
+            "selected_project",
+            "chats",
+            "extensions",
+        ] {
+            assert!(json.get(private).is_none());
         }
-        let state = cached_bootstrap(&raw).unwrap().into_app_state();
-        assert_eq!(state.agents.items[0].id, "coding");
-        assert_eq!(state.effective_model(), "kqa-echo-model");
-        assert_eq!(
-            state.preferences,
-            state.configuration.as_ref().unwrap().preferences
-        );
     }
 
     #[test]
@@ -822,7 +881,7 @@ mod cache_tests {
             principal_id: Some("principal-1".to_owned()),
             ..Default::default()
         };
-        let raw = encode_bootstrap(&bootstrap).expect("serialize bootstrap");
+        let raw = encode_bootstrap(&bootstrap.into()).expect("serialize bootstrap");
         let restored = cached_bootstrap(&raw).expect("deserialize bootstrap");
         assert_eq!(restored.principal_id.as_deref(), Some("principal-1"));
         assert!(cached_bootstrap("not-json").is_none());

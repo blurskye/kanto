@@ -37,12 +37,7 @@ pub(crate) fn svg(bytes: &[u8]) -> Result<String, ClientError> {
         ..Default::default()
     };
     if document.descendants().any(|node| node.has_tag_name("text")) {
-        #[cfg(target_os = "android")]
-        {
-            options.fontdb_mut().load_fonts_dir("/system/fonts");
-            options.font_family = "Roboto".into();
-        }
-        #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         options.fontdb_mut().load_system_fonts();
     }
     let tree =
@@ -50,33 +45,33 @@ pub(crate) fn svg(bytes: &[u8]) -> Result<String, ClientError> {
     if tree.root().children().is_empty() {
         return Err(ClientError::InvalidRequest);
     }
-    let edge = kanto_contracts::avatars::EDGE;
-    let mut pixels = tiny_skia::Pixmap::new(edge, edge).ok_or(ClientError::InvalidRequest)?;
-    pixels.fill(tiny_skia::Color::from_rgba8(238, 238, 238, 255));
-    // Contain vector artwork: unlike a photo, cropping can cut off a logo.
     let size = tree.size();
-    let factor = (edge as f32 / size.width()).min(edge as f32 / size.height());
-    let transform = tiny_skia::Transform::from_row(
-        factor,
-        0.0,
-        0.0,
-        factor,
-        (edge as f32 - size.width() * factor) / 2.0,
-        (edge as f32 - size.height() * factor) / 2.0,
-    );
-    resvg::render(&tree, transform, &mut pixels.as_mut());
-    let png = pixels
-        .encode_png()
-        .map_err(|_| ClientError::InvalidRequest)?;
-    let result = format!(
-        "data:image/png;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(png)
-    );
-    if kanto_contracts::avatars::raster(&result) {
-        Ok(result)
-    } else {
-        Err(ClientError::InvalidRequest)
+    // Contain vector artwork at every size; cropping could cut off a logo.
+    for edge in [kanto_contracts::avatars::EDGE, 96, 64, 48, 32] {
+        let mut pixels = tiny_skia::Pixmap::new(edge, edge).ok_or(ClientError::InvalidRequest)?;
+        pixels.fill(tiny_skia::Color::from_rgba8(238, 238, 238, 255));
+        let factor = (edge as f32 / size.width()).min(edge as f32 / size.height());
+        let transform = tiny_skia::Transform::from_row(
+            factor,
+            0.0,
+            0.0,
+            factor,
+            (edge as f32 - size.width() * factor) / 2.0,
+            (edge as f32 - size.height() * factor) / 2.0,
+        );
+        resvg::render(&tree, transform, &mut pixels.as_mut());
+        let png = pixels
+            .encode_png()
+            .map_err(|_| ClientError::InvalidRequest)?;
+        let result = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        );
+        if kanto_contracts::avatars::raster(&result) {
+            return Ok(result);
+        }
     }
+    Err(ClientError::InvalidRequest)
 }
 
 // File-picker MIME/extension filters are not a decoder trust boundary.
@@ -246,93 +241,7 @@ pub(crate) async fn photo(file: FileData) -> Result<String, ClientError> {
         }
         return Err(ClientError::InvalidRequest);
     }
-    #[cfg(all(target_os = "linux", feature = "webview", not(target_arch = "wasm32")))]
-    {
-        let selected = kanto_platform::native_files::SelectedFile::capture(&file.path())
-            .map_err(|_| ClientError::InvalidRequest)?;
-        if selected.size > 512 * 1024 * 1024 {
-            return Err(ClientError::InvalidRequest);
-        }
-        #[derive(Clone)]
-        struct Decoder(std::sync::Arc<async_lock::Semaphore>);
-        let decoder = dioxus::prelude::try_consume_context::<Decoder>().unwrap_or_else(|| {
-            let decoder = Decoder(std::sync::Arc::new(async_lock::Semaphore::new(1)));
-            dioxus::core::Runtime::current().in_scope(dioxus::core::ScopeId::ROOT, || {
-                dioxus::core::provide_root_context(decoder.clone())
-            });
-            decoder
-        });
-        let permit = decoder.0.acquire_arc().await;
-        return blocking::unblock(move || {
-            let _permit = permit;
-            let input = selected
-                .duplicate()
-                .map_err(|_| ClientError::InvalidRequest)?;
-            let mut prefix = [0; 12];
-            use std::os::unix::fs::FileExt;
-            input
-                .read_exact_at(&mut prefix, 0)
-                .map_err(|_| ClientError::InvalidRequest)?;
-            if !raster_header(&prefix) {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                input
-                    .take(MAX_SVG_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| ClientError::InvalidRequest)?;
-                return svg(&bytes);
-            }
-            let stream = gio::ReadInputStream::new_seekable(input);
-            let image = gdk_pixbuf::Pixbuf::from_stream_at_scale(
-                &stream,
-                256,
-                256,
-                true,
-                None::<&gio::Cancellable>,
-            )
-            .map_err(|_| ClientError::InvalidRequest)?;
-            let image = image.apply_embedded_orientation().unwrap_or(image);
-            let edge = image.width().min(image.height());
-            let image = image.new_subpixbuf(
-                (image.width() - edge) / 2,
-                (image.height() - edge) / 2,
-                edge,
-                edge,
-            );
-            let output = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 128, 128)
-                .ok_or(ClientError::InvalidRequest)?;
-            output.fill(0xeeeeeeff);
-            image.composite(
-                &output,
-                0,
-                0,
-                128,
-                128,
-                0.0,
-                0.0,
-                128.0 / edge as f64,
-                128.0 / edge as f64,
-                gdk_pixbuf::InterpType::Bilinear,
-                255,
-            );
-            for quality in ["75", "50", "30"] {
-                let bytes = output
-                    .save_to_bufferv("jpeg", &[("quality", quality)])
-                    .map_err(|_| ClientError::InvalidRequest)?;
-                use base64::Engine as _;
-                let result = format!(
-                    "data:image/jpeg;base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                );
-                if kanto_contracts::avatars::raster(&result) {
-                    return Ok(result);
-                }
-            }
-            Err(ClientError::InvalidRequest)
-        })
-        .await;
-    }
-    #[cfg(not(any(target_arch = "wasm32", all(target_os = "linux", feature = "webview"))))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = file;
         Err(ClientError::Incompatible)

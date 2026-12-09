@@ -1,6 +1,7 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 struct Fixture {
+    activation_entries: AtomicUsize,
     effects: AtomicUsize,
     observed: AtomicBool,
     lose_ack: AtomicBool,
@@ -10,6 +11,7 @@ struct Fixture {
 impl Fixture {
     fn new(lose_ack: bool) -> Arc<Self> {
         Arc::new(Self {
+            activation_entries: AtomicUsize::new(0),
             effects: AtomicUsize::new(0),
             observed: AtomicBool::new(false),
             lose_ack: AtomicBool::new(lose_ack),
@@ -74,6 +76,7 @@ impl InstallationDriver for Arc<Fixture> {
     fn activate(&self, _: String, current: LiveAuthority) -> InstallationFuture<()> {
         let f = self.clone();
         Box::pin(async move {
+            f.activation_entries.fetch_add(1, Ordering::SeqCst);
             current().await?;
             f.effects.fetch_add(1, Ordering::SeqCst);
             if f.lose_ack.load(Ordering::SeqCst) {
@@ -118,7 +121,10 @@ fn gate(allowed: Arc<AtomicBool>) -> LiveAuthority {
 }
 #[tokio::test]
 async fn late_revocation_lost_ack_and_restart_never_replay_activation() {
-    let db = queries::fixture().await;
+    let root = std::env::temp_dir().join(format!("kanto-update-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let url = format!("sqlite://{}", root.join("updates.sqlite3").display());
+    let db = queries::fixture(&url).await;
     let fixture = Fixture::new(true);
     let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     let principal = Principal::verified("alice".into(), "admin".into());
@@ -142,6 +148,11 @@ async fn late_revocation_lost_ack_and_restart_never_replay_activation() {
         UpdateOutcome::Unknown { .. }
     ));
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    owner.database.sqlite_pool().unwrap().close().await;
+    drop(owner);
+
+    let db = Database::connect(&url).await.unwrap();
+    let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     assert!(matches!(
         owner
             .apply(&principal, request, current.clone())
@@ -176,10 +187,13 @@ async fn late_revocation_lost_ack_and_restart_never_replay_activation() {
         UpdateOutcome::Blocked { .. }
     ));
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 1);
+    owner.database.sqlite_pool().unwrap().close().await;
+    drop(owner);
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[tokio::test]
 async fn preview_is_exact_principal_revision_candidate_and_restart_not_copy_success() {
-    let db = queries::fixture().await;
+    let db = queries::fixture("sqlite::memory:").await;
     let fixture = Fixture::new(false);
     let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     let a = Principal::verified("alice".into(), "admin".into());
@@ -220,7 +234,7 @@ async fn preview_is_exact_principal_revision_candidate_and_restart_not_copy_succ
 }
 #[tokio::test]
 async fn same_candidate_id_cannot_substitute_an_artifact_under_a_saved_preview() {
-    let db = queries::fixture().await;
+    let db = queries::fixture("sqlite::memory:").await;
     let fixture = Fixture::new(false);
     let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     let principal = Principal::verified("alice".into(), "admin".into());
@@ -244,7 +258,7 @@ async fn same_candidate_id_cannot_substitute_an_artifact_under_a_saved_preview()
 }
 #[tokio::test]
 async fn unrelated_running_provenance_never_settles_unknown_as_applied() {
-    let db = queries::fixture().await;
+    let db = queries::fixture("sqlite::memory:").await;
     let fixture = Fixture::new(true);
     let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     let principal = Principal::verified("alice".into(), "admin".into());
@@ -276,16 +290,16 @@ async fn unrelated_running_provenance_never_settles_unknown_as_applied() {
 }
 #[tokio::test]
 async fn last_effect_gate_rejects_revoked_caller_after_acceptance() {
-    let db = queries::fixture().await;
+    let db = queries::fixture("sqlite::memory:").await;
     let fixture = Fixture::new(false);
     let owner = InstallationUpdates::new(db, Arc::new(fixture.clone()));
     let principal = Principal::verified("alice".into(), "admin".into());
-    let calls = Arc::new(AtomicUsize::new(0));
+    let at_gate = fixture.clone();
     let current: LiveAuthority = Arc::new(move || {
-        let calls = calls.clone();
+        let fixture = at_gate.clone();
         Box::pin(async move {
             anyhow::ensure!(
-                calls.fetch_add(1, Ordering::SeqCst) < 2,
+                fixture.activation_entries.load(Ordering::SeqCst) == 0,
                 "caller changed at last gate"
             );
             Ok(())
@@ -305,6 +319,14 @@ async fn last_effect_gate_rejects_revoked_caller_after_acceptance() {
         owner.apply(&principal, request, current).await.unwrap(),
         UpdateOutcome::Unknown { .. }
     ));
+    let mut tx = owner.database.transaction().await.unwrap();
+    let operation = queries::operation(&mut tx, principal.user_id(), "late")
+        .await
+        .unwrap()
+        .expect("the operation was accepted");
+    assert!(operation.dispatched);
+    tx.rollback().await.unwrap();
+    assert_eq!(fixture.activation_entries.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.effects.load(Ordering::SeqCst), 0);
     assert!(matches!(
         owner.status(&principal, "late".into()).await.unwrap(),

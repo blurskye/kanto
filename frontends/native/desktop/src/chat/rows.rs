@@ -3,8 +3,11 @@
 //! Pure data, so folding and mapping are tested without a window.
 
 use kanto_contracts::attachments::StoredAttachment;
-use kanto_contracts::conversations::{sessions::StoredMessage, transcript::TranscriptEntry};
+use kanto_contracts::conversations::transcript::{
+    MessageSender, TranscriptEntry, TranscriptMessage, PROMPT_REMINDER_ROLE,
+};
 use kanto_contracts::device_preferences::{CodemodeCallView, ToolCallView};
+use kanto_contracts::runs::submissions::UnsentMessage;
 use kanto_frontend_shared::{
     conversations::{
         activity,
@@ -21,6 +24,8 @@ pub enum Row {
     User {
         text: String,
         files: Vec<StoredAttachment>,
+        /// The bot that sent it, when a bot speaks where a person would.
+        bot: Option<String>,
     },
     Assistant {
         text: String,
@@ -33,10 +38,27 @@ pub enum Row {
     Tool(ToolCall),
     /// Compaction markers.
     Notice(String),
-    Failed,
+    /// The quiet line where the agent's reminder prompts were sent again, naming them and opening
+    /// to their words.
+    Reminder {
+        text: String,
+        names: Vec<String>,
+    },
+    /// A run that failed, with why when the transcript says (one short line, secrets masked).
+    Failed(Option<String>),
     UsageLimit {
         run_id: Option<String>,
         state: kanto_contracts::runs::UsageLimitResume,
+    },
+    /// The chosen model's account is signed out, so the message above went nowhere. The chat
+    /// keeps it: Sign in again opens the account, Retry sends the kept message.
+    SignedOut {
+        provider_id: String,
+        account_id: String,
+        /// The provider's name, as "<label> is signed out" says it.
+        label: String,
+        /// The kept message Retry sends.
+        message: UnsentMessage,
     },
 }
 
@@ -64,20 +86,12 @@ impl Retry {
             .saturating_duration_since(now)
             .as_millis()
             .div_ceil(1000);
-        format!(
-            "Rate limited · retrying in {seconds}s ({}/{})",
-            self.attempt, self.max
-        )
-    }
-}
-
-pub(super) fn reset_label(reset: i64, now: i64) -> String {
-    let seconds = reset.saturating_sub(now);
-    match seconds {
-        ..=0 => "Reset".to_owned(),
-        1..=59 => format!("Resets in {seconds}s"),
-        60..=3599 => format!("Resets in {}m {}s", seconds / 60, seconds % 60),
-        _ => format!("Resets in {}h {}m", seconds / 3600, seconds / 60 % 60),
+        // The mock's retry line: the wait, without the attempt count.
+        if seconds > 0 {
+            format!("Retrying in {seconds}s\u{2026}")
+        } else {
+            "Retrying\u{2026}".into()
+        }
     }
 }
 
@@ -97,7 +111,7 @@ pub enum Fold {
     /// The first call of a compressed stretch. It carries the stretch's line, and its
     /// own call shows under that line while the stretch is open.
     Group {
-        /// "Read 3 files, ran 1 shell command", without failures, which `failed` counts.
+        /// A summary without failures, which `failed` counts.
         summary: String,
         failed: usize,
         open: bool,
@@ -124,8 +138,8 @@ pub type Scripts = HashMap<usize, Vec<usize>>;
 /// Lay out every row for the chosen views. `open_runs` holds the row index of each
 /// compressed stretch the user opened.
 ///
-/// Codemode: Tools hides an exec that has recorded calls, so those calls read as
-/// ordinary rows; Script hides those calls and draws the exec as its script.
+/// Codemode: Tools hides a successful exec that has recorded calls, so those
+/// calls read as ordinary rows; Script hides them and draws the exec as its script.
 /// Tool calls: only Compressed folds. Every stretch of calls up to the next text is
 /// one line, even a single call. Thinking does not end a stretch; a call that must stay
 /// on screen does. An exec counts as the calls its script made.
@@ -150,22 +164,31 @@ fn fold_tools(
         Row::Tool(tool) => Some(tool),
         _ => None,
     };
-    let execs: HashMap<&str, usize> = (0..rows.len())
-        .filter_map(|index| {
-            let tool = tool(index)?;
-            tool_views::is_exec(tool).then_some((tool.id.as_str(), index))
-        })
-        .collect();
+    let mut execs = Vec::new();
     let mut calls: Scripts = HashMap::new();
-    if !execs.is_empty() {
-        for index in 0..rows.len() {
+    // Live calls put the script first; stored results can put it after its children.
+    // Look both ways within a turn, never in the rest of the chat.
+    let mut start = 0;
+    for end in (0..rows.len())
+        .filter(|&index| turn_boundary(&rows[index]))
+        .chain(std::iter::once(rows.len()))
+    {
+        let turn: HashMap<_, _> = (start..end)
+            .filter_map(|index| {
+                let tool = tool(index)?;
+                tool_views::is_exec(tool).then_some((tool.id.as_str(), index))
+            })
+            .collect();
+        for index in start..end {
             let exec = tool(index)
                 .and_then(tool_views::parent_call_id)
-                .and_then(|parent| execs.get(parent.as_str()).copied());
+                .and_then(|parent| turn.get(parent.as_str()).copied());
             if let Some(exec) = exec {
                 calls.entry(exec).or_default().push(index);
             }
         }
+        execs.extend(turn.into_values());
+        start = end + 1;
     }
     for list in calls.values_mut() {
         list.sort_by_key(|&index| tool(index).map_or(u64::MAX, |t| tool_views::call_index(&t.id)));
@@ -176,14 +199,16 @@ fn fold_tools(
                 folds[index] = Fold::Hidden;
             }
             execs
-                .values()
-                .map(|&exec| (exec, calls.remove(&exec).unwrap_or_default()))
+                .into_iter()
+                .map(|exec| (exec, calls.remove(&exec).unwrap_or_default()))
                 .collect()
         }
         CodemodeCallView::Tools => {
-            // A script that called nothing keeps its own row, so its result stays readable.
+            // Keep the parent unless its children can stand in for a successful script.
             for &exec in calls.keys() {
-                folds[exec] = Fold::Hidden;
+                if tool(exec).is_some_and(|tool| tool.status == ToolStatus::Succeeded) {
+                    folds[exec] = Fold::Hidden;
+                }
             }
             HashMap::new()
         }
@@ -258,6 +283,10 @@ fn fold_tools(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ActivityLine {
     pub label: String,
+    /// A finished bot run's time, past ten seconds.
+    pub time: Option<String>,
+    /// A bot chat's work line (mock botchat/WorkLine.svelte): smaller, its chevron after.
+    pub work: bool,
     pub live: bool,
     pub open: bool,
     pub toggle: bool,
@@ -295,7 +324,11 @@ pub(super) fn script_calls(rows: &[Row], scripts: &Scripts, index: usize) -> Vec
 fn activity_row<'a>(row: &'a Row, children: &'a [ToolCall]) -> activity::Row<'a> {
     match row {
         Row::User { .. } => activity::Row::User,
-        Row::Notice(_) | Row::Failed | Row::UsageLimit { .. } => activity::Row::Notice,
+        Row::Notice(_)
+        | Row::Reminder { .. }
+        | Row::Failed(_)
+        | Row::UsageLimit { .. }
+        | Row::SignedOut { .. } => activity::Row::Notice,
         Row::Assistant { .. } => activity::Row::Answer,
         Row::Thinking { text } => activity::Row::Thinking {
             has_text: !text.trim().is_empty(),
@@ -313,6 +346,7 @@ pub(super) fn transcript_folds(
     live: bool,
     thinking: bool,
     show_live_thought: bool,
+    bot_chat: bool,
 ) -> (Vec<Fold>, Scripts, Vec<ActivityRow>) {
     let (folds, scripts) = fold_tools(rows, tools, codemode, open_runs, true);
     let children: HashMap<_, _> = scripts
@@ -333,13 +367,25 @@ pub(super) fn transcript_folds(
     let mut layout = vec![ActivityRow::default(); rows.len()];
     for fold in activity::activity_folds(&steps, live) {
         let anchor = fold.members.start;
-        let open = (tools == ToolCallView::Full) != flipped_activity.contains(&anchor);
+        // A bot chat folds its work into one quiet line: what it used, and the time past ten
+        // seconds. Quick finished work gets no line; only steps that must stay show.
+        let (label, time, quiet) = if fold.live {
+            (
+                activity::current_step(&steps[fold.members.clone()], thinking),
+                None,
+                false,
+            )
+        } else if bot_chat {
+            let work = activity::work_summary(&steps, &fold);
+            (work.label, work.time, work.quick)
+        } else {
+            (activity::fold_summary(&fold), None, false)
+        };
+        let open = !quiet && (tools == ToolCallView::Full) != flipped_activity.contains(&anchor);
         let mut line = ActivityLine {
-            label: if fold.live {
-                activity::current_step(&steps[fold.members.clone()], thinking)
-            } else {
-                activity::fold_summary(&fold)
-            },
+            label,
+            time,
+            work: bot_chat,
             live: fold.live,
             open,
             toggle: fold.steps > 0,
@@ -375,6 +421,9 @@ pub(super) fn transcript_folds(
         if let Some(last) = last {
             layout[last].ends_steps = true;
         }
+        if quiet {
+            continue;
+        }
         if anchor == rows.len() {
             layout.push(ActivityRow {
                 line: Some(line),
@@ -387,21 +436,16 @@ pub(super) fn transcript_folds(
     (folds, scripts, layout)
 }
 
-fn stopped_note(text: &str) -> Option<Row> {
-    // The run's cancellation notice is not assistant prose or an error.
-    (text.trim() == "Run cancelled.").then(|| Row::Notice("Stopped.".into()))
-}
-
-pub fn row_from_stored(message: &StoredMessage, tool_call_id: Option<String>) -> Row {
-    if matches!(message.role.as_str(), "assistant" | "error") {
-        if let Some(row) = stopped_note(&message.content) {
-            return row;
-        }
-    }
+pub fn row_from_stored(message: &TranscriptMessage, tool_call_id: Option<String>) -> Row {
     match message.role.as_str() {
+        "error" if message.content.trim() == "Run cancelled." => Row::Notice("Stopped.".into()),
         "user" => Row::User {
             text: message.content.clone(),
             files: message.attachments.clone(),
+            bot: match &message.sender {
+                Some(MessageSender::Bot { bot_id }) => Some(bot_id.clone()),
+                _ => None,
+            },
         },
         "thinking" => Row::Thinking {
             text: message.content.clone(),
@@ -413,7 +457,14 @@ pub fn row_from_stored(message: &StoredMessage, tool_call_id: Option<String>) ->
                 .clone()
                 .unwrap_or_else(|| "Context compacted".to_owned()),
         ),
-        "error" => Row::Failed,
+        "error" => Row::Failed(None),
+        PROMPT_REMINDER_ROLE => Row::Reminder {
+            text: message.content.clone(),
+            names: message.reminder_prompt_names.clone(),
+        },
+        kanto_client::conversations::UNSUPPORTED_TRANSCRIPT_ROLE => {
+            Row::Notice(message.content.clone())
+        }
         _ => Row::Assistant {
             text: message.content.clone(),
             id: Some(message.id),
@@ -428,16 +479,105 @@ pub fn rows_from_stored(entries: &[TranscriptEntry]) -> Vec<Row> {
     opening_rows(entries, None).0
 }
 
+/// Beside each row: when its message was written, and the bot whose run wrote a reply.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Stamp {
+    /// UTC Unix seconds.
+    pub at: Option<i64>,
+    pub bot: Option<String>,
+}
+
+impl Stamp {
+    fn of(message: &TranscriptMessage) -> Self {
+        Self {
+            at: message.created_at,
+            bot: message.bot_id.clone(),
+        }
+    }
+}
+
+/// In a chat with one bot a pause this long gets its own time line, even on the same day.
+const TIME_GAP: i64 = 60 * 60;
+
+/// A chat with a bot reads like messaging: a line with the day and time above the first
+/// thing said on a new day, and, with one bot, after an hour's pause too. Keyed by row; a
+/// chat no bot replied in gets none.
+pub(super) fn day_lines(
+    rows: &[Row],
+    stamps: &[Stamp],
+    now: chrono::NaiveDateTime,
+) -> HashMap<usize, String> {
+    let said = |row: &Row| matches!(row, Row::User { .. } | Row::Assistant { .. });
+    let bots: HashSet<&str> = rows
+        .iter()
+        .zip(stamps)
+        .filter(|(row, _)| matches!(row, Row::Assistant { .. }))
+        .filter_map(|(_, stamp)| stamp.bot.as_deref())
+        .collect();
+    let mut lines = HashMap::new();
+    if bots.is_empty() {
+        return lines;
+    }
+    let pauses = bots.len() == 1;
+    let (mut day, mut last) = (None, None::<i64>);
+    for (index, (row, stamp)) in rows.iter().zip(stamps).enumerate() {
+        let Some((at, time)) = stamp
+            .at
+            .filter(|_| said(row))
+            .and_then(|at| local_time(at).map(|time| (at, time)))
+        else {
+            continue;
+        };
+        if day != Some(time.date()) || pauses && last.is_some_and(|last| at - last >= TIME_GAP) {
+            lines.insert(
+                index,
+                format!("{} {}", day_label(time, now), time.format("%-H:%M")),
+            );
+            day = Some(time.date());
+        }
+        last = Some(at);
+    }
+    lines
+}
+
+fn local_time(at: i64) -> Option<chrono::NaiveDateTime> {
+    chrono::DateTime::from_timestamp(at, 0)
+        .map(|time| time.with_timezone(&chrono::Local).naive_local())
+}
+
+/// "Today", "Yesterday", a weekday in the last week, else "Nov 18" (with the year when it
+/// isn't this one).
+fn day_label(at: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::Datelike;
+    match (now.date() - at.date()).num_days() {
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => at.format("%A").to_string(),
+        _ if at.year() == now.year() => at.format("%b %-d").to_string(),
+        _ => at.format("%b %-d, %Y").to_string(),
+    }
+}
+
 /// Map the seen mark to a rendered row, skipping entries that don't draw a message.
 pub(super) fn opening_rows(
     entries: &[TranscriptEntry],
     seen_through: Option<i64>,
-) -> (Vec<Row>, Option<usize>) {
-    let mut failed = false;
+) -> (
+    Vec<Row>,
+    Option<usize>,
+    Vec<(usize, TranscriptEntry)>,
+    Vec<Stamp>,
+) {
+    let mut deferred = Vec::new();
+    let mut seen_ids = HashSet::new();
     let mut rows = Vec::new();
+    let mut stamps = Vec::new();
     let mut first_unseen = None;
     for entry in entries {
         let message = &entry.message;
+        if !seen_ids.insert(message.id) {
+            continue;
+        }
         if let Some(notice) = &entry.usage_limit {
             if first_unseen.is_none() && seen_through.is_some_and(|seen| message.id > seen) {
                 first_unseen = Some(rows.len());
@@ -446,28 +586,44 @@ pub(super) fn opening_rows(
                 run_id: Some(notice.run_id.clone()),
                 state: notice.state.clone(),
             });
-            failed = true;
+            stamps.push(Stamp::of(message));
             continue;
         }
-        match message.role.as_str() {
-            "user" => failed = false,
-            "error" if stopped_note(&message.content).is_some() => {}
-            "error" if failed => continue,
-            "error" => failed = true,
-            _ => {}
-        }
-        if is_empty_speech(message) {
+        let body_incomplete = (message.content.chars().count() as u64) < entry.content_chars;
+        if !body_incomplete && is_empty_speech(message) {
             continue;
         }
         if first_unseen.is_none() && seen_through.is_some_and(|seen| message.id > seen) {
             first_unseen = Some(rows.len());
         }
-        rows.push(row_from_stored(message, entry.tool_call_id.clone()));
+        if entry.presentation_deferred || body_incomplete {
+            deferred.push((rows.len(), entry.clone()));
+        }
+        let mut row = row_from_stored(message, entry.tool_call_id.clone());
+        // A failed run's error carries its reason.
+        if let (Row::Failed(reason), Some(notice)) = (&mut row, &entry.failed_run) {
+            *reason = Some(notice.reason.clone());
+        }
+        rows.push(row);
+        stamps.push(Stamp::of(message));
+        // A message a signed-out send kept: the line under it names the provider.
+        if let Some(kept) = &entry.signed_out {
+            rows.push(Row::SignedOut {
+                provider_id: kept.provider_id.clone(),
+                account_id: kept.account_id.clone(),
+                label: kept.provider_label.clone(),
+                message: UnsentMessage {
+                    chat_id: message.chat_id,
+                    message_id: message.id,
+                },
+            });
+            stamps.push(Stamp::of(message));
+        }
     }
-    (rows, first_unseen)
+    (rows, first_unseen, deferred, stamps)
 }
 
-fn is_empty_speech(message: &StoredMessage) -> bool {
+fn is_empty_speech(message: &TranscriptMessage) -> bool {
     matches!(message.role.as_str(), "assistant" | "thinking") && message.content.trim().is_empty()
 }
 
@@ -476,12 +632,10 @@ pub fn row_from_message(message: &RunMessage) -> Row {
         MessageRole::Thinking => Row::Thinking {
             text: message.content.clone(),
         },
-        MessageRole::Assistant => {
-            stopped_note(&message.content).unwrap_or_else(|| Row::Assistant {
-                text: message.content.clone(),
-                id: None,
-            })
-        }
+        MessageRole::Assistant => Row::Assistant {
+            text: message.content.clone(),
+            id: None,
+        },
         MessageRole::Tool => match &message.tool {
             Some(tool) => Row::Tool(tool.clone()),
             None => Row::Notice(message.content.clone()),
@@ -489,11 +643,32 @@ pub fn row_from_message(message: &RunMessage) -> Row {
     }
 }
 
-/// Where the live run's rows begin: after the last user or assistant message.
-/// Rows before it belong to finished turns, and only the live turn is replayed.
-pub fn live_turn_start(rows: &[Row]) -> usize {
+fn turn_boundary(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::User { .. }
+            | Row::Assistant { .. }
+            | Row::Notice(_)
+            | Row::Reminder { .. }
+            | Row::Failed(_)
+            | Row::UsageLimit { .. }
+            | Row::SignedOut { .. }
+    )
+}
+
+/// Compaction and other display notices do not advance the live replay cursor.
+pub(super) fn live_turn_start(rows: &[Row]) -> usize {
     rows.iter()
-        .rposition(|row| matches!(row, Row::User { .. } | Row::Assistant { .. }))
+        .rposition(|row| {
+            matches!(
+                row,
+                Row::User { .. }
+                    | Row::Assistant { .. }
+                    | Row::Failed(_)
+                    | Row::UsageLimit { .. }
+                    | Row::SignedOut { .. }
+            )
+        })
         .map_or(0, |index| index + 1)
 }
 
@@ -501,6 +676,110 @@ pub fn live_turn_start(rows: &[Row]) -> usize {
 mod tests {
     use super::*;
     use kanto_frontend_shared::conversations::run_projection::ToolStatus;
+
+    fn local_at(
+        month: u32,
+        day: u32,
+        hour: u32,
+        minute: u32,
+        year: i32,
+    ) -> (i64, chrono::NaiveDateTime) {
+        use chrono::TimeZone;
+        let time = chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, 0))
+            .unwrap();
+        (
+            chrono::Local
+                .from_local_datetime(&time)
+                .earliest()
+                .unwrap()
+                .timestamp(),
+            time,
+        )
+    }
+
+    fn said(you: bool, bot: Option<&str>, when: (u32, u32, u32, u32, i32)) -> (Row, Stamp) {
+        let (month, day, hour, minute, year) = when;
+        let row = if you {
+            Row::User {
+                text: "hi".into(),
+                files: Vec::new(),
+                bot: None,
+            }
+        } else {
+            text("hello")
+        };
+        let at = Some(local_at(month, day, hour, minute, year).0);
+        (
+            row,
+            Stamp {
+                at,
+                bot: bot.map(str::to_owned),
+            },
+        )
+    }
+
+    #[test]
+    fn a_bot_chat_dates_each_new_day_and_a_long_pause() {
+        let now = local_at(11, 30, 12, 0, 2026).1;
+        let (rows, stamps): (Vec<_>, Vec<_>) = [
+            said(true, None, (12, 31, 23, 50, 2025)),
+            said(false, Some("scout"), (11, 18, 9, 4, 2026)),
+            said(true, None, (11, 18, 9, 30, 2026)),
+            // An hour after the last thing said, the same day.
+            said(false, Some("scout"), (11, 18, 10, 30, 2026)),
+            (
+                tool("t"),
+                Stamp {
+                    at: Some(local_at(11, 26, 8, 0, 2026).0),
+                    bot: None,
+                },
+            ),
+            said(true, None, (11, 26, 8, 5, 2026)),
+            said(false, Some("scout"), (11, 29, 21, 0, 2026)),
+            said(true, None, (11, 30, 9, 4, 2026)),
+            // A live reply: no time yet, so no line.
+            (text("live"), Stamp::default()),
+        ]
+        .into_iter()
+        .unzip();
+        let lines = day_lines(&rows, &stamps, now);
+        let mut lines: Vec<_> = lines.into_iter().collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                (0, "Dec 31, 2025 23:50".to_owned()),
+                (1, "Nov 18 9:04".to_owned()),
+                (3, "Nov 18 10:30".to_owned()),
+                (5, "Thursday 8:05".to_owned()),
+                (6, "Yesterday 21:00".to_owned()),
+                (7, "Today 9:04".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_dates_only_new_days_and_a_plain_chat_none() {
+        let now = local_at(11, 30, 12, 0, 2026).1;
+        let (rows, stamps): (Vec<_>, Vec<_>) = [
+            said(false, Some("scout"), (11, 30, 8, 0, 2026)),
+            said(false, Some("quill"), (11, 30, 10, 0, 2026)),
+        ]
+        .into_iter()
+        .unzip();
+        assert_eq!(
+            day_lines(&rows, &stamps, now)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [(0, "Today 8:00".to_owned())]
+        );
+        let plain: Vec<_> = stamps
+            .into_iter()
+            .map(|stamp| Stamp { bot: None, ..stamp })
+            .collect();
+        assert!(day_lines(&rows, &plain, now).is_empty());
+    }
 
     fn tool(id: &str) -> Row {
         Row::Tool(ToolCall {
@@ -513,7 +792,6 @@ mod tests {
             )),
             arguments_json: String::new(),
             details: String::new(),
-            success: true,
             status: ToolStatus::Succeeded,
             duration_ms: None,
         })
@@ -532,8 +810,11 @@ mod tests {
         }
     }
 
-    fn stored(role: &str, content: &str) -> StoredMessage {
-        StoredMessage {
+    fn stored(role: &str, content: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -546,7 +827,6 @@ mod tests {
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         }
     }
 
@@ -558,7 +838,11 @@ mod tests {
             (12, "assistant", "Reply"),
         ]
         .map(|(id, role, content)| TranscriptEntry {
-            message: StoredMessage {
+            signed_out: None,
+            message: TranscriptMessage {
+                created_at: None,
+                reminder_prompt_names: Vec::new(),
+                sender: None,
                 id,
                 ..stored(role, content)
             },
@@ -569,7 +853,7 @@ mod tests {
             failed_run: None,
         });
 
-        let (rows, divider) = opening_rows(&entries, Some(3));
+        let (rows, divider, _, _) = opening_rows(&entries, Some(3));
         assert!(matches!(
             &rows[divider.unwrap()],
             Row::Assistant { id: Some(12), .. }
@@ -661,11 +945,14 @@ mod tests {
             nested("x:js:2", "x", "file.read", ToolStatus::Failed),
             nested("x:js:1", "x", "file.read", ToolStatus::Succeeded),
             text("done"),
+            nested("x:js:1", "x", "file.read", ToolStatus::Succeeded),
+            exec("x"),
         ];
         let none = HashSet::new();
         let (folds, scripts) =
             fold_rows(&rows, ToolCallView::Minimal, CodemodeCallView::Tools, &none);
         assert_eq!(folds[..3], [Fold::Hidden, Fold::Plain, Fold::Plain]);
+        assert_eq!(folds[4..], [Fold::Plain, Fold::Hidden]);
         assert!(scripts.is_empty());
         let (folds, scripts) = fold_rows(
             &rows,
@@ -678,6 +965,11 @@ mod tests {
             scripts[&0],
             vec![2, 1],
             "the calls in the order the script made them"
+        );
+        assert_eq!(
+            scripts[&5],
+            vec![4],
+            "stored child belongs to the second turn"
         );
         // Compressed counts the script as the calls it made.
         let (folds, _) = fold_rows(
@@ -703,7 +995,8 @@ mod tests {
             row_from_stored(&stored("user", "q"), None),
             Row::User {
                 text: "q".into(),
-                files: Vec::new()
+                files: Vec::new(),
+                bot: None,
             }
         );
         assert_eq!(
@@ -713,26 +1006,70 @@ mod tests {
                 id: Some(7)
             }
         );
-        assert_eq!(row_from_stored(&stored("error", "boom"), None), Row::Failed);
+        assert_eq!(
+            row_from_stored(&stored("error", "boom"), None),
+            Row::Failed(None)
+        );
+        let mut reminder = stored(PROMPT_REMINDER_ROLE, "Stay in budget.");
+        reminder.reminder_prompt_names = vec!["Budget".into(), "Tone".into()];
+        assert_eq!(
+            row_from_stored(&reminder, None),
+            Row::Reminder {
+                text: "Stay in budget.".into(),
+                names: vec!["Budget".into(), "Tone".into()],
+            }
+        );
     }
 
     #[test]
-    fn a_cancelled_run_is_a_muted_notice_live_and_after_reload() {
-        let expected = Row::Notice("Stopped.".into());
-        let mut projection =
-            kanto_frontend_shared::conversations::run_projection::RunProjection::new(7);
-        projection.apply(&kanto_contracts::runs::AgentEvent::RunCancelled {
-            message: "Run cancelled.".into(),
-        });
-        assert_eq!(row_from_message(&projection.messages[0]), expected);
+    fn only_the_stored_run_notice_is_shown_as_stopped() {
         assert_eq!(
             row_from_stored(&stored("error", "Run cancelled."), None),
-            expected
+            Row::Notice("Stopped.".into())
+        );
+        let prose = stored("assistant", "Run cancelled.");
+        assert_eq!(
+            row_from_stored(&prose, None),
+            Row::Assistant {
+                text: prose.content,
+                id: Some(prose.id),
+            }
         );
         assert_eq!(
-            row_from_stored(&stored("assistant", "Run cancelled."), None),
-            expected
+            row_from_message(&RunMessage {
+                role: MessageRole::Assistant,
+                content: "Run cancelled.".into(),
+                tool: None,
+                persisted: true,
+                streaming: false,
+            }),
+            Row::Assistant {
+                text: "Run cancelled.".into(),
+                id: None,
+            }
         );
+    }
+
+    #[test]
+    fn a_message_a_bot_sent_keeps_the_bot() {
+        let sent = TranscriptMessage {
+            sender: Some(MessageSender::Bot {
+                bot_id: "scout".into(),
+            }),
+            ..stored("user", "Look at the build")
+        };
+        assert!(matches!(
+            row_from_stored(&sent, None),
+            Row::User { bot: Some(bot), .. } if bot == "scout"
+        ));
+        let typed = TranscriptMessage {
+            sender: Some(MessageSender::Person),
+            ..stored("user", "q")
+        };
+        assert!(matches!(
+            row_from_stored(&typed, None),
+            Row::User { bot: None, .. }
+        ));
     }
 
     #[test]
@@ -741,10 +1078,12 @@ mod tests {
             Row::User {
                 text: "q".into(),
                 files: Vec::new(),
+                bot: None,
             },
             thinking("a"),
             text("b"),
             tool("c"),
+            Row::Notice("Context compacted".into()),
             thinking("d"),
         ];
         assert_eq!(live_turn_start(&rows), 3);
@@ -752,8 +1091,11 @@ mod tests {
         assert_eq!(live_turn_start(&[]), 0);
     }
 
-    fn message(id: i64, role: &str, content: &str) -> StoredMessage {
-        StoredMessage {
+    fn message(id: i64, role: &str, content: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -766,7 +1108,6 @@ mod tests {
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         }
     }
 
@@ -777,8 +1118,11 @@ mod tests {
         target: &str,
         presentation: &str,
         content: &str,
-    ) -> StoredMessage {
-        StoredMessage {
+    ) -> TranscriptMessage {
+        TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             tool_name: Some(name.to_owned()),
@@ -790,8 +1134,9 @@ mod tests {
         }
     }
 
-    fn transcript(stored: StoredMessage, tool_call_id: Option<&str>) -> TranscriptEntry {
+    fn transcript(stored: TranscriptMessage, tool_call_id: Option<&str>) -> TranscriptEntry {
         TranscriptEntry {
+            signed_out: None,
             content_chars: stored.content.chars().count() as u64,
             message: stored,
             tool_call_id: tool_call_id.map(str::to_owned),
@@ -799,6 +1144,50 @@ mod tests {
             usage_limit: None,
             failed_run: None,
         }
+    }
+
+    #[test]
+    fn a_failed_run_shows_the_reason_its_transcript_gives() {
+        let mut entry = transcript(stored("error", "boom"), None);
+        entry.failed_run = Some(
+            kanto_contracts::conversations::transcript::FailedRunNotice {
+                run_id: "run".into(),
+                retry_allowed: true,
+                reason: "Provider refused the key.".into(),
+            },
+        );
+        let (rows, ..) = opening_rows(&[entry], None);
+        assert_eq!(
+            rows,
+            vec![Row::Failed(Some("Provider refused the key.".into()))]
+        );
+    }
+
+    #[test]
+    fn a_kept_signed_out_message_shows_with_its_line_under_it() {
+        let mut entry = transcript(message(5, "user", "Compare the plans"), None);
+        entry.signed_out = Some(kanto_contracts::conversations::transcript::SignedOutSend {
+            provider_id: "openai".into(),
+            account_id: "account-1".into(),
+            provider_label: "OpenAI".into(),
+        });
+        let chat_id = entry.message.chat_id;
+        let (rows, _, _, stamps) = opening_rows(&[entry], None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(stamps.len(), 2);
+        assert!(matches!(&rows[0], Row::User { text, .. } if text == "Compare the plans"));
+        assert_eq!(
+            rows[1],
+            Row::SignedOut {
+                provider_id: "openai".into(),
+                account_id: "account-1".into(),
+                label: "OpenAI".into(),
+                message: UnsentMessage {
+                    chat_id,
+                    message_id: 5,
+                },
+            }
+        );
     }
 
     /// A chat whose turns call tools, as its transcript stores it: each turn

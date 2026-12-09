@@ -65,8 +65,10 @@ pub(crate) async fn summary(
         .iter()
         .map(|bucket| UsageBucket {
             starts_at: bucket.starts_at,
-            input_tokens: bucket.statistics.input.value.map(count),
-            output_tokens: bucket.statistics.output.value.map(count),
+            input_tokens: bucket.statistics.input.value.and_then(token_count),
+            output_tokens: bucket.statistics.output.value.and_then(token_count),
+            total_tokens: bucket.statistics.total_tokens.value.and_then(token_count),
+            total_tokens_partial: partial(&bucket.statistics.total_tokens),
             costs: costs(&bucket.statistics.costs),
         })
         .collect();
@@ -78,31 +80,26 @@ pub(crate) async fn summary(
             id: row.id.clone(),
             label: find_provider(&row.id).map_or(row.id.clone(), |p| p.label.to_owned()),
             requests: count(row.statistics.logical_requests),
-            tokens: row.statistics.total_tokens.value.map(count),
+            tokens: row.statistics.total_tokens.value.and_then(token_count),
             costs: costs(&row.statistics.costs),
         })
         .collect();
     let totals = report.summary;
     Ok(UsageSummary {
+        from: report.query.from,
+        until: report.query.until,
+        granularity: report.query.granularity.into(),
         requests: count(totals.logical_requests),
         succeeded: count(totals.succeeded),
         failed: count(totals.failed),
         input_tokens: totals.input.value.map(count),
         output_tokens: totals.output.value.map(count),
+        total_tokens: totals.total_tokens.value.and_then(token_count),
+        total_tokens_partial: partial(&totals.total_tokens),
         buckets,
         providers,
         truncated: report.truncated,
-        costs: totals
-            .costs
-            .iter()
-            .map(|cost| {
-                format!(
-                    "{} {:.2}",
-                    cost.currency,
-                    cost.millionths as f64 / 1_000_000.0
-                )
-            })
-            .collect(),
+        costs: costs(&totals.costs),
     })
 }
 
@@ -548,13 +545,16 @@ impl From<UsageReport> for PhoneUsageReport {
     }
 }
 
-/// Each account's provider, label, plan and whether it is enabled.
+/// Account identity and the reported quota and reset summary.
 pub(crate) async fn accounts(machine_id: String) -> Result<Vec<UsageAccountRow>, String> {
     let connection = machines::connection(&machine_id)?;
     let accounts = connection.usage_accounts().await.map_err(describe)?;
+    let now = now_seconds();
     Ok(accounts
         .into_iter()
         .map(|account| UsageAccountRow {
+            limits: account_limits(&account),
+            resets: crate::resets::saved(&account, now),
             provider_label: find_provider(&account.provider_id)
                 .map_or(account.provider_id.clone(), |provider| {
                     provider.label.to_owned()
@@ -568,21 +568,87 @@ pub(crate) async fn accounts(machine_id: String) -> Result<Vec<UsageAccountRow>,
         .collect())
 }
 
+fn account_limits(
+    account: &kanto_contracts::providers::usage::reporting::AccountUsage,
+) -> Vec<String> {
+    use kanto_contracts::providers::quota::Status;
+    use kanto_frontend_shared::presentation::relative_time::relative_time;
+
+    let now = now_seconds();
+    let mut limits = Vec::new();
+    let mut add_window = |window: &kanto_contracts::providers::quota::Window,
+                          unit: Option<&str>| {
+        let allowance = match (window.remaining, unit, window.used_percent) {
+            (Some(remaining), Some(unit), _) => format!("{remaining:.2} {unit} remaining"),
+            (Some(remaining), _, _) => format!("{remaining:.2} remaining"),
+            (None, _, Some(used)) => format!("{:.1}% used", used),
+            _ => "Allowance not reported".to_owned(),
+        };
+        let reset = window
+            .reset_at
+            .as_ref()
+            .map_or_else(String::new, |at| format!(" · Resets {at}"));
+        limits.push(format!("{}: {allowance}{reset}", window.label));
+    };
+    if let Some(quota) = account
+        .quota
+        .as_ref()
+        .filter(|quota| !quota.windows.is_empty())
+    {
+        for window in &quota.windows {
+            add_window(&window.window, Some(&window.unit));
+        }
+        if quota.fresh_until <= now {
+            limits.push("Allowance data is out of date".into());
+        }
+    } else if let Some(usage) = &account.cached_usage {
+        if let Status::Available(snapshot) = &usage.usage.subscription_quota {
+            for window in &snapshot.windows {
+                add_window(window, None);
+            }
+            if !snapshot.windows.is_empty() {
+                let when = relative_time(Some(usage.cached_at), now);
+                limits.push(if when.is_empty() {
+                    "Cached allowance".into()
+                } else {
+                    format!("Cached allowance · {when}")
+                });
+            }
+        }
+    }
+    if limits.is_empty() {
+        limits.push("Allowance not reported".into());
+    }
+    if let Some(reset) = &account.latest_reset {
+        limits.push(kanto_frontend_shared::presentation::resets::label(reset.state).to_owned());
+    }
+    limits
+}
+
 fn costs(values: &[CostTotal]) -> Vec<UsageCost> {
     values
         .iter()
         .map(|cost| UsageCost {
             currency: cost.currency.clone(),
+            basis: cost.basis.into(),
             millionths: count(cost.millionths),
         })
         .collect()
+}
+
+fn token_count(value: u64) -> Option<i64> {
+    i64::try_from(value).ok()
+}
+
+fn partial(measurement: &Measurement) -> bool {
+    measurement.value.is_some() && measurement.reported < measurement.attempts
 }
 
 fn count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn now_seconds() -> i64 {
+pub(crate) fn now_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {
@@ -624,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn quota_requests_preserve_captured_filters_cursor_and_attempt_route() {
         let query = PhoneUsageQuery {
-            page_size: 1,
+            page_size: 8,
             ..captured_query()
         };
         let connection = request_connection(&query, "selected", true);
@@ -673,6 +739,7 @@ mod tests {
             assert_eq!(body["query"], expected);
             let page = json!({
                 "observed_at":30,
+                "partial":false,
                 "next":{"started_at": if valid_cursor { 20 } else { 21 }, "logical_id":id},
                 "requests":[{"id":id,"attempts":[{
                     "logical_id":id,"logical_started_at":20,"attempt_id":"try-1","revision":2,
@@ -693,7 +760,9 @@ mod tests {
     #[tokio::test]
     async fn quota_export_keeps_filtered_bounded_rows_and_unknown_cost() {
         let mut query = captured_query();
+        query.until = 10 * 3_600;
         query.search = "a,\"b".into();
+        query.until = 36_000;
         let expected = UsageQuery::from(query.clone());
         let mock_query = expected.clone();
         let connection = InProcessConnection::from_dispatch(move |path, body, _| {
@@ -703,13 +772,13 @@ mod tests {
                 query: mock_query.clone(),
                 summary: Statistics::default(),
                 buckets: (0..10)
-                    .map(|starts_at| Bucket {
-                        starts_at,
+                    .map(|hour| Bucket {
+                        starts_at: hour * mock_query.granularity.seconds(),
                         statistics: Statistics::default(),
                     })
                     .collect(),
                 breakdowns: vec![],
-                observed_at: 55,
+                observed_at: mock_query.until,
                 collection_started_at: Some(2),
                 truncated: true,
                 scanned_attempts: 20000,
@@ -736,7 +805,7 @@ mod tests {
         let csv_text = String::from_utf8(csv.bytes).unwrap();
         assert_eq!(csv.name, "kanto-usage.csv");
         assert!(csv_text.lines().nth(1).unwrap().contains(r#"a,\""b"#));
-        assert!(csv_text.lines().nth(1).unwrap().ends_with(",true,55"));
+        assert!(csv_text.lines().nth(1).unwrap().ends_with(",true,36000"));
         assert_eq!(csv_text.lines().count(), 13);
         assert!(csv_text
             .lines()

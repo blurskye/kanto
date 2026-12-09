@@ -154,6 +154,19 @@ impl Reservation {
             .await
     }
 
+    pub(crate) async fn dispatch_started(&self) -> bool {
+        *self.dispatching.lock().await
+    }
+
+    /// The realtime actor has sole custody of this send and its first writer.
+    pub(crate) async fn begin_send_in(&self, tx: &mut Transaction<'_>) -> anyhow::Result<()> {
+        pools::begin_owned_dispatch_in(tx, &self.accepted, &self.reserved, &self.owner).await
+    }
+
+    pub(crate) async fn mark_dispatching(&self) {
+        *self.dispatching.lock().await = true;
+    }
+
     /// Settle from how the operation ended, `None` when it did not report. A slot
     /// that never began dispatching was not sent and gives its slot back. After that,
     /// a result or a refusal from the provider does too, because nothing is left
@@ -219,6 +232,7 @@ impl ReservedDispatch {
             reservation,
         }
     }
+
     async fn send(&self) -> anyhow::Result<()> {
         self.check_authority().await?;
         self.reservation.authorize_send().await?;

@@ -23,6 +23,13 @@ pub(super) struct Frame {
     pub data: String,
 }
 
+impl Frame {
+    /// Pixel size of the still that pointer input is measured against.
+    pub(super) fn size(&self) -> (f64, f64) {
+        (f64::from(self.width), f64::from(self.height))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Link {
     /// Not viewing: the scope changed or no run is active.
@@ -48,13 +55,21 @@ pub(super) enum Audio {
     Unsupported,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SavedUpload {
+    pub scope: crate::features::workspace::Scope,
+    pub owner: crate::features::session::OwnerIdentity,
+    pub profile: String,
+    pub chooser: String,
+    pub attachment_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct State {
     pub profile: String,
     pub view: Option<BrowserSessionView>,
     /// The workspace tab this viewer follows; None for the standalone tab list.
     pub target: Option<u32>,
-    pub frame: Option<Frame>,
     pub link: Link,
     pub audio: Audio,
     /// The lease this client received from Take. It is only ever echoed back.
@@ -68,13 +83,17 @@ pub(super) struct State {
     pub error: Option<crate::features::errors::Error>,
     /// A control or input request is in flight.
     pub busy: bool,
+    /// A grant write and its projection refresh are still in flight.
+    pub saving_grant: bool,
+    /// The chooser and saved IDs until the matching page command is acknowledged.
+    pub uploaded_files: Option<SavedUpload>,
     pub loading: bool,
     /// A passive request failed. Do not retry it every time the view reacts.
     pub auto_open_failed: bool,
     pub auto_take_failed: bool,
     pub sync_failed: Option<kanto_contracts::browser::BrowserCommand>,
-    /// The initial session lookup has completed for this viewer run.
-    pub loaded: bool,
+    /// A successful lookup or an explicit end, not a lost connection.
+    pub session_missing: bool,
 }
 
 impl State {
@@ -85,8 +104,35 @@ impl State {
         }
     }
 
+    pub(super) fn same_session(&self, view: &BrowserSessionView) -> bool {
+        view.profile == self.profile
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|shown| shown.session == view.session)
+    }
+
+    pub(super) fn active_page(&self) -> Option<(u64, u32)> {
+        let view = self.view.as_ref()?;
+        let tab = view.tabs.iter().find(|tab| tab.active)?;
+        Some((view.session, tab.id))
+    }
+
+    /// Ordinary replies cannot replace the session established by View or Open.
+    pub(super) fn apply_current_view(
+        &mut self,
+        view: BrowserSessionView,
+        picture: &mut Option<Frame>,
+    ) -> bool {
+        self.same_session(&view) && self.apply_view(view, picture)
+    }
+
     /// Accepts a view only for the selected profile and never an older revision.
-    pub(super) fn apply_view(&mut self, view: BrowserSessionView) -> bool {
+    pub(super) fn apply_view(
+        &mut self,
+        view: BrowserSessionView,
+        picture: &mut Option<Frame>,
+    ) -> bool {
         if view.profile != self.profile
             || self.view.as_ref().is_some_and(|shown| {
                 view.session == shown.session && view.revision < shown.revision
@@ -99,9 +145,10 @@ impl State {
             .as_ref()
             .is_some_and(|shown| shown.session != view.session)
         {
-            self.frame = None;
+            *picture = None;
             self.held = None;
         }
+        self.session_missing = view.phase == BrowserPhase::Ended;
         if !self.address_edited {
             let mut address = self
                 .target
@@ -123,13 +170,13 @@ impl State {
                 self.address = address;
             }
         }
-        if self.frame.as_ref().is_some_and(|frame| {
+        if picture.as_ref().is_some_and(|frame| {
             !view
                 .tabs
                 .iter()
                 .any(|tab| tab.id == frame.tab && self.target.map_or(tab.active, |id| tab.id == id))
         }) {
-            self.frame = None;
+            *picture = None;
         }
         // A lease stays held only while the runtime still shows that exact lease.
         self.held = self.held.filter(|lease| view.input_lease == Some(*lease));
@@ -138,7 +185,7 @@ impl State {
     }
 
     /// Accepts a newer picture. Frames from a replaced run are dropped by the caller.
-    pub(super) fn apply_frame(&mut self, frame: Frame) -> bool {
+    pub(super) fn apply_frame(&self, picture: &mut Option<Frame>, frame: Frame) -> bool {
         if !self.view.as_ref().is_some_and(|view| {
             view.tabs
                 .iter()
@@ -146,14 +193,13 @@ impl State {
         }) {
             return false;
         }
-        if self
-            .frame
+        if picture
             .as_ref()
             .is_some_and(|shown| frame.sequence <= shown.sequence)
         {
             return false;
         }
-        self.frame = Some(frame);
+        *picture = Some(frame);
         true
     }
 
@@ -234,38 +280,27 @@ impl State {
         self.view.as_ref().map(|view| view.agent_grant)
     }
 
-    /// Pixel size of the picture that pointer input is measured against.
-    pub(super) fn picture_size(&self) -> (f64, f64) {
-        if let Some(frame) = &self.frame {
-            return (f64::from(frame.width), f64::from(frame.height));
-        }
-        self.view.as_ref().map_or((1280.0, 800.0), |view| {
-            (
-                f64::from(view.viewport_width),
-                f64::from(view.viewport_height),
-            )
-        })
-    }
-
     /// Drops what the runtime last showed. The next run reads the session again, so a
     /// view from another machine or profile can never be mistaken for the current one.
-    pub(super) fn reset_projection(&mut self) {
+    pub(super) fn reset_projection(&mut self, picture: &mut Option<Frame>) {
         self.view = None;
-        self.loaded = false;
+        self.session_missing = false;
         self.auto_open_failed = false;
         self.auto_take_failed = false;
         self.sync_failed = None;
-        self.frame = None;
+        *picture = None;
         self.link = Link::Idle;
         self.held = None;
         self.busy = false;
+        self.saving_grant = false;
         self.loading = false;
         self.error = None;
     }
 
     /// A new profile does not inherit the old profile's address draft.
-    pub(super) fn reset_run(&mut self) {
-        self.reset_projection();
+    pub(super) fn reset_run(&mut self, picture: &mut Option<Frame>) {
+        self.reset_projection(picture);
+        self.uploaded_files = None;
         self.address.clear();
         self.address_edited = false;
     }
@@ -283,6 +318,8 @@ mod tests {
 
     fn view(profile: &str, revision: u64) -> BrowserSessionView {
         BrowserSessionView {
+            agent_busy: false,
+            waiting_for_you: None,
             profile: profile.into(),
             session: 1,
             revision,
@@ -291,6 +328,7 @@ mod tests {
             agent_grant: BrowserGrant::ReadOnly,
             input_owner: BrowserInputOwner::Agent,
             input_lease: None,
+            holds_input: false,
             file_chooser: None,
             url: "https://example.com/".into(),
             title: "Example".into(),
@@ -323,51 +361,55 @@ mod tests {
     #[test]
     fn blank_tabs_have_empty_addresses_and_pending_tabs_never_show_another_tabs_url() {
         let mut state = live("sandbox");
+        let mut picture = None;
         state.target = Some(2);
-        state.apply_view(view("sandbox", 1));
+        state.apply_view(view("sandbox", 1), &mut picture);
         assert_eq!(state.address, "");
         let mut blank = view("sandbox", 2);
         blank.tabs[0].id = 2;
         blank.tabs[0].url = "about:blank".into();
-        state.apply_view(blank);
+        state.apply_view(blank, &mut picture);
         assert_eq!(state.address, "");
     }
 
     #[test]
     fn a_blank_tab_keeps_the_address_sent_until_the_page_arrives() {
         let mut state = live("sandbox");
+        let mut picture = None;
         state.target = Some(1);
         state.address = "youtube.com".into();
         state.loading = true;
         let mut leaving = view("sandbox", 1);
         leaving.tabs[0].url = "about:blank".into();
         leaving.tabs[0].loading = true;
-        state.apply_view(leaving);
+        state.apply_view(leaving, &mut picture);
         assert_eq!(state.address, "youtube.com");
-        state.apply_view(view("sandbox", 2));
+        state.apply_view(view("sandbox", 2), &mut picture);
         assert_eq!(state.address, "https://example.com/");
     }
 
     #[test]
     fn views_for_another_profile_or_an_older_revision_are_dropped() {
         let mut state = live("sandbox");
-        assert!(state.apply_view(view("sandbox", 4)));
-        assert!(!state.apply_view(view("work", 9)));
-        assert!(!state.apply_view(view("sandbox", 3)));
-        assert!(state.apply_view(view("sandbox", 4)));
+        let mut picture = None;
+        assert!(state.apply_view(view("sandbox", 4), &mut picture));
+        assert!(!state.apply_view(view("work", 9), &mut picture));
+        assert!(!state.apply_view(view("sandbox", 3), &mut picture));
+        assert!(state.apply_view(view("sandbox", 4), &mut picture));
         assert_eq!(state.view.as_ref().map(|v| v.revision), Some(4));
     }
 
     #[test]
     fn a_person_edit_of_the_address_survives_runtime_url_updates() {
         let mut state = live("sandbox");
-        state.apply_view(view("sandbox", 1));
+        let mut picture = None;
+        state.apply_view(view("sandbox", 1), &mut picture);
         assert_eq!(state.address, "https://example.com/");
         state.address = "https://draft.example/".into();
         state.address_edited = true;
         let mut next = view("sandbox", 2);
         next.url = "https://moved.example/".into();
-        state.apply_view(next);
+        state.apply_view(next, &mut picture);
         assert_eq!(state.address, "https://draft.example/");
     }
 
@@ -375,14 +417,15 @@ mod tests {
     fn input_needs_the_lease_this_client_took_and_the_runtime_still_shows() {
         let first = lease(7);
         let mut state = live("sandbox");
-        state.apply_view(view("sandbox", 1));
+        let mut picture = None;
+        state.apply_view(view("sandbox", 1), &mut picture);
         assert!(state.can_take());
         assert_eq!(state.input_lease(), None);
 
         let mut taken = view("sandbox", 2);
         taken.input_owner = BrowserInputOwner::Person;
         taken.input_lease = Some(first);
-        state.apply_view(taken.clone());
+        state.apply_view(taken.clone(), &mut picture);
         assert_eq!(
             state.input_lease(),
             None,
@@ -399,7 +442,7 @@ mod tests {
         let mut moved = taken.clone();
         moved.revision = 3;
         moved.input_lease = Some(lease(8));
-        state.apply_view(moved);
+        state.apply_view(moved, &mut picture);
         assert_eq!(state.held, None);
         assert_eq!(state.input_lease(), None);
         assert!(state.held_elsewhere());
@@ -412,7 +455,8 @@ mod tests {
     #[test]
     fn take_is_refused_without_an_open_stream() {
         let mut state = State::for_profile("sandbox".into());
-        state.apply_view(view("sandbox", 1));
+        let mut picture = None;
+        state.apply_view(view("sandbox", 1), &mut picture);
         assert!(!state.can_take(), "Take requires the stream to be open");
         state.link = Link::Live;
         assert!(state.can_take());
@@ -423,18 +467,19 @@ mod tests {
         let mut state = live("sandbox");
         let mut held = view("sandbox", 1);
         held.input_lease = Some(lease(1));
-        state.apply_view(held.clone());
+        let mut picture = None;
+        state.apply_view(held.clone(), &mut picture);
         state.held = held.input_lease;
-        state.frame = Some(Frame {
+        picture = Some(Frame {
             tab: 1,
             sequence: 3,
             width: 1280,
             height: 800,
             data: "AA==".into(),
         });
-        state.reset_run();
+        state.reset_run(&mut picture);
         assert_eq!(state.held, None);
-        assert!(state.frame.is_none());
+        assert!(picture.is_none());
         assert_eq!(state.link, Link::Idle);
         assert!(state.view.is_none());
     }
@@ -442,13 +487,14 @@ mod tests {
     #[test]
     fn clicks_wait_for_a_picture_matching_the_resized_viewport() {
         let mut state = live("sandbox");
+        let mut picture = None;
         let mut current = view("sandbox", 1);
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(state.picture_current((1280.0, 800.0)));
         current.revision = 2;
         current.viewport_width = 812;
         current.viewport_height = 600;
-        state.apply_view(current);
+        state.apply_view(current, &mut picture);
         assert!(!state.picture_current((1280.0, 800.0)));
         assert!(state.picture_current((812.0, 600.0)));
     }
@@ -456,6 +502,7 @@ mod tests {
     #[test]
     fn workspace_frames_stay_on_the_selected_tab_and_session() {
         let mut state = live("sandbox");
+        let mut picture = None;
         state.target = Some(1);
         let mut current = view("sandbox", 1);
         current.tabs[0].active = false;
@@ -463,7 +510,7 @@ mod tests {
         other.id = 2;
         other.active = true;
         current.tabs.push(other);
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         let frame = Frame {
             tab: 1,
             sequence: 1,
@@ -473,28 +520,29 @@ mod tests {
         };
         let mut wrong = frame.clone();
         wrong.tab = 2;
-        assert!(!state.apply_frame(wrong));
-        assert!(state.apply_frame(frame));
+        assert!(!state.apply_frame(&mut picture, wrong));
+        assert!(state.apply_frame(&mut picture, frame));
         current.session += 1;
-        state.apply_view(current);
-        assert!(state.frame.is_none(), "a reused tab id is not the old page");
+        state.apply_view(current, &mut picture);
+        assert!(picture.is_none(), "a reused tab id is not the old page");
     }
 
     #[test]
     fn ordinary_gestures_take_only_unclaimed_control() {
         let mut state = live("sandbox");
+        let mut picture = None;
         let mut current = view("sandbox", 1);
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(state.can_auto_take());
         current.input_owner = BrowserInputOwner::Person;
         current.input_lease = Some(lease(1));
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(!state.can_auto_take());
         assert!(state.can_take(), "explicit takeover remains available");
         current.input_owner = BrowserInputOwner::Agent;
         current.input_lease = None;
         current.agent_grant = BrowserGrant::Full;
-        state.apply_view(current);
+        state.apply_view(current, &mut picture);
         assert!(!state.can_auto_take());
         assert!(state.can_take());
     }
@@ -502,10 +550,11 @@ mod tests {
     #[test]
     fn only_another_pages_lease_means_the_browser_is_used_elsewhere() {
         let mut state = live("sandbox");
+        let mut picture = None;
         let mut current = view("sandbox", 1);
         current.input_owner = BrowserInputOwner::Person;
         current.input_lease = Some(lease(1));
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(state.used_elsewhere());
         // The stream can show this page's new lease before its Take replies.
         state.busy = true;
@@ -515,28 +564,29 @@ mod tests {
         assert!(!state.used_elsewhere());
         // A reconnect forgets the held lease, but the runtime may still show it until the
         // old run's release arrives.
-        state.reset_projection();
+        state.reset_projection(&mut picture);
         state.link = Link::Live;
         current.revision += 1;
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(!state.used_elsewhere(), "this page's own lease");
         // Two overlapping Takes: the runtime keeps the later one, the page may record the other.
         state.hold(Some(lease(3)));
         state.held = None;
         current.revision += 1;
         current.input_lease = Some(lease(1));
-        state.apply_view(current.clone());
+        state.apply_view(current.clone(), &mut picture);
         assert!(!state.used_elsewhere(), "an earlier lease of this page");
         current.revision += 1;
         current.input_lease = Some(lease(2));
-        state.apply_view(current);
+        state.apply_view(current, &mut picture);
         assert!(state.used_elsewhere(), "another page took it");
     }
 
     #[test]
     fn frames_must_advance() {
         let mut state = live("sandbox");
-        state.apply_view(view("sandbox", 1));
+        let mut picture = None;
+        state.apply_view(view("sandbox", 1), &mut picture);
         let frame = |sequence| Frame {
             tab: 1,
             sequence,
@@ -544,29 +594,34 @@ mod tests {
             height: 800,
             data: String::new(),
         };
-        assert!(state.apply_frame(frame(2)));
-        assert!(!state.apply_frame(frame(2)));
-        assert!(!state.apply_frame(frame(1)));
-        assert!(state.apply_frame(frame(3)));
+        assert!(state.apply_frame(&mut picture, frame(2)));
+        assert!(!state.apply_frame(&mut picture, frame(2)));
+        assert!(!state.apply_frame(&mut picture, frame(1)));
+        assert!(state.apply_frame(&mut picture, frame(3)));
         let mut wrong_tab = frame(4);
         wrong_tab.tab = 2;
-        assert!(!state.apply_frame(wrong_tab));
+        assert!(!state.apply_frame(&mut picture, wrong_tab));
         let mut switched = view("sandbox", 2);
         switched.tabs[0].id = 2;
-        state.apply_view(switched);
-        assert!(state.frame.is_none());
-        assert!(!state.apply_frame(frame(5)));
+        state.apply_view(switched, &mut picture);
+        assert!(picture.is_none());
+        assert!(!state.apply_frame(&mut picture, frame(5)));
     }
 
     #[test]
     fn older_grant_refresh_cannot_replace_newer_streamed_permission() {
         let mut state = live("sandbox");
+        let mut picture = None;
         let mut newer = view("sandbox", 3);
         newer.agent_grant = BrowserGrant::None;
-        state.apply_view(newer);
+        state.apply_view(newer, &mut picture);
         let mut older = view("sandbox", 2);
         older.agent_grant = BrowserGrant::Full;
-        assert!(!state.apply_view(older));
+        assert!(!state.apply_current_view(older, &mut picture));
+        let mut previous_session = view("sandbox", 10);
+        previous_session.session += 1;
+        previous_session.agent_grant = BrowserGrant::Full;
+        assert!(!state.apply_current_view(previous_session, &mut picture));
         assert_eq!(state.grant(), Some(BrowserGrant::None));
     }
 }

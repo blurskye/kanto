@@ -2,8 +2,10 @@
 // (with a fling) and pinch to zoom. Bars carry no side labels; tap one for its
 // sheet. After the web's `components/mobile/sidebar/dashboard/timeline.rs`,
 // drawn at the phone's 90 %.
+import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
@@ -23,8 +25,30 @@ const double barHeight = 16.2;
 /// The lane label's line: 10.8 px text.
 const double _labelLine = 13.5;
 
-String _clock(double at, int offset) =>
+String _clock(double at, int? offset) =>
     needs.clock((at / 1000).floor(), offset);
+
+const double _minBarWidth = 7.2;
+
+double _barEnd(double start, double end, double span, double track) =>
+    math.max(start + _minBarWidth / track * span, end);
+
+(double, double) _barRange(
+  TimelineView view,
+  api.RunHistoryRow run,
+  double end,
+  double track,
+) {
+  final start = runStart(run);
+  final left = view.at(start) / 100 * track;
+  final right = view.at(_barEnd(start, end, view.span, track)) / 100 * track;
+  return (math.max(0.0, left), math.min(track, right));
+}
+
+String _ghostText(TimelineView view, Ghost ghost) =>
+    '${_clock(ghost.at, view.offsetMinutes)} ${ghost.title}';
+
+bool _flipGhost(TimelineView view, Ghost ghost) => view.at(ghost.at) > 60;
 
 /// A machine's lane as drawn.
 class Lane {
@@ -37,7 +61,7 @@ class Lane {
   });
   final List<List<api.RunHistoryRow>> rows;
   final List<Ghost> near;
-  final Set<String> labelled;
+  final Map<String, double> labelled;
   final String counts;
   final double height;
 }
@@ -45,75 +69,56 @@ class Lane {
 /// What the strip draws for `runs` and `ghosts` in a track `width` px wide:
 /// the lane (none when nothing ran and nothing is due) and the ghosts for the
 /// Later line.
-(Lane?, List<Ghost>) lane(
+(Lane?, List<Ghost>) _lane(
   TimelineView v,
-  List<api.RunHistoryRow> runs,
+  Strip strip,
+  List<List<api.RunHistoryRow>> packed,
   List<Ghost> ghosts,
   double width,
+  double Function(Ghost) room,
+  String counts,
 ) {
-  final now = v.now;
-  double endOf(api.RunHistoryRow run) => runEnd(run) ?? now;
-  final offset = v.offsetMinutes;
-  // A ghost label's width: padding, avatar, then the clock and title.
-  double room(Ghost ghost) =>
-      10.8 +
-      (ghost.bot != null ? 14.4 : 0) +
-      5.76 * (_clock(ghost.at, offset).length + 1 + ghost.title.length);
-  bool flip(Ghost ghost) => v.at(ghost.at) > 60;
+  final machine = strip.machine;
+  double endOf(api.RunHistoryRow run) => machine.runUntil(run, v.now);
   Lane? drawn;
-  if (runs.isNotEmpty || ghosts.isNotEmpty) {
+  if (strip.runs.isNotEmpty || ghosts.isNotEmpty) {
     final rows = [
-      for (final row in packRows(runs, (run) => (runStart(run), endOf(run))))
+      for (final row in packed)
         [
           for (final run in row)
-            if (v.touches(runStart(run), endOf(run), 0)) run,
+            if (runStart(run) < v.end &&
+                _barEnd(runStart(run), endOf(run), v.span, width) > v.start)
+              run,
         ],
     ];
+    while (rows.isNotEmpty && rows.last.isEmpty) {
+      rows.removeLast();
+    }
     final near = [
       for (final ghost in ghosts)
         if (ghost.at >= v.start && ghost.at <= v.end) ghost,
     ];
-    final d = v.shownDay;
-    final onDay = [
-      for (final run in runs)
-        if (run.parentRunId == null &&
-            endOf(run) >= d &&
-            runStart(run) < d + day)
-          run,
-    ];
-    final live = onDay.where((run) => runEnd(run) == null).length;
-    final done = onDay
-        .where(
-          (run) =>
-              runEnd(run) != null && run.state == api.RunHistoryState.completed,
-        )
-        .length;
-    final counts = [
-      if (live > 0) '$live running',
-      if (done > 0) '$done done',
-    ].join(' · ');
-    final used = rows.lastIndexWhere((row) => row.isNotEmpty) + 1;
-    // Labels that would run into each other give way: the nearest keeps its
-    // label, the rest are markers.
+    final rooms = {for (final ghost in near) ghost.id: room(ghost)};
     final labelled = labelledGhosts(
-      near,
+      near.where((ghost) => rooms[ghost.id]! <= width * .58).toList(),
       (ghost) => v.at(ghost.at) / 100 * width,
-      (ghost) => math.min(room(ghost), width * .58),
-      flip,
+      (ghost) => rooms[ghost.id]!,
+      (ghost) => _flipGhost(v, ghost),
+      width: width,
     );
     drawn = Lane(
       rows: rows,
       near: near,
-      labelled: labelled,
+      labelled: {for (final id in labelled) id: rooms[id]!},
       counts: counts,
-      height: math.max(used + (near.isEmpty ? 0 : 1), 1) * pitch + 5.4,
+      height: math.max(rows.length + (near.isEmpty ? 0 : 1), 1) * pitch + 5.4,
     );
   }
   // Later: what's past the window, plus the ghosts in view that are only markers.
   final later = [
     if (drawn != null)
       for (final ghost in drawn.near)
-        if (!drawn.labelled.contains(ghost.id)) ghost,
+        if (!drawn.labelled.containsKey(ghost.id)) ghost,
     if (v.isToday)
       for (final ghost in ghosts)
         if (ghost.at > v.end) ghost,
@@ -156,6 +161,7 @@ bool _axisShown(
 /// How a run ended, or that it still runs: the sheet's word and the bar's look.
 enum Outcome {
   live('Running'),
+  stale('Last seen running'),
   failed('Failed'),
   stopped('Stopped'),
   done('Done');
@@ -164,8 +170,10 @@ enum Outcome {
   final String word;
 }
 
-Outcome outcome(api.RunHistoryRow run) {
-  if (runEnd(run) == null) return Outcome.live;
+Outcome outcome(MachineBoard machine, api.RunHistoryRow run) {
+  if (runEnd(run) == null) {
+    return machine.isLive(run) ? Outcome.live : Outcome.stale;
+  }
   if (run.state == api.RunHistoryState.failed) return Outcome.failed;
   if (needs.stopped(run)) return Outcome.stopped;
   return Outcome.done;
@@ -221,6 +229,74 @@ class _PhoneTimelineState extends State<PhoneTimeline>
   );
   List<_Target> _targets = const [];
   double _width = 351;
+  List<Strip>? _countedStrips;
+  double? _countedDay;
+  final _counts = <MachineBoard, String>{};
+  List<Strip>? _packedStrips;
+  (double, double)? _packedScale;
+  final _packed = <MachineBoard, List<List<api.RunHistoryRow>>>{};
+  List<(MachineBoard, Ghost, bool)> _laterEntries = const [];
+  Widget? _laterLine;
+
+  List<List<api.RunHistoryRow>> _packedRows(Strip strip, double span) {
+    final scale = (span, _width);
+    if (!identical(_packedStrips, widget.strips) || _packedScale != scale) {
+      _packedStrips = widget.strips;
+      _packedScale = scale;
+      _packed.clear();
+    }
+    return _packed.putIfAbsent(strip.machine, () {
+      return packRows(strip.runs, (run) {
+        final start = runStart(run);
+        final end = strip.machine.isLive(run)
+            ? double.infinity
+            : strip.machine.runUntil(run, widget.view.now);
+        return (start, _barEnd(start, end, span, _width));
+      });
+    });
+  }
+
+  String _laneCounts(Strip strip, TimelineView view) {
+    final from = view.shownDay;
+    if (!identical(_countedStrips, widget.strips) || _countedDay != from) {
+      _countedStrips = widget.strips;
+      _countedDay = from;
+      _counts.clear();
+    }
+    return _counts.putIfAbsent(strip.machine, () {
+      final to = view.dayAt(from, 1);
+      var live = 0;
+      var done = 0;
+      for (final run in strip.runs) {
+        if (run.parentRunId != null ||
+            runStart(run) >= to ||
+            strip.machine.runUntil(run, view.now) < from) {
+          continue;
+        }
+        if (strip.machine.isLive(run)) live++;
+        if (run.state == api.RunHistoryState.completed) done++;
+      }
+      return [
+        if (live > 0) '$live running',
+        if (done > 0) '$done done',
+      ].join(' · ');
+    });
+  }
+
+  double _ghostRoom(BuildContext context, String text, bool hasFace) {
+    final painter = TextPainter(
+      text: TextSpan(
+        text: text,
+        style: pdText(KantoColors.of(context).textSecondary, size: 9.9),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final width = painter.width.ceilToDouble();
+    painter.dispose();
+    return 12.8 + (hasFace ? 14.6 : 0) + width;
+  }
 
   @override
   void dispose() {
@@ -232,10 +308,6 @@ class _PhoneTimelineState extends State<PhoneTimeline>
 
   void _down(PointerDownEvent event) {
     final view = widget.view;
-    if (!_touches.active && view.moving) {
-      view.stop();
-      widget.onMoved();
-    }
     _touches.down(
       event.pointer,
       event.localPosition.dx,
@@ -249,7 +321,7 @@ class _PhoneTimelineState extends State<PhoneTimeline>
   void _move(PointerMoveEvent event) {
     if (!_touches.active) return;
     final view = widget.view;
-    final (start, span) = (view.start, view.span);
+    final before = (view.start, view.span, view.following);
     _touches.movedTo(
       event.pointer,
       event.localPosition.dx,
@@ -258,7 +330,7 @@ class _PhoneTimelineState extends State<PhoneTimeline>
       _width,
       view,
     );
-    if (view.start != start || view.span != span) widget.onMoved();
+    if ((view.start, view.span, view.following) != before) widget.onMoved();
   }
 
   void _up(PointerUpEvent event) {
@@ -289,7 +361,7 @@ class _PhoneTimelineState extends State<PhoneTimeline>
         math.max(target.rect.top - at.dy, at.dy - target.rect.bottom),
       );
       final d = math.sqrt(dx * dx + dy * dy);
-      if (d < distance) {
+      if (d <= distance) {
         distance = d;
         best = target;
       }
@@ -308,20 +380,39 @@ class _PhoneTimelineState extends State<PhoneTimeline>
         final track = _width;
         final now = v.now;
         final lanes = <(MachineBoard, Lane)>[];
-        final later = <(MachineBoard, Ghost)>[];
+        final later = <(MachineBoard, Ghost, bool)>[];
         for (final strip in widget.strips) {
-          final ghosts = [
-            for (final ghost in strip.machine.ghosts)
-              if (ghost.at > now) ghost,
-          ];
-          final (drawn, rest) = lane(v, strip.runs, ghosts, track);
+          final (drawn, rest) = _lane(
+            v,
+            strip,
+            _packedRows(strip, v.span),
+            strip.machine.upcoming(now).toList(),
+            track,
+            (ghost) =>
+                _ghostRoom(context, _ghostText(v, ghost), ghost.bot != null),
+            _laneCounts(strip, v),
+          );
           if (drawn != null) lanes.add((strip.machine, drawn));
-          later.addAll([for (final ghost in rest) (strip.machine, ghost)]);
+          later.addAll([
+            for (final ghost in rest)
+              (strip.machine, ghost, strip.machine.schedulesCurrent),
+          ]);
         }
         later.sort((a, b) => a.$2.at.compareTo(b.$2.at));
+        if (!listEquals(_laterEntries, later)) {
+          _laterEntries = later;
+          _laterLine = later.isEmpty
+              ? null
+              : _LaterLine(
+                  entries: later,
+                  offset: v.offsetMinutes,
+                  onScheduled: (machine) {
+                    if (mounted) widget.onScheduled(machine);
+                  },
+                );
+        }
         final live = lanes.any(
-          (lane) =>
-              lane.$2.rows.any((row) => row.any((r) => runEnd(r) == null)),
+          (lane) => lane.$2.rows.any((row) => row.any(lane.$1.isLive)),
         );
         if (live && !reduced) {
           if (!_sheen.isAnimating) _sheen.repeat();
@@ -439,11 +530,11 @@ class _PhoneTimelineState extends State<PhoneTimeline>
                 label: 'Timeline. Swipe to pan, pinch to zoom.',
                 child: Listener(
                   onPointerDown: _down,
-                  onPointerMove: _move,
                   onPointerUp: _up,
                   onPointerCancel: (_) => _touches.cancel(),
                   child: RawGestureDetector(
                     behavior: HitTestBehavior.opaque,
+                    excludeFromSemantics: true,
                     gestures: {
                       TapGestureRecognizer:
                           GestureRecognizerFactoryWithHandlers<
@@ -457,14 +548,17 @@ class _PhoneTimelineState extends State<PhoneTimeline>
                             _TrackRecognizer
                           >(
                             () => _TrackRecognizer(),
-                            (recognizer) => recognizer.onLost = _touches.cancel,
+                            (recognizer) {
+                              recognizer.onMove = _move;
+                              recognizer.onLost = _touches.cancel;
+                            },
                           ),
                     },
                     child: body,
                   ),
                 ),
               ),
-              if (later.isNotEmpty) _later(context, later),
+              ?_laterLine,
             ],
           ),
         );
@@ -482,35 +576,24 @@ class _PhoneTimelineState extends State<PhoneTimeline>
     bool reduced,
   ) {
     final v = widget.view;
-    final now = v.now;
-    final offset = v.offsetMinutes;
-    double endOf(api.RunHistoryRow run) => runEnd(run) ?? now;
+    double endOf(api.RunHistoryRow run) => machine.runUntil(run, v.now);
     // A bar that began before the window is drawn from the edge, cut flat,
     // with its title in the part you can see.
-    bool cut(api.RunHistoryRow run) =>
-        runStart(run) < v.start && endOf(run) > v.start;
-    double shownFrom(api.RunHistoryRow run) =>
-        cut(run) ? v.start : runStart(run);
-    double shownPx(api.RunHistoryRow run) =>
-        (endOf(run) - shownFrom(run)) / v.span * track;
-    bool titled(api.RunHistoryRow run) =>
-        shownPx(run) >= math.min(18 + 5.85 * run.title.length, 64.8);
     final children = <Widget>[];
     for (final (row, runs) in drawn.rows.indexed) {
       for (final run in runs) {
-        final left = v.at(shownFrom(run)) / 100 * track;
-        final width = math.max(7.2, shownPx(run));
+        final (left, right) = _barRange(v, run, endOf(run), track);
+        final width = right - left;
+        if (width <= 0) continue;
+        final cut = runStart(run) < v.start;
+        final titled = width >= math.min(18 + 5.85 * run.title.length, 64.8);
+        void open() => widget.onRun(machine, run);
         final top = row * pitch + 2.7;
-        final shown = Rect.fromLTWH(
-          left,
-          trackTop + top,
-          width,
-          barHeight,
-        ).intersect(Rect.fromLTWH(0, trackTop, track, drawn.height));
-        if (!shown.isEmpty) {
-          targets.add((rect: shown, open: () => widget.onRun(machine, run)));
-        }
-        final result = outcome(run);
+        targets.add((
+          rect: Rect.fromLTWH(left, trackTop + top, width, barHeight),
+          open: open,
+        ));
+        final result = outcome(machine, run);
         children.add(
           Positioned(
             key: ValueKey('bar:${run.runId}'),
@@ -520,13 +603,15 @@ class _PhoneTimelineState extends State<PhoneTimeline>
             height: barHeight,
             child: Semantics(
               button: true,
+              onTap: open,
+              excludeSemantics: true,
               label:
                   '${run.title}, ${kindLabel(run.kind)}, ${result.word}, '
                   '${needs.duration((endOf(run) - runStart(run)) ~/ 1000)}',
               child: _Bar(
                 kind: kindColor(context, run.kind),
                 outcome: result,
-                cut: cut(run),
+                cut: cut,
                 sheen: reduced ? null : _sheen,
                 children: [
                   if (run.botId != null)
@@ -537,7 +622,7 @@ class _PhoneTimelineState extends State<PhoneTimeline>
                     ),
                   if (result == Outcome.failed)
                     const Glyph(DashGlyph.error, size: 9, color: Colors.white),
-                  if (titled(run))
+                  if (titled)
                     Flexible(
                       child: Text(
                         run.title,
@@ -572,60 +657,46 @@ class _PhoneTimelineState extends State<PhoneTimeline>
       }
     }
     final ghostTop = drawn.height - 5.4 - pitch + 2.7;
+    final openSchedule = machine.schedulesCurrent
+        ? () => widget.onScheduled(machine)
+        : null;
     for (final ghost in drawn.near) {
       final x = v.at(ghost.at) / 100 * track;
-      final text = '${_clock(ghost.at, offset)} ${ghost.title}';
-      if (drawn.labelled.contains(ghost.id)) {
-        final flip = v.at(ghost.at) > 60;
-        final maxWidth = track * .58;
-        final room = math.min(
-          10.8 + (ghost.bot != null ? 14.4 : 0) + 5.76 * text.length,
-          maxWidth,
-        );
-        targets.add((
-          rect: Rect.fromLTWH(
-            flip ? x - room : x,
-            trackTop + ghostTop,
-            room,
-            barHeight,
-          ),
-          open: () => widget.onScheduled(machine),
-        ));
-        final label = _GhostLabel(
-          text: text,
-          flip: flip,
-          face: ghost.bot == null
-              ? null
-              : BotAvatar(seed: machine.botSeed(ghost.bot!), size: 11),
-        );
+      final text = _ghostText(v, ghost);
+      final room = drawn.labelled[ghost.id];
+      if (room != null) {
+        final flip = _flipGhost(v, ghost);
+        final left = flip ? x - room : x;
+        if (openSchedule != null) {
+          targets.add((
+            rect: Rect.fromLTWH(left, trackTop + ghostTop, room, barHeight),
+            open: openSchedule,
+          ));
+        }
         children.add(
-          flip
-              ? Positioned(
-                  key: ValueKey('ghost:${ghost.id}'),
-                  right: track - x,
-                  top: ghostTop,
-                  height: barHeight,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: maxWidth),
-                    child: label,
-                  ),
-                )
-              : Positioned(
-                  key: ValueKey('ghost:${ghost.id}'),
-                  left: x,
-                  top: ghostTop,
-                  height: barHeight,
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: maxWidth),
-                    child: label,
-                  ),
-                ),
+          Positioned(
+            key: ValueKey('ghost:${ghost.id}'),
+            left: left,
+            top: ghostTop,
+            height: barHeight,
+            width: room,
+            child: _GhostLabel(
+              text: text,
+              flip: flip,
+              onTap: openSchedule,
+              face: ghost.bot == null
+                  ? null
+                  : BotAvatar(seed: machine.botSeed(ghost.bot!), size: 11),
+            ),
+          ),
         );
       } else {
-        targets.add((
-          rect: Rect.fromLTWH(x - 5.4, trackTop + ghostTop, 10.8, barHeight),
-          open: () => widget.onScheduled(machine),
-        ));
+        if (openSchedule != null) {
+          targets.add((
+            rect: Rect.fromLTWH(x - 5.4, trackTop + ghostTop, 10.8, barHeight),
+            open: openSchedule,
+          ));
+        }
         children.add(
           Positioned(
             key: ValueKey('mark:${ghost.id}'),
@@ -634,13 +705,16 @@ class _PhoneTimelineState extends State<PhoneTimeline>
             width: 10.8,
             height: barHeight + 5.4,
             child: Semantics(
-              button: true,
+              button: openSchedule != null,
               label: text,
+              onTap: openSchedule,
               child: Center(
                 child: Container(
                   width: 1.8,
                   decoration: BoxDecoration(
-                    color: KantoColors.of(context).textSecondary,
+                    color: openSchedule == null
+                        ? KantoColors.of(context).textMuted
+                        : KantoColors.of(context).textSecondary,
                     borderRadius: BorderRadius.circular(1),
                   ),
                 ),
@@ -653,44 +727,99 @@ class _PhoneTimelineState extends State<PhoneTimeline>
     return children;
   }
 
-  Widget _later(BuildContext context, List<(MachineBoard, Ghost)> later) {
+}
+
+class _LaterLine extends StatelessWidget {
+  const _LaterLine({
+    required this.entries,
+    required this.offset,
+    required this.onScheduled,
+  });
+
+  final List<(MachineBoard, Ghost, bool)> entries;
+  final int? offset;
+  final ValueChanged<MachineBoard> onScheduled;
+
+  String _text(Ghost ghost) => '${_clock(ghost.at, offset)} ${ghost.title}';
+
+  Future<void> _showAll(BuildContext context) async {
+    final chosen = await showDashboardSheet<MachineBoard>(
+      context,
+      label: 'Later',
+      builder: (context) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SheetHeading(title: 'Later'),
+          Flexible(
+            child: ListView.builder(
+              itemCount: entries.length,
+              itemBuilder: (context, index) {
+                final (machine, ghost, current) = entries[index];
+                return SheetOption(
+                  label: '${_text(ghost)} · ${machine.label}',
+                  onPressed: current
+                      ? () => Navigator.pop(context, machine)
+                      : null,
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+    if (chosen != null) onScheduled(chosen);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (machine, ghost, current) = entries.first;
+    final text = _text(ghost);
+    final label = entries.any((entry) => entry.$1 != machine)
+        ? '$text · ${machine.label}'
+        : text;
+    final onTap = current ? () => onScheduled(machine) : null;
     final colors = KantoColors.of(context);
-    final (machine, first) = later.first;
     final style = pdText(colors.textMuted, size: 10.8);
-    Widget line(Widget child) =>
-        Padding(padding: const EdgeInsets.only(top: 7.2), child: child);
     return Container(
       margin: const EdgeInsets.only(top: 5.4),
       decoration: BoxDecoration(
         border: Border(top: BorderSide(color: colors.border)),
       ),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          line(Text('Later · ', style: style)),
-          // The Later button's hit area is a whole touch target tall.
-          Flexible(
+          Text('Later · ', style: style),
+          Expanded(
             child: Semantics(
-              button: true,
-              child: GestureDetector(
-                behavior: HitTestBehavior.opaque,
-                onTap: () => widget.onScheduled(machine),
-                child: SizedBox(
-                  height: touch,
-                  child: line(
-                    Text(
-                      '${_clock(first.at, widget.view.offsetMinutes)} ${first.title}',
+              button: current,
+              label: '${machine.label}, $text',
+              onTap: onTap,
+              excludeSemantics: true,
+              child: InkWell(
+                onTap: onTap,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: touch),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: style.copyWith(color: colors.textSecondary),
+                      style: current
+                          ? style.copyWith(color: colors.textSecondary)
+                          : style,
                     ),
                   ),
                 ),
               ),
             ),
           ),
-          if (later.length > 1)
-            line(Text(' · +${later.length - 1}', style: style)),
+          if (entries.length > 1)
+            PdButton(
+              '+${entries.length - 1}',
+              semantics: 'Show all ${entries.length} later schedules',
+              onPressed: () => unawaited(_showAll(context)),
+            ),
         ],
       ),
     );
@@ -701,9 +830,10 @@ class _PhoneTimelineState extends State<PhoneTimeline>
 /// vertical drags; when another gesture wins, the fingers are let go, as a
 /// browser's pointercancel does.
 class _TrackRecognizer extends OneSequenceGestureRecognizer {
+  ValueChanged<PointerMoveEvent>? onMove;
   VoidCallback? onLost;
   final Map<int, Offset> _from = {};
-  bool _accepted = false;
+  final Set<int> _accepted = {};
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
@@ -715,7 +845,7 @@ class _TrackRecognizer extends OneSequenceGestureRecognizer {
 
   @override
   void handleEvent(PointerEvent event) {
-    if (event is PointerMoveEvent && !_accepted) {
+    if (event is PointerMoveEvent && !_accepted.contains(event.pointer)) {
       final from = _from[event.pointer];
       if (from != null) {
         final moved = event.position - from;
@@ -724,26 +854,33 @@ class _TrackRecognizer extends OneSequenceGestureRecognizer {
         }
       }
     }
+    if (event is PointerMoveEvent && _accepted.contains(event.pointer)) {
+      onMove?.call(event);
+    }
     if (event is PointerUpEvent || event is PointerCancelEvent) {
       _from.remove(event.pointer);
       stopTrackingPointer(event.pointer);
+      _accepted.remove(event.pointer);
     }
   }
 
   @override
-  void acceptGesture(int pointer) => _accepted = true;
+  void acceptGesture(int pointer) {
+    if (_from.containsKey(pointer)) _accepted.add(pointer);
+  }
 
   @override
   void rejectGesture(int pointer) {
     _from.remove(pointer);
     stopTrackingPointer(pointer);
+    _accepted.remove(pointer);
     onLost?.call();
   }
 
   @override
   void didStopTrackingLastPointer(int pointer) {
-    if (!_accepted) resolve(GestureDisposition.rejected);
-    _accepted = false;
+    if (_accepted.isEmpty) resolve(GestureDisposition.rejected);
+    _accepted.clear();
     _from.clear();
   }
 
@@ -969,7 +1106,7 @@ class _Bar extends StatelessWidget {
     final live = outcome == Outcome.live;
     final ink = outcome == Outcome.failed ? colors.danger : kind;
     final shadows = switch (outcome) {
-      Outcome.stopped => const <BoxShadow>[],
+      Outcome.stopped || Outcome.stale => const <BoxShadow>[],
       Outcome.live => [
         BoxShadow(color: ink.withValues(alpha: .35), spreadRadius: 1),
         BoxShadow(
@@ -1046,7 +1183,9 @@ class _BarPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final rect = Offset.zero & size;
-    if (outcome == Outcome.stopped) {
+    if (outcome == Outcome.stale) {
+      canvas.drawRect(rect, Paint()..color = kind.withValues(alpha: .45));
+    } else if (outcome == Outcome.stopped) {
       hatch(canvas, rect, kind.withValues(alpha: .18), 4.5, .9);
       canvas.drawRect(
         rect.deflate(.5),
@@ -1148,21 +1287,29 @@ class _BarPainter extends CustomPainter {
 
 /// A scheduled run's dashed label, its marker on the side it points from.
 class _GhostLabel extends StatelessWidget {
-  const _GhostLabel({required this.text, required this.flip, this.face});
+  const _GhostLabel({
+    required this.text,
+    required this.flip,
+    required this.onTap,
+    this.face,
+  });
   final String text;
   final bool flip;
+  final VoidCallback? onTap;
   final Widget? face;
   @override
   Widget build(BuildContext context) {
     final colors = KantoColors.of(context);
+    final ink = onTap == null ? colors.textMuted : colors.textSecondary;
     return Semantics(
-      button: true,
+      button: onTap != null,
       label: text,
+      onTap: onTap,
       excludeSemantics: true,
       child: CustomPaint(
         foregroundPainter: _GhostPainter(
           dash: colors.strongBorder,
-          marker: colors.textSecondary,
+          marker: ink,
           flip: flip,
         ),
         child: Padding(
@@ -1177,7 +1324,7 @@ class _GhostLabel extends StatelessWidget {
                   maxLines: 1,
                   softWrap: false,
                   overflow: TextOverflow.ellipsis,
-                  style: pdText(colors.textSecondary, size: 9.9),
+                  style: pdText(ink, size: 9.9),
                 ),
               ),
             ],

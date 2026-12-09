@@ -1,9 +1,9 @@
 //! OpenCode provider family. Free, Zen, and Go remain separate routes because
 //! they have distinct authentication, billing, and remote catalogs.
 
-mod free;
 mod go;
-mod zen;
+
+use kanto_contracts::providers::inventory::{OPENCODE_FREE, OPENCODE_GO, OPENCODE_ZEN};
 
 use super::{
     api_key::{ApiKeyProtocolAdapter, ModelMetadataSource, SubscriptionQuotaProbe},
@@ -16,12 +16,14 @@ const MODELS_DEV: ModelMetadataSource =
 const MODELS_DEV_GO: ModelMetadataSource =
     ModelMetadataSource::new("https://models.dev/api.json", "opencode-go");
 
-pub static FREE_ADAPTER: ApiKeyProtocolAdapter =
-    ApiKeyProtocolAdapter::new(&free::CONFIG).with_model_metadata(MODELS_DEV).with_request_headers(request_headers);
-pub static ZEN_ADAPTER: ApiKeyProtocolAdapter =
-    ApiKeyProtocolAdapter::new(&zen::CONFIG).with_model_metadata(MODELS_DEV).with_request_headers(request_headers);
+pub static FREE_ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&OPENCODE_FREE)
+    .with_model_metadata(MODELS_DEV)
+    .with_request_headers(request_headers);
+pub static ZEN_ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::new(&OPENCODE_ZEN)
+    .with_model_metadata(MODELS_DEV)
+    .with_request_headers(request_headers);
 pub static GO_ADAPTER: ApiKeyProtocolAdapter = ApiKeyProtocolAdapter::with_subscription_quota(
-    &go::CONFIG,
+    &OPENCODE_GO,
     SubscriptionQuotaProbe::bearer("https://opencode.ai/zen/go/v1/usage", go::quota::parse),
 )
 .with_model_metadata(MODELS_DEV_GO)

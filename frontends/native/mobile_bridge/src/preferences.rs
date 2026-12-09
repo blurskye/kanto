@@ -12,16 +12,23 @@ use kanto_client::machines_client;
 use kanto_frontend_shared::presentation::appearance::{
     is_scale, CODE_SIZES, DEFAULT_CODE_SIZE, DEFAULT_SCALE, SCALES,
 };
-use std::path::PathBuf;
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 const FILE: &str = "device-preferences.json";
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const INVALID_FILE: &str = "invalid_phone_preferences";
 const READ_FAILURE: &str = "Saved phone settings couldn't be read.";
 const SAVE_FAILURE: &str = "Couldn't save phone settings.";
+static PREFERENCES_FILE: Mutex<()> = Mutex::new(());
 
 impl Default for DevicePreferences {
     fn default() -> Self {
         Self {
-            developer_mode: false,
             show_stats: false,
             show_context_injection: false,
             theme: PhoneTheme::System,
@@ -41,12 +48,8 @@ impl Default for DevicePreferences {
             paste_files: None,
             theme_light: None,
             theme_dark: None,
-            accent: None,
             diff_colors: None,
             compact: None,
-            background: None,
-            background_opacity: None,
-            background_effect: None,
             audio_input: None,
             audio_output: None,
             notifications: None,
@@ -83,34 +86,62 @@ pub(crate) fn appearance_options() -> AppearanceOptions {
 }
 
 pub(crate) fn load() -> Result<DevicePreferences, String> {
-    match std::fs::read(path()?) {
-        Ok(bytes) => parse(&bytes),
+    let _file = PREFERENCES_FILE
+        .lock()
+        .map_err(|_| READ_FAILURE.to_owned())?;
+    let path = path()?;
+    let file = match File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(DevicePreferences::default())
+            return Ok(DevicePreferences::default());
         }
-        Err(_) => Err(READ_FAILURE.to_owned()),
+        Err(_) => return Err(READ_FAILURE.to_owned()),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| READ_FAILURE.to_owned())?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(INVALID_FILE.to_owned());
+    }
+    let raw = std::str::from_utf8(&bytes).map_err(|_| INVALID_FILE.to_owned())?;
+    match upgrade(raw).map_err(|_| INVALID_FILE.to_owned())? {
+        Some(next) => {
+            let value = parse(next.as_bytes())?;
+            // An unwritable file should not hide otherwise readable choices.
+            let _ = replace(&path, next.as_bytes());
+            Ok(value)
+        }
+        None => parse(&bytes),
     }
 }
 
 pub(crate) fn save(value: &DevicePreferences) -> Result<(), String> {
     let bytes = encode(value)?;
-    let path = path()?;
+    let _file = PREFERENCES_FILE
+        .lock()
+        .map_err(|_| SAVE_FAILURE.to_owned())?;
+    replace(&path()?, &bytes)
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // Write beside the file and rename, so an interrupted save leaves the old value.
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, bytes).map_err(|_| SAVE_FAILURE.to_owned())?;
-    std::fs::rename(&temporary, &path).map_err(|_| SAVE_FAILURE.to_owned())
+    std::fs::rename(&temporary, path).map_err(|_| SAVE_FAILURE.to_owned())
 }
 
 /// Reads a saved record. A missing field takes its default. A value outside the
 /// offered choices is refused rather than shown.
 fn parse(bytes: &[u8]) -> Result<DevicePreferences, String> {
-    let mut saved = serde_json::from_slice(bytes).map_err(|_| READ_FAILURE.to_owned())?;
-    kanto_contracts::device_preferences::upgrade_saved_notifications(&mut saved);
-    let value = serde_json::from_value(saved).map_err(|_| READ_FAILURE.to_owned())?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(INVALID_FILE.to_owned());
+    }
+    let value = serde_json::from_slice(bytes).map_err(|_| INVALID_FILE.to_owned())?;
     if valid(&value) {
         Ok(value)
     } else {
-        Err(READ_FAILURE.to_owned())
+        Err(INVALID_FILE.to_owned())
     }
 }
 
@@ -118,18 +149,11 @@ fn encode(value: &DevicePreferences) -> Result<Vec<u8>, String> {
     if !valid(value) {
         return Err(SAVE_FAILURE.to_owned());
     }
-    serde_json::to_vec_pretty(value).map_err(|_| SAVE_FAILURE.to_owned())
-}
-
-pub(crate) fn background_effect(
-    raw: &str,
-) -> Option<kanto_frontend_shared::background_pixels::Effect> {
-    if raw.len() > 512 {
-        return None;
+    let bytes = serde_json::to_vec_pretty(value).map_err(|_| SAVE_FAILURE.to_owned())?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(SAVE_FAILURE.to_owned());
     }
-    let effect: kanto_frontend_shared::background_pixels::Effect =
-        serde_json::from_str(raw).ok()?;
-    effect.valid().then_some(effect)
+    Ok(bytes)
 }
 
 fn valid(value: &DevicePreferences) -> bool {
@@ -176,26 +200,7 @@ fn valid(value: &DevicePreferences) -> bool {
         && CODE_SIZES.contains(&value.code_size)
         && value.theme_light.is_none_or(|v| v < 6)
         && value.theme_dark.is_none_or(|v| v < 6)
-        && value.accent.is_none_or(|v| v <= 0xffffff)
         && value.diff_colors.is_none_or(|v| v < 3)
-        && value
-            .background_opacity
-            .is_none_or(|v| (10..=100).contains(&v))
-        && value
-            .background_effect
-            .as_deref()
-            .is_none_or(|raw| background_effect(raw).is_some())
-        && value.background.as_ref().is_none_or(|v| {
-            v.len() <= 6 * 1024 * 1024
-                && [
-                    "data:image/png;base64,",
-                    "data:image/jpeg;base64,",
-                    "data:image/gif;base64,",
-                    "data:image/webp;base64,",
-                ]
-                .iter()
-                .any(|prefix| v.starts_with(prefix))
-        })
         && value
             .notifications
             .is_none_or(|v| match (v.quiet_start, v.quiet_end) {
@@ -203,6 +208,34 @@ fn valid(value: &DevicePreferences) -> bool {
                 (Some(start), Some(end)) => start < 1440 && end < 1440 && start != end,
                 _ => false,
             })
+}
+
+/// Keys of the chat background picture older builds saved here; the feature was removed.
+const REMOVED_BACKGROUND: [&str; 3] = ["background", "background_opacity", "background_effect"];
+
+/// Returns replacement JSON only for a record an older build wrote: the notification
+/// approval under its old key, or a saved chat background, which is dropped once.
+fn upgrade(raw: &str) -> serde_json::Result<Option<String>> {
+    use kanto_frontend_shared::device_preferences::upgrade_saved_notification_approval;
+
+    let moved = upgrade_saved_notification_approval(raw)?;
+    let current = moved.as_deref().unwrap_or(raw);
+    // Writers emit the keys literally; ordinary loads stay on the typed path.
+    if !current.contains("\"background") {
+        return Ok(moved);
+    }
+    let mut document: serde_json::Value = serde_json::from_str(current)?;
+    let Some(record) = document.as_object_mut() else {
+        return Ok(moved);
+    };
+    let mut removed = false;
+    for key in REMOVED_BACKGROUND {
+        removed |= record.remove(key).is_some();
+    }
+    if !removed {
+        return Ok(moved);
+    }
+    serde_json::to_string(&document).map(Some)
 }
 
 fn path() -> Result<PathBuf, String> {
@@ -233,17 +266,26 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_background_effect_reloads_and_changes_the_bridge_pixels() {
-        let raw = br#"{"background_effect":"{\"pattern\":\"Smooth\"}"}"#;
-        let value = parse(raw).unwrap();
-        let saved = parse(&encode(&value).unwrap())
+    fn a_saved_chat_background_is_dropped_once_and_the_rest_reads() {
+        let raw = r#"{"theme":"dark","background":"data:image/png;base64,AAAA","background_opacity":30,"background_effect":"{}","notifications":{"approval":false}}"#;
+        let next = upgrade(raw).unwrap().unwrap();
+        for key in REMOVED_BACKGROUND {
+            assert!(!next.contains(&format!("\"{key}\"")), "{next}");
+        }
+        let value = parse(next.as_bytes()).unwrap();
+        assert_eq!(value.theme, PhoneTheme::Dark);
+        assert!(!value.notifications.unwrap().bot_ask);
+        assert_eq!(upgrade(&next).unwrap(), None);
+        // Older builds wrote the empty choice too.
+        let cleared = upgrade("{\n  \"background\": null,\n  \"compact\": true\n}")
             .unwrap()
-            .background_effect
             .unwrap();
-        let frame = |effect| {
-            crate::api::background_frame(vec![100, 128, 240, 77], 1, 1, effect, 0, false).unwrap()
-        };
-        assert_ne!(frame(saved), frame("{}".into()));
+        assert_eq!(parse(cleared.as_bytes()).unwrap().compact, Some(true));
+        let current = encode(&DevicePreferences::default()).unwrap();
+        assert_eq!(
+            upgrade(std::str::from_utf8(&current).unwrap()).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -262,14 +304,14 @@ mod tests {
 
     #[test]
     fn audio_route_ids_round_trip_without_affecting_other_settings() {
+        // A file saved before Developer mode and Accent color were removed still reads.
         let value = parse(
-            br#"{"audio_input":"15:phone","audio_output":"8:headphones","developer_mode":true}"#,
+            br#"{"audio_input":"15:phone","audio_output":"8:headphones","developer_mode":true,"accent":3900150}"#,
         )
         .unwrap();
         let saved = parse(&encode(&value).unwrap()).unwrap();
         assert_eq!(saved.audio_input.as_deref(), Some("15:phone"));
         assert_eq!(saved.audio_output.as_deref(), Some("8:headphones"));
-        assert!(saved.developer_mode);
         assert!(parse(br#"{"audio_input":""}"#).is_err());
     }
 
@@ -311,7 +353,6 @@ mod tests {
             show_stats: true,
             theme_light: Some(1),
             theme_dark: Some(5),
-            accent: Some(0xec4899),
             compact: Some(true),
             notifications: Some(crate::api::PhoneNotifications {
                 completion: true,

@@ -177,15 +177,26 @@ impl CapturedRequest {
         }
         final_guard().await?;
         client.execute(request).await.map_err(|error| {
-            let message = "Couldn't confirm the request went through.";
             if error.is_timeout() {
-                anyhow::Error::new(RequestTimedOut).context(message)
+                anyhow::Error::new(RequestTimedOut).context(RequestOutcomeUnknown)
             } else {
-                anyhow::anyhow!(message)
+                RequestOutcomeUnknown.into()
             }
         })
     }
 }
+
+/// HTTP dispatch began; the transport cannot prove the request was not sent.
+#[derive(Debug)]
+pub(crate) struct RequestOutcomeUnknown;
+
+impl std::fmt::Display for RequestOutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Couldn't confirm the request went through.")
+    }
+}
+
+impl std::error::Error for RequestOutcomeUnknown {}
 
 /// The transport gave up waiting. The request may still have gone through; the
 /// cause carries no URL or transport detail.

@@ -1,13 +1,14 @@
 //! The agent's `browser` tool: one tool whose `operation` argument selects the action, so
 //! each operation gets its own grant check and cancellation rule. Parsing and
-//! classification are pure. Only the effect needs a Linux runtime.
-#[cfg(target_os = "linux")]
+//! classification are pure; only the effect touches the browser.
 use super::{
-    service::{agent_command, agent_discard_download, agent_list_downloads, agent_save_download},
+    service::{
+        agent_command, agent_discard_download, agent_list_downloads, agent_request_takeover,
+        agent_save_download,
+    },
     sessions::Outcome,
 };
-#[cfg(target_os = "linux")]
-use crate::tools::presentation::ok;
+use crate::tools::presentation::{ok, unknown};
 use crate::{
     resources::RuntimeHandles,
     runs::context::AdmittedRunRequest,
@@ -15,39 +16,65 @@ use crate::{
     tools::{presentation::failed, registry::tool},
 };
 use kanto_contracts::browser::{
-    valid_download_id, valid_profile, BrowserCommand, MAX_CHOSEN_FILES, MAX_REFERENCE,
+    valid_download_id, valid_file_choice, valid_profile, BrowserAdblockLevel, BrowserAdblockScope,
+    BrowserCommand, MAX_CHOSEN_FILES, MAX_KEY, MAX_PROFILE_NAME, MAX_REFERENCE, MAX_SCROLL,
+    MAX_SELECTOR, MAX_TEXT, MAX_URL,
 };
-#[cfg(target_os = "linux")]
 use kanto_contracts::browser::{BrowserDownload, BrowserError};
 use kanto_contracts::providers::wire::{ToolCall, ToolDefinition};
 use kanto_contracts::tools::ProjectToolResult;
+use serde::{de, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::path::Path;
 
-const DESCRIPTION: &str = "Use the owner's managed browser on this runtime. The owner can watch it and take over. Operations: navigate (url), snapshot (page text), click or fill (selector such as text=Sign in, role=button[name=\"Save\"] or a CSS selector), type (text into the focused element), press (key such as Enter), scroll (dx, dy), screenshot (saved as an attachment of this run's project and chat), tabs (action list, new with optional url, select or close with tab), downloads (files the browser downloaded, with their download ids), save_download (download_id: keep a ready download as an attachment), discard_download (download_id: remove an unsaved download), choose_files (attachment_ids, and the chooser id shown while a page's file chooser is open). Observation needs at least a read-only grant for the profile; navigation, input, saving, discarding and choosing files need a full grant. Only http and https addresses open, including local and private network sites. Input is refused while the owner holds control.";
+const DESCRIPTION: &str = "Use the owner's managed browser on this runtime. The owner can watch it and take over. Operations: navigate (url), snapshot (page text with @e refs for links, buttons and fields), click or fill (selector: a ref from the latest snapshot such as @e12, or a CSS selector), type (text into the focused element), press (key such as Enter), scroll (dx, dy), screenshot (saved as an attachment of this run's project and chat), tabs (action list, new with optional url, select or close with tab), downloads (files the browser downloaded, with their download ids), save_download (download_id: keep a ready download as an attachment), discard_download (download_id: remove an unsaved download), choose_files (attachment_ids, and the chooser id shown while a page's file chooser is open), adblock (ad blocking, on at standard for every page: without level it reports the tab's level and what it blocked; level off, standard, aggressive or inherit changes it for the tab, or with scope site for every page of the tab's site; tab defaults to the active one). Observation needs at least a read-only grant for the profile; navigation, input, saving, discarding and choosing files need a full grant. Only http and https addresses open, including local and private network sites. Input is refused while the owner holds control. Use request_takeover (reason) to ask the owner to work in the current tab and hand it back.";
 
 pub fn definition() -> ToolDefinition {
     tool("browser", DESCRIPTION, schema())
 }
 
 fn schema() -> Value {
+    let shape = |operation: &str, required: &[&str], optional: &[&str], action: Option<&str>| {
+        let mut properties = serde_json::Map::new();
+        properties.insert("operation".into(), json!({"enum": [operation]}));
+        properties.insert("profile".into(), json!({}));
+        let mut keys = vec!["operation"];
+        keys.extend_from_slice(required);
+        for key in required.iter().chain(optional) {
+            properties.insert((*key).into(), json!({}));
+        }
+        if let Some(action) = action {
+            properties.insert("action".into(), json!({"enum": [action]}));
+        }
+        if operation == "type" {
+            properties.insert("text".into(), json!({"minLength": 1}));
+        }
+        json!({
+            "properties": properties,
+            "required": keys,
+            "additionalProperties": false,
+        })
+    };
     json!({
         "type": "object",
         "additionalProperties": false,
         "properties": {
             "operation": {
                 "type": "string",
-                "enum": ["navigate", "snapshot", "click", "fill", "type", "press", "scroll", "screenshot", "tabs", "downloads", "save_download", "discard_download", "choose_files"]
+                "enum": ["navigate", "snapshot", "click", "fill", "type", "press", "scroll", "screenshot", "tabs", "downloads", "save_download", "discard_download", "choose_files", "adblock", "request_takeover"]
             },
-            "url": {"type": "string", "maxLength": 2048},
-            "selector": {"type": "string", "maxLength": 512},
-            "text": {"type": "string", "maxLength": 4096},
-            "key": {"type": "string", "maxLength": 64},
-            "dx": {"type": "integer", "minimum": -10000, "maximum": 10000},
-            "dy": {"type": "integer", "minimum": -10000, "maximum": 10000},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 300},
+            "url": {"type": "string", "minLength": 1, "maxLength": MAX_URL},
+            "selector": {"type": "string", "minLength": 1, "maxLength": MAX_SELECTOR},
+            "text": {"type": "string", "maxLength": MAX_TEXT},
+            "key": {"type": "string", "maxLength": MAX_KEY, "pattern": "^[A-Za-z0-9+_-]+$"},
+            "dx": {"type": "integer", "minimum": -MAX_SCROLL, "maximum": MAX_SCROLL},
+            "dy": {"type": "integer", "minimum": -MAX_SCROLL, "maximum": MAX_SCROLL},
             "action": {"type": "string", "enum": ["list", "new", "select", "close"]},
-            "tab": {"type": "integer", "minimum": 1},
-            "download_id": {"type": "string", "maxLength": 35, "description": "A download id from the downloads list."},
+            "tab": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+            "level": {"type": "string", "enum": ["off", "standard", "aggressive", "inherit"], "description": "Ad blocking level; inherit drops the tab's or site's own level."},
+            "scope": {"type": "string", "enum": ["tab", "site"], "description": "Set the level for this tab (default) or for every page of its site."},
+            "download_id": {"type": "string", "pattern": "^dl_[0-9a-f]{32}$", "description": "A download id from the downloads list."},
             "attachment_ids": {
                 "type": "array",
                 "minItems": 1,
@@ -56,9 +83,34 @@ fn schema() -> Value {
                 "description": "Attachments from this run's project to give the open file chooser."
             },
             "chooser": {"type": "string", "minLength": 1, "maxLength": MAX_REFERENCE, "description": "The id of the open file chooser."},
-            "profile": {"type": "string", "maxLength": 32, "description": "Browser profile ID; if omitted, uses the saved agent profile or the sandbox."}
+            "profile": {
+                "type": "string",
+                "maxLength": MAX_PROFILE_NAME,
+                "pattern": "^[a-z0-9][a-z0-9-]*$",
+                "description": "Browser profile ID; if omitted, uses the saved agent profile or the sandbox."
+            }
         },
-        "required": ["operation"]
+        "required": ["operation"],
+        "oneOf": [
+            shape("navigate", &["url"], &[], None),
+            shape("snapshot", &[], &[], None),
+            shape("click", &["selector"], &[], None),
+            shape("fill", &["selector", "text"], &[], None),
+            shape("type", &["text"], &[], None),
+            shape("press", &["key"], &[], None),
+            shape("scroll", &[], &["dx", "dy"], None),
+            shape("screenshot", &[], &[], None),
+            shape("tabs", &[], &[], Some("list")),
+            shape("tabs", &["action"], &["url"], Some("new")),
+            shape("tabs", &["action", "tab"], &[], Some("select")),
+            shape("tabs", &["action", "tab"], &[], Some("close")),
+            shape("downloads", &[], &[], None),
+            shape("save_download", &["download_id"], &[], None),
+            shape("discard_download", &["download_id"], &[], None),
+            shape("choose_files", &["attachment_ids", "chooser"], &[], None),
+            shape("adblock", &[], &["tab", "level", "scope"], None),
+            shape("request_takeover", &["reason"], &[], None),
+        ]
     })
 }
 
@@ -66,68 +118,185 @@ fn schema() -> Value {
 /// are attachment operations, which the runtime resolves for the calling run.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Operation {
+    RequestTakeover(String),
     Command(BrowserCommand),
     Downloads,
     SaveDownload(String),
     DiscardDownload(String),
+    ChooseFiles {
+        attachment_ids: Vec<String>,
+        chooser: String,
+    },
 }
 
-/// The profile and operation one call names. Bounds are checked here, before any grant
-/// lookup or browser effect.
-pub fn parse(arguments: &Value) -> Result<(Option<String>, Operation), String> {
-    let text = |key: &str| {
-        arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    };
-    let profile = match arguments.get("profile") {
-        None => None,
-        Some(value) => Some(
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Arguments {
+    RequestTakeover {
+        reason: String,
+    },
+    Navigate {
+        url: String,
+    },
+    Snapshot {},
+    Click {
+        selector: String,
+    },
+    Fill {
+        selector: String,
+        text: String,
+    },
+    Type {
+        text: String,
+    },
+    Press {
+        key: String,
+    },
+    Scroll {
+        #[serde(default, deserialize_with = "scroll_delta")]
+        dx: i64,
+        #[serde(default, deserialize_with = "scroll_delta")]
+        dy: i64,
+    },
+    Screenshot {},
+    Tabs {
+        #[serde(default)]
+        action: TabsAction,
+        #[serde(default, deserialize_with = "tab_url")]
+        url: Option<String>,
+        #[serde(default, deserialize_with = "tab_id")]
+        tab: Option<u32>,
+    },
+    Downloads {},
+    SaveDownload {
+        download_id: String,
+    },
+    DiscardDownload {
+        download_id: String,
+    },
+    ChooseFiles {
+        attachment_ids: Vec<String>,
+        chooser: String,
+    },
+    Adblock {
+        #[serde(default, deserialize_with = "tab_id")]
+        tab: Option<u32>,
+        #[serde(default)]
+        level: Option<BrowserAdblockLevel>,
+        #[serde(default)]
+        scope: BrowserAdblockScope,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TabsAction {
+    #[default]
+    List,
+    New,
+    Select,
+    Close,
+}
+
+// JSON Schema integers include numbers such as 300.0. All of these bounds are
+// small enough to represent exactly as f64.
+fn integer<'de, D: Deserializer<'de>>(input: D, min: i64, max: i64) -> Result<i64, D::Error> {
+    serde_json::Number::deserialize(input)?
+        .as_f64()
+        .filter(|value| value.fract() == 0.0 && (min as f64..=max as f64).contains(value))
+        .map(|value| value as i64)
+        .ok_or_else(|| de::Error::custom("Expected an integer in range."))
+}
+
+fn scroll_delta<'de, D: Deserializer<'de>>(input: D) -> Result<i64, D::Error> {
+    integer(input, -MAX_SCROLL, MAX_SCROLL)
+}
+
+fn tab_id<'de, D: Deserializer<'de>>(input: D) -> Result<Option<u32>, D::Error> {
+    integer(input, 1, i64::from(u32::MAX)).map(|tab| Some(tab as u32))
+}
+
+fn tab_url<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+/// The profile and operation one call names. Bounds are checked before any effect.
+pub(crate) fn parse(arguments: &Value) -> Result<(Option<String>, Operation), String> {
+    let mut fields = arguments
+        .as_object()
+        .cloned()
+        .ok_or("Choose a browser operation.")?;
+    let profile = fields
+        .remove("profile")
+        .map(|value| {
             value
                 .as_str()
                 .filter(|id| valid_profile(id))
-                .ok_or("The browser profile name is not valid.")?
-                .to_owned(),
-        ),
-    };
-    let operation = text("operation").ok_or("Choose a browser operation.")?;
-    let operation = match operation.as_str() {
-        "downloads" => Operation::Downloads,
-        "save_download" => Operation::SaveDownload(download_id(arguments)?),
-        "discard_download" => Operation::DiscardDownload(download_id(arguments)?),
-        operation => {
-            let mut fields = arguments.clone();
-            let action = match operation {
-                "tabs" => match text("action").as_deref().unwrap_or("list") {
-                    "list" => "tabs",
-                    "new" => "new_tab",
-                    "select" => "select_tab",
-                    "close" => "close_tab",
-                    _ => return Err("Choose a tabs action: list, new, select or close.".into()),
+                .map(str::to_owned)
+                .ok_or("The browser profile name is not valid.")
+        })
+        .transpose()?;
+    let fields: Arguments =
+        serde_json::from_value(Value::Object(fields)).map_err(|error| error.to_string())?;
+    let operation = match fields {
+        Arguments::RequestTakeover { reason } => {
+            let reason = reason.trim();
+            if reason.is_empty()
+                || reason.chars().count() > 300
+                || reason.chars().any(char::is_control)
+            {
+                return Err("Give a short reason for taking over the browser.".into());
+            }
+            Operation::RequestTakeover(reason.into())
+        }
+        Arguments::Downloads {} => Operation::Downloads,
+        Arguments::SaveDownload { download_id } if valid_download_id(&download_id) => {
+            Operation::SaveDownload(download_id)
+        }
+        Arguments::DiscardDownload { download_id } if valid_download_id(&download_id) => {
+            Operation::DiscardDownload(download_id)
+        }
+        Arguments::SaveDownload { .. } | Arguments::DiscardDownload { .. } => {
+            return Err("Give the download_id from the downloads list.".into());
+        }
+        Arguments::ChooseFiles {
+            attachment_ids,
+            chooser,
+        } => {
+            if !valid_file_choice(&attachment_ids, &chooser) {
+                return Err("The files or file chooser are not valid.".into());
+            }
+            Operation::ChooseFiles {
+                attachment_ids,
+                chooser,
+            }
+        }
+        arguments => {
+            let command = match arguments {
+                Arguments::Navigate { url } => BrowserCommand::Navigate { url, target: None },
+                Arguments::Snapshot {} => BrowserCommand::Snapshot,
+                Arguments::Click { selector } => BrowserCommand::Click { selector },
+                Arguments::Fill { selector, text } => BrowserCommand::Fill { selector, text },
+                Arguments::Type { text } => BrowserCommand::Type { text },
+                Arguments::Press { key } => BrowserCommand::Press { key },
+                Arguments::Scroll { dx, dy } => BrowserCommand::Wheel { dx, dy },
+                Arguments::Screenshot {} => BrowserCommand::Screenshot,
+                Arguments::Tabs { action, url, tab } => match (action, url, tab) {
+                    (TabsAction::List, None, None) => BrowserCommand::Tabs,
+                    (TabsAction::New, url, None) => BrowserCommand::NewTab { url },
+                    (TabsAction::Select, None, Some(tab)) => BrowserCommand::SelectTab { tab },
+                    (TabsAction::Close, None, Some(tab)) => BrowserCommand::CloseTab { tab },
+                    _ => return Err("The fields do not match the tabs action.".into()),
                 },
-                "scroll" => {
-                    fields["dx"] = json!(arguments.get("dx").and_then(Value::as_i64).unwrap_or(0));
-                    fields["dy"] = json!(arguments.get("dy").and_then(Value::as_i64).unwrap_or(0));
-                    "wheel"
+                Arguments::Adblock { tab, level, scope } => {
+                    BrowserCommand::Adblock { tab, level, scope }
                 }
-                "choose_files" => {
-                    // The run's project replaces this before dispatch; callers cannot choose it.
-                    fields["project_directory_id"] = json!("run");
-                    "choose_files"
-                }
-                "navigate" | "snapshot" | "click" | "fill" | "type" | "press" | "screenshot" => {
-                    operation
-                }
-                _ => return Err("Choose a browser operation.".into()),
+                _ => unreachable!("download and file chooser operations are handled above"),
             };
-            fields["action"] = json!(action);
-            Operation::Command(serde_json::from_value(fields).map_err(|error| error.to_string())?)
+            command.validate().map_err(|error| error.to_string())?;
+            Operation::Command(command)
         }
     };
-    if let Operation::Command(command) = &operation {
-        command.validate().map_err(|error| error.to_string())?;
-    }
     Ok((profile, operation))
 }
 
@@ -159,18 +328,12 @@ pub fn presentation(arguments: &Value) -> (String, Option<String>) {
         "save_download" => ("Save download", text("download_id")),
         "discard_download" => ("Discard download", text("download_id")),
         "choose_files" => ("Upload files", None),
+        "adblock" if arguments.get("level").is_some() => ("Set ad blocking", text("level")),
+        "adblock" => ("Check ad blocking", None),
+        "request_takeover" => ("Request browser takeover", None),
         _ => ("Browser", None),
     };
     (title.to_owned(), target)
-}
-
-fn download_id(arguments: &Value) -> Result<String, String> {
-    arguments
-        .get("download_id")
-        .and_then(Value::as_str)
-        .filter(|id| valid_download_id(id))
-        .map(str::to_owned)
-        .ok_or_else(|| "Give the download_id from the downloads list.".to_owned())
 }
 
 /// True when the operation only reads, so a cancelled run may drop it. Anything that acts
@@ -181,7 +344,10 @@ pub(crate) fn is_observation(arguments: &Value) -> bool {
             !command.is_input() && !matches!(command, BrowserCommand::Screenshot)
         }
         Operation::Downloads => true,
-        Operation::SaveDownload(_) | Operation::DiscardDownload(_) => false,
+        Operation::RequestTakeover(_)
+        | Operation::SaveDownload(_)
+        | Operation::DiscardDownload(_)
+        | Operation::ChooseFiles { .. } => false,
     })
 }
 
@@ -196,6 +362,9 @@ pub(crate) async fn execute(
     run_id: &str,
     call: &ToolCall,
 ) -> ProjectToolResult {
+    if let Err(error) = require_browser_grant(database, owner, request.bot_id.as_deref()).await {
+        return failed(error.to_string());
+    }
     let (profile, operation) = match parse(&call.arguments) {
         Ok(parsed) => parsed,
         Err(message) => return failed(message),
@@ -213,7 +382,21 @@ pub(crate) async fn execute(
     .await
 }
 
-#[cfg(target_os = "linux")]
+async fn require_browser_grant(
+    database: &Database,
+    owner: &str,
+    bot_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(id) = bot_id {
+        let bot = crate::storage::db::queries::bots::by_id(database, owner, id).await?;
+        anyhow::ensure!(
+            bot.is_some_and(|bot| bot.browser),
+            "This bot may not use its browser."
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn perform(
     database: &Database,
@@ -225,24 +408,40 @@ async fn perform(
     profile: Option<&str>,
     operation: Operation,
 ) -> ProjectToolResult {
-    let profile =
-        match super::service::resolve_profile(database, data_dir, owner, profile, true).await {
-            Ok(id) => id,
-            Err(error) => return browser_failed(error),
-        };
+    let profile = match super::service::resolve_profile(database, owner, profile, true).await {
+        Ok(id) => id,
+        Err(error) => return browser_failed(error),
+    };
     let profile = profile.as_str();
     match operation {
-        Operation::Command(mut command) => {
-            if let BrowserCommand::ChooseFiles {
-                project_directory_id,
-                ..
-            } = &mut command
-            {
-                let Some(project) = request.project_directory_id.clone() else {
-                    return failed("This run has no project for its attachments.");
-                };
-                *project_directory_id = project;
-            }
+        Operation::RequestTakeover(reason) => match agent_request_takeover(
+            database, handles, owner, run_id, request, profile, reason,
+        )
+        .await
+        {
+            Ok(()) => ok(
+                "Asked the owner to take over this tab. They can hand it back from the browser.",
+            ),
+            Err(error) => browser_failed(error),
+        },
+        operation @ (Operation::Command(_) | Operation::ChooseFiles { .. }) => {
+            let command = match operation {
+                Operation::Command(command) => command,
+                Operation::ChooseFiles {
+                    attachment_ids,
+                    chooser,
+                } => {
+                    let Some(project_directory_id) = request.project_directory_id.clone() else {
+                        return failed("This run has no project for its attachments.");
+                    };
+                    BrowserCommand::ChooseFiles {
+                        project_directory_id,
+                        attachment_ids,
+                        chooser,
+                    }
+                }
+                _ => unreachable!("not a page command"),
+            };
             match agent_command(
                 database, handles, data_dir, owner, run_id, request, profile, command,
             )
@@ -265,7 +464,8 @@ async fn perform(
                 "Saved download {id} as attachment {} ({}).",
                 attachment.file.id, attachment.file.name
             )),
-            Err(error) => browser_failed(error),
+            Err(error @ BrowserError::UnknownOutcome { .. }) => browser_failed(error),
+            Err(error) => failed(error.message_with_details()),
         },
         Operation::DiscardDownload(id) => {
             match agent_discard_download(database, data_dir, owner, profile, &id).await {
@@ -276,49 +476,18 @@ async fn perform(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::too_many_arguments)]
-async fn perform(
-    database: &Database,
-    handles: &RuntimeHandles,
-    data_dir: &Path,
-    owner: &str,
-    request: &AdmittedRunRequest,
-    run_id: &str,
-    profile: Option<&str>,
-    operation: Operation,
-) -> ProjectToolResult {
-    let _ = (
-        database, handles, data_dir, owner, request, run_id, profile, operation,
-    );
-    failed("Browser automation runs on Linux runtimes only.")
-}
-
-/// The outcome recorded for a call. A browser call whose effect outcome is unknown
-/// reports that, so the run does not treat a possibly acted-on call as a plain failure.
-pub(crate) fn unknown_outcome(result: &ProjectToolResult) -> bool {
-    !result.ok
-        && matches!(
-            serde_json::from_str::<kanto_contracts::browser::BrowserError>(&result.output),
-            Ok(kanto_contracts::browser::BrowserError::UnknownOutcome { .. })
-        )
-}
-
-/// A failed browser call. An unknown outcome travels as its typed error, which the common
-/// invocation records as the canonical Unknown outcome.
-#[cfg(target_os = "linux")]
+/// Classify an unknown outcome before its message is redacted.
 fn browser_failed(error: BrowserError) -> ProjectToolResult {
     match error {
-        error @ BrowserError::UnknownOutcome { .. } => {
-            failed(serde_json::to_string(&error).expect("browser error serialization"))
-        }
+        BrowserError::UnknownOutcome { detail } => unknown(detail),
+        // Why the browser could not start, in one plain sentence without paths.
+        error @ BrowserError::Unavailable { .. } => failed(error.message_with_details()),
         error => failed(error.to_string()),
     }
 }
 
 /// The text the model reads back: any snapshot text, then the page address, the open tabs
 /// with their ids for later `tabs` calls, and any file chooser waiting for files.
-#[cfg(target_os = "linux")]
 fn render(outcome: Outcome) -> String {
     let view = outcome.view;
     let mut lines: Vec<String> = Vec::new();
@@ -346,7 +515,6 @@ fn render(outcome: Outcome) -> String {
 }
 
 /// One line per download: its id, name, state and what is known about it.
-#[cfg(target_os = "linux")]
 fn render_downloads(downloads: &[BrowserDownload]) -> String {
     if downloads.is_empty() {
         return "No browser downloads.".into();
@@ -404,6 +572,10 @@ mod tests {
             shown(json!({"operation": "tabs", "action": "close", "tab": 2})),
             ("Close tab".into(), None)
         );
+        assert_eq!(
+            shown(json!({"operation": "adblock", "level": "aggressive"})),
+            ("Set ad blocking".into(), Some("aggressive".into()))
+        );
         assert_eq!(shown(json!({})), ("Browser".into(), None));
     }
 
@@ -418,11 +590,41 @@ mod tests {
             operation,
             Operation::Command(BrowserCommand::SelectTab { tab: 2 })
         );
-        let (_, operation) = parse(&json!({"operation": "scroll", "dy": 300})).unwrap();
-        assert_eq!(
-            operation,
-            Operation::Command(BrowserCommand::Wheel { dx: 0, dy: 300 })
-        );
+        let schema = jsonschema::validator_for(&schema()).unwrap();
+        for (args, command) in [
+            (
+                json!({"operation": "scroll", "dy": 300}),
+                BrowserCommand::Wheel { dx: 0, dy: 300 },
+            ),
+            (
+                json!({"operation": "scroll", "dx": 0.0, "dy": 300}),
+                BrowserCommand::Wheel { dx: 0, dy: 300 },
+            ),
+            (json!({"operation": "tabs"}), BrowserCommand::Tabs),
+            (
+                json!({"operation": "adblock", "tab": 2}),
+                BrowserCommand::Adblock {
+                    tab: Some(2),
+                    level: None,
+                    scope: BrowserAdblockScope::Tab,
+                },
+            ),
+            (
+                json!({"operation": "adblock", "level": "off", "scope": "site"}),
+                BrowserCommand::Adblock {
+                    tab: None,
+                    level: Some(BrowserAdblockLevel::Off),
+                    scope: BrowserAdblockScope::Site,
+                },
+            ),
+            (
+                json!({"operation": "tabs", "action": "new"}),
+                BrowserCommand::NewTab { url: None },
+            ),
+        ] {
+            assert!(schema.is_valid(&args), "{args}");
+            assert_eq!(parse(&args).unwrap().1, Operation::Command(command));
+        }
     }
 
     #[test]
@@ -433,6 +635,24 @@ mod tests {
         assert!(parse(&json!({"operation": "launch"})).is_err());
         assert!(parse(&json!({"operation": "snapshot", "profile": "../host"})).is_err());
         assert!(parse(&json!({"operation": "press", "key": "a;b"})).is_err());
+        assert!(parse(&json!({"operation": "scroll", "dyy": 300})).is_err());
+        assert!(parse(&json!({"operation": "snapshot", "url": "https://example.com/"})).is_err());
+        assert!(parse(&json!({"operation": "adblock", "scope": "site"})).is_err());
+        let schema = jsonschema::validator_for(&schema()).unwrap();
+        for args in [
+            json!({"operation": "tabs", "action": "list", "tab": 1}),
+            json!({"operation": "tabs", "tab": 2}),
+            json!({"operation": "tabs", "action": "new", "url": null}),
+            json!({"operation": "tabs", "action": "select"}),
+            json!({"operation": "downloads", "download_id": DOWNLOAD}),
+            json!({"operation": "scroll", "dx": 0.5, "dy": 300}),
+            json!({"operation": "scroll", "dx": 10001.0}),
+            json!({"operation": "adblock", "level": "max"}),
+            json!({"operation": "adblock", "tab": 0}),
+        ] {
+            assert!(!schema.is_valid(&args), "{args}");
+            assert!(parse(&args).is_err(), "{args}");
+        }
     }
 
     #[test]
@@ -442,6 +662,10 @@ mod tests {
             &json!({"operation": "tabs", "action": "list"})
         ));
         assert!(is_observation(&json!({"operation": "downloads"})));
+        assert!(is_observation(&json!({"operation": "adblock"})));
+        assert!(!is_observation(
+            &json!({"operation": "adblock", "level": "off"})
+        ));
         assert!(!is_observation(&json!({"operation": "screenshot"})));
         assert!(!is_observation(
             &json!({"operation": "tabs", "action": "select", "tab": 2})
@@ -477,11 +701,10 @@ mod tests {
             )
             .unwrap()
             .1,
-            Operation::Command(BrowserCommand::ChooseFiles {
-                project_directory_id: "run".into(),
+            Operation::ChooseFiles {
                 attachment_ids: vec!["att_1".into()],
                 chooser: "c1".into(),
-            })
+            }
         );
         assert!(parse(
             &json!({"operation": "choose_files", "attachment_ids": [], "chooser": "c1"})
@@ -493,5 +716,46 @@ mod tests {
         )
         .is_err());
         assert!(parse(&json!({"operation": "choose_files", "attachment_ids": ["att_1"]})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_grant_is_checked_for_the_current_owned_bot() {
+        let database = Database::connect("sqlite::memory:").await.unwrap();
+        crate::storage::db::migrations::canonical::migrate(&database)
+            .await
+            .unwrap();
+        let owner = crate::identity::Principal::verified("owner".into(), "admin".into());
+        let mut draft = kanto_contracts::bots::NewBot {
+            name: "Research".into(),
+            agent_id: "lead".into(),
+            ..Default::default()
+        };
+        let bot = crate::bots::create(&database, &owner, &draft)
+            .await
+            .unwrap();
+        assert!(require_browser_grant(&database, "owner", None)
+            .await
+            .is_ok());
+        assert!(require_browser_grant(&database, "owner", Some(&bot.id))
+            .await
+            .is_err());
+        draft.browser = true;
+        let edit = kanto_contracts::bots::UpdateBot {
+            id: bot.id.clone(),
+            expected_revision: bot.revision,
+            draft,
+        };
+        crate::bots::update(&database, &owner, &edit).await.unwrap();
+        assert!(require_browser_grant(&database, "owner", Some(&bot.id))
+            .await
+            .is_ok());
+        assert!(require_browser_grant(&database, "other", Some(&bot.id))
+            .await
+            .is_err());
     }
 }

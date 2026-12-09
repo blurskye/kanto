@@ -1,10 +1,8 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/chat/chat_screen.dart';
 import 'package:kanto/src/chat/pending_sends.dart';
+import 'package:kanto/src/chat/tool_views.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/theme.dart';
@@ -12,9 +10,11 @@ import 'package:kanto/src/theme.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
 
+
+
 // The opening of mock-crisp/src/lib/showcase.ts, with the bridge's captured
 // presentation shape (mobile_bridge/src/transcript.rs::full_tool_details).
-final _history = api.ChatHistory(
+final _history = api.ChatHistory(writers: [], times: [],
   rows: [
     const api.ChatRow.user(
       steered: false,
@@ -43,27 +43,47 @@ final _history = api.ChatHistory(
       state: api.ToolState.succeeded,
       details:
           '{"run_id":"sources-run"}\n\nRaw presentation:\n{"version":1,"kind":"delegate","title":"Delegate","target":"Sisyphus","arguments":{"agent_id":"Sisyphus","task":"Check the sources","background":true}}',
+      presentation: api.PhoneToolPresentation(
+        kind: 'delegate',
+        agent: 'Sisyphus',
+        task: 'Check the sources',
+        background: true,
+        workerRunId: 'sources-run',
+        askHasCall: false,
+        sources: [],
+      ),
       files: [],
       inGroup: true,
       scriptCall: false,
     ),
-    api.ChatRow.tool(
+    const api.ChatRow.tool(
       id: 'search',
       title: 'Search',
       target: 'sample size validation methodology',
       state: api.ToolState.succeeded,
       details:
-          '3 illustrative source results\n1. Research methodology — sample design\n2. Validation notes — independent controls\n3. Project guide — preserving evidence\n\nRaw presentation:\n${jsonEncode({
-            'kind': 'search',
-            'sources': {
-              'links': [
-                {'title': 'Research methodology — sample design', 'url': 'https://example.org/research/methodology/sample-design', 'excerpt': 'Report a window only once it holds the minimum number of observations; anything smaller is provisional.'},
-                {'title': 'Validation notes — independent controls', 'url': 'https://example.org/research/validation/independent-controls', 'excerpt': 'Each result is reviewed on its own, with the evidence that produced it attached.'},
-                {'title': 'Project guide — preserving evidence', 'url': 'https://example.org/research/guide/preserving-evidence', 'excerpt': 'Keep the observations and the validation outcome together, so a number can always be traced.'},
-              ],
-              'more': false,
-            },
-          })}',
+          '3 illustrative source results\n1. Research methodology — sample design\n2. Validation notes — independent controls\n3. Project guide — preserving evidence',
+      presentation: api.PhoneToolPresentation(
+        kind: 'search',
+        askHasCall: false,
+        sources: [
+          api.PhoneToolSource(
+            title: 'Research methodology — sample design',
+            url: 'https://example.org/research/methodology/sample-design',
+            excerpt: 'Report a window only once it holds the minimum number of observations; anything smaller is provisional.',
+          ),
+          api.PhoneToolSource(
+            title: 'Validation notes — independent controls',
+            url: 'https://example.org/research/validation/independent-controls',
+            excerpt: 'Each result is reviewed on its own, with the evidence that produced it attached.',
+          ),
+          api.PhoneToolSource(
+            title: 'Project guide — preserving evidence',
+            url: 'https://example.org/research/guide/preserving-evidence',
+            excerpt: 'Keep the observations and the validation outcome together, so a number can always be traced.',
+          ),
+        ],
+      ),
       files: [],
       inGroup: true,
       scriptCall: false,
@@ -106,7 +126,7 @@ void main() {
             chatId: 4,
             name: 'Sisyphus',
             assignment: 'Check the sources',
-            status: 'Done',
+            status: api.PhoneWorkerStatus.done,
             active: false,
           ),
         ];
@@ -127,7 +147,6 @@ void main() {
               machineId: 'm1',
               chatId: 3,
               title: 'Sample-size guard review',
-              onNewChat: () {},
               pendingSends: PendingSends(),
             ),
           ),
@@ -139,15 +158,17 @@ void main() {
       );
       scroll.position.jumpTo(scroll.position.maxScrollExtent);
       await tester.pumpAndSettle();
-      // Full view already opens completed activity.
-      const heading = 'Spawned agent · Sisyphus · Check the sources';
-      final paragraph = tester.renderObject<RenderParagraph>(
-        find.text(heading),
+      // The spawned agent is the mock's work card: its name, then its task
+      // on the same line.
+      Finder inCard(String text) => find.descendant(
+        of: find.byType(SpawnCard),
+        matching: find.text(text),
       );
-      final boxes = paragraph.getBoxesForSelection(
-        TextSelection(baseOffset: 0, extentOffset: heading.length),
+      expect(inCard('Sisyphus'), findsOneWidget);
+      expect(
+        tester.getTopLeft(inCard('Check the sources')).dy,
+        tester.getTopLeft(inCard('Sisyphus')).dy,
       );
-      expect(boxes.map((box) => box.top).toSet().length, 1);
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/tool_full_${brightness.name}.png'),

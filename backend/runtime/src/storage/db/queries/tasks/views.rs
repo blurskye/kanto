@@ -1,13 +1,13 @@
 //! Task execution reads, bounded discovery pages, submission reconciliation and
 //! authorization-scoped owner lookups. Domain callers keep the policy decisions.
 
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 use kanto_contracts::runs::RunLifecycleState;
 use kanto_contracts::tasks::{TaskExecutionStatus, TaskHandle, TaskPage, TaskSummary, TaskView};
 
 macro_rules! view_sql {
     () => {
-        "select t.task_id,r.chat_id,t.run_id,t.objective,t.criteria_json,t.caller_chat_id,t.bot_id,r.lifecycle_status,substr(r.error,1,512),t.limits_json,t.model_used,t.tool_used,t.deadline,t.limit_reason from task_executions t join agent_runs r on r.id=t.run_id join users u on u.id=t.principal_id where t.principal_id=$1 and u.enabled=true and u.role='admin'"
+        "select t.task_id,r.chat_id,t.run_id,t.objective,t.criteria_json,t.caller_chat_id,t.bot_id,r.lifecycle_status,substr(r.error,1,512),t.limits_json,t.model_used,t.tool_used,t.deadline,t.limit_reason,case when json_valid(r.request_json) then json_extract(r.request_json,'$.workflow') is null else false end from task_executions t join agent_runs r on r.id=t.run_id join users u on u.id=t.principal_id where t.principal_id=$1 and u.enabled=true and u.role='admin'"
     };
 }
 
@@ -26,6 +26,7 @@ type ViewRow = (
     i64,
     i64,
     Option<String>,
+    bool,
 );
 
 fn decode_view(row: ViewRow) -> anyhow::Result<TaskView> {
@@ -44,6 +45,7 @@ fn decode_view(row: ViewRow) -> anyhow::Result<TaskView> {
         tools,
         deadline,
         limit_reason,
+        can_steer,
     ) = row;
     let execution_status = status_value(&status)?;
     Ok(TaskView {
@@ -62,6 +64,7 @@ fn decode_view(row: ViewRow) -> anyhow::Result<TaskView> {
         model_attempts_used: models.try_into()?,
         tool_calls_used: tools.try_into()?,
         deadline,
+        can_steer,
         limit_reason,
     })
 }
@@ -90,12 +93,27 @@ pub async fn find_task_view(
     row.map(decode_view).transpose()
 }
 
+pub(crate) async fn owned_run_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    task: i64,
+) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "select t.run_id from task_executions t join users u on u.id=t.principal_id
+         where t.principal_id=$1 and t.task_id=$2 and u.enabled=true and u.role='admin'",
+    )
+    .bind(principal)
+    .bind(task)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?)
+}
+
 pub async fn list_tasks(
     database: &Database,
     principal_id: &str,
     before: Option<i64>,
 ) -> anyhow::Result<TaskPage> {
-    let query="select t.task_id,t.chat_id,t.run_id,substr(t.objective,1,512),length(t.objective)>512,r.lifecycle_status from task_executions t join agent_runs r on r.id=t.run_id join users u on u.id=t.principal_id where t.principal_id=$1 and u.enabled=true and u.role='admin' and t.task_id<$2 order by t.task_id desc limit 33";
+    let query="select t.task_id,r.chat_id,t.run_id,substr(t.objective,1,512),length(t.objective)>512,r.lifecycle_status from task_executions t join agent_runs r on r.id=t.run_id join users u on u.id=t.principal_id where t.principal_id=$1 and u.enabled=true and u.role='admin' and t.task_id<$2 order by t.task_id desc limit 33";
     let mut rows: Vec<(i64, i64, String, String, bool, String)> = {
         let p = database.pool();
         sqlx::query_as(query)
@@ -155,12 +173,27 @@ pub async fn task_owner_for_run(database: &Database, run: &str) -> anyhow::Resul
     })
 }
 
-pub async fn task_owners_for_chat(database: &Database, chat: i64) -> anyhow::Result<Vec<String>> {
-    let q="with recursive attempts(principal_id,id) as (select principal_id,run_id from task_executions union all select a.principal_id,r.previous_run_id from attempts a join agent_runs r on r.id=a.id where r.previous_run_id is not null) select distinct a.principal_id from attempts a join agent_runs r on coalesce(r.root_run_id,r.id)=a.id where r.chat_id=$1";
-    Ok({
-        let p = database.pool();
-        sqlx::query_scalar(q).bind(chat).fetch_all(p).await?
-    })
+// Start with this chat's run roots (also covers worker chats). Follow
+// successors by previous_run_id to the attempt now bound to a task.
+const TASK_CHAT_OWNERS: &str = "with recursive attempts(id) as (
+    select coalesce(root_run_id,id) from agent_runs where chat_id=$1
+    and json_extract(case when json_valid(request_json) then request_json end,'$.project_resume_chat') is null
+    union
+    select r.id from attempts a join agent_runs r on r.previous_run_id=a.id
+)
+select principal_id from task_executions where chat_id=$1
+union
+select t.principal_id from attempts a join task_executions t on t.run_id=a.id
+join agent_runs root on root.id=t.run_id where t.chat_id is not null or root.chat_id<>$1";
+
+pub(crate) async fn task_chat_owners_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    chat: i64,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(TASK_CHAT_OWNERS)
+        .bind(chat)
+        .fetch_all(&mut **tx.transaction_mut())
+        .await?)
 }
 
 pub async fn active_page(

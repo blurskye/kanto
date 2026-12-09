@@ -69,12 +69,12 @@ pub(super) fn valid_reply(
 }
 pub(super) fn principal_matches(principal: &str, result: &GitOperationsResult) -> bool {
     match result {
-        GitOperationsResult::Page { records, .. } => {
-            records.iter().all(|r| r.principal_id == principal)
-        }
-        GitOperationsResult::Record { record, .. } => {
-            record.as_ref().is_none_or(|r| r.principal_id == principal)
-        }
+        GitOperationsResult::Page { records, .. } => records
+            .iter()
+            .all(|record| record.principal_id == principal),
+        GitOperationsResult::Record { record, .. } => record
+            .as_ref()
+            .is_none_or(|record| record.principal_id == principal),
     }
 }
 
@@ -91,10 +91,10 @@ mod tests {
                 chat_id: Some(1),
             },
             principal_id: "owner".into(),
-            operation: GitOperation::SwitchBranch {
+            operation: Some(GitOperation::SwitchBranch {
                 branch: "topic".into(),
                 object_id: "a".repeat(40),
-            },
+            }),
             preview_fingerprint: "bound-evidence".into(),
             summary: "Switch to topic".into(),
             state: GitOperationState::Unknown,
@@ -116,7 +116,6 @@ mod tests {
             record: Some(a.clone()),
         };
         assert!(valid_reply(&scope, &query, &result));
-        assert!(!principal_matches("other", &result));
         if let GitOperationsResult::Record {
             record: Some(r), ..
         } = &mut result

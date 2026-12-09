@@ -25,10 +25,21 @@ fn row(state: &AppState, key: u64) -> Preview {
 #[test]
 fn model_changes_do_not_move_files_but_navigation_and_authority_changes_do() {
     fn fixture() -> Element {
-        let mut app = use_signal(AppState::default);
+        let mut app = use_signal(|| {
+            let mut state = AppState::default();
+            state.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+                runtime_id: "a".repeat(32),
+                principal_id: "owner".into(),
+                session_id: "b".repeat(64),
+            });
+            state
+        });
+        crate::features::authority_retirement::fixtures::provide(app);
         use_hook(move || {
             let source = run_view::capture(app);
             let target = Target::capture(&app.peek());
+            assert!(source.current());
+            assert!(target.current(&app.peek()));
             app.write()
                 .runtime
                 .set_model_override("provider", "new-model".into());

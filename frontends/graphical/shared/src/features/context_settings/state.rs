@@ -1,6 +1,6 @@
 //! Retained context and ordinary-chat policy share one configuration CAS owner.
 use super::budget::BudgetDraft;
-use kanto_contracts::configuration::{Configuration, TailFile};
+use kanto_contracts::configuration::{CompactionMode, Configuration, TailFile};
 use std::collections::BTreeMap;
 #[derive(Clone)]
 pub(crate) struct Draft {
@@ -9,6 +9,8 @@ pub(crate) struct Draft {
     pub instruction_bundles: Vec<kanto_contracts::extension_settings::ExtensionRef>,
     pub tails: BTreeMap<String, Option<TailFile>>,
     pub retained_tails: BTreeMap<String, TailFile>,
+    // An explicit switch choice can equal the stale base after a conflict.
+    compaction_edit: Option<CompactionMode>,
     pub compaction_percent: String,
     pub goal_turns: String,
     pub tail_cadence: BTreeMap<String, String>,
@@ -16,6 +18,8 @@ pub(crate) struct Draft {
     budget_base: BudgetDraft,
     operation: u64,
     retained_after_ack: bool,
+    tried_edit: Option<u64>,
+    needs_review: bool,
     pub edit: u64,
     pub composing: bool,
     pub pending: bool,
@@ -55,13 +59,12 @@ impl Draft {
             budget_base: chat_budget,
             operation: 0,
             retained_after_ack: false,
-            common: base.preferences.custom_instructions.clone(),
+            tried_edit: None,
+            needs_review: false,
+            common: base.primary_agent_prompt_text().to_owned(),
             instruction_bundles: base.preferences.instruction_bundles.clone(),
-            compaction_percent: base
-                .preferences
-                .context
-                .compaction_trigger_percent
-                .to_string(),
+            compaction_edit: None,
+            compaction_percent: base.preferences.model_rules.all.compact_at().to_string(),
             goal_turns: base.preferences.context.goal_turn_limit.to_string(),
             tails: base
                 .agents
@@ -95,20 +98,30 @@ impl Draft {
             .checked_add(1)
             .expect("context edit generation exhausted");
     }
+    pub(super) fn compaction(&self) -> CompactionMode {
+        self.compaction_edit
+            .unwrap_or(self.base.preferences.model_rules.all.compaction())
+    }
+    pub(super) fn choose_compaction(&mut self, mode: CompactionMode) {
+        self.compaction_edit = Some(mode);
+        self.edited();
+    }
     pub fn budget_dirty(&self) -> bool {
         !self.chat_budget.same_choices(&self.budget_base)
     }
     pub fn dirty(&self) -> bool {
         self.retained_after_ack
             || self.budget_dirty()
-            || self.common != self.base.preferences.custom_instructions
+            || self.common != self.base.primary_agent_prompt_text()
             || self.instruction_bundles != self.base.preferences.instruction_bundles
+            || self.compaction_edit.is_some()
             || self.compaction_percent
                 != self
                     .base
                     .preferences
-                    .context
-                    .compaction_trigger_percent
+                    .model_rules
+                    .all
+                    .compact_at()
                     .to_string()
             || self.goal_turns != self.base.preferences.context.goal_turn_limit.to_string()
             || self.base.agents.iter().any(|a| {
@@ -139,6 +152,9 @@ impl Draft {
                         .is_some_and(|v| v.parse::<u32>().is_ok_and(|v| (1..=1000).contains(&v)))
                 })
     }
+    pub(super) fn should_autosave(&self) -> bool {
+        !self.needs_review && self.tried_edit != Some(self.edit) && self.request().is_some()
+    }
     pub fn request(&self) -> Option<Configuration> {
         if self.pending || self.composing || !self.dirty() || !self.numbers_valid() {
             return None;
@@ -147,10 +163,15 @@ impl Draft {
         if !kanto_contracts::configuration::valid_instruction_selection(&self.instruction_bundles) {
             return None;
         }
-        value.preferences.custom_instructions = self.common.clone();
+        value.set_primary_agent_prompt_text(self.common.clone());
         value.preferences.instruction_bundles = self.instruction_bundles.clone();
-        value.preferences.context.compaction_trigger_percent =
-            self.compaction_percent.parse().ok()?;
+        if let Some(mode) = self.compaction_edit {
+            value.preferences.model_rules.all.compaction = Some(mode);
+        }
+        let compact_at = self.compaction_percent.parse().ok()?;
+        if compact_at != self.base.preferences.model_rules.all.compact_at() {
+            value.preferences.model_rules.all.compact_at = Some(compact_at);
+        }
         value.preferences.context.goal_turn_limit = self.goal_turns.parse().ok()?;
         value.preferences.chat_budget = self.chat_budget.policy().ok()?;
         for agent in &mut value.agents {
@@ -187,9 +208,11 @@ impl Draft {
     pub fn save_edit_current(&self, capture: SaveCapture) -> bool {
         self.save_current(capture) && self.edit == capture.edit && !self.composing
     }
-    pub fn rejected(&mut self, capture: SaveCapture) {
+    pub(super) fn rejected(&mut self, capture: SaveCapture, needs_review: bool) {
         if self.save_current(capture) {
             self.pending = false;
+            self.tried_edit = Some(capture.edit);
+            self.needs_review |= needs_review;
             self.advance_operation();
         }
     }
@@ -210,6 +233,7 @@ impl Draft {
         let matched = form && self.edit == edit && !self.composing;
         // A late ACK never clears a newer edit, even after edit -> Undo -> equal bytes.
         if form {
+            self.tried_edit = Some(edit);
             self.retained_after_ack = !matched;
         }
         if matched && self.chat_budget.policy() == Ok(saved.preferences.chat_budget) {
@@ -218,20 +242,22 @@ impl Draft {
             self.budget_base = BudgetDraft::new(saved.preferences.chat_budget);
         }
         self.pending = false;
+        self.needs_review = false;
         self.advance_operation();
+        if self.edit == edit
+            && self.compaction_edit == Some(saved.preferences.model_rules.all.compaction())
+        {
+            self.compaction_edit = None;
+        }
         if matched {
-            self.common = saved.preferences.custom_instructions.clone();
+            self.common = saved.primary_agent_prompt_text().to_owned();
             self.instruction_bundles = saved.preferences.instruction_bundles.clone();
             self.tails = saved
                 .agents
                 .iter()
                 .map(|a| (a.id.clone(), a.tail.clone()))
                 .collect();
-            self.compaction_percent = saved
-                .preferences
-                .context
-                .compaction_trigger_percent
-                .to_string();
+            self.compaction_percent = saved.preferences.model_rules.all.compact_at().to_string();
             self.goal_turns = saved.preferences.context.goal_turn_limit.to_string();
             for agent in &saved.agents {
                 if let Some(tail) = &agent.tail {
@@ -262,6 +288,11 @@ impl Draft {
             return false;
         }
         let saved = reviewed.saved.clone();
+        if !self.dirty() && !self.pending {
+            self.base = saved;
+            self.discard();
+            return true;
+        }
         let budget_untouched = !self.budget_dirty() && !self.retained_after_ack;
         if self.budget_base.policy() != Ok(saved.preferences.chat_budget) {
             self.budget_base = BudgetDraft::new(saved.preferences.chat_budget);
@@ -269,9 +300,49 @@ impl Draft {
         if budget_untouched {
             self.chat_budget = self.budget_base.clone();
         }
-        // Newly added profiles inherit the actually reviewed saved row. Existing
-        // profile drafts, including disabled paths/numeric text, stay mounted.
+        if self.common == self.base.primary_agent_prompt_text() {
+            self.common = saved.primary_agent_prompt_text().to_owned();
+        }
+        if self.instruction_bundles == self.base.preferences.instruction_bundles {
+            self.instruction_bundles = saved.preferences.instruction_bundles.clone();
+        }
+        let old = &self.base.preferences.context;
+        let new = &saved.preferences.context;
+        if self.compaction_percent
+            == self
+                .base
+                .preferences
+                .model_rules
+                .all
+                .compact_at()
+                .to_string()
+        {
+            self.compaction_percent = saved.preferences.model_rules.all.compact_at().to_string();
+        }
+        if self.goal_turns == old.goal_turn_limit.to_string() {
+            self.goal_turns = new.goal_turn_limit.to_string();
+        }
         for agent in &saved.agents {
+            if let Some(previous) = self.base.agents.iter().find(|p| p.id == agent.id) {
+                if self.tails.get(&agent.id) == Some(&previous.tail)
+                    && self.tail_cadence.get(&agent.id)
+                        == Some(
+                            &previous
+                                .tail
+                                .clone()
+                                .unwrap_or_default()
+                                .every_turns
+                                .to_string(),
+                        )
+                {
+                    self.tails.insert(agent.id.clone(), agent.tail.clone());
+                    if let Some(tail) = &agent.tail {
+                        self.retained_tails.insert(agent.id.clone(), tail.clone());
+                        self.tail_cadence
+                            .insert(agent.id.clone(), tail.every_turns.to_string());
+                    }
+                }
+            }
             self.tails
                 .entry(agent.id.clone())
                 .or_insert_with(|| agent.tail.clone());
@@ -291,6 +362,7 @@ impl Draft {
         }
         self.base = saved;
         self.pending = false;
+        self.needs_review = false;
         self.advance_operation();
         self.edited();
         true
@@ -331,7 +403,7 @@ mod tests {
             base.preferences.display_name
         );
         assert_eq!(
-            request.preferences.custom_instructions.as_bytes(),
+            request.primary_agent_prompt_text().as_bytes(),
             draft.common.as_bytes()
         );
         let edit = draft.edit;
@@ -393,8 +465,9 @@ mod tests {
                 .request()
                 .unwrap()
                 .preferences
-                .context
-                .compaction_trigger_percent,
+                .model_rules
+                .all
+                .compact_at(),
             81
         );
     }
@@ -432,13 +505,20 @@ mod tests {
         draft.edited();
         let mut saved = base;
         saved.revision = 2;
-        saved.preferences.compaction = kanto_contracts::configuration::CompactionMode::Native;
+        saved.preferences.model_rules.all.compaction =
+            Some(kanto_contracts::configuration::CompactionMode::Provider);
         draft.acknowledge(saved, draft.edit, false);
         assert_eq!(draft.common, "draft");
         assert!(draft.dirty());
         assert_eq!(
-            draft.request().unwrap().preferences.compaction,
-            kanto_contracts::configuration::CompactionMode::Native
+            draft
+                .request()
+                .unwrap()
+                .preferences
+                .model_rules
+                .all
+                .compaction(),
+            kanto_contracts::configuration::CompactionMode::Provider
         );
     }
 }

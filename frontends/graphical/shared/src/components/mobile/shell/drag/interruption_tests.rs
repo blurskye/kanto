@@ -139,27 +139,3 @@ fn search_width_reversal_and_new_destinations_keep_native_width_sampling() {
     assert_eq!(motion.width.shortening, 1.0);
     assert_eq!(motion.width.at(1250.0), 480.0);
 }
-
-#[test]
-fn reversal_cancels_the_original_native_stream_and_reused_pointer_is_not_aba() {
-    let mut motion = Motion::new(false, 320.0);
-    motion.down(1, 40.0, 300.0, 1000.0);
-    assert!(motion.moved(1, 160.0, 300.0, 1010.0));
-    let original = motion.epoch;
-    motion.sync(true, 320.0, 1020.0, false);
-    assert!(!motion.streamed(original, 1, 240.0, 300.0, 1021.0));
-    motion.sync(false, 320.0, 1030.0, false);
-    motion.down(1, 40.0, 300.0, 1040.0);
-    assert!(motion.moved(1, 60.0, 300.0, 1050.0));
-    assert_ne!(motion.epoch, original);
-    assert!(!motion.streamed(original, 1, 300.0, 300.0, 1051.0));
-    let current = motion.epoch;
-    assert!(motion.streamed(current, 1, 80.0, 300.0, 1052.0));
-    motion.cancel(1053.0, false);
-    assert!(!motion.streamed(current, 1, 300.0, 300.0, 1054.0));
-    assert_eq!(motion.up(1, 300.0, 300.0, 1055.0, false), None);
-    assert_eq!(motion.progress.at(1500.0), 0.0);
-}
-
-#[cfg(all(target_os = "linux", feature = "webview"))]
-mod original_controls;

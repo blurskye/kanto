@@ -16,10 +16,9 @@ class PackageLayoutTest(unittest.TestCase):
         self.assertEqual(errors, [])
         members = gate.load(gate.ROOT / "Cargo.toml")["workspace"]["members"]
         self.assertEqual(counts["manifests"], len(members))
-        self.assertGreaterEqual(counts["build_scripts"], 2)
-        self.assertGreaterEqual(counts["dioxus_configs"], 3)
+        self.assertGreaterEqual(counts["dioxus_configs"], 1)
 
-    def test_missing_member_build_script_and_include_are_reported(self):
+    def test_member_build_script_and_source_paths(self):
         with tempfile.TemporaryDirectory(prefix="kanto-layout-") as directory:
             root = Path(directory)
             (root / "Cargo.toml").write_text('[workspace]\nmembers = ["moved/pkg"]\n')
@@ -27,11 +26,23 @@ class PackageLayoutTest(unittest.TestCase):
             (pkg / "src").mkdir(parents=True)
             (pkg / "Cargo.toml").write_text(
                 '[package]\nname = "kanto-fixture"\nversion = "0.1.0"\nedition = "2021"\n'
-                'build = "../../scripts/native-build.rs"\n')
-            (pkg / "src/lib.rs").write_text('const CSS: &str = include_str!("assets/sheet.css");\n')
-            errors, _ = gate.check(root)
+                'build = "../../scripts/build.rs"\n')
+            (pkg / "src/lib.rs").write_text(
+                'const CSS: &str = include_str!("assets/sheet.css");\n'
+                'const RAW: &str = r#include_str!(r#"assets/raw.css"#);\n'
+                'const LOCAL: Asset = asset!("./local.svg");\n'
+                'const CRATE: Asset = asset!("/crate.svg");\n'
+                'const MISSING_LOCAL: Asset = asset!("./wrong.svg");\n')
+            (pkg / "src/local.svg").touch()
+            (pkg / "crate.svg").touch()
+            (pkg / "wrong.svg").touch()
+            errors, counts = gate.check(root)
+            self.assertEqual(counts["asset_inputs"], 3)
+            self.assertEqual(len(errors), 4, errors)
             self.assertTrue(any("build script" in error for error in errors), errors)
-            self.assertTrue(any("include input" in error for error in errors), errors)
+            self.assertTrue(any("include input assets/sheet.css" in error for error in errors), errors)
+            self.assertTrue(any("include input assets/raw.css" in error for error in errors), errors)
+            self.assertTrue(any("asset input ./wrong.svg" in error for error in errors), errors)
 
     def test_stale_workspace_dependency_path_is_reported(self):
         with tempfile.TemporaryDirectory(prefix="kanto-layout-") as directory:
@@ -50,20 +61,17 @@ class PackageLayoutTest(unittest.TestCase):
         root = gate.ROOT
         forbidden = ("dioxus-native", "dioxus-native-dom", "blitz-dom", "blitz-paint",
                      "blitz-shell", "kanto-ui/native-daemon", 'feature = "native"')
-        for manifest in (root / "Cargo.toml", root / "frontends/graphical/desktop/Cargo.toml",
-                         root / "frontends/graphical/mobile/Cargo.toml",
-                         root / "frontends/graphical/shared/Cargo.toml"):
+        for manifest in (root / "Cargo.toml", root / "frontends/graphical/shared/Cargo.toml",
+                         root / "frontends/graphical/web/Cargo.toml"):
             text = manifest.read_text()
             for name in forbidden:
                 self.assertNotIn(name, text, f"{manifest} reintroduces {name}")
         for directory in ("vendor/blitz-dom", "vendor/blitz-paint", "vendor/blitz-shell",
                           "vendor/dioxus-native-dom"):
             self.assertFalse((root / directory).exists(), f"{directory} must stay removed")
-        for source in (root / "frontends/graphical/desktop/src/main.rs",
-                       root / "frontends/graphical/mobile/src/main.rs"):
-            text = source.read_text()
-            self.assertNotIn("dioxus_native", text)
-            self.assertNotIn("--renderer native", text)
+        text = (root / "frontends/graphical/web/src/main.rs").read_text()
+        self.assertNotIn("dioxus_native", text)
+        self.assertNotIn("--renderer native", text)
 
 
 if __name__ == "__main__":

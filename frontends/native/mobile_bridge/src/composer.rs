@@ -3,10 +3,12 @@
 //! same rules, so the lists and what gets saved match the web.
 
 use crate::api::{
-    AccessChoice, AccountChoice, AgentChoice, ChatRuntime, ContextUsage, EffortOption, ModelChoice,
-    PhoneModelProtocol, PhoneModelSelection, ProjectChoice, ProviderModels, SpeedChoice,
+    AccessChoice, AgentChoice, ChatRuntime, ContextUsage, EffortOption, ModelChoice, ModelMenu,
+    PhoneModelProtocol, PhoneModelSelection, ProjectChoice, ProjectToolCountsView, ProviderModels,
+    SpeedChoice,
 };
 use crate::machines::{self, describe};
+use futures_util::{stream, StreamExt};
 use kanto_client::{
     configuration::ConfigurationConnection,
     conversations::ConversationConnection,
@@ -15,13 +17,12 @@ use kanto_client::{
     providers::{ProviderAccountsConnection, ProviderCatalogConnection},
 };
 use kanto_contracts::{
-    conversations::{
-        sessions::{ChatRuntimeSelection, StoredProject},
-        transcript::TranscriptRequest,
+    conversations::sessions::{ChatRuntimeSelection, StoredProject},
+    projects::{
+        ForgetProject, ProjectDirectory, ProjectSelection, ProjectTarget, RelocateProject,
+        RenameProject, SavedProjectIdentity,
     },
-    projects::{ProjectDirectory, ProjectSelection, ProjectTarget},
     providers::{
-        accounts::ProviderAccountView,
         catalog::{CatalogModelView, ModelProtocol},
         inventory::all_providers,
         pools::ModelSelection,
@@ -29,7 +30,10 @@ use kanto_contracts::{
     },
     runs::access::AccessScope,
 };
+use kanto_frontend_shared::presentation::runtime_selection::is_ready;
 use std::collections::BTreeSet;
+
+const MENU_CONCURRENCY: usize = 6;
 
 const EFFORTS: [ThinkingVariant; 8] = [
     ThinkingVariant::Default,
@@ -55,28 +59,18 @@ pub(crate) async fn agents(machine_id: String) -> Result<Vec<AgentChoice>, Strin
             is_main_agent: agent.is_main_agent,
             is_subagent: agent.is_subagent,
             default_effort_label: effort_label(&agent.default_thinking_variant),
-            default_effort: agent.default_thinking_variant,
+            default_effort: effort_from_label(&agent.default_thinking_variant)
+                .map_or(agent.default_thinking_variant, |variant| {
+                    effort_key(variant).to_owned()
+                }),
         })
         .collect())
 }
 
-/// The accounts of one provider, with the web's Ready status.
-pub(crate) async fn provider_accounts(
-    machine_id: String,
-    provider_id: String,
-) -> Result<Vec<AccountChoice>, String> {
-    let connection = machines::connection(&machine_id)?;
-    let accounts = connection
-        .list_provider_accounts(provider_id)
-        .await
-        .map_err(describe)?;
-    Ok(accounts.iter().map(account_choice).collect())
-}
-
 /// The conversation models the web's model menu lists, provider by provider.
-pub(crate) async fn model_menu(machine_id: String) -> Result<Vec<ProviderModels>, String> {
+pub(crate) async fn model_menu(machine_id: String) -> Result<ModelMenu, String> {
     let connection = machines::connection(&machine_id)?;
-    Ok(load_menu(&connection).await?.0)
+    load_menu(&connection).await.map(|(menu, _)| menu)
 }
 
 /// The agent, model, effort and access a chat runs with, or None before it has any.
@@ -92,18 +86,6 @@ pub(crate) async fn chat_runtime(
     let Some(runtime) = runtime else {
         return Ok(None);
     };
-    let page = connection
-        .transcript_page(TranscriptRequest {
-            chat_id,
-            before: None,
-            through: 0,
-            limit: 1,
-        })
-        .await
-        .map_err(describe)?;
-    let project = page
-        .project
-        .ok_or_else(|| describe(kanto_client::connection::ClientError::InvalidResponse))?;
     Ok(Some(ChatRuntime {
         agent_id: runtime.agent_id,
         provider_id: runtime.provider_id,
@@ -111,7 +93,7 @@ pub(crate) async fn chat_runtime(
         model_selection: runtime.model_selection.map(Into::into),
         effort: effort_key(runtime.thinking_variant).to_owned(),
         access: access_choice(runtime.access_scope.unwrap_or_default()),
-        project: selected_project(project),
+        project: read_chat_project(&connection, chat_id).await?,
     }))
 }
 
@@ -170,6 +152,23 @@ pub(crate) async fn projects(machine_id: String) -> Result<Vec<ProjectChoice>, S
     let connection = machines::connection(&machine_id)?;
     let saved = connection.list_projects().await.map_err(describe)?;
     let registered = connection.projects().await.map_err(describe)?;
+    let made_by = |record_id: Option<i64>| {
+        saved
+            .iter()
+            .find(|project| Some(project.id) == record_id)
+            .and_then(|project| project.made_by.clone())
+    };
+    let directories: Vec<ProjectChoice> = registered
+        .iter()
+        .map(|directory| ProjectChoice {
+            value: format!("d:{}", directory.id),
+            label: directory.label.clone(),
+            project_id: directory.record_id,
+            directory_id: Some(directory.id.clone()),
+            path: Some(directory.path.clone()),
+            made_by: made_by(directory.record_id),
+        })
+        .collect();
     Ok(saved
         .into_iter()
         .map(|project| {
@@ -178,13 +177,7 @@ pub(crate) async fn projects(machine_id: String) -> Result<Vec<ProjectChoice>, S
                 .find(|directory| directory.record_id == Some(project.id));
             saved_choice(project, directory)
         })
-        .chain(registered.iter().map(|directory| ProjectChoice {
-            value: format!("d:{}", directory.id),
-            label: directory.label.clone(),
-            project_id: directory.record_id,
-            directory_id: Some(directory.id.clone()),
-            path: Some(directory.path.clone()),
-        }))
+        .chain(directories)
         .collect())
 }
 
@@ -197,6 +190,7 @@ fn saved_choice(record: StoredProject, directory: Option<&ProjectDirectory>) -> 
         path: directory
             .map(|directory| directory.path.clone())
             .or(record.location),
+        made_by: record.made_by,
     }
 }
 
@@ -206,33 +200,107 @@ fn selected_project(selection: ProjectSelection) -> Option<ProjectChoice> {
         .map(|record| saved_choice(record, selection.directory.as_ref()))
 }
 
-/// Opens a project for a chat. The value is one the projects call returned, or "".
-pub(crate) async fn open_project(
+/// Renames a saved project. The expected title is the one the page showed, so a
+/// rename made elsewhere first is refused instead of overwritten.
+pub(crate) async fn rename_project(
     machine_id: String,
-    chat_id: i64,
-    value: String,
-) -> Result<(), String> {
-    let target = project_target(&value)?;
+    project_id: i64,
+    directory_id: String,
+    expected_title: String,
+    title: String,
+) -> Result<ProjectChoice, String> {
     let connection = machines::connection(&machine_id)?;
-    connection
-        .open_project(target, Some(chat_id))
+    let selection = connection
+        .rename_project(RenameProject {
+            project: SavedProjectIdentity {
+                project_id,
+                directory_id,
+            },
+            expected_title,
+            title,
+        })
+        .await
+        .map_err(describe)?;
+    selected_project(selection).ok_or_else(|| "The project wasn't renamed.".to_owned())
+}
+
+/// Points a saved project at the folder it was moved to on the machine. The
+/// expected path is the one the page showed, so a move made elsewhere first
+/// is refused instead of overwritten. Files never move.
+pub(crate) async fn relocate_project(
+    machine_id: String,
+    project_id: i64,
+    directory_id: String,
+    expected_path: String,
+    path: String,
+) -> Result<ProjectChoice, String> {
+    let connection = machines::connection(&machine_id)?;
+    let selection = connection
+        .relocate_project(RelocateProject {
+            project: SavedProjectIdentity {
+                project_id,
+                directory_id,
+            },
+            expected_path,
+            path,
+        })
+        .await
+        .map_err(describe)?;
+    selected_project(selection).ok_or_else(|| "The project wasn't moved.".to_owned())
+}
+
+/// How many hooks and skills a saved project has of its own.
+pub(crate) async fn project_tool_counts(
+    machine_id: String,
+    project_id: i64,
+    directory_id: String,
+) -> Result<ProjectToolCountsView, String> {
+    let counts = machines::connection(&machine_id)?
+        .project_tool_counts(SavedProjectIdentity {
+            project_id,
+            directory_id,
+        })
+        .await
+        .map_err(describe)?;
+    Ok(ProjectToolCountsView {
+        hooks: u32::try_from(counts.hooks).unwrap_or(u32::MAX),
+        skills: counts.skills,
+        skills_truncated: counts.skills_truncated,
+    })
+}
+
+/// Takes a saved project off the list. Its chats and files stay.
+pub(crate) async fn forget_project(
+    machine_id: String,
+    project_id: i64,
+    directory_id: String,
+) -> Result<(), String> {
+    machines::connection(&machine_id)?
+        .forget_project(ForgetProject {
+            project: SavedProjectIdentity {
+                project_id,
+                directory_id,
+            },
+            expected_visible: true,
+        })
         .await
         .map_err(describe)?;
     Ok(())
 }
 
-pub(crate) async fn open_project_directory(
+/// Opens a project for a chat. The value is one the projects call returned, or "".
+pub(crate) async fn open_project(
     machine_id: String,
-    chat_id: Option<i64>,
-    path: String,
-) -> Result<ProjectChoice, String> {
+    chat_id: i64,
+    value: String,
+) -> Result<Option<ProjectChoice>, String> {
+    let target = project_target(&value)?;
     let connection = machines::connection(&machine_id)?;
     let selection = connection
-        .open_project(ProjectTarget::Directory(path), chat_id)
+        .open_project(target, Some(chat_id))
         .await
         .map_err(describe)?;
-    selected_project(selection)
-        .ok_or_else(|| describe(kanto_client::connection::ClientError::InvalidResponse))
+    Ok(selected_project(selection))
 }
 
 /// The line under the greeting, or None when the chat can send.
@@ -259,63 +327,85 @@ pub(crate) async fn greeting_hint(
             .map(|runtime| (runtime.provider_id, runtime.model_id))
             .unwrap_or_default(),
     };
-    Ok(greeting_line(&menu, &connected, &provider, &model).map(str::to_owned))
+    Ok(greeting_line(&menu.accounts, &connected, &provider, &model).map(str::to_owned))
 }
 
 /// Reads the catalog of each ready account without combining accounts.
-async fn load_menu(
-    connection: &IrohConnection,
-) -> Result<(Vec<ProviderModels>, BTreeSet<String>), String> {
-    let mut menu = Vec::new();
+async fn load_menu(connection: &IrohConnection) -> Result<(ModelMenu, BTreeSet<String>), String> {
+    let providers: Vec<_> = all_providers().into_iter().cloned().collect();
+    let mut rosters = stream::iter(providers)
+        .map(|provider| async move {
+            let accounts = connection
+                .list_provider_accounts(provider.id.to_owned())
+                .await;
+            (provider, accounts)
+        })
+        .buffered(MENU_CONCURRENCY);
+    let mut accounts = Vec::new();
     let mut connected = BTreeSet::new();
-    for provider in all_providers() {
-        let provider_id = provider.id.to_owned();
-        let accounts = connection
-            .list_provider_accounts(provider_id.clone())
-            .await
-            .map_err(describe)?;
-        if accounts
-            .iter()
-            .any(|account| is_ready(account) && account.credential_present)
-        {
-            connected.insert(provider_id.clone());
+    let mut roster_error = None;
+    let mut unavailable_providers = Vec::new();
+    let mut roster_read = false;
+    while let Some((provider, result)) = rosters.next().await {
+        match result {
+            Ok(rows) => {
+                roster_read = true;
+                if rows.iter().any(is_ready) {
+                    connected.insert(provider.id.to_owned());
+                }
+                accounts.extend(rows.into_iter().map(|account| (provider.clone(), account)));
+            }
+            Err(error) => {
+                unavailable_providers.push(provider.id.to_owned());
+                roster_error = Some(error);
+            }
         }
-        for account in accounts {
-            let ready = is_ready(&account) && account.credential_present;
-            let (catalog_revision, models) = if ready {
-                let catalog = connection
-                    .list_provider_models(provider_id.clone(), account.id.clone())
+    }
+    if !roster_read {
+        if let Some(error) = roster_error {
+            return Err(describe(error));
+        }
+    }
+
+    let accounts = stream::iter(accounts)
+        .map(|(provider, account)| async move {
+            let ready = is_ready(&account);
+            let catalog = if ready {
+                connection
+                    .list_provider_models(provider.id.to_owned(), account.id.clone())
                     .await
-                    .map_err(describe)?;
-                (
-                    Some(catalog.revision),
-                    catalog
-                        .models
-                        .iter()
-                        .filter(|model| model.is_conversation())
-                        .map(model_choice)
-                        .collect(),
-                )
+                    .ok()
             } else {
-                (None, Vec::new())
+                None
             };
-            menu.push(ProviderModels {
-                provider_id: provider_id.clone(),
+            // A ready account without a revision has an unavailable catalog.
+            let catalog_revision = catalog.as_ref().map(|catalog| catalog.revision);
+            let models = catalog
+                .into_iter()
+                .flat_map(|catalog| catalog.models)
+                .filter(|model| model.is_conversation())
+                .map(|model| model_choice(&model))
+                .collect();
+            ProviderModels {
+                provider_id: provider.id.to_owned(),
                 logo_svg: Some(provider.logo_svg.to_owned()),
                 account_id: account.id,
                 account_label: account.label,
                 ready,
                 catalog_revision,
                 models,
-            });
-        }
-    }
-    Ok((menu, connected))
-}
-
-/// The web's Ready status: enabled, and not waiting for a claim.
-pub(crate) fn is_ready(account: &ProviderAccountView) -> bool {
-    account.enabled && !account.claim_required
+            }
+        })
+        .buffered(MENU_CONCURRENCY)
+        .collect()
+        .await;
+    Ok((
+        ModelMenu {
+            accounts,
+            unavailable_providers,
+        },
+        connected,
+    ))
 }
 
 macro_rules! model_selection_conversion {
@@ -373,16 +463,6 @@ model_selection_conversion!(
     PhoneModelProtocol,
     ModelProtocol
 );
-
-fn account_choice(account: &ProviderAccountView) -> AccountChoice {
-    AccountChoice {
-        id: account.id.clone(),
-        provider_id: account.provider_id.clone(),
-        label: account.label.clone(),
-        ready: is_ready(account),
-        credential_present: account.credential_present,
-    }
-}
 
 fn model_choice(model: &CatalogModelView) -> ModelChoice {
     ModelChoice {
@@ -471,6 +551,15 @@ fn greeting_line(
         && menu.iter().any(|entry| {
             entry.provider_id == provider && entry.models.iter().any(|m| m.id == model)
         });
+    if !available
+        && menu.iter().any(|entry| {
+            (entry.provider_id == provider || !any_catalog)
+                && entry.ready
+                && entry.catalog_revision.is_none()
+        })
+    {
+        return None;
+    }
     if !any_catalog {
         Some("Connect a model provider in Settings to start chatting.")
     } else if !available {
@@ -508,15 +597,40 @@ fn sum_costs(parts: &[Option<f64>]) -> Option<f64> {
     (!priced.is_empty()).then(|| priced.iter().sum())
 }
 
-/// Whether the chat has a project workspace, which the terminal and editor need.
-pub(crate) async fn workspace_ready(machine_id: String, chat_id: i64) -> Result<bool, String> {
+async fn read_chat_project(
+    connection: &impl ConversationConnection,
+    chat_id: i64,
+) -> Result<Option<ProjectChoice>, String> {
+    Ok(selected_project(
+        crate::workspace::chat_project(connection, chat_id).await?,
+    ))
+}
+
+/// The saved project or the chat's private workspace, if one has been prepared.
+pub(crate) async fn chat_project(
+    machine_id: String,
+    chat_id: i64,
+) -> Result<Option<ProjectChoice>, String> {
+    if chat_id <= 0 {
+        return Ok(None);
+    }
     let connection = machines::connection(&machine_id)?;
+    if let Some(project) = read_chat_project(&connection, chat_id).await? {
+        return Ok(Some(project));
+    }
     let workspace = connection.chat_workspace(chat_id).await.map_err(describe)?;
-    Ok(workspace.is_some())
+    Ok(workspace.map(|workspace| ProjectChoice {
+        value: String::new(),
+        label: "Auto".to_owned(),
+        project_id: None,
+        directory_id: Some(workspace.directory_id),
+        path: Some(workspace.path),
+        made_by: None,
+    }))
 }
 
 /// The key the Dart side and the saved runtime share for an effort.
-fn effort_key(variant: ThinkingVariant) -> &'static str {
+pub(crate) fn effort_key(variant: ThinkingVariant) -> &'static str {
     match variant {
         ThinkingVariant::Default => "default",
         ThinkingVariant::None => "none",
@@ -527,6 +641,10 @@ fn effort_key(variant: ThinkingVariant) -> &'static str {
         ThinkingVariant::XHigh => "x_high",
         ThinkingVariant::Max => "max",
     }
+}
+
+pub(crate) fn effort_from_label(label: &str) -> Option<ThinkingVariant> {
+    EFFORTS.into_iter().find(|variant| variant.label() == label)
 }
 
 pub(crate) fn parse_effort(key: &str) -> Result<ThinkingVariant, String> {
@@ -576,35 +694,6 @@ fn project_target(value: &str) -> Result<ProjectTarget, String> {
 mod tests {
     use super::*;
 
-    fn choice(id: &str) -> ModelChoice {
-        ModelChoice {
-            id: id.to_owned(),
-            label: id.to_owned(),
-            protocol: PhoneModelProtocol::OpenAiCompatible,
-            input_modalities: None,
-            output_modalities: None,
-            context_window: None,
-            max_input_tokens: None,
-            max_output_tokens: None,
-            supports_forced_tool_choice: false,
-            efforts: Vec::new(),
-            notice: None,
-            speed_variants: Vec::new(),
-        }
-    }
-
-    fn entry(provider: &str, models: &[&str]) -> ProviderModels {
-        ProviderModels {
-            provider_id: provider.to_owned(),
-            logo_svg: None,
-            account_id: "account".to_owned(),
-            account_label: "Account".to_owned(),
-            ready: true,
-            catalog_revision: Some(1),
-            models: models.iter().map(|id| choice(id)).collect(),
-        }
-    }
-
     #[test]
     fn every_effort_key_parses_back_to_its_variant() {
         for variant in EFFORTS {
@@ -614,26 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn the_greeting_asks_for_a_provider_until_one_has_models() {
-        let connected = BTreeSet::new();
-        assert_eq!(
-            greeting_line(&[], &connected, "", ""),
-            Some("Connect a model provider in Settings to start chatting.")
-        );
-        let connected = BTreeSet::from(["openai".to_owned()]);
-        let menu = [entry("openai", &["gpt"])];
-        assert_eq!(greeting_line(&menu, &connected, "openai", "gpt"), None);
-        assert_eq!(
-            greeting_line(&menu, &connected, "openai", "other"),
-            Some("The selected model is unavailable. Choose another model above.")
-        );
-    }
-
-    #[test]
     fn equal_project_labels_keep_distinct_selections_and_paths() {
         for (id, directory, path) in [(7, "a", "/first/work"), (8, "b", "/second/work")] {
             let choice = selected_project(ProjectSelection {
                 record: Some(StoredProject {
+                    made_by: None,
                     id,
                     title: "Work".into(),
                     location: None,

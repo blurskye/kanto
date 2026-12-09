@@ -6,11 +6,18 @@ pub(crate) async fn epochs(
     owner: &str,
     bot: &str,
 ) -> anyhow::Result<(i64, i64)> {
-    let row: Option<(i64,i64)> = sqlx::query_as("select eu.epoch,eb.epoch from users u join connector_authority_epochs eu on eu.kind='owner' and eu.id=u.id join bots b on b.id=$2 and b.principal_id=u.id join connector_authority_epochs eb on eb.kind='bot' and eb.id=b.id where u.id=$1 and u.enabled=1 and u.role='admin'")
-        .bind(owner).bind(bot).fetch_optional(&mut **tx.transaction_mut()).await?;
-    row.ok_or_else(|| {
+    current_epochs(tx, owner, bot).await?.ok_or_else(|| {
         anyhow::anyhow!("Connector current owner/Bot effect authority is unavailable.")
     })
+}
+
+pub(crate) async fn current_epochs(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    bot: &str,
+) -> anyhow::Result<Option<(i64, i64)>> {
+    Ok( sqlx::query_as("select eu.epoch,eb.epoch from users u join connector_authority_epochs eu on eu.kind='owner' and eu.id=u.id join bots b on b.id=$2 and b.principal_id=u.id join connector_authority_epochs eb on eb.kind='bot' and eb.id=b.id where u.id=$1 and u.enabled=1 and u.role='admin'")
+        .bind(owner).bind(bot).fetch_optional(&mut **tx.transaction_mut()).await?)
 }
 
 #[cfg(test)]

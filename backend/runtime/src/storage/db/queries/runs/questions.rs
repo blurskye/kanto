@@ -12,6 +12,7 @@ type Row = (
     Option<String>,
     Option<i64>,
     String,
+    Option<String>,
 );
 fn decode(r: Row) -> anyhow::Result<PendingQuestion> {
     Ok(PendingQuestion {
@@ -20,6 +21,7 @@ fn decode(r: Row) -> anyhow::Result<PendingQuestion> {
         run_id: r.2,
         tool_call_id: r.3,
         questions: serde_json::from_str(&r.4)?,
+        handoff: r.9.map(|json| serde_json::from_str(&json)).transpose()?,
         created_at: r.5,
         answers: r.6.map(|s| serde_json::from_str(&s)).transpose()?,
         answered_at: r.7,
@@ -44,7 +46,7 @@ pub(crate) async fn load_in(
     tx: &mut Transaction<'_>,
     id: &str,
 ) -> anyhow::Result<Option<PendingQuestion>> {
-    let row: Option<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status from pending_questions where id=$1")
+    let row: Option<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status,handoff_json from pending_questions where id=$1")
         .bind(id).fetch_optional(&mut **tx.transaction_mut()).await?;
     row.map(decode).transpose()
 }
@@ -61,7 +63,7 @@ pub(crate) async fn for_call_in(
     run: &str,
     call: &str,
 ) -> anyhow::Result<Option<PendingQuestion>> {
-    let row: Option<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status from pending_questions where run_id=$1 and tool_call_id=$2")
+    let row: Option<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status,handoff_json from pending_questions where run_id=$1 and tool_call_id=$2")
         .bind(run).bind(call).fetch_optional(&mut **tx.transaction_mut()).await?;
     row.map(decode).transpose()
 }
@@ -70,7 +72,7 @@ pub(crate) async fn pending_in(
     tx: &mut Transaction<'_>,
     run: &str,
 ) -> anyhow::Result<Vec<PendingQuestion>> {
-    let rows: Vec<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status from pending_questions where run_id=$1 and status='pending' order by created_at,id")
+    let rows: Vec<Row> = sqlx::query_as("select id,chat_id,run_id,tool_call_id,questions_json,created_at,answer_json,answered_at,status,handoff_json from pending_questions where run_id=$1 and status='pending' order by created_at,id")
         .bind(run).fetch_all(&mut **tx.transaction_mut()).await?;
     rows.into_iter().map(decode).collect()
 }
@@ -88,7 +90,7 @@ pub(crate) async fn pending_for_principal(
     principal: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<Waiting>> {
-    let mut sql = sqlx::QueryBuilder::new("select q.id,q.chat_id,q.run_id,q.tool_call_id,q.questions_json,q.created_at,q.answer_json,q.answered_at,q.status,coalesce(json_extract(r.request_json,'$.bot_id'),(select cb.bot_id from chat_bots cb where cb.chat_id=c.id order by cb.position,cb.bot_id limit 1)),json_extract(r.request_json,'$.workspace_id') from pending_questions q join agent_runs r on r.id=q.run_id join chats c on c.id=r.chat_id join users u on u.id=$1 and u.enabled=true and u.role='admin' where q.status='pending' and r.lifecycle_status='running' and ");
+    let mut sql = sqlx::QueryBuilder::new("select q.id,q.chat_id,q.run_id,q.tool_call_id,q.questions_json,q.created_at,q.answer_json,q.answered_at,q.status,q.handoff_json,coalesce(json_extract(r.request_json,'$.bot_id'),(select cb.bot_id from chat_bots cb where cb.chat_id=c.id order by cb.position,cb.bot_id limit 1)),json_extract(r.request_json,'$.workspace_id') from pending_questions q join agent_runs r on r.id=q.run_id join chats c on c.id=r.chat_id join users u on u.id=$1 and u.enabled=true and u.role='admin' where q.status='pending' and r.lifecycle_status='running' and ");
     sql.push(super::observation::VISIBLE_RUN_WHERE)
         .push(" order by q.created_at,q.id limit $2");
     let rows: Vec<WaitingRow> = sql
@@ -100,9 +102,9 @@ pub(crate) async fn pending_for_principal(
     rows.into_iter()
         .map(|r| {
             Ok(Waiting {
-                question: decode((r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8))?,
-                bot_id: r.9,
-                project_id: r.10,
+                question: decode((r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9))?,
+                bot_id: r.10,
+                project_id: r.11,
             })
         })
         .collect()
@@ -119,6 +121,7 @@ type WaitingRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 pub(crate) async fn insert_in(tx: &mut Transaction<'_>, q: &PendingQuestion) -> anyhow::Result<()> {
@@ -126,9 +129,10 @@ pub(crate) async fn insert_in(tx: &mut Transaction<'_>, q: &PendingQuestion) -> 
         eligible_in(tx, &q.run_id).await?,
         "Only a person-started root chat run can ask the user."
     );
-    let inserted = sqlx::query("insert into pending_questions(id,chat_id,run_id,tool_call_id,questions_json,created_at,status) select $1,$2,$3,$4,$5,$6,'pending' from agent_runs where id=$3 and chat_id=$2")
+    super::original_authority::require_current_local_in(tx, &q.run_id).await?;
+    let inserted = sqlx::query("insert into pending_questions(id,chat_id,run_id,tool_call_id,questions_json,created_at,status,handoff_json) select $1,$2,$3,$4,$5,$6,'pending',$7 from agent_runs where id=$3 and chat_id=$2")
         .bind(&q.id).bind(q.chat_id).bind(&q.run_id).bind(&q.tool_call_id)
-        .bind(serde_json::to_string(&q.questions)?).bind(q.created_at)
+        .bind(serde_json::to_string(&q.questions)?).bind(q.created_at).bind(q.handoff.map(|target| serde_json::to_string(&target)).transpose()?)
         .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     anyhow::ensure!(inserted == 1, "Question belongs to another chat.");
     let principal: Option<String> = sqlx::query_scalar(
@@ -139,11 +143,12 @@ pub(crate) async fn insert_in(tx: &mut Transaction<'_>, q: &PendingQuestion) -> 
     .await?;
     if let Some(principal) = principal {
         tx.touch(&principal);
-        crate::storage::db::queries::device_notifications::enqueue(
+        crate::storage::db::queries::device_notifications::enqueue_for_run(
             tx,
             &principal,
             &format!("question:{}", q.id),
             kanto_contracts::device_preferences::NotificationKind::Question,
+            Some(&q.run_id),
         )
         .await?;
     }
@@ -182,6 +187,7 @@ pub(crate) async fn finish_in(
     q.answered_at = Some(now);
     if let Some(owner) = crate::storage::db::queries::live::run_owner_in(tx, &q.run_id).await? {
         tx.touch(&owner);
+        crate::storage::db::queries::device_notifications::changed(tx, &owner);
     }
     super::events::append_in(
         tx,

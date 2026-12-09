@@ -1,5 +1,7 @@
 use super::*;
-use crate::storage::db::queries::providers::usage_reporting::tests::{attempt, database, query};
+use crate::storage::db::queries::providers::usage_reporting::tests::{
+    attempt, attempt_stored, database, query,
+};
 #[tokio::test]
 async fn responses_zero_cache_counters_keep_total_token_coverage() {
     use crate::providers::protocols::{ProtocolStreamParser, ProviderStreamParser};
@@ -100,6 +102,9 @@ async fn disabled_principal_cannot_inspect_but_received_settlement_still_persist
     observation.attempt.revision = 1;
     observation.attempt.outcome = Outcome::Unknown;
     service.settle_attempt(&observation, 0).await.unwrap();
+    let stored = attempt_stored(&db, "owner", "a").await.unwrap().unwrap();
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.outcome, Outcome::Unknown);
 }
 #[tokio::test]
 async fn reporting_keeps_exact_unicode_crlf_label_bytes() {
@@ -121,9 +126,17 @@ async fn reporting_keeps_exact_unicode_crlf_label_bytes() {
     );
 }
 #[tokio::test]
-async fn old_codex_credit_projection_is_not_usd_and_stored_bytes_are_unchanged() {
+async fn codex_credit_projection_is_not_usd_and_stored_bytes_are_unchanged() {
     let db = database().await;
-    let payload=serde_json::json!({"models":[],"usage":{"subscription_quota":{"status":"unavailable"},"payg":{"status":"available","data":{"balances":[{"id":"codex-credits","label":"Codex credits","currency":"USD","available":5.39}]}}},"cached_at":100}).to_string();
+    let payload = serde_json::json!({
+        "models": [],
+        "usage": {
+            "subscription_quota": {"status": "unavailable"},
+            "payg": {"status": "available", "data": {"unpriced_credit_quantity": 5.39}}
+        },
+        "cached_at": 100
+    })
+    .to_string();
     crate::storage::db::queries::settings_fixtures::set_account_provider(
         &db,
         "account-a",

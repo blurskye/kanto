@@ -46,9 +46,9 @@ fn paths(files: &Files) -> Vec<String> {
     files
         .browser
         .rows()
-        .into_iter()
+        .iter()
         .filter(|r| r.kind.is_some())
-        .map(|r| r.path)
+        .map(|r| r.path.clone())
         .collect()
 }
 fn load_selected(files: &mut Files, entries: &[(&str, EntryKind)]) {
@@ -407,18 +407,16 @@ fn page_cursor_is_per_directory_and_wire_order_is_not_display_order() {
 fn failed_refresh_keeps_the_listing_and_selection_until_recovery() {
     let mut files = root(&[("a", EntryKind::Directory)]);
     let request = press(&mut files, KeyCode::Char('r')).unwrap();
-    let mut reply = listing(request, &[("x", EntryKind::File)]);
-    if let FileReply::List {
-        result: Ok(DirectoryListing::Page(page)),
-        ..
-    } = &mut reply
-    {
-        page.target.path = "foreign".into();
-    }
-    assert!(matches!(
-        files.apply(reply),
-        Err(ClientError::InvalidResponse)
-    ));
+    let FileRequest::List { id, request } = request else {
+        panic!("list")
+    };
+    files
+        .apply(FileReply::List {
+            id,
+            request,
+            result: Err(ClientError::InvalidResponse),
+        })
+        .unwrap();
     assert_eq!(paths(&files), ["", "a"]);
     files.browser.selected = "a".into();
     let refresh = files
@@ -694,7 +692,7 @@ fn rejected_edit_keeps_bytes_undo_and_tab() {
     let draft = files.tabs[0].buffer.source();
     let too_large = "x".repeat(kanto_contracts::projects::editor::MAX_FILE_BYTES);
     files.handle_input(&Event::Paste(too_large), "grant".into());
-    assert_eq!(files.notice(), "Couldn't change the file. Try again.");
+    assert_eq!(files.notice(), "Couldn't change the file.");
     assert!(files.close_selected().is_err());
     assert_eq!(files.tabs[0].buffer.source(), draft);
     files.handle_input(&ctrl(KeyCode::Char('z')), "grant".into());
@@ -718,6 +716,10 @@ fn omitted_names_do_not_make_an_empty_directory_claim() {
     }
     files.apply(reply).unwrap();
     assert_eq!(files.browser.rows().len(), 1);
+    assert_eq!(
+        files.browser.listing_summary().as_deref(),
+        Some("1 name skipped")
+    );
 }
 
 #[test]
@@ -876,6 +878,43 @@ fn an_undelivered_save_can_retry_its_exact_ticket_after_unchanged_read() {
     assert!(files.tabs[0].buffer.can_undo());
 }
 #[test]
+fn unavailable_file_releases_uncertain_save_without_replaying_it() {
+    let mut files = Files::default();
+    open(&mut files, "one.rs", "original");
+    files.tabs[0].buffer.insert(0, "edited ").unwrap();
+    let FileRequest::Save { file, id, .. } = files.begin_save().unwrap() else {
+        panic!("save")
+    };
+    files
+        .apply(FileReply::Save {
+            file,
+            id,
+            result: Err(ClientError::Offline),
+        })
+        .unwrap();
+    let FileRequest::Reconcile { read, .. } = files.reconcile().unwrap() else {
+        panic!("reconcile")
+    };
+    files
+        .apply(FileReply::Reconcile {
+            file,
+            read,
+            id,
+            result: Err(ClientError::Rejected(FILE_UNAVAILABLE_STATUS)),
+        })
+        .unwrap();
+    assert_eq!(files.tabs[0].buffer.source(), "edited original");
+    assert_eq!(files.notice(), UNAVAILABLE_FILE);
+    assert!(files.begin_save().is_err());
+    files.handle_input(&ctrl(KeyCode::F(8)), "grant".into());
+    assert!(matches!(
+        press(&mut files, KeyCode::Enter),
+        Some(FileRequest::Open { .. })
+    ));
+    assert!(files.can_retire());
+}
+
+#[test]
 fn discard_requires_fresh_enter_and_exact_buffer_revision() {
     let mut files = Files::default();
     open(&mut files, "one.rs", "original");
@@ -907,7 +946,10 @@ fn directory_depth_and_count_limits_refuse_without_recursive_requests() {
     }
     files.browser.selected = vec!["d"; 33].join("/");
     assert!(press(&mut files, KeyCode::Right).is_none());
-    assert!(files.browser.error.is_none());
+    assert_eq!(
+        files.browser.error.as_deref(),
+        Some("Folder depth limit reached.")
+    );
 
     let mut files = Files::default();
     let mut request = files.poll_listing("grant".into()).unwrap();
@@ -958,6 +1000,16 @@ fn directory_depth_and_count_limits_refuse_without_recursive_requests() {
     }
     files.browser.selected = "d255".into();
     assert!(press(&mut files, KeyCode::Right).is_none());
+    assert!(files
+        .browser
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("Folder limit reached"));
+    files.browser.selected = "d000".into();
+    press(&mut files, KeyCode::Enter);
+    files.browser.selected = "d255".into();
+    load_selected(&mut files, &[]);
     assert!(files.browser.error.is_none());
 }
 #[test]
@@ -1013,11 +1065,12 @@ fn retained_entry_budget_accepts_exact_limit_and_reports_one_more() {
     files.browser.selected = "entry-0000".into();
     load_selected(&mut files, &[("over-limit", EntryKind::File)]);
     assert!(!paths(&files).contains(&"entry-0000/over-limit".into()));
-    assert!(!files
+    assert!(files
         .browser
-        .rows()
-        .iter()
-        .any(|r| r.name.contains("File limit reached")));
+        .error
+        .as_deref()
+        .unwrap()
+        .contains("File limit reached"));
 }
 #[test]
 fn f9_language_modal_precedes_vim_and_search_path_discard_keep_priority() {
@@ -1051,37 +1104,4 @@ fn f9_language_modal_precedes_vim_and_search_path_discard_keep_priority() {
     press(&mut files, KeyCode::F(9));
     assert!(files.discard.is_some());
     assert!(!files.tabs[0].language.is_modal());
-}
-
-impl Files {
-    pub fn seed_directory(&mut self, page: DirectoryPage) -> Result<(), ClientError> {
-        let FileRequest::List { id, request } = self
-            .begin_list(
-                page.target.project_directory_id.clone(),
-                page.target.path.clone(),
-                false,
-            )
-            .ok_or(ClientError::InvalidRequest)?
-        else {
-            return Err(ClientError::InvalidRequest);
-        };
-        self.apply(FileReply::List {
-            id,
-            request,
-            result: Ok(DirectoryListing::Page(page)),
-        })
-    }
-    pub fn select_explorer_path(&mut self, path: &str) -> Result<(), ClientError> {
-        if !self
-            .browser
-            .rows()
-            .iter()
-            .any(|row| row.kind.is_some() && row.path == path)
-        {
-            return Err(ClientError::InvalidRequest);
-        }
-        self.browser.selected = path.into();
-        self.browser.focused = true;
-        Ok(())
-    }
 }

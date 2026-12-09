@@ -9,8 +9,9 @@ use dioxus::{
     prelude::*,
 };
 use kanto_contracts::inspection::*;
+use kanto_frontend_shared::presentation::usage::{last_reply_label, request_figures};
 mod timeline;
-pub(crate) use timeline::{timeline, Item};
+pub(crate) use timeline::{timeline, Item, Position};
 
 /// Display only: never read by admission, composer intent or provider adapters.
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -29,7 +30,8 @@ struct Inspector {
     pending: Signal<bool>,
     ready: Signal<bool>,
     saving: Signal<bool>,
-    error: Signal<Option<String>>,
+    notices: crate::features::notice::Notices,
+    inspection_error: Signal<Option<(super::run_view::Source, String)>>,
     epoch: Signal<u64>,
     owner: ScopeId,
 }
@@ -55,8 +57,12 @@ impl Inspector {
     fn saving(self) -> bool {
         (self.saving)()
     }
-    fn error(self) -> Option<String> {
-        (self.error)()
+    fn inspection_error(self) -> Option<String> {
+        self.inspection_error
+            .read()
+            .as_ref()
+            .filter(|(source, _)| source.current())
+            .map(|(_, error)| error.clone())
     }
 }
 pub(crate) fn provide(mut app: Signal<AppState>) {
@@ -68,32 +74,23 @@ pub(crate) fn provide(mut app: Signal<AppState>) {
         pending: Signal::new(false),
         ready: Signal::new(false),
         saving: Signal::new(false),
-        error: Signal::new(None),
+        notices: app.into(),
+        inspection_error: Signal::new(None),
         epoch: Signal::new(0),
         owner: current_scope_id(),
     });
     use_effect(move || {
         spawn(async move {
-            match preferences::load(Preference::Developer).await {
-                Ok(Some(raw)) => match serde_json::from_str::<bool>(&raw) {
-                    Ok(enabled) => app.write().ui.developer_mode = enabled,
-                    Err(_) => inspector.error.set(Some(
-                        "Saved developer preference is invalid. Toggle it to save a new value."
-                            .into(),
-                    )),
-                },
-                Ok(None) => {}
-                Err(error) => inspector.error.set(Some(error)),
+            // An unreadable saved choice stays quiet: the default shows and the next change replaces it.
+            if let Ok(Some(raw)) = preferences::load(Preference::Developer).await {
+                if let Ok(enabled) = serde_json::from_str::<bool>(&raw) {
+                    app.write().ui.developer_mode = enabled;
+                }
             }
-            match preferences::load(Preference::TranscriptVisibility).await {
-                Ok(Some(raw)) => match serde_json::from_str::<Visibility>(&raw) {
-                    Ok(value) => inspector.visibility.set(value),
-                    Err(_) => inspector.error.set(Some(
-                        "Saved display setting is invalid. Choose an option to replace it.".into(),
-                    )),
-                },
-                Ok(None) => {}
-                Err(error) => inspector.error.set(Some(error)),
+            if let Ok(Some(raw)) = preferences::load(Preference::TranscriptVisibility).await {
+                if let Ok(value) = serde_json::from_str::<Visibility>(&raw) {
+                    inspector.visibility.set(value);
+                }
             }
             inspector.ready.set(true);
         });
@@ -136,6 +133,7 @@ pub(crate) fn provide(mut app: Signal<AppState>) {
         if previous_view.peek().as_ref() != Some(&view) {
             previous_view.set(Some(view));
             inspector.pending.set(false);
+            inspector.inspection_error.set(None);
             inspector.before.set(None);
             inspector.page.set(InspectionPage::default());
         }
@@ -154,7 +152,7 @@ fn refresh(app: Signal<AppState>, mut inspector: Inspector, before: Option<i64>)
     let epoch = *inspector.epoch.peek();
     inspector.before.set(before);
     inspector.pending.set(true);
-    inspector.error.set(None);
+    inspector.inspection_error.set(None);
     Runtime::current().spawn(inspector.owner, async move {
         let result = async {
             source
@@ -176,13 +174,14 @@ fn refresh(app: Signal<AppState>, mut inspector: Inspector, before: Option<i64>)
                 inspector.source.set(Some(source));
                 inspector.page.set(page);
             }
-            Err(error) => inspector
-                .error
-                .set(Some(format!("Context inspection failed: {error}"))),
+            Err(error) => inspector.inspection_error.set(Some((
+                source,
+                format!("Context inspection failed: {error}"),
+            ))),
         }
     });
 }
-/// Compact General keeps the visibility owner and saves shared with wide settings.
+/// Phone › General › Chat: the visibility rows, saved with the wide page's.
 #[component]
 pub(crate) fn PhoneVisibilityRows() -> Element {
     use crate::features::settings::kit::{SkRow, SkSwitch};
@@ -190,50 +189,13 @@ pub(crate) fn PhoneVisibilityRows() -> Element {
     let value = inspector.map(|i| (i.visibility)()).unwrap_or_default();
     let busy = inspector.is_none_or(|i| !i.ready() || i.saving());
     rsx! {
-        SkRow { title: "Response stats", meta: if crate::routes::use_wide_layout() { "" } else { "Time to first token, tokens and cache use under the composer" },
+        SkRow { title: "Response stats", icon: "chart", meta: "Time to first token, tokens and cache use under the composer",
             end: rsx! { SkSwitch { label: "Show response stats line", value: value.show_stats, disabled: busy,
                 on_change: move |next| save_visibility(inspector, true, next) } } }
-        SkRow { title: "Context sent to the model", meta: "Show instructions and added context in the conversation",
+        SkRow { title: "Context sent to the model", icon: "eye", meta: "Show instructions and added context in the conversation",
             end: rsx! { SkSwitch { label: "Show all context injection", value: value.show_context_injection, disabled: busy,
                 on_change: move |next| save_visibility(inspector, false, next) } } }
     }
-}
-
-#[component]
-pub(crate) fn DeveloperSettings(app: Signal<AppState>) -> Element {
-    use crate::features::settings::kit::{SkRow, SkSwitch};
-    let inspector = try_use_context::<Inspector>();
-    let enabled = app.read().ui.developer_mode;
-    rsx! {
-        section { class: "phone-settings-section phone-general-controls", aria_label: "Developer",
-            h2 { "Developer" }
-            div { class: "phone-settings-card",
-                SkRow { title: "Developer mode", meta: "Show extra diagnostics",
-                    end: rsx! { SkSwitch { label: "Developer mode", value: enabled,
-                        disabled: inspector.is_none_or(|i| !i.ready() || i.saving()),
-                        on_change: move |next| save_developer(app, inspector, next) } }
-                }
-            }
-            if let Some(inspector) = inspector { if let Some(error) = inspector.error() { p { role: "status", class: "settings-release-error", "{error}" } } }
-        }
-    }
-}
-
-fn save_developer(mut app: Signal<AppState>, inspector: Option<Inspector>, enabled: bool) {
-    let Some(mut inspector) = inspector else {
-        return;
-    };
-    if inspector.saving() || !inspector.ready() {
-        return;
-    }
-    inspector.saving.set(true);
-    Runtime::current().spawn(inspector.owner, async move {
-        match preferences::save(Preference::Developer, enabled.to_string()).await {
-            Ok(()) => app.write().ui.developer_mode = enabled,
-            Err(error) => inspector.error.set(Some(error)),
-        }
-        inspector.saving.set(false);
-    });
 }
 
 fn save_visibility(inspector: Option<Inspector>, stats: bool, enabled: bool) {
@@ -250,29 +212,28 @@ fn save_visibility(inspector: Option<Inspector>, stats: bool, enabled: bool) {
         next.show_context_injection = enabled;
     }
     inspector.saving.set(true);
-    inspector.error.set(None);
     Runtime::current().spawn(inspector.owner, async move {
-        match serde_json::to_string(&next) {
-            Ok(raw) => match preferences::save(Preference::TranscriptVisibility, raw).await {
-                Ok(()) => inspector.visibility.set(next),
-                Err(error) => inspector.error.set(Some(error)),
-            },
+        let saved = match serde_json::to_string(&next) {
+            Ok(raw) => preferences::save(Preference::TranscriptVisibility, raw).await,
+            Err(_) => Err(String::new()),
+        };
+        match saved {
+            Ok(()) => inspector.visibility.set(next),
             Err(_) => inspector
-                .error
-                .set(Some("Could not encode visibility preferences.".into())),
+                .notices
+                .show(crate::features::appearance::SAVE_ERROR),
         }
         inspector.saving.set(false);
     });
 }
 
-/// Wide General: response stats, context sent and developer mode as kit rows.
+/// Wide General › Behaviour: response stats and context sent as kit rows.
 #[component]
-pub(crate) fn DesktopVisibilityRows(app: Signal<AppState>) -> Element {
+pub(crate) fn DesktopVisibilityRows() -> Element {
     use crate::features::settings::kit::{SkRow, SkSwitch};
     let inspector = try_use_context::<Inspector>();
     let value = inspector.map(|i| (i.visibility)()).unwrap_or_default();
     let busy = inspector.is_none_or(|i| !i.ready() || i.saving());
-    let developer = app.read().ui.developer_mode;
     rsx! {
         SkRow { title: "Response stats",
             end: rsx! { SkSwitch { label: "Response stats", value: value.show_stats, disabled: busy,
@@ -280,21 +241,12 @@ pub(crate) fn DesktopVisibilityRows(app: Signal<AppState>) -> Element {
         SkRow { title: "Show context sent to the model",
             end: rsx! { SkSwitch { label: "Show context sent to the model", value: value.show_context_injection, disabled: busy,
                 on_change: move |next| save_visibility(inspector, false, next) } } }
-        SkRow { title: "Developer mode",
-            end: rsx! { SkSwitch { label: "Developer mode", value: developer, disabled: busy,
-                on_change: move |next| save_developer(app, inspector, next) } } }
     }
-}
-
-/// A failed visibility or developer-mode save, said once under its card.
-#[component]
-pub(crate) fn DesktopVisibilityError() -> Element {
-    let error = try_use_context::<Inspector>().and_then(|i| i.error());
-    rsx! { if let Some(error) = error { p { role: "alert", class: "sk-alert", "{error}" } } }
 }
 
 #[component]
 pub(crate) fn ContextControls(app: Signal<AppState>) -> Element {
+    let _selection = app.read().chat.selected_chat;
     let Some(inspector) = try_use_context::<Inspector>() else {
         return rsx! {};
     };
@@ -302,6 +254,7 @@ pub(crate) fn ContextControls(app: Signal<AppState>) -> Element {
         return rsx! {};
     }
     let page = inspector.page();
+    let error = inspector.inspection_error();
     rsx! {
         Div { class:"flex flex-wrap items-center gap-2 text-xs text-kanto-muted",aria_label:"Recorded context navigation",
             // The latest context reloads by itself; this only returns from older pages.
@@ -309,11 +262,28 @@ pub(crate) fn ContextControls(app: Signal<AppState>) -> Element {
                 Button {class:"kanto-button",disabled:inspector.pending(),onclick:move |_|refresh(app,inspector,None),"Latest context"}
             }
             if let Some(before)=page.next_before { Button {class:"kanto-button",disabled:inspector.pending(),onclick:move |_|refresh(app,inspector,Some(before)),"Older context"} }
-            if let Some(error)=inspector.error() { p {role:"status",class:"text-kanto-danger","{error}"} }
-            if page.injections.is_empty() && page.baseline.is_none() && !inspector.pending() {span {"No recorded context available."}}
+            if let Some(error) = error {
+                InspectionFailure { app, inspector, error }
+            } else if page.injections.is_empty() && page.baseline.is_none() && !inspector.pending() {
+                span { "No recorded context available." }
+            }
         }
     }
 }
+#[component]
+fn InspectionFailure(app: Signal<AppState>, inspector: Inspector, error: String) -> Element {
+    rsx! {
+        Div { class: "flex flex-wrap items-center gap-2 text-xs",
+            p { role: "status", class: "text-kanto-danger", "{error}" }
+            Button { class: "kanto-button", disabled: inspector.pending(),
+                onclick: move |_| {
+                    let before = *inspector.before.peek();
+                    refresh(app, inspector, before);
+                }, "Retry" }
+        }
+    }
+}
+
 #[component]
 pub(crate) fn CompactionMarker(app: Signal<AppState>, id: i64, label: String) -> Element {
     rsx! { InjectionRow {app,load_on_open:true,entry:Injection {id,label,role:"continuation context".into(),text:String::new(),total_chars:0,after_message:Some(id),after_tool_call:None,position_known:true}} }
@@ -323,23 +293,22 @@ pub(crate) fn CompactionMarker(app: Signal<AppState>, id: i64, label: String) ->
 pub(crate) fn InjectionRow(
     app: Signal<AppState>,
     entry: Injection,
-    #[props(default)] position_pending: bool,
+    #[props(default)] position: Position,
     #[props(default)] load_on_open: bool,
 ) -> Element {
-    let compacted = entry.label.starts_with("Compaction ·") || entry.label == "Compaction summary";
-    let legacy_summary = entry.label == "Compaction summary";
+    let compacted = entry.role == "continuation context";
     let load_on_open = load_on_open || (compacted && entry.text.is_empty());
     let mut open = use_signal(|| false);
-    let mut content = use_signal(|| entry.text.clone());
-    let mut total_chars = use_signal(|| entry.total_chars);
-    let mut loaded = use_signal(|| !load_on_open);
-    let mut content_source = use_signal(|| super::run_view::capture(app));
-    let current = {
-        // Subscribe to history changes so a remounted row re-reads its source.
-        let _history_epoch = app.read().chat.history.epoch;
-        content_source.read().current()
-    };
-    let mut offset = use_signal(|| 0u32);
+    let mut loaded = use_signal(|| None::<(super::run_view::Source, Injection, u32)>);
+    // The page owns the first chunk; only explicit reads use the row's local cache.
+    let _chat = app.read().chat.selected_chat;
+    let chunk = loaded
+        .read()
+        .as_ref()
+        .filter(|(source, value, _)| source.current() && value.id == entry.id)
+        .map(|(_, value, offset)| (value.text.clone(), value.total_chars, *offset))
+        .or_else(|| (!load_on_open).then(|| (entry.text.clone(), entry.total_chars, 0)));
+    let needs_load = chunk.is_none();
     let mut pending = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let id = entry.id;
@@ -371,11 +340,7 @@ pub(crate) fn InjectionRow(
             match result {
                 Ok(page) => {
                     if let Some(value) = page.injections.into_iter().find(|e| e.id == id) {
-                        content.set(value.text);
-                        total_chars.set(value.total_chars);
-                        loaded.set(true);
-                        content_source.set(source);
-                        offset.set(next);
+                        loaded.set(Some((source, value, next)));
                         error.set(None)
                     } else {
                         error.set(Some("Capture unavailable.".into()))
@@ -387,7 +352,7 @@ pub(crate) fn InjectionRow(
     };
     rsx! {
         Div {class:"min-w-0",
-            Button {class:"flex min-h-11 w-full items-center gap-2 rounded-md border-0 bg-transparent text-left text-[13px] text-kanto-secondary focus-visible:outline-2 focus-visible:outline-kanto-accent",aria_expanded:open().to_string(),onclick:move |_| { if !open() && load_on_open && (!loaded() || !current) { load(0); } open.toggle(); },
+            Button {class:"flex min-h-11 w-full items-center gap-2 rounded-md border-0 bg-transparent text-left text-[13px] text-kanto-secondary focus-visible:outline-2 focus-visible:outline-kanto-accent",aria_expanded:open().to_string(),onclick:move |_| { if !open() && needs_load { load(0); } open.toggle(); },
                 if compacted {
                     span {class:"min-w-2 flex-1 border-t border-kanto-border","aria-hidden":"true"}
                     span {class:"shrink-0 text-xs", "{entry.label}"}
@@ -400,27 +365,27 @@ pub(crate) fn InjectionRow(
                     span {class:"min-w-0 [overflow-wrap:anywhere]","{shown_label(&entry.label)}"}
                     if let Some(role) = role_note(&entry.role) { span {class:"text-xs text-kanto-muted","{role}"} }
                 }
-                if !entry.position_known {span {class:"text-xs text-kanto-muted","Position approximate"}}
-                else if position_pending {span {class:"text-xs text-kanto-muted","Position pending sync"}}
+                if position == Position::BeforeHistory { span { class: "text-xs text-kanto-muted", "Before loaded messages" } }
+                else if !entry.position_known { span { class: "text-xs text-kanto-muted", "Position approximate" } }
+                else if position == Position::Pending { span { class: "text-xs text-kanto-muted", "Position pending sync" } }
             }
             if open() {
                 p {class:"mb-2 text-xs text-kanto-muted",
-                    if legacy_summary {"Only the summary was captured for this older compaction. The full continuation context is unavailable."}
-                    else if compacted {"Context the model continued from, in order. Encrypted provider data is shown as placeholders."}
+                    if compacted {"Context the model continued from, in order. Encrypted provider data is shown as placeholders."}
                     else {"What Kanto sent. Provider-side instructions aren't included."}
                 }
-                if loaded() && current {
-                pre {class:"tool-code overflow-x-auto whitespace-pre-wrap text-kanto-secondary [overflow-wrap:anywhere]","{content}"}
-                crate::components::shared::copy_button::CopyButton {content:content(),label:"Copy displayed context",copied_label:"Context copied"}
-                if total_chars()>4096 {
-                    Div {class:"flex flex-wrap items-center gap-2 text-xs",
-                        Button {class:"kanto-button",disabled:pending() || offset()==0,onclick:move |_|load(offset().saturating_sub(4096)),"Earlier text"}
-                        span {"Characters {offset()+1}–{(u64::from(offset())+content().chars().count() as u64).min(total_chars())} of {total_chars}"}
-                        Button {class:"kanto-button",disabled:pending() || u64::from(offset())+4096>=total_chars(),onclick:move |_|load(offset()+4096),"Later text"}
+                if let Some((content, total_chars, offset)) = chunk {
+                    pre { class: "tool-code overflow-x-auto whitespace-pre-wrap text-kanto-secondary [overflow-wrap:anywhere]", "{content}" }
+                    crate::components::shared::copy_button::CopyButton { content: content.clone(), label: "Copy displayed context", copied_label: "Context copied" }
+                    if total_chars > 4096 {
+                        Div { class: "flex flex-wrap items-center gap-2 text-xs",
+                            Button { class: "kanto-button", disabled: pending() || offset == 0, onclick: move |_| load(offset.saturating_sub(4096)), "Earlier text" }
+                            span { "Characters {offset + 1}–{(u64::from(offset) + content.chars().count() as u64).min(total_chars)} of {total_chars}" }
+                            Button { class: "kanto-button", disabled: pending() || u64::from(offset) + 4096 >= total_chars, onclick: move |_| load(offset + 4096), "Later text" }
+                        }
                     }
-                }
                 } else {
-                    Button {class:"kanto-button min-h-11",disabled:pending(),onclick:move |_|load(0),if pending(){"Loading continuation context…"}else{"Load continuation context"}}
+                    Button {class:"kanto-button min-h-11 sk-busy-control",disabled:pending(),aria_busy:pending(),onclick:move |_|load(0),crate::features::settings::kit::BusyLabel { label: "Load continuation context", busy: pending() }}
                 }
                 if let Some(error)=error() {p {role:"status",class:"text-xs text-kanto-danger","{error}"}}
             }
@@ -440,13 +405,27 @@ pub(crate) fn MetricsFooter(app: Signal<AppState>, #[props(default)] inline: boo
     if !inspector.visibility.read().show_stats {
         return rsx! {};
     }
-    let Some(metrics) = inspector.page().metrics else {
-        return rsx! {};
+    let metrics = inspector.page().metrics;
+    let error = if inspector.visibility.read().show_context_injection {
+        None
+    } else {
+        inspector.inspection_error()
     };
+    rsx! {
+        if let Some(metrics) = metrics {
+            {metrics_line(&metrics, inline)}
+        }
+        if let Some(error) = error {
+            InspectionFailure { app, inspector, error }
+        }
+    }
+}
+
+fn metrics_line(metrics: &RequestMetrics, inline: bool) -> Element {
     if inline {
         // The wide strip: the last reply in plain words, nothing when no
         // figure is known.
-        let last = last_reply_label(&metrics);
+        let last = last_reply_label(metrics);
         if last.is_empty() {
             return rsx! {};
         }
@@ -454,62 +433,25 @@ pub(crate) fn MetricsFooter(app: Signal<AppState>, #[props(default)] inline: boo
             "{} / {} · {}",
             metrics.provider,
             metrics.model,
-            metrics_label(&metrics)
+            metrics_label(metrics)
         );
         return rsx! { Div { class: "developer-metrics request-stats", aria_label: "Last reply", title, "{last}" } };
     }
-    let summary = metrics_summary(&metrics);
+    let summary = metrics_summary(metrics);
     let title = format!(
         "{} / {} · {} · TTFT: time to first output. TPS: output tokens per second. ch%: share of input read from cache.",
         metrics.provider,
         metrics.model,
-        metrics_label(&metrics)
+        metrics_label(metrics)
     );
     rsx! { Div {class:"developer-metrics mx-auto w-full max-w-[840px] shrink-0 px-5 pt-2 pb-5 text-center text-xs leading-relaxed tabular-nums text-kanto-muted",title,"{summary}"} }
 }
 /// The short line the mock shows: TTFT, TPS and ch% for the last request.
 fn metrics_summary(m: &RequestMetrics) -> String {
-    let (ttft, rate, hit) = figures(m);
+    let (ttft, rate, hit) = request_figures(m);
     let whole = |n: Option<f64>| n.map_or("—".into(), |n| format!("{n:.0}"));
     let ttft = ttft.map_or("—".into(), |s| format!("{s:.2}s"));
     format!("TTFT {ttft} · TPS {} · ch% {}", whole(rate), whole(hit))
-}
-/// The last reply in plain words; unknown figures are left out.
-pub(crate) fn last_reply_label(m: &RequestMetrics) -> String {
-    let (ttft, rate, hit) = figures(m);
-    [
-        ttft.map(|s| format!("{s:.2} s to first token")),
-        rate.map(|n| format!("{n:.0} tok/s")),
-        hit.map(|n| format!("{n:.0}% cached")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
-}
-/// Seconds to first output, output tokens per second and cache-hit percent;
-/// a figure the provider reported inconsistently stays unknown.
-fn figures(m: &RequestMetrics) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let ttft = m
-        .ttft_ms
-        .filter(|ms| *ms <= m.elapsed_ms)
-        .map(|ms| ms as f64 / 1000.0);
-    let timing_consistent = m.generation_ms.is_some_and(|generation| {
-        generation > 0
-            && generation <= m.elapsed_ms
-            && m.ttft_ms.is_none_or(|first| {
-                first
-                    .checked_add(generation)
-                    .is_some_and(|sum| sum <= m.elapsed_ms)
-            })
-    });
-    let rate = timing_consistent.then(|| m.tokens_per_second()).flatten();
-    let hit = m
-        .cache_read_tokens
-        .zip(m.input_tokens)
-        .filter(|(cached, input)| *input > 0 && cached <= input)
-        .map(|(cached, input)| cached as f64 / input as f64 * 100.0);
-    (ttft, rate, hit)
 }
 /// The row's name without storage notes such as "replayed data".
 fn shown_label(label: &str) -> &str {
@@ -525,7 +467,7 @@ fn role_note(role: &str) -> Option<String> {
 }
 fn metrics_label(m: &RequestMetrics) -> String {
     let count = |n: Option<u64>| n.map_or("—".into(), |n| n.to_string());
-    let (ttft, rate, hit) = figures(m);
+    let (ttft, rate, hit) = request_figures(m);
     let ttft = ttft.map_or("—".into(), |s| format!("{s:.2}s"));
     let rate = rate.map_or("—".into(), |n| format!("{n:.1}"));
     let cache_hit = hit.map_or("—".into(), |n| format!("{n:.1}"));
@@ -581,7 +523,8 @@ mod tests {
             pending: use_signal(|| false),
             ready: use_signal(|| true),
             saving: use_signal(|| false),
-            error: use_signal(|| None),
+            notices: app.into(),
+            inspection_error: use_signal(|| None),
             epoch: use_signal(|| 0),
             owner: current_scope_id(),
         };

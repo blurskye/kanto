@@ -373,7 +373,13 @@ impl Modal {
                     }
                     let before = key.code == KeyCode::Char('P');
                     let (target, content) = if self.visual.is_some() {
-                        (buffer.selections()[0], text.repeat(count))
+                        let target = buffer.selections()[0];
+                        let content = if linewise && self.mode == Mode::VisualLine {
+                            visual_line_paste(buffer, target.range(), &text, count)?
+                        } else {
+                            text.repeat(count)
+                        };
+                        (target, content)
                     } else if linewise {
                         let newline = newline(buffer);
                         let start = if before {
@@ -542,16 +548,71 @@ impl Modal {
         buffer.select(vec![selection])
     }
 }
+fn visual_line_paste(
+    buffer: &Buffer,
+    range: std::ops::Range<usize>,
+    text: &str,
+    count: usize,
+) -> Result<String, BufferError> {
+    let delimiter = if range.is_empty() {
+        ""
+    } else {
+        let previous = buffer.previous_grapheme_boundary(range.end);
+        match buffer.grapheme_at(previous).0.as_ref() {
+            "\r\n" => "\r\n",
+            "\n" => "\n",
+            _ => "",
+        }
+    };
+    let register_end = if text.ends_with("\r\n") {
+        "\r\n"
+    } else if text.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let line = &text[..text.len() - register_end.len()];
+    let separator = if !register_end.is_empty() {
+        register_end
+    } else if !delimiter.is_empty() {
+        delimiter
+    } else {
+        newline(buffer)
+    };
+    let ending = if !delimiter.is_empty() {
+        delimiter
+    } else if range.end < buffer.len() {
+        separator
+    } else {
+        register_end
+    };
+    let repeats = count.saturating_sub(1);
+    let size = line
+        .len()
+        .saturating_mul(count)
+        .saturating_add(separator.len().saturating_mul(repeats))
+        .saturating_add(ending.len());
+    if size > kanto_contracts::projects::editor::MAX_FILE_BYTES {
+        return Err(BufferError::TooLarge);
+    }
+    let mut content = String::with_capacity(size);
+    for i in 0..count {
+        content.push_str(line);
+        content.push_str(if i < repeats { separator } else { ending });
+    }
+    Ok(content)
+}
+
 fn normal_head(buffer: &Buffer, head: usize) -> usize {
     let line = buffer.position(head.min(buffer.len())).0;
     let range = buffer.line_range(line);
-    buffer
-        .slice(range.clone())
-        .grapheme_indices(true)
-        .take_while(|(i, _)| range.start + i <= head)
-        .last()
-        .map(|(i, _)| range.start + i)
-        .unwrap_or(range.start)
+    if range.is_empty() {
+        range.start
+    } else if head >= range.end {
+        buffer.previous_grapheme_boundary(range.end)
+    } else {
+        buffer.grapheme_floor(head)
+    }
 }
 fn blocked() -> Action {
     Action::Notice("Still saving · F3 checks".into())
@@ -595,58 +656,66 @@ pub(super) fn newline(buffer: &Buffer) -> &'static str {
         "\n"
     }
 }
+fn word_class(grapheme: &str) -> u8 {
+    if grapheme.chars().all(char::is_whitespace) {
+        0
+    } else if grapheme.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        1
+    } else {
+        2
+    }
+}
+
 fn word_target(buffer: &Buffer, head: usize, direction: char, count: usize) -> usize {
-    let source = buffer.source();
-    let words: Vec<_> = source
-        .grapheme_indices(true)
-        .map(|(i, g)| {
-            let class = if g.chars().all(char::is_whitespace) {
-                0
-            } else if g.chars().any(|c| c.is_alphanumeric() || c == '_') {
-                1
-            } else {
-                2
-            };
-            (i, class)
-        })
-        .collect();
-    if words.is_empty() {
+    if buffer.len() == 0 {
         return 0;
     }
-    let mut i = words
-        .partition_point(|(byte, _)| *byte <= head)
-        .saturating_sub(1);
+    let mut byte = if head == buffer.len() {
+        buffer.previous_grapheme_boundary(head)
+    } else {
+        buffer.grapheme_floor(head)
+    };
+    let reverse = direction == 'b';
+    let mut graphemes = buffer.graphemes_from(byte, reverse, word_class).peekable();
+    let mut class = if reverse {
+        0
+    } else {
+        graphemes.next().expect("nonempty word motion").1
+    };
     for _ in 0..count {
-        if direction == 'b' {
-            i = i.saturating_sub(1);
-            while i > 0 && words[i].1 == 0 {
-                i -= 1;
+        if direction != 'w' {
+            let Some((next, next_class)) = graphemes.next() else {
+                break;
+            };
+            (byte, class) = (next, next_class);
+        }
+        if direction == 'w' {
+            while let Some((next, _)) = graphemes.next_if(|&(_, candidate)| candidate == class) {
+                byte = next;
             }
-            while i > 0 && words[i - 1].1 == words[i].1 {
-                i -= 1;
+            // Skip spaces separately so the next word can have the same
+            // class as the word we started in.
+            while let Some((next, _)) = graphemes.next_if(|&(_, candidate)| candidate == 0) {
+                byte = next;
             }
-        } else if direction == 'w' {
-            let class = words[i].1;
-            while i < words.len() && words[i].1 == class {
-                i += 1;
+            if let Some((next, next_class)) = graphemes.next() {
+                (byte, class) = (next, next_class);
+            } else {
+                break;
             }
-            while i < words.len() && words[i].1 == 0 {
-                i += 1;
-            }
-            i = i.min(words.len() - 1);
         } else {
-            if i + 1 < words.len() {
-                i += 1;
+            while class == 0 {
+                let Some(next) = graphemes.next() else {
+                    return byte;
+                };
+                (byte, class) = next;
             }
-            while i + 1 < words.len() && words[i].1 == 0 {
-                i += 1;
-            }
-            while i + 1 < words.len() && words[i + 1].1 == words[i].1 {
-                i += 1;
+            while let Some((next, _)) = graphemes.next_if(|&(_, candidate)| candidate == class) {
+                byte = next;
             }
         }
     }
-    words[i].0
+    byte
 }
 
 #[cfg(test)]

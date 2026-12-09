@@ -9,10 +9,6 @@
 .kanto-terminal-tools button{min-height:28px;padding:2px 8px;font-size:12px;border:1px solid var(--kanto-border);border-radius:4px;background:var(--kanto-canvas);color:var(--kanto-text-secondary);cursor:pointer}
 .kanto-terminal-tools button:disabled{opacity:.5;cursor:default}
 .kanto-terminal-start{display:flex;align-items:center;gap:12px;padding:10px 12px;flex-shrink:0;color:var(--kanto-text-secondary)}
-.kanto-terminal-start p{margin:0;flex:1;min-width:0}
-.kanto-terminal-confirm{position:absolute;left:50%;top:40%;transform:translate(-50%,-50%);z-index:4;width:min(340px,calc(100% - 24px));padding:14px;border:1px solid var(--kanto-border);border-radius:8px;background:var(--kanto-panel);box-shadow:0 8px 24px rgba(0,0,0,.18);color:var(--kanto-text-secondary)}
-.kanto-terminal-confirm p{margin:0 0 12px;line-height:1.5}
-.kanto-terminal-confirm-actions{display:flex;justify-content:flex-end;gap:8px}
 .kanto-terminal-grid{position:relative;flex:1;min-height:0;min-width:0;overflow:hidden;font-family:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;font-size:var(--code-font-size,13px);line-height:1.4;white-space:pre;font-variant-ligatures:none;font-kerning:none;user-select:text;cursor:text}
 .kanto-terminal-row{height:1.4em;white-space:pre;display:flex}
 .kanto-terminal-cell{display:inline-block;flex-shrink:0;height:1.4em;overflow:visible}

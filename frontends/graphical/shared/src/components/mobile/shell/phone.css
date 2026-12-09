@@ -10,7 +10,12 @@
 .mobile-shell:has(.mobile-main-pane) .mobile-drawer .mobile-search-bar { background: var(--kanto-panel); }
 .mobile-shell:has(.mobile-main-pane) .mobile-drawer.search-mode .mobile-search-bar { background: var(--kanto-raised); }
 .mobile-shell:has(.mobile-main-pane) .mobile-top-bar { background: var(--kanto-canvas); }
-.mobile-shell:has(.mobile-main-pane) .mobile-greeting h1 { font-size: 25px; }
+/* The empty chat's question, and a 44 px tonal button to drop the project. */
+.mobile-greeting h1 { margin: 0; color: var(--kanto-text-primary); font-size: 25px; font-weight: 500; letter-spacing: -.025em; }
+.mobile-greeting h1 strong { color: var(--kanto-text-primary); font-weight: 650; }
+.mobile-greeting-skip { min-height: 44px; margin-top: 12px; padding: 0 16px; border: 0; border-radius: 999px; background: color-mix(in srgb, var(--kanto-text-primary) 6%, transparent); color: var(--kanto-text-secondary); font-size: 14px; }
+.mobile-greeting-skip:disabled { opacity: 1; color: var(--kanto-text-muted); }
+.mobile-greeting-skip:focus-visible { outline: 2px solid var(--kanto-accent); outline-offset: 1px; }
 .mobile-shell:has(.mobile-main-pane) .phone-code-actions-sheet,
 .mobile-main-pane .transcript-file-evidence,
 .mobile-main-pane .mobile-chat-layer .tool-message:has(> .transcript-file-tool-header) { background: var(--kanto-panel); }

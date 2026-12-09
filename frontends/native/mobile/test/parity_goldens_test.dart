@@ -1,35 +1,33 @@
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/about_page.dart';
-import 'package:kanto/src/settings/access_devices_page.dart';
 import 'package:kanto/src/settings/agent_editor_page.dart';
 import 'package:kanto/src/settings/agents_page.dart';
 import 'package:kanto/src/settings/connected_machines_page.dart';
-import 'package:kanto/src/settings/appearance_page.dart';
 import 'package:kanto/src/settings/notification_delivery.dart';
 import 'package:kanto/src/settings/notifications_page.dart';
-import 'package:kanto/src/settings/chat_input_page.dart';
-import 'package:kanto/src/settings/context_memory_page.dart';
+import 'package:kanto/src/settings/memory_page.dart';
 import 'package:kanto/src/settings/skills_page.dart';
 import 'package:kanto/src/settings/connectors_page.dart';
 import 'package:kanto/src/settings/general_profile_page.dart';
 import 'package:kanto/src/settings/extensions_mcp_page.dart';
-import 'package:kanto/src/settings/saved_memories_page.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/settings/pools_models_page.dart';
 import 'package:kanto/src/settings/provider_accounts_page.dart';
 import 'package:kanto/src/settings/tools_permissions_page.dart';
 import 'package:kanto/src/settings/phone_settings_detail.dart';
+import 'package:kanto/src/settings/provider_tools_section.dart';
 import 'package:kanto/src/settings/media_voice_page.dart';
 import 'package:kanto/src/settings/model_overrides_page.dart';
-import 'package:kanto/src/settings/network_proxies_page.dart';
 import 'package:kanto/src/settings/quota_usage_page.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 import 'package:kanto/src/theme.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
 
@@ -60,6 +58,15 @@ Future<void> _surface(
 
 void main() {
   setUpAll(loadPhoneFonts);
+  const package = MethodChannel('bot.kanto.flutter/app');
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(package, (_) async => '0.1.0');
+  });
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(package, null);
+  });
 
   for (final brightness in Brightness.values) {
     final mode = brightness.name;
@@ -89,7 +96,7 @@ void main() {
           child: SkillsPage(bridge: bridge, machineId: 'machine-a'),
         ),
       );
-      await tester.tap(find.text('Install'));
+      await tester.tap(find.text('Add skill'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('From git URL…'));
       await tester.pumpAndSettle();
@@ -100,54 +107,11 @@ void main() {
       await tester.pump();
       await tester.tap(find.text('Preview'));
       await tester.pumpAndSettle();
-      expect(find.text('Install globally'), findsOneWidget);
+      expect(find.text('Install to'), findsOneWidget);
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_skill_install_$mode.png'),
       );
-    });
-    testWidgets('phone_chat_input_links ($mode)', (tester) async {
-      final bridge = FakeBridge()..devicePreferencesSaveFails = true;
-      final preferences = PhonePreferences(bridge);
-      await preferences.load();
-      tester.view.physicalSize = _phone;
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      await tester.pumpWidget(
-        PhonePreferencesScope(
-          preferences: preferences,
-          child: MaterialApp(
-            debugShowCheckedModeBanner: false,
-            theme: kantoTheme(brightness),
-            home: GeneralProfilePage(
-              bridge: bridge,
-              machineId: 'machine-a',
-              onOpenConnectedMachines: () {},
-            ),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('More settings'));
-      await tester.pumpAndSettle();
-      await tester.ensureVisible(find.text('Chat & input'));
-      await tester.tap(find.text('Chat & input'));
-      await tester.pumpAndSettle();
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/phone_chat_input_links_$mode.png'),
-      );
-      await tester.tap(find.text('Enter'));
-      await tester.pumpAndSettle();
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/phone_chat_input_action_$mode.png'),
-      );
-      await tester.tap(find.byTooltip('Back to settings'));
-      await tester.pumpAndSettle();
-      expect(find.byType(ChatInputPage), findsNothing);
-      expect(find.text('Chat & input'), findsOneWidget);
     });
     testWidgets('s03-notifications-action ($mode)', (tester) async {
       final bridge = FakeBridge()..devicePreferencesSaveFails = true;
@@ -174,56 +138,6 @@ void main() {
         matchesGoldenFile('goldens/s03-notifications-action-$mode.png'),
       );
     });
-    if (brightness == Brightness.dark) {
-      testWidgets('appearance keeps the background after a rejected image', (
-        tester,
-      ) async {
-        final bridge = FakeBridge();
-        bridge.devicePreferencesValue = bridge.devicePreferencesValue.copyWith(
-          background:
-              'data:image/png;base64,'
-              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=',
-        );
-        final preferences = PhonePreferences(bridge);
-        await preferences.load();
-        await _surface(
-          tester,
-          brightness,
-          PhonePreferencesScope(
-            preferences: preferences,
-            child: AppearancePage(
-              bridge: bridge,
-              pickImage: () async => Uint8List(4 * 1024 * 1024 + 1),
-            ),
-          ),
-        );
-        final replace = find.text('Replace image or GIF');
-        await tester.scrollUntilVisible(
-          replace.hitTestable(),
-          300,
-          scrollable: find.byType(Scrollable).first,
-        );
-        await Scrollable.ensureVisible(
-          tester.element(find.text('Chat background')),
-          alignment: .1,
-        );
-        await tester.pumpAndSettle();
-        await tester.tap(replace);
-        await tester.pumpAndSettle();
-        final image = find.byType(Image).first;
-        await tester.runAsync(() async {
-          await precacheImage(
-            tester.widget<Image>(image).image,
-            tester.element(image),
-          ).timeout(const Duration(seconds: 5));
-        });
-        await tester.pumpAndSettle();
-        await expectLater(
-          find.byType(MaterialApp),
-          matchesGoldenFile('goldens/phone_appearance_image_action_dark.png'),
-        );
-      });
-    }
     testWidgets('phone pool routing controls and list label ($mode)', (
       tester,
     ) async {
@@ -236,6 +150,8 @@ void main() {
             paused: false,
             retired: false,
             members: 2,
+            revision: 1,
+            aliases: const [],
           ),
         ];
       await _surface(
@@ -243,17 +159,16 @@ void main() {
         brightness,
         PoolsModelsPage(bridge: bridge, machineId: 'machine-a'),
       );
+      expect(find.text('2 accounts'), findsOneWidget);
+      expect(find.text('Effort'), findsOneWidget);
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_pool_routing_$mode.png'),
       );
-      await tester.tap(find.text('+ New pool'));
+      await tester.tap(find.text('Add pool'));
       await tester.pumpAndSettle();
-      await Scrollable.ensureVisible(
-        tester.element(find.text('Pick accounts by')),
-        alignment: .1,
-      );
-      await tester.pumpAndSettle();
+      expect(find.text('No accounts yet'), findsOneWidget);
+      expect(find.text('Pick accounts by'), findsNothing);
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_pool_editor_$mode.png'),
@@ -279,7 +194,7 @@ void main() {
           ],
         )
         ..apiKeyProvidersValue = [
-          api.ProviderChoice(id: 'openai', label: 'OpenAI'),
+          api.ProviderChoice(id: 'openai', label: 'OpenAI', method: 'api_key'),
         ]
         ..accountActionError = 'Private rejection';
       await _surface(
@@ -291,49 +206,45 @@ void main() {
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_provider_account_$mode.png'),
       );
-      await tester.tap(find.text('Add connection'));
+      await tester.tap(find.text('Add provider'));
       await tester.pumpAndSettle();
       await tester.enterText(
-        find.widgetWithText(TextField, 'API credential'),
+        find.descendant(
+          of: find.widgetWithText(PhoneField, 'Name'),
+          matching: find.byType(TextField),
+        ),
+        'Main',
+      );
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(PhoneSecretInput),
+          matching: find.byType(TextField),
+        ),
         'test-key',
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Save connection'));
+      await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_provider_action_$mode.png'),
       );
     });
-    testWidgets('phone memory and instruction save feedback ($mode)', (
-      tester,
-    ) async {
+    testWidgets('phone memory save feedback ($mode)', (tester) async {
       final bridge = FakeBridge(machines: _desk)
-        ..failMemorySave = true
-        ..failInstructions = true;
+        ..memorySaveError = StateError('private memory marker');
       await _surface(
         tester,
         brightness,
-        ContextMemoryPage(bridge: bridge, machineId: 'desk'),
+        MemoryPage(bridge: bridge, machineId: 'desk'),
       );
-      await tester.tap(find.byType(Switch));
+      await tester.tap(find.byType(Switch).first);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Save'));
-      await tester.pumpAndSettle();
+      expect(find.text("Couldn't save memory settings."), findsOneWidget);
+      expect(find.textContaining('private memory marker'), findsNothing);
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/phone_memory_action_$mode.png'),
-      );
-      await tester.tap(find.text('Discard'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('For every agent'));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField).last, 'Keep answers short');
-      await tester.tap(find.text('Save'));
-      await tester.pumpAndSettle();
-      await expectLater(
-        find.byType(MaterialApp),
-        matchesGoldenFile('goldens/phone_instructions_action_$mode.png'),
       );
     });
     for (final (file, build) in <(String, Widget Function(FakeBridge))>[
@@ -342,13 +253,12 @@ void main() {
         (bridge) => GeneralProfilePage(
           bridge: bridge,
           machineId: 'desk',
-          onOpenConnectedMachines: () {},
+          onOpenMachine: (_) async {},
         ),
       ),
-      ('s19-machines', (bridge) => ConnectedMachinesPage(bridge: bridge)),
       (
-        's20-devices',
-        (bridge) => AccessDevicesPage(bridge: bridge, machineId: 'desk'),
+        's19-machines',
+        (bridge) => ConnectedMachinesPage(bridge: bridge, activeMachineId: 'desk'),
       ),
     ]) {
       testWidgets('$file ($mode)', (tester) async {
@@ -366,11 +276,24 @@ void main() {
             ),
           ],
         );
-        if (file == 's19-machines') {
-          bridge.pairedDevicesValue = [
-            api.DeviceRow(id: 'phone-1', name: 'Work phone', enabled: true),
-          ];
-        }
+        bridge
+          ..pairedDevicesValue = [
+            api.DeviceRow(id: 'phone-1', name: 'Kanto app', enabled: true),
+          ]
+          ..accountValue = api.AccountStatus(
+            username: 'owner',
+            hasPassword: true,
+          )
+          ..machineDetailsValue.addAll({
+            for (final id in ['desk', 'lab'])
+              id: api.MachineDetails(
+                machineId: id,
+                runtimeId: 'runtime-$id',
+                machineName: id == 'desk' ? 'Desk computer' : 'Research VPS',
+                platform: 'linux',
+                pairedDeviceCount: 1,
+              ),
+          });
         final preferences = PhonePreferences(bridge);
         addTearDown(preferences.dispose);
         await preferences.load();
@@ -379,6 +302,13 @@ void main() {
           brightness,
           PhonePreferencesScope(preferences: preferences, child: build(bridge)),
         );
+        if (file == 's19-machines') {
+          expect(find.text('In use · Default'), findsNothing);
+          expect(find.text('Kanto app'), findsOneWidget);
+        } else {
+          expect(find.text('Linux · 1 device'), findsNWidgets(2));
+          expect(find.text('In use'), findsOneWidget);
+        }
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/$file-$mode.png'),
@@ -390,7 +320,6 @@ void main() {
         final bridge = FakeBridge(machines: _desk)
           ..agentsValue = [
             api.AgentRow(
-              modelReadiness: api.AgentModelReadiness.notSelected,
               id: 'reviewer',
               name: 'Reviewer',
               role: 'Subagent',
@@ -409,10 +338,11 @@ void main() {
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/phone_agents_dark.png'),
         );
-        await tester.tap(find.text('New agent'));
+        await tester.tap(find.text('Add agent'));
         await tester.pumpAndSettle();
         await tester.enterText(find.byType(TextField).first, 'New reviewer');
-        await tester.tap(find.text('Save'));
+        await tester.pump();
+        await tester.tap(find.text('Add agent'));
         await tester.pumpAndSettle();
         expect(find.byType(AgentEditorPage), findsOneWidget);
         await expectLater(
@@ -424,7 +354,6 @@ void main() {
       testWidgets('phone saved agent model without a label', (tester) async {
         final bridge = FakeBridge()
           ..agentEditor = const api.AgentEditor(
-            modelReadiness: api.AgentModelReadiness.notSelected,
             revision: 1,
             id: 'reviewer',
             name: 'Reviewer',
@@ -442,76 +371,9 @@ void main() {
           brightness,
           AgentEditorPage(bridge: bridge, machineId: 'desk', id: 'reviewer'),
         );
-        await tester.tap(find.text('Model'));
-        await tester.pumpAndSettle();
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/phone_agent_saved_model_dark.png'),
-        );
-      });
-
-      testWidgets('phone saved memories and rejected edit', (tester) async {
-        final bridge =
-            FakeBridge(
-                groups: const [
-                  api.ProjectGroup(
-                    projectId: 1,
-                    title: 'Work',
-                    chats: [
-                      api.ChatSummary(
-                        id: 7,
-                        title: 'Project notes',
-                        botIds: [],
-                      ),
-                    ],
-                  ),
-                ],
-              )
-              ..memoriesPage = api.SavedMemoriesPage(
-                records: [
-                  api.SavedMemoryRow(
-                    id: 'one',
-                    version: BigInt.one,
-                    pinned: false,
-                    when: '',
-                    title: 'Keep answers short',
-                    folder: '',
-                    kind: 'Preference',
-                    scope: 'This project',
-                    content: 'Lead with the main point.',
-                    sources: ['Project notes'],
-                    updatedAt: '',
-                  ),
-                ],
-                more: false,
-              )
-              ..savedMemoryError = 'private memory marker';
-        await _surface(
-          tester,
-          brightness,
-          SavedMemoriesPage(bridge: bridge, machineId: 'desk'),
-        );
-        await expectLater(
-          find.byType(MaterialApp),
-          matchesGoldenFile('goldens/phone_saved_memories_dark.png'),
-        );
-        await tester.tap(find.text('Keep answers short'));
-        await tester.pumpAndSettle();
-        await tester.enterText(
-          find.byType(TextField).at(1),
-          'Lead with the answer.',
-        );
-        await tester.pump();
-        await tester.ensureVisible(find.text('Save'));
-        await tester.tap(find.text('Save'));
-        await tester.pumpAndSettle();
-        expect(
-          find.text("Couldn't save. Try again."),
-          findsOneWidget,
-        );
-        await expectLater(
-          find.byType(MaterialApp),
-          matchesGoldenFile('goldens/phone_saved_memory_action_dark.png'),
         );
       });
 
@@ -522,13 +384,24 @@ void main() {
           brightness,
           ExtensionsMcpPage(bridge: bridge, machineId: 'desk'),
         );
-        await tester.tap(find.text('+ Add extension'));
+        await tester.tap(find.text('Add extension'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Add instruction bundle'));
+        await tester.tap(find.text('Instruction bundle'));
         await tester.pumpAndSettle();
-        await tester.enterText(find.byType(TextFormField).first, 'Review');
+        final name = find.byType(TextFormField).first;
+        await tester.enterText(name, 'Review');
         await tester.tap(find.text('Install'));
         await tester.pumpAndSettle();
+        final input = tester.widget<EditableText>(
+          find.descendant(of: name, matching: find.byType(EditableText)),
+        );
+        expect(input.controller.text, 'Review');
+        expect(input.focusNode.hasFocus, isFalse);
+        expect(
+          find.text("Couldn't save the instructions."),
+          findsOneWidget,
+        );
+
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/phone_settings_form_action_dark.png'),
@@ -551,19 +424,19 @@ void main() {
           'Check for updates',
           'Review',
           'Update server',
-          'Cancel',
         ]) {
-          final button = find.byWidgetPredicate(
-            (widget) => widget is ButtonStyleButton &&
-                widget.child is Text && (widget.child as Text).data == action,
-          );
-          expect(button, findsOneWidget);
+          // The sheet's button sits over the page's section of the same name.
+          final button = find.text(action).last;
+          expect(button.hitTestable(), findsOneWidget);
           await tester.tap(button);
           await tester.pumpAndSettle();
         }
         expect(bridge.updateChecks, [7]);
         expect(bridge.updatePreviews, [(7, 'candidate-one')]);
         expect(bridge.updateApplies, hasLength(1));
+        // The sheet closes on a tap outside it.
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
         expect(find.text("The last update wasn't confirmed"), findsOneWidget);
         await expectLater(
           find.byType(MaterialApp),
@@ -595,7 +468,7 @@ void main() {
         );
         await tester.tap(
           find.descendant(
-            of: find.widgetWithText(PhoneSettingsTile, 'Web search'),
+            of: find.byType(ProviderToolsSection),
             matching: find.byType(Switch),
           ),
         );
@@ -610,7 +483,13 @@ void main() {
         await _surface(
           tester,
           brightness,
-          NetworkProxiesPage(bridge: FakeBridge(machines: _desk), machineId: 'desk'),
+          ConnectedMachinesPage(bridge: FakeBridge(machines: _desk)),
+        );
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.text('Add proxy'),
+          200,
+          scrollable: find.byType(Scrollable).first,
         );
         await tester.tap(find.text('Add proxy'));
         await tester.pumpAndSettle();
@@ -652,17 +531,27 @@ void main() {
         );
       });
 
-      testWidgets('phone truncated usage has no diagnostic paragraph', (
+      testWidgets('phone truncated usage identifies the incomplete totals', (
         tester,
       ) async {
         final bridge = FakeBridge(machines: _desk)
           ..usageSummaryValue = const api.UsageSummary(
+            from: 1791072000,
+            until: 1793664000,
+            granularity: api.UsageGranularity.day,
+            totalTokensPartial: true,
             requests: 12,
             succeeded: 10,
             failed: 2,
             inputTokens: 1000,
             outputTokens: null,
-            costs: ['USD 0.42'],
+            costs: [
+              api.UsageCost(
+                currency: 'USD',
+                basis: api.UsageCostBasis.providerBilled,
+                millionths: 420000,
+              ),
+            ],
             truncated: true,
             providers: [
               api.UsageProviderTotal(
@@ -670,14 +559,26 @@ void main() {
                 label: 'OpenAI',
                 requests: 12,
                 tokens: null,
-                costs: [api.UsageCost(currency: 'USD', millionths: 420000)],
+                costs: [
+                  api.UsageCost(
+                    currency: 'USD',
+                    basis: api.UsageCostBasis.providerBilled,
+                    millionths: 420000,
+                  ),
+                ],
               ),
             ],
             buckets: [
               api.UsageBucket(
-                startsAt: 1793650000,
-                inputTokens: 1000,
-                costs: [api.UsageCost(currency: 'USD', millionths: 420000)],
+                startsAt: 1793577600,
+                totalTokensPartial: false,
+                costs: [
+                  api.UsageCost(
+                    currency: 'USD',
+                    basis: api.UsageCostBasis.providerBilled,
+                    millionths: 420000,
+                  ),
+                ],
               ),
             ],
           );
@@ -686,48 +587,45 @@ void main() {
           brightness,
           QuotaUsagePage(bridge: bridge, machineId: 'desk'),
         );
+        expect(find.textContaining('Partial results.'), findsOneWidget);
+        expect(find.text(r'$0.42'), findsNWidgets(2));
+        expect(
+          tester.widget<Text>(find.byKey(const ValueKey('usage-total-requests'))).data,
+          '12 requests · Billed',
+        );
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/phone_usage_quiet_dark.png'),
         );
       });
 
-      testWidgets('phone rejected Codemode keeps the sheet', (tester) async {
+      testWidgets('phone model rule save failure keeps the choice', (
+        tester,
+      ) async {
         final bridge = FakeBridge(machines: _desk)
-          ..editorSaveFails = true
-          ..modelChoices = const [
-            api.ProviderModels(
-              providerId: 'OpenAI',
-              accountId: 'work',
-              accountLabel: 'OpenAI',
-              ready: true,
-              models: [
-                api.ModelChoice(
-                  protocol: api.PhoneModelProtocol.openAiResponses,
-                  supportsForcedToolChoice: false,
-                  id: 'model',
-                  label: 'GPT-6 Astra',
-                  efforts: [],
-                  speedVariants: [],
-                ),
-              ],
-            ),
-          ];
+          ..modelRuleError = 'private rules';
         await _surface(
           tester,
           brightness,
           ModelOverridesPage(bridge: bridge, machineId: 'desk'),
         );
-        await tester.tap(find.text('All models'));
+        await tester.tap(find.text('Defaults for every model'));
         await tester.pumpAndSettle();
-        await tester.tap(find.byType(DropdownButtonFormField<String>).last);
+        await tester.tap(find.widgetWithText(TextButton, 'Off'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Off').last);
-        await tester.pumpAndSettle();
-        await expectLater(
-          find.byType(MaterialApp),
-          matchesGoldenFile('goldens/phone_codemode_action_dark.png'),
+        expect(bannerWith(PhoneSettingsFeedback.saveFailure), findsOneWidget);
+        expect(find.textContaining('private'), findsNothing);
+        expect(bridge.modelRuleSaves, isEmpty);
+        final only = find.ancestor(
+          of: find.widgetWithText(TextButton, 'Only'),
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is Semantics && widget.properties.selected != null,
+          ),
         );
+        final choice = tester.widget<Semantics>(only.first);
+        expect(choice.properties.selected, isTrue);
+        await tester.pump(const Duration(seconds: 4));
       });
 
       testWidgets('settings tool rules add a rule', (tester) async {
@@ -747,33 +645,32 @@ void main() {
           brightness,
           ToolsPermissionsPage(bridge: bridge, machineId: 'desk'),
         );
-        expect(find.text('No rules'), findsOneWidget);
-        await tester.tap(find.text('Choose a tool'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Notes · Read').last);
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Add rule'));
-        await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        expect(find.text('MCP and extension tools'), findsOneWidget);
+        await tester.ensureVisible(find.text('Notes · Read'));
+        await tester.pump();
+        await tester.tap(
+          find.descendant(
+            of: find.widgetWithText(PhoneSettingsTile, 'Notes · Read'),
+            matching: find.byType(Switch),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(bridge.toolRuleChanges.single.tool, 'extension:notes:read');
-        expect(find.text('No rules'), findsNothing);
+        expect(
+          bridge.toolRuleChanges.single.change,
+          const api.PhoneToolRuleChange.turn(on_: true),
+        );
+        // The Saved tick only flashes; the golden shows the page settled.
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpAndSettle();
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/settings_tool_rules_dark.png'),
         );
       });
 
-      testWidgets('phone rejected tool rule keeps the sheet', (tester) async {
+      testWidgets('phone rejected tool rule says so once', (tester) async {
         final bridge = FakeBridge(machines: _desk)
-          ..toolRulesValue = [
-            api.ToolRuleRow(
-              tool: 'exec_command',
-              enabled: true,
-              granted: false,
-              rule: api.PhoneRule.allow,
-            ),
-          ]
           ..toolRuleError = 'Private rule rejection';
         await _surface(
           tester,
@@ -782,12 +679,17 @@ void main() {
         );
         await tester.tap(find.text('Run commands'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('Done'));
+        await tester.tap(find.text('When it asks'));
         await tester.pumpAndSettle();
+        await tester.tap(find.text('Always allow').last);
+        await tester.pumpAndSettle();
+        expect(find.text("Couldn't save."), findsOneWidget);
+        expect(find.textContaining('Private rule'), findsNothing);
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/phone_tool_rule_action_dark.png'),
         );
+        await tester.pump(const Duration(seconds: 4));
       });
     }
     final pages = <(String, Widget Function(FakeBridge))>[
@@ -796,7 +698,7 @@ void main() {
         (bridge) => GeneralProfilePage(
           bridge: bridge,
           machineId: 'machine-a',
-          onOpenConnectedMachines: () {},
+          onOpenMachine: (_) async {},
         ),
       ),
       (
@@ -836,23 +738,75 @@ void main() {
                 )
                 ..toolRulesValue = [
                   for (final tool in [
-                    'exec_command',
-                    'apply_patch',
+                    'command_run',
+                    'file_patch',
                     'web_search',
                     'browser',
-                    'subagent',
-                    'todo',
+                    'subagent_start',
+                    'todo_write',
                   ])
                     api.ToolRuleRow(
                       tool: tool,
-                      enabled: true,
-                      granted: true,
-                      rule: tool == 'web_search'
-                          ? api.PhoneRule.block
-                          : api.PhoneRule.allow,
+                      approval: tool == 'web_search'
+                          ? api.PhoneApproval.off
+                          : api.PhoneApproval.ask,
+                      builtIn: true,
+                      saved: tool == 'web_search',
                     ),
                 ])
             : FakeBridge(machines: _machineA);
+        if (file == 'settings_providers') {
+          // The mock's sample accounts.
+          bridge.accountsPageValue = api.AccountsPage(
+            accounts: [
+              for (final (provider, label, account) in [
+                ('opencode-zen', 'OpenCode Zen', 'Main'),
+                ('openai-codex', 'OpenAI Codex', 'Workspace'),
+                ('claude-subscription', 'Claude Subscription', 'Main'),
+                ('openrouter', 'OpenRouter', 'Main'),
+                ('openai', 'OpenAI', 'API'),
+              ])
+                api.ProviderAccountRow(
+                  providerId: provider,
+                  providerLabel: label,
+                  accountId: '$provider-$account',
+                  label: account,
+                  statusLine: '$label · Ready',
+                  enabled: true,
+                  revision: 1,
+                  canChange: true,
+                  pauseLabel: 'Pause',
+                ),
+            ],
+          );
+        }
+        if (file == 'settings_connectors') {
+          // The mock's sample connections.
+          bridge.connectorsValue = [
+            for (final (id, label, service) in [
+              ('kanto', 'Kanto on Telegram', 'Telegram'),
+              ('market', '#market-watch', 'Slack'),
+              ('forge', 'Forge on Telegram', 'Telegram'),
+              ('launch', '#launch', 'Slack'),
+              ('research', 'Research server', 'Discord'),
+            ])
+              api.ConnectorRow(
+                id: id,
+                label: label,
+                service: service,
+                status: 'Connected',
+                explanation: '',
+              ),
+          ];
+        }
+        if (file == 'phone_add_remote_machine') {
+          bridge.machineDetailsValue['machine-a'] = const api.MachineDetails(
+            machineId: 'machine-a',
+            runtimeId: 'runtime-a',
+            platform: 'linux',
+            pairedDeviceCount: 1,
+          );
+        }
         final preferences = PhonePreferences(bridge);
         await preferences.load();
         await _surface(
@@ -860,6 +814,11 @@ void main() {
           brightness,
           PhonePreferencesScope(preferences: preferences, child: build(bridge)),
         );
+        if (file == 'phone_add_remote_machine') {
+          await tester.tap(find.text('Add remote machine'));
+          await tester.pumpAndSettle();
+          expect(find.text('Add a machine'), findsOneWidget);
+        }
         await expectLater(
           find.byType(MaterialApp),
           matchesGoldenFile('goldens/${file}_$mode.png'),

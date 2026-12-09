@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../bridge.dart';
+import '../phone_banner.dart';
 import '../rust/api.dart' show MachineUpdate;
 import 'focus_settings_dialog.dart';
 import 'hook_editor_page.dart';
@@ -26,6 +27,7 @@ class HookActivityPage extends StatefulWidget {
 
 class _HookActivityPageState extends State<HookActivityPage> {
   Map<String, dynamic>? _preview;
+  late Map<String, dynamic> _row = widget.row;
   Map<String, dynamic>? _activity;
   List<dynamic> _result = const [];
   String? _testId;
@@ -59,6 +61,7 @@ class _HookActivityPageState extends State<HookActivityPage> {
         oldWidget.row['revision'] != widget.row['revision']) {
       _stopReads();
       _preview = null;
+      _row = widget.row;
       _activity = null;
       _result = const [];
       _testId = null;
@@ -91,6 +94,7 @@ class _HookActivityPageState extends State<HookActivityPage> {
 
   void _load() {
     _previewRetry?.cancel();
+    setState(() => _preview = null);
     _readPreview(_resource, ++_previewRead, 1);
     _loadActivity();
   }
@@ -98,16 +102,26 @@ class _HookActivityPageState extends State<HookActivityPage> {
   Future<void> _readPreview(int resource, int read, int delay) async {
     bool current() => _current(resource) && read == _previewRead;
     try {
-      final preview =
-          jsonDecode(
-                await widget.bridge.previewHookTest(
-                  widget.machineId,
-                  widget.row['id'] as String,
-                  widget.row['revision'] as int,
-                ),
-              )
-              as Map<String, dynamic>;
-      if (current()) setState(() => _preview = preview);
+      final bridge = widget.bridge;
+      final machine = widget.machineId;
+      final rows = jsonDecode(await bridge.hooksList(machine)) as List;
+      if (!current()) return;
+      final matches = rows.where((row) => row['id'] == widget.row['id']);
+      if (matches.isEmpty) return;
+      final row = matches.first as Map<String, dynamic>;
+      final preview = jsonDecode(
+        await bridge.previewHookTest(
+          machine,
+          row['id'] as String,
+          row['revision'] as int,
+        ),
+      ) as Map<String, dynamic>;
+      if (current()) {
+        setState(() {
+          _row = row;
+          _preview = preview;
+        });
+      }
     } catch (_) {
       if (current()) {
         _previewRetry = Timer(
@@ -206,7 +220,7 @@ class _HookActivityPageState extends State<HookActivityPage> {
       }
     }, onError: (Object _) {});
     // One final observation after the action's time budget, not an effect retry.
-    final timeout = widget.row['draft']['timeout_seconds'] as int? ?? 30;
+    final timeout = _row['draft']['timeout_seconds'] as int? ?? 30;
     _confirmTest = Timer(Duration(seconds: timeout + 5), () {
       if (_current(resource) && _testId != null) {
         _loadActivity(finalCheck: true);
@@ -216,11 +230,13 @@ class _HookActivityPageState extends State<HookActivityPage> {
 
   Future<void> _test() async {
     final resource = _resource;
+    final preview = _preview!;
+    final row = _row;
     final confirmed = await showFocusSettingsDialog<bool>(
       context,
       builder: (context) => AlertDialog(
         title: const Text('Run an explicit hook test?'),
-        content: Text(_preview!['consequence'] as String),
+        content: Text(preview['consequence'] as String),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -253,8 +269,8 @@ class _HookActivityPageState extends State<HookActivityPage> {
                 await widget.bridge.testHook(
                   widget.machineId,
                   jsonEncode({
-                    'id': widget.row['id'],
-                    'expected_revision': widget.row['revision'],
+                    'id': row['id'],
+                    'expected_revision': row['revision'],
                     'operation_id': identity,
                     'confirmed_effects': true,
                   }),
@@ -267,9 +283,18 @@ class _HookActivityPageState extends State<HookActivityPage> {
           _observeResult(_result);
         });
       }
-    } catch (_) {
-      if (_current(resource) && _testId == null) {
-        setState(() => _testFailed = true);
+    } catch (error) {
+      if (_current(resource)) {
+        if (error == SettingsSaveRefusal.hookRefused) {
+          setState(() => _testId = null);
+          if (!mounted) return;
+          showPhoneBanner(
+            context,
+            "Couldn't run the test. Review the saved action.",
+          );
+        } else if (_testId == null) {
+          setState(() => _testFailed = true);
+        }
       }
     } finally {
       if (_current(resource)) {
@@ -285,7 +310,10 @@ class _HookActivityPageState extends State<HookActivityPage> {
       'pending' => 'Waiting',
       'running' => 'Running',
       'passed' || 'succeeded' => 'Done',
-      'warned' || 'blocked' || 'failed' => 'Failed',
+      'warned' => 'Warning',
+      'blocked' => 'Blocked',
+      'failed' => 'Failed',
+      'unknown' => 'Unknown',
       'cancelled' => 'Stopped',
       _ => '',
     };
@@ -298,6 +326,10 @@ class _HookActivityPageState extends State<HookActivityPage> {
 
   @override
   Widget build(BuildContext context) {
+    final support = _preview?['support'] as Map?;
+    final unavailable = support != null && support['available'] == false
+        ? support['reason']
+        : null;
     final recorded = _activity?['invocations'] as List? ?? [];
     final invocations = [
       ..._result.where(
@@ -308,7 +340,7 @@ class _HookActivityPageState extends State<HookActivityPage> {
     return PopScope(
       canPop: !_testing,
       child: PhoneSettingsDetail(
-        title: widget.row['draft']['name'] as String,
+        title: _row['draft']['name'] as String,
         surfaceColor: focusSettingsBackground(context),
         children: [
           if (_preview != null)
@@ -323,6 +355,7 @@ class _HookActivityPageState extends State<HookActivityPage> {
                   : _test,
               child: const Text('Test saved action…'),
             ),
+          if (unavailable is String) SettingsNote(unavailable),
           if (_testFailed) const SettingsNote("Couldn't get the test result."),
           TextButton(
             onPressed: _testing ? null : _load,
@@ -359,6 +392,8 @@ class _HookActivityPageState extends State<HookActivityPage> {
                       '${invocation['duration_ms']} ms',
                       style: const TextStyle(fontSize: 11),
                     ),
+                  if (invocation['summary'] case final String summary)
+                    Text(summary, style: const TextStyle(fontSize: 11)),
                   if (invocation['output_withheld'] == true)
                     const Text(
                       'Output is hidden because scripts can print secrets.',

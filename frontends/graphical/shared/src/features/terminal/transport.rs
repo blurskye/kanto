@@ -75,31 +75,47 @@ pub(super) async fn dispatch(
     } else {
         return Err(TerminalCallError::Transport(ClientError::StaleContext));
     }
-    if !scope.matches_app(&source.app.peek()) {
+    if !scope.matches_app(&source.app.peek()) || !source.retained_view_current() {
         return Err(TerminalCallError::Transport(ClientError::StaleContext));
     }
     let endpoint = if source.root_current() {
         source.endpoint()
-    } else {
+    } else if retained {
         source.retained_endpoint()
+    } else {
+        return Err(TerminalCallError::Transport(ClientError::StaleContext));
     }
     .map_err(TerminalCallError::Transport)?;
-    let reply = match work {
+    let settles_session = matches!(
+        &work,
+        Work::Start(_)
+            | Work::Command(TerminalCommand {
+                action: TerminalAction::Close,
+                ..
+            })
+    );
+    let mut reply = match work {
         Work::Start(request) => endpoint.start_terminal(request).await?,
         Work::Command(request) => endpoint.command_terminal(request).await?,
         Work::Read(request) => endpoint.read_terminal(request).await?,
     };
     // A read/stop receipt never renews ordinary private projection authority.
-    if source.root_current() {
-        source
-            .revalidate()
-            .await
-            .map_err(TerminalCallError::Transport)?;
+    let projection = if source.root_current() {
+        source.revalidate().await
+    } else if retained {
+        source.revalidate_retained().await
     } else {
-        source
-            .revalidate_retained()
-            .await
-            .map_err(TerminalCallError::Transport)?;
+        Err(ClientError::StaleContext)
+    };
+    if let Err(error) = projection {
+        if !settles_session {
+            return Err(TerminalCallError::Unconfirmed(error));
+        }
+        // An accepted Start or Close still settles the exact session, but
+        // output obtained across a failed projection check stays hidden.
+        reply.screen = None;
+        reply.status.detail = None;
+        reply.status.signal = None;
     }
     Ok(reply)
 }

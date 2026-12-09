@@ -3,12 +3,13 @@
 //! target CAS lives inside the original owned publication, never a second writer.
 use super::*;
 use crate::hooks::native::{self, NativeEffectPermit, NativeHooks};
+use crate::projects::editor::snapshot;
 use anyhow::{ensure, Result};
 use kanto_contracts::{
     hooks::{HookEventKind, HookOriginalOutcome},
-    projects::editor::{FileRevision, FileSnapshot, FileTarget},
+    projects::editor::FileTarget,
+    tools::project::{FileChange, FileChangeKind},
 };
-use sha2::{Digest, Sha256};
 
 struct CapturedFile {
     target: FileTarget,
@@ -21,13 +22,6 @@ pub(super) struct FileGate {
     permits: Vec<NativeEffectPermit>,
     run: String,
     call: ToolCall,
-}
-pub(super) fn snapshot(target: FileTarget, content: String) -> FileSnapshot {
-    FileSnapshot {
-        target,
-        revision: FileRevision(data_encoding::HEXLOWER.encode(&Sha256::digest(content.as_bytes()))),
-        content,
-    }
 }
 pub(super) async fn before_files(
     database: &Database,
@@ -51,10 +45,7 @@ pub(super) async fn before_files(
     let mut permits = Vec::new();
     let mut unique = std::collections::HashSet::new();
     for path in paths {
-        let normalized: std::path::PathBuf = crate::projects::Directory::writable_parts(&path)?
-            .into_iter()
-            .collect();
-        let path = normalized.to_string_lossy().into_owned();
+        let path = crate::projects::Directory::writable_path(&path)?;
         if !unique.insert(path.clone()) {
             continue;
         }
@@ -62,7 +53,14 @@ pub(super) async fn before_files(
             project_directory_id: project.clone(),
             path: path.clone(),
         };
-        ensure!(target.valid(), "Hook file target is invalid.");
+        if !hooks.observes_event(HookEventKind::BeforeTool) {
+            files.push(CapturedFile {
+                target,
+                before: None,
+                observed: false,
+            });
+            continue;
+        }
         // An unavailable textual snapshot must not let a warning-only
         // registration prevent the original owner from executing. Required
         // revision checks refuse missing input, and required CAS refuses it at
@@ -74,21 +72,18 @@ pub(super) async fn before_files(
         let file = before
             .clone()
             .map(|content| snapshot(target.clone(), content));
-        let permit = hooks
-            .gate(native::fingerprint_event(
-                native::event(
-                    run,
-                    HookEventKind::BeforeTool,
-                    &call.id,
-                    Some(&call.name),
-                    Some(target.clone()),
-                    file,
-                    true,
-                    None,
-                ),
-                call,
-            )?)
-            .await?;
+        let mut event = native::event(
+            run,
+            HookEventKind::BeforeTool,
+            &call.id,
+            Some(&call.name),
+            Some(target.clone()),
+            file,
+            true,
+            None,
+        );
+        event.file_absent = observed && before.is_none();
+        let permit = hooks.gate(native::fingerprint_event(event, call)?).await?;
         files.push(CapturedFile {
             target,
             before,
@@ -131,13 +126,16 @@ impl FileGate {
         }
         Ok(())
     }
-    pub(super) async fn after(&self, applied: &[(String, String)], outcome: HookOriginalOutcome) {
+    pub(super) async fn after(&self, applied: &[FileChange], outcome: HookOriginalOutcome) {
         for file in &self.files {
-            let published = applied.iter().find(|(path, _)| path == &file.target.path);
+            let published = applied
+                .iter()
+                .find(|change| change.path == file.target.path);
             let (kind, captured, file_outcome) = match published {
-                Some((_, content)) => (
+                Some(change) => (
                     HookEventKind::AfterFileEdit,
-                    Some(snapshot(file.target.clone(), content.clone())),
+                    (change.kind != FileChangeKind::Deleted)
+                        .then(|| snapshot(file.target.clone(), change.after.clone())),
                     HookOriginalOutcome::Succeeded,
                 ),
                 None => (HookEventKind::AfterTool, None, outcome),
@@ -212,49 +210,75 @@ pub(super) async fn after_failure(
                 .and_then(|edit| crate::projects::edits::patch::parse(&edit.patch).ok())
                 .map(|ops| crate::projects::edits::patch::paths(&ops))
                 .unwrap_or_default(),
+            "lsp" => code_tools::rename_input(call).into_iter().collect(),
             _ => vec![],
         };
-        let mut targets = std::collections::BTreeSet::new();
-        if let Some(project) = request.project_directory_id.as_ref() {
-            for path in paths {
-                if let Ok(parts) = crate::projects::Directory::writable_parts(&path) {
-                    let normalized: std::path::PathBuf = parts.into_iter().collect();
-                    let target = FileTarget {
-                        project_directory_id: project.clone(),
-                        path: normalized.to_string_lossy().into_owned(),
-                    };
-                    if target.valid() && targets.insert(target.path.clone()) {
-                        let _ = hooks
-                            .observe(native::event(
-                                run,
-                                HookEventKind::AfterTool,
-                                &call.id,
-                                Some(&call.name),
-                                Some(target),
-                                None,
-                                true,
-                                Some(failure_outcome(error)),
-                            ))
-                            .await;
-                    }
-                }
+        observe_after_tool(&hooks, request, run, call, paths, failure_outcome(error)).await;
+    }
+}
+
+async fn observe_after_tool(
+    hooks: &NativeHooks,
+    request: &AdmittedRunRequest,
+    run: &str,
+    call: &ToolCall,
+    paths: Vec<String>,
+    outcome: HookOriginalOutcome,
+) {
+    let mut targets = std::collections::BTreeSet::new();
+    if let Some(project) = request.project_directory_id.as_ref() {
+        for path in paths {
+            let Ok(path) = crate::projects::Directory::writable_path(&path) else {
+                continue;
+            };
+            let target = FileTarget {
+                project_directory_id: project.clone(),
+                path,
+            };
+            if target.valid() && targets.insert(target.path.clone()) {
+                let _ = hooks
+                    .observe(native::event(
+                        run,
+                        HookEventKind::AfterTool,
+                        &call.id,
+                        Some(&call.name),
+                        Some(target),
+                        None,
+                        true,
+                        Some(outcome),
+                    ))
+                    .await;
             }
         }
-        if !targets.is_empty() {
-            return;
-        }
-        let _ = hooks
-            .observe(native::event(
-                run,
-                HookEventKind::AfterTool,
-                &call.id,
-                Some(&call.name),
-                None,
-                None,
-                false,
-                Some(failure_outcome(error)),
-            ))
-            .await;
+    }
+    if !targets.is_empty() {
+        return;
+    }
+    let _ = hooks
+        .observe(native::event(
+            run,
+            HookEventKind::AfterTool,
+            &call.id,
+            Some(&call.name),
+            None,
+            None,
+            false,
+            Some(outcome),
+        ))
+        .await;
+}
+
+pub(super) async fn after_rename_without_edits(
+    database: &Database,
+    handles: &RuntimeHandles,
+    request: &AdmittedRunRequest,
+    run: &str,
+    call: &ToolCall,
+    path: String,
+    outcome: HookOriginalOutcome,
+) {
+    if let Ok(Some(hooks)) = native::captured(database, handles, request, run).await {
+        observe_after_tool(&hooks, request, run, call, vec![path], outcome).await;
     }
 }
 fn failure_outcome(error: &anyhow::Error) -> HookOriginalOutcome {

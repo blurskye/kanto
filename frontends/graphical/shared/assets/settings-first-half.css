@@ -3,7 +3,6 @@
 .settings-release:not([data-compact="true"]) .settings-model-search { width:100%; height:31px; padding:5px 9px; border:1px solid var(--kanto-border); border-radius:8px; background:transparent; color:var(--kanto-text-primary); font-size:13px; }
 .settings-release:not([data-compact="true"]) .settings-display-copy { display:grid; gap:2px; }
 .settings-release:not([data-compact="true"]) .settings-display-copy small { line-height:16px; }
-.settings-release:not([data-compact="true"]) .settings-orb-badge svg { width:11px; height:11px; }
 .settings-release:not([data-compact="true"]) .settings-notification-options { margin-top:28px; }
 .settings-release[data-compact="true"] .settings-composer-more { display:contents; }
 .settings-release[data-compact="true"] .settings-composer-more > summary { display:none; }
@@ -50,7 +49,8 @@
 .settings-release:not([data-compact="true"]) input[type="checkbox"][role="switch"]:not(:checked) { background:var(--kanto-border); }
 .settings-release:not([data-compact="true"]) .settings-card :is(.settings-row-button,.settings-release-fact,.settings-media-row,.settings-release-switch-row) { height:auto; min-height:49px; line-height:18px; }
 .settings-release:not([data-compact="true"]) :is(.settings-section-head,.settings-provider-toolbar) .settings-release-action { min-height:29px; padding:4px 12px; line-height:20px; }
-.settings-release:not([data-compact="true"]) .settings-row-chevron { font-size:0; width:14px; height:14px; background:currentColor; mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='m9 5 7 7-7 7' fill='none' stroke='black' stroke-width='1.5'/%3E%3C/svg%3E") center/contain no-repeat; }
+.settings-release:not([data-compact="true"]) .settings-row-chevron { display:grid; flex:none; place-items:center; width:14px; height:14px; }
+.settings-release:not([data-compact="true"]) .settings-row-chevron > svg { width:14px; height:14px; }
 .settings-release:not([data-compact="true"]) .settings-provider-toolbar input { min-height:32px; padding:5px 9px; border-radius:8px; background:transparent; }
 .settings-release:not([data-compact="true"]) .settings-provider-toolbar { margin:0; }
 .settings-release:not([data-compact="true"]) .settings-provider-toolbar > button { display:inline-flex; flex:none; align-items:center; gap:6px; white-space:nowrap; }
@@ -58,8 +58,6 @@
 .settings-release:not([data-compact="true"]) .shortcut-list { overflow:visible; padding:0; border:0; border-radius:0; background:none; }
 .settings-release:not([data-compact="true"]) .shortcut-bindings { margin-left:auto; align-items:flex-end; }
 .settings-release:not([data-compact="true"]) .shortcut-binding { position:relative; min-height:20px; }
-.settings-release:not([data-compact="true"]) .shortcut-binding > button { display:none; }
-.settings-release:not([data-compact="true"]) .shortcut-setting-row:is(:hover,:focus-within) .shortcut-binding > button { display:grid; }
 .settings-release:not([data-compact="true"]) .shortcut-pill { max-width:none; white-space:nowrap; overflow-wrap:normal; }
 .settings-release:not([data-compact="true"]) .shortcut-built-in { font-size:11px; }
 .settings-release:not([data-compact="true"]) .shortcut-search { margin-top:-1px; padding:10px; }
@@ -67,39 +65,3 @@
 .settings-release:not([data-compact="true"]) .shortcut-search-icon { display:flex; position:absolute; margin-left:10px; }
 .settings-release:not([data-compact="true"]) .shortcut-search .settings-release-action { display:inline-flex; align-items:center; gap:6px; min-height:30px; padding:4px 12px; }
 .settings-release:not([data-compact="true"]) .shortcut-search > .shortcut-icon-button { border:1px solid var(--kanto-border); width:30px; height:30px; }
-.settings-release:not([data-compact="true"]) .settings-release-preview { position:relative; }
-.settings-release:not([data-compact="true"]) .settings-release-preview:has(> :nth-child(2)) > .settings-release-preview-plane { position:absolute; inset:0; }
-.settings-release:not([data-compact="true"]) .settings-release-preview:has(> :nth-child(2)) > :nth-child(2) { clip-path:inset(0 0 0 50%); }
-.settings-release:not([data-compact="true"]) .settings-release-preview-plane { --preview-bg:#fff; --preview-side:#e9ecf1; --preview-line:#d3d7de; --preview-bar:#c6cbd3; background:var(--preview-bg); }
-.settings-release:not([data-compact="true"]) .settings-release-preview-plane[data-dark="true"] { --preview-bg:#17181b; --preview-side:#101114; --preview-line:#2c2e33; --preview-bar:#3a3d44; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-rail { width:26%; padding:7px 5px; gap:4px; background:var(--preview-side); border:0; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-rail span { background:var(--preview-bar); opacity:1; height:5px; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-chat { position:relative; padding:9px; gap:4px; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-chat > span { background:var(--preview-bar); opacity:1; height:4px; width:70%; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-chat > .settings-preview-bubble { align-self:end; width:34%; background:var(--kanto-accent); opacity:.7; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-chat > .settings-preview-short { width:45%; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-input { display:flex; align-items:center; justify-content:space-between; padding:0 5px; background:transparent; border-color:var(--preview-line); border-radius:5px; }
-.settings-release:not([data-compact="true"]) .settings-release-preview-input i { width:40%; height:4px; border-radius:2px; background:var(--preview-bar); }
-.settings-release:not([data-compact="true"]) .settings-release-preview-input b { width:8px; height:8px; border-radius:50%; background:var(--kanto-accent); }
-.settings-palette-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:11px 10px; }
-.settings-palette { position:relative; display:grid; gap:8px; padding:13px 11px 10px; min-height:113px; border:1px solid var(--kanto-border); border-radius:12px; background:var(--settings-card-bg,var(--kanto-panel)); }
-.settings-release:not([data-compact="true"]) .settings-palette { align-content:start; }
-.settings-palette-both { position:absolute; inset:0; border:0; border-radius:inherit; background:none; cursor:pointer; }
-.settings-palette-both:hover { background:var(--kanto-hover); }
-.settings-palette-orbs { position:relative; display:flex; justify-content:center; gap:10px; pointer-events:none; }
-.settings-release .settings-orb-pick { position:relative; width:60px; height:60px; padding:6px; border:0; border-radius:50%; background:none; pointer-events:auto; cursor:pointer; }
-.settings-orb-pick[aria-pressed="true"] { box-shadow:inset 0 0 0 2px var(--kanto-accent); }
-.settings-orb { display:block; width:48px; height:48px; border-radius:50%; }
-.settings-orb-badge { position:absolute; right:0; bottom:0; display:grid; place-items:center; width:18px; height:18px; border:1px solid var(--kanto-panel); border-radius:50%; background:var(--kanto-panel); color:var(--kanto-text-primary); font-size:15px; }
-.settings-palette-name { position:relative; pointer-events:none; font-size:12px; }
-.settings-accents { display:flex; align-items:center; gap:7px; }
-.settings-release .settings-accent { position:relative; width:16px; height:16px; min-height:0; padding:0; border:0; border-radius:50%; cursor:pointer; }
-.settings-accent[aria-pressed="true"] { box-shadow:0 0 0 2px var(--kanto-panel),0 0 0 4px var(--kanto-text-primary); }
-.settings-accent-custom { background:conic-gradient(#ef4444,#f59e0b,#eab308,#10b981,#3b82f6,#8b5cf6,#ec4899,#ef4444); overflow:hidden; }
-.settings-accent-custom input { position:absolute; inset:0; opacity:0; width:100%; height:100%; cursor:pointer; }
-.settings-background-slot { padding:13px; }
-.settings-background-preview { position:relative; height:150px; margin-top:8px; overflow:hidden; border-radius:8px; }
-.settings-background-preview img { width:100%; height:100%; object-fit:cover; }
-.settings-background-preview button { position:absolute; right:10px; bottom:10px; background:var(--kanto-panel); }
-.settings-chat-backdrop { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; pointer-events:none; }
-@media(max-width:760px) { .settings-chat-backdrop { display:none; } }

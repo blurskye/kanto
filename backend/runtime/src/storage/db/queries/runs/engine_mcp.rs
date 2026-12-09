@@ -13,6 +13,7 @@ pub(crate) async fn accept_in(
     request_id: &str,
     call: &ToolCall,
     presentation: &ToolPresentation,
+    public_arguments: &serde_json::Value,
 ) -> anyhow::Result<()> {
     let changed=sqlx::query("insert into engine_mcp_calls(run_id,request_id,call_id,state) select $1,$2,$3,'accepted' where not exists(select 1 from engine_mcp_calls where run_id=$1 and request_id=$2)")
         .bind(run).bind(request_id).bind(&call.id).execute(&mut **tx.transaction_mut()).await?.rows_affected();
@@ -36,7 +37,7 @@ pub(crate) async fn accept_in(
         run,
         AgentEvent::ToolArgumentsDelta {
             call_id: call.id.clone(),
-            delta: serde_json::to_string(&call.arguments)?,
+            delta: serde_json::to_string(public_arguments)?,
         },
     )
     .await

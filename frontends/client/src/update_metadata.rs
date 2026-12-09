@@ -88,7 +88,10 @@ impl<T: crate::service::Transport> UpdateMetadataConnection
                 candidate,
                 candidate_id,
                 checked_at,
-            } if !candidate.valid() || !identifier(candidate_id) || !identifier(checked_at) => {
+            } if !candidate.valid()
+                || !valid_update_id(candidate_id)
+                || !identifier(checked_at) =>
+            {
                 return Err(ClientError::InvalidResponse)
             }
             UpdateCheck::Current { checked_at } if !identifier(checked_at) => {
@@ -103,14 +106,13 @@ impl<T: crate::service::Transport> UpdateMetadataConnection
         expected_revision: u64,
         candidate_id: String,
     ) -> Result<UpdatePreview, ClientError> {
-        if !identifier(&candidate_id) {
+        if !valid_update_id(&candidate_id) {
             return Err(ClientError::InvalidRequest);
         }
         let v: UpdatePreview = self.json("/api/settings/updates/preview", serde_json::json!({"expected_revision":expected_revision,"candidate_id":candidate_id})).await?;
         if v.expected_revision != expected_revision
             || v.candidate_id != candidate_id
-            || !identifier(&v.preview_id)
-            || v.preview_id.len() > 128
+            || !valid_update_id(&v.preview_id)
             || v.impact.explanation.is_empty()
             || (v.can_apply && v.blocked_reason.is_some())
             || (!v.can_apply && v.blocked_reason.as_ref().is_none_or(|s| s.is_empty()))
@@ -120,9 +122,9 @@ impl<T: crate::service::Transport> UpdateMetadataConnection
         Ok(v)
     }
     async fn apply_update(&self, request: ApplyUpdate) -> Result<UpdateOutcome, ClientError> {
-        if !identifier(&request.operation_id)
-            || !identifier(&request.preview_id)
-            || !identifier(&request.candidate_id)
+        if !valid_update_id(&request.operation_id)
+            || !valid_update_id(&request.preview_id)
+            || !valid_update_id(&request.candidate_id)
         {
             return Err(ClientError::InvalidRequest);
         }
@@ -136,7 +138,7 @@ impl<T: crate::service::Transport> UpdateMetadataConnection
         Ok(v)
     }
     async fn update_status(&self, operation_id: String) -> Result<UpdateOutcome, ClientError> {
-        if !identifier(&operation_id) {
+        if !valid_update_id(&operation_id) {
             return Err(ClientError::InvalidRequest);
         }
         let v = self

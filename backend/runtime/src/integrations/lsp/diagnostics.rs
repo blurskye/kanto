@@ -1,7 +1,7 @@
 //! One document per process: publishDiagnostics is a full replacement, so a
 //! single latest, version-matched report is the bounded notification queue.
 //! Unrelated notifications never consume a request response or evict this slot.
-use super::positions::Encoding;
+use super::positions::{Encoding, Lines};
 use anyhow::{ensure, Context, Result};
 use kanto_contracts::projects::language::*;
 use serde_json::Value;
@@ -72,6 +72,7 @@ pub(super) fn parse(
 ) -> Result<Vec<LanguageDiagnostic>> {
     let values = value.as_array().context("Invalid diagnostic items.")?;
     ensure!(values.len() <= 1024, "Diagnostic result limit exceeded.");
+    let lines = Lines::new(text);
     values
         .iter()
         .map(|value| {
@@ -96,7 +97,7 @@ pub(super) fn parse(
                 _ => anyhow::bail!("Invalid diagnostic code."),
             };
             Ok(LanguageDiagnostic {
-                range: encoding.range(text, &value["range"])?,
+                range: lines.range(encoding, &value["range"])?,
                 severity,
                 message: super::session::string(value, "message")?,
                 source: super::session::optional_string(value, "source")?,

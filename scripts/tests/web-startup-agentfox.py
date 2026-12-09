@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """Production SSR/auth acceptance, called only by the private startup harness."""
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 
-origin, directory = sys.argv[1:]
+origin, directory, port = sys.argv[1:]
 out = Path(directory)
 assert out.name.startswith("kanto-web-startup-") and Path(os.environ["HOME"]).parent == out
-with socket.socket() as reserve:
-    reserve.bind(("127.0.0.1", 0))
-    port = reserve.getsockname()[1]
-command = ["agentfox", "--host", "127.0.0.1", "--port", str(port), "--session", out.name, "--json"]
+assert 0 < int(port) < 65536
+command = ["agentfox", "--host", "127.0.0.1", "--port", port, "--session", out.name, "--json"]
+ASSET_MIME = {
+    ".js": "javascript",
+    ".wasm": "application/wasm",
+    ".css": "text/css",
+    ".woff2": "font/woff2",
+}
 env = os.environ.copy()
 for key in ("LD_LIBRARY_PATH", "DBUS_SESSION_BUS_ADDRESS"):
     env.pop(key, None)
-opened = False
-process = None
+opening_attempted = False
 passed = False
 # Release DX hashes the module into /assets; debug serves it under /wasm.
 module_path = "/wasm/kanto-web_bg.wasm"
@@ -38,8 +42,8 @@ def stop(_signal, _frame):
 signal.signal(signal.SIGTERM, stop)
 
 
-def run(*arguments):
-    result = subprocess.run([*command, *arguments], env=env, capture_output=True, text=True, timeout=45)
+def run(*arguments, timeout=45):
+    result = subprocess.run([*command, *arguments], env=env, capture_output=True, text=True, timeout=timeout)
     with (out / "agentfox-actions.jsonl").open("a") as log:
         log.write(json.dumps({"args": arguments, "exit": result.returncode,
                               "stdout": result.stdout, "stderr": result.stderr, "time": time.time()}) + "\n")
@@ -84,8 +88,6 @@ def release_module(intercept):
 
 
 def request(path, body, headers=None):
-    # Only this newly-created fixture's first-owner setup/logout. Login itself
-    # always uses the real controls, not an injected success or auth bypass.
     headers = {"Content-Type": "application/json", **(headers or {})}
     return evaluate("(async()=>{const r=await fetch(" + json.dumps(path) + ",{method:'POST',headers:" + json.dumps(headers) + ",body:JSON.stringify(" + json.dumps(body) + ")});return {status:r.status,text:await r.text()};})()")
 
@@ -99,21 +101,9 @@ def session_headers():
 
 
 try:
-    with (out / "agentfox-daemon.log").open("w") as log:
-        process = subprocess.Popen(["agentfox", "daemon", "--host", "127.0.0.1", "--port", str(port),
-                                    "--state-dir", str(out / "agentfox-state"), "--request-timeout", "45", "--idle-timeout", "300"],
-                                   env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    for _ in range(100):
-        assert process.poll() is None
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=.1):
-                break
-        except OSError:
-            time.sleep(.05)
-    else:
-        raise TimeoutError("Owned daemon did not start")
+
+    opening_attempted = True
     run("--headless", "open", "about:blank", "--observe", "network,console,errors")
-    opened = True
     run("set", "viewport", "1200", "800")
     intercept = hold_module(origin)
     run("wait", "input", "--timeout", "15000")
@@ -124,8 +114,35 @@ try:
     click("Continue")
     wait("()=>document.body.textContent.includes('Create your account')")
     run("screenshot", str(out / "setup-hydrated.png"))
+    click("Back")
+    run("fill", "input", "incorrect fixture code")
+    click("Continue")
     password = "disposable AgentFox fixture password"
-    assert request("/api/provider/setup/complete", {"request": {"initialization_token": token, "username": "fixture", "password": password}})["status"] == 200
+    run("fill", "input[autocomplete=username]", "fixture")
+    run("fill", "label:has(> small) input[autocomplete=new-password]", password)
+    run("fill", "label:nth-of-type(3) input[autocomplete=new-password]", password)
+    click("Create account")
+    wait("()=>document.querySelector('[role=alert]')?.textContent.includes(\"That setup code didn’t work.\")")
+    assert evaluate("document.querySelector('input').value") == "incorrect fixture code"
+    run("fill", "input", token)
+    click("Continue")
+    assert evaluate("Array.from(document.querySelectorAll('input')).map(e=>e.value)") == ["fixture", password, password]
+    click("Create account")
+    # Signed in, setup opens over the app; skipping it is recorded on the machine.
+    wait("()=>document.body.textContent.includes('Welcome to Kanto')")
+    click("Skip setup")
+    wait("()=>!!document.querySelector('.composer-stage textarea')")
+    for _ in range(100):
+        setup = request("/api/setup/status", {}, session_headers())
+        if setup["status"] == 200 and json.loads(setup["text"]).get("outcome") == "skipped":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("Skip setup was not recorded")
+    status = request("/api/auth/status", {})
+    assert status["status"] == 200
+    identity = json.loads(status["text"])
+    assert identity["authenticated"] and identity["username"] == "fixture" and identity["binding"]
     assert request("/api/auth/logout", {}, session_headers())["status"] == 200
     intercept = hold_module(origin + "/enter")
     run("wait", "input[autocomplete=current-password]", "--timeout", "15000")
@@ -150,7 +167,8 @@ try:
     run("wait", "textarea", "--timeout", "30000")
     run("screenshot", str(out / "authenticated.png"))
     if os.environ.get("KANTO_TEST_GOALS") == "1":
-        from web_goals_agentfox import exercise
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from tests.web_goals_agentfox import exercise
         exercise(run, evaluate, wait, click, bidi,
                  lambda path, body: request(path, body, session_headers()), origin, out)
     # Exercise the actual saved composer preference, including a new/empty chat.
@@ -158,16 +176,16 @@ try:
     for bottom in (True, False):
         run("fill", "textarea", "Draft")
         click("Settings")
-        click("Appearance")
-        run("click", '.settings-shell label:has(input[type="checkbox"]):last-child')
+        click("Chat")
+        run("click", '[role="switch"][aria-label="Composer at the bottom"]')
         expected = json.dumps(bottom)
         wait("()=>JSON.parse(localStorage.getItem('kanto.appearance')||'{}').composerBottom===" + expected)
-        click("Back to app")
+        click("Close settings")
         assert evaluate("document.querySelector('textarea').value") == "Draft"
         for width, height in ((1853, 963), (1200, 800)):
             run("set", "viewport", str(width), str(height))
             wait("()=>document.querySelector('.composer-stage')!==null&&window.innerWidth===" + str(width))
-            geometry = evaluate("(()=>{const e=document.querySelector('.composer-stage');return {stage:e.getBoundingClientRect().toJSON(),parent:e.parentElement.getBoundingClientRect().toJSON(),heading:Array.from(document.querySelectorAll('h1')).find(e=>e.textContent==='How can I help with this repo?').getBoundingClientRect().toJSON(),bottom:e.classList.contains('composer-stage-bottom')};})()")
+            geometry = evaluate("(()=>{const e=document.querySelector('.composer-stage');return {stage:e.getBoundingClientRect().toJSON(),parent:e.parentElement.getBoundingClientRect().toJSON(),bottom:e.classList.contains('composer-stage-bottom')};})()")
             name = f"composer-{'bottom' if bottom else 'center'}-{width}"
             (out / (name + '.json')).write_text(json.dumps(geometry, indent=2))
             run("screenshot", str(out / (name + '.png')))
@@ -176,7 +194,7 @@ try:
             if bottom:
                 assert abs(parent["bottom"] - stage["bottom"] - 22) < 1, "bottom preference must dock the empty-chat composer, not place it at the top"
             else:
-                assert abs((stage["top"] + stage["bottom"]) - (parent["top"] + parent["bottom"])) < 2, "default welcome and composer must remain centered together"
+                assert abs((stage["top"] + stage["bottom"]) - (parent["top"] + parent["bottom"])) < 2, "the empty-chat composer must remain centered"
             assert stage["top"] >= parent["top"] and stage["bottom"] <= parent["bottom"]
         # Delay real Wasm again: first-paint geometry must be correct even when
         # the browser runtime has not started and cannot measure this window.
@@ -184,17 +202,24 @@ try:
         intercept = hold_module(origin)
         run("wait", ".composer-stage", "--timeout", "15000")
         wait("()=>getComputedStyle(document.querySelector('.kanto-main-pane')).display==='flex'")
-        measure = "(()=>{const rect=s=>document.querySelector(s).getBoundingClientRect().toJSON();return {height:innerHeight,main:rect('.kanto-main-pane'),sidebar:rect('.kanto-sidebar'),composer:rect('.composer-stage'),heading:Array.from(document.querySelectorAll('h1')).find(e=>e.textContent==='How can I help with this repo?').getBoundingClientRect().toJSON()};})()"
+        measure = """(()=>{
+          const rect=s=>document.querySelector(s).getBoundingClientRect().toJSON();
+          return {height:innerHeight,shell:rect('.responsive-web-shell'),main:rect('.kanto-main-pane'),
+                  sidebar:rect('#desktop-sidebar'),composer:rect('.composer-stage')};
+        })()"""
         before = evaluate(measure)
         name = f"first-paint-{'bottom' if bottom else 'center'}"
         (out / (name + '.json')).write_text(json.dumps(before, indent=2))
         run("screenshot", str(out / (name + '.png')))
-        assert abs(before["main"]["height"] - before["height"]) < 1, "SSR must fill the real viewport, not publish a guessed 800px height"
-        assert abs(before["sidebar"]["height"] - before["height"]) < 1
+        assert abs(before["shell"]["height"] - before["height"]) < 1, "SSR must fill the real viewport, not publish a guessed 800px height"
+        assert abs(before["sidebar"]["bottom"] - before["shell"]["bottom"]) < 1
+        # Wide chrome has a title row, and the main pane has a bottom inset.
+        assert abs(before["main"]["top"] - before["sidebar"]["top"]) < 1
+        assert abs(before["sidebar"]["bottom"] - before["main"]["bottom"] - 8) < 1
         release_module(intercept)
         after = evaluate(measure)
         (out / (name + '-hydrated.json')).write_text(json.dumps(after, indent=2))
-        for element in ("main", "sidebar", "composer", "heading"):
+        for element in ("shell", "main", "sidebar", "composer"):
             for dimension in ("top", "left", "width", "height"):
                 assert abs(before[element][dimension] - after[element][dimension]) < 1, (element, dimension, before, after)
     # A fresh document must accept the issued session, not just a local flag.
@@ -234,7 +259,7 @@ try:
                        and other["response"]["mimeType"].startswith("image/") for other in assets), record
             continue
         assert response.get("status") == 200, record
-        mime = "javascript" if url.endswith(".js") else "application/wasm" if url.endswith(".wasm") else "text/css" if url.endswith(".css") else "image/"
+        mime = ASSET_MIME.get(Path(urlsplit(url).path).suffix, "image/")
         assert mime in response["mimeType"], record
         assert "/appearance" not in url, url
     for path in ("/assets/missing.js", "/wasm/missing.wasm"):
@@ -242,22 +267,20 @@ try:
     passed = True
     print("PASS: production Firefox assets/SSR/hydration, preserved early input, real login/reload/logout, saved composer positions and stable pre-Wasm/post-hydration viewport geometry.")
 finally:
-    if opened and process is not None and process.poll() is None:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    if opening_attempted:
+        deadline = time.monotonic() + 20  # The parent allows 25 seconds for cleanup.
         for args in [("screenshot", str(out / ("final.png" if passed else "failure.png"))),
-                     ("errors", "list", "--include-sensitive"), ("network", "list", "--limit", "512", "--include-sensitive"), ("close",)]:
+                     ("errors", "list", "--include-sensitive"),
+                     ("network", "list", "--limit", "512", "--include-sensitive"), ("close",)]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                value = run(*args)
+                value = run(*args, timeout=min(5, remaining))
                 if args[0] in ("errors", "network"):
                     (out / ("agentfox-" + args[0] + ".json")).write_text(json.dumps(value, indent=2))
             except Exception as error:
-                with (out / "agentfox-cleanup-errors.txt").open("a") as log:
-                    log.write(str(error) + "\n")
-    if process is not None:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
-        (out / "agentfox-cleanup.json").write_text(json.dumps({"passed": passed, "daemon_pid": process.pid, "daemon_exit": process.returncode}))
+                with suppress(OSError):
+                    with (out / "agentfox-cleanup-errors.txt").open("a") as log:
+                        log.write(str(error) + "\n")

@@ -1,5 +1,6 @@
 //! Canonical data maintenance. SQLite cache effects and portable imports are
 //! atomic; files are measured, never deleted or hot-copied by Settings.
+use crate::configuration::service::import_profiles;
 use crate::identity::Principal;
 use crate::storage::db::{queries::data_maintenance as q, Database, Transaction};
 use kanto_contracts::data_maintenance::*;
@@ -20,6 +21,8 @@ pub enum Failure {
     ActiveWork,
     Cancelled,
     Verification,
+    AgentLimit,
+    ConfigurationSize,
 }
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,6 +36,8 @@ impl std::fmt::Display for Failure {
             Self::ActiveWork=>"Active work is preserved. Cleanup is unavailable until work has settled.",
             Self::Cancelled=>"This maintenance preview was cancelled; no effect was applied.",
             Self::Verification=>"Verification failed. No import was committed.",
+            Self::AgentLimit=>"This machine can keep at most 128 agent profiles.",
+            Self::ConfigurationSize=>"These agents would make the settings exceed 1 MiB.",
         })
     }
 }
@@ -58,7 +63,7 @@ pub fn preservation() -> Vec<String> {
     ["Draft text, conflict copies, mounted buffers and Undo are never cleaned.",
      "Saved items, all attachment blobs, live uploads and immutable references are preserved.",
      "Identity, credentials, pairing, model pins, disabled agents and disabled memory remain unchanged.",
-     "Only old, owned provider usage snapshots are eligible; logical deletion does not compact SQLite."].into_iter().map(str::to_owned).collect()
+     "Cleanup removes only old provider usage snapshots and stored provider response events you own. The database file may not get smaller."].into_iter().map(str::to_owned).collect()
 }
 impl Maintenance {
     pub fn new(database: Database, roots: MaintenanceRoots) -> Self {
@@ -73,8 +78,17 @@ impl Maintenance {
         q::authorize(&mut tx, principal.user_id(), admin).await?;
         Ok(tx)
     }
+    async fn authorized_read(
+        &self,
+        principal: &Principal,
+        admin: bool,
+    ) -> anyhow::Result<Transaction<'_>> {
+        let mut tx = self.database.transaction().await?;
+        q::authorize(&mut tx, principal.user_id(), admin).await?;
+        Ok(tx)
+    }
     pub async fn usage(&self, principal: &Principal) -> anyhow::Result<StorageUsageView> {
-        let mut tx = self.authorized(principal, true).await?;
+        let mut tx = self.authorized_read(principal, true).await?;
         let retention = q::retention(&mut tx).await?;
         let (attachment_count, attachment_stored_bytes, saved_count) =
             q::attachment_usage(&mut tx).await?;
@@ -100,7 +114,10 @@ impl Maintenance {
             })
             .await?;
         // Recheck role after filesystem work before publication.
-        self.authorized(principal, true).await?.rollback().await?;
+        self.authorized_read(principal, true)
+            .await?
+            .rollback()
+            .await?;
         Ok(StorageUsageView {
             sqlite,
             wal,
@@ -116,7 +133,7 @@ impl Maintenance {
         })
     }
     pub async fn retention(&self, principal: &Principal) -> anyhow::Result<RetentionPolicy> {
-        let mut tx = self.authorized(principal, true).await?;
+        let mut tx = self.authorized_read(principal, true).await?;
         let result = q::retention(&mut tx).await?;
         tx.rollback().await?;
         Ok(result)
@@ -180,6 +197,8 @@ impl Maintenance {
             retention_revision: policy.revision,
             expires_at,
             candidate_rows: (snapshot.candidates.len() + snapshot.responses.len()) as u16,
+            usage_snapshot_rows: snapshot.candidates.len() as u16,
+            response_event_rows: snapshot.responses.len() as u16,
             candidate_bytes: snapshot
                 .candidates
                 .iter()
@@ -213,8 +232,8 @@ impl Maintenance {
         let mut tx = self.authorized(principal, false).await?;
         let record =
             q::preview(&mut tx, &request.preview_id, principal.user_id(), "cleanup").await?;
-        if let Some(result) = record.result.as_deref() {
-            let result = serde_json::from_str(result)?;
+        if let Some(result) = settled_cleanup(&record, request.expected_revision, authority).await?
+        {
             tx.rollback().await?;
             return Ok(result);
         }
@@ -281,8 +300,8 @@ impl Maintenance {
         let mut tx = self.authorized(principal, false).await?;
         let record =
             q::preview(&mut tx, &request.preview_id, principal.user_id(), "cleanup").await?;
-        if let Some(result) = record.result.as_deref() {
-            let result = serde_json::from_str(result)?;
+        if let Some(result) = settled_cleanup(&record, request.expected_revision, authority).await?
+        {
             tx.rollback().await?;
             return Ok(result);
         }
@@ -313,22 +332,32 @@ impl Maintenance {
         request: ExportRequest,
         authority: &impl MaintenanceAuthority,
     ) -> anyhow::Result<PortableBackup> {
-        let mut tx = self
-            .authorized(
-                principal,
-                matches!(request.scope, BackupScope::AgentProfiles),
-            )
-            .await?;
-        let data = match request.scope {
+        let admin = matches!(&request.scope, BackupScope::AgentProfiles);
+        let mut tx = self.authorized_read(principal, admin).await?;
+        let data = match &request.scope {
             BackupScope::AgentProfiles => {
                 PortableData::AgentProfiles(q::transfer::export_profiles(&mut tx).await?)
             }
-            BackupScope::BotTranscripts { bot_id } => PortableData::Transcripts(
-                q::transfer::export_transcripts(&mut tx, principal.user_id(), &bot_id).await?,
-            ),
+            BackupScope::BotTranscripts { bot_id } => {
+                let scrub = crate::credentials::scrub::Scrubber::load_in(&mut tx).await?;
+                let mut chats =
+                    q::transfer::export_transcripts(&mut tx, principal.user_id(), bot_id).await?;
+                for chat in &mut chats {
+                    chat.title = scrub.redact_output(&chat.title);
+                    for message in &mut chat.messages {
+                        message.text = scrub.redact_output(&message.text);
+                    }
+                }
+                PortableData::Transcripts(chats)
+            }
         };
-        authority.revalidate().await?;
+        tx.rollback().await?;
         let result = backup::seal(data, now()?)?;
+        let mut tx = self.authorized(principal, admin).await?;
+        if let BackupScope::BotTranscripts { bot_id } = &request.scope {
+            q::transfer::bot_binding(&mut tx, principal.user_id(), bot_id).await?;
+        }
+        authority.revalidate().await?;
         q::audit(&mut tx, principal.user_id(), now()?, "export", "verified").await?;
         tx.commit().await?;
         Ok(result)
@@ -367,18 +396,56 @@ impl Maintenance {
                 )
             }
         };
-        let plan =
+        let (plan, stored) =
             import_plan::Plan::allocate(&mut tx, principal.user_id(), &id, &request.backup.data)
                 .await?;
+        let mut blocked_reason = None;
+        if let PortableData::AgentProfiles(agents) = &request.backup.data {
+            let required: Vec<_> = agents
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| !plan.copies.contains_key(&(*position as u16)))
+                .map(|(_, agent)| agent.clone())
+                .collect();
+            if !required.is_empty() {
+                let result = crate::configuration::service::import_profiles::check_append(
+                    plan.configuration_revision.ok_or(Failure::Invalid)?,
+                    stored.ok_or(Failure::Invalid)?,
+                    &required,
+                );
+                if let Err(error) = result {
+                    if matches!(
+                        error.downcast_ref::<Failure>(),
+                        Some(Failure::AgentLimit | Failure::ConfigurationSize)
+                    ) {
+                        blocked_reason = Some(error.to_string());
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
         let collisions = plan.collisions(&id, 1, &request.backup.data);
         let snapshot = q::ImportSnapshot {
             request,
             plan,
             destination_binding,
         };
-        let result = ImportPreview { id: id.clone(), revision: 1, expires_at, items: items as u16,
-            messages: messages as u16, collisions, can_apply: true,
-            preservation: vec!["Imports allocate new chat IDs; existing chats/drafts/Saved/buffers are never overwritten.".into(),"Imported agents are unavailable for chat/delegation until explicitly enabled; defaults and pins are unchanged.".into(),"The destination is this runtime and the chosen existing Bot.id. No credentials, sessions, private replay or identity are restored.".into()] };
+        let result = ImportPreview {
+            id: id.clone(),
+            revision: 1,
+            expires_at,
+            items: items as u16,
+            messages: messages as u16,
+            collisions,
+            can_apply: blocked_reason.is_none(),
+            blocked_reason,
+            preservation: vec![
+                "Imports allocate new chat IDs; existing chats/drafts/Saved/buffers are never overwritten.".into(),
+                "Imported agents are unavailable for chat/delegation until explicitly enabled; defaults and pins are unchanged.".into(),
+                "The destination is this runtime and the chosen existing Bot.id. No credentials, sessions, private replay or identity are restored.".into(),
+            ],
+        };
         authority.revalidate().await?;
         q::put_preview(
             &mut tx,
@@ -399,7 +466,31 @@ impl Maintenance {
         principal: &Principal,
         request: ApplyImportRequest,
         authority: &impl MaintenanceAuthority,
+    ) -> anyhow::Result<Option<ImportResult>> {
+        self.apply_or_cancel_import(principal, request, authority, false)
+            .await
+    }
+
+    /// Cancels the exact preview, or returns the result if the import already ran.
+    pub async fn cancel_import(
+        &self,
+        principal: &Principal,
+        request: ApplyImportRequest,
+        authority: &impl MaintenanceAuthority,
     ) -> anyhow::Result<ImportResult> {
+        anyhow::ensure!(!request.observe_only, Failure::Invalid);
+        self.apply_or_cancel_import(principal, request, authority, true)
+            .await?
+            .ok_or_else(|| Failure::Invalid.into())
+    }
+
+    async fn apply_or_cancel_import(
+        &self,
+        principal: &Principal,
+        request: ApplyImportRequest,
+        authority: &impl MaintenanceAuthority,
+        cancel: bool,
+    ) -> anyhow::Result<Option<ImportResult>> {
         let mut tx = self.authorized(principal, false).await?;
         let record =
             q::preview(&mut tx, &request.preview_id, principal.user_id(), "import").await?;
@@ -422,17 +513,22 @@ impl Maintenance {
                 Failure::Conflict
             );
             tx.rollback().await?;
-            return Ok(result);
+            return Ok(Some(result));
         }
-        anyhow::ensure!(!request.observe_only, Failure::Conflict);
-        validate_preview(&record, request.expected_revision)?;
+        anyhow::ensure!(
+            record.state == "preview" && record.revision == request.expected_revision,
+            Failure::Conflict
+        );
+        if request.observe_only {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if !cancel {
+            anyhow::ensure!(record.expires_at > now()?, Failure::Expired);
+        }
         let snapshot: q::ImportSnapshot = serde_json::from_str(&record.payload)?;
         let data = &snapshot.request.backup.data;
         backup::verify(&snapshot.request.backup)?;
-        snapshot
-            .plan
-            .recheck(&mut tx, principal.user_id(), &request.preview_id, data)
-            .await?;
         let collisions =
             snapshot
                 .plan
@@ -444,10 +540,6 @@ impl Maintenance {
                 .eq(decisions.iter().map(|d| &d.key)),
             Failure::Conflict
         );
-        let keep = decisions
-            .iter()
-            .map(|d| (d.key.position, d.choice == ImportChoice::KeepBoth))
-            .collect();
         let mut result = ImportResult {
             preview_id: request.preview_id.clone(),
             expected_revision: request.expected_revision,
@@ -457,20 +549,51 @@ impl Maintenance {
             imported_agent_ids: Vec::new(),
             verified: true,
         };
-        let domain = match snapshot.plan.resolve(data, &keep)? {
+        if cancel {
+            if matches!(data, PortableData::AgentProfiles(_)) {
+                q::authorize(&mut tx, principal.user_id(), true).await?;
+            }
+            authority.revalidate().await?;
+            // The writer lock orders this against a delayed Apply of the same preview.
+            result.outcome = MaintenanceOutcome::Cancelled;
+            q::settle_preview(
+                &mut tx,
+                &request.preview_id,
+                principal.user_id(),
+                request.expected_revision,
+                "cancelled",
+                &serde_json::to_string(&result)?,
+            )
+            .await?;
+            q::audit(&mut tx, principal.user_id(), now()?, "import", "cancelled").await?;
+            tx.commit().await?;
+            return Ok(Some(result));
+        }
+        let stored = snapshot
+            .plan
+            .recheck(&mut tx, principal.user_id(), &request.preview_id, data)
+            .await?;
+        let choices = result
+            .decisions
+            .iter()
+            .map(|d| (d.key.position, d.choice))
+            .collect();
+        let (resolved, replaced) = snapshot.plan.resolve(data, &choices)?;
+        let domain = match resolved {
             PortableData::AgentProfiles(agents) => {
                 q::authorize(&mut tx, principal.user_id(), true).await?;
                 if !agents.is_empty() {
-                    result.imported_agent_ids =
-                        crate::configuration::service::import_profiles::append_disabled(
-                            &mut tx,
-                            snapshot
-                                .plan
-                                .configuration_revision
-                                .ok_or(Failure::Invalid)?,
-                            &agents,
-                        )
-                        .await?;
+                    result.imported_agent_ids = import_profiles::append_disabled(
+                        &mut tx,
+                        snapshot
+                            .plan
+                            .configuration_revision
+                            .ok_or(Failure::Invalid)?,
+                        stored.ok_or(Failure::Invalid)?,
+                        &agents,
+                        &replaced,
+                    )
+                    .await?;
                 }
                 (!result.imported_agent_ids.is_empty())
                     .then_some(kanto_contracts::events::ChangeDomain::All)
@@ -490,14 +613,8 @@ impl Maintenance {
                     Failure::Conflict
                 );
                 if !chats.is_empty() {
-                    result.new_chat_ids = q::transfer::import_transcripts(
-                        &mut tx,
-                        principal.user_id(),
-                        bot,
-                        binding,
-                        &chats,
-                    )
-                    .await?;
+                    result.new_chat_ids =
+                        q::transfer::import_transcripts(&mut tx, bot, &chats).await?;
                 }
                 (!result.new_chat_ids.is_empty())
                     .then_some(kanto_contracts::events::ChangeDomain::Sidebar)
@@ -521,14 +638,14 @@ impl Maintenance {
         .await?;
         q::audit(&mut tx, principal.user_id(), now()?, "import", "verified").await?;
         tx.commit().await?;
-        Ok(result)
+        Ok(Some(result))
     }
     pub async fn diagnostics(
         &self,
         principal: &Principal,
         runtime_id: &str,
     ) -> anyhow::Result<DiagnosticsView> {
-        let mut tx = self.authorized(principal, true).await?;
+        let mut tx = self.authorized_read(principal, true).await?;
         let active = q::active_work(&mut tx).await?;
         let events = q::events(&mut tx, principal.user_id()).await?;
         tx.rollback().await?;
@@ -581,6 +698,23 @@ impl Maintenance {
 fn now() -> anyhow::Result<i64> {
     Ok(i64::try_from(crate::storage::unix_timestamp()?)?)
 }
+async fn settled_cleanup(
+    record: &q::PreviewRecord,
+    expected: i64,
+    authority: &impl MaintenanceAuthority,
+) -> anyhow::Result<Option<CleanupResult>> {
+    let Some(result) = record.result.as_deref() else {
+        return Ok(None);
+    };
+    authority.revalidate().await?;
+    // Settlement increments the accepted preview revision once.
+    anyhow::ensure!(
+        expected > 0 && expected.checked_add(1) == Some(record.revision),
+        Failure::Conflict
+    );
+    Ok(Some(serde_json::from_str(result)?))
+}
+
 fn validate_preview(record: &q::PreviewRecord, expected: i64) -> anyhow::Result<()> {
     anyhow::ensure!(
         record.state == "preview" && record.revision == expected,

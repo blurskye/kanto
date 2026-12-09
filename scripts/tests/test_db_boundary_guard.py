@@ -179,16 +179,29 @@ class ProductionLinesTest(unittest.TestCase):
                 self.assertIn("sqlx::query", scanned)
 
     def test_test_only_items_are_skipped_without_hiding_following_owner(self):
-        scanned = self.scan(
-            "#[cfg(test)]\n"
-            "mod fixtures { fn f() { let _ = sqlx::query(\"select 1\"); } }\n"
+        fixtures = (
+            "mod fixtures {\n"
+            "    // These braces do not extend the module: {{{\n"
+            "    /* nested /* { */ comment */\n"
+            '    const TEXT: &str = r#"{\n'
+            '    }{"#;\n'
+            '    fn f() { let _ = sqlx::query("select 1 /* { */"); }\n'
+            "}\n"
             "#[cfg(all(test, unix))]\n"
-            "fn helper() { let _ = sqlx::query(\"select 1\"); }\n"
-            "fn production() { let _ = sqlx::query(\"select 2\"); }\n"
+            "fn helper() { let _ = sqlx::query(\"select 1\"); }\n",
+            'macro_rules! helper { () => { sqlx::query("select 1 /* { */") } }\n',
+            "macro_rules\n    ! /* header comment */\n"
+            '    helper { () => { sqlx::query("select 1") } }\n',
+            'macro_rules! helper ( () => { sqlx::query("select 1") } );\n',
+            'macro_rules! helper [ () => { sqlx::query("select 1") } ]\n;\n',
         )
-        self.assertIn("fn production", scanned)
-        self.assertIn("select 2", scanned)
-        self.assertNotIn("select 1", scanned)
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture):
+                scanned = self.scan(
+                    "#[cfg(test)]\n" + fixture
+                    + 'fn production() { let _ = sqlx::query("select 2"); }\n'
+                )
+                self.assertEqual(scanned, 'fn production() { let _ = sqlx::query("select 2"); }')
 
 
 if __name__ == "__main__":

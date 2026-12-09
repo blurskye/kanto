@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reject authored runtime JavaScript in graphical app sources and assets.
 
-This structural release gate is not proof of working WebView interactions. It has
+This structural release gate is not proof of working browser interactions. It has
 no baseline exemptions: existing violations remain failures until replaced.
 Build-time tooling and Dioxus-generated browser bootstrap are not app sources.
 """
@@ -12,11 +12,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 DIRECTORIES = (
     "frontends/graphical/shared/src", "frontends/graphical/shared/assets",
-    "frontends/graphical/desktop/src", "frontends/graphical/mobile/src",
-    "frontends/graphical/mobile/android", "frontends/graphical/web/src",
+    "frontends/graphical/web/src", "frontends/graphical/web/assets",
 )
 RUST_INTEROP = re.compile(r"\b(?:eval\s*\(|document\s*::\s*eval\b|(?:Script|script)\s*\{)")
-KOTLIN_INTEROP = re.compile(r"\b(?:evaluateJavascript|addJavascriptInterface)\s*\(|@JavascriptInterface\b")
 HTML_INTEROP = re.compile(r"<script\b|\bon[a-z]+\s*=|javascript\s*:", re.IGNORECASE)
 SCRIPT_SUFFIXES = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
 
@@ -24,8 +22,8 @@ SCRIPT_SUFFIXES = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"}
 def violations(path):
     if path.suffix in SCRIPT_SUFFIXES:
         return [(1, "authored runtime script asset")]
-    pattern = {".rs": RUST_INTEROP, ".kt": KOTLIN_INTEROP}.get(path.suffix, HTML_INTEROP)
-    if path.suffix not in {".rs", ".kt", ".html", ".svg"}:
+    pattern = RUST_INTEROP if path.suffix == ".rs" else HTML_INTEROP
+    if path.suffix not in {".rs", ".html", ".svg"}:
         return []
     text = path.read_text()
     return [(text.count("\n", 0, match.start()) + 1, "runtime script entry point")

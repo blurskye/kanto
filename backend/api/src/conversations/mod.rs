@@ -11,7 +11,7 @@ pub mod edit;
 pub mod goals;
 pub mod order;
 #[cfg(feature = "server")]
-pub(crate) mod seen;
+pub(crate) mod read;
 #[cfg(feature = "server")]
 pub(crate) mod steering;
 pub mod todos;

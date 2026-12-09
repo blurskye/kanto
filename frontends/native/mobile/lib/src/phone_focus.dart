@@ -77,10 +77,9 @@ class _PhoneFocusRegionState extends State<PhoneFocusRegion> {
     }
   }
 
-  void _move(LogicalKeyboardKey key) {
+  bool _move(LogicalKeyboardKey key) {
     final from = _focus.rect;
     final active = FocusManager.instance.primaryFocus ?? _focus;
-    _left = active;
     final at = active.rect.center;
     final point = Offset(
       at.dx.clamp(from.left, from.right),
@@ -117,7 +116,11 @@ class _PhoneFocusRegionState extends State<PhoneFocusRegion> {
           ? a.$3.compareTo(b.$3)
           : a.$2.compareTo(b.$2),
     );
-    candidates.firstOrNull?.$1._enter();
+    final next = candidates.firstOrNull?.$1;
+    if (next == null) return false;
+    _left = active;
+    next._enter();
+    return true;
   }
 
   // Pane chords precede terminal/editor key handlers, but ordinary input stays
@@ -174,8 +177,7 @@ class _PhoneFocusRegionState extends State<PhoneFocusRegion> {
         key == LogicalKeyboardKey.keyL;
     if (keyboard.isControlPressed) {
       if (!arrow || keyboard.isShiftPressed) return KeyEventResult.ignored;
-      _move(key);
-      return KeyEventResult.handled;
+      return _move(key) ? KeyEventResult.handled : KeyEventResult.ignored;
     }
     if (editor != null && !editor!.readOnly) return KeyEventResult.ignored;
     if (key == LogicalKeyboardKey.tab) {

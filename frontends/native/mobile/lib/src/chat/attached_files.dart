@@ -6,7 +6,8 @@ import 'package:flutter/services.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
-import '../composer/choice_page.dart' show ComposerActionToast;
+import '../loading_spinner.dart';
+import '../phone_banner.dart';
 import '../rust/api.dart' as api;
 import 'video_preview.dart';
 
@@ -104,7 +105,7 @@ class _AttachmentTile extends StatefulWidget {
 }
 
 class _AttachmentTileState extends State<_AttachmentTile> {
-  Uint8List? _thumbnail;
+  ui.Image? _thumbnail;
   Timer? _retry;
   int _generation = 0;
   bool _loading = false;
@@ -130,6 +131,7 @@ class _AttachmentTileState extends State<_AttachmentTile> {
         widget.chatId != oldWidget.chatId ||
         widget.file.id != oldWidget.file.id ||
         widget.file.contentType != oldWidget.file.contentType) {
+      _thumbnail?.dispose();
       _thumbnail = null;
       _startThumbnail();
     } else if (widget.file.size != oldWidget.file.size) {
@@ -147,30 +149,36 @@ class _AttachmentTileState extends State<_AttachmentTile> {
   @override
   void dispose() {
     _retry?.cancel();
+    _thumbnail?.dispose();
     super.dispose();
   }
 
   Future<void> _load(int generation, int attempt) async {
-    Uint8List? bytes;
+    ui.Image? image;
     try {
-      bytes = await _readPreview(
+      image = await _readPreview(
         widget.bridge!,
         widget.machineId!,
-        widget.chatId!,
         widget.file.id,
         expanded: false,
       );
     } catch (_) {
       // Thumbnails are optional. Leave the last image or the file icon alone.
     }
-    if (!mounted || generation != _generation) return;
-    if (_loading || bytes != null) {
+    if (!mounted || generation != _generation) {
+      image?.dispose();
+      return;
+    }
+    if (_loading || image != null) {
       setState(() {
         _loading = false;
-        if (bytes != null) _thumbnail = bytes;
+        if (image != null) {
+          _thumbnail?.dispose();
+          _thumbnail = image;
+        }
       });
     }
-    if (bytes == null && attempt < 3) {
+    if (image == null && attempt < 3) {
       _retry = Timer(
         Duration(seconds: 1 << attempt),
         () => unawaited(_load(generation, attempt + 1)),
@@ -181,7 +189,6 @@ class _AttachmentTileState extends State<_AttachmentTile> {
   Future<void> _preview() async {
     final bridge = widget.bridge!;
     final machineId = widget.machineId!;
-    final chatId = widget.chatId!;
     final file = widget.file;
     if (_video) {
       await Navigator.of(context).push<void>(
@@ -190,7 +197,6 @@ class _AttachmentTileState extends State<_AttachmentTile> {
           builder: (_) => VideoPreview(
             bridge: bridge,
             machineId: machineId,
-            chatId: chatId,
             file: file,
           ),
         ),
@@ -204,7 +210,7 @@ class _AttachmentTileState extends State<_AttachmentTile> {
         backgroundColor: colors.chatCanvas,
         child: _ImagePreview(
           name: file.name,
-          read: () => _readPreview(bridge, machineId, chatId, file.id),
+          read: () => _readPreview(bridge, machineId, file.id),
         ),
       ),
     );
@@ -250,12 +256,14 @@ class _AttachmentTileState extends State<_AttachmentTile> {
           if (_thumbnail != null)
             ClipRRect(
               borderRadius: BorderRadius.circular(6),
-              child: Image.memory(
-                _thumbnail!,
-                width: 100,
-                height: 88,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => _mediaIcon(colors),
+              child: Semantics(
+                image: true,
+                child: RawImage(
+                  image: _thumbnail,
+                  width: 100,
+                  height: 88,
+                  fit: BoxFit.cover,
+                ),
               ),
             )
           else if (_loading)
@@ -312,10 +320,12 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                       label: 'Preview ${widget.file.name}',
                       button: _canPreview,
                       child: _thumbnail != null
-                          ? Image.memory(
-                              _thumbnail!,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) => _draftFallback(colors),
+                          ? Semantics(
+                              image: true,
+                              child: RawImage(
+                                image: _thumbnail,
+                                fit: BoxFit.cover,
+                              ),
                             )
                           : _loading
                           ? const Center(
@@ -356,7 +366,7 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                               ),
                               const SizedBox(height: 4),
                               Text(
-                                '${(widget.file.size.toDouble() / 1024).ceil()} KB',
+                                widget.file.sizeLabel,
                                 style: TextStyle(
                                   color: colors.textMuted,
                                   fontSize: 11,
@@ -404,39 +414,36 @@ class _AttachmentTileState extends State<_AttachmentTile> {
   }
 }
 
-Future<Uint8List?> _readPreview(
+Future<ui.Image?> _readPreview(
   KantoBridge bridge,
   String machineId,
-  int chatId,
   String id, {
   bool expanded = true,
 }) async {
-  final bytes = await bridge.attachmentPreview(machineId, chatId, id, expanded);
+  final bytes = await bridge.attachmentPreview(machineId, id, expanded);
   if (bytes == null || bytes.isEmpty) return null;
-  // Validate the first frame before discarding a usable thumbnail.
+  // The daemon sends a bounded PNG. Display this frame directly so a failed
+  // replacement can leave the previous thumbnail intact.
   final codec = await ui.instantiateImageCodec(bytes);
   try {
-    final frame = await codec.getNextFrame();
-    frame.image.dispose();
+    return (await codec.getNextFrame()).image;
   } finally {
     codec.dispose();
   }
-  return bytes;
 }
 
 class _ImagePreview extends StatefulWidget {
   const _ImagePreview({required this.name, required this.read});
 
   final String name;
-  final Future<Uint8List?> Function() read;
+  final Future<ui.Image?> Function() read;
 
   @override
   State<_ImagePreview> createState() => _ImagePreviewState();
 }
 
 class _ImagePreviewState extends State<_ImagePreview> {
-  final _toast = ComposerActionToast();
-  Uint8List? _bytes;
+  ui.Image? _image;
   bool _loading = true;
 
   @override
@@ -446,25 +453,28 @@ class _ImagePreviewState extends State<_ImagePreview> {
   }
 
   Future<void> _load() async {
-    Uint8List? bytes;
+    ui.Image? image;
     try {
-      bytes = await widget.read();
+      image = await widget.read();
     } catch (_) {
       // A full preview is user-initiated: offer a retry without raw details.
     }
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+    if (!mounted) {
+      image?.dispose();
+      return;
+    }
     setState(() {
-      _bytes = bytes;
+      _image = image;
       _loading = false;
     });
-    if (bytes == null) {
-      _toast.show(context, "Couldn't open the preview. Try again.");
+    if (image == null && ModalRoute.of(context)?.isCurrent == true) {
+      showPhoneBanner(context, "Couldn't open the preview.");
     }
   }
 
   @override
   void dispose() {
-    _toast.clear();
+    _image?.dispose();
     super.dispose();
   }
 
@@ -479,13 +489,12 @@ class _ImagePreviewState extends State<_ImagePreview> {
       ),
     ),
     body: _loading
-        ? const Center(child: CircularProgressIndicator())
-        : _bytes == null
+        ? const LoadingSpinner('Loading preview')
+        : _image == null
         ? Center(
             child: TextButton(
               onPressed: () {
                 if (_loading) return;
-                _toast.clear();
                 setState(() => _loading = true);
                 unawaited(_load());
               },
@@ -495,32 +504,44 @@ class _ImagePreviewState extends State<_ImagePreview> {
         : InteractiveViewer(
             minScale: 0.5,
             maxScale: 8,
-            child: Center(child: Image.memory(_bytes!, fit: BoxFit.contain)),
+            child: Center(
+              child: Semantics(
+                image: true,
+                child: RawImage(image: _image, fit: BoxFit.contain),
+              ),
+            ),
           ),
   );
 }
 
 /// Local bytes for an explicitly pasted Android content URI.
 typedef ClipboardFile = ({String name, String mime, Uint8List bytes});
-typedef ClipboardFilePaste = ({String? text, List<ClipboardFile> files});
+typedef ClipboardFilePaste = ({
+  String? text,
+  List<ClipboardFile> files,
+  String? fileError,
+});
 
 Future<ClipboardFilePaste?> readClipboardFiles() async {
   const channel = MethodChannel('bot.kanto.flutter/clipboard_files');
   try {
-    final reply = await channel.invokeMapMethod<String, Object?>('paste');
+    final reply = await channel
+        .invokeMapMethod<String, Object?>('paste')
+        .timeout(const Duration(seconds: 6));
     if (reply == null) return null;
     final files = reply['files'] as List<Object?>? ?? const [];
     return (
       text: reply['text'] as String?,
+      fileError: reply['fileError'] as String?,
       files: [
         for (final file in files)
           if (file case {'name': final String name, 'mime': final String mime, 'bytes': final Uint8List bytes})
             (name: name, mime: mime, bytes: bytes),
       ],
     );
-  } on PlatformException {
-    return null;
   } on MissingPluginException {
+    return null;
+  } on TimeoutException {
     return null;
   }
 }

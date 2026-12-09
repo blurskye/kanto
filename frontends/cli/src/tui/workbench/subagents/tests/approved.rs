@@ -68,12 +68,9 @@ async fn public_output_is_feed_scoped_exact_duplicate_safe_and_not_invented_from
         },
     );
     assert!(pane.accept_update(&session, feed.next().await).unwrap());
-    // The shared Subscription rejects a non-monotonic wire sequence before
-    // the pane sees it; its content and applied cursor must remain untouched.
-    assert_eq!(
-        pane.accept_update(&session, feed.next().await),
-        Err(ClientError::InvalidResponse)
-    );
+    // This in-memory event source bypasses wire validation. The projection
+    // still must not apply the duplicate or advance its cursor.
+    assert!(!pane.accept_update(&session, feed.next().await).unwrap());
     assert_eq!(pane.nodes["child"].cursor, 1);
     assert_eq!(
         pane.nodes["child"].projection.messages[0].role,
@@ -118,8 +115,8 @@ async fn refresh_and_new_child_events_keep_selection_on_the_same_worker() {
         AgentEvent::ChildRunStarted {
             run_id: "aab".into(),
             agent_id: "agent".into(),
-            agent_name: Some("Vega".into()),
-            task: Some("Check the sources".into()),
+            agent_name: "Vega".into(),
+            task: "Check the sources".into(),
             depth: 1,
         },
     );

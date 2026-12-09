@@ -11,6 +11,7 @@ use crate::providers::wire::{
 };
 use kanto_contracts::providers::catalog::{ModelProtocol, ReasoningWireFormat};
 use kanto_contracts::providers::metadata::Model;
+use kanto_contracts::providers::wire::completes_turn;
 use kanto_contracts::providers::ThinkingVariant;
 use serde_json::{json, Value};
 
@@ -43,7 +44,7 @@ fn reasoning_model(variants: Vec<ThinkingVariant>) -> Model {
 
 fn reasoning_request(variant: ThinkingVariant) -> ChatRequest {
     ChatRequest {
-        model_settings: Default::default(),
+        operation_output_budget: None,
         cache_key: None,
         realtime_call: None,
         realtime_text_only: false,
@@ -74,13 +75,17 @@ fn pv2b_mistral_tool_results_keep_the_matching_name() {
     result.tool_call_id = Some("abc123456".into());
     result.tool_name = Some("read".into());
     request.messages = vec![call, result];
-    let body = body_for_model(&model, &request, "", false).unwrap();
+    use crate::providers::{adapters::mistral::ADAPTER, ProviderAdapter};
+    let body = ADAPTER
+        .prepare_request(&model, &request, false)
+        .unwrap()
+        .body;
     assert_eq!(body["messages"][1]["name"], "read");
     assert!(body["messages"][1].get("tool_calls").is_none());
     request.messages[1].tool_name = Some("write".into());
-    assert!(body_for_model(&model, &request, "", false).is_err());
+    assert!(ADAPTER.prepare_request(&model, &request, false).is_err());
     request.messages[1].tool_name = None;
-    assert!(body_for_model(&model, &request, "", false).is_err());
+    assert!(ADAPTER.prepare_request(&model, &request, false).is_err());
 }
 
 #[test]
@@ -88,7 +93,7 @@ fn pv2b_mistral_ids_are_paired_unique_and_wire_only() {
     let mut model = reasoning_model(vec![]);
     model.id = "mistralai/mistral-large".into();
     let mut request = reasoning_request(ThinkingVariant::Default);
-    request.provider_id = "openrouter".into();
+    request.provider_id = "mistral".into();
     let mut call = ChatMessage::text(ChatRole::Assistant, "");
     let ids = ["foreign_call_1", "foreign-call-1", "000000000"];
     for id in ids {
@@ -106,7 +111,14 @@ fn pv2b_mistral_ids_are_paired_unique_and_wire_only() {
         request.messages.push(result);
     }
     let original = request.messages.clone();
-    let body = body_for_model(&model, &request, "", false).unwrap();
+    let body = crate::providers::ProviderAdapter::prepare_request(
+        &crate::providers::adapters::mistral::ADAPTER,
+        &model,
+        &request,
+        false,
+    )
+    .unwrap()
+    .body;
     let calls = body["messages"][0]["tool_calls"].as_array().unwrap();
     let wire_ids: std::collections::BTreeSet<_> = calls
         .iter()
@@ -124,11 +136,8 @@ fn pv2b_mistral_ids_are_paired_unique_and_wire_only() {
     request.provider_id = "custom".into();
     model.id = "mixtral".into();
     assert_eq!(
-        body_for_model(&model, &request, "", false).unwrap()["messages"][0]["tool_calls"][0]["id"]
-            .as_str()
-            .unwrap()
-            .len(),
-        9
+        body_for_model(&model, &request, "", false).unwrap()["messages"][0]["tool_calls"][0]["id"],
+        ids[0]
     );
     model.id = "ordinary".into();
     assert_eq!(
@@ -376,7 +385,7 @@ fn reply_caps_fit_the_pending_prompt_without_changing_history() {
         request.provider_id = provider.into();
         request.messages = vec![ChatMessage::text(ChatRole::User, "x".repeat(36_000))];
         if provider != "claude" {
-            request.model_settings.max_output_tokens = Some(8_000);
+            request.operation_output_budget = Some(8_000);
         }
         let body = body_for_model(&model, &request, method, false).unwrap();
         let cap = body[field].as_u64().unwrap();
@@ -395,7 +404,7 @@ fn small_context_preparation_preserves_a_fitting_explicit_cap() {
     model.capabilities.max_output_tokens = CapabilityStatus::available(100);
     let mut request = reasoning_request(ThinkingVariant::Default);
     request.provider_id = "custom".into();
-    request.model_settings.max_output_tokens = Some(37);
+    request.operation_output_budget = Some(37);
     request.messages = vec![ChatMessage::text(ChatRole::User, "Hi")];
     let adapter = crate::providers::adapters::find_adapter("custom", "").unwrap();
     for context in [512, 1_024, 2_048, 4_096] {
@@ -415,7 +424,7 @@ fn encoded_images_and_replay_do_not_consume_text_token_budget() {
     model.capabilities.max_output_tokens = CapabilityStatus::available(8_000);
     let mut request = reasoning_request(ThinkingVariant::Default);
     request.provider_id = "openai".into();
-    request.model_settings.max_output_tokens = Some(8_000);
+    request.operation_output_budget = Some(8_000);
     request.cache_key = Some("fixture".into());
     let mut user = ChatMessage::text(ChatRole::User, "Describe this");
     user.content_parts.push(ChatContentPart::Image {
@@ -497,7 +506,7 @@ fn streamed_errors_are_bounded_and_do_not_echo_credentials() {
         assert!(!error.contains("fixture-secret"));
         assert!(matches!(
             error.as_str(),
-            "Pi Messages request failed."
+            "Provider stream request failed."
                 | "Bad Authorization: Bearer [redacted] api_key=[redacted]"
         ));
     }
@@ -824,6 +833,7 @@ fn replays_native_tool_calls_and_results_for_each_wire_family() {
         }],
         tool_call_id: None,
         tool_name: None,
+        tool_result_is_error: None,
         native: None,
     };
     let result = ChatMessage {
@@ -834,6 +844,7 @@ fn replays_native_tool_calls_and_results_for_each_wire_family() {
         tool_calls: vec![],
         tool_call_id: Some("call_1|fc_1".into()),
         tool_name: Some("provider__search".into()),
+        tool_result_is_error: Some(true),
         native: None,
     };
 
@@ -852,10 +863,9 @@ fn replays_native_tool_calls_and_results_for_each_wire_family() {
     let restored: ChatMessage =
         serde_json::from_value(serde_json::to_value(&assistant).unwrap()).unwrap();
     assert_eq!(anthropic_message(&restored), anthropic_call);
-    assert_eq!(
-        anthropic_message(&result)["content"][0]["tool_use_id"],
-        "call_1"
-    );
+    let anthropic_result = anthropic_message(&result);
+    assert_eq!(anthropic_result["content"][0]["tool_use_id"], "call_1");
+    assert_eq!(anthropic_result["content"][0]["is_error"], true);
 }
 
 #[test]
@@ -909,7 +919,7 @@ fn pi_messages_terminal_event_completes_answers_and_tool_turns_with_usage() {
             FinishReason::ToolCalls,
             json!({
                 "type":"toolCall", "id":"call_1", "name":"file_read",
-                "arguments":{"path":"README.md"}
+                "arguments":{"path":"README.md","nested":[{"number":9007199254740993_u64},1]}
             }),
         ),
     ] {
@@ -918,6 +928,17 @@ fn pi_messages_terminal_event_completes_answers_and_tool_turns_with_usage() {
         let chunk = if reason == "stop" {
             json!({"type":"text_delta","contentIndex":0,"delta":"Hello 雪"})
         } else {
+            let start = json!({
+                "type":"toolcall_start","contentIndex":0,"id":"call_1","toolName":"file_read"
+            });
+            let delta = json!({
+                "type":"toolcall_delta","contentIndex":0,"delta":"{\"path\":\"README.md\",\"nested\":[{\"number\":9007199254740993.0},10e-1]}"
+            });
+            for frame in [start, delta] {
+                for event in parser.push(&format!("data: {frame}\n\n")).unwrap() {
+                    framing.observe(&event);
+                }
+            }
             json!({"type":"toolcall_end","contentIndex":0,"toolCall":content})
         };
         let prefix = parser.push(&format!("data: {chunk}\n\n")).unwrap();
@@ -930,7 +951,7 @@ fn pi_messages_terminal_event_completes_answers_and_tool_turns_with_usage() {
         );
         if reason == "toolUse" {
             assert!(matches!(&prefix[..], [ChatStreamEvent::ToolCall { call }]
-                if call.id == "call_1" && call.arguments == json!({"path":"README.md"})));
+                if call.id == "call_1" && call.arguments == content["arguments"]));
         }
         let terminal = json!({
             "type":"done", "reason":reason,
@@ -976,7 +997,7 @@ fn anthropic_stop_sequence_succeeds_without_reclassifying_cutoffs_or_failures() 
         ("max_tokens", FinishReason::Length),
         ("content_filter", FinishReason::ContentFilter),
         ("error", FinishReason::Error),
-        ("pause_turn", FinishReason::Other("pause_turn".into())),
+        ("pause_turn", FinishReason::Unknown),
     ] {
         let mut parser = ProtocolStreamParser::new(ModelProtocol::AnthropicMessages, vec![]);
         let terminal = json!({
@@ -1000,7 +1021,7 @@ fn anthropic_stop_sequence_succeeds_without_reclassifying_cutoffs_or_failures() 
             ]
         );
         assert_eq!(
-            crate::providers::inference::framing::completes_turn(Some(&reason), 0),
+            completes_turn(Some(&reason), 0),
             wire_reason == "stop_sequence" || wire_reason == "end_turn",
         );
     }
@@ -1026,10 +1047,11 @@ fn truncated_openai_stream_surfaces_observed_calls_but_has_no_terminal_event() {
     let events = parser
         .push("data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"proof\\\"}\"}}]},\"finish_reason\":null}]}\n\n")
         .unwrap();
-    assert!(events
+    assert!(events.is_empty());
+    let final_events = parser.finish().unwrap();
+    assert!(final_events
         .iter()
         .any(|event| matches!(event, ChatStreamEvent::ToolCallStart { .. })));
-    let final_events = parser.finish().unwrap();
     assert!(
         final_events
             .iter()
@@ -1065,6 +1087,9 @@ fn parses_openai_reported_usage_without_a_choice_delta() {
 #[test]
 fn parses_anthropic_thinking_delta() {
     let mut parser = ProtocolStreamParser::new(ModelProtocol::AnthropicMessages, vec![]);
+    parser
+        .push("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+        .unwrap();
     let events = parser.push("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking\"}}\n\n").unwrap();
     assert_eq!(
         events,
@@ -1072,6 +1097,13 @@ fn parses_anthropic_thinking_delta() {
             text: "checking".into()
         }]
     );
+    let event = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"wrong block\"}}\n\n";
+    assert!(parser
+        .push(event)
+        .unwrap_err()
+        .to_string()
+        .contains("does not match"));
+    assert!(parser.finish().unwrap().is_empty());
 }
 
 #[test]
@@ -1140,24 +1172,25 @@ fn a_responses_done_is_a_clean_stop_only_when_its_status_is_completed() {
     let finish = |response: Value| {
         let mut parser = ProtocolStreamParser::new(ModelProtocol::OpenAiResponses, vec![]);
         let line = json!({"type": "response.done", "response": response});
-        parser.push(&format!("data: {line}\n\n")).unwrap()
+        parser.push(&format!("data: {line}\n\n"))
     };
     let stop = vec![ChatStreamEvent::Finish {
         reason: FinishReason::Stop,
     }];
-    assert_eq!(finish(json!({"status": "completed"})), stop);
-    assert_eq!(finish(json!({})), stop, "a missing status is not a failure");
+    assert_eq!(finish(json!({"status": "completed"})).unwrap(), stop);
+    assert!(finish(json!({})).is_err(), "a missing status is not a stop");
     assert_eq!(
         finish(json!({
             "status": "incomplete",
             "incomplete_details": {"reason": "max_output_tokens"}
-        })),
+        }))
+        .unwrap(),
         vec![ChatStreamEvent::Finish {
             reason: FinishReason::Length
         }]
     );
     assert_eq!(
-        finish(json!({"status": "failed", "error": {"message": "overloaded"}})),
+        finish(json!({"status": "failed", "error": {"message": "overloaded"}})).unwrap(),
         vec![
             ChatStreamEvent::Error {
                 message: "overloaded".into(),
@@ -1169,7 +1202,7 @@ fn a_responses_done_is_a_clean_stop_only_when_its_status_is_completed() {
         ]
     );
     assert!(matches!(
-        finish(json!({"status": "cancelled"})).last(),
+        finish(json!({"status": "cancelled"})).unwrap().last(),
         Some(ChatStreamEvent::Finish {
             reason: FinishReason::Error
         })
@@ -1426,124 +1459,6 @@ fn pv2c_toggle_is_not_an_effort_variant() {
         ModelProtocol::OpenAiCompatible,
     );
     assert!(caps.reasoning.value().unwrap().variants.is_empty());
-}
-
-#[test]
-fn pv2c_thinking_switches_use_provider_fields_and_reject_explicit_no() {
-    for (provider, id, expected) in [
-        (
-            "deepseek",
-            "deepseek-chat",
-            json!({"thinking":{"type":"enabled"}}),
-        ),
-        (
-            "moonshotai",
-            "kimi-k2.6",
-            json!({"thinking":{"type":"enabled"}}),
-        ),
-        (
-            "zai",
-            "glm-4.7",
-            json!({"thinking":{"type":"enabled","clear_thinking":false}}),
-        ),
-        ("alibaba", "qwen3-plus", json!({"enable_thinking":true})),
-        ("together", "qwen3", json!({"reasoning":{"enabled":true}})),
-        (
-            "nvidia",
-            "qwen/qwen3",
-            json!({"chat_template_kwargs":{"enable_thinking":true}}),
-        ),
-    ] {
-        let mut model = reasoning_model(vec![]);
-        model.id = id.into();
-        model.metadata = json!({"reasoning":true,"reasoning_options":[{"type":"toggle"}]});
-        let mut request = reasoning_request(ThinkingVariant::Default);
-        request.provider_id = provider.into();
-        request.model_id = id.into();
-        request.model_settings = serde_json::from_value(json!({"thinking_enabled":true})).unwrap();
-        let body = body_for_model(&model, &request, "", false).unwrap();
-        for (key, value) in expected.as_object().unwrap() {
-            assert_eq!(&body[key], value, "{provider}");
-        }
-        assert!(body.get("reasoning_effort").is_none());
-        request.model_settings = serde_json::from_value(json!({"thinking_enabled":false})).unwrap();
-        assert!(body_for_model(&model, &request, "", false).is_ok());
-        model.capabilities.reasoning =
-            kanto_contracts::providers::catalog::CapabilityStatus::available(
-                kanto_contracts::providers::catalog::ReasoningCapabilities {
-                    supported: false,
-                    variants: vec![],
-                    wire_format: Default::default(),
-                },
-            );
-        assert!(body_for_model(&model, &request, "", false).is_err());
-    }
-}
-
-#[test]
-fn pv2c_claude_manual_budget_stays_below_output_cap() {
-    use crate::providers::adapter::ProviderAdapter;
-    let mut model = reasoning_model(vec![ThinkingVariant::High]);
-    model.id = "claude-sonnet-4-5".into();
-    model.protocol = ModelProtocol::AnthropicMessages;
-    model.capabilities.max_output_tokens =
-        kanto_contracts::providers::catalog::CapabilityStatus::available(4096);
-    let mut request = reasoning_request(ThinkingVariant::Default);
-    request.provider_id = "claude".into();
-    request.model_id = model.id.clone();
-    request.model_settings =
-        serde_json::from_value(json!({"thinking_budget_tokens":8192})).unwrap();
-    let body = crate::providers::adapters::claude::api_key::ADAPTER
-        .prepare_request(&model, &request, false)
-        .unwrap()
-        .body;
-    assert_eq!(
-        body["thinking"],
-        json!({"type":"enabled","budget_tokens":4095})
-    );
-    assert!(body.get("output_config").is_none());
-    model.capabilities.context_window =
-        kanto_contracts::providers::catalog::CapabilityStatus::available(8192);
-    request.messages = vec![ChatMessage::text(ChatRole::User, "x".repeat(10_000))];
-    let body = crate::providers::adapters::claude::api_key::ADAPTER
-        .prepare_request(&model, &request, false)
-        .unwrap()
-        .body;
-    let cap = body["max_tokens"].as_u64().unwrap();
-    assert!((1025..4096).contains(&cap));
-    assert_eq!(body["thinking"]["budget_tokens"], cap - 1);
-    request.thinking_variant = Some(ThinkingVariant::High);
-    request.model_settings = Default::default();
-    assert!(crate::providers::adapters::claude::api_key::ADAPTER
-        .prepare_request(&model, &request, false)
-        .is_err());
-}
-
-#[test]
-fn pv2c_budget_controls_use_the_adapters_token_field() {
-    for (provider, field) in [
-        ("alibaba", "thinking_budget"),
-        ("nvidia", "reasoning_budget"),
-        ("openrouter", "reasoning"),
-    ] {
-        let mut model = reasoning_model(vec![]);
-        model.metadata =
-            json!({"reasoning_options":[{"type":"budget_tokens","min":1,"max":10000}]});
-        let mut request = reasoning_request(ThinkingVariant::Default);
-        request.provider_id = provider.into();
-        request.model_settings =
-            serde_json::from_value(json!({"thinking_budget_tokens":1234})).unwrap();
-        let body = body_for_model(&model, &request, "", false).unwrap();
-        assert_eq!(
-            if field == "reasoning" {
-                &body[field]["max_tokens"]
-            } else {
-                &body[field]
-            },
-            1234
-        );
-        assert!(body.get("reasoning_effort").is_none());
-    }
 }
 
 #[test]

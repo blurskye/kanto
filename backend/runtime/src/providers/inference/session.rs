@@ -4,12 +4,13 @@
 mod tests;
 
 use super::*;
-use futures_util::{FutureExt, SinkExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio_tungstenite::{
     tungstenite::{
@@ -30,6 +31,16 @@ impl std::fmt::Debug for SessionFailure {
 }
 impl std::fmt::Display for SessionFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(timeout) = self.0.downcast_ref::<ProviderTimeout>() {
+            return write!(f, "{timeout}; work was not automatically resubmitted.");
+        }
+        if let Some(missing) = self
+            .0
+            .downcast_ref::<crate::providers::operations::realtime::MissingRecording>()
+        {
+            // Typed local error, not upstream detail or a retryable failure.
+            return write!(f, "{missing}");
+        }
         f.write_str("Provider session did not complete; work was not automatically resubmitted.")
     }
 }
@@ -54,8 +65,8 @@ pub(crate) fn tls_connector() -> anyhow::Result<tokio_tungstenite::Connector> {
 }
 
 const CAPACITY: usize = 8;
-const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 const IDLE: Duration = Duration::from_secs(300);
+const MAX_CHECKPOINT: usize = 4 * 1024 * 1024;
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 #[derive(Default)]
@@ -259,6 +270,7 @@ pub(crate) async fn stream(
     model: &providers::Model,
     tools: &[ToolDefinition],
     tx: &tokio::sync::mpsc::Sender<ChatStreamEvent>,
+    scrub: &crate::credentials::scrub::Scrubber,
     network: &crate::configuration::network::CapturedHttpClient,
     guard: Arc<dyn crate::configuration::network::HttpDispatchGuard>,
     control: &super::attempt::AttemptControl,
@@ -290,7 +302,7 @@ pub(crate) async fn stream(
         biased;
         _ = control.cancelled() => Err(super::attempt::AttemptCancelled.into()),
         _ = closed(tx) => Err(super::attempt::AttemptCancelled.into()),
-        result = exchange(entry, authenticated, adapter, model, tools, tx, &mut parsed, body, network, guard) => result,
+        result = exchange(entry, authenticated, adapter, model, tools, tx, &mut parsed, body, scrub, network, guard) => result,
     };
     // Cancellation stops reading the socket, never the forwarding of events it
     // already delivered: queue what the dropped exchange had parsed.
@@ -307,6 +319,7 @@ async fn exchange(
     tx: &tokio::sync::mpsc::Sender<ChatStreamEvent>,
     parsed: &mut VecDeque<ChatStreamEvent>,
     body: Value,
+    scrub: &crate::credentials::scrub::Scrubber,
     network: &crate::configuration::network::CapturedHttpClient,
     guard: Arc<dyn crate::configuration::network::HttpDispatchGuard>,
 ) -> anyhow::Result<StreamOutcome> {
@@ -397,8 +410,15 @@ async fn exchange(
             }
         }
     };
-    let mut outgoing =
-        continuation(&body, connection.checkpoint.as_ref()).unwrap_or_else(|| body.clone());
+    let checkpoint = connection.checkpoint.as_ref().filter(|checkpoint| {
+        if scrub.contains(&checkpoint.id) {
+            return false;
+        }
+        let mut clean = checkpoint.output.clone();
+        scrub.replay_items(&mut clean);
+        clean == checkpoint.output
+    });
+    let mut outgoing = continuation(&body, checkpoint).unwrap_or_else(|| body.clone());
     let mut retried = false;
     let mut rejected_continuation = None;
     loop {
@@ -449,11 +469,21 @@ async fn exchange(
         let mut framing = super::framing::StreamFraming::default();
         let mut observed = false;
         let mut generation_acknowledged = false;
-        let mut deadline = Instant::now() + PROVIDER_TTFT_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + PROVIDER_TTFT_TIMEOUT;
         loop {
-            let timeout = remaining_ttft(deadline)?;
-            let frame = tokio::time::timeout(timeout, connection.socket.next())
-                .await?
+            let timeout = || {
+                if observed {
+                    ProviderTimeout::OutputIdle
+                } else {
+                    ProviderTimeout::FirstOutput
+                }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout().into());
+            }
+            let frame = tokio::time::timeout_at(deadline, connection.socket.next())
+                .await
+                .map_err(|_| timeout())?
                 .ok_or_else(|| {
                     anyhow::anyhow!("The provider closed the connection before finishing.")
                 })?
@@ -509,13 +539,16 @@ async fn exchange(
                 && event
                     .pointer("/response/status")
                     .and_then(Value::as_str)
-                    .is_none_or(|status| status == "completed");
+                    .map_or(kind == "response.completed", |status| status == "completed");
             let terminal =
                 ended || matches!(kind, "response.incomplete" | "response.failed" | "error");
             let items = parser.push(&format!("data: {text}\n\n"))?;
             let mut failure = parser.failure();
             for item in items {
-                let item = super::public_stream_event(item, &authenticated.headers);
+                let item = super::public_stream_event(
+                    scrub.provider_error_event(item),
+                    &authenticated.headers,
+                );
                 if let Some(error) = &mut failure {
                     if let ChatStreamEvent::Error { message, .. } = &item {
                         error.message = message.clone();
@@ -532,7 +565,7 @@ async fn exchange(
                 }
                 if meaningful_stream_event(&item) {
                     observed = true;
-                    deadline = Instant::now() + IDLE;
+                    deadline = tokio::time::Instant::now() + PROVIDER_STREAM_IDLE_TIMEOUT;
                 }
                 framing.observe(&item);
                 parsed.push_back(item);
@@ -548,7 +581,10 @@ async fn exchange(
             }
             let mut output = None;
             for item in parser.finish()? {
-                let item = super::public_stream_event(item, &authenticated.headers);
+                let item = super::public_stream_event(
+                    scrub.provider_error_event(item),
+                    &authenticated.headers,
+                );
                 if let ChatStreamEvent::NativeReplay { items, .. } = &item {
                     output = Some(items.clone());
                 }
@@ -563,9 +599,16 @@ async fn exchange(
                     .pointer("/response/id")
                     .and_then(Value::as_str)
                     .filter(|id| {
-                        !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+                        !id.is_empty()
+                            && id.len() <= 256
+                            && !id.chars().any(char::is_control)
+                            && !scrub.contains(id)
                     })
-                    .zip(output)
+                    .zip(output.filter(|items| {
+                        let mut clean = items.clone();
+                        scrub.replay_items(&mut clean);
+                        clean == *items
+                    }))
                     .map(|(id, output)| Checkpoint {
                         request: body.clone(),
                         output,

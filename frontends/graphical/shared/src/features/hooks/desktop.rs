@@ -12,7 +12,6 @@ use crate::{
     primitives::controls::{Button, Div, Input, Textarea},
 };
 use dioxus::prelude::*;
-use kanto_client::hooks::HooksConnection;
 use kanto_contracts::hooks::*;
 use kanto_frontend_shared::presentation::tool_policy::BUILTIN_TOOLS;
 
@@ -146,9 +145,14 @@ pub(super) fn HooksView(
     let mut query = use_signal(String::new);
     // (hook id, row it started on, row it is over)
     let mut drag = use_signal(|| None::<(String, usize, usize)>);
-    // Opening a saved hook loads its test support and activity once per revision.
+    // Reopening a saved hook reads its activity and test support again.
     use_effect(use_reactive!(|item, enabled| {
-        let Some(id) = item else { return };
+        let Some(id) = item else {
+            if state.peek().inspection.is_some() {
+                state.write().inspection = None;
+            }
+            return;
+        };
         if !enabled {
             return;
         }
@@ -192,7 +196,7 @@ pub(super) fn HooksView(
     }
     if let Some(id) = item {
         let Some(rows) = content.rows.clone() else {
-            return rsx! { DetailPage { title: "Hook", {alerts} div { class: "sk-empty", if content.busy { "Loading…" } else { "Couldn't load hooks." } } } };
+            return rsx! { DetailPage { title: "Hook", {alerts} if content.busy { crate::components::shared::loading::Loading { label: "Loading" } } else { div { class: "sk-empty", "Couldn't load hooks." } } } };
         };
         let Some(row) = rows.into_iter().find(|row| row.id == id) else {
             return rsx! { DetailPage { title: "Hook", div { class: "sk-empty", "This hook no longer exists." } } };
@@ -253,7 +257,7 @@ pub(super) fn HooksView(
                 Div { class: "sk-section-head",
                     h2 { "Hooks" }
                     div { class: "sk-toolbar",
-                        if rows.len() > 5 {
+                        if rows.len() > 5 || searching {
                             Input { class: "sk-input", r#type: "search", aria_label: "Search hooks", placeholder: "Search hooks", value: query(),
                                 oninput: move |event: FormEvent| query.set(event.value()) }
                         }
@@ -263,8 +267,10 @@ pub(super) fn HooksView(
                 }
                 Div { class: "sk-card", onpointerup: commit,
                     if content.rows.is_none() {
-                        div { class: "sk-empty",
-                            if content.busy { "Loading…" } else {
+                        if content.busy {
+                            crate::components::shared::loading::Loading { label: "Loading" }
+                        } else {
+                            div { class: "sk-empty",
                                 "Couldn't load hooks."
                                 Button { r#type: "button", class: "sk-btn", onclick: move |_| ctl.reload.call(()), "Reload" }
                             }
@@ -368,45 +374,52 @@ fn ImportModal(ctl: Ctl, enabled: bool) -> Element {
 /// A saved hook's Activity tab: Test, then what ran.
 #[component]
 fn ActivityTab(ctl: Ctl, enabled: bool) -> Element {
-    let unsettled = |page: &HookActivityPage| {
-        page.invocations.iter().any(|run| {
-            matches!(
-                run.state,
-                HookInvocationState::Pending
-                    | HookInvocationState::Running
-                    | HookInvocationState::Unknown
-            )
-        })
-    };
     let preview = (ctl.preview)();
     let activity = (ctl.activity)();
     let uncertain = ctl.state.read().test_uncertain();
     let can_test = enabled
+        && !activity.loading
         && !uncertain
+        && super::test_ready(activity.page.as_ref())
         && preview
             .as_ref()
-            .is_some_and(|preview| preview.support.available)
-        && activity.as_ref().is_some_and(|page| !unsettled(page));
+            .is_some_and(|preview| preview.support.available);
+    // Why Test can't run (an Everywhere command "can only be tried in a run"), as its tooltip.
+    let test_refused = preview
+        .as_ref()
+        .filter(|preview| !preview.support.available)
+        .map(|preview| preview.support.reason.clone());
     let now = crate::platform::clock::now_seconds();
     rsx! {
         div { class: "sk-form",
             div {
-                Button { r#type: "button", class: "sk-btn", disabled: !can_test, onclick: move |_| ctl.begin_test.call(()),
+                Button { r#type: "button", class: "sk-btn", disabled: !can_test, title: test_refused, onclick: move |_| ctl.begin_test.call(()),
                     SkIcon { name: "play", size: 13 } "Test" }
+                Button { r#type: "button", class: "sk-btn ghost", disabled: !enabled,
+                    onclick: move |_| {
+                        let hook = ctl.state.peek().inspection.clone();
+                        if let Some(hook) = hook {
+                            ctl.inspect.call(hook);
+                        }
+                    }, "Refresh activity and support" }
             }
             if let Some(preview) = preview.filter(|preview| !preview.support.available) {
                 p { class: "sk-alert", role: "alert", "{preview.support.reason}" }
             }
-            if uncertain { p { class: "sk-alert", role: "alert", "Couldn't get the test result. Check activity before testing again." } }
-            if let Some(result) = (ctl.test_result)().filter(|result| !result.allowed) {
-                p { class: "sk-alert", role: "alert", "{result.explanation}" }
+            if let Some(result) = (ctl.test_result)() {
+                p { class: "sk-note", role: "status", "{result.explanation}" }
+                for run in result.invocations {
+                    p { class: "sk-note", "{run.state.label()} · {run.summary}" }
+                }
             }
-            match activity {
-                None => rsx! { div { class: "sk-empty", "Loading…" } },
+            if let Some(error) = &activity.error { p { class: "sk-alert", role: "alert", "{error}" } }
+            match activity.page {
+                None if activity.error.is_none() => rsx! { crate::components::shared::loading::Loading { label: "Loading" } },
+                None => rsx! {},
                 Some(page) if page.invocations.is_empty() => rsx! { div { class: "sk-empty", "Hasn't run yet" } },
                 Some(page) => rsx! {
                     SkCard {
-                        for run in page.invocations.into_iter().take(20) {
+                        for run in page.invocations {
                             {
                                 let when = kanto_frontend_shared::presentation::relative_time::relative_time(Some(run.started_at), now);
                                 let title = if run.is_test { format!("{} · Test", run.state.label()) } else { run.state.label().to_owned() };
@@ -418,45 +431,12 @@ fn ActivityTab(ctl: Ctl, enabled: bool) -> Element {
                         }
                     }
                     if let Some(before) = page.next_before {
-                        div { Button { r#type: "button", class: "sk-btn ghost", disabled: !enabled, onclick: move |_| older(ctl, before), "Older activity" } }
+                        div { Button { r#type: "button", class: "sk-btn ghost", disabled: !enabled || activity.loading, onclick: move |_| ctl.read_activity.call(Some(before)), "Older activity" } }
                     }
                 },
             }
         }
     }
-}
-
-fn older(ctl: Ctl, before: i64) {
-    let (state, mut activity) = (ctl.state, ctl.activity);
-    let captured = (ctl.source)();
-    let id = state.peek().inspection.as_ref().map(|hook| hook.id.clone());
-    let generation = state.peek().inspection_generation.clone();
-    captured.clone().spawn(async move {
-        let result = match captured.connection.endpoint.as_ref() {
-            Ok(endpoint) => {
-                endpoint
-                    .hook_activity(HookActivityRequest {
-                        hook_id: id.clone(),
-                        before_sequence: Some(before),
-                        limit: 50,
-                    })
-                    .await
-            }
-            Err(e) => Err(e.clone()),
-        };
-        if !captured.runtime_current()
-            || !state.try_peek().is_ok_and(|s| {
-                s.inspection_generation == generation
-                    && s.inspection.as_ref().map(|hook| hook.id.clone()) == id
-            })
-        {
-            return;
-        }
-        match result {
-            Ok(page) => activity.set(Some(page)),
-            Err(e) => state.clone().write().error = Some(e.to_string()),
-        }
-    });
 }
 
 /// `Hooks / <name>`: Setup and, once saved, Activity.
@@ -489,7 +469,7 @@ pub(super) fn HookPage(
             Button { r#type: "button", class: "sk-btn danger", disabled: disabled || busy, onclick: move |_| remove.call(()), "Remove" }
         }
         span { class: "settings-modal-grow" }
-        if saved && value.error.is_some() {
+        if saved && value.save_failed {
             Button { r#type: "button", class: "sk-btn", disabled: disabled || busy, onclick: move |_| on_compare.call(()), "Compare with saved" }
         }
         Button { r#type: "button", class: "sk-btn", disabled: busy, onclick: move |_| on_close.call(()), "Cancel" }
@@ -503,13 +483,12 @@ pub(super) fn HookPage(
                 div { class: "sk-tabs", role: "tablist", aria_label: "Hook sections",
                     for (index, name) in ["Setup", "Activity"].into_iter().enumerate() {
                         Button { key: "{name}", r#type: "button", role: "tab", class: if tab() == index { "on" } else { "" },
-                            aria_selected: (tab() == index).to_string(), onclick: move |_| tab.set(index), "{name}" }
+                            aria_selected: (tab() == index).to_string(), disabled: value.activity.composing,
+                            onclick: move |_| if !editor.peek().activity.composing { tab.set(index); }, "{name}" }
                     }
                 }
             }
             if on_activity { {activity} } else { HookSetup { editor, disabled, projects, bots } }
-            if let Some(error) = value.error { p { class: "sk-alert", role: "alert", "{error}" } }
-            if value.uncertain.is_some() { p { class: "sk-alert", role: "alert", "Couldn't confirm the save. Check the saved hooks before changing anything." } }
         }
     }
 }
@@ -525,12 +504,11 @@ fn HookSetup(
     let event = value.event;
     let gate = event.is_gate();
     let runs_command = matches!(value.action.as_str(), "command" | "check" | "formatter");
-    let uses_project = runs_command || value.action == "exists";
-    let tool_event = matches!(event, HookEventKind::BeforeTool | HookEventKind::AfterTool);
-    let show_tools = tool_event || !value.tools.is_empty();
-    let show_files =
-        tool_event || event == HookEventKind::AfterFileEdit || !value.globs.trim().is_empty();
-    let show_outcomes = (!gate && event != HookEventKind::NeedsYou) || !value.outcomes.is_empty();
+    let uses_project = value.action == "exists";
+    let runs_where = form::runs_where(&value.scope);
+    let show_tools = event.has_tool_filters();
+    let show_files = event.has_tool_filters();
+    let show_outcomes = event == HookEventKind::AfterTool;
     let events: Vec<DropdownOption> = HookEventKind::ALL
         .iter()
         .enumerate()
@@ -544,16 +522,23 @@ fn HookSetup(
         .position(|item| *item == event)
         .map(|index| index.to_string())
         .unwrap_or_default();
-    let mut applies = vec![(String::new(), "All projects".to_owned())];
+    // Needs you hooks and hooks with secrets are for one project: no All projects, no bots.
+    let one_project = value.needs_project();
+    let mut applies = Vec::new();
+    if !one_project {
+        applies.push((String::new(), "All projects".to_owned()));
+    }
     applies.extend(
         projects
             .iter()
             .map(|(id, label)| (format!("p:{id}"), label.clone())),
     );
-    applies.extend(
-        bots.iter()
-            .map(|(id, label)| (format!("b:{id}"), format!("Bot · {label}"))),
-    );
+    if !one_project {
+        applies.extend(
+            bots.iter()
+                .map(|(id, label)| (format!("b:{id}"), format!("Bot · {label}"))),
+        );
+    }
     let applies_value = match value.scope.as_str() {
         "project" => format!("p:{}", value.scope_id),
         "bot" => format!("b:{}", value.scope_id),
@@ -562,6 +547,8 @@ fn HookSetup(
     if !applies_value.is_empty() && !applies.iter().any(|(id, _)| *id == applies_value) {
         let missing = if value.scope == "bot" {
             "Bot not found"
+        } else if value.scope_id.is_empty() {
+            "Choose a project"
         } else {
             "Project not found"
         };
@@ -582,6 +569,8 @@ fn HookSetup(
             label: (*label).to_owned(),
         })
         .collect();
+    let event_projects = projects.clone();
+    let secret_projects = projects.clone();
     rsx! {
         fieldset { class: "sk-form sk-fieldset", disabled,
             oncompositionstart: move |_| editor.write().activity.composition(true),
@@ -593,11 +582,11 @@ fn HookSetup(
                 div { class: "sk-field", span { "When" }
                     Dropdown { aria_label: "When", value: event_value, options: events,
                         on_change: move |index: String| if let Some(event) = index.parse::<usize>().ok().and_then(|index| HookEventKind::ALL.get(index).copied()) {
-                            edit(editor, |d| { d.event = event; if event.is_gate() { d.outcomes.clear() } else { d.required = false } })
+                            edit(editor, |d| { d.event = event; if event.is_gate() { d.outcomes.clear() } else { d.required = false } d.keep_in_project(&event_projects); })
                         } }
                 }
                 div { class: "sk-field", span { "Applies to" }
-                    Dropdown { aria_label: "Applies to", value: applies_value, options: options(applies),
+                    Dropdown { aria_label: "Applies to", value: applies_value, options: options(applies), placeholder: "Choose a project",
                         on_change: move |choice: String| edit(editor, |d| match choice.split_once(':') {
                             Some(("p", id)) => { d.scope = "project".into(); d.scope_id = id.into(); }
                             Some(("b", id)) => { d.scope = "bot".into(); d.scope_id = id.into(); }
@@ -661,6 +650,7 @@ fn HookSetup(
                 label { class: "sk-field", span { "Command" }
                     Input { class: "sk-input mono", placeholder: "bun test", value: value.command.clone(), oninput: move |e: FormEvent| edit(editor, |d| d.command = e.value()) }
                 }
+                p { class: "text-xs text-kanto-muted", "{runs_where}" }
                 div { class: "sk-grid",
                     label { class: "sk-field", span { "Folder" }
                         Input { class: "sk-input mono", placeholder: ".", value: value.cwd.clone(), oninput: move |e: FormEvent| edit(editor, |d| d.cwd = e.value()) }
@@ -673,6 +663,7 @@ fn HookSetup(
                         }
                     }
                 }
+                form::HookSecrets { editor, disabled, compact: false, projects: secret_projects }
             }
             if value.action == "notify" {
                 div { class: "sk-field", span { "Send through" }
@@ -697,7 +688,7 @@ fn HookSetup(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctl, Panel};
+    use super::super::{ActivityRead, Ctl, Panel};
     use super::*;
     use crate::models::AppState;
 
@@ -723,7 +714,6 @@ mod tests {
         HookCommand {
             executable: executable.into(),
             arguments: arguments.iter().map(|word| (*word).to_owned()).collect(),
-            directory_id: "dir-1".into(),
             cwd: ".".into(),
             secrets: vec![],
         }
@@ -759,12 +749,13 @@ mod tests {
                 state,
                 confirmation: use_signal(|| None),
                 preview: use_signal(|| None),
-                activity: use_signal(|| None),
+                activity: use_signal(ActivityRead::default),
                 test_result: use_signal(|| None),
                 source,
                 reload: use_callback(|_: ()| {}),
                 create: use_callback(|_: Option<usize>| {}),
                 inspect: use_callback(|_: HookDefinition| {}),
+                read_activity: use_callback(|_: Option<i64>| {}),
                 toggle: use_callback(|_: HookDefinition| {}),
                 reorder: use_callback(|_: (HookDefinition, i32)| {}),
                 begin_test: use_callback(|_: ()| {}),
@@ -844,7 +835,6 @@ mod tests {
             "When",
             "Applies to",
             "Do",
-            "In project",
             "Command",
             "Timeout",
             "Remove",

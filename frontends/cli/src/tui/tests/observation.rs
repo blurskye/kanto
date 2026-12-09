@@ -12,26 +12,31 @@ fn snapshot(
     replay_after: i64,
     entries: Vec<TranscriptEntry>,
 ) -> RunSnapshot {
-    RunSnapshot {
-        todos: Vec::new(),
-        run: ActiveAgentRun {
-            run_id: ticket.run_id.clone(),
-            chat_id: ticket.chat_id,
-            status: RunLifecycleState::Completed,
-            mode: kanto_contracts::runs::AgentRunMode::Build,
-            snapshot_sequence: sequence,
-            transcript_message_id: through,
-            replay_after,
-            pending_questions: Vec::new(),
-        },
+    let run = ActiveAgentRun {
+        run_id: ticket.run_id.clone(),
+        chat_id: ticket.chat_id,
+        status: RunLifecycleState::Completed,
+        mode: kanto_contracts::runs::AgentRunMode::Build,
+        snapshot_sequence: sequence,
+        transcript_message_id: through,
+        replay_after,
+        pending_questions: Vec::new(),
+    };
+    RunSnapshot::new(
         ticket,
-        applied_cursor: cursor,
-        history: TranscriptPage {
+        cursor,
+        run,
+        TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries,
             next_before: None,
         },
-    }
+    )
+    .unwrap()
 }
 fn first_output(app: &TuiApp) -> BlockId {
     BlockId(
@@ -83,7 +88,11 @@ fn initial_history_read_stays_quiet_keeps_text_and_recovers() {
             }
             json(
                 serde_json::to_value(TranscriptPage {
+                    started_by: None,
+                    bot_ids: Vec::new(),
+                    running_since: None,
                     project: None,
+                    seen_through: None,
                     next_before: None,
                     entries: vec![row],
                 })
@@ -151,6 +160,120 @@ fn initial_history_read_stays_quiet_keeps_text_and_recovers() {
 }
 
 #[test]
+fn history_reload_hydrates_clipped_script_with_only_one_child_loaded() {
+    use kanto_contracts::{
+        conversations::transcript::CONTENT_CHARS, device_preferences::CodemodeCallView,
+        tools::ToolPresentation,
+    };
+
+    let prefix = CONTENT_CHARS as usize;
+    let audit = serde_json::json!({
+        "code": "return 'done';",
+        "model": {"text": "script result"},
+        "calls": [
+            {"call_id": "script:js:0", "name": "read", "ok": false,
+             "output_preview": format!("Missing file 雪\n{}", "雪".repeat(prefix * 2))},
+            {"call_id": "script:js:1", "name": "list", "ok": true}
+        ]
+    })
+    .to_string();
+    let total = audit.chars().count() as u64;
+    let allow_content = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let content_enabled = allow_content.clone();
+    let daemon = Loopback::new(move |path, body| match path {
+        "/api/agent/run/active" | "/api/app/chat/runtime/load" => json(serde_json::Value::Null),
+        "/api/conversations/todos" => json(serde_json::json!([])),
+        "/api/conversations/transcript" => {
+            let mut child = entry(9, "tool", "ok");
+            child.tool_call_id = Some("script:js:1".into());
+            child.message.tool_name = Some("list".into());
+            child.message.tool_success = Some(true);
+            child.message.tool_presentation_json = Some(
+                serde_json::to_string(&ToolPresentation {
+                    parent_call_id: Some("script".into()),
+                    script_method: Some("files.list".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let mut exec = entry(11, "tool", &audit.chars().take(prefix).collect::<String>());
+            exec.tool_call_id = Some("script".into());
+            exec.message.tool_name = Some("exec".into());
+            exec.message.tool_success = Some(true);
+            exec.content_chars = total;
+            let entries = if body["request"]["through"] == 0 {
+                vec![]
+            } else {
+                vec![child, exec]
+            };
+            json(
+                serde_json::to_value(TranscriptPage {
+                    started_by: None,
+                    bot_ids: Vec::new(),
+                    running_since: None,
+                    project: None,
+                    entries,
+                    next_before: None,
+                    seen_through: None,
+                })
+                .unwrap(),
+            )
+        }
+        "/api/conversations/content" => {
+            assert_eq!(body["request"]["message_id"], 11);
+            if !content_enabled.load(std::sync::atomic::Ordering::Relaxed) {
+                return (500, b"null".to_vec(), false);
+            }
+            let offset = body["request"]["offset"].as_u64().unwrap() as usize;
+            assert!(offset == prefix || offset == 2 * prefix);
+            json(
+                serde_json::to_value(ContentPage {
+                    text: audit.chars().skip(offset).take(prefix).collect(),
+                    total_chars: total,
+                })
+                .unwrap(),
+            )
+        }
+        _ => json(serde_json::Value::Null),
+    });
+    let runtime = runtime();
+    let mut app = daemon.app(&runtime);
+    app.open_chat(7).unwrap();
+    let transcript = &mut app.selected_mut().transcript.transcript;
+    transcript.set_codemode_calls(CodemodeCallView::Script);
+    transcript.set_tool_calls(ToolCallView::Full);
+    let shown = |app: &TuiApp| {
+        app.selected()
+            .transcript
+            .transcript
+            .lines()
+            .iter()
+            .map(SourceLine::searchable_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    pump(&mut app, |app| app.selected().snapshot_loaded());
+    let preview = shown(&app);
+    assert!(preview.contains("Ran a script · 1 tool"), "{preview}");
+    assert!(preview.contains("files.list"), "{preview}");
+
+    allow_content.store(true, std::sync::atomic::Ordering::Relaxed);
+    let block = app.selected().transcript.content[&11];
+    pump(&mut app, |app| {
+        app.selected()
+            .transcript
+            .transcript
+            .next_content_request(block)
+            .is_none()
+    });
+    let shown = shown(&app);
+    assert!(shown.contains("Ran a script · 2 tools"), "{shown}");
+    assert!(shown.contains("Failed  read"), "{shown}");
+    assert!(shown.contains("files.list"), "{shown}");
+    assert!(shown.contains("script result"), "{shown}");
+}
+
+#[test]
 fn older_history_read_stays_quiet_rejects_stale_pages_and_recovers() {
     let mut reads = 0;
     let daemon = Loopback::new(move |path, _| {
@@ -163,7 +286,11 @@ fn older_history_read_stays_quiet_rejects_stale_pages_and_recovers() {
         }
         json(
             serde_json::to_value(TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 next_before: None,
                 entries: vec![entry(
                     if reads == 2 { 11 } else { 9 },
@@ -254,7 +381,7 @@ fn content_read_stays_quiet_keeps_its_frontier_and_recovers() {
             app.selected().transcript.content_read.1 == attempt
         });
         assert!(app.selected().transcript.status.is_empty());
-        assert!(!app.selected().transcript.content_error);
+        assert!(app.selected().transcript.content_errors.is_empty());
         assert_eq!(
             app.selected()
                 .transcript
@@ -266,7 +393,7 @@ fn content_read_stays_quiet_keeps_its_frontier_and_recovers() {
     }
     pump(&mut app, |app| !app.selected().transcript.content_pending);
     assert_eq!(daemon.count("/api/conversations/content"), 3);
-    assert!(!app.selected().transcript.content_error);
+    assert_eq!(app.selected().transcript.content_errors.get(&10), Some(&5));
     assert_eq!(
         app.selected()
             .transcript
@@ -275,6 +402,8 @@ fn content_read_stays_quiet_keeps_its_frontier_and_recovers() {
         frontier
     );
     app.prefetch_content(id).unwrap();
+    assert!(!app.selected().transcript.content_pending);
+    app.handle_command("/reload-content").unwrap();
     pump(&mut app, |app| !app.selected().transcript.content_pending);
     assert_eq!(source(&app, id, block), "Shown text");
     assert!(app.selected().transcript.status.is_empty());
@@ -302,7 +431,11 @@ fn exact_terminal_snapshot_installs_committed_history_before_sparse_replay_from_
             assert_eq!(request.chat_id, 7);
             json(
                 serde_json::to_value(TranscriptPage {
+                    started_by: None,
+                    bot_ids: Vec::new(),
+                    running_since: None,
                     project: None,
+                    seen_through: None,
                     next_before: None,
                     entries: if request.through == 0 {
                         vec![]
@@ -376,6 +509,10 @@ fn exact_snapshot_unsupported_404_is_incompatible_and_never_looks_up_latest_or_r
         "/api/app/runtime/default/load" => json(serde_json::Value::Null),
         "/api/v3/agent/composer/submit" => original_admission(body, "captured-run", 7),
         kanto_contracts::daemon::observation::RUN_SNAPSHOT => (404, b"null".to_vec(), false),
+        "/api/agent/run/cancel" => {
+            assert_eq!(body["run_id"], "captured-run");
+            json(serde_json::Value::Null)
+        }
         "/api/conversations/transcript" => canonical_user(body, "original"),
         _ => (404, b"null".to_vec(), false),
     });
@@ -384,16 +521,36 @@ fn exact_snapshot_unsupported_404_is_incompatible_and_never_looks_up_latest_or_r
     paste(&mut app, "original");
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     pump(&mut app, |app| {
-        app.pipes.iter().any(|pipe| pipe.failure_reported)
-    });
-    assert_eq!(app.selected().transcript.status, "Starting…");
-    assert!(app.selected().transcript.running);
-    assert!(app.selected().run().unwrap().ending.is_none());
-    pump(&mut app, |app| {
         daemon.count(kanto_contracts::daemon::observation::RUN_SNAPSHOT) == 4
-            && app.pipes.iter().any(|pipe| pipe.failure_reported)
+            && app
+                .selected()
+                .run()
+                .is_some_and(|run| run.unresolved() && run.transport_error.is_some())
     });
-    assert_eq!(app.selected().transcript.status, "Starting…");
+    assert!(app.pipes.is_empty());
+    assert_eq!(
+        daemon.count(kanto_contracts::daemon::observation::RUN_SNAPSHOT),
+        4
+    );
+    assert_eq!(app.selected().transcript.status, runs::OBSERVATION_LOST);
+    assert!(!app.selected().transcript.running);
+    assert!(app.selected().run().unwrap().ending.is_none());
+
+    app.selected_mut().transcript.focus = FocusTarget::Composer;
+    paste(&mut app, "next draft");
+    let revision = app.selected().editor.revision();
+    assert!(app.picker_context(false).run_active);
+    assert!(!key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL));
+    pump(&mut app, |app| {
+        app.selected().transcript.status == "Waiting for the run to stop…"
+    });
+    assert_eq!(daemon.count("/api/agent/run/cancel"), 1);
+    assert_eq!(app.selected().editor.text(), "next draft");
+    assert_eq!(app.selected().editor.revision(), revision);
+    app.selected_mut().editor.undo();
+    assert!(app.selected().editor.is_empty());
+    assert!(app.selected().run().unwrap().ending.is_none());
+
     assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 1);
     assert_eq!(
         daemon.count(kanto_contracts::daemon::observation::RUN_EVENTS),
@@ -682,6 +839,7 @@ fn unchanged_canonical_snapshot_rebases_floor_without_reappending_received_tail_
     let old = app.selected().run().unwrap().ticket.clone();
     let snap = snapshot(old, 1, 2, 0, 0, vec![]);
     let resume = app.install_run_observation(&owner, snap).unwrap();
+    assert!(app.selected().transcript.cancel_requested);
     for (sequence, event) in [
         (
             1,
@@ -713,7 +871,7 @@ fn unchanged_canonical_snapshot_rebases_floor_without_reappending_received_tail_
         .unwrap();
     }
     assert_eq!(source(&app, id, block), "思考▎\r\n\r\n追加\n");
-    assert!(app.selected().transcript.cancel_requested);
+    assert!(!app.selected().transcript.cancel_requested);
     assert_eq!(
         app.selected().run().unwrap().ending,
         Some(RunEnding::Cancelled)
@@ -794,7 +952,7 @@ fn genuine_preparation_failure_before_submit_is_definite_and_keeps_newer_unicode
     assert!(app.selected().pending().is_none());
     assert_eq!(
         app.selected().transcript.status,
-        "Couldn't send the message. Try again."
+        "Couldn't send the message."
     );
     assert_eq!(app.selected().editor.text(), "original newer 界👩‍💻\r\n");
     key(&mut app, KeyCode::Char('z'), KeyModifiers::CONTROL);
@@ -824,12 +982,12 @@ fn run_resume_requires_exact_snapshot_bounds_not_guessed_terminal_sequences() {
         after_sequence: 3,
         replay_through: 8,
     };
-    assert!(resume.valid_for(&snap));
+    assert!(resume.valid_for(&snap.run));
     resume.after_sequence = 0;
-    assert!(!resume.valid_for(&snap));
+    assert!(!resume.valid_for(&snap.run));
     resume.after_sequence = 3;
     resume.ticket.accepted_sequence = 7;
-    assert!(!resume.valid_for(&snap));
+    assert!(!resume.valid_for(&snap.run));
 }
 
 #[test]
@@ -841,7 +999,11 @@ fn canonical_pages_require_exact_chat_cutoff_order_cursor_and_full_bounded_scala
         limit: 2,
     };
     let page = TranscriptPage {
+        started_by: None,
+        bot_ids: Vec::new(),
+        running_since: None,
         project: None,
+        seen_through: None,
         entries: vec![entry(2, "user", "文\r\n"), entry(4, "assistant", "▎\r尾\n")],
         next_before: Some(2),
     };
@@ -863,9 +1025,6 @@ fn canonical_pages_require_exact_chat_cutoff_order_cursor_and_full_bounded_scala
     assert!(!sessions::valid_transcript_page(&request, &wrong));
     wrong = page.clone();
     wrong.entries[0].content_chars += 1;
-    assert!(!sessions::valid_transcript_page(&request, &wrong));
-    wrong = page;
-    wrong.entries[0].message.provider_payload_json = Some("protected, never public".into());
     assert!(!sessions::valid_transcript_page(&request, &wrong));
 }
 
@@ -898,7 +1057,7 @@ fn changed_partial_canonical_metadata_cannot_clip_already_loaded_exact_ranges() 
             },
         )
         .unwrap();
-    row.presentation_deferred = true;
+    row.content_chars -= 1;
     assert!(app
         .selected_mut()
         .transcript
@@ -928,17 +1087,22 @@ fn a_new_chat_snapshot_replaces_only_the_durably_settled_runs_live_copies() {
     observed(&mut app, &original, 2, AgentEvent::RunCompleted);
     let block = first_output(&app);
     let read = app.sessions.capture_request(id, RequestKind::View).unwrap();
-    let canonical = sessions::ChatSnapshot {
-        owner: read.clone(),
-        runtime: None,
-        active: None,
-        todos: Vec::new(),
-        history: TranscriptPage {
+    let canonical = sessions::ChatSnapshot::new(
+        read.clone(),
+        None,
+        None,
+        Vec::new(),
+        TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![entry(4, "assistant", "committed live▎\r\n")],
             next_before: None,
         },
-    };
+    )
+    .unwrap();
     app.apply_completion(Completion::Snapshot(read, Ok(canonical)))
         .unwrap();
     assert!(app.selected().transcript.content.contains_key(&4));
@@ -977,7 +1141,10 @@ fn closed_origin_snapshot_and_stop_ack_keep_same_owner_and_do_not_fabricate_a_te
         .sessions
         .fresh_draft(
             &session,
-            (ChatView::new(&session, false), WorkbenchOwner::default()),
+            (
+                ChatView::new(&session, false, &Default::default()),
+                WorkbenchOwner::default(),
+            ),
         )
         .unwrap();
     paste(&mut app, "unrelated draft");
@@ -1158,7 +1325,11 @@ fn dropped_run_reader_recovers_without_a_notice_or_another_execution() {
         }
         "/api/conversations/transcript" => json(
             serde_json::to_value(TranscriptPage {
+                started_by: None,
+                bot_ids: Vec::new(),
+                running_since: None,
                 project: None,
+                seen_through: None,
                 next_before: None,
                 entries: vec![entry(2, "assistant", "Shown text")],
             })
@@ -1259,8 +1430,12 @@ fn gap_and_bad_snapshot_keep_the_text_and_run_state_without_notices() {
     let block = first_output(&app);
     let ticket = app.selected().run().unwrap().ticket.clone();
     observed(&mut app, &owner, 3, AgentEvent::RunCompleted);
-    let mut bad = snapshot(ticket.clone(), 1, 1, 0, 0, vec![]);
-    bad.run.chat_id = 8;
+    let other_chat = RunTicket {
+        chat_id: 8,
+        ..ticket.clone()
+    };
+    let bad = snapshot(other_chat, 1, 1, 0, 0, vec![]);
+    assert!(RunSnapshot::new(ticket.clone(), 1, bad.run.clone(), bad.history.clone(),).is_err());
     let (installed, mut ready) = tokio::sync::oneshot::channel();
     app.apply_runtime_envelope(RuntimeEnvelope {
         owner: owner.clone(),

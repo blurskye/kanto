@@ -19,9 +19,18 @@ impl ChatProjectChange {
 /// Move one chat before another in the captured sidebar snapshot. None means last.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredChatSummary {
+    /// Bot proven to have created the opening run, not a member of this chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+    /// Visible assistant messages newer than this person’s read position.
+    #[serde(default)]
+    pub unread: u32,
     pub id: i64,
     pub title: String,
     pub updated_at: String,
+    /// Present on paged sidebar reads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<super::browse::ChatOrder>,
     /// No mark means the chat is treated as seen.
     pub seen_through: Option<i64>,
     pub last_message_id: Option<i64>,
@@ -39,9 +48,15 @@ pub struct StoredChatSummary {
     pub resets_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<crate::runs::RunStop>,
+    /// Unix seconds when the chat's current run started; absent when nothing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_since: Option<i64>,
+    /// A run is admitted but none has started yet ("Queued").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MarkChatSeen {
+pub struct MarkChatRead {
     pub through: i64,
 }
 
@@ -90,34 +105,10 @@ pub struct DefaultRuntimeSelection {
     pub thinking_variant: ThinkingVariant,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StoredMessage {
-    #[serde(default)]
-    pub steered: bool,
-    /// Submitted files in selection order; bytes remain behind attachment authorization.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachments::StoredAttachment>,
-    pub id: i64,
-    pub chat_id: i64,
-    pub role: String,
-    pub content: String,
-    #[serde(default)]
-    pub tool_name: Option<String>,
-    #[serde(default)]
-    pub tool_title: Option<String>,
-    #[serde(default)]
-    pub tool_target: Option<String>,
-    #[serde(default)]
-    pub tool_success: Option<bool>,
-    #[serde(default)]
-    pub tool_presentation_json: Option<String>,
-    #[serde(default)]
-    pub provider_payload_json: Option<String>,
-    /// The bot that wrote this reply, set on rows a bot's run produced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bot_id: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredProject {
+    /// ID of the bot that originally registered this project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_by: Option<String>,
     pub id: i64,
     pub title: String,
     #[serde(default)]

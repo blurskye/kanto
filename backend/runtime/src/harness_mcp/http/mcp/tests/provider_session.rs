@@ -21,7 +21,7 @@ async fn set_codemode(f: &original::Fixture, mode: kanto_contracts::configuratio
         crate::configuration::service::load(&f.resources.store.database, f.caller.principal())
             .await
             .unwrap();
-    config.preferences.codemode = mode;
+    config.preferences.model_rules.all.codemode = Some(mode);
     // A fresh install offers the built-in coding agent as a worker; turn it off so
     // the offered list is the backend's own tools.
     config.preferences.subagents_enabled = false;
@@ -33,13 +33,14 @@ async fn set_codemode(f: &original::Fixture, mode: kanto_contracts::configuratio
 #[tokio::test]
 async fn session_offers_the_direct_tools_under_their_own_names() {
     let f = original::fixture().await;
+    set_codemode(&f, kanto_contracts::configuration::Codemode::Off).await;
     let (run, _, lease, tools) = owned_session(&f, "session-direct-list", original::intent()).await;
     let (proof, session) = ready(&f, &tools).await;
     let names = listed(&proof, &session).await;
     assert_eq!(names, tools.offered_names());
     assert!(names.iter().any(|name| name == "file_read"));
-    // Deferred tools stay behind tool_search, and the old search/call pair is gone.
-    assert!(!names.iter().any(|name| name == "list_projects"));
+    // Without exec, every eligible tool must be offered to the SDK up front.
+    assert!(names.iter().any(|name| name == "list_projects"));
     assert!(!names.iter().any(|name| name.starts_with("kanto_")));
     assert!(
         !names.iter().any(|name| name == "exec"),
@@ -71,9 +72,12 @@ async fn session_in_only_mode_offers_exactly_exec() {
             ),
             Some(&session),
         )
-        .await;
-    assert!(
-        by_name.is_err(),
+        .await
+        .unwrap()
+        .payload
+        .unwrap();
+    assert_eq!(
+        by_name["error"]["code"], -32602,
         "Only mode does not list file_read for a direct call"
     );
     // Tools the scripts reach remain the run's full captured catalog.
@@ -113,6 +117,7 @@ async fn session_in_on_mode_offers_the_direct_list_and_exec() {
 #[tokio::test]
 async fn restricted_agents_offer_only_their_granted_tools() {
     let f = original::fixture().await;
+    set_codemode(&f, kanto_contracts::configuration::Codemode::Only).await;
     let mut config =
         crate::configuration::service::load(&f.resources.store.database, f.caller.principal())
             .await
@@ -140,18 +145,21 @@ async fn restricted_agents_offer_only_their_granted_tools() {
         ["file_read"]
     );
     let (proof, session) = ready(&f, &tools).await;
-    assert!(
-        proof
-            .receive(
-                &rpc(
-                    3,
-                    "tools/call",
-                    json!({"name":"command_run","arguments":{"command":"true"}})
-                ),
-                Some(&session),
-            )
-            .await
-            .is_err(),
+    let denied = proof
+        .receive(
+            &rpc(
+                3,
+                "tools/call",
+                json!({"name":"command_run","arguments":{"command":"true"}}),
+            ),
+            Some(&session),
+        )
+        .await
+        .unwrap()
+        .payload
+        .unwrap();
+    assert_eq!(
+        denied["error"]["code"], -32602,
         "a tool the agent was not granted is refused"
     );
     tools.finish().await.unwrap();

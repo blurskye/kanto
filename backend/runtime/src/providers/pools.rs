@@ -18,20 +18,23 @@ pub use admission::preflight;
 pub(crate) use admission::{accept_selection, admission_route, admit_selection, recheck_admission};
 pub(crate) use capabilities::{direct_reservation_ceilings, ReservationCeilings};
 pub(crate) use capacity::{
-    publish_capacity, record_rejection_cooldown, record_rejection_cooldown_in, target_capacity_key,
+    capacity_reasons, record_rejection_cooldown, record_rejection_cooldown_in, target_capacity_key,
+    CapacityCheck,
 };
 pub use configuration::{activity, duplicate, list, load, retire, save};
 pub(crate) use quota::{refresh_pool_usage, refresh_resumed_usage, synchronize_usage_quota};
 pub(crate) use reservations::{
     begin_dispatch, begin_owned_dispatch, begin_owned_dispatch_in, check_owned_dispatch,
     check_owned_dispatch_in, end_abandoned_operations, require_current_session,
-    reserve_native_operation_in, reserve_operation, reserve_operation_in, reserve_owned,
-    reserve_owned_in, settle_operation, settle_operation_in, MediaOwner, Owner,
+    reserve_native_operation_in, reserve_operation, reserve_owned, reserve_owned_in,
+    settle_operation, settle_operation_in, MediaOwner, Owner,
 };
 #[cfg(test)]
 mod settings_consumers_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::seed_capacity;
 
 #[derive(Debug)]
 pub enum Failure {
@@ -146,11 +149,6 @@ impl AcceptedSelection {
             None => error,
         }
     }
-    pub(crate) fn queue_wait(&self, direct_default: std::time::Duration) -> std::time::Duration {
-        self.pool.as_ref().map_or(direct_default, |pool| {
-            std::time::Duration::from_secs(u64::from(pool.configuration.queue_deadline_seconds))
-        })
-    }
     pub(crate) fn require_session_limits(&self) -> anyhow::Result<()> {
         if let Some(pool) = &self.pool {
             anyhow::ensure!(pool.configuration.limits.physical_attempts.is_none()
@@ -163,6 +161,14 @@ impl AcceptedSelection {
         Ok(())
     }
     pub(crate) fn exact_targets(&self) -> Vec<ExactRoute> {
+        self.targets(false)
+    }
+
+    pub(crate) fn enabled_targets(&self) -> Vec<ExactRoute> {
+        self.targets(true)
+    }
+
+    fn targets(&self, enabled_only: bool) -> Vec<ExactRoute> {
         match &self.selection {
             ModelSelection::Direct {
                 provider_id,
@@ -180,6 +186,7 @@ impl AcceptedSelection {
                 .as_ref()
                 .into_iter()
                 .flat_map(|a| a.targets.iter())
+                .filter(|target| !enabled_only || self.target_enabled(target))
                 .map(|t| ExactRoute {
                     provider_id: t.provider_id.clone(),
                     account_id: t.account_id.clone(),
@@ -188,6 +195,24 @@ impl AcceptedSelection {
                 })
                 .collect(),
         }
+    }
+
+    fn target_member(&self, target: &TargetDraft) -> Option<&PoolMember> {
+        self.pool
+            .as_ref()?
+            .configuration
+            .members
+            .iter()
+            .find(|member| {
+                member.account_id == target.account_id && member.provider_id == target.provider_id
+            })
+    }
+
+    fn target_enabled(&self, target: &TargetDraft) -> bool {
+        target.enabled
+            && self
+                .target_member(target)
+                .is_none_or(|member| member.enabled)
     }
 }
 
@@ -268,11 +293,16 @@ pub(crate) struct CapacityFacts {
     pub revision: i64,
     pub max_concurrent: u16,
     pub quota_blocked: Option<bool>,
+    pub quota_observed_at: Option<f64>,
     pub comparison_group: Option<String>,
     pub remaining_ppm: Option<u32>,
     pub next_reset_at: Option<i64>,
+    pub recovery_at: Option<i64>,
+    pub quota_account: Option<String>,
+    pub quota_revision: Option<i64>,
     pub cooldown_until: Option<i64>,
-    pub observed_at: i64,
+    /// Unix seconds, retaining the fractional allowance read time.
+    pub observed_at: f64,
     pub valid_until: i64,
 }
 #[derive(Clone)]
@@ -328,6 +358,8 @@ impl std::error::Error for ConfirmedRejection {}
 /// These values are backend adapter evidence, never accepted from an API route.
 pub(crate) enum AttemptOutcome {
     NotSent,
+    /// The original sender explicitly refused before attempting the send.
+    ConfirmedNotSent,
     ConfirmedRejected {
         safe_to_retry: bool,
         failure_domain: FailureDomain,

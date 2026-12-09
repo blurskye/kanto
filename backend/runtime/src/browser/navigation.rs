@@ -2,25 +2,23 @@
 //! private network sites. Scheme validation does not pretend to be a network sandbox.
 use url::Url;
 
-pub fn allowed(address: &str) -> bool {
-    if address == "about:blank" {
-        return true;
-    }
-    let Ok(url) = Url::parse(address) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
-    }
-    url.host().is_some()
+pub(super) fn parse(address: &str) -> Option<Url> {
+    let url = Url::parse(address).ok()?;
+    (address == "about:blank" || (matches!(url.scheme(), "http" | "https") && url.has_host()))
+        .then_some(url)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::allowed;
+    use super::parse;
 
     #[test]
     fn web_addresses_include_local_development_and_private_sites() {
+        let allowed = |address: &str| parse(address).is_some();
+        assert_eq!(
+            parse("https:example.com").unwrap().as_str(),
+            "https://example.com/"
+        );
         assert!(allowed("https://example.com/path?q=1"));
         assert!(allowed("http://8.8.8.8/"));
         assert!(allowed("about:blank"));

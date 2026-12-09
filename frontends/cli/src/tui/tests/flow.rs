@@ -10,7 +10,6 @@ fn status_and_retained_workspace_display_names_not_internal_ids() {
     let session = app.state.connection.clone();
     let tab = app.selected_id();
     app.machine_label = "Studio".into();
-    app.state.extension_count = 2;
     app.selected_mut()
         .workbench
         .mount(&session, 7, "fixture-project", tab)
@@ -36,7 +35,7 @@ fn status_and_retained_workspace_display_names_not_internal_ids() {
     let shown = screen(&mut app, 120, 40);
     assert!(shown.contains("Garden"));
     assert!(!shown.contains("fixture-project"));
-    assert_eq!(app.selected().transcript.status, "Studio · 2 extensions");
+    assert_eq!(app.selected().transcript.status, "Studio");
     assert_eq!(
         app.selected().effective_project().as_deref(),
         Some("different-opaque-id")
@@ -58,22 +57,21 @@ fn disconnected_inspect_only_reports_in_the_worker_pane() {
         .mount_subagents(&session, 7)
         .unwrap();
     app.dispatch_subagent(SubagentIntent::Refresh).unwrap();
-    assert!(app
-        .selected()
-        .workbench
-        .subagents
-        .as_ref()
-        .unwrap()
-        .error
-        .is_none());
+    assert_eq!(
+        app.selected()
+            .workbench
+            .subagents
+            .as_ref()
+            .unwrap()
+            .error
+            .as_deref(),
+        Some("Couldn't load workers. Press r to retry.")
+    );
     app.dispatch_subagent(SubagentIntent::Inspect("worker".into()))
         .unwrap();
     let chat = app.selected();
     let pane = chat.workbench.subagents.as_ref().unwrap();
-    assert_eq!(
-        pane.error.as_deref(),
-        Some("Couldn't open the worker. Try again.")
-    );
+    assert_eq!(pane.error.as_deref(), Some("Couldn't open the worker."));
     assert!(pane.nodes.is_empty());
     assert!(chat.transcript.status.is_empty());
     assert_eq!(chat.editor.text(), "kept draft");
@@ -95,17 +93,13 @@ pub(super) fn check_send_failure(dir: Option<&std::path::Path>) {
     assert!(!app.send_message().unwrap());
     assert_eq!(
         app.selected().transcript.status,
-        "Couldn't send the message. Try again."
+        "Couldn't send the message."
     );
     assert!(app.selected().pending().is_none());
     assert_eq!(app.selected().editor.text(), "kept draft");
     for width in [80, 120] {
         let text = screen_rows(&mut app, width, 24).join("\n");
-        assert_eq!(
-            text.matches("Couldn't send the message. Try again.")
-                .count(),
-            1
-        );
+        assert_eq!(text.matches("Couldn't send the message.").count(), 1);
         println!("SEND REJECTED {width}\n{text}\nEND FRAME");
     }
     if let Some(dir) = dir {
@@ -244,6 +238,31 @@ fn accepted_send_that_has_not_started_keeps_newer_draft_and_blocks_repeat() {
 }
 
 #[test]
+fn blank_enter_during_a_run_keeps_attachments_without_sending() {
+    let daemon = Loopback::new(|_, _| json(serde_json::Value::Null));
+    let runtime = runtime();
+    let mut app = daemon.app(&runtime);
+    let owner = app
+        .sessions
+        .begin_submission(app.selected_id(), "Review greeting".into())
+        .unwrap();
+    started(&mut app, &owner, 7);
+    assert!(app.selected().transcript.running);
+    let status = app.selected().transcript.status.clone();
+
+    for draft in ["", " \n\t"] {
+        app.selected_mut().editor.set(draft);
+        app.selected_mut().context.attachments = vec!["kept-attachment".into()];
+        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.selected().pending().is_none());
+        assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 0);
+        assert_eq!(app.selected().context.attachments, ["kept-attachment"]);
+        assert_eq!(app.selected().editor.text(), draft);
+        assert_eq!(app.selected().transcript.status, status);
+    }
+}
+
+#[test]
 fn saved_history_send_wait_is_quiet_and_does_not_send_after_loading() {
     let daemon = Loopback::new(|route, _| match route {
         "/api/conversations/todos" => json(serde_json::json!([])),
@@ -262,6 +281,68 @@ fn saved_history_send_wait_is_quiet_and_does_not_send_after_loading() {
     pump(&mut app, |app| app.selected().snapshot_loaded());
     assert_eq!(app.selected().editor.text(), "kept draft");
     assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 0);
+}
+
+#[test]
+fn changed_saved_access_leaves_the_draft_unsent_in_either_direction() {
+    use kanto_contracts::runs::{access::AccessScope, submissions::SubmitComposerRun};
+
+    for (shown, current) in [
+        (AccessScope::FullAccess, AccessScope::ReadOnly),
+        (AccessScope::ReadOnly, AccessScope::FullAccess),
+    ] {
+        let mut first_runtime_read = true;
+        let daemon = Loopback::new(move |route, body| match route {
+            "/api/conversations/todos" => json(serde_json::json!([])),
+            "/api/agent/run/active" => json(serde_json::Value::Null),
+            "/api/conversations/transcript" => canonical_user(body, "kept draft"),
+            "/api/app/chat/runtime/load" => {
+                let access = if std::mem::take(&mut first_runtime_read) {
+                    shown
+                } else {
+                    current
+                };
+                json(serde_json::json!({
+                    "chat_id": 7,
+                    "access_scope": access,
+                    "agent_id": "saved-agent",
+                    "provider_id": "saved-provider",
+                    "model_id": "saved-model",
+                    "thinking_variant": ThinkingVariant::Default,
+                }))
+            }
+            "/api/v3/agent/composer/submit" => {
+                let submitted: SubmitComposerRun =
+                    serde_json::from_value(body["submitted"].clone()).unwrap();
+                assert_eq!(submitted.intent.access_scope, current);
+                original_admission(body, "fresh-access-run", 7)
+            }
+            _ => (404, b"null".to_vec(), false),
+        });
+        let runtime = runtime();
+        let mut app = daemon.app(&runtime);
+        app.open_chat(7).unwrap();
+        pump(&mut app, |app| app.selected().snapshot_loaded());
+        assert_eq!(app.selected().next_run_access(), shown);
+        paste(&mut app, "kept draft");
+
+        assert!(app.send_message().unwrap());
+        pump(&mut app, |app| app.selected().pending().is_none());
+        assert_eq!(app.selected().next_run_access(), current);
+        assert_eq!(app.selected().editor.text(), "kept draft");
+        assert!(!app.selected().transcript.running);
+        assert!(app
+            .selected()
+            .transcript
+            .status
+            .contains("Saved access changed"));
+        assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 0);
+
+        assert!(app.send_message().unwrap());
+        pump(&mut app, |app| app.selected().pending().is_none());
+        assert_eq!(daemon.count("/api/v3/agent/composer/submit"), 1);
+        assert!(app.selected().editor.is_empty());
+    }
 }
 
 struct Flow {
@@ -370,7 +451,7 @@ fn dump_scenes_failed_turn_retry_preserves_draft_and_adopts_the_receipt() {
     assert!(screen(app, 80, 24).contains("Couldn't finish.  Alt+T Try again"));
     capture(app, "chat-failed-turn-retry");
     key(app, KeyCode::Char('t'), KeyModifiers::ALT);
-    assert!(screen(app, 80, 24).contains("Couldn't retry. Try again."));
+    assert!(screen(app, 80, 24).contains("Couldn't retry."));
     capture(app, "chat-failed-turn-retry-error");
 
     let request = RetryRequest {
@@ -383,7 +464,7 @@ fn dump_scenes_failed_turn_retry_preserves_draft_and_adopts_the_receipt() {
     app.begin_retry_presentation(request.clone());
     let pending = screen(app, 80, 24);
     assert!(pending.contains("Retrying…"));
-    assert!(!pending.contains("Couldn't retry. Try again."));
+    assert!(!pending.contains("Couldn't retry."));
     capture(app, "chat-failed-turn-retrying");
     key(app, KeyCode::Char('t'), KeyModifiers::ALT);
     assert!(app.selected().transcript.transcript.retry_pending());
@@ -405,10 +486,11 @@ fn dump_scenes_failed_turn_retry_preserves_draft_and_adopts_the_receipt() {
     sender
         .send(Completion::Retry(
             owner,
-            (
-                request.clone(),
-                Ok(RetryOutcome::Accepted(RetryReceipt { request, run })),
-            ),
+            crate::tui::retry::Reply {
+                request: request.clone(),
+                was_unconfirmed: false,
+                result: Ok(RetryOutcome::Accepted(RetryReceipt { request, run })),
+            },
         ))
         .unwrap();
     app.apply_completion(receiver.recv().unwrap()).unwrap();
@@ -546,11 +628,12 @@ fn usage_limit_keys_write_real_continuations_without_sending_the_draft() {
     let daemon = Loopback::new(move |path, body| {
         let limit = |scheduled, resumed: bool| UsageLimitResume {
             stop: server_stop.clone(),
+            can_resume: !resumed,
             resume_at_reset: scheduled,
             resumed: resumed.then(|| ResumedRun {
-                at: 1,
-                account_label: "Team".into(),
-                trigger: kanto_contracts::runs::ResumeTrigger::OtherAccount,
+                at: Some(1),
+                account_label: Some("Team".into()),
+                trigger: Some(kanto_contracts::runs::ResumeTrigger::OtherAccount),
             }),
         };
         match path {
@@ -587,6 +670,7 @@ fn usage_limit_keys_write_real_continuations_without_sending_the_draft() {
                     depth: 0,
                     attempt: 1,
                     last_sequence: 1,
+                    settled_through: None,
                     elapsed_ms: None,
                     latest_continuation_run_id: resumed.then(|| "successor".into()),
                     usage_limit: Some(limit(scheduled, resumed)),
@@ -627,9 +711,7 @@ fn usage_limit_keys_write_real_continuations_without_sending_the_draft() {
     key(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
     pump(&mut app, |app| state(app).0);
     assert_eq!(
-        screen(&mut app, 120, 40)
-            .matches("Couldn't save. Try again.")
-            .count(),
+        screen(&mut app, 120, 40).matches("Couldn't save.").count(),
         1
     );
     key(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
@@ -645,6 +727,7 @@ fn usage_limit_keys_write_real_continuations_without_sending_the_draft() {
     );
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     pump(&mut app, |app| state(app).3);
+    assert_eq!(app.selected().run().unwrap().ticket.run_id, "successor");
     assert!(screen(&mut app, 120, 40).contains("Resumed on"));
     assert_eq!(app.selected().editor.text(), "kept draft");
     assert_eq!(daemon.count("/api/runs/fixture-run-1/resume-at-reset"), 2);
@@ -1029,7 +1112,7 @@ fn binding_reads_recover_quietly_without_replacing_the_workspace_or_draft() {
     let daemon = Loopback::new(move |route, _| {
         if matches!(
             route,
-            "/api/events" | "/api/app/chats" | "/api/attention/list" | "/api/runs/list"
+            "/api/events" | "/api/conversations/page" | "/api/attention/list" | "/api/runs/list"
         ) {
             return (404, b"null".to_vec(), false);
         }
@@ -1050,7 +1133,10 @@ fn binding_reads_recover_quietly_without_replacing_the_workspace_or_draft() {
     let session = app.state.connection.clone();
     app.sessions
         .open_chat(&session, 7, || {
-            (ChatView::new(&session, false), WorkbenchOwner::default())
+            (
+                ChatView::new(&session, false, &Default::default()),
+                WorkbenchOwner::default(),
+            )
         })
         .unwrap();
     let tab = app.selected_id();
@@ -1129,7 +1215,7 @@ pub(super) fn check_failed_project_choice(dir: Option<&std::path::Path>) {
     });
     key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    let message = "Couldn't switch the project. Try again.";
+    let message = "Couldn't switch the project.";
     pump(&mut app, |app| {
         app.selected().transcript.palette.status() == message
     });

@@ -2,7 +2,7 @@
 pub mod iana;
 
 use kanto_contracts::schedules::*;
-use time::{Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+use time::{Date, PrimitiveDateTime, Time, UtcOffset};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalResolution {
@@ -20,19 +20,35 @@ pub trait Calendar: Send + Sync {
 pub struct FixedCalendar;
 impl Calendar for FixedCalendar {
     fn date_at(&self, timezone: &str, at: i64) -> anyhow::Result<Date> {
-        Ok(OffsetDateTime::from_unix_timestamp(at)?
-            .to_offset(offset(timezone)?)
-            .date())
+        Ok(fixed_date_at(offset(timezone)?, at)?)
     }
     fn resolve(&self, timezone: &str, local: PrimitiveDateTime) -> anyhow::Result<LocalResolution> {
-        Ok(LocalResolution::Unique(
-            local.assume_offset(offset(timezone)?).unix_timestamp(),
-        ))
+        Ok(resolve_fixed(offset(timezone)?, local)?)
     }
     fn supports(&self, timezone: &str) -> bool {
         offset(timezone).is_ok()
     }
 }
+fn fixed_date_at(offset: UtcOffset, at: i64) -> Result<Date, iana::CalendarError> {
+    Ok(iana::checked_timestamp(at)?
+        .checked_to_offset(offset)
+        .ok_or(iana::CalendarError::OutOfRange)?
+        .date())
+}
+
+fn resolve_fixed(
+    offset: UtcOffset,
+    local: PrimitiveDateTime,
+) -> Result<LocalResolution, iana::CalendarError> {
+    let at = local
+        .assume_utc()
+        .unix_timestamp()
+        .checked_sub(i64::from(offset.whole_seconds()))
+        .ok_or(iana::CalendarError::OutOfRange)?;
+    iana::checked_timestamp(at)?;
+    Ok(LocalResolution::Unique(at))
+}
+
 fn offset(zone: &str) -> anyhow::Result<UtcOffset> {
     if zone == "UTC" {
         return Ok(UtcOffset::UTC);
@@ -50,23 +66,57 @@ fn offset(zone: &str) -> anyhow::Result<UtcOffset> {
     let sign = if bytes[3] == b'-' { -1 } else { 1 };
     Ok(UtcOffset::from_hms(hours * sign, minutes * sign, 0)?)
 }
-fn daily_at(
+/// A second week allows a selected day to be skipped by a civil-time gap.
+const WALL_TIME_SEARCH_DAYS: usize = 15;
+
+fn selected_day(days: &[ScheduleWeekday], date: Date) -> bool {
+    use ScheduleWeekday::*;
+    let weekday = match date.weekday() {
+        time::Weekday::Monday => Monday,
+        time::Weekday::Tuesday => Tuesday,
+        time::Weekday::Wednesday => Wednesday,
+        time::Weekday::Thursday => Thursday,
+        time::Weekday::Friday => Friday,
+        time::Weekday::Saturday => Saturday,
+        time::Weekday::Sunday => Sunday,
+    };
+    days.is_empty() || days.contains(&weekday)
+}
+
+fn wall_time_at(
     calendar: &dyn Calendar,
     timing: &ScheduleTiming,
     date: Date,
 ) -> anyhow::Result<Option<i64>> {
-    let ScheduleTiming::Daily {
-        timezone,
-        hour,
-        minute,
-        ambiguous,
-        gap,
-    } = timing
-    else {
-        anyhow::bail!("Not a daily schedule.");
+    let (timezone, hour, minute, ambiguous, gap) = match timing {
+        ScheduleTiming::Weekly { days, .. } if !selected_day(days, date) => return Ok(None),
+        ScheduleTiming::Daily {
+            timezone,
+            hour,
+            minute,
+            ambiguous,
+            gap,
+        }
+        | ScheduleTiming::Weekly {
+            timezone,
+            hour,
+            minute,
+            ambiguous,
+            gap,
+            ..
+        } => (timezone, hour, minute, ambiguous, gap),
+        _ => anyhow::bail!("Not a wall-clock schedule."),
     };
     let local = PrimitiveDateTime::new(date, Time::from_hms(*hour, *minute, 0)?);
-    Ok(match calendar.resolve(timezone, local)? {
+    select_local_time(calendar.resolve(timezone, local)?, *ambiguous, *gap)
+}
+
+fn select_local_time(
+    resolved: LocalResolution,
+    ambiguous: AmbiguousTime,
+    gap: GapTime,
+) -> anyhow::Result<Option<i64>> {
+    Ok(match resolved {
         LocalResolution::Unique(at) => Some(at),
         LocalResolution::Ambiguous { earlier, later } => {
             anyhow::ensure!(earlier < later, "Invalid ambiguous timezone observation.");
@@ -89,13 +139,16 @@ pub fn next(
     if let ScheduleTiming::Once { at, .. } = timing {
         return Ok((*at > after).then_some(*at));
     }
-    let ScheduleTiming::Daily { timezone, .. } = timing else {
-        return Ok(None);
+    let timezone = match timing {
+        ScheduleTiming::Daily { timezone, .. } | ScheduleTiming::Weekly { timezone, .. } => {
+            timezone
+        }
+        _ => return Ok(None),
     };
     let mut date = calendar.date_at(timezone, after)?;
     // Bounded search accommodates skipped civil days without a years-long loop.
-    for _ in 0..8 {
-        if let Some(at) = daily_at(calendar, timing, date)? {
+    for _ in 0..WALL_TIME_SEARCH_DAYS {
+        if let Some(at) = wall_time_at(calendar, timing, date)? {
             if at > after {
                 return Ok(Some(at));
             }
@@ -104,7 +157,7 @@ pub fn next(
             .next_day()
             .ok_or_else(|| anyhow::anyhow!("Schedule exceeds calendar range."))?;
     }
-    anyhow::bail!("No valid daily occurrence in the bounded timezone horizon.")
+    anyhow::bail!("No valid wall-clock occurrence in the bounded timezone horizon.")
 }
 pub fn resolve_time(
     calendar: &dyn Calendar,
@@ -132,17 +185,11 @@ pub fn resolve_time(
         u8::try_from(number(14, 16)?)?,
         0,
     )?;
-    Ok(match calendar.resolve(&request.timezone, local)? {
-        LocalResolution::Unique(at) => Some(at),
-        LocalResolution::Ambiguous { earlier, later } => Some(match request.ambiguous {
-            AmbiguousTime::Earlier => earlier,
-            AmbiguousTime::Later => later,
-        }),
-        LocalResolution::Gap { next_valid } => match request.gap {
-            GapTime::Skip => None,
-            GapTime::NextValid => Some(next_valid),
-        },
-    })
+    select_local_time(
+        calendar.resolve(&request.timezone, local)?,
+        request.ambiguous,
+        request.gap,
+    )
 }
 pub fn first(
     calendar: &dyn Calendar,
@@ -151,8 +198,6 @@ pub fn first(
 ) -> anyhow::Result<Option<i64>> {
     match timing {
         ScheduleTiming::Once { at, .. } => Ok(Some(*at)),
-        // A project-work trigger has no clock time, so it never claims a cursor.
-        ScheduleTiming::AfterProjectWork { .. } => Ok(None),
         _ => next(calendar, timing, now),
     }
 }
@@ -170,46 +215,52 @@ pub fn due(
     policy: MissedPolicy,
     cursor: i64,
     now: i64,
+    online_since: i64,
 ) -> anyhow::Result<DuePlan> {
     anyhow::ensure!(cursor <= now, "Occurrence is not due.");
-    let (latest, omitted) = if let ScheduleTiming::Daily { timezone, .. } = timing {
-        let mut date = calendar.date_at(timezone, now)?;
-        let mut latest = None;
-        for _ in 0..8 {
-            if let Some(at) = daily_at(calendar, timing, date)? {
-                if at <= now && at >= cursor {
-                    latest = Some(at);
-                    break;
+    let (latest, omitted) = match timing {
+        ScheduleTiming::Daily { timezone, .. } | ScheduleTiming::Weekly { timezone, .. } => {
+            let mut date = calendar.date_at(timezone, now)?;
+            let old = calendar.date_at(timezone, cursor)?;
+            let mut found = None;
+            for _ in 0..WALL_TIME_SEARCH_DAYS {
+                if let Some(at) = wall_time_at(calendar, timing, date)? {
+                    if at <= now && at >= cursor {
+                        found = Some(at);
+                        break;
+                    }
                 }
+                date = date
+                    .previous_day()
+                    .ok_or_else(|| anyhow::anyhow!("Schedule exceeds calendar range."))?;
             }
-            date = date
-                .previous_day()
-                .ok_or_else(|| anyhow::anyhow!("Schedule exceeds calendar range."))?;
+            let latest = found
+                .ok_or_else(|| anyhow::anyhow!("Due cursor does not resolve in this timezone."))?;
+            let days = u32::try_from((date - old).whole_days().max(0))?;
+            let omitted = match timing {
+                ScheduleTiming::Weekly { days: selected, .. } => {
+                    let tail = (0..days % 7)
+                        .filter(|offset| {
+                            selected_day(selected, old + time::Duration::days(i64::from(*offset)))
+                        })
+                        .count() as u32;
+                    (days / 7) * selected.len() as u32 + tail
+                }
+                _ => days,
+            };
+            (latest, omitted)
         }
-        let latest = latest
-            .ok_or_else(|| anyhow::anyhow!("Due cursor does not resolve in this timezone."))?;
-        let old = calendar.date_at(timezone, cursor)?;
-        let days = (date - old).whole_days().max(0);
-        (latest, u32::try_from(days)?)
-    } else {
-        (cursor, 0)
+        _ => (cursor, 0),
     };
-    let tolerance = match policy {
-        MissedPolicy::Skip { grace_seconds } => grace_seconds,
-        MissedPolicy::Latest { within_seconds } => within_seconds,
-    };
-    let at = match policy {
-        MissedPolicy::Skip { .. } => cursor,
-        MissedPolicy::Latest { .. } => latest,
-    };
-    let admit = now
-        .checked_sub(at)
-        .is_some_and(|late| late <= i64::from(tolerance));
     Ok(DuePlan {
-        at,
+        at: if policy == MissedPolicy::CatchUp || latest >= online_since {
+            latest
+        } else {
+            cursor
+        },
         next: next(calendar, timing, now)?,
         omitted,
-        admit,
+        admit: policy == MissedPolicy::CatchUp || latest >= online_since,
     })
 }
 
@@ -285,8 +336,9 @@ mod tests {
         let skip = due(
             &FixedCalendar,
             &timing,
-            MissedPolicy::Skip { grace_seconds: 60 },
+            MissedPolicy::Skip,
             cursor,
+            now,
             now,
         )
         .unwrap();
@@ -296,15 +348,56 @@ mod tests {
         let latest = due(
             &FixedCalendar,
             &timing,
-            MissedPolicy::Latest {
-                within_seconds: 120,
-            },
+            MissedPolicy::CatchUp,
             cursor,
+            now,
             now,
         )
         .unwrap();
         assert!(latest.admit);
         assert_eq!(latest.at, now - 60);
+    }
+    #[test]
+    fn weekly_crosses_week_and_counts_only_selected_days() {
+        let monday = at(2026, time::Month::January, 5, 9, 0);
+        let timing = ScheduleTiming::Weekly {
+            days: vec![ScheduleWeekday::Monday, ScheduleWeekday::Thursday],
+            timezone: "UTC".into(),
+            hour: 9,
+            minute: 0,
+            ambiguous: AmbiguousTime::Earlier,
+            gap: GapTime::Skip,
+        };
+        let day = 86_400;
+        assert_eq!(
+            next(&FixedCalendar, &timing, monday).unwrap(),
+            Some(monday + 3 * day)
+        );
+        let now = monday + 10 * day + 1;
+        let plan = due(
+            &FixedCalendar,
+            &timing,
+            MissedPolicy::CatchUp,
+            monday,
+            now,
+            now,
+        )
+        .unwrap();
+        assert_eq!(plan.at, now - 1);
+        assert_eq!(plan.omitted, 3);
+        assert_eq!(plan.next, Some(monday + 14 * day));
+        assert!(
+            due(
+                &FixedCalendar,
+                &timing,
+                MissedPolicy::Skip,
+                monday,
+                now,
+                now - day
+            )
+            .unwrap()
+            .admit
+        );
     }
     // Synthetic resolver tests policies only; this is NOT IANA-database acceptance.
     struct Dst;
@@ -313,7 +406,7 @@ mod tests {
             true
         }
         fn date_at(&self, _: &str, at: i64) -> anyhow::Result<Date> {
-            Ok(OffsetDateTime::from_unix_timestamp(at)?.date())
+            Ok(time::OffsetDateTime::from_unix_timestamp(at)?.date())
         }
         fn resolve(&self, _: &str, local: PrimitiveDateTime) -> anyhow::Result<LocalResolution> {
             let at = local.assume_utc().unix_timestamp();
@@ -340,22 +433,22 @@ mod tests {
     fn dst_gap_and_fold_are_explicit_never_duplicate_a_wall_time() {
         let march = Date::from_calendar_date(2026, time::Month::March, 8).unwrap();
         let mut timing = daily("test", 2, 30);
-        assert_eq!(daily_at(&Dst, &timing, march).unwrap(), None);
+        assert_eq!(wall_time_at(&Dst, &timing, march).unwrap(), None);
         if let ScheduleTiming::Daily { gap, .. } = &mut timing {
             *gap = GapTime::NextValid;
         }
         assert_eq!(
-            daily_at(&Dst, &timing, march).unwrap(),
+            wall_time_at(&Dst, &timing, march).unwrap(),
             Some(at(2026, time::Month::March, 8, 3, 0))
         );
         let november = Date::from_calendar_date(2026, time::Month::November, 1).unwrap();
         let mut timing = daily("test", 1, 30);
-        let earlier = daily_at(&Dst, &timing, november).unwrap().unwrap();
+        let earlier = wall_time_at(&Dst, &timing, november).unwrap().unwrap();
         if let ScheduleTiming::Daily { ambiguous, .. } = &mut timing {
             *ambiguous = AmbiguousTime::Later;
         }
         assert_eq!(
-            daily_at(&Dst, &timing, november).unwrap(),
+            wall_time_at(&Dst, &timing, november).unwrap(),
             Some(earlier + 3600)
         );
     }

@@ -7,17 +7,32 @@
 use dioxus::fullstack::FullstackContext;
 use dioxus::server::axum::{
     self,
-    body::Body,
-    http::{header::SET_COOKIE, HeaderValue, Method, Request},
+    body::{Body, BodyDataStream, Bytes},
+    http::{header, HeaderValue, Method, Request},
     Router,
 };
-use kanto_api::auth::http::{HttpState, SESSION_COOKIE};
+use futures_util::StreamExt;
+use kanto_api::auth::http::{browser_session_binding, HttpState};
 use kanto_client::connection::ClientError;
 use kanto_client::in_process::{InProcessBody, InProcessConnection};
-use kanto_client::service::{check_response, refusal_from_bytes, MAX_RESPONSE};
+use kanto_client::service::{check_response_body, Body as ClientBody, Deadline};
 use kanto_runtime::identity::Principal;
 use serde_json::Value;
+use std::future::Future;
+use tokio::time::{timeout_at, Instant};
 use tower::ServiceExt;
+
+struct ResponseBody(BodyDataStream);
+
+impl ClientBody<Bytes> for ResponseBody {
+    async fn chunk(&mut self) -> Result<Option<Bytes>, ClientError> {
+        self.0
+            .next()
+            .await
+            .map(|chunk| chunk.map_err(|_| ClientError::Offline))
+            .transpose()
+    }
+}
 
 /// Authenticated router captured for request-scoped in-process dispatch.
 #[derive(Clone)]
@@ -43,20 +58,23 @@ pub fn in_process_connection() -> Result<InProcessConnection, ClientError> {
         .extension::<HttpState>()
         .ok_or(ClientError::Offline)?;
     let principal = context.extension::<Principal>();
-    let (host, cookie) = {
+    let (host, cookies, session) = {
         let parts = context.parts_mut();
-        // HTTP allows one Cookie field per cookie; forward them all as one header
-        // so the gate sees the same session the browser sent.
-        let cookies: Vec<&str> = parts
-            .headers
-            .get_all("cookie")
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .collect();
-        let cookie = (!cookies.is_empty())
-            .then(|| HeaderValue::from_str(&cookies.join("; ")).ok())
-            .flatten();
-        (parts.headers.get("host").cloned(), cookie)
+        let session = browser_session_binding(&parts.headers)
+            .map_err(|_| ClientError::Unauthorized)?
+            .map(|binding| HeaderValue::from_str(&binding))
+            .transpose()
+            .map_err(|_| ClientError::InvalidRequest)?;
+        (
+            parts.headers.get(header::HOST).cloned(),
+            parts
+                .headers
+                .get_all(header::COOKIE)
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            session,
+        )
     };
     // A navigation GET may omit Host in synthetic fixtures; derive it from the
     // deployment origin so the gate still verifies a real same-origin request.
@@ -72,13 +90,12 @@ pub fn in_process_connection() -> Result<InProcessConnection, ClientError> {
         .ok_or(ClientError::Offline)?;
     let origin = HeaderValue::from_str(state.origin()).map_err(|_| ClientError::Offline)?;
     let runtime_id = HeaderValue::from_str(&state.runtime_id).map_err(|_| ClientError::Offline)?;
-    let session = cookie
-        .as_ref()
-        .and_then(session_binding)
-        .and_then(|binding| HeaderValue::from_str(&binding).ok());
     let dispatch_context = context.clone();
     Ok(InProcessConnection::from_http_dispatch(
-        move |method: &str, path: &str, body: Value, streaming: bool| {
+        principal
+            .as_ref()
+            .map(|principal| principal.user_id().to_owned()),
+        move |method: &str, path: &str, body: Value, deadline: Deadline| {
             let method =
                 Method::from_bytes(method.as_bytes()).map_err(|_| ClientError::InvalidRequest);
             let router = router.clone();
@@ -86,11 +103,15 @@ pub fn in_process_connection() -> Result<InProcessConnection, ClientError> {
             let host = host.clone();
             let origin = origin.clone();
             let runtime_id = runtime_id.clone();
-            let cookie = cookie.clone();
+            let cookies = cookies.clone();
             let session = session.clone();
             let context = dispatch_context.clone();
             let path = path.to_owned();
             Box::pin(async move {
+                let expires = match deadline {
+                    Deadline::Unary(limit) => Some(Instant::now() + limit),
+                    Deadline::Stream => None,
+                };
                 let payload = serde_json::to_vec(&body).map_err(|_| ClientError::InvalidRequest)?;
                 let mut request = Request::builder()
                     .method(method?)
@@ -100,8 +121,8 @@ pub fn in_process_connection() -> Result<InProcessConnection, ClientError> {
                     .header("content-type", "application/json")
                     .body(Body::from(payload))
                     .map_err(|_| ClientError::InvalidRequest)?;
-                if let Some(cookie) = cookie {
-                    request.headers_mut().insert("cookie", cookie);
+                for cookie in cookies {
+                    request.headers_mut().append(header::COOKIE, cookie);
                 }
                 request.headers_mut().insert("x-kanto-runtime", runtime_id);
                 if let Some(principal) = principal {
@@ -118,72 +139,37 @@ pub fn in_process_connection() -> Result<InProcessConnection, ClientError> {
                 // verified-device bypass is attached here, so a revoked, expired or
                 // logged-out session fails closed instead of reusing the principal
                 // captured at render start.
-                let response = router
-                    .0
-                    .clone()
-                    .oneshot(request)
-                    .await
+                let response = before_deadline(expires, router.0.oneshot(request))
+                    .await?
                     .map_err(|_| ClientError::Offline)?;
                 // Login/setup responses commit cookies on the SSR response, exactly
                 // as the browser transport commits them through the cookie store.
-                for value in response.headers().get_all("set-cookie") {
-                    if let Ok(value) = value.to_str() {
-                        if let Ok(header) = value.parse::<HeaderValue>() {
-                            context.add_response_header(SET_COOKIE, header);
-                        }
-                    }
+                for value in response.headers().get_all(header::SET_COOKIE) {
+                    context.add_response_header(header::SET_COOKIE, value.clone());
                 }
-                let content_type = response
-                    .headers()
-                    .get("content-type")
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned);
-                let status = response.status().as_u16();
-                if let Err(error) = check_response(status, content_type.as_deref(), streaming) {
-                    return Err(match error {
-                        ClientError::InvalidRequest => {
-                            let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE)
-                                .await
-                                .unwrap_or_default();
-                            refusal_from_bytes(status, &bytes)
+                let (parts, body) = response.into_parts();
+                let mut body = ResponseBody(body.into_data_stream());
+                let check = check_response_body(
+                    parts.status.as_u16(),
+                    parts
+                        .headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok()),
+                    matches!(deadline, Deadline::Stream),
+                    &mut body,
+                );
+                before_deadline(expires, check).await??;
+                Ok(InProcessBody::from_stream(futures_util::stream::unfold(
+                    Some(body),
+                    move |body| async move {
+                        let mut body = body?;
+                        match before_deadline(expires, body.chunk()).await {
+                            Ok(Ok(Some(bytes))) => Some((Ok(bytes.to_vec()), Some(body))),
+                            Ok(Ok(None)) => None,
+                            Ok(Err(error)) | Err(error) => Some((Err(error), None)),
                         }
-                        other => other,
-                    });
-                }
-                let body = response.into_body();
-                {
-                    let (sender, streamed) = InProcessBody::channel(16);
-                    tokio::spawn(async move {
-                        use futures_util::{SinkExt, StreamExt};
-                        let mut sender = sender;
-                        let mut stream = body.into_data_stream();
-                        // A quiet run sends nothing for long stretches, so also notice
-                        // a reader that has gone. Dropping `stream` then stops the run
-                        // subscription instead of keeping it polled until the next event.
-                        let mut reader_check =
-                            tokio::time::interval(std::time::Duration::from_secs(1));
-                        loop {
-                            tokio::select! {
-                                chunk = stream.next() => {
-                                    let Some(chunk) = chunk else { break };
-                                    let failed = chunk.is_err();
-                                    let item = chunk
-                                        .map(|bytes| bytes.to_vec())
-                                        .map_err(|_| ClientError::Offline);
-                                    if sender.send(item).await.is_err() || failed {
-                                        break;
-                                    }
-                                }
-                                _ = reader_check.tick() => {
-                                    if sender.is_closed() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    Ok(streamed)
-                }
+                    },
+                )))
             })
         },
     ))
@@ -193,19 +179,19 @@ fn principal_header(principal: &Principal) -> Result<HeaderValue, ClientError> {
     HeaderValue::from_str(principal.user_id()).map_err(|_| ClientError::InvalidRequest)
 }
 
-/// Session fingerprint for the expectation header; the raw token stays in the
-/// cookie header and is never copied into UI state or logs.
-fn session_binding(cookie: &HeaderValue) -> Option<String> {
-    cookie
-        .to_str()
-        .ok()?
-        .split(';')
-        .filter_map(|part| part.trim().split_once('='))
-        .find_map(|(key, value)| {
-            (key == SESSION_COOKIE && !value.is_empty() && value.len() <= 512)
-                .then(|| kanto_runtime::identity::session_binding(value))
-        })
+async fn before_deadline<T>(
+    expires: Option<Instant>,
+    operation: impl Future<Output = T>,
+) -> Result<T, ClientError> {
+    match expires {
+        Some(expires) if Instant::now() >= expires => Err(ClientError::Offline),
+        Some(expires) => timeout_at(expires, operation)
+            .await
+            .map_err(|_| ClientError::Offline),
+        None => Ok(operation.await),
+    }
 }
 
-#[cfg(test)]
+// The fixtures make owner-only folders the Unix way.
+#[cfg(all(test, unix))]
 mod tests;

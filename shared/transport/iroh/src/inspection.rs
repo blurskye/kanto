@@ -1,14 +1,30 @@
-//! Read-only ticket verification shared by native enrollment and backend ingress.
-//! No selected machine, protected profile registry or process-global endpoint.
-use std::{str::FromStr, time::Duration};
+//! Read-only ticket verification for native enrollment.
+
+use std::{fmt, str::FromStr};
 
 use kanto_contracts::machines::IrohTicketInspection;
 
-use crate::{BootstrapClient, BootstrapResponse, KantoTicket};
+use crate::{BootstrapClient, BootstrapResponse, ExchangeError, InvitationPurpose, KantoTicket};
 
-/// Every way of failing to reach the other machine reads the same to a person.
-pub const UNREACHABLE: &str =
-    "Couldn't reach that machine; check that it's running and online, then try again.";
+#[derive(Debug)]
+pub enum InspectionError {
+    Exchange(ExchangeError),
+    Refused { code: String, message: String },
+}
+
+impl fmt::Display for InspectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exchange(error) => fmt::Display::fmt(error, formatter),
+            Self::Refused { code, .. } if code == "invitation_invalid" => formatter.write_str(
+                "That pairing ticket is no longer valid; create a new one on the other machine.",
+            ),
+            Self::Refused { message, .. } => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InspectionError {}
 
 pub fn parse_live_ticket(value: &str, now: i64) -> anyhow::Result<KantoTicket> {
     let ticket = KantoTicket::from_str(value).map_err(|_| {
@@ -28,24 +44,18 @@ pub fn parse_live_ticket(value: &str, now: i64) -> anyhow::Result<KantoTicket> {
 pub async fn inspect_ticket(
     client: &BootstrapClient,
     ticket: &KantoTicket,
-) -> anyhow::Result<IrohTicketInspection> {
-    let response = tokio::time::timeout(Duration::from_secs(30), client.inspect(ticket))
+) -> Result<IrohTicketInspection, InspectionError> {
+    let response = client
+        .inspect(ticket)
         .await
-        .map_err(|_| anyhow::anyhow!(UNREACHABLE))?
-        .map_err(|error| {
-            if error.is::<tokio::time::error::Elapsed>() {
-                anyhow::anyhow!(UNREACHABLE)
-            } else {
-                error
-            }
-        })?;
+        .map_err(InspectionError::Exchange)?;
     response_to_inspection(ticket, response)
 }
 
 fn response_to_inspection(
     ticket: &KantoTicket,
     response: BootstrapResponse,
-) -> anyhow::Result<IrohTicketInspection> {
+) -> Result<IrohTicketInspection, InspectionError> {
     match response {
         BootstrapResponse::Invitation {
             server_name,
@@ -54,20 +64,25 @@ fn response_to_inspection(
             expires_at,
             owner_configured,
         } => {
-            anyhow::ensure!(
-                endpoint_id == ticket.endpoint_id().to_string(),
-                "the connected server identity does not match the ticket"
-            );
+            if endpoint_id != ticket.endpoint_id().to_string()
+                || expires_at != ticket.expires_at()
+                || owner_configured != (purpose == InvitationPurpose::PairDevice)
+            {
+                return Err(InspectionError::Exchange(ExchangeError::InvalidResponse));
+            }
             Ok(IrohTicketInspection {
                 server_name,
                 endpoint_fingerprint: fingerprint(&endpoint_id),
                 endpoint_id,
-                purpose,
+                purpose: purpose.as_str().into(),
                 expires_at,
                 owner_configured,
             })
         }
-        other => Err(response_error(other)),
+        BootstrapResponse::Error { code, message } => {
+            Err(InspectionError::Refused { code, message })
+        }
+        _ => Err(InspectionError::Exchange(ExchangeError::InvalidResponse)),
     }
 }
 
@@ -105,6 +120,10 @@ mod tests {
         #[derive(Clone)]
         struct Silent;
         impl crate::BootstrapService for Silent {
+            async fn check_invitation(&self, _: &[u8; 16], _: &[u8; 32]) -> bool {
+                true
+            }
+
             async fn handle(
                 &self,
                 _: crate::EndpointId,
@@ -113,24 +132,17 @@ mod tests {
                 std::future::pending().await
             }
         }
-        let server = crate::BootstrapServer::bind(
-            crate::SecretKey::generate(),
-            crate::NetworkMode::Local,
-            Silent,
-        )
-        .await
-        .unwrap();
+        let server = crate::tests::bind_bootstrap(Silent).await.unwrap();
         let client = BootstrapClient::bind(crate::SecretKey::generate(), crate::NetworkMode::Local)
             .await
             .unwrap();
         let ticket = KantoTicket::generate(server.endpoint_addr(), i64::MAX);
-        assert_eq!(
-            inspect_ticket(&client, &ticket)
-                .await
-                .unwrap_err()
-                .to_string(),
-            UNREACHABLE
-        );
+        let error = inspect_ticket(&client, &ticket).await.unwrap_err();
+        assert!(matches!(
+            error,
+            InspectionError::Exchange(ExchangeError::Unreachable)
+        ));
+        assert_eq!(error.to_string(), crate::UNREACHABLE);
         client.close().await;
         server.shutdown().await.unwrap();
     }
@@ -141,42 +153,49 @@ mod tests {
         assert!(parse_live_ticket(&ticket, 99).is_ok());
         assert!(parse_live_ticket(&ticket, 100).is_err());
         assert!(parse_live_ticket(&ticket, 101).is_err());
-        assert!(parse_live_ticket("not a ticket", 1).is_err());
+        assert!(parse_live_ticket("not a ticket", 1)
+            .unwrap_err()
+            .to_string()
+            .contains("isn't a pairing ticket"));
     }
 
     #[test]
-    fn inspection_is_pinned_and_rejects_claim_or_error_responses() {
+    fn inspection_checks_ticket_and_rejects_claim_or_error_responses() {
+        use InvitationPurpose::{BootstrapOwner, PairDevice};
+
         let ticket = ticket();
-        let response = BootstrapResponse::Invitation {
-            server_name: "Remote".into(),
-            endpoint_id: ticket.endpoint_id().to_string(),
-            purpose: "bootstrap_owner".into(),
-            expires_at: 100,
-            owner_configured: false,
-        };
-        let inspected = response_to_inspection(&ticket, response.clone()).unwrap();
-        assert_eq!(inspected.endpoint_id, ticket.endpoint_id().to_string());
-        let BootstrapResponse::Invitation {
-            server_name,
-            purpose,
-            expires_at,
-            owner_configured,
-            ..
-        } = response
-        else {
-            unreachable!()
-        };
-        assert!(response_to_inspection(
-            &ticket,
+        let endpoint_id = ticket.endpoint_id().to_string();
+        let other_endpoint = crate::SecretKey::generate().public().to_string();
+        let response = |endpoint_id: &str, purpose, expires_at, owner_configured| {
             BootstrapResponse::Invitation {
-                server_name,
-                endpoint_id: crate::SecretKey::generate().public().to_string(),
+                server_name: "Remote".into(),
+                endpoint_id: endpoint_id.into(),
                 purpose,
                 expires_at,
                 owner_configured,
-            },
-        )
-        .is_err());
+            }
+        };
+
+        for (purpose, configured) in [(BootstrapOwner, false), (PairDevice, true)] {
+            let inspected =
+                response_to_inspection(&ticket, response(&endpoint_id, purpose, 100, configured))
+                    .unwrap();
+            assert_eq!(inspected.endpoint_id, endpoint_id);
+            assert_eq!(inspected.purpose, purpose.as_str());
+            assert_eq!(inspected.expires_at, 100);
+            assert_eq!(inspected.owner_configured, configured);
+        }
+        for invalid in [
+            response(&other_endpoint, BootstrapOwner, 100, false),
+            response(&endpoint_id, BootstrapOwner, 99, false),
+            response(&endpoint_id, BootstrapOwner, 100, true),
+            response(&endpoint_id, PairDevice, 100, false),
+        ] {
+            assert!(matches!(
+                response_to_inspection(&ticket, invalid),
+                Err(InspectionError::Exchange(ExchangeError::InvalidResponse))
+            ));
+        }
         assert!(response_to_inspection(
             &ticket,
             BootstrapResponse::Claimed {
@@ -188,9 +207,15 @@ mod tests {
             },
         )
         .is_err());
-        assert!(
-            response_to_inspection(&ticket, BootstrapResponse::error("expired", "expired"),)
-                .is_err()
-        );
+        let error = response_to_inspection(
+            &ticket,
+            BootstrapResponse::error("invitation_invalid", "expired"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            InspectionError::Refused { code, .. } if code == "invitation_invalid"
+        ));
+        assert!(error.to_string().contains("create a new one"));
     }
 }

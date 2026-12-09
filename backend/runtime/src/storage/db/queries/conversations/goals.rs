@@ -1,7 +1,7 @@
 //! Chat goal rows. The goal text normalization and the "reload before
 //! updating" conflict policy stay with `crate::conversations::goals`.
 
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 use kanto_contracts::conversations::ChatGoal;
 
 pub async fn load_chat_goal(database: &Database, chat_id: i64) -> anyhow::Result<ChatGoal> {
@@ -23,8 +23,10 @@ pub async fn load_chat_goal(database: &Database, chat_id: i64) -> anyhow::Result
 
 /// Insert a chat and its first goal row in one transaction. The caller has
 /// already normalized the goal text.
-pub async fn create_chat_goal(database: &Database, value: &str) -> anyhow::Result<ChatGoal> {
-    let mut transaction = database.write_transaction().await?;
+pub(crate) async fn create_chat_goal(
+    transaction: &mut Transaction<'_>,
+    value: &str,
+) -> anyhow::Result<ChatGoal> {
     let chat_id: i64 =
         sqlx::query_scalar("insert into chats (title) values ('New chat') returning id")
             .fetch_one(&mut **transaction.transaction_mut())
@@ -34,8 +36,7 @@ pub async fn create_chat_goal(database: &Database, value: &str) -> anyhow::Resul
         .bind(value)
         .execute(&mut **transaction.transaction_mut())
         .await?;
-    super::sidebar::publish_chat_change(&mut transaction, chat_id).await?;
-    transaction.commit().await?;
+    super::sidebar::publish_chat_change(transaction, chat_id).await?;
     Ok(ChatGoal {
         chat_id,
         revision: 1,
@@ -45,8 +46,8 @@ pub async fn create_chat_goal(database: &Database, value: &str) -> anyhow::Resul
 
 /// Compare-and-swap the goal row. `None` means the chat vanished or another
 /// writer changed the expected revision; the caller maps that to its conflict.
-pub async fn save_chat_goal(
-    database: &Database,
+pub(crate) async fn save_chat_goal(
+    tx: &mut Transaction<'_>,
     chat_id: i64,
     expected_revision: u64,
     value: Option<&str>,
@@ -58,15 +59,12 @@ pub async fn save_chat_goal(
     } else {
         "update chat_goals set value=$2,revision=revision+1 where chat_id=$1 and revision=$3 returning revision"
     };
-    let revision: Option<i64> = {
-        let pool = database.pool();
-        sqlx::query_scalar(query)
-            .bind(chat_id)
-            .bind(value)
-            .bind(expected)
-            .fetch_optional(pool)
-            .await?
-    };
+    let revision: Option<i64> = sqlx::query_scalar(query)
+        .bind(chat_id)
+        .bind(value)
+        .bind(expected)
+        .fetch_optional(&mut **tx.transaction_mut())
+        .await?;
     let Some(revision) = revision else {
         return Ok(None);
     };

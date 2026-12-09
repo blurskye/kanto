@@ -5,7 +5,7 @@ async fn original_role_and_enabled_aba_behind_writer_cannot_record_or_cas_config
         let f = Fixture::new().await;
         let raw = config::load(f.db()).await.unwrap();
         let original = f.request('a').await;
-        let mut writer = f.db().write_transaction().await.unwrap();
+        let mut writer = hold_writer(f.db()).await;
         let task = waiting(&f, f.caller.clone(), original.clone()).await;
         if change == "role" {
             epochs::role_in(&mut writer, "owner", "user").await;
@@ -32,7 +32,7 @@ async fn actual_original_paired_device_disable_enable_aba_behind_writer_is_not_n
     let device = "dev_AAAAAAAAAAAAAAAAAAAAAA";
     machines
         .create_pairing_invitation(
-            f.caller.principal(),
+            &f.caller,
             "invite_AAAAAAAAAAAAAAAAAAAAAA",
             &crate::machines::secret_hash(&[1; 32]),
             now() + 60,
@@ -61,7 +61,7 @@ async fn actual_original_paired_device_disable_enable_aba_behind_writer_is_not_n
         .unwrap();
     let raw = config::load(f.db()).await.unwrap();
     let original = f.request('b').await;
-    let mut writer = f.db().write_transaction().await.unwrap();
+    let mut writer = hold_writer(f.db()).await;
     let task = waiting(&f, paired.clone(), original).await;
     epochs::device_enabled_in(&mut writer, device, false).await;
     epochs::device_enabled_in(&mut writer, device, true).await;

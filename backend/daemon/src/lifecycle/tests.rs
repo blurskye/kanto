@@ -93,29 +93,6 @@ fn open_resources_uses_the_explicit_root() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-// The real standalone startup refuses an unsupported recorded choice before
-// it takes the installation gate: no `daemon.lock` and no canonical
-// database appear, so the refusal is a startup-scoped receipt rather than
-// a pure-helper claim.
-
-// The real standalone startup refuses a foreign custody family selected by
-// the installation's own saved URL before any canonical effect: the
-// foreign root gains no database, lease or temp file, the installation
-// JSON is not rewritten and no blob root is created. The installation
-// gate belongs to the supported configuration root and is not what
-// protects the foreign resources.
-
-// One installation root has exactly one authority. A second composition on
-// the same physical root refuses before bootstrap, pending database
-// transition, credentials or a second store/executor exist; an unrelated
-// root composes normally; after the real owner stops and releases, the
-// next exclusive start reopens the latest durable state.
-
-// Two different configuration roots have independent installation gates,
-// but selecting the same real database still gives it one physical owner:
-// the second `open_resources` refuses before a second store or pending
-// copy exists, and the live owner's acknowledged writes survive.
-
 // Owned work cloned from the runtime context keeps the installation lease
 // after composition drops its own authority and resource handles; a
 // second start stays refused until that work actually stops.
@@ -164,7 +141,7 @@ async fn standalone_run_refuses_a_second_host_on_a_held_root() {
     let authority = InstallationAuthority::acquire(&root).unwrap();
     let resources = open_resources(&authority).await.unwrap();
     let bind = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
-    let error = run(bind, &root, kanto_api::host::headless_frontend())
+    let error = run(bind, &root, kanto_api::host::headless_frontend(), None)
         .await
         .unwrap_err();
     assert!(
@@ -187,19 +164,18 @@ async fn startup_shutdown_repeats_release_owned_work_and_keep_the_store_usable()
         let resources = open_resources(&authority).await.unwrap();
         assert_eq!(resources.handles.lifecycle.outstanding(), 0);
         let dispatcher = task_dispatcher(&resources).unwrap();
-        // The schedule occurrence dispatcher and attention watcher both
-        // register owned effects during startup. Installed startup also adds
-        // connectors; this helper does not.
+        // The task and occurrence dispatchers and the attention watcher
+        // register owned effects during startup. This helper has no connectors.
         assert!(dispatcher.connectors.is_none());
         assert_eq!(
             resources.handles.lifecycle.outstanding(),
-            2,
-            "round {round} owns the occurrence dispatcher and attention watcher"
+            3,
+            "round {round} owns the task and occurrence dispatchers and attention watcher"
         );
         let (finished, mut settled) = tokio::sync::oneshot::channel();
-        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (observed_stop, stopping) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
         let lifecycle = resources.handles.lifecycle.clone();
-        let release_in_task = std::sync::Arc::clone(&release);
         let execution = resources
             .handles
             .lifecycle
@@ -208,7 +184,8 @@ async fn startup_shutdown_repeats_release_owned_work_and_keep_the_store_usable()
                 Some(format!("host-round-{round}")),
                 async move {
                     lifecycle.wait_for_stop().await;
-                    release_in_task.notified().await;
+                    observed_stop.send(()).unwrap();
+                    released.await.unwrap();
                     let _ = finished.send("interrupted");
                 },
             )
@@ -222,27 +199,25 @@ async fn startup_shutdown_repeats_release_owned_work_and_keep_the_store_usable()
                 std::future::pending::<()>(),
             )
             .expect("runtime admits before shutdown");
-        let releasing = tokio::spawn({
-            let release = std::sync::Arc::clone(&release);
-            async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                release.notify_one();
-            }
-        });
-        let error = stop_owned_work(&resources, dispatcher, Duration::from_millis(500))
-            .await
-            .expect_err("a forced provider stop is not a clean daemon shutdown");
+        let releasing = async {
+            stopping.await.expect("execution observed stop");
+            release.send(()).unwrap();
+        };
+        let (stopped, ()) = tokio::join!(
+            stop_owned_work(&resources, dispatcher, Duration::from_secs(5)),
+            releasing,
+        );
+        let error = stopped.expect_err("a forced provider stop is not a clean daemon shutdown");
         let report = &error
             .downcast_ref::<UncleanOwnedShutdown>()
             .expect("the refused stop retains its shutdown report")
             .report;
-        releasing.await.unwrap();
         assert!(report.admission_quiesced);
-        // The fixture execution and both startup effects return normally
+        // The fixture execution and the three startup effects return normally
         // after stop; only the held provider is aborted.
         assert_eq!(
-            report.completed, 3,
-            "round {round} joins the execution, occurrence dispatcher and attention watcher"
+            report.completed, 4,
+            "round {round} joins the execution, task and occurrence dispatchers and attention watcher"
         );
         execution
             .await
@@ -555,7 +530,7 @@ async fn standalone_fixture(tag: &str) -> StandaloneFixture {
     )
     .await
     .unwrap();
-    kanto_runtime::bots::migrate_bots(&resources.store.database)
+    kanto_runtime::storage::db::migrations::bots::migrate(&resources.store.database)
         .await
         .unwrap();
     let mut saved = kanto_runtime::configuration::service::load(&resources.store.database, &owner)
@@ -649,16 +624,14 @@ async fn start_run(
         Some(fixture.account_id.as_str())
     );
     assert!(snapshot["catalog_revision"].is_i64());
-    assert!(snapshot["model_settings_revision"].is_i64());
-    assert!(snapshot["model_settings"].is_object());
-    let ledger: (i64, i64, i64) = sqlx::query_as(
-        "select model_limit,tool_limit,model_used from accepted_settings_chat_effect_budgets where run_id=$1"
-    ).bind(&admitted.run_id).fetch_one(fixture.resources.store.database.sqlite_pool().unwrap()).await.unwrap();
-    assert_eq!((ledger.0, ledger.1), (2, 0));
-    assert!(
-        ledger.2 <= 1,
-        "the original accepted root owns the first provider debit"
-    );
+    let ledger: (i64, i64) = sqlx::query_as(
+        "select model_limit,tool_limit from accepted_settings_chat_effect_budgets where run_id=$1",
+    )
+    .bind(&admitted.run_id)
+    .fetch_one(fixture.resources.store.database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    assert_eq!(ledger, (2, 0));
     admitted
 }
 
@@ -767,6 +740,17 @@ async fn standalone_signal_stops_owned_run_before_bounded_ingress_drain() {
     tokio::time::timeout(Duration::from_secs(20), a.server.arrived.notified())
         .await
         .expect("A's provider response was not held");
+    let model_used: i64 = sqlx::query_scalar(
+        "select model_used from accepted_settings_chat_effect_budgets where run_id=$1",
+    )
+    .bind(run_a)
+    .fetch_one(a.resources.store.database.sqlite_pool().unwrap())
+    .await
+    .unwrap();
+    assert_eq!(
+        model_used, 1,
+        "the original run owns the first provider debit"
+    );
     assert_eq!(
         lifecycle::status(&a.resources.store.database, run_a)
             .await

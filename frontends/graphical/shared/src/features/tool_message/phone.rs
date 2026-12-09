@@ -1,6 +1,5 @@
 //! Phone code actions use the captured source, never a fresh file read.
 use super::*;
-use crate::models::AppState;
 
 #[component]
 pub(super) fn FileActions(
@@ -10,9 +9,6 @@ pub(super) fn FileActions(
     #[props(default)] expanded: bool,
     #[props(default)] on_toggle: EventHandler<()>,
 ) -> Element {
-    let Some(app) = try_consume_context::<Signal<AppState>>() else {
-        return rsx! {};
-    };
     let mut open = use_signal(|| false);
     let mut trigger = use_signal(|| None::<MountedEvent>);
     let mut close = move |_: ()| {
@@ -30,13 +26,7 @@ pub(super) fn FileActions(
         close(());
         true
     });
-    let project = app.read().projects.selected_id.clone();
-    let target = project
-        .map(|project| kanto_contracts::projects::editor::FileTarget {
-            project_directory_id: project,
-            path: path.clone(),
-        })
-        .filter(|target| target.valid());
+    // Captured edits carry a relative path, not the directory it was resolved in.
     let filename = path.rsplit(['/', '\\']).next().unwrap_or(&path);
     rsx! {
         Div { class: "phone-file-actions hidden",
@@ -54,19 +44,11 @@ pub(super) fn FileActions(
                             event.prevent_default(); event.stop_propagation(); close(());
                         },
                         Div { class: "phone-code-actions-heading", h2 { "{filename}" }
-                            Button { aria_label: "Close code actions", onclick: move |_| close(()), "×" }
+                            Button { aria_label: "Close code actions", onclick: move |_| close(()), crate::components::shared::icons::LineIcon { size: 14, stroke: 1.8, path { d: "M18 6 6 18" } path { d: "m6 6 12 12" } } }
                         }
                         if can_expand { Button { aria_expanded: expanded, onclick: move |_| { on_toggle.call(()); close(()); },
                             if expanded { "Changes only" } else { "Full file" }
                         } }
-                        if let Some(target) = target {
-                            Button { onclick: move |_| {
-                                close(());
-                                crate::features::projects::editor::open_link(app, crate::features::projects::editor::EditorLink {
-                                    project: target.project_directory_id.clone(), path: target.path.clone(),
-                                });
-                            }, "Open in Editor" }
-                        }
                         CopyButton { content, label: "Copy written file", copied_label: "Copied written file", show_label: true, class: "phone-code-copy" }
                         Button { onclick: move |_| close(()), "Cancel" }
                     }
@@ -83,7 +65,6 @@ mod tests {
     #[test]
     fn phone_code_actions_have_a_dialog_trigger_without_exposing_closed_content() {
         fn fixture() -> Element {
-            use_context_provider(|| Signal::new(AppState::default()));
             rsx! { FileActions { content: "captured source".to_owned(), path: "src/main.rs".to_owned() } }
         }
         let mut dom = VirtualDom::new(fixture);

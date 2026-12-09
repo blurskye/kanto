@@ -1,10 +1,7 @@
 //! Fake transport only. These fixtures never execute Git or touch a checkout.
 use super::*;
 mod operations;
-use crate::{
-    connection::ResourceContext,
-    service::{Body, ServiceConnection, Transport},
-};
+use crate::service::{Body, ServiceConnection, Transport};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 
@@ -20,6 +17,11 @@ impl Body for Bytes {
 }
 impl Transport for Fixture {
     type Body = Bytes;
+
+    fn expected_principal(&self) -> Option<&str> {
+        Some("principal")
+    }
+
     async fn post(
         &self,
         path: &str,
@@ -33,13 +35,6 @@ impl Transport for Fixture {
             .map(|value| Bytes(Some(serde_json::to_vec(&value).unwrap())))
     }
 }
-fn context() -> ResourceContext {
-    ResourceContext {
-        runtime_id: "runtime".into(),
-        principal_id: "principal".into(),
-        project_directory_id: Some("project".into()),
-    }
-}
 fn scope() -> GitScope {
     GitScope {
         runtime_id: "runtime".into(),
@@ -47,19 +42,24 @@ fn scope() -> GitScope {
         chat_id: Some(7),
     }
 }
-fn session(response: Result<Value, ClientError>) -> ClientSession<ServiceConnection<Fixture>> {
-    ClientSession::new(
-        ServiceConnection(Fixture {
-            response,
-            calls: RefCell::new(Vec::new()),
-        }),
-        context(),
-    )
+fn connection(response: Result<Value, ClientError>) -> ServiceConnection<Fixture> {
+    ServiceConnection(Fixture {
+        response,
+        calls: RefCell::new(Vec::new()),
+    })
+}
+fn apply(preview: GitPreview, _confirmed: bool) -> GitApplyRequest {
+    GitApplyRequest {
+        request_id: preview.request_id,
+        scope: scope(),
+        operation: preview.operation,
+        expected_state: preview.expected_state,
+    }
 }
 fn snapshot() -> GitSnapshot {
     GitSnapshot {
         scope: scope(),
-        state: "broad-snapshot-state".into(),
+        state: "e".repeat(64),
         head: None,
         head_ref: None,
         head_tree: Vec::new(),
@@ -68,7 +68,6 @@ fn snapshot() -> GitSnapshot {
         status: String::new(),
         refs: Vec::new(),
         active_operations: Vec::new(),
-        unsupported_operations: Vec::new(),
     }
 }
 fn preview() -> GitPreview {
@@ -81,13 +80,12 @@ fn preview() -> GitPreview {
         },
         expected_state: "full-preview-binding".into(),
         summary: "Switch to topic".into(),
-        requires_confirmation: true,
-        confirmation: "exact-operation-confirmation".into(),
         notices: Vec::new(),
     }
 }
 fn applied() -> GitApplyResult {
     GitApplyResult::Applied {
+        request_id: preview().request_id,
         previous_state: preview().expected_state,
         snapshot: snapshot(),
     }
@@ -96,14 +94,9 @@ fn applied() -> GitApplyResult {
 #[tokio::test]
 async fn apply_preserves_full_preview_binding_and_deliberate_confirmation() {
     for confirmed in [false, true] {
-        let session = session(Ok(serde_json::to_value(applied()).unwrap()));
-        let selected = GitSelection::new(Some(7));
+        let client = connection(Ok(serde_json::to_value(applied()).unwrap()));
         assert_eq!(
-            session
-                .apply_git(&selected, preview(), confirmed)
-                .await
-                .into_current(&session, &selected)
-                .unwrap(),
+            client.git_apply(apply(preview(), confirmed)).await.unwrap(),
             applied()
         );
         let expected = GitApplyRequest {
@@ -111,10 +104,9 @@ async fn apply_preserves_full_preview_binding_and_deliberate_confirmation() {
             scope: scope(),
             operation: preview().operation,
             expected_state: preview().expected_state,
-            confirmation: confirmed.then(|| preview().confirmation),
         };
         assert_eq!(
-            *session.connection().0.calls.borrow(),
+            *client.0.calls.borrow(),
             vec![(
                 "/api/projects/git/apply".to_owned(),
                 json!({"request": expected})
@@ -124,32 +116,11 @@ async fn apply_preserves_full_preview_binding_and_deliberate_confirmation() {
 }
 
 #[tokio::test]
-async fn stale_preview_scope_is_rejected_without_an_effect() {
-    for field in ["runtime", "project", "chat"] {
-        let session = session(Ok(serde_json::to_value(applied()).unwrap()));
-        let selected = GitSelection::new(Some(7));
-        let mut request = preview();
-        match field {
-            "runtime" => request.scope.runtime_id = "another-runtime".into(),
-            "project" => request.scope.project_directory_id = "another-project".into(),
-            _ => request.scope.chat_id = Some(8),
-        }
-        assert_eq!(
-            session
-                .apply_git(&selected, request, true)
-                .await
-                .into_current(&session, &selected),
-            Err(ClientError::StaleContext)
-        );
-        assert!(session.connection().0.calls.borrow().is_empty());
-    }
-}
-
-#[tokio::test]
 async fn apply_refuses_wrong_preview_acknowledgement_or_checkout_snapshot() {
-    for field in ["binding", "runtime", "project", "chat"] {
+    for field in ["request", "binding", "runtime", "project", "chat"] {
         let mut result = applied();
         let GitApplyResult::Applied {
+            request_id,
             previous_state,
             snapshot,
         } = &mut result
@@ -157,21 +128,18 @@ async fn apply_refuses_wrong_preview_acknowledgement_or_checkout_snapshot() {
             unreachable!()
         };
         match field {
+            "request" => *request_id = "captured-preview-0002".into(),
             "binding" => *previous_state = snapshot.state.clone(),
             "runtime" => snapshot.scope.runtime_id = "another-runtime".into(),
             "project" => snapshot.scope.project_directory_id = "another-project".into(),
             _ => snapshot.scope.chat_id = Some(8),
         }
-        let session = session(Ok(serde_json::to_value(result).unwrap()));
-        let selected = GitSelection::new(Some(7));
+        let client = connection(Ok(serde_json::to_value(result).unwrap()));
         assert_eq!(
-            session
-                .apply_git(&selected, preview(), true)
-                .await
-                .into_current(&session, &selected),
+            client.git_apply(apply(preview(), true)).await,
             Err(ClientError::InvalidResponse)
         );
-        assert_eq!(session.connection().0.calls.borrow().len(), 1);
+        assert_eq!(client.0.calls.borrow().len(), 1);
     }
 }
 
@@ -180,55 +148,21 @@ async fn uncertain_outcomes_and_transport_failures_are_not_retried() {
     let uncertain = GitApplyResult::Uncertain {
         message: "Effect acknowledgement lost; refresh before retrying".into(),
     };
-    let session = session(Ok(serde_json::to_value(&uncertain).unwrap()));
-    let selected = GitSelection::new(Some(7));
+    let client = connection(Ok(serde_json::to_value(&uncertain).unwrap()));
     assert_eq!(
-        session
-            .apply_git(&selected, preview(), true)
-            .await
-            .into_current(&session, &selected)
-            .unwrap(),
+        client.git_apply(apply(preview(), true)).await.unwrap(),
         uncertain
     );
-    assert_eq!(session.connection().0.calls.borrow().len(), 1);
+    assert_eq!(client.0.calls.borrow().len(), 1);
     for error in [
         ClientError::Forbidden,
         ClientError::Conflict,
         ClientError::Offline,
     ] {
-        let session = self::session(Err(error.clone()));
-        assert_eq!(
-            session
-                .apply_git(&selected, preview(), true)
-                .await
-                .into_current(&session, &selected),
-            Err(error)
-        );
-        assert_eq!(session.connection().0.calls.borrow().len(), 1);
+        let client = self::connection(Err(error.clone()));
+        assert_eq!(client.git_apply(apply(preview(), true)).await, Err(error));
+        assert_eq!(client.0.calls.borrow().len(), 1);
     }
-}
-
-#[tokio::test]
-async fn mutation_replies_keep_both_session_and_chat_selection_epochs() {
-    let selected = GitSelection::new(Some(7));
-    let original = session(Ok(serde_json::to_value(applied()).unwrap()));
-    let reply = original.apply_git(&selected, preview(), true).await;
-    let returned = GitSelection::new(Some(7));
-    assert_eq!(
-        reply.into_current(&original, &returned),
-        Err(ClientError::StaleContext)
-    );
-    let reply = original.apply_git(&selected, preview(), true).await;
-    let returned_session = session(Ok(Value::Null));
-    assert_eq!(
-        reply.into_current(&returned_session, &selected),
-        Err(ClientError::StaleContext)
-    );
-    assert_eq!(
-        original.connection().0.calls.borrow().len(),
-        2,
-        "only the two explicit intents were sent"
-    );
 }
 
 #[test]
@@ -248,37 +182,41 @@ fn no_repository_is_only_a_context_reply_for_the_requested_folder() {
 
 #[tokio::test]
 async fn query_and_preview_use_exact_routes_and_observed_state() {
-    let selected = GitSelection::new(Some(7));
     let result = GitQueryResult::Snapshot(snapshot());
-    let session = session(Ok(serde_json::to_value(&result).unwrap()));
+    let client = connection(Ok(serde_json::to_value(&result).unwrap()));
     assert_eq!(
-        session
-            .query_git(&selected, GitQuery::Snapshot, Some("observed-state".into()))
+        client
+            .git_query(GitQueryRequest {
+                scope: scope(),
+                query: GitQuery::Snapshot,
+                expected_state: Some(snapshot().state),
+            })
             .await
-            .into_current(&session, &selected)
             .unwrap(),
         result
     );
     assert_eq!(
-        *session.connection().0.calls.borrow(),
+        *client.0.calls.borrow(),
         vec![(
             "/api/projects/git/query".to_owned(),
             json!({"request": GitQueryRequest {
-                scope: scope(), query: GitQuery::Snapshot, expected_state: Some("observed-state".into()),
+                scope: scope(), query: GitQuery::Snapshot, expected_state: Some(snapshot().state),
             }})
         ),]
     );
-    let session = self::session(Ok(serde_json::to_value(preview()).unwrap()));
+    let client = self::connection(Ok(serde_json::to_value(preview()).unwrap()));
     assert_eq!(
-        session
-            .preview_git(&selected, preview().operation)
+        client
+            .git_preview(GitPreviewRequest {
+                scope: scope(),
+                operation: preview().operation,
+            })
             .await
-            .into_current(&session, &selected)
             .unwrap(),
         preview()
     );
     assert_eq!(
-        *session.connection().0.calls.borrow(),
+        *client.0.calls.borrow(),
         vec![(
             "/api/projects/git/preview".to_owned(),
             json!({"request": GitPreviewRequest { scope: scope(), operation: preview().operation }})

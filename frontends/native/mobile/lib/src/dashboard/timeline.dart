@@ -42,6 +42,27 @@ class Target {
   String toString() => isNow ? 'Target.now' : 'Target.at($at)';
 }
 
+/// A device-local time, or a wall clock at an explicit offset.
+DateTime localTime(int milliseconds, int? offsetMinutes) {
+  final instant = DateTime.fromMillisecondsSinceEpoch(
+    milliseconds,
+    isUtc: offsetMinutes != null,
+  );
+  return offsetMinutes == null
+      ? instant
+      : instant.add(Duration(minutes: offsetMinutes));
+}
+
+/// Unix seconds of local midnight, shifted by calendar days rather than hours.
+int localDay(int seconds, int days, int? offsetMinutes) {
+  final date = localTime(seconds * 1000, offsetMinutes);
+  final midnight = offsetMinutes == null
+      ? DateTime(date.year, date.month, date.day + days)
+      : DateTime.utc(date.year, date.month, date.day + days)
+            .subtract(Duration(minutes: offsetMinutes));
+  return midnight.millisecondsSinceEpoch ~/ 1000;
+}
+
 class TimelineView {
   TimelineView(this.now, this.offsetMinutes)
     : span = 6 * hour,
@@ -55,7 +76,7 @@ class TimelineView {
   double now;
 
   /// Minutes the local clock is ahead of UTC; days start at local midnight.
-  final int offsetMinutes;
+  final int? offsetMinutes;
 
   /// A glide or fling is moving the window; the clock leaves it alone meanwhile.
   bool moving = false;
@@ -66,12 +87,12 @@ class TimelineView {
   double get end => start + span;
 
   /// Local midnight before `time`.
-  double dayStart(double time) {
-    final shift = offsetMinutes * minute;
-    return ((time + shift) / day).floorToDouble() * day - shift;
-  }
+  double dayStart(double time) => dayAt(time, 0);
 
-  double get earliest => dayStart(now) - (historyDays - 1) * day;
+  double dayAt(double time, int days) =>
+      localDay((time / 1000).floor(), days, offsetMinutes) * 1000.0;
+
+  double get earliest => dayAt(now, 1 - historyDays.toInt());
   double get latest => now + 12 * hour;
   double clamp(double start) =>
       math.min(math.max(start, earliest), latest - span);
@@ -112,28 +133,31 @@ class TimelineView {
         : clamp(start + span * from - this.span * to);
   }
 
-  /// The day the window is mostly on; the summary and the Done feed follow it.
-  double get shownDay => dayStart(start + span / 2);
+  /// The summary follows today's clock or the center of a panned window.
+  double get shownDay => dayStart(following ? now : start + span / 2);
   bool get isToday => shownDay == dayStart(now);
   bool get canStepBack => shownDay > earliest;
-  bool get canStepForward => !isToday;
+  bool get canStepForward => shownDay < dayStart(now);
 
   /// The day `steps` days from the one in view.
-  double stepTarget(int steps) => dayStart(shownDay + steps * day + 12 * hour);
+  double stepTarget(int steps) => math.min(dayAt(shownDay, steps), dayStart(now));
 
-  /// Earlier days open around what ran that day, with half an hour either
-  /// side; today is back on the clock. `extent` is when the target day's runs
-  /// began first and ended last. Returns where to glide.
-  Target stepDay(int steps, (double, double)? extent) {
-    final target = stepTarget(steps);
-    if (target >= dayStart(now)) return goNow();
-    if (extent == null) return _begin(Target.at(clamp(start + steps * day)));
+  /// Open a calendar day around its runs, with half an hour either side.
+  /// A day step does not resume following the clock.
+  Target stepDay(double target, (double, double)? extent) {
+    final today = dayStart(now);
+    if (target == today || extent == null) {
+      final center = target == today
+          ? now + span * (0.5 - anchor)
+          : start + span / 2 + (target - shownDay);
+      final onDay = center.clamp(target, dayAt(target, 1) - 1);
+      return _begin(Target.at(clamp(onDay - span / 2)));
+    }
     final (first, last) = extent;
     final from = math.max(target, first - 30 * minute);
-    final to = math.min(target + day, last + 30 * minute);
-    stop();
+    final to = math.min(dayAt(target, 1), last + 30 * minute);
     span = (to - from).clamp(spanMin, spanMax);
-    return _begin(Target.at(clamp(from - (span - (to - from)) / 2)));
+    return _begin(Target.at(clamp((from + to - span) / 2)));
   }
 
   /// Snap back to the clock; the window glides there and then follows again.
@@ -195,32 +219,30 @@ class TimelineView {
         : span <= 14 * hour
         ? 2 * hour
         : 3 * hour;
-    final shift = offsetMinutes * minute;
-    var tick = ((start + shift) / step).ceilToDouble() * step - shift;
-    final ticks = <double>[];
+    // Step in real time and test each instant's wall clock. At a clock
+    // change a local hour can be repeated or absent.
+    const interval = 15 * minute;
+    var tick = (start / interval).ceilToDouble() * interval;
+    final ticks = <double>{...midnights()};
     while (tick <= end) {
-      ticks.add(tick);
-      tick += step;
+      final local = localTime(tick.floor(), offsetMinutes);
+      if ((local.hour * hour + local.minute * minute) % step == 0) {
+        ticks.add(tick);
+      }
+      tick += interval;
     }
-    return ticks;
+    return ticks.toList()..sort();
   }
 
   /// Midnights inside the window: a day line with the date.
   List<double> midnights() {
     final marks = <double>[];
-    var mark = dayStart(start) + day;
+    var mark = dayAt(start, 1);
     while (mark < end) {
       marks.add(mark);
-      mark += day;
+      mark = dayAt(mark, 1);
     }
     return marks;
-  }
-
-  /// A tick's label gives way to the now tag: it shows only when it sits far
-  /// enough from now in a track `width` px wide.
-  bool tickShown(double tick, double width) {
-    final room = midnights().contains(tick) ? 70.0 : 50.0;
-    return !showsNow || (at(tick) - at(now)).abs() / 100 * width > room;
   }
 
   /// Something running from `start` to `end` touches the window, with `margin` either side.
@@ -233,11 +255,11 @@ class TimelineView {
     final margin = span / 4;
     final today = dayStart(now);
     var d = dayStart(math.max(start - margin, earliest));
-    final last = math.min(dayStart(end + margin), today - day);
+    final last = math.min(dayStart(end + margin), dayAt(today, -1));
     final days = <int>[];
     while (d <= last) {
       days.add((d / 1000).truncate());
-      d = dayStart(d + 36 * hour);
+      d = dayAt(d, 1);
     }
     return days;
   }
@@ -393,12 +415,16 @@ double? runEnd(api.RunHistoryRow run) {
 /// Items packed into rows so overlapping ones never sit on top of each other
 /// (first fit, by start). `range` is the room an item takes on its row, label
 /// included, when that is wider than the bar.
-List<List<T>> packRows<T>(List<T> items, (double, double) Function(T) range) {
+List<List<T>> packRows<T>(
+  List<T> items,
+  (double, double) Function(T) range, {
+  double gap = 2 * minute,
+}) {
   final sorted = [...items]..sort((a, b) => range(a).$1.compareTo(range(b).$1));
   final rows = <(double, List<T>)>[];
   for (final item in sorted) {
     final (from, to) = range(item);
-    final end = to + 2 * minute;
+    final end = to + gap;
     final index = rows.indexWhere((row) => row.$1 <= from);
     if (index >= 0) {
       rows[index] = (end, rows[index].$2..add(item));
@@ -435,8 +461,9 @@ Set<String> labelledGhosts(
   List<Ghost> ghosts,
   double Function(Ghost) x,
   double Function(Ghost) room,
-  bool Function(Ghost) flip,
-) {
+  bool Function(Ghost) flip, {
+  double width = double.infinity,
+}) {
   const gap = 6.0;
   final sorted = [...ghosts]..sort((a, b) => a.at.compareTo(b.at));
   final placed = <(double, double)>[];
@@ -444,6 +471,7 @@ Set<String> labelledGhosts(
   for (final ghost in sorted) {
     final from = flip(ghost) ? x(ghost) - room(ghost) : x(ghost);
     final to = from + room(ghost);
+    if (from < 0 || to > width) continue;
     if (placed.any((p) => from < p.$2 + gap && to > p.$1 - gap)) continue;
     placed.add((from, to));
     kept.add(ghost.id);
@@ -458,7 +486,7 @@ Set<String> labelledGhosts(
   List<api.RunHistoryRow> runs,
   double day,
 ) {
-  final next = view.dayStart(day + 36 * hour);
+  final next = view.dayAt(day, 1);
   double? first;
   double? last;
   for (final run in runs) {
@@ -473,7 +501,7 @@ Set<String> labelledGhosts(
   return (math.max(first, day), math.min(last, next));
 }
 
-const _weekdays = ['Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue', 'Wed'];
+const _weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const _months = [
   'Jan',
   'Feb',
@@ -493,10 +521,9 @@ const _months = [
 String dayLabel(TimelineView view, double d) {
   final today = view.dayStart(view.now);
   if (d == today) return 'Today';
-  if (d == view.dayStart(today - 1)) return 'Yesterday';
-  final local = ((d + view.offsetMinutes * minute) / day).floor();
-  final date = DateTime.utc(1970, 1, 1 + local);
-  return '${_weekdays[local % 7]} ${date.day} ${_months[date.month - 1]}';
+  if (d == view.dayAt(today, -1)) return 'Yesterday';
+  final date = localTime(d.floor(), view.offsetMinutes);
+  return '${_weekdays[date.weekday - 1]} ${date.day} ${_months[date.month - 1]}';
 }
 
 /// Every run the timeline knows: today's first (they are the freshest), then
@@ -506,10 +533,15 @@ List<api.RunHistoryRow> merged(
   List<api.RunHistoryRow> today,
   Map<int, List<api.RunHistoryRow>> days,
 ) {
-  final seen = <String>{};
+  final rows = <String, api.RunHistoryRow>{};
   final keys = days.keys.toList()..sort((a, b) => b.compareTo(a));
-  return [
-    for (final run in [...today, for (final key in keys) ...days[key]!])
-      if (seen.add(run.runId)) run,
-  ];
+  for (final runs in [today, for (final key in keys) days[key]!]) {
+    for (final run in runs) {
+      final previous = rows[run.runId];
+      if (previous == null || (runEnd(previous) == null && runEnd(run) != null)) {
+        rows[run.runId] = run;
+      }
+    }
+  }
+  return rows.values.toList();
 }

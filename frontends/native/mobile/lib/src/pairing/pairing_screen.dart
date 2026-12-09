@@ -3,10 +3,12 @@ import 'package:flutter/services.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart' as api;
 import 'pairing_illustration.dart';
 import 'scan_screen.dart';
+import 'ticket_input.dart';
 
 /// Pairs this phone with a machine using a pasted or scanned ticket.
 class PairingScreen extends StatefulWidget {
@@ -26,6 +28,7 @@ class PairingScreen extends StatefulWidget {
 class _PairingScreenState extends State<PairingScreen> {
   final TextEditingController _ticket = TextEditingController();
   bool _busy = false;
+  Future<ClipboardData?>? _pendingPaste;
   String? _problem;
 
   @override
@@ -37,9 +40,33 @@ class _PairingScreenState extends State<PairingScreen> {
   bool get _canPair => !_busy && _ticket.text.trim().isNotEmpty;
 
   Future<void> _paste() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text?.trim() ?? '';
-    if (text.isEmpty || !mounted) return;
+    final route = ModalRoute.of(context);
+    if (_busy || route?.isCurrent != true) return;
+    final pending = _pendingPaste = Clipboard.getData(Clipboard.kTextPlain);
+    ClipboardData? data;
+    String? problem;
+    try {
+      data = await pending;
+    } on PlatformException {
+      problem = "Couldn't read the clipboard.";
+    } on MissingPluginException {
+      problem = "Couldn't read the clipboard.";
+    }
+    if (!mounted || route?.isCurrent != true || _pendingPaste != pending) {
+      return;
+    }
+    _pendingPaste = null;
+    final raw = data?.text;
+    if (raw != null && !ticketFits(raw)) {
+      setState(() => _problem = 'The ticket is too long.');
+      return;
+    }
+    if (problem != null) {
+      showPhoneBanner(context, problem);
+      return;
+    }
+    final text = raw?.trim();
+    if (text == null || text.isEmpty) return;
     setState(() {
       _ticket.text = text;
       _problem = null;
@@ -47,42 +74,46 @@ class _PairingScreenState extends State<PairingScreen> {
   }
 
   Future<void> _scan() async {
+    final route = ModalRoute.of(context);
+    if (_busy || route?.isCurrent != true) return;
+    _pendingPaste = null;
     final code = await Navigator.of(context).push<String>(
-      MaterialPageRoute<String>(builder: (_) => const ScanScreen()),
+      MaterialPageRoute<String>(
+        builder: (_) =>
+            ScanScreen(isPairingTicket: widget.bridge.isPairingTicket),
+      ),
     );
-    if (code == null || !mounted) return;
+    if (code == null || !mounted || route?.isCurrent != true) return;
     setState(() {
-      _ticket.text = code.trim();
+      _ticket.text = code;
       _problem = null;
     });
   }
 
   Future<void> _pair() async {
+    final route = ModalRoute.of(context);
+    if (!_canPair || route?.isCurrent != true) return;
+    _pendingPaste = null;
     final ticket = _ticket.text.trim();
-    if (ticket.isEmpty || _busy) return;
+    final bridge = widget.bridge;
     setState(() {
       _busy = true;
       _problem = null;
     });
-    final api.MachineSummary machine;
+    api.MachineSummary? machine;
+    String? problem;
     try {
-      machine = await widget.bridge.pairMachine(ticket);
+      machine = await bridge.pairMachine(ticket);
+      if (machine == null) {
+        problem = 'Set up the owner on another device first.';
+      }
     } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _problem = _ticket.text.trim() == ticket
-            ? "Couldn't connect to that machine."
-            : null;
-      });
-      return;
+      problem = "Couldn't reach the machine.";
     }
     if (!mounted) return;
-    setState(() {
-      _busy = false;
-      _problem = null;
-    });
-    widget.onPaired(machine);
+    setState(() => _busy = false);
+    if (problem != null) showPhoneBanner(context, problem);
+    if (machine != null && route?.isCurrent == true) widget.onPaired(machine);
   }
 
   @override
@@ -194,7 +225,10 @@ class _PairingScreenState extends State<PairingScreen> {
                         controller: _ticket,
                         enabled: !_busy,
                         onPaste: _paste,
-                        onChanged: () => setState(() => _problem = null),
+                        onChanged: () {
+                          _pendingPaste = null;
+                          setState(() => _problem = null);
+                        },
                       ),
                       const SizedBox(height: 16),
                       TextButton(
@@ -268,6 +302,16 @@ class _TicketField extends StatelessWidget {
     return TextField(
       controller: controller,
       enabled: enabled,
+      obscureText: true,
+      autocorrect: false,
+      enableSuggestions: false,
+      enableIMEPersonalizedLearning: false,
+      inputFormatters: [
+        TextInputFormatter.withFunction(
+          (oldValue, newValue) =>
+              ticketFits(newValue.text) ? newValue : oldValue,
+        ),
+      ],
       onChanged: (_) => onChanged(),
       style: TextStyle(color: colors.textPrimary, fontSize: 15),
       decoration: InputDecoration(

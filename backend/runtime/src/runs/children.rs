@@ -5,7 +5,7 @@ use super::{
     events, lifecycle, service,
 };
 use crate::runs::context::AdmittedRunRequest;
-use crate::storage::db::queries::runs as repository;
+use crate::storage::db::{queries::runs as repository, Database};
 use kanto_contracts::runs::{AgentEvent, AgentRunMode, RunLifecycleState};
 use std::sync::Arc;
 use std::{future::Future, pin::Pin};
@@ -15,6 +15,8 @@ mod admission;
 mod allocation_tests;
 #[cfg(test)]
 mod child_execution_tests;
+#[cfg(all(test, unix))]
+mod project_agent_tests;
 #[cfg(test)]
 mod tests;
 pub(crate) mod worktree;
@@ -48,6 +50,8 @@ pub enum Delegate<'a> {
     Subagent(&'a str),
     Memory,
     #[doc(hidden)]
+    ProjectAgent(super::project_agent::ProjectAgentDelegation<'a>),
+    #[doc(hidden)]
     Workflow(WorkflowDelegation<'a>),
 }
 
@@ -68,10 +72,102 @@ impl<'a> Delegate<'a> {
 pub(crate) struct Launched {
     pub(crate) child_id: String,
     pub(crate) agent_id: String,
-    pub(crate) task: tokio::task::JoinHandle<anyhow::Result<String>>,
+    task: tokio::task::JoinHandle<anyhow::Result<String>>,
+    chat_id: i64,
 }
 
-/// Capacity was accepted even though the checkout could not be dispatched.
+#[derive(Debug)]
+pub(crate) struct JoinedChild {
+    pub(crate) run_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) state: RunLifecycleState,
+    pub(crate) result: anyhow::Result<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UnconfirmedChild {
+    run_id: String,
+    error: Option<anyhow::Error>,
+}
+
+impl std::fmt::Display for UnconfirmedChild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Couldn't confirm worker {} finished. Inspect its run before continuing.",
+            self.run_id
+        )
+    }
+}
+
+impl std::error::Error for UnconfirmedChild {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.as_ref().map(|error| error.root_cause())
+    }
+}
+
+impl Launched {
+    pub(crate) async fn join(
+        self,
+        context: &RunContext<'_>,
+    ) -> Result<JoinedChild, UnconfirmedChild> {
+        let Self {
+            child_id,
+            agent_id,
+            task,
+            ..
+        } = self;
+        let unconfirmed = |error| UnconfirmedChild {
+            run_id: child_id.clone(),
+            error,
+        };
+        let (result, recovery_message) = match task.await {
+            Ok(result) => (result, "Worker failed; work was not replayed."),
+            Err(_) => {
+                let message = "Worker task terminated unexpectedly; inspect retained artifacts before continuing.";
+                (Err(anyhow::anyhow!(message)), message)
+            }
+        };
+        if result.is_err() {
+            recover_child(context, &child_id, recovery_message)
+                .await
+                .map_err(|error| unconfirmed(Some(error)))?;
+        }
+        let state = lifecycle::status(context.database, &child_id)
+            .await
+            .map_err(|error| unconfirmed(Some(error)))?
+            .filter(|state| lifecycle::is_terminal(*state))
+            .ok_or_else(|| unconfirmed(None))?;
+        Ok(JoinedChild {
+            run_id: child_id,
+            agent_id,
+            state,
+            result,
+        })
+    }
+}
+
+impl Launched {
+    /// A script can stop before its run does. Cancel this child, not the
+    /// enclosing run, and let the child's owner finish recording its outcome.
+    pub(crate) async fn wait_foreground(
+        &mut self,
+        database: &Database,
+    ) -> Result<anyhow::Result<String>, tokio::task::JoinError> {
+        tokio::select! {
+            biased;
+            result = &mut self.task => result,
+            _ = crate::codemode::wait_for_script_end() => {
+                if let Err(error) = cancellation::request_cancellation(database, &self.child_id).await {
+                    tracing::warn!(run_id = %self.child_id, %error, "Could not cancel worker after its script stopped");
+                }
+                (&mut self.task).await
+            }
+        }
+    }
+}
+
+/// Capacity was accepted even though the worker could not be started.
 /// Callers must retain this identity and never describe it as an admission refusal.
 #[derive(Debug)]
 pub(crate) struct AdmittedLaunchFailure {
@@ -84,7 +180,7 @@ impl std::fmt::Display for AdmittedLaunchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Worker {} was admitted, but checkout launch failed: {}",
+            "Worker {} was admitted but did not start: {}",
             self.run_id, self.detail
         )
     }
@@ -103,6 +199,7 @@ pub(crate) async fn launch(
     background: bool,
     isolation: bool,
     previous: Option<&str>,
+    tool_call_id: Option<&str>,
 ) -> anyhow::Result<Launched> {
     let depth = child_run_depth(parent_depth)?;
     anyhow::ensure!(
@@ -116,7 +213,7 @@ pub(crate) async fn launch(
             .await?
             .ok_or_else(|| anyhow::anyhow!("Parent run was not found."))?;
     let status = lifecycle::parse_status(&status)?;
-    let parent = AdmittedRunRequest::decode_stored_snapshot(&parent_json)?;
+    let mut parent = AdmittedRunRequest::decode_stored_snapshot(&parent_json)?;
     anyhow::ensure!(
         status == RunLifecycleState::Running
             && stored_depth == parent_depth
@@ -145,26 +242,34 @@ pub(crate) async fn launch(
         // programs. Only a run on this computer may isolate a worker this way.
         if parent.bot_id().is_some() {
             anyhow::ensure!(
-                crate::execution::engine::for_request(&parent, &context.data_dir)?
-                    .unsandboxed_helpers_allowed(),
+                matches!(
+                    parent.engine(),
+                    Some(kanto_contracts::bots::EngineConfig::Host)
+                ),
                 "Worktree isolation runs on this computer, so this bot's engine cannot use it. No worker started."
             );
+        }
+        worktree::require_full_access(&parent)?;
+        worktree::require_live_project(context.database, &parent).await?;
+    }
+    if previous.is_none() && !matches!(delegate, Delegate::Memory | Delegate::ProjectAgent(_)) {
+        anyhow::ensure!(
+            !parent.project_context.missing_skill_capture(),
+            "This run has no saved skill list. Send a new message before delegating."
+        );
+        if let Some((live_run, live)) = &context.delegating_skills {
+            anyhow::ensure!(
+                live_run == parent_run_id && *live == parent.project_context,
+                "Live instructions do not match the saved parent."
+            );
+            parent.project_context = live.clone();
+        } else {
+            parent.project_context.reopen_skills().await?;
         }
     }
     let mut request = match delegate {
         Delegate::Subagent(agent_id) => {
-            let configuration = parent
-                .configuration
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Parent has no frozen configuration."))?;
-            anyhow::ensure!(
-                configuration.preferences.subagents_enabled
-                    && configuration
-                        .agents
-                        .iter()
-                        .any(|agent| agent.id == agent_id && agent.is_subagent),
-                "This subagent is turned off for this run."
-            );
+            let profile = crate::runs::admission::worker_profile(&parent, agent_id)?;
             if let Some(previous) = previous {
                 let mut worker =
                     super::workers::require_descendant(context.database, parent_run_id, previous)
@@ -178,6 +283,11 @@ pub(crate) async fn launch(
                     "Continue this worker from the run one level above it."
                 );
                 crate::policy::access::require_child(&parent, &worker)?;
+                anyhow::ensure!(
+                    !worker.project_context.missing_skill_capture(),
+                    "This worker has no saved skill list. Start a new worker."
+                );
+                worker.project_context.reopen_skills().await?;
                 let names = crate::tools::registry::grantable_names(
                     context.database,
                     &context.credentials,
@@ -201,10 +311,26 @@ pub(crate) async fn launch(
                     &context.credentials,
                     &context.handles,
                     &parent,
-                    agent_id,
+                    profile,
                     assignment,
                 ))
                 .await?
+            }
+        }
+        Delegate::ProjectAgent(target) => {
+            anyhow::ensure!(
+                background && !isolation && previous.is_none(),
+                "A project message must start a background run without a worktree."
+            );
+            #[cfg(unix)]
+            {
+                Box::pin(target.prepare(context, &parent, parent_run_id, tool_call_id, assignment))
+                    .await?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = target;
+                anyhow::bail!("Project messages are unavailable on this runtime.")
             }
         }
         Delegate::Workflow(script) => {
@@ -222,6 +348,20 @@ pub(crate) async fn launch(
             ))
             .await?
         }
+    };
+    let checkout_base = if isolation && previous.is_some() {
+        // Keep isolation in the queued snapshot until the new checkout is attached.
+        let tree = request.worktree.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("The previous worker has no recorded checkout to restore.")
+        })?;
+        anyhow::ensure!(
+            (tree.base.len() == 40 || tree.base.len() == 64)
+                && tree.base.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "The previous worker has no recorded base commit to restore."
+        );
+        Some(tree.base.clone())
+    } else {
+        None
     };
     let worker_agent = request.agent_id().unwrap_or_default().to_owned();
     let child_id = service::new_run_id();
@@ -250,6 +390,12 @@ pub(crate) async fn launch(
             depth,
             background,
             previous,
+            isolation,
+            tool_call_id,
+            match delegate {
+                Delegate::ProjectAgent(target) => Some(target),
+                _ => None,
+            },
             request.clone(),
         ))
         .await
@@ -278,8 +424,15 @@ pub(crate) async fn launch(
             )
             .await?;
             checkout_started = true;
-            let tree =
-                worktree::create(context, &parent, parent_run_id, &child_id, &worker_agent).await?;
+            let tree = worktree::create(
+                context,
+                &parent,
+                parent_run_id,
+                &child_id,
+                &worker_agent,
+                checkout_base.as_deref(),
+            )
+            .await?;
             created = Some(tree.clone());
             let mut isolated = request.clone();
             isolated.worktree = Some(tree);
@@ -323,6 +476,7 @@ pub(crate) async fn launch(
         }
     }
     // A separate task prevents recursive delegation from overflowing the stack.
+    let child_chat = request.chat_id;
     let database = context.database.clone();
     let data_dir = context.data_dir.clone();
     let credential_store = context.credential_store.clone();
@@ -359,13 +513,27 @@ pub(crate) async fn launch(
             .await
         }),
     ) else {
-        return Err(cancellation::RuntimeStopping.into());
+        return Err(AdmittedLaunchFailure {
+            run_id: child_id,
+            agent_id: worker_agent,
+            detail: cancellation::RuntimeStopping.to_string(),
+            uncertain: true,
+        }
+        .into());
     };
     Ok(Launched {
         child_id,
         agent_id: worker_agent,
         task,
+        chat_id: child_chat,
     })
+}
+
+#[derive(Debug)]
+pub struct Delegated {
+    pub run_id: String,
+    pub chat_id: i64,
+    pub output: String,
 }
 
 /// Admit a worker, then either wait for its result or return its handle at once.
@@ -382,38 +550,59 @@ pub fn delegate<'a, 'db: 'a>(
     background: bool,
     isolation: bool,
     previous: Option<&'a str>,
-) -> Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Delegated>> + Send + 'a>> {
+    delegate_with_tool_call(
+        context, parent, chat, depth, delegate, task, background, isolation, previous, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delegate_with_tool_call<'a, 'db: 'a>(
+    context: &'a RunContext<'db>,
+    parent: &'a str,
+    chat: i64,
+    depth: i64,
+    delegate: Delegate<'a>,
+    task: &'a str,
+    background: bool,
+    isolation: bool,
+    previous: Option<&'a str>,
+    tool_call_id: Option<&'a str>,
+) -> Pin<Box<dyn Future<Output = anyhow::Result<Delegated>> + Send + 'a>> {
     Box::pin(async move {
-        let launched = Box::pin(launch(
-            context, parent, chat, depth, delegate, task, background, isolation, previous,
+        let mut launched = Box::pin(launch(
+            context,
+            parent,
+            chat,
+            depth,
+            delegate,
+            task,
+            background,
+            isolation,
+            previous,
+            tool_call_id,
         ))
         .await?;
         if background {
-            return Ok(serde_json::to_string(&WorkerHandle {
-                run_id: launched.child_id,
+            let output = serde_json::to_string(&WorkerHandle {
+                run_id: launched.child_id.clone(),
                 agent_id: launched.agent_id,
                 status: "running",
                 delivery: "The final report reaches you automatically.",
-            })?);
+            })?;
+            return Ok(Delegated {
+                run_id: launched.child_id,
+                chat_id: launched.chat_id,
+                output,
+            });
         }
-        match launched.task.await {
-            Ok(result) => {
-                if result.is_err() {
-                    recover_child(
-                        context,
-                        &launched.child_id,
-                        "Worker failed; work was not replayed.",
-                    )
-                    .await?;
-                }
-                result
-            }
-            Err(_) => {
-                let message = "Worker task terminated unexpectedly; inspect retained artifacts before continuing.";
-                recover_child(context, &launched.child_id, message).await?;
-                anyhow::bail!(message)
-            }
-        }
+        let chat_id = launched.chat_id;
+        let JoinedChild { run_id, result, .. } = launched.join(context).await?;
+        result.map(|output| Delegated {
+            run_id,
+            chat_id,
+            output,
+        })
     })
 }
 
@@ -446,6 +635,7 @@ pub(crate) async fn continue_worker(
         Some(previous),
     )
     .await
+    .map(|delegated| delegated.output)
 }
 
 /// Queue a memory worker; its terminal report confirms storage or failure.
@@ -467,6 +657,7 @@ pub fn tell_memory<'a, 'db: 'a>(
             true,
             false,
             None,
+            None,
         ))
         .await?;
         Ok(())
@@ -480,25 +671,61 @@ pub(crate) async fn settle_orphaned_child_report(
     owner: Arc<coordinator::RunOwner>,
     message: &str,
 ) -> anyhow::Result<bool> {
-    let context = context.with_owner_ref(Some(owner));
-    let context = &context;
-    let Some((status, request, parent_run_id, _, _)) =
-        service::load_execution(context.database, child_id).await?
+    let _owner = owner;
+    settle_unowned_child(context.database, child_id, message).await
+}
+
+/// Caller holds the physical claim and has confirmed no live execution owns the child.
+pub(super) async fn settle_unowned_child(
+    database: &crate::storage::db::Database,
+    child_id: &str,
+    message: &str,
+) -> anyhow::Result<bool> {
+    let Some((status, chat_id, raw)) =
+        repository::children::recovery_snapshot(database, child_id).await?
     else {
         return Ok(false);
     };
-    if parent_run_id.is_none() || lifecycle::is_terminal(status) {
+    let status = lifecycle::parse_status(&status)?;
+    if lifecycle::is_terminal(status) {
         return Ok(false);
     }
-    events::materialize_received_text(context.database, child_id, true).await?;
-    events::persist_unfinished_tools(context.database, request.chat_id, child_id, message).await?;
-    lifecycle::settle(
-        context.database,
-        child_id,
-        lifecycle::TerminalStatus::Interrupted,
-        Some(message),
-    )
-    .await
+    coordinator::recover_received(database, child_id).await?;
+    // A snapshot that cannot be used for execution can still be settled.
+    let checkout = match AdmittedRunRequest::decode_stored_snapshot(&raw) {
+        Ok(request) => worktree::interrupted_checkout(database, &request, child_id).await?,
+        Err(_) => String::new(),
+    };
+    let unfinished = events::UnfinishedTools::load(database, child_id).await?;
+    let mut tx = database.write_transaction().await?;
+    // A durable stop and recovery address the same writer. Whichever wins
+    // determines both the tool results and the terminal state below.
+    let current = repository::lifecycle::agent_run_status_in(&mut tx, child_id)
+        .await?
+        .map(|raw| lifecycle::parse_status(&raw))
+        .transpose()?;
+    let (terminal, message) = match current {
+        Some(RunLifecycleState::Cancelling) => {
+            (lifecycle::TerminalStatus::Cancelled, "Run cancelled.")
+        }
+        Some(RunLifecycleState::Queued | RunLifecycleState::Running) => {
+            (lifecycle::TerminalStatus::Interrupted, message)
+        }
+        _ => {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    };
+    let message = format!("{message}{checkout}");
+    unfinished
+        .persist_in(&mut tx, chat_id, child_id, terminal, &message)
+        .await?;
+    if !lifecycle::settle_in(&mut tx, child_id, terminal, Some(&message), None, None).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(true)
 }
 
 pub(crate) async fn recover_child(
@@ -602,6 +829,14 @@ fn run_worker<'run, 'db: 'run>(
                 crate::workflows::cleanup(context, child_id, chat_id).await?;
             }
         }
+        anyhow::ensure!(
+            !crate::storage::db::queries::providers::pools::has_active_run_reservations(
+                context.database,
+                child_id,
+            )
+            .await?,
+            "Worker provider accounting still needs recovery."
+        );
         // A failed stream's partial answer is not a completed response.
         let keep_answer = result.as_ref().err().is_none_or(|error| {
             coordinator::terminal_for_run_error(error)
@@ -655,6 +890,7 @@ fn run_worker<'run, 'db: 'run>(
                 context.database,
                 chat_id,
                 child_id,
+                terminal,
                 message,
             )
             .await?;

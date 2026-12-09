@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'color_tokens.dart';
+
 import 'rust/api.dart' as api;
 import 'settings/phone_preferences.dart';
 
@@ -17,6 +19,9 @@ Duration phoneMotionDuration(BuildContext context, int milliseconds) =>
     : Duration(milliseconds: milliseconds);
 
 const phoneEaseOut = Cubic(.22, 1, .36, 1);
+
+/// The mock's phone sheet slide (`phone-sheet-in`, 280 ms in, 200 ms out).
+const phoneSheetEase = Cubic(.333333, 1, .666667, 1);
 const phoneEaseIn = Cubic(.4, 0, 1, 1);
 const phoneDrawerEase = Cubic(.333333, 1, .666667, 1);
 
@@ -48,27 +53,8 @@ class _PhoneDialogRoute<T> extends RawDialogRoute<T> {
          barrierDismissible: true,
          barrierColor: const Color(0x99000000),
          transitionDuration: duration,
-         transitionBuilder: (context, animation, _, child) {
-           final leaving = animation.status == AnimationStatus.reverse;
-           final progress = leaving
-               ? 1 - phoneEaseIn.transform(1 - animation.value)
-               : phoneEaseOut.transform(animation.value);
-           final opacity = leaving
-               ? progress
-               : phoneEaseOut.transform(
-                   (animation.value * 220 / 180).clamp(0, 1),
-                 );
-           return Opacity(
-             opacity: opacity,
-             child: Transform.translate(
-               offset: Offset(0, 4 * (1 - progress)),
-               child: Transform.scale(
-                 scale: .98 + .02 * progress,
-                 child: child,
-               ),
-             ),
-           );
-         },
+         transitionBuilder: (_, animation, _, child) =>
+             _PhoneDialogTransition(animation: animation, child: child),
        );
 
   final Duration reverseDuration;
@@ -76,15 +62,91 @@ class _PhoneDialogRoute<T> extends RawDialogRoute<T> {
   Duration get reverseTransitionDuration => reverseDuration;
 }
 
+class _PhoneDialogTransition extends StatefulWidget {
+  const _PhoneDialogTransition({required this.animation, required this.child});
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_PhoneDialogTransition> createState() => _PhoneDialogTransitionState();
+}
+
+class _PhoneDialogTransitionState extends State<_PhoneDialogTransition> {
+  late final _progress = CurvedAnimation(
+    parent: widget.animation,
+    curve: phoneEaseOut,
+    reverseCurve: phoneEaseIn.flipped,
+  );
+  late final _opacity = CurvedAnimation(
+    parent: widget.animation,
+    curve: const Interval(0, 180 / 220, curve: phoneEaseOut),
+    reverseCurve: phoneEaseIn.flipped,
+  );
+
+  @override
+  void dispose() {
+    _progress.dispose();
+    _opacity.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final progress = _progress.value;
+    return Opacity(
+      opacity: _opacity.value,
+      child: Transform.translate(
+        offset: Offset(0, 4 * (1 - progress)),
+        child: Transform.scale(
+          scale: .98 + .02 * progress,
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+/// Disposes [notifiers] when this leaves the tree. A sheet's future completes
+/// when it starts closing, while its fields still build through the closing
+/// animation, so controllers made for a sheet are disposed here, not after the
+/// await.
+class DisposeWhenGone extends StatefulWidget {
+  const DisposeWhenGone({
+    super.key,
+    required this.notifiers,
+    required this.child,
+  });
+
+  final List<ChangeNotifier> notifiers;
+  final Widget child;
+
+  @override
+  State<DisposeWhenGone> createState() => _DisposeWhenGoneState();
+}
+
+class _DisposeWhenGoneState extends State<DisposeWhenGone> {
+  @override
+  void dispose() {
+    for (final notifier in widget.notifiers) {
+      notifier.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+}
+
 /// A bottom picker uses the web's slide curve, not Material's sheet curve.
 Future<T?> showPhoneSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
-  int milliseconds = 220,
-  int reverseMilliseconds = 180,
-  Curve curve = phoneEaseOut,
+  int milliseconds = 280,
+  int reverseMilliseconds = 200,
+  Curve curve = phoneSheetEase,
   Color? backgroundColor,
-  Color barrierColor = const Color(0x99000000),
+  Color barrierColor = const Color(0x4D000000),
 }) {
   final navigator = Navigator.of(context);
   final themes = InheritedTheme.capture(from: context, to: navigator.context);
@@ -101,25 +163,21 @@ Future<T?> showPhoneSheet<T>({
             padding: EdgeInsets.only(
               bottom: MediaQuery.viewInsetsOf(context).bottom,
             ),
-            child: SlideTransition(
-              position:
-                  Tween<Offset>(
-                    begin: const Offset(0, 1),
-                    end: Offset.zero,
-                  ).animate(
-                    CurvedAnimation(
-                      parent: animation,
-                      curve: curve,
-                      reverseCurve: curve.flipped,
-                    ),
-                  ),
+            child: _PhoneSlide(
+              animation: animation,
+              curve: curve,
+              from: const Offset(0, 1),
               child: Material(
-                color: backgroundColor ?? Theme.of(context).colorScheme.surface,
+                color: backgroundColor ?? KantoColors.of(context).content,
                 borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(16),
+                  top: Radius.circular(23.4),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: Builder(builder: builder),
+                child: MediaQuery.removeViewInsets(
+                  context: context,
+                  removeBottom: true,
+                  child: Builder(builder: builder),
+                ),
               ),
             ),
           ),
@@ -162,23 +220,30 @@ class _PhoneCollapseState extends State<PhoneCollapse>
     value: widget.open ? 1 : 0,
   );
 
+  bool _reduced = false;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _update();
+    final reduced = phoneReducedMotion(context);
+    if (reduced && !_reduced) _animation.value = widget.open ? 1 : 0;
+    _reduced = reduced;
   }
 
   @override
   void didUpdateWidget(PhoneCollapse oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _update();
-  }
-
-  void _update() {
-    _animation.animateTo(
-      widget.open ? 1 : 0,
-      duration: phoneMotionDuration(context, 180),
-    );
+    if (oldWidget.open == widget.open) return;
+    final target = widget.open ? 1.0 : 0.0;
+    if (_reduced) {
+      _animation.value = target;
+    } else {
+      _animation.animateTo(
+        target,
+        duration: const Duration(milliseconds: 180),
+        curve: widget.open ? phoneEaseOut : phoneEaseIn,
+      );
+    }
   }
 
   @override
@@ -192,11 +257,10 @@ class _PhoneCollapseState extends State<PhoneCollapse>
     animation: _animation,
     child: widget.child,
     builder: (context, child) {
-      double progress(double value) => widget.open
-          ? phoneEaseOut.transform(value)
-          : 1 - phoneEaseIn.transform(1 - value);
-      return Offstage(
-        offstage: _animation.value == 0,
+      final progress = _animation.value;
+      if (!widget.open && progress == 0) return const SizedBox.shrink();
+      return ExcludeFocus(
+        excluding: !widget.open,
         child: IgnorePointer(
           ignoring: !widget.open,
           child: ExcludeSemantics(
@@ -204,9 +268,9 @@ class _PhoneCollapseState extends State<PhoneCollapse>
             child: ClipRect(
               child: Align(
                 alignment: Alignment.topCenter,
-                heightFactor: progress(_animation.value),
+                heightFactor: progress,
                 child: Opacity(
-                  opacity: progress((_animation.value * 180 / 150).clamp(0, 1)),
+                  opacity: (progress * 180 / 150).clamp(0, 1),
                   child: child,
                 ),
               ),
@@ -218,20 +282,18 @@ class _PhoneCollapseState extends State<PhoneCollapse>
   );
 }
 
-/// Web's rise/drop entrance, including staggered search results.
+/// The transcript's rise/drop entrance.
 class PhoneAppear extends StatelessWidget {
   const PhoneAppear({
     super.key,
     required this.child,
     this.milliseconds = 220,
     this.animate = true,
-    this.delay = 0,
     this.offset = const Offset(0, 6),
   });
   final Widget child;
   final int milliseconds;
   final bool animate;
-  final int delay;
   final Offset offset;
 
   @override
@@ -240,8 +302,8 @@ class PhoneAppear extends StatelessWidget {
       begin: !animate || phoneReducedMotion(context) ? 1 : 0,
       end: 1,
     ),
-    duration: phoneMotionDuration(context, milliseconds + delay),
-    curve: Interval(delay / (milliseconds + delay), 1, curve: phoneEaseOut),
+    duration: phoneMotionDuration(context, milliseconds),
+    curve: phoneEaseOut,
     child: child,
     builder: (context, value, child) => Opacity(
       opacity: value,
@@ -260,16 +322,49 @@ Route<void> phonePanelRoute(
   transitionDuration: phoneMotionDuration(context, milliseconds),
   reverseTransitionDuration: phoneMotionDuration(context, milliseconds),
   pageBuilder: (context, animation, secondaryAnimation) => builder(context),
-  transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-      SlideTransition(
-        position: Tween<Offset>(begin: const Offset(1, 0), end: Offset.zero)
-            .animate(
-              CurvedAnimation(
-                parent: animation,
-                curve: curve,
-                reverseCurve: curve.flipped,
-              ),
-            ),
-        child: child,
-      ),
+  transitionsBuilder: (_, animation, _, child) => _PhoneSlide(
+    animation: animation,
+    curve: curve,
+    from: const Offset(1, 0),
+    child: child,
+  ),
 );
+
+class _PhoneSlide extends StatefulWidget {
+  const _PhoneSlide({
+    required this.animation,
+    required this.curve,
+    required this.from,
+    required this.child,
+  });
+
+  final Animation<double> animation;
+  final Curve curve;
+  final Offset from;
+  final Widget child;
+
+  @override
+  State<_PhoneSlide> createState() => _PhoneSlideState();
+}
+
+class _PhoneSlideState extends State<_PhoneSlide> {
+  late final _curve = CurvedAnimation(
+    parent: widget.animation,
+    curve: widget.curve,
+    reverseCurve: widget.curve.flipped,
+  );
+  late final _position = Tween<Offset>(
+    begin: widget.from,
+    end: Offset.zero,
+  ).animate(_curve);
+
+  @override
+  void dispose() {
+    _curve.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      SlideTransition(position: _position, child: widget.child);
+}

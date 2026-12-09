@@ -3,7 +3,7 @@
 //! rate-limit policy stay with the identity domain owner; these functions only
 //! perform explicit scoped reads/writes and return typed records.
 
-use crate::storage::db::Database;
+use crate::storage::db::{Database, Transaction};
 
 /// Exact noncaller visibility subjects for disposable tool fixtures. No password
 /// or authenticated session is created by this storage-only helper.
@@ -71,25 +71,33 @@ pub async fn session_principal(
 }
 
 pub async fn delete_session(database: &Database, token_hash: &str) -> anyhow::Result<()> {
-    let sql = "delete from auth_sessions where token_hash=$1";
-    {
-        let pool = database.pool();
-        sqlx::query(sql).bind(token_hash).execute(pool).await?;
-    }
-    collect_session_epochs(database).await?;
-    Ok(())
+    let mut tx = database.write_transaction().await?;
+    sqlx::query("delete from auth_sessions where token_hash=$1")
+        .bind(token_hash)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    collect_session_epochs(&mut tx).await?;
+    tx.commit().await
 }
 
 /// Keep counters referenced by saved permissions or retained run proofs. Identity
 /// can also be used without the connector schema (for example during setup).
-async fn collect_session_epochs(database: &Database) -> anyhow::Result<()> {
+async fn collect_session_epochs(tx: &mut Transaction<'_>) -> anyhow::Result<()> {
     let installed: bool = sqlx::query_scalar("select exists(select 1 from sqlite_schema where type='table' and name='connector_authority_epochs')")
-        .fetch_one(database.pool()).await?;
+        .fetch_one(&mut **tx.transaction_mut()).await?;
     if installed {
         sqlx::query("delete from connector_authority_epochs where kind='session' and not exists(select 1 from auth_sessions s where s.token_hash=connector_authority_epochs.id) and not exists(select 1 from connector_sender_grants g where g.granting_session=connector_authority_epochs.id) and not exists(select 1 from run_original_authority_roots r where r.session_hash=connector_authority_epochs.id)")
-            .execute(database.pool()).await?;
+            .execute(&mut **tx.transaction_mut()).await?;
     }
     Ok(())
+}
+
+async fn prune_sessions(tx: &mut Transaction<'_>, now: i64) -> anyhow::Result<()> {
+    sqlx::query("delete from auth_sessions where expires_at<=$1")
+        .bind(now)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    collect_session_epochs(tx).await
 }
 
 /// One atomic attempt-budget claim. The conditional upsert counts only when the
@@ -147,33 +155,6 @@ pub async fn password_credential(
     }
 }
 
-/// Persist a session after pruning rows that can no longer authenticate anyone.
-pub async fn create_session(
-    database: &Database,
-    token_hash: &str,
-    user_id: &str,
-    expires_at: i64,
-    created_at: i64,
-) -> anyhow::Result<()> {
-    let sql =
-        "insert into auth_sessions(token_hash,user_id,expires_at,created_at) values($1,$2,$3,$4)";
-    {
-        let pool = database.pool();
-        sqlx::query("delete from auth_sessions where expires_at<=$1")
-            .bind(created_at)
-            .execute(pool)
-            .await?;
-        sqlx::query(sql)
-            .bind(token_hash)
-            .bind(user_id)
-            .bind(expires_at)
-            .bind(created_at)
-            .execute(pool)
-            .await?;
-    }
-    Ok(())
-}
-
 /// Password verification happens outside SQLite; publish only if that hash is still current.
 pub async fn create_verified_session(
     database: &Database,
@@ -183,19 +164,16 @@ pub async fn create_verified_session(
     created_at: i64,
     password_hash: Option<&str>,
 ) -> anyhow::Result<()> {
-    sqlx::query("delete from auth_sessions where expires_at<=$1")
-        .bind(created_at)
-        .execute(database.pool())
-        .await?;
-    collect_session_epochs(database).await?;
+    let mut tx = database.write_transaction().await?;
+    prune_sessions(&mut tx, created_at).await?;
     let changed = sqlx::query("insert into auth_sessions(token_hash,user_id,expires_at,created_at) select $1,$2,$3,$4 where exists(select 1 from users where id=$2 and enabled=true) and ($5 is null or exists(select 1 from password_credentials where user_id=$2 and password_hash=$5))")
         .bind(token_hash).bind(user_id).bind(expires_at).bind(created_at).bind(password_hash)
-        .execute(database.pool()).await?.rows_affected();
+        .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     anyhow::ensure!(
         changed == 1,
         "Password changed during sign-in; sign in again."
     );
-    Ok(())
+    tx.commit().await
 }
 
 pub async fn username(database: &Database, user_id: &str) -> anyhow::Result<Option<String>> {
@@ -333,24 +311,28 @@ pub async fn create_web_link(
 pub async fn claim_web_link(
     database: &Database,
     token_hash: &str,
-    now: i64,
     session_hash: &str,
-    expires_at: i64,
-) -> anyhow::Result<Option<String>> {
+    session_seconds: i64,
+) -> anyhow::Result<Option<(String, i64)>> {
     let sql = "delete from auth_links where token_hash=$1 and expires_at>$2 returning user_id";
     let mut tx = database.write_transaction().await?;
+    let now = i64::try_from(crate::storage::unix_timestamp()?)?;
+    let expires_at = now
+        .checked_add(session_seconds)
+        .ok_or_else(|| anyhow::anyhow!("Invalid session time."))?;
     let user: Option<String> = sqlx::query_scalar(sql)
         .bind(token_hash)
         .bind(now)
         .fetch_optional(&mut **tx.transaction_mut())
         .await?;
     if let Some(user) = &user {
+        prune_sessions(&mut tx, now).await?;
         sqlx::query("insert into auth_sessions(token_hash,user_id,expires_at,created_at) values($1,$2,$3,$4)")
             .bind(session_hash).bind(user).bind(expires_at).bind(now)
             .execute(&mut **tx.transaction_mut()).await?;
     }
     tx.commit().await?;
-    Ok(user)
+    Ok(user.map(|id| (id, expires_at)))
 }
 
 /// The stored password hash of a user, or `None` while no password is set.

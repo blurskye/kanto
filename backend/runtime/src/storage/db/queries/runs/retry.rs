@@ -16,14 +16,12 @@ const NO_SUCCESSOR: &str = "not exists(select 1 from agent_runs newer where newe
     and newer.parent_run_id is null and newer.rowid>r.rowid)
     and not exists(select 1 from run_retry_receipts retry where retry.source_run_id=r.id)";
 const RETRYABLE: &str = "r.previous_run_id is null
-    and not exists(select 1 from task_executions t where t.chat_id=r.chat_id)
+    and not exists(select 1 from task_executions t where t.chat_id=r.chat_id or t.run_id=r.id)
     and not exists(select 1 from connector_conversations t where t.chat_id=r.chat_id)
     and not exists(select 1 from agent_run_events e where e.run_id=r.id
         and json_extract(e.event_json,'$.outcome')='unknown')";
-const USER_TURN: &str = "m.id=coalesce(r.user_turn_message_id,(
-    select s.user_message_id from composer_submission_receipts s
-    where s.run_id=r.id and s.principal_id=$1 and s.runtime_id=$4
-)) and m.chat_id=r.chat_id and m.role='user' and not m.steered";
+const USER_TURN: &str =
+    "m.id=r.user_turn_message_id and m.chat_id=r.chat_id and m.role='user' and not m.steered";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SourceTurn {
@@ -49,7 +47,6 @@ pub(crate) async fn source(
         .bind(owner)
         .bind(&request.source_run_id)
         .bind(request.chat_id)
-        .bind(&request.runtime_id)
         .fetch_optional(&mut **tx.transaction_mut())
         .await?;
     row.map(|(snapshot, message_id, prompt, attachments)| {
@@ -75,24 +72,27 @@ pub(crate) async fn transcript_notice(
     message: i64,
 ) -> anyhow::Result<Option<FailedRunNotice>> {
     let mut sql = sqlx::QueryBuilder::new(format!(
-        "select r.id,m.id is not null and ({RETRYABLE}) from {VISIBLE_RUN_FROM}
+        "select r.id,m.id is not null and ({RETRYABLE}),substr(r.error,1,{read}) from {VISIBLE_RUN_FROM}
          left join messages m on {USER_TURN}
          where r.terminal_message_id=$2 and r.chat_id=$3 and {VISIBLE_RUN_WHERE}
-             and {FAILED_ROOT} and {NOT_USAGE_LIMIT} and {NO_SUCCESSOR}"
+             and {FAILED_ROOT} and {NOT_USAGE_LIMIT} and {NO_SUCCESSOR}",
+        read = crate::runs::failure::READ_CHARS
     ));
-    let row: Option<(String, bool)> = sql
+    let row: Option<(String, bool, Option<String>)> = sql
         .build_query_as()
         .bind(principal)
         .bind(message)
         .bind(chat)
-        // History uses the canonical user-turn link written by current admission.
-        // Only a mutation/status request carries a runtime-scoped receipt reference.
-        .bind(None::<&str>)
         .fetch_optional(database.pool())
         .await?;
-    Ok(row.map(|(run_id, retry_allowed)| FailedRunNotice {
+    let Some((run_id, retry_allowed, error)) = row else {
+        return Ok(None);
+    };
+    let scrubber = crate::runs::failure::scrubber(database).await;
+    Ok(Some(FailedRunNotice {
         run_id,
         retry_allowed,
+        reason: crate::runs::failure::reason(scrubber.as_ref(), error.as_deref()),
     }))
 }
 

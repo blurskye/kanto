@@ -25,11 +25,11 @@ fn session() -> Session {
 fn request(session: &Session, generation: u64) -> RequestOwner {
     RequestOwner::capture(TabId(1), session, 1, generation, CHAT)
 }
-fn snapshot(mode: MemoryMode, revision: i64) -> MemorySettingsSnapshot {
+fn snapshot(mode: MemoryLayers, revision: i64) -> MemorySettingsSnapshot {
     MemorySettingsSnapshot {
         revision,
         settings: MemorySettings {
-            mode,
+            layers: mode,
             ..Default::default()
         },
     }
@@ -68,7 +68,7 @@ fn reply(job: Job, result: Result<Data, ClientError>) -> Outcome {
     }
 }
 /// A panel that has read the settings and what the saved mode shows.
-fn open(mode: MemoryMode, content: Content) -> (Owner, Session) {
+fn open(mode: MemoryLayers, content: Content) -> (Owner, Session) {
     let session = session();
     let mut owner = Owner::default();
     let job = owner.open(request(&session, 1)).unwrap();
@@ -97,11 +97,6 @@ fn down(owner: &mut Owner, times: usize) {
     for _ in 0..times {
         press(owner, KeyCode::Down);
     }
-}
-/// Replaces the budget while its row is selected.
-fn type_budget(owner: &mut Owner, text: &str) {
-    ctrl(owner, 'u');
-    type_text(owner, text);
 }
 fn request_of(action: Option<Action>) -> Operation {
     match action {
@@ -166,11 +161,10 @@ fn rendered(owner: &Owner) -> String {
         .unwrap();
     draw_text(&mut terminal)
 }
-/// A panel whose budget write was sent and never answered.
+/// A panel whose layers write was sent and never answered.
 fn unconfirmed() -> (Owner, Session, SubmitMemoryOperation) {
-    let (mut owner, session) = open(MemoryMode::File, Content::File(Ok(String::new())));
-    down(&mut owner, 1);
-    type_budget(&mut owner, "3000");
+    let (mut owner, session) = open(MemoryLayers::FOLDER, Content::Nothing);
+    press(&mut owner, KeyCode::Right);
     let sent = write(ctrl(&mut owner, 's'));
     let job = start(&mut owner, &session, 2, Operation::Submit(sent.clone()));
     assert!(owner.blockers().pending_effect);
@@ -184,18 +178,15 @@ fn unconfirmed() -> (Owner, Session, SubmitMemoryOperation) {
 #[test]
 fn rows_follow_the_apps_page_for_each_mode() {
     let rows = |mode, content| open(mode, content).0.rows();
-    assert!(rows(MemoryMode::Off, Content::Nothing) == [Row::Mode]);
-    assert!(
-        rows(MemoryMode::File, Content::File(Ok(String::new())))
-            == [Row::Mode, Row::Budget, Row::File]
-    );
+    assert!(rows(MemoryLayers::OFF, Content::Nothing) == [Row::Mode]);
+    assert!(rows(MemoryLayers::FOLDER, Content::Nothing) == [Row::Mode]);
     assert!(
         rows(
-            MemoryMode::Direct,
+            MemoryLayers::LEARNER,
             memories(vec![memory("a", 1), memory("b", 1)], true)
         ) == [
             Row::Mode,
-            Row::Budget,
+            Row::AgentModel,
             Row::Search,
             Row::Memory(0),
             Row::Memory(1),
@@ -203,8 +194,8 @@ fn rows_follow_the_apps_page_for_each_mode() {
         ]
     );
     assert!(
-        rows(MemoryMode::Agent, memories(vec![], false))
-            == [Row::Mode, Row::AgentModel, Row::Budget, Row::Search]
+        rows(MemoryLayers::LEARNER, memories(vec![], false))
+            == [Row::Mode, Row::AgentModel, Row::Search]
     );
 }
 
@@ -216,24 +207,22 @@ fn memories_need_a_saved_chat() {
         .open(RequestOwner::capture(TabId(1), &session, 1, 1, 0))
         .unwrap();
     let loaded = Data::Loaded {
-        snapshot: snapshot(MemoryMode::Direct, 3),
+        snapshot: snapshot(MemoryLayers::LEARNER, 3),
         content: Content::Nothing,
     };
     owner.accept(reply(job, Ok(loaded)));
-    assert!(owner.rows() == [Row::Mode, Row::Budget]);
+    assert!(owner.rows() == [Row::Mode, Row::AgentModel]);
     assert!(rendered(&owner).contains("No saved memories yet."));
 }
 
 #[test]
 fn the_panel_uses_the_labels_of_the_apps_page() {
-    let (owner, _) = open(MemoryMode::Agent, memories(vec![memory("a", 1)], false));
+    let (owner, _) = open(MemoryLayers::LEARNER, memories(vec![memory("a", 1)], false));
     let text = rendered(&owner);
     for label in [
         "Dedicated memory agent",
         "Agent model",
-        "Same as the chat",
-        "Memory size (tokens)",
-        "2000",
+        "DeepSeek V4.1 Flash",
         "Saved memories",
         "Search memories",
         "Coffee",
@@ -241,7 +230,7 @@ fn the_panel_uses_the_labels_of_the_apps_page() {
     ] {
         assert!(text.contains(label), "{label}");
     }
-    let (off, _) = open(MemoryMode::Off, Content::Nothing);
+    let (off, _) = open(MemoryLayers::OFF, Content::Nothing);
     let text = rendered(&off);
     assert!(text.contains(" Off  ▾ "));
     assert!(!text.contains("[ ] Off"));
@@ -249,48 +238,8 @@ fn the_panel_uses_the_labels_of_the_apps_page() {
 }
 
 #[test]
-fn mode_and_budget_edits_become_one_settings_write() {
-    let (mut owner, _) = open(MemoryMode::Direct, memories(vec![], false));
-    owner.saved.as_mut().unwrap().settings.embedding_descriptor = Some("space".into());
-    assert!(!owner.blockers().dirty);
-    press(&mut owner, KeyCode::Right);
-    assert!(owner.blockers().dirty);
-    down(&mut owner, 2);
-    type_budget(&mut owner, "4096");
-    let sent = write(ctrl(&mut owner, 's'));
-    let MemoryOperationIntent::Settings(save) = &sent.intent else {
-        panic!("expected a settings write")
-    };
-    assert_eq!(save.value.revision, 3);
-    assert_eq!(save.value.settings.mode, MemoryMode::Agent);
-    assert_eq!(save.value.settings.context_budget_tokens, 4096);
-    assert_eq!(
-        save.value.settings.embedding_descriptor.as_deref(),
-        Some("space")
-    );
-    assert!(save.operation_id.starts_with("memory:"));
-}
-
-#[test]
-fn a_budget_outside_the_range_is_not_sent() {
-    let (mut owner, _) = open(MemoryMode::File, Content::File(Ok(String::new())));
-    down(&mut owner, 1);
-    type_budget(&mut owner, "100");
-    assert!(ctrl(&mut owner, 's').is_none());
-    assert!(owner.status.contains("between 256 and 8192"));
-    assert!(rendered(&owner).contains("Enter a budget between 256 and 8192 tokens to save."));
-    type_budget(&mut owner, "02000");
-    assert!(
-        !owner.settings_dirty(),
-        "a padded number is the saved budget"
-    );
-    assert!(ctrl(&mut owner, 's').is_none());
-    assert_eq!(owner.status, "No changes to save.");
-}
-
-#[test]
 fn the_memory_agent_can_use_the_chats_model_as_a_direct_account_model() {
-    let (mut owner, _) = open(MemoryMode::Agent, memories(vec![], false));
+    let (mut owner, _) = open(MemoryLayers::LEARNER, memories(vec![], false));
     let pin = ModelPin {
         provider_id: "openai".into(),
         account_id: "work".into(),
@@ -316,7 +265,7 @@ fn the_memory_agent_can_use_the_chats_model_as_a_direct_account_model() {
     assert!(save.value.settings.agent_model == direct);
     owner.input(&right, Some(&pin));
     assert!(owner.agent_model.is_none());
-    assert_eq!(owner.agent_model_label(), "Same as the chat");
+    assert_eq!(owner.agent_model_label(), "DeepSeek V4.1 Flash");
 }
 
 #[test]
@@ -325,7 +274,7 @@ fn a_write_without_a_reply_is_checked_and_never_sent_again() {
     assert!(owner.lost.is_some());
     assert!(owner.blockers().pending_effect && owner.blockers().dirty);
     assert!(ctrl(&mut owner, 's').is_none());
-    assert_eq!(owner.status, "Couldn't confirm the save. Try again.");
+    assert_eq!(owner.status, "Couldn't confirm the save.");
     let Operation::Check(checked) = request_of(press(&mut owner, KeyCode::F(5))) else {
         panic!("F5 should check the write")
     };
@@ -335,8 +284,8 @@ fn a_write_without_a_reply_is_checked_and_never_sent_again() {
     assert!(owner.lost.is_none());
     let saved = owner.saved.as_ref().unwrap();
     assert_eq!(
-        (saved.revision, saved.settings.context_budget_tokens),
-        (4, 3000)
+        (saved.revision, saved.settings.layers),
+        (4, MemoryLayers::LEARNER)
     );
     assert!(!owner.blockers().dirty && !owner.blockers().pending_effect);
 }
@@ -356,14 +305,13 @@ fn a_check_that_finds_nothing_lets_the_user_save_again() {
 
 #[test]
 fn a_refused_write_keeps_the_edit() {
-    let (mut owner, session) = open(MemoryMode::File, Content::File(Ok(String::new())));
-    down(&mut owner, 1);
-    type_budget(&mut owner, "3000");
+    let (mut owner, session) = open(MemoryLayers::FOLDER, Content::Nothing);
+    press(&mut owner, KeyCode::Right);
     let sent = write(ctrl(&mut owner, 's'));
     let job = start(&mut owner, &session, 2, Operation::Submit(sent));
     owner.accept(reply(job, Err(ClientError::Forbidden)));
     assert!(owner.lost.is_none() && owner.settings_dirty());
-    assert!(owner.status == "Couldn't save. Try again.");
+    assert!(owner.status == "Couldn't save.");
     let sent = write(ctrl(&mut owner, 's'));
     let job = start(&mut owner, &session, 3, Operation::Submit(sent.clone()));
     let refusal = MemoryOperationOutcome::Refused(MemoryOperationRefusal::VersionConflict);
@@ -373,95 +321,9 @@ fn a_refused_write_keeps_the_edit() {
 }
 
 #[test]
-fn the_memory_file_saves_against_the_text_it_was_loaded_with() {
-    let (mut owner, session) = open(MemoryMode::File, Content::File(Ok("one".into())));
-    down(&mut owner, 2);
-    press(&mut owner, KeyCode::Enter);
-    assert!(owner.screen == Screen::File);
-    type_text(&mut owner, " two");
-    let Operation::SaveFile { expected, text } = request_of(ctrl(&mut owner, 's')) else {
-        panic!("expected a file save")
-    };
-    assert_eq!((expected.as_str(), text.as_str()), ("one", "one two"));
-    let job = start(
-        &mut owner,
-        &session,
-        2,
-        Operation::SaveFile { expected, text },
-    );
-    type_text(&mut owner, "!");
-    assert_eq!(
-        owner.file.as_ref().unwrap().text,
-        "one two",
-        "no typing while saving"
-    );
-    owner.accept(reply(job, Ok(Data::FileSaved)));
-    let file = owner.file.as_ref().unwrap();
-    assert_eq!(
-        (file.loaded.as_str(), file.state),
-        ("one two", FileState::Ready)
-    );
-    assert!(!owner.blockers().dirty);
-}
-
-#[test]
-fn a_changed_file_is_offered_next_to_the_unsaved_text() {
-    let (mut owner, session) = open(MemoryMode::File, Content::File(Ok("one".into())));
-    down(&mut owner, 2);
-    press(&mut owner, KeyCode::Enter);
-    type_text(&mut owner, "!");
-    let save = request_of(ctrl(&mut owner, 's'));
-    let job = start(&mut owner, &session, 2, save);
-    owner.accept(reply(job, Err(ClientError::Conflict)));
-    let file = owner.file.as_ref().unwrap();
-    assert_eq!(
-        (file.text.as_str(), file.state),
-        ("one!", FileState::Changed)
-    );
-    assert!(ctrl(&mut owner, 's').is_none());
-    assert_eq!(owner.status, "Couldn't confirm the save. Try again.");
-    let reload = request_of(press(&mut owner, KeyCode::F(5)));
-    assert!(matches!(&reload, Operation::Refresh(read) if read.mode == MemoryMode::File));
-    let job = start(&mut owner, &session, 3, reload);
-    let theirs = Content::File(Ok("theirs".into()));
-    owner.accept(reply(job, Ok(Data::Refreshed(theirs))));
-    let file = owner.file.as_ref().unwrap();
-    assert_eq!(
-        (file.text.as_str(), file.incoming.as_deref()),
-        ("one!", Some("theirs"))
-    );
-    assert!(rendered(&owner).contains("theirs"));
-    press(&mut owner, KeyCode::Char('n'));
-    let Operation::SaveFile { expected, text } = request_of(ctrl(&mut owner, 's')) else {
-        panic!("expected a file save")
-    };
-    assert_eq!((expected.as_str(), text.as_str()), ("theirs", "one!"));
-}
-
-#[test]
-fn hiding_the_panel_keeps_unsaved_text_and_the_settings_root_shows_it_again() {
-    let (mut owner, _) = open(MemoryMode::File, Content::File(Ok("one".into())));
-    down(&mut owner, 2);
-    press(&mut owner, KeyCode::Enter);
-    type_text(&mut owner, "!");
-    assert!(press(&mut owner, KeyCode::Esc).is_none());
-    assert!(owner.screen == Screen::Rows && owner.visible);
-    assert!(matches!(
-        press(&mut owner, KeyCode::Esc),
-        Some(Action::Closed)
-    ));
-    assert!(!owner.visible && owner.blockers().dirty);
-    let mut settings = SettingsOwner::default();
-    settings.memory = owner;
-    assert!(!settings.visible() && settings.blockers().dirty);
-    settings.retained();
-    assert!(settings.visible() && settings.memory.visible && !settings.visible);
-}
-
-#[test]
 fn pin_and_delete_use_the_version_that_is_listed() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -511,7 +373,7 @@ fn pin_and_delete_use_the_version_that_is_listed() {
 #[test]
 fn a_refresh_replaces_the_text_of_an_open_record() {
     let (mut owner, _) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -533,7 +395,7 @@ fn a_refresh_replaces_the_text_of_an_open_record() {
 #[test]
 fn a_dirty_memory_missing_after_refresh_can_be_reopened_and_discarded() {
     let (mut owner, _) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -559,7 +421,7 @@ fn a_dirty_memory_missing_after_refresh_can_be_reopened_and_discarded() {
 #[test]
 fn a_pin_keeps_unsaved_text_on_the_version_it_was_typed_against() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -585,7 +447,7 @@ fn a_pin_keeps_unsaved_text_on_the_version_it_was_typed_against() {
 #[test]
 fn a_second_pin_does_not_rebase_an_unsaved_draft() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -617,7 +479,7 @@ fn a_second_pin_does_not_rebase_an_unsaved_draft() {
 #[test]
 fn a_saved_draft_is_clean_after_its_acknowledgement() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -641,7 +503,7 @@ fn a_saved_draft_is_clean_after_its_acknowledgement() {
 #[test]
 fn an_edited_memory_is_sent_whole_and_a_blank_title_is_not() {
     let (mut owner, _) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     down(&mut owner, 3);
@@ -670,7 +532,6 @@ fn app() -> TuiApp {
         no_color: false,
         access: None,
         codemode: kanto_contracts::configuration::Codemode::Only,
-        extension_count: 0,
     })
 }
 fn app_key(app: &mut TuiApp, code: KeyCode, modifiers: KeyModifiers) {
@@ -694,8 +555,8 @@ fn the_memory_command_opens_the_panel_and_a_write_needs_the_runtime() {
         .owner
         .clone();
     let loaded = Data::Loaded {
-        snapshot: snapshot(MemoryMode::File, 3),
-        content: Content::File(Ok("one".into())),
+        snapshot: snapshot(MemoryLayers::FOLDER, 3),
+        content: Content::Nothing,
     };
     app.apply_completion(Completion::MemorySettings(Outcome {
         owner,
@@ -705,17 +566,13 @@ fn the_memory_command_opens_the_panel_and_a_write_needs_the_runtime() {
     let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
     crate::tui::terminal::draw(&mut terminal, &mut app).unwrap();
     let text = draw_text(&mut terminal);
-    assert!(text.contains("Memory file only") && text.contains("1 line"));
+    assert!(text.contains("Memory file only"));
 
-    app_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
-    app_key(&mut app, KeyCode::Char('u'), KeyModifiers::CONTROL);
-    for c in "3000".chars() {
-        app_key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
-    }
+    app_key(&mut app, KeyCode::Right, KeyModifiers::NONE);
     app_key(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL);
     let panel = &app.selected().transcript.settings.memory;
     assert!(panel.pending.is_none() && panel.settings_dirty());
-    assert!(panel.status == "Couldn't save. Try again.");
+    assert!(panel.status == "Couldn't save.");
 
     // Esc returns from the embedded screen to the window's section list; the
     // unsaved draft stays held.
@@ -726,7 +583,7 @@ fn the_memory_command_opens_the_panel_and_a_write_needs_the_runtime() {
 
 pub(in crate::tui::settings) fn dump_scene(dir: &std::path::Path, app: &mut crate::tui::TuiApp) {
     app.selected_mut().transcript.settings.memory = open(
-        MemoryMode::Agent,
+        MemoryLayers::LEARNER,
         memories(
             vec![StoredMemory {
                 pinned: true,
@@ -746,7 +603,7 @@ pub(in crate::tui::settings) fn dump_scene(dir: &std::path::Path, app: &mut crat
     panel.ask_to_delete(0);
     crate::tui::test_support::dump_scene(dir, "settings-memory-delete", app);
     app.selected_mut().transcript.settings.memory =
-        open(MemoryMode::Agent, memories(vec![], false)).0;
+        open(MemoryLayers::LEARNER, memories(vec![], false)).0;
     crate::tui::test_support::dump_scene(dir, "settings-memory-empty", app);
 
     let (mut panel, _, _) = unconfirmed();
@@ -760,11 +617,11 @@ pub(in crate::tui::settings) fn dump_scene(dir: &std::path::Path, app: &mut crat
 #[test]
 fn failed_refresh_leaves_memories_until_a_read_succeeds() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     let read = Operation::Refresh(Read {
-        mode: MemoryMode::Direct,
+        mode: MemoryLayers::LEARNER,
         query: "tea".into(),
         after: None,
     });
@@ -778,13 +635,15 @@ fn failed_refresh_leaves_memories_until_a_read_succeeds() {
         })),
     ));
     assert_eq!(owner.records[0].id, "coffee");
-    assert!(owner.shown_query.is_empty() && owner.status.is_empty());
+    assert!(owner.shown_query.is_empty());
+    assert_eq!(owner.read_error, read_failure(MemoryLayers::LEARNER, false));
     let job = start(&mut owner, &session, 3, read);
     owner.accept(reply(
         job,
         Ok(Data::Refreshed(memories(vec![memory("tea", 1)], false))),
     ));
     assert_eq!(owner.records[0].id, "tea");
+    assert!(owner.read_error.is_empty());
 }
 
 #[test]
@@ -805,7 +664,7 @@ fn failed_confirmation_read_keeps_the_original_write_without_a_notice() {
 #[test]
 fn rejected_delete_is_shown_once_and_clears_after_retry() {
     let (mut owner, session) = open(
-        MemoryMode::Direct,
+        MemoryLayers::LEARNER,
         memories(vec![memory("coffee", 7)], false),
     );
     owner.selected = 3;
@@ -816,7 +675,7 @@ fn rejected_delete_is_shown_once_and_clears_after_retry() {
     let sent = delete(&mut owner);
     let job = start(&mut owner, &session, 2, Operation::Submit(sent));
     owner.accept(reply(job, Err(ClientError::Forbidden)));
-    let notice = "Couldn't delete the memory. Try again.";
+    let notice = "Couldn't delete the memory.";
     assert_eq!(rendered(&owner).matches(notice).count(), 1);
     let sent = delete(&mut owner);
     let job = start(&mut owner, &session, 3, Operation::Submit(sent.clone()));

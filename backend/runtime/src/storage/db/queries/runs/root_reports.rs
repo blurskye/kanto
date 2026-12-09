@@ -31,14 +31,14 @@ pub async fn expect_in(tx: &mut Transaction<'_>, child: &str, chat: i64) -> anyh
 /// ended worker had not read move there too. Roots and foreground workers owe
 /// no row; only an expected row for this worker changes.
 pub(crate) async fn publish_in(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut Transaction<'_>,
     run: &str,
     now: i64,
 ) -> anyhow::Result<()> {
     let row: Option<(Option<String>, String, i64, bool, String, bool)> =
         sqlx::query_as("select parent_run_id,lifecycle_status,chat_id,case when json_valid(request_json) then json_extract(request_json,'$.workflow') is not null else false end,case when json_valid(request_json) then coalesce(json_extract(request_json,'$.agent_id'),'') else '' end,case when json_valid(request_json) then coalesce(json_extract(request_json,'$.memory_worker'),false) else false end from agent_runs where id=$1")
             .bind(run)
-            .fetch_optional(&mut **tx)
+            .fetch_optional(&mut **tx.transaction_mut())
             .await?;
     let Some((parent, outcome, chat, workflow, agent, memory)) = row else {
         return Ok(());
@@ -48,7 +48,7 @@ pub(crate) async fn publish_in(
     )
     .bind(run)
     .bind(chat)
-    .fetch_one(&mut **tx)
+    .fetch_one(&mut **tx.transaction_mut())
     .await?;
     if parent.is_none() && !waiting {
         return Ok(());
@@ -56,11 +56,11 @@ pub(crate) async fn publish_in(
     // Build the report from stored facts, never caller-supplied parent or agent IDs.
     let body: Option<String> = if outcome == "completed" {
         sqlx::query_scalar("select coalesce((select content from worker_results where run_id=$1),(select content from messages where chat_id=$2 and role='assistant' order by id desc limit 1))")
-            .bind(run).bind(chat).fetch_one(&mut **tx).await?
+            .bind(run).bind(chat).fetch_one(&mut **tx.transaction_mut()).await?
     } else {
         sqlx::query_scalar("select error from agent_runs where id=$1")
             .bind(run)
-            .fetch_one(&mut **tx)
+            .fetch_one(&mut **tx.transaction_mut())
             .await?
     };
     let content = bounded(
@@ -80,18 +80,18 @@ pub(crate) async fn publish_in(
                 ok: outcome == "completed",
                 summary,
             })?;
-        super::events::append_agent_event_in_transaction(tx, parent, &report).await?;
+        super::events::append_serialized_in(tx, parent, &report).await?;
     }
     if !waiting && !addressed {
         return Ok(());
     }
     let recipient = if let Some(parent) = parent {
-        recipient_chat(tx, &parent).await?
+        recipient_chat(tx.transaction_mut(), &parent).await?
     } else {
         // Only an expected workflow-task report authorizes a parentless source.
         // It was captured with caller ownership in ordinary task admission.
         let recipient: Option<i64> = sqlx::query_scalar("select p.chat_id from root_reports p join agent_runs r on r.id=p.child_run_id where p.child_run_id=$1 and case when json_valid(r.request_json) then json_extract(r.request_json,'$.workflow') is not null else false end")
-            .bind(run).fetch_optional(&mut **tx).await?;
+            .bind(run).fetch_optional(&mut **tx.transaction_mut()).await?;
         let Some(recipient) = recipient else {
             return Ok(());
         };
@@ -103,7 +103,7 @@ pub(crate) async fn publish_in(
         )
         .bind(chat)
         .bind(recipient)
-        .execute(&mut **tx)
+        .execute(&mut **tx.transaction_mut())
         .await?;
     }
     if !waiting {
@@ -117,7 +117,7 @@ pub(crate) async fn publish_in(
     .bind(now)
     .bind(&outcome)
     .bind(&content)
-    .execute(&mut **tx)
+    .execute(&mut **tx.transaction_mut())
     .await?;
     Ok(())
 }
@@ -191,17 +191,51 @@ async fn recipient_chat(
     anyhow::bail!("Report routing left the worker hierarchy.")
 }
 
-/// Whether anything ready waits for this conversation.
-pub async fn has_pending(database: &Database, chat: i64) -> anyhow::Result<bool> {
-    let q = "select exists(select 1 from root_reports where chat_id=$1 and ready_at is not null and consumed_message_id is null)";
-    Ok({
-        let p = database.pool();
-        sqlx::query_scalar(q).bind(chat).fetch_one(p).await?
-    })
+/// The prepared report is still queued for the same conversation.
+pub(crate) async fn still_pending_in(
+    tx: &mut Transaction<'_>,
+    chat: i64,
+    id: i64,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("select exists(select 1 from root_reports where id=$1 and chat_id=$2 and ready_at is not null and consumed_message_id is null)")
+        .bind(id)
+        .bind(chat)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?)
 }
 
-/// The same ready, unconsumed reports as `pending_in`, read without holding the writer.
-const PENDING_REPORTS: &str = "select p.id,p.child_run_id,p.job_id,case when json_valid(r.request_json) then coalesce(json_extract(r.request_json,'$.agent_id'),'') else '' end,p.outcome,p.content from root_reports p left join agent_runs r on r.id=p.child_run_id where p.chat_id=$1 and p.ready_at is not null and p.consumed_message_id is null and ($3 is null or r.root_run_id=$3 or exists(select 1 from background_jobs j join agent_runs starter on starter.id=j.started_by_run_id where j.id=p.job_id and starter.root_run_id=$3)) order by p.ready_at,p.id limit $2";
+// A retry's history starts at its accepted retry, not at its failed source.
+macro_rules! retry_report_scope {
+    ($run:literal) => {
+        concat!(
+            "coalesce(
+                (select child.root_run_id from agent_runs child where child.id=p.child_run_id),
+                (select starter.root_run_id from background_jobs j
+                    join agent_runs starter on starter.id=j.started_by_run_id where j.id=p.job_id)
+            ) in (
+                with recursive attempts(id,previous_run_id,chat_id) as (
+                    select id,previous_run_id,chat_id from agent_runs where id=",
+            $run,
+            "
+                    union
+                    select prev.id,prev.previous_run_id,prev.chat_id
+                    from agent_runs prev join attempts a on prev.id=a.previous_run_id
+                    where prev.parent_run_id is null and prev.chat_id=a.chat_id
+                    and not exists(select 1 from run_retry_receipts rr where rr.run_id=a.id and rr.chat_id=a.chat_id)
+                )
+                select id from attempts
+                where exists(select 1 from run_retry_receipts rr
+                    join attempts a on a.id=rr.run_id and a.chat_id=rr.chat_id)
+            )"
+        )
+    };
+}
+
+const PENDING_REPORTS: &str = concat!(
+    "select p.id,p.child_run_id,p.job_id,case when json_valid(r.request_json) then coalesce(json_extract(r.request_json,'$.agent_id'),'') else '' end,p.outcome,p.content from root_reports p left join agent_runs r on r.id=p.child_run_id where p.chat_id=$1 and p.ready_at is not null and p.consumed_message_id is null and ($3 is null or ",
+    retry_report_scope!("$3"),
+    ") order by p.ready_at,p.id limit $2"
+);
 
 pub async fn pending(
     database: &Database,
@@ -233,15 +267,7 @@ pub(crate) async fn pending_in(
     chat: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<PendingReport>> {
-    pending_scoped_in(tx, chat, limit, None).await
-}
-
-pub(crate) async fn pending_scoped_in(
-    tx: &mut Transaction<'_>,
-    chat: i64,
-    limit: i64,
-    root: Option<&str>,
-) -> anyhow::Result<Vec<PendingReport>> {
+    let root = None::<&str>;
     let q = PENDING_REPORTS;
     with_transaction!(tx, |conn| Ok(sqlx::query_as(q)
         .bind(chat)
@@ -275,7 +301,11 @@ pub async fn mark_consumed_in(
 /// root, and a report already refused for this root waits for the next one.
 macro_rules! continuable_root {
     () => {
-        "r.parent_run_id is null and case when json_valid(r.request_json) then json_extract(r.request_json,'$.workflow') is null else false end and r.rowid=(select max(l.rowid) from agent_runs l where l.chat_id=r.chat_id and l.parent_run_id is null) and r.lifecycle_status='completed' and r.cancel_requested_at is null and not exists(select 1 from agent_runs s where s.previous_run_id=r.id) and exists(select 1 from root_reports p where p.chat_id=r.chat_id and p.ready_at is not null and p.consumed_message_id is null and p.blocked is null and p.outcome<>'cancelled')"
+        concat!(
+            "r.parent_run_id is null and case when json_valid(r.request_json) then json_extract(r.request_json,'$.workflow') is null else false end and r.rowid=(select max(l.rowid) from agent_runs l where l.chat_id=r.chat_id and l.parent_run_id is null) and r.lifecycle_status='completed' and r.cancel_requested_at is null and not exists(select 1 from agent_runs s where s.previous_run_id=r.id) and exists(select 1 from root_reports p where p.chat_id=r.chat_id and p.ready_at is not null and p.consumed_message_id is null and p.blocked is null and p.outcome<>'cancelled' and (case when json_valid(r.request_json) then json_extract(r.request_json,'$.fresh_retry') end is null or ",
+            retry_report_scope!("r.id"),
+            "))"
+        )
     };
 }
 
@@ -301,7 +331,15 @@ pub async fn block(
     previous: &str,
     reason: &str,
 ) -> anyhow::Result<()> {
-    let q = "update root_reports set blocked=$2 where chat_id=$1 and ready_at is not null and consumed_message_id is null and blocked is null and $3=(select id from agent_runs where chat_id=$1 and parent_run_id is null order by rowid desc limit 1)";
+    let q = concat!(
+        "update root_reports as p set blocked=$2 where p.chat_id=$1 and p.ready_at is not null
+         and p.consumed_message_id is null and p.blocked is null and exists(
+             select 1 from agent_runs r where r.id=$3
+             and r.rowid=(select max(l.rowid) from agent_runs l where l.chat_id=$1 and l.parent_run_id is null)
+             and (case when json_valid(r.request_json) then json_extract(r.request_json,'$.fresh_retry') end is null or ",
+        retry_report_scope!("r.id"),
+        "))"
+    );
     {
         let p = database.pool();
         sqlx::query(q)
@@ -319,38 +357,27 @@ pub async fn unfinished_workers(
     database: &Database,
     limit: i64,
     live: &[String],
-) -> anyhow::Result<Vec<String>> {
-    let q = "select p.child_run_id from root_reports p join agent_runs r on r.id=p.child_run_id where p.ready_at is null and r.lifecycle_status in ('queued','running','cancelling') and r.id not in (select value from json_each($2)) order by p.rowid limit $1";
-    Ok(sqlx::query_scalar(q)
-        .bind(limit)
-        .bind(serde_json::to_string(live)?)
-        .fetch_all(database.pool())
-        .await?)
-}
-
-/// Page through all accepted work, including ordinary chats stranded by a restart.
-pub async fn active_runs_page(
-    database: &Database,
     after: i64,
 ) -> anyhow::Result<Vec<(i64, String)>> {
-    let q = "select rowid,id from agent_runs where rowid>$1 and lifecycle_status in ('queued','running','cancelling') order by rowid limit 128";
+    let q = "select p.rowid,p.child_run_id from root_reports p join agent_runs r on r.id=p.child_run_id where p.ready_at is null and r.lifecycle_status in ('queued','running','cancelling') and r.id not in (select value from json_each($2)) and p.rowid>$3 order by p.rowid limit $1";
     Ok(sqlx::query_as(q)
+        .bind(limit)
+        .bind(serde_json::to_string(live)?)
         .bind(after)
         .fetch_all(database.pool())
         .await?)
 }
 
-/// All ordinary roots whose admission committed before startup. Connector roots
-/// need their protected dispatcher and must not borrow ordinary owner context.
-pub async fn queued_unstarted_roots(
+/// Page through active attempts and abandoned provider bindings needing recovery.
+pub async fn active_runs_page(
     database: &Database,
-    limit: i64,
-) -> anyhow::Result<Vec<String>> {
-    let q = "select id from agent_runs where lifecycle_status='queued' and parent_run_id is null and case when json_valid(request_json) then json_extract(request_json,'$.connector_delegation') is null else false end order by rowid limit $1";
-    Ok({
-        let p = database.pool();
-        sqlx::query_scalar(q).bind(limit).fetch_all(p).await?
-    })
+    after: i64,
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let q = "select r.rowid,r.id from agent_runs r where r.rowid>$1 and (r.lifecycle_status in ('queued','running','cancelling') or exists(select 1 from provider_sessions s where s.chat_id=r.chat_id and s.run_id=r.id and s.state='active')) order by r.rowid limit 128";
+    Ok(sqlx::query_as(q)
+        .bind(after)
+        .fetch_all(database.pool())
+        .await?)
 }
 
 const CONTINUABLE: &str = concat!(
@@ -381,14 +408,20 @@ pub async fn continuable_root_in(
         .await?))
 }
 
+/// Resolve the oldest root attempt, optionally correlated to an outer SQL row.
+pub(super) fn original_run_sql(run: &str) -> String {
+    format!("with recursive attempts(id,previous_run_id) as (select root.id,root.previous_run_id from agent_runs r join agent_runs root on root.id=coalesce(r.root_run_id,r.id) where r.id={run} union select r.id,r.previous_run_id from agent_runs r join attempts a on r.id=a.previous_run_id) select id from attempts where previous_run_id is null")
+}
+
 /// The first root attempt owns the original schedule capture. Workers resolve
 /// through their root before following the persisted continuation links.
 pub(crate) async fn original_run_in(
     tx: &mut Transaction<'_>,
     run: &str,
 ) -> anyhow::Result<Option<String>> {
-    let q = "with recursive attempts(id,previous_run_id) as (select root.id,root.previous_run_id from agent_runs r join agent_runs root on root.id=coalesce(r.root_run_id,r.id) where r.id=$1 union select r.id,r.previous_run_id from agent_runs r join attempts a on r.id=a.previous_run_id) select id from attempts where previous_run_id is null";
-    with_transaction!(tx, |conn| Ok(sqlx::query_scalar(q)
+    let mut sql = sqlx::QueryBuilder::new(original_run_sql("$1"));
+    with_transaction!(tx, |conn| Ok(sql
+        .build_query_scalar()
         .bind(run)
         .fetch_optional(&mut **conn)
         .await?))
@@ -428,7 +461,21 @@ pub(crate) struct OwnedReport {
 pub(crate) async fn owned_reports(
     database: &Database,
     run: &str,
-) -> anyhow::Result<Vec<OwnedReport>> {
-    Ok(sqlx::query_as("with recursive subtree(id) as (select id from agent_runs where id=$1 union select r.id from agent_runs r join subtree s on r.parent_run_id=s.id or r.previous_run_id=s.id) select p.child_run_id as run_id,p.job_id,p.outcome,substr(p.content,1,16000) as content from root_reports p left join background_jobs j on j.id=p.job_id where p.ready_at is not null and (p.child_run_id in (select id from subtree) or j.started_by_run_id in (select id from subtree)) order by p.id limit 65")
-        .bind(run).fetch_all(database.pool()).await?)
+    mut bytes: usize,
+) -> anyhow::Result<(Vec<OwnedReport>, bool)> {
+    use futures_util::TryStreamExt;
+
+    let mut rows = sqlx::query_as::<_, OwnedReport>("with recursive subtree(id) as (select id from agent_runs where id=$1 union select r.id from agent_runs r join subtree s on r.parent_run_id=s.id or r.previous_run_id=s.id) select p.child_run_id as run_id,p.job_id,p.outcome,substr(p.content,1,16000) as content from root_reports p left join background_jobs j on j.id=p.job_id where p.ready_at is not null and (p.child_run_id in (select id from subtree) or j.started_by_run_id in (select id from subtree)) order by p.id limit 65")
+        .bind(run)
+        .fetch(database.pool());
+    let mut reports = Vec::new();
+    while let Some(report) = rows.try_next().await? {
+        let size = serde_json::to_vec(&report)?.len() + 1;
+        if reports.len() == 64 || size > bytes {
+            return Ok((reports, true));
+        }
+        bytes -= size;
+        reports.push(report);
+    }
+    Ok((reports, false))
 }

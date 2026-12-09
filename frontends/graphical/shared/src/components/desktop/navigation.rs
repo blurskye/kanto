@@ -5,7 +5,7 @@ use kanto_frontend_shared::commands::shortcuts::ShortcutAction;
 
 use self::ShortcutAction::*;
 
-pub(crate) const ACTIONS: [ShortcutAction; 12] = [
+pub(crate) const ACTIONS: [ShortcutAction; 14] = [
     FocusLeft,
     FocusDown,
     FocusUp,
@@ -18,7 +18,34 @@ pub(crate) const ACTIONS: [ShortcutAction; 12] = [
     FocusAddress,
     MainChat,
     NextSubagent,
+    ShowSubagents,
+    OpenDashboard,
 ];
+
+/// The leader's Website and Editor keys: offered only while the open panel shows
+/// that kind of tab (mock `leaderGroups`).
+pub(crate) const PANEL_ACTIONS: [ShortcutAction; 9] = [
+    PageBack,
+    PageForward,
+    PageReload,
+    FocusFiles,
+    GoToFile,
+    PreviousFile,
+    NextFile,
+    CloseFile,
+    TerminalBelow,
+];
+
+/// Whether a panel key applies to what the panel shows right now.
+pub(crate) fn panel_ready(action: ShortcutAction, state: &AppState) -> bool {
+    use crate::features::workspace::Tool;
+    let wanted = match action {
+        PageBack | PageForward | PageReload => Tool::Browser,
+        FocusFiles | GoToFile | PreviousFile | NextFile | CloseFile | TerminalBelow => Tool::Editor,
+        _ => return false,
+    };
+    crate::features::workspace::shown_tool(state) == Some(wanted)
+}
 
 pub(crate) fn title(action: ShortcutAction) -> &'static str {
     match action {
@@ -30,11 +57,11 @@ pub(crate) fn title(action: ShortcutAction) -> &'static str {
 
 pub(crate) fn run(
     action: ShortcutAction,
-    mut app: Signal<AppState>,
+    app: Signal<AppState>,
     on_action: EventHandler<ShortcutAction>,
 ) {
     let focus = crate::primitives::focus::current();
-    if focus.within("Chat workspace") {
+    if focus.within("Chat workspace") && !crate::features::workspace::tabs::showing(&app.peek()) {
         match action {
             NewTab => {
                 crate::features::workspace::new_tab(app);
@@ -53,95 +80,52 @@ pub(crate) fn run(
     }
     match action {
         NewTab => on_action.call(ShortcutAction::NewChat),
-        CloseTab => {
-            let owner = crate::features::chat_sessions::active_owner(&app.peek());
-            if let Some(owner) = owner {
-                crate::features::chat_sessions::close(app, owner);
-            }
-        }
+        CloseTab => crate::features::chat_sessions::close_current_tab(app),
         PreviousTab | NextTab => {
-            let state = app.peek();
-            let tabs: Vec<_> = state
-                .auth
-                .owner_identity()
-                .map(|binding| {
-                    state
-                        .chat_sessions
-                        .entries
-                        .iter()
-                        .filter(|tab| tab.open && tab.key.belongs_to(&binding))
-                        .map(|tab| tab.owner)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let index = tabs
-                .iter()
-                .position(|owner| Some(*owner) == state.chat_sessions.active)
-                .unwrap_or(0);
-            let next = if tabs.is_empty() {
-                None
-            } else {
-                tabs.get(if action == NextTab {
-                    (index + 1) % tabs.len()
-                } else {
-                    (index + tabs.len() - 1) % tabs.len()
-                })
-                .copied()
-            };
-            drop(state);
-            if let Some(owner) = next {
-                crate::features::chat_sessions::select(app, owner);
+            crate::features::chat_sessions::move_current_tab(app, action == PreviousTab)
+        }
+        OpenDashboard => on_action.call(OpenDashboard),
+        ShowSubagents => {
+            let owner = app.peek().chat.selected_chat;
+            crate::features::workspace::open_subagents(app, owner);
+        }
+        PageBack | PageForward | PageReload | FocusFiles | GoToFile | PreviousFile | NextFile
+        | CloseFile => {
+            use crate::features::workspace::panel_keys::{send, PanelKey};
+            if panel_ready(action, &app.peek()) {
+                send(match action {
+                    PageBack => PanelKey::Back,
+                    PageForward => PanelKey::Forward,
+                    PageReload => PanelKey::Reload,
+                    FocusFiles => PanelKey::Files,
+                    GoToFile => PanelKey::GoToFile,
+                    PreviousFile => PanelKey::PreviousFile,
+                    NextFile => PanelKey::NextFile,
+                    _ => PanelKey::CloseFile,
+                });
             }
         }
+        TerminalBelow => crate::features::workspace::toggle_terminal_below(app),
         TogglePanel => crate::features::workspace::toggle(app),
         FocusAddress => crate::features::workspace::focus_address(app),
         MainChat | NextSubagent => {
             use kanto_frontend_shared::presentation::subagent_bar::AgentMove;
-            let platform = try_consume_context::<crate::models::AppPlatform>()
-                .unwrap_or(crate::models::AppPlatform::Web);
-            if platform == crate::models::AppPlatform::Web {
-                let step = if matches!(action, MainChat) {
-                    AgentMove::Main
-                } else {
-                    AgentMove::Next
-                };
-                crate::features::conversations::subagent_bar::move_current(app, step);
-            } else if matches!(action, MainChat) {
-                crate::features::workspace::main_chat(app);
+            let step = if matches!(action, MainChat) {
+                AgentMove::Main
             } else {
-                crate::features::workspace::next_subagent(app);
-            }
+                AgentMove::Next
+            };
+            crate::features::conversations::subagent_bar::move_current(app, step);
         }
-        FocusLeft => {
-            if focus.within("Chat workspace") {
-                focus.request("Message Kanto Bot");
-            } else {
-                app.write().ui.desktop_sidebar_collapsed = false;
-                focus.request("desktop-sidebar");
-            }
-        }
-        FocusRight => {
-            if focus.within("desktop-sidebar") {
-                focus.request("Message Kanto Bot");
-            } else {
-                let state = app.peek();
-                if let Some(entry) = crate::features::workspace::Scope::capture(&state)
-                    .and_then(|scope| state.workspace.get(&scope))
-                    .filter(|entry| entry.open)
-                {
-                    focus.request(&format!("workspace-{}-{}-tab", entry.id, entry.active));
-                }
-            }
-        }
-        FocusUp => {
-            if focus.within("Message Kanto Bot") {
-                focus.request("Conversation");
-            }
-        }
-        FocusDown => {
-            if focus.within("Conversation") {
-                focus.request("Message Kanto Bot");
-            }
+        // Panes are found by where they sit on screen (mock panes.ts).
+        FocusLeft | FocusDown | FocusUp | FocusRight => {
+            use crate::primitives::focus::Direction;
+            focus.move_pane(match action {
+                FocusLeft => Direction::Left,
+                FocusDown => Direction::Down,
+                FocusUp => Direction::Up,
+                _ => Direction::Right,
+            });
         }
         _ => {}
     }
@@ -174,12 +158,18 @@ pub(crate) fn LeaderMenu(
             false
         }
     });
-    if !open() {
+    // It pops in and out like the mock's other menus (160 in, 120 out).
+    let presence = crate::primitives::motion::use_presence(open());
+    let reduced = crate::features::appearance::motion_reduced();
+    if !presence.mounted() {
         return rsx! {};
     }
     rsx! {
-        Button { class: "desktop-leader-dismiss", tabindex: "-1", aria_hidden: "true", aria_label: "Close key menu", onclick: move |_| open.set(false) }
+        if open() {
+            Button { class: "desktop-leader-dismiss", tabindex: "-1", aria_hidden: "true", aria_label: "Close key menu", onclick: move |_| open.set(false) }
+        }
         crate::components::shared::command_picker::LeaderRows { class: "desktop-leader-menu", desktop: true,
+            phase: presence.as_str(), reduced,
             on_action: move |action| { open.set(false); on_action.call(action); } }
     }
 }
@@ -226,8 +216,14 @@ mod tests {
         assert!(html.contains("Previous tab"));
         assert!(html.contains("All commands"));
         assert!(html.contains("Address bar"));
-        assert!(html.contains("Main chat"));
+        // As the mock: g and u for subagents; Main chat stays a key, not a row.
+        assert!(!html.contains("Main chat"));
         assert!(html.contains("Next subagent"));
-        assert_eq!(html.matches("class=\"desktop-leader-row\"").count(), 14);
+        assert!(html.contains("Show subagents"));
+        assert!(html.contains("Dashboard"));
+        assert!(html.contains("Add project"));
+        // No panel is open, so the Website and Editor groups stay out.
+        assert!(!html.contains(">Website<") && !html.contains(">Editor<"));
+        assert_eq!(html.matches("class=\"desktop-leader-row\"").count(), 16);
     }
 }

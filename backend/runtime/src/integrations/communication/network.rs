@@ -189,9 +189,13 @@ impl ConnectorRequest {
             #[cfg(test)]
             TransportRequest::Fixture(r, g) => {
                 g.authorize().await?;
-                r.send().await.map_err(|_| {
-                    anyhow::anyhow!("Connector HTTP outcome is unknown; no replay was issued.")
-                })
+                let (client, request) = r.build_split();
+                let request =
+                    request.map_err(|_| anyhow::anyhow!("Connector HTTP request is invalid."))?;
+                client
+                    .execute(request)
+                    .await
+                    .map_err(|_| crate::configuration::network::RequestOutcomeUnknown.into())
             }
         }
     }
@@ -245,7 +249,7 @@ impl CurrentConnector {
         guard.authorize().await?;
         Ok(guard)
     }
-    fn running(&self) -> anyhow::Result<()> {
+    pub(super) fn check_running(&self) -> anyhow::Result<()> {
         if self.runtime.lifecycle.is_stopping()
             || self.runtime.owner_stopping.load(Ordering::SeqCst)
             || self
@@ -261,6 +265,64 @@ impl CurrentConnector {
         );
         Ok(())
     }
+    pub(super) fn epochs(&self) -> (i64, i64) {
+        self.epochs
+    }
+
+    pub(super) fn service(&self) -> super::ConnectorService {
+        self.record.definition.draft.service
+    }
+
+    pub(super) async fn check_ingress(
+        &self,
+        tx: &mut crate::storage::db::Transaction<'_>,
+    ) -> anyhow::Result<(db::ConnectionRecord, i64)> {
+        let binding = self
+            .binding
+            .ok_or_else(|| anyhow::anyhow!("Listener is not bound."))?;
+        self.check_running()?;
+        let current = self.check_current(tx).await?;
+        self.check_running()?;
+        Ok((current, binding))
+    }
+
+    async fn check_current(
+        &self,
+        tx: &mut crate::storage::db::Transaction<'_>,
+    ) -> anyhow::Result<db::ConnectionRecord> {
+        anyhow::ensure!(
+            db::transport::epochs(
+                tx,
+                &self.record.principal_id,
+                &self.record.definition.draft.bot_id
+            )
+            .await?
+                == self.epochs,
+            "Connector owner/Bot authority changed; captured transport cannot revive it."
+        );
+        let current = if let Some(binding) = self.binding {
+            db::capture_current(
+                tx,
+                &self.record.principal_id,
+                &self.record.definition.id,
+                self.record.definition.revision,
+                binding,
+            )
+            .await?
+        } else {
+            db::get(tx, &self.record.principal_id, &self.record.definition.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?
+        };
+        anyhow::ensure!(
+            current.definition == self.record.definition
+                && current.credentials.bot == self.record.credentials.bot
+                && current.credentials.app == self.record.credentials.app
+                && current.status != kanto_contracts::connectors::ConnectorStatus::Retired,
+            "Connector credential/configuration changed; captured dispatch was denied."
+        );
+        Ok(current)
+    }
 }
 impl HttpDispatchGuard for CurrentConnector {
     fn authorize_after_transport(&self) -> AdmissionFuture<'_, ()> {
@@ -269,46 +331,12 @@ impl HttpDispatchGuard for CurrentConnector {
     }
     fn authorize(&self) -> AdmissionFuture<'_, ()> {
         Box::pin(async move {
-            self.running()?;
+            self.check_running()?;
             if let Some(work) = &self.work {
                 self.runtime.authorize_captured_work(work).await?;
             }
             let mut tx = self.runtime.database.transaction().await?;
-            anyhow::ensure!(
-                db::transport::epochs(
-                    &mut tx,
-                    &self.record.principal_id,
-                    &self.record.definition.draft.bot_id
-                )
-                .await?
-                    == self.epochs,
-                "Connector owner/Bot authority changed; captured transport cannot revive it."
-            );
-            let current = if let Some(binding) = self.binding {
-                db::capture_current(
-                    &mut tx,
-                    &self.record.principal_id,
-                    &self.record.definition.id,
-                    self.record.definition.revision,
-                    binding,
-                )
-                .await?
-            } else {
-                db::get(
-                    &mut tx,
-                    &self.record.principal_id,
-                    &self.record.definition.id,
-                )
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Connector is unavailable."))?
-            };
-            anyhow::ensure!(
-                current.definition == self.record.definition
-                    && current.credentials.bot == self.record.credentials.bot
-                    && current.credentials.app == self.record.credentials.app
-                    && current.status != kanto_contracts::connectors::ConnectorStatus::Retired,
-                "Connector credential/configuration changed; captured dispatch was denied."
-            );
+            self.check_current(&mut tx).await?;
             if let Some(work) = &self.work {
                 self.runtime
                     .authorize_delegated_claim(&mut tx, work)
@@ -324,7 +352,7 @@ impl HttpDispatchGuard for CurrentConnector {
                 .await?;
             }
             tx.commit().await?;
-            self.running()
+            self.check_running()
         })
     }
 }

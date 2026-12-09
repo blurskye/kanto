@@ -20,7 +20,8 @@ class SettingsIcon extends StatelessWidget {
     'Pools & models':
         'm12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5',
     'Model overrides': 'm8 5-7 7 7 7m8-14 7 7-7 7',
-    'Agents': 'M5 8h14v11H5V8Zm4 4v2m6-2v2M9 17h6M12 8V4M10 4h4M2 12v4m20-4v4',
+    'Agents':
+        'M12 20v2M12 2v2M17 20v2M17 2v2M2 12h2M2 17h2M2 7h2M20 12h2M20 17h2M20 7h2M7 20v2M7 2v2M6 4h12a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 8h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z',
     'Context & memory':
         'M9 3a3 3 0 0 0-3 3v1a4 4 0 0 0-2 7 4 4 0 0 0 5 6h1V3H9Zm6 0a3 3 0 0 1 3 3v1a4 4 0 0 1 2 7 4 4 0 0 1-5 6h-1V3h1ZM6 7l2 2m-4 5 4-1m10-6-2 2m4 5-4-1',
     'Media & voice': 'M3 3h18v18H3V3Zm4 4h.01M3 16l5-5 4 4 4-6 5 7',
@@ -32,8 +33,6 @@ class SettingsIcon extends StatelessWidget {
     'Hooks': 'm13 2-10 12h8l-1 8L21 9h-8l1-7Z',
     'Connected machines': 'M3 3h18v14H3V3Zm9 14v4m-4 0h8',
     'Secrets': 'M14 4a5 5 0 1 1-4 8L3 19v3h3v-3h3v-3l3-3M17 7h.01',
-    'Network & proxies':
-        'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2a18 18 0 0 1 0 20 18 18 0 0 1 0-20Z',
     'Storage & data': 'M4 5h16v6H4V5Zm0 10h16v4H4v-4ZM7 8h.01M7 17h.01',
     'Import & export': 'M12 3v12m-5-5 5 5 5-5M3 15v6h18v-6',
     'About & updates': 'M12 8h.01M11 12h1v5m9-5a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',

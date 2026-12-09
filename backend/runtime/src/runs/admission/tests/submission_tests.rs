@@ -76,6 +76,8 @@ fn prepared(submitted: &SubmitComposerRun, principal: &str) -> PreparedChat {
     PreparedChat {
         request,
         project_record: None,
+        bot_members: None,
+        unbound_scratch: None,
     }
 }
 fn policy(calls: Arc<AtomicUsize>) -> ChatBudgetPolicy {
@@ -429,13 +431,13 @@ async fn lost_original_ack_reconciles_exact_original_user_turn_and_consumption_i
     assert_eq!(stored.prompt.as_bytes(), text.as_bytes());
     assert_eq!(
         stored.instructions.as_deref(),
-        Some("Captured original rules\r\n雪\n")
+        Some("Captured original rules\r\n雪\n\n\nSaved secrets are used by name. Never print, write or send their values.")
     );
     assert_eq!(stored.execution_principal(), Some("owner"));
     assert!(stored
         .memory_settings
         .as_ref()
-        .is_none_or(|s| !s.settings.mode.enabled()));
+        .is_none_or(|s| !s.settings.layers.agent));
     assert_eq!(after_acceptance.receipts, 1);
     assert_eq!(after_acceptance.runs, 1);
     assert_eq!(after_acceptance.users, 1);
@@ -1044,6 +1046,66 @@ async fn genuine_postcommit_start_failure_returns_accepted_metadata_and_duplicat
 }
 
 #[tokio::test]
+async fn admission_cannot_restore_a_worktree_after_a_project_move() {
+    use crate::storage::db::queries::{conversations, projects};
+
+    let (_owned, resources) = fixture().await;
+    let database = &resources.store.database;
+    let owner = resources.caller.principal();
+    statements::seed_project_and_bot(database).await;
+    let destination = projects::create_project(database, "Destination", None)
+        .await
+        .unwrap();
+    let mut tx = database.write_transaction().await.unwrap();
+    let chat = chat_admission::insert_chat(&mut tx, "Chat", Some(106))
+        .await
+        .unwrap();
+    chat_admission::save_runtime_selection(
+        &mut tx, chat, "", "fixture", "fixture", "Default", None,
+    )
+    .await
+    .unwrap();
+    let worktree = ".kanto/worktrees/coding";
+    chat_admission::save_worktree(&mut tx, chat, Some(worktree))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut original = submitted("Continue in the saved worktree", None);
+    original.intent.chat_id = chat;
+    original.intent.project_directory_id = Some("original-directory".into());
+    original.intent.worktree = Some(worktree.into());
+    let capture = SubmissionCapture::capture(RUNTIME, &original).unwrap();
+    let mut prepared = prepared(&original, owner.user_id());
+    prepared.project_record = Some(106);
+
+    let mut tx = database.write_transaction().await.unwrap();
+    assert_eq!(
+        conversations::move_chat(&mut tx, chat, Some(destination), Some(106), owner.user_id(),)
+            .await
+            .unwrap(),
+        conversations::MoveChat::Moved
+    );
+    tx.commit().await.unwrap();
+    let before = statements::counts(database).await;
+    let context = resources
+        .run_context()
+        .with_chat_budget_policy(fixture_chat_budget_policy());
+    let error = submissions::persist_original(&context, owner, prepared, None, &capture)
+        .await
+        .err()
+        .expect("the stale worktree must be refused");
+    assert!(error.to_string().contains("This chat's project changed"));
+    assert_eq!(statements::counts(database).await, before);
+    assert!(conversations::load_chat_runtime(database, chat)
+        .await
+        .unwrap()
+        .unwrap()
+        .worktree
+        .is_none());
+}
+
+#[tokio::test]
 async fn receipt_rechecks_actual_project_directory_and_durable_bot_owner_not_agent_profile() {
     let (_owned, resources) = fixture().await;
     let database = &resources.store.database;
@@ -1151,4 +1213,151 @@ async fn receipt_identity_is_immutable_and_missing_original_resources_cannot_mak
     );
     assert_eq!(statements::counts(database).await, before);
     assert_eq!(before.receipts, 1);
+}
+
+#[tokio::test]
+async fn a_signed_out_send_keeps_its_message_out_of_history_until_retry_moves_it() {
+    use super::super::unsent;
+    use crate::storage::db::queries::conversations::{messages, unsent as kept_rows};
+    use kanto_contracts::runs::submissions::ProviderSignInRequired;
+    let (_owned, resources) = fixture().await;
+    let database = &resources.store.database;
+    let owner = || resources.caller.principal().clone();
+    let context = resources
+        .run_context()
+        .with_chat_budget_policy(fixture_chat_budget_policy());
+    let draft = save_draft(database, "Kept\r\n雪").await;
+    let original = submitted(&draft.text, Some(draft.clone()));
+    let capture = SubmissionCapture::capture(RUNTIME, &original).unwrap();
+    let signed_out = ProviderSignInRequired {
+        provider_id: "openai".into(),
+        account_id: "a".into(),
+        provider_label: "OpenAI".into(),
+        saved: None,
+    };
+    let refused = |error: anyhow::Error| error.downcast::<ProviderSignInRequired>().unwrap();
+    let keep = |error: anyhow::Error| {
+        unsent::keep(
+            &context,
+            resources.caller.principal(),
+            &capture,
+            &original.intent,
+            original.composer_draft.as_ref(),
+            error,
+        )
+    };
+    let chats = statements::counts(database).await.chats;
+    let first = refused(keep(signed_out.clone().into()).await);
+    let kept = first.saved.expect("the message is kept in a new chat");
+    assert_eq!(
+        ProviderSignInRequired {
+            saved: None,
+            ..first
+        },
+        signed_out
+    );
+    // The same submission seen again finds the same kept message, not another chat.
+    assert_eq!(
+        refused(keep(signed_out.clone().into()).await).saved,
+        Some(kept)
+    );
+    assert_eq!(statements::counts(database).await.chats, chats + 1);
+    assert_eq!(
+        read_draft(database).await.text,
+        "",
+        "the composer no longer holds it"
+    );
+    // Other refusals pass through unchanged and keep nothing.
+    assert_eq!(
+        keep(anyhow::anyhow!("No model is chosen for this chat."))
+            .await
+            .to_string(),
+        "No model is chosen for this chat."
+    );
+    let markers = kept_rows::markers(database, "owner", kept.chat_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        markers
+            .get(&kept.message_id)
+            .map(|m| m.provider_label.as_str()),
+        Some("OpenAI")
+    );
+    let (history, _, _) = messages::load_context(database, kept.chat_id, None, false)
+        .await
+        .unwrap();
+    assert!(
+        history.iter().all(|message| message.id != kept.message_id),
+        "a kept message is not provider history"
+    );
+
+    // Retry is a fresh submission whose run takes the kept message as its own.
+    let mut retry = submitted("Kept\r\n雪", None);
+    retry.reference.nonce = "unsent-retry-000001".into();
+    retry.intent.chat_id = kept.chat_id;
+    let mut retry_capture = SubmissionCapture::capture(RUNTIME, &retry).unwrap();
+    retry_capture.kept = Some(kept);
+    let receipt = submissions::persist_original(
+        &context,
+        &owner(),
+        prepared(&retry, "owner"),
+        None,
+        &retry_capture,
+    )
+    .await
+    .unwrap()
+    .receipt
+    .unwrap();
+    assert_ne!(receipt.user_message_id, kept.message_id);
+    assert!(kept_rows::markers(database, "owner", kept.chat_id)
+        .await
+        .unwrap()
+        .is_empty());
+    let (history, _, _) = messages::load_context(database, kept.chat_id, None, false)
+        .await
+        .unwrap();
+    let users: Vec<_> = history
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| (message.id, message.content.as_str()))
+        .collect();
+    assert_eq!(
+        users,
+        [(receipt.user_message_id, "Kept\r\n雪")],
+        "one row, at the end"
+    );
+    assert_eq!(
+        unsent::discard(database, &owner(), kept)
+            .await
+            .unwrap_err()
+            .to_string(),
+        unsent::GONE,
+        "a sent message can't be removed as unsent"
+    );
+
+    // A second signed-out send in the same chat is kept and can be removed.
+    let mut again = submitted("Later", None);
+    again.reference.nonce = "unsent-second-00001".into();
+    again.intent.chat_id = kept.chat_id;
+    let again_capture = SubmissionCapture::capture(RUNTIME, &again).unwrap();
+    let second = refused(
+        unsent::keep(
+            &context,
+            &owner(),
+            &again_capture,
+            &again.intent,
+            None,
+            signed_out.clone().into(),
+        )
+        .await,
+    )
+    .saved
+    .expect("kept in the existing chat");
+    assert_eq!(second.chat_id, kept.chat_id);
+    unsent::discard(database, &owner(), second).await.unwrap();
+    assert!(kept_rows::markers(database, "owner", kept.chat_id)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(statements::counts(database).await.users, 1);
 }

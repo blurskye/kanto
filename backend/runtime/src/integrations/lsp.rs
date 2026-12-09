@@ -3,7 +3,8 @@
 mod selection;
 #[cfg(test)]
 mod tests;
-pub(crate) use selection::{document_language, path_language};
+#[cfg(unix)]
+pub(crate) use selection::{compatible, select};
 #[cfg(unix)]
 mod completion;
 #[cfg(unix)]
@@ -22,31 +23,82 @@ mod protocol;
 mod rename;
 #[cfg(unix)]
 mod session;
+use crate::identity::caller::AuthenticatedCaller;
 use kanto_contracts::lsp::{KnownLspServer, LspResult, LspServerConfig};
+#[cfg(unix)]
+pub(crate) use places::ReadFile;
 #[cfg(unix)]
 pub(crate) use positions::{line_column, offset_at};
 #[cfg(unix)]
 pub(crate) use project_root::ProjectRoot;
 use serde_json::json;
 #[cfg(unix)]
-pub(crate) use session::DocumentServer;
+pub(crate) use session::{CheckedOperation, DocumentServer};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 
-pub fn register_server(
-    data_dir: &Path,
-    principal: &crate::identity::Principal,
+pub async fn register_server(
+    caller: &AuthenticatedCaller,
     config: LspServerConfig,
 ) -> anyhow::Result<LspResult> {
-    anyhow::ensure!(principal.is_admin(), "LSP registration is not authorized.");
+    save_registration(caller, config, false).await
+}
+
+/// Registers a catalog server without replacing an administrator's configuration.
+pub async fn register_server_if_absent(
+    caller: &AuthenticatedCaller,
+    config: LspServerConfig,
+) -> anyhow::Result<LspResult> {
+    save_registration(caller, config, true).await
+}
+
+async fn save_registration(
+    caller: &AuthenticatedCaller,
+    config: LspServerConfig,
+    if_absent: bool,
+) -> anyhow::Result<LspResult> {
     validate_config(&config)?;
-    // Serialize cooperating registration updates without exposing config secrets
-    // or writing lock files into projects.
+    let data_dir = caller.resources().data_dir.clone();
+    let id = config.id.clone();
+    let (_lease, mut staged) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let lease = lock_registry(&data_dir)?;
+        let mut registry = decode_registry(&data_dir)?;
+        if if_absent {
+            anyhow::ensure!(
+                registry.iter().all(|existing| existing.id != config.id),
+                "LSP server is already registered."
+            );
+        } else {
+            registry.retain(|existing| existing.id != config.id);
+        }
+        // Finish any saved-ID rewrite that could not be published before this repair.
+        rewrite_registry_languages(&mut registry);
+        anyhow::ensure!(registry.len() < 32, "LSP registry limit reached.");
+        registry.push(config);
+        registry.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok((lease, stage_registry(&data_dir, &registry)?))
+    })
+    .await??;
+    let mut tx = caller
+        .resources()
+        .store
+        .database
+        .write_transaction()
+        .await?;
+    caller.verify_in_transaction(&mut tx).await?;
+    staged.publish()?;
+    drop(tx);
+    Ok(LspResult {
+        ok: true,
+        output: json!({"message":format!("Registered LSP server `{id}`.")}),
+    })
+}
+fn lock_registry(data_dir: &Path) -> anyhow::Result<fs::File> {
+    fs::create_dir_all(data_dir)?;
     #[cfg(unix)]
-    let _lease = {
-        fs::create_dir_all(data_dir)?;
+    {
         let file = fs::File::from(rustix::fs::open(
             data_dir,
             rustix::fs::OFlags::RDONLY
@@ -55,22 +107,19 @@ pub fn register_server(
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?);
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)?;
-        file
-    };
-    let mut registry = read_registry(data_dir)?;
-    registry.retain(|existing| existing.id != config.id);
-    anyhow::ensure!(registry.len() < 32, "LSP registry limit reached.");
-    let id = config.id.clone();
-    registry.push(config);
-    registry.sort_by(|a, b| a.id.cmp(&b.id));
-    write_registry(data_dir, &registry)?;
-    Ok(LspResult {
-        ok: true,
-        output: json!({"message":format!("Registered LSP server `{id}`.")}),
-    })
+        kanto_platform::private_file::try_lock(&file)?;
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(
+            kanto_platform::private_file::try_lock_private(&data_dir.join(".kanto-lsp.lock"))?
+                .into_file(),
+        )
+    }
 }
-pub fn validate_config(config: &LspServerConfig) -> anyhow::Result<()> {
+
+fn validate_config(config: &LspServerConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
         !config.id.is_empty()
             && config.id.len() <= 80
@@ -85,14 +134,14 @@ pub fn validate_config(config: &LspServerConfig) -> anyhow::Result<()> {
         "Invalid LSP language id."
     );
     anyhow::ensure!(
+        canonical_registry_language(&config.language_id).is_none(),
+        "Use a canonical LSP language id (javascriptreact, typescriptreact or cpp)."
+    );
+    anyhow::ensure!(
         Path::new(&config.command).is_absolute()
             && config.command.len() <= 4096
             && !config.command.contains('\0'),
         "Configure a trusted absolute LSP executable path."
-    );
-    anyhow::ensure!(
-        config.working_dir.is_none(),
-        "LSP cwd must be the authorized project root; remove working_dir."
     );
     anyhow::ensure!(
         config.file_extensions.len() <= 64
@@ -119,6 +168,12 @@ pub fn validate_config(config: &LspServerConfig) -> anyhow::Result<()> {
                 && !v.contains('\0')),
         "LSP environment exceeds limits."
     );
+    if let Some(path) = config.env.get("PATH") {
+        anyhow::ensure!(
+            !path.is_empty() && std::env::split_paths(path).all(|dir| dir.is_absolute()),
+            "LSP PATH must contain only absolute directories."
+        );
+    }
     Ok(())
 }
 pub(crate) fn resolve_server(
@@ -130,13 +185,15 @@ pub(crate) fn resolve_server(
     let registry = read_registry(data_dir).map_err(|_| anyhow::anyhow!("Trusted LSP registry is unavailable or invalid; check protected backend configuration."))?;
     selection::select(registry, id, language, path)
 }
-pub fn find_server(data_dir: &Path, id: &str) -> anyhow::Result<LspServerConfig> {
-    read_registry(data_dir)?
-        .into_iter()
-        .find(|s| s.id == id)
-        .ok_or_else(|| anyhow::anyhow!("LSP server is not registered."))
-}
 pub fn read_registry(data_dir: &Path) -> anyhow::Result<Vec<LspServerConfig>> {
+    let registry = decode_registry(data_dir)?;
+    validate_registry(&registry)?;
+    Ok(registry)
+}
+
+// Update reads must allow replacing an invalid row or duplicate ID. Publication
+// still validates every entry in the resulting registry.
+fn decode_registry(data_dir: &Path) -> anyhow::Result<Vec<LspServerConfig>> {
     let path = registry_path(data_dir);
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -175,8 +232,50 @@ pub fn read_registry(data_dir: &Path) -> anyhow::Result<Vec<LspServerConfig>> {
     anyhow::ensure!(registry.len() <= 32, "LSP registry exceeds limit.");
     Ok(registry)
 }
-pub fn write_registry(data_dir: &Path, registry: &[LspServerConfig]) -> anyhow::Result<()> {
+fn validate_registry(registry: &[LspServerConfig]) -> anyhow::Result<()> {
     anyhow::ensure!(registry.len() <= 32, "LSP registry exceeds limit.");
+    let mut ids = std::collections::HashSet::new();
+    for config in registry {
+        validate_config(config)?;
+        anyhow::ensure!(
+            ids.insert(&config.id),
+            "Trusted LSP registry contains duplicate server identities."
+        );
+    }
+    Ok(())
+}
+pub(crate) fn write_registry(data_dir: &Path, registry: &[LspServerConfig]) -> anyhow::Result<()> {
+    stage_registry(data_dir, registry)?.publish()?;
+    Ok(())
+}
+
+struct StagedRegistry {
+    temporary: Option<PathBuf>,
+    target: PathBuf,
+}
+
+impl StagedRegistry {
+    fn publish(&mut self) -> std::io::Result<()> {
+        if let Some(temporary) = &self.temporary {
+            fs::rename(temporary, &self.target)?;
+            self.temporary = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedRegistry {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary {
+            let _ = fs::remove_file(temporary);
+        }
+    }
+}
+
+fn stage_registry(data_dir: &Path, registry: &[LspServerConfig]) -> anyhow::Result<StagedRegistry> {
+    use std::io::Write;
+
+    validate_registry(registry)?;
     let bytes = serde_json::to_vec_pretty(registry)?;
     anyhow::ensure!(
         bytes.len() <= 256 * 1024,
@@ -190,28 +289,55 @@ pub fn write_registry(data_dir: &Path, registry: &[LspServerConfig]) -> anyhow::
             "Unsafe LSP registry path."
         );
     }
-    let temp = data_dir.join(format!(".kanto-lsp-{}", uuid::Uuid::new_v4()));
-    let result = (|| -> anyhow::Result<()> {
-        use std::io::Write;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, &path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    let temporary = data_dir.join(format!(".kanto-lsp-{}", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    result
+    let mut file = options.open(&temporary)?;
+    let staged = StagedRegistry {
+        temporary: Some(temporary),
+        target: path,
+    };
+    let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    result?;
+    Ok(staged)
 }
-pub fn registry_path(data_dir: &Path) -> PathBuf {
+fn canonical_registry_language(language: &str) -> Option<&'static str> {
+    match language {
+        "jsx" => Some("javascriptreact"),
+        "tsx" => Some("typescriptreact"),
+        "c++" => Some("cpp"),
+        _ => None,
+    }
+}
+
+fn rewrite_registry_languages(registry: &mut [LspServerConfig]) -> bool {
+    let mut changed = false;
+    for config in registry {
+        if let Some(language) = canonical_registry_language(&config.language_id) {
+            config.language_id = language.into();
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Rewrite saved registrations while the installed runtime has exclusive access,
+/// before serving registry reads or accepting registrations.
+pub(crate) fn upgrade_registry(data_dir: &Path) -> anyhow::Result<()> {
+    let mut registry = decode_registry(data_dir)?;
+    if rewrite_registry_languages(&mut registry) {
+        write_registry(data_dir, &registry)?;
+    }
+    Ok(())
+}
+
+fn registry_path(data_dir: &Path) -> PathBuf {
     data_dir.join("lsp_servers.json")
 }
 
@@ -238,12 +364,18 @@ pub fn known_servers() -> Vec<KnownLspServer> {
 
 /// Only absolute daemon PATH entries are trusted; never search the project directory.
 fn execution_path() -> std::ffi::OsString {
-    let path = std::env::var_os("PATH")
-        .unwrap_or_else(|| "/run/current-system/sw/bin:/usr/bin:/bin".into());
-    std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
-        .unwrap_or_default()
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let filtered =
+        std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+            .unwrap_or_default();
+    #[cfg(unix)]
+    if filtered.is_empty() {
+        return "/run/current-system/sw/bin:/usr/bin:/bin".into();
+    }
+    filtered
 }
 
+#[cfg(unix)]
 fn execution_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let mut env = vec![("PATH".into(), execution_path())];
     for key in [
@@ -252,6 +384,8 @@ fn execution_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "TMPDIR",
+        "RUSTUP_HOME",
+        "CARGO_HOME",
     ] {
         if let Some(value) = std::env::var_os(key) {
             if Path::new(&value).is_absolute() {

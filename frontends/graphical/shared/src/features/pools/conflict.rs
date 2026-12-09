@@ -49,7 +49,9 @@ pub(super) fn PoolConflictDialog(
                         let Some(editor) = s.editors.get_mut(&key).filter(|e| e.source.current()
                             && e.base.as_ref().map_or(e.draft.slug == remote.configuration.slug, |p| p.id == remote.id)) else { return; };
                         editor.base = Some(remote.clone()); editor.draft = remote.configuration.clone(); editor.activity.edited(); editor.rekey();
-                        s.publish(remote.clone()); s.conflict = None; s.error = None; s.unconfirmed = false;
+                        s.conflict = None; s.conflict_key = None; s.error = None; s.unconfirmed = false;
+                        s.publish(remote.clone());
+                        s.prune_closed_editors();
                     }) },  "Use saved version; discard this draft" }
                 }
             }

@@ -16,7 +16,9 @@ fn vectors() -> Vec<serde_json::Value> {
 
 #[test]
 fn every_vector_draws_its_body_colours_felt_and_eyes() {
-    for want in vectors() {
+    let vectors = vectors();
+    assert!(!vectors.is_empty(), "the shared bot-face vectors are empty");
+    for want in vectors {
         let seed = want["seed"].as_str().unwrap();
         let face = bot_face(seed);
         assert_eq!(face.color, want["color"].as_str().unwrap(), "{seed}");
@@ -162,6 +164,7 @@ fn input(look: &str, working: bool, attention: bool, still: bool) -> Input<'_> {
         working,
         attention,
         still,
+        animate_dots: working && !still,
     }
 }
 
@@ -312,7 +315,7 @@ fn clusters_size_their_faces_like_the_mock() {
 }
 
 #[test]
-fn a_bot_shows_its_picture_only_when_it_is_a_bounded_raster() {
+fn a_bot_shows_its_validated_picture_or_uses_its_seed() {
     let bot = |icon: &str, seed: &str| -> Bot {
         serde_json::from_value(serde_json::json!({
             "id": "b", "name": "B", "icon": icon, "avatar_seed": seed,
@@ -321,16 +324,31 @@ fn a_bot_shows_its_picture_only_when_it_is_a_bounded_raster() {
         }))
         .unwrap()
     };
-    let png = "data:image/png;base64,iVBORw0KGgo=";
-    assert_eq!(Look::of(&bot(png, "s")).picture.as_deref(), Some(png));
-    assert_eq!(Look::of(&bot("agent", "")).picture, None);
-    assert_eq!(
-        Look::of(&bot("data:image/svg+xml;base64,AAAA", "")).picture,
-        None
+    let mut pixels = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(1, 1)
+        .write_to(&mut pixels, image::ImageFormat::Png)
+        .unwrap();
+    let png = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(pixels.into_inner())
     );
+    assert_eq!(
+        Look::of(&bot(&png, "s")).picture.as_deref(),
+        Some(png.as_str())
+    );
+    let rendered = decode(&png).expect("the PNG raster renders");
+    let size = rendered.size(0);
+    assert_eq!((size.width.0, size.height.0), (1, 1));
+
+    // Append whole base64 blocks to go just over the data URL limit.
+    let blocks = (kanto_contracts::avatars::MAX_BYTES - png.len()) / 4 + 1;
+    let oversized = format!("{png}{}", "AAAA".repeat(blocks));
+    assert!(decode(&oversized).is_none());
+    assert!(decode("agent").is_none());
+    assert!(decode("data:image/svg+xml;base64,AAAA").is_none());
     assert_eq!(Look::of(&bot("", "")).seed, "b");
     assert_eq!(Look::of(&bot("", "s")).seed, "s");
-    assert!(decode(png).is_some());
+    assert!(decode("data:image/png;base64,iVBORw0KGgo=").is_none());
     assert!(decode("data:image/gif;base64,AAAA").is_none());
 }
 

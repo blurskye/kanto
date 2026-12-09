@@ -2,10 +2,12 @@ import 'package:flutter/material.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
-import '../composer/choice_page.dart' show ComposerActionToast;
 import '../grabber_sheet.dart';
+import '../phone_banner.dart';
 import '../rust/api.dart' as api;
 import '../settings/phone_preferences.dart';
+import '../settings/settings_widgets.dart' show PhoneField;
+import 'name_dialog.dart' show nameLengthError, nameLengthLimit;
 import 'sidebar_icons.dart';
 import 'sidebar_parts.dart';
 
@@ -24,11 +26,11 @@ final class DeleteChat extends ChatChoice {
 
 final class MoveChat extends ChatChoice {
   const MoveChat(this.projectId);
-  final int projectId;
+  final int? projectId;
 }
 
 /// What a held bot row's sheet chose.
-enum BotChoice { edit, remove }
+enum BotChoice { edit, delete }
 
 /// The held chat's sheet: Rename, Move and Delete. Move turns the sheet into
 /// the list of projects, with Back.
@@ -43,7 +45,7 @@ Future<ChatChoice?> showChatSheet(
       _ChatSheet(chat: chat, projects: projects, projectId: projectId),
 );
 
-/// The held bot's sheet: Edit and Remove.
+/// The held bot's sheet: Edit and Delete.
 Future<BotChoice?> showBotSheet(BuildContext context, api.BotInfo bot) =>
     showGrabberSheet<BotChoice>(
       context,
@@ -57,9 +59,9 @@ Future<BotChoice?> showBotSheet(BuildContext context, api.BotInfo bot) =>
           ),
           _SheetOption(
             glyph: SidebarGlyph.trash,
-            label: 'Remove',
+            label: 'Delete',
             danger: true,
-            onTap: () => Navigator.pop(sheet, BotChoice.remove),
+            onTap: () => Navigator.pop(sheet, BotChoice.delete),
           ),
         ],
       ),
@@ -90,15 +92,21 @@ class _ChatSheetState extends State<_ChatSheet> {
       return _SheetBody(
         title: 'Move $title',
         children: [
+          if (widget.projectId != null)
+            _SheetOption(
+              glyph: SidebarGlyph.folder,
+              label: 'Unassigned',
+              onTap: () => Navigator.pop(context, const MoveChat(null)),
+            ),
           for (final project in widget.projects)
             _SheetOption(
               glyph: SidebarGlyph.folder,
               label: project.title,
               onTap: project.projectId == widget.projectId
                   ? null
-                  : () => Navigator.pop(context, MoveChat(project.projectId!)),
+                  : () => Navigator.pop(context, MoveChat(project.projectId)),
             ),
-          if (widget.projects.isEmpty)
+          if (widget.projects.isEmpty && widget.projectId == null)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 18),
               child: Center(
@@ -224,8 +232,8 @@ class _SheetOption extends StatelessWidget {
   }
 }
 
-/// Carries out a held chat's choice. Returns the new title, an empty string
-/// after deletion, or null when nothing changed.
+/// Returns the title after a rename or move, an empty string after deletion,
+/// or null when nothing changed.
 Future<String?> applyChatChoice(
   BuildContext context, {
   required ChatChoice choice,
@@ -234,74 +242,83 @@ Future<String?> applyChatChoice(
   required api.ChatSummary chat,
   required int? projectId,
 }) async {
-  final toast = ComposerActionToast.forRoute(context);
-  toast.clear();
   switch (choice) {
     case RenameChat():
       return showDialog<String>(
         context: context,
         builder: (_) => _ChatMutationDialog(
+          bridge: bridge,
+          machineId: machineId,
           chat: chat,
+          projectId: projectId,
           rename: true,
-          save: (title) => bridge.editChat(
-            machineId,
-            chat.id,
-            chat.title,
-            projectId,
-            title,
-            0,
-          ),
         ),
       );
     case MoveChat(projectId: final target):
       final route = ModalRoute.of(context);
       try {
         await bridge.moveChat(machineId, chat.id, target, projectId);
-        toast.clear();
         return chat.title;
-      } catch (_) {
+      } catch (error) {
         if (context.mounted && (route?.isCurrent ?? true)) {
-          toast.show(context, "Couldn't move the chat. Try again.");
+          const blocked =
+              "Chats with attachments can't move to another project.";
+          final message = error is StateError ? error.message : error;
+          showPhoneBanner(
+            context,
+            message == blocked ? blocked : "Couldn't move the chat.",
+          );
         }
         return null;
       }
     case DeleteChat():
       final route = ModalRoute.of(context);
-      final int lastMessage;
+      final confirm =
+          PhonePreferencesScope.maybeOf(context)?.value?.confirmDelete != false;
+      final api.ChatEditSnapshot snapshot;
       try {
-        lastMessage = await bridge.chatLastMessage(machineId, chat.id);
+        snapshot = await bridge.chatEditSnapshot(machineId, chat.id);
       } catch (_) {
         if (context.mounted && (route?.isCurrent ?? true)) {
-          toast.show(context, "Couldn't delete the chat. Try again.");
+          showPhoneBanner(context, "Couldn't delete the chat.");
         }
         return null;
       }
       if (!context.mounted || !(route?.isCurrent ?? true)) return null;
-      if (PhonePreferencesScope.maybeOf(context)?.value?.confirmDelete == false) {
+      if (!confirm) {
         try {
-          await bridge.editChat(machineId, chat.id, chat.title, projectId, null, lastMessage);
-          toast.clear();
-          return '';
-        } catch (_) {
-          if (context.mounted && (route?.isCurrent ?? true)) {
-            toast.show(context, "Couldn't delete the chat. Try again.");
-          }
-          return null;
-        }
-      }
-      return showDialog<String>(
-        context: context,
-        builder: (_) => _ChatMutationDialog(
-          chat: chat,
-          rename: false,
-          save: (_) => bridge.editChat(
+          if (await bridge.editChat(
             machineId,
             chat.id,
             chat.title,
             projectId,
             null,
-            lastMessage,
-          ),
+            snapshot.lastMessageId,
+          )) {
+            return '';
+          }
+          if (context.mounted && (route?.isCurrent ?? true)) {
+            showPhoneBanner(
+              context,
+              'The chat changed or is busy. Choose Delete again.',
+            );
+          }
+        } catch (_) {
+          if (context.mounted && (route?.isCurrent ?? true)) {
+            showPhoneBanner(context, "Couldn't delete the chat.");
+          }
+        }
+        return null;
+      }
+      return showDialog<String>(
+        context: context,
+        builder: (_) => _ChatMutationDialog(
+          bridge: bridge,
+          machineId: machineId,
+          chat: chat,
+          projectId: projectId,
+          rename: false,
+          lastMessageId: snapshot.lastMessageId,
         ),
       );
   }
@@ -309,74 +326,149 @@ Future<String?> applyChatChoice(
 
 class _ChatMutationDialog extends StatefulWidget {
   const _ChatMutationDialog({
+    required this.bridge,
+    required this.machineId,
     required this.chat,
+    required this.projectId,
     required this.rename,
-    required this.save,
+    this.lastMessageId = 0,
   });
 
+  final KantoBridge bridge;
+  final String machineId;
   final api.ChatSummary chat;
+  final int? projectId;
   final bool rename;
-  final Future<void> Function(String title) save;
+  final int lastMessageId;
 
   @override
   State<_ChatMutationDialog> createState() => _ChatMutationDialogState();
 }
 
 class _ChatMutationDialogState extends State<_ChatMutationDialog> {
-  final _toast = ComposerActionToast();
   late String _title = widget.chat.title;
+  late String _expectedTitle = widget.chat.title;
+  late int? _expectedProject = widget.projectId;
+  late int _lastMessageId = widget.lastMessageId;
   bool _busy = false;
+  bool _loading = false;
+  bool _needsRefresh = false;
+  String? _conflict;
 
-  @override
-  void dispose() {
-    _toast.clear();
-    super.dispose();
+  Future<void> _refresh() async {
+    final route = ModalRoute.of(context);
+    setState(() => _loading = true);
+    try {
+      final snapshot = await widget.bridge.chatEditSnapshot(
+        widget.machineId,
+        widget.chat.id,
+      );
+      if (!mounted || route?.isActive != true) return;
+      final project = snapshot.projectTitle ?? 'Unassigned';
+      setState(() {
+        _expectedTitle = snapshot.title;
+        _expectedProject = snapshot.projectId;
+        _lastMessageId = snapshot.lastMessageId;
+        _needsRefresh = false;
+        _conflict = widget.rename
+            ? 'Current name: ${snapshot.title}\nProject: $project'
+            : 'Project: $project';
+      });
+    } catch (_) {
+      if (mounted && route?.isActive == true) {
+        showPhoneBanner(context, "Couldn't reload the chat.");
+      }
+    } finally {
+      if (mounted && route?.isActive == true) {
+        setState(() => _loading = false);
+      }
+    }
   }
 
   Future<void> _save() async {
-    final title = _title.trim();
-    if (_busy || (widget.rename && title.isEmpty)) return;
-    _toast.clear();
-    setState(() => _busy = true);
-    try {
-      await widget.save(title);
-    } catch (_) {
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      setState(() => _busy = false);
-      _toast.show(
-        context,
-        widget.rename
-            ? "Couldn't rename the chat. Try again."
-            : "Couldn't delete the chat. Try again.",
-      );
+    if (_busy || _loading) return;
+    if (_needsRefresh) {
+      await _refresh();
       return;
     }
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    Navigator.pop(context, widget.rename ? title : '');
+    final title = _title.trim();
+    if (widget.rename &&
+        (title.isEmpty || title.runes.length > nameLengthLimit)) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final saved = await widget.bridge.editChat(
+        widget.machineId,
+        widget.chat.id,
+        _expectedTitle,
+        _expectedProject,
+        widget.rename ? title : null,
+        widget.rename ? 0 : _lastMessageId,
+      );
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (saved) {
+        Navigator.pop(context, widget.rename ? title : '');
+        return;
+      }
+      setState(() {
+        _needsRefresh = true;
+        _conflict = widget.rename
+            ? 'The chat changed.'
+            : 'The chat changed or is busy. Reload before deleting.';
+      });
+    } catch (_) {
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        showPhoneBanner(
+          context,
+          widget.rename
+              ? "Couldn't rename the chat."
+              : "Couldn't delete the chat.",
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (mounted && widget.rename && _needsRefresh) await _refresh();
   }
 
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !_busy,
     child: AlertDialog(
-      title: Text(
-        widget.rename ? 'Rename chat' : 'Delete ${widget.chat.title}?',
-      ),
+      scrollable: true,
+      title: Text(widget.rename ? 'Rename chat' : 'Delete $_expectedTitle?'),
       content: widget.rename
-          ? TextFormField(
-              initialValue: _title,
-              autofocus: true,
-              readOnly: _busy,
-              maxLength: 80,
-              decoration: const InputDecoration(labelText: 'Name'),
-              onChanged: (value) {
-                _title = value;
-                _toast.clear();
-              },
-              onFieldSubmitted: (_) => _save(),
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_conflict case final message?) Text(message),
+                PhoneField(
+                  label: 'Name',
+                  child: TextFormField(
+                    initialValue: _title,
+                    autofocus: true,
+                    readOnly: _busy,
+                    decoration: InputDecoration(
+                      errorText: _title.trim().runes.length > nameLengthLimit
+                          ? nameLengthError
+                          : null,
+                    ),
+                    onChanged: (value) {
+                      setState(() => _title = value);
+                    },
+                    onFieldSubmitted: (_) => _save(),
+                  ),
+                ),
+              ],
             )
-          : const Text(
-              'This chat and its messages will be permanently deleted.',
+          : Text(
+              [
+                ?_conflict,
+                if (!_needsRefresh)
+                  'This chat and its messages will be permanently deleted.',
+              ].join('\n'),
             ),
       actions: [
         TextButton(
@@ -384,8 +476,16 @@ class _ChatMutationDialogState extends State<_ChatMutationDialog> {
           child: const Text('Cancel'),
         ),
         TextButton(
-          onPressed: _busy ? null : _save,
-          child: Text(widget.rename ? 'Save' : 'Delete'),
+          onPressed: _busy || _loading ? null : _save,
+          child: Text(
+            _loading
+                ? 'Reloading…'
+                : _needsRefresh
+                ? 'Reload'
+                : widget.rename
+                ? 'Save'
+                : 'Delete',
+          ),
         ),
       ],
     ),

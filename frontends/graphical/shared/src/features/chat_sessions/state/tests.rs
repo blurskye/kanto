@@ -19,6 +19,7 @@ fn received(state: &mut AppState, text: &str) {
         content: text.into(),
         tool: None,
         persisted: true,
+        reminder_names: Vec::new(),
     });
 }
 #[test]
@@ -87,7 +88,7 @@ fn close_and_reopen_hides_only_the_tab_not_its_dirty_buffer() {
     let draft = state.chat_sessions.active.unwrap();
     state.chat.input = "keep when closed".into();
     activate(&mut state, 7).unwrap();
-    assert_eq!(close(&mut state, draft).unwrap(), None);
+    assert_eq!(close(&mut state, draft).unwrap(), Close::Closed);
     assert!(
         !state
             .chat_sessions
@@ -231,13 +232,51 @@ fn repeated_clean_open_close_reclaims_capacity_without_reusing_owners() {
         );
         previous = owner;
         received(&mut state, "Saved history may be loaded again");
-        assert_eq!(close(&mut state, owner).unwrap(), Some(0));
+        assert_eq!(close(&mut state, owner).unwrap(), Close::Switched(0));
         assert_eq!(state.chat_sessions.active, Some(home));
         assert_eq!(state.chat_sessions.entries.len(), 1);
         // A queued native event from the retired editor cannot edit home.
         edit(&mut state, owner, "late input".into());
         assert!(state.chat.input.is_empty());
     }
+}
+
+#[test]
+fn closed_launchers_do_not_keep_chat_slots_or_panes() {
+    let mut state = app("alice");
+    for chat in 1..MAX_SESSIONS * 2 {
+        activate(&mut state, chat).unwrap();
+        let owner = state.chat_sessions.active.unwrap();
+        let scope = crate::features::workspace::Scope::capture(&state).unwrap();
+        state.workspace.toggle(scope.clone());
+        state.workspace.close(&scope);
+        close(&mut state, owner).unwrap();
+        assert!(state.workspace.get(&scope).is_none());
+        assert!(!state
+            .chat_sessions
+            .entries
+            .iter()
+            .any(|entry| entry.owner == owner));
+    }
+
+    activate(&mut state, 7).unwrap();
+    let owner = state.chat_sessions.active.unwrap();
+    let scope = crate::features::workspace::Scope::capture(&state).unwrap();
+    state.workspace.toggle(scope.clone());
+    state.workspace.get_mut(&scope).unwrap().committed_width = Some(712.0);
+    state.workspace.close(&scope);
+    close(&mut state, owner).unwrap();
+    assert!(!state
+        .workspace
+        .entries
+        .iter()
+        .any(|entry| entry.scope.owner == Some(owner)));
+
+    activate(&mut state, 7).unwrap();
+    let scope = crate::features::workspace::Scope::capture(&state).unwrap();
+    assert_ne!(scope.owner, Some(owner));
+    state.workspace.toggle(scope.clone());
+    assert_eq!(state.workspace.get(&scope).unwrap().width, Some(712.0));
 }
 
 #[test]
@@ -282,9 +321,10 @@ fn reclamation_preserves_closed_uploads_runs_and_visited_workspaces() {
         }
         if kind == 3 {
             let scope = crate::features::workspace::Scope::capture(&state).unwrap();
-            state.workspace.toggle(scope);
-            state.workspace.entries[0].tabs[0].tool =
-                Some(crate::features::workspace::Tool::Subagents);
+            state.workspace.toggle(scope.clone());
+            state
+                .workspace
+                .add(&scope, crate::features::workspace::Tool::Subagents);
         }
         activate(&mut state, 7).unwrap();
         if kind == 1 || kind == 2 {

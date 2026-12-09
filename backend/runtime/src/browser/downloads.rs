@@ -14,6 +14,7 @@ use crate::{
         queries::{
             attachments as attachment_queries, browser as queries,
             runs::{lifecycle as run_queries, original_authority},
+            tool_policy_settings,
         },
         Database, Transaction,
     },
@@ -24,25 +25,35 @@ use kanto_contracts::{
     browser::*,
     runs::RunLifecycleState,
 };
-use rustix::fs::{openat, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::File,
     io::Read,
     path::{Path, PathBuf},
 };
 
+// Each system's way to open, move and remove download files without following links.
+#[cfg(unix)]
+#[path = "downloads/unix.rs"]
+mod files;
+#[cfg(windows)]
+#[path = "downloads/windows.rs"]
+mod files;
+pub(super) use files::{create_file_in, open_file_in};
+use files::{
+    download_dir, empty_dir, holds_file, incoming_in, is_missing, open_file_at, remove_entry,
+    remove_file_at, remove_others, rename_new, sync, Folder,
+};
+
 /// The folder the browser writes in-progress downloads into. Only the runtime reads it.
 const INCOMING: &str = "incoming";
-/// Largest number of finished or saved downloads listed. Unsaved downloads are always listed.
-const MAX_LISTED: i64 = 64;
 /// Copy buffer. Large downloads are streamed, never read whole.
 pub(super) const COPY_BLOCK: usize = 64 * 1024;
 /// Longest reason kept for a failed download. The browser's text is never shown unbounded.
-const DETAIL_LIMIT: usize = 200;
+pub(super) const DETAIL_LIMIT: usize = 200;
 const SAVE_FAILED: &str = "The download could not be saved.";
 const INTERRUPTED: &str = "The browser stopped before this download finished.";
+const MISSING: &str = "The downloaded file is missing. Discard it and download again.";
 
 /// Where a save lands: one project, optionally one chat, and the run that asked, if any.
 pub(crate) struct Target<'a> {
@@ -61,12 +72,19 @@ pub(crate) enum Saver<'a> {
         run: &'a str,
         lifecycle: &'a RuntimeLifecycle,
         authority: Option<crate::projects::effect::LiveAuthority>,
+        policy_revision: i64,
+        grant_allows: fn(BrowserGrant) -> bool,
     },
 }
 
 impl Saver<'_> {
     /// The checks that may wait for the runtime or the database, so they run before the writer.
-    async fn check(&self, database: &Database, owner: &str, profile: &str) -> BrowserResult<()> {
+    pub(super) async fn check(
+        &self,
+        database: &Database,
+        owner: &str,
+        profile: &str,
+    ) -> BrowserResult<()> {
         match self {
             Saver::Person(caller) => caller
                 .verify()
@@ -76,6 +94,8 @@ impl Saver<'_> {
                 run,
                 lifecycle,
                 authority,
+                grant_allows,
+                ..
             } => {
                 if let Some(authority) = authority {
                     authority().await.map_err(|_| BrowserError::Unauthorized)?;
@@ -89,7 +109,7 @@ impl Saver<'_> {
                 let grant = queries::profile_grant(database, owner, profile)
                     .await
                     .map_err(|_| failed(SAVE_FAILED))?;
-                ensure_full_grant(grant)
+                ensure_grant(grant_allows(grant))
             }
         }
     }
@@ -97,20 +117,26 @@ impl Saver<'_> {
     /// The same facts read inside the commit's writer, so the commit records the state it saw.
     /// A person's caller checks through this same writer. Opening a second transaction here
     /// would wait behind the writer this save already holds.
-    async fn check_in(
+    pub(super) async fn check_in(
         &self,
         tx: &mut Transaction<'_>,
         owner: &str,
         profile: &str,
     ) -> BrowserResult<()> {
-        let (run, lifecycle) = match self {
+        let (run, lifecycle, policy_revision, grant_allows) = match self {
             Saver::Person(caller) => {
                 return caller
                     .verify_in_transaction(tx)
                     .await
                     .map_err(|_| BrowserError::Unauthorized);
             }
-            Saver::Agent { run, lifecycle, .. } => (run, lifecycle),
+            Saver::Agent {
+                run,
+                lifecycle,
+                policy_revision,
+                grant_allows,
+                ..
+            } => (run, lifecycle, policy_revision, grant_allows),
         };
         let stored = run_queries::agent_run_status_in(tx, run)
             .await
@@ -130,15 +156,21 @@ impl Saver<'_> {
         original_authority::require_current_run_in(tx, run)
             .await
             .map_err(|_| BrowserError::Unauthorized)?;
+        let policy = tool_policy_settings::load(tx, owner)
+            .await
+            .map_err(|_| failed(SAVE_FAILED))?;
+        if policy.revision != *policy_revision {
+            return Err(BrowserError::Unauthorized);
+        }
         let grant = queries::profile_grant_in(tx, owner, profile)
             .await
             .map_err(|_| failed(SAVE_FAILED))?;
-        ensure_full_grant(grant)
+        ensure_grant(grant_allows(grant))
     }
 }
 
-fn ensure_full_grant(grant: BrowserGrant) -> BrowserResult<()> {
-    if grant.allows_input() {
+fn ensure_grant(allowed: bool) -> BrowserResult<()> {
+    if allowed {
         Ok(())
     } else {
         Err(BrowserError::NoGrant)
@@ -187,72 +219,13 @@ pub(super) fn display_name(name: &str) -> String {
     }
 }
 
-/// Opens a file under `dir` without following links in its final component.
-pub(super) fn open_file_in(dir: &Path, name: &str) -> std::io::Result<File> {
-    let directory = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let file = openat(
-        &directory,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    Ok(File::from(file))
-}
-
 /// A refused download can finish before cancellation reaches the helper.
 pub(super) fn remove_incoming(dirs: &Dirs, basename: &str) -> anyhow::Result<()> {
     ensure!(
         plain_name(basename),
         "The browser named an invalid download file."
     );
-    let directory = rustix::fs::open(
-        incoming_dir(dirs),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    match rustix::fs::unlinkat(&directory, basename, rustix::fs::AtFlags::empty()) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Creates a new owner-only file under `dir`. An existing name is an error, never reused.
-pub(super) fn create_file_in(dir: &Path, name: &str) -> std::io::Result<File> {
-    let directory = rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let file = openat(
-        &directory,
-        name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )?;
-    Ok(File::from(file))
-}
-
-/// Removes everything inside `dir`, keeping `dir` itself. A missing directory is empty.
-fn empty_dir(dir: &Path) -> anyhow::Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
+    remove_file_at(&download_dir(&incoming_dir(dirs), false)?, basename)
 }
 
 /// Mark interrupted downloads failed at daemon startup, even for unopened profiles.
@@ -268,29 +241,38 @@ pub(crate) async fn recover(
     profile: &str,
     dirs: &Dirs,
 ) -> anyhow::Result<()> {
+    let directory = download_dir(&dirs.downloads, true)?;
+    let incoming = incoming_in(&directory, INCOMING)?;
+    // The parent of the incoming directory may also have just been created.
+    sync(&directory)?;
     queries::fail_downloads_in_progress(database, owner, profile, INTERRUPTED, now()?).await?;
-    profiles::ensure_private(&incoming_dir(dirs))?;
-    empty_dir(&incoming_dir(dirs))?;
-    let ready: HashSet<String> = queries::ready_download_ids(database, owner, profile)
+    empty_dir(&incoming)?;
+    let mut keep: HashSet<String> = queries::ready_download_ids(database, owner, profile)
         .await?
         .into_iter()
         .collect();
-    for entry in std::fs::read_dir(&dirs.downloads)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_str() == Some(INCOMING) || name.to_str().is_some_and(|name| ready.contains(name))
-        {
+    let mut missing = Vec::new();
+    for id in &keep {
+        if !(valid_download_id(id) && holds_file(&directory, id)?) {
+            missing.push(id.clone());
+        }
+    }
+    for id in missing {
+        queries::fail_missing_download(database, owner, profile, &id, MISSING, now()?).await?;
+        keep.remove(&id);
+    }
+    for id in queries::pending_discards(database, owner, profile).await? {
+        if !valid_download_id(&id) {
             continue;
         }
-        // Best effort: a file that cannot be removed is still unreferenced and is retried next start.
-        let path = entry.path();
-        let _ = if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
+        if remove_entry(&directory, id.as_str()).is_ok() && sync(&directory).is_ok() {
+            queries::finish_discard(database, owner, profile, &id).await?;
+        }
+        // Only the pending-discard cleanup may remove this entry and clear its row.
+        keep.insert(id);
     }
-    Ok(())
+    // An unreferenced file can be retried on the next start.
+    remove_others(&directory, |name| name == INCOMING || keep.contains(name))
 }
 
 /// End of a browser session. Downloads still in progress fail, and scratch files go.
@@ -300,7 +282,9 @@ pub(crate) async fn stop(database: &Database, owner: &str, profile: &str, dirs: 
         let _ =
             queries::fail_downloads_in_progress(database, owner, profile, INTERRUPTED, time).await;
     }
-    let _ = empty_dir(&incoming_dir(dirs));
+    if let Ok(incoming) = download_dir(&incoming_dir(dirs), false) {
+        let _ = empty_dir(&incoming);
+    }
 }
 
 /// Records a download the browser just began. `None` means the owner already holds the
@@ -339,14 +323,25 @@ pub(crate) async fn finish(
     id: String,
     basename: String,
 ) {
-    let file_dirs = dirs.clone();
     let file_id = id.clone();
-    let retained =
-        tokio::task::spawn_blocking(move || retain_file(&file_dirs, &file_id, &basename))
-            .await
-            .unwrap_or_else(|_| Err(anyhow!("The download could not be retained.")));
+    let retained = tokio::task::spawn_blocking(move || retain_file(&dirs, &file_id, &basename))
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("The download could not be retained.")));
+    let (file, directory) = match retained {
+        Ok(retained) => retained,
+        Err(error) => {
+            fail(
+                &database,
+                &owner,
+                &profile,
+                &id,
+                &format!("The download failed: {error:#}"),
+            )
+            .await;
+            return;
+        }
+    };
     let recorded = async {
-        let file = retained?;
         queries::finish_download(
             &database,
             &owner,
@@ -369,47 +364,71 @@ pub(crate) async fn finish(
         )
         .await;
     }
-    // A record that stopped downloading while the copy ran keeps no file.
-    if !matches!(recorded, Ok(true)) {
-        let _ = std::fs::remove_file(dirs.downloads.join(&id));
+    if matches!(recorded, Ok(false)) {
+        let _ = remove_file_at(&directory, &id);
+    } else if recorded.is_err() {
+        // A database error can leave the update's outcome unknown. Keep the file
+        // unless a fresh read confirms it is no longer needed.
+        if queries::download(&database, &owner, &profile, &id)
+            .await
+            .is_ok_and(|record| {
+                record.is_none_or(|record| {
+                    matches!(
+                        record.state,
+                        BrowserDownloadState::Failed | BrowserDownloadState::Saved
+                    )
+                })
+            })
+        {
+            let _ = remove_file_at(&directory, &id);
+        }
     }
 }
 
 /// Incoming and retained files share a filesystem, so rename needs no partial copy.
-fn retain_file(dirs: &Dirs, id: &str, basename: &str) -> anyhow::Result<FileInfo> {
+fn retain_file(dirs: &Dirs, id: &str, basename: &str) -> anyhow::Result<(FileInfo, Folder)> {
     ensure!(
         plain_name(basename),
         "The browser named an invalid download file."
     );
-    let incoming = incoming_dir(dirs);
-    let mut source =
-        open_file_in(&incoming, basename).context("The downloaded file could not be opened.")?;
-    ensure!(
-        source.metadata()?.is_file(),
-        "The downloaded file is not a regular file."
-    );
-    let mut hasher = Sha256::new();
-    let mut size = 0u64;
-    let mut block = vec![0u8; COPY_BLOCK];
-    loop {
-        let read = source.read(&mut block)?;
-        if read == 0 {
-            break;
+    let incoming = download_dir(&incoming_dir(dirs), false)?;
+    let result = (|| {
+        let mut source = open_file_at(&incoming, basename)
+            .context("The downloaded file could not be opened.")?;
+        ensure!(
+            source.metadata()?.is_file(),
+            "The downloaded file is not a regular file."
+        );
+        let mut hasher = Sha256::new();
+        let mut size = 0u64;
+        let mut block = vec![0u8; COPY_BLOCK];
+        loop {
+            let read = source.read(&mut block)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&block[..read]);
+            size += read as u64;
         }
-        hasher.update(&block[..read]);
-        size += read as u64;
+        source.sync_all()?;
+        let directory = download_dir(&dirs.downloads, false)?;
+        rename_new(&incoming, basename, &directory, id)?;
+        if let Err(error) = sync(&directory).and_then(|()| sync(&incoming)) {
+            let _ = remove_file_at(&directory, id);
+            return Err(error.into());
+        }
+        Ok((
+            FileInfo {
+                size,
+                sha256: data_encoding::HEXLOWER.encode(&hasher.finalize()),
+            },
+            directory,
+        ))
+    })();
+    if result.is_err() {
+        let _ = remove_file_at(&incoming, basename);
     }
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        incoming.join(basename),
-        rustix::fs::CWD,
-        dirs.downloads.join(id),
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    Ok(FileInfo {
-        size,
-        sha256: data_encoding::HEXLOWER.encode(&hasher.finalize()),
-    })
+    result
 }
 
 /// Saves a ready download as an attachment. The file is checked against its record, and
@@ -431,11 +450,11 @@ pub(crate) async fn save(
     let dirs = profiles::dirs(data_dir, owner, profile);
     let record = queries::download(database, owner, profile, id)
         .await
-        .map_err(|_| failed(SAVE_FAILED))?
+        .map_err(save_storage_failed)?
         .ok_or(BrowserError::InvalidRequest)?;
     match record.state {
         BrowserDownloadState::Saved => {
-            return saved_as(database, principal, &record, &target).await
+            return saved_as(database, principal, &record, &target).await;
         }
         BrowserDownloadState::Ready => {}
         _ => return Err(failed("This download is not ready to save.")),
@@ -443,9 +462,23 @@ pub(crate) async fn save(
     let (Some(size), Some(sha256)) = (record.size, record.sha256.clone()) else {
         return Err(failed(SAVE_FAILED));
     };
-    let file = open_file_in(&dirs.downloads, id)
-        .map_err(|_| failed("The downloaded file is missing. Discard it and download again."))?;
-    if file.metadata().map_err(|_| failed(SAVE_FAILED))?.len() != size {
+    let directory = download_dir(&dirs.downloads, false).map_err(|_| failed(MISSING))?;
+    let file = match open_file_at(&directory, id) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            saver.check(database, owner, profile).await?;
+            if let Some(saved) = queries::download(database, owner, profile, id)
+                .await
+                .map_err(|_| failed(SAVE_FAILED))?
+                .filter(|current| current.state == BrowserDownloadState::Saved)
+            {
+                return saved_as(database, principal, &saved, &target).await;
+            }
+            return Err(failed(MISSING));
+        }
+        Err(_) => return Err(failed(MISSING)),
+    };
+    if file.metadata().map_err(save_storage_failed)?.len() != size {
         return Err(failed(
             "The downloaded file does not match its record. Discard it and download again.",
         ));
@@ -457,7 +490,8 @@ pub(crate) async fn save(
         content_type: "application/octet-stream".into(),
         size,
     };
-    let prepared = attachments::prepare(database, data_dir, blobs, principal, start, file, sha256)
+    let upload = attachments::Upload::parse(start).map_err(attachment_failure)?;
+    let prepared = attachments::prepare(database, data_dir, blobs, principal, upload, file, sha256)
         .await
         .map_err(attachment_failure)?;
     // The copy can take long enough for the session to end or the grant to change, so the
@@ -466,24 +500,13 @@ pub(crate) async fn save(
     let mut tx = database
         .write_transaction()
         .await
-        .map_err(|_| failed(SAVE_FAILED))?;
+        .map_err(save_storage_failed)?;
     saver.check_in(&mut tx, owner, profile).await?;
     // The directory, the chat and this download are read inside the writer, as they are now.
-    let directory_ok = attachment_queries::directory_owned_in(&mut tx, owner, target.project)
-        .await
-        .map_err(|_| failed(SAVE_FAILED))?;
-    ensure_saved_target(directory_ok, || {
-        attachment_failure(Failure::Forbidden.into())
-    })?;
-    if let Some(chat) = target.chat {
-        let chat_ok = attachment_queries::chat_output_allowed(&mut tx, owner, chat, target.project)
-            .await
-            .map_err(|_| failed(SAVE_FAILED))?;
-        ensure_saved_target(chat_ok, || attachment_failure(Failure::Forbidden.into()))?;
-    }
+    check_target_in(&mut tx, owner, &target).await?;
     match queries::download_in(&mut tx, owner, profile, id)
         .await
-        .map_err(|_| failed(SAVE_FAILED))?
+        .map_err(save_storage_failed)?
     {
         // A concurrent save committed first. Its attachment is the answer, not a second copy.
         Some(current) if current.state == BrowserDownloadState::Saved => {
@@ -512,17 +535,17 @@ pub(crate) async fn save(
         profile,
         id,
         &prepared.attachment.file.id,
-        now().map_err(|_| failed(SAVE_FAILED))?,
+        now().map_err(save_storage_failed)?,
     )
     .await
-    .map_err(|_| failed(SAVE_FAILED))?;
+    .map_err(save_storage_failed)?;
     ensure_saved_target(mapped, || failed(SAVE_FAILED))?;
     // Once the commit may have happened, the caller cannot tell whether it did, so the
     // outcome is unknown. A retry of the same save returns the same attachment.
     tx.commit().await.map_err(|_| BrowserError::UnknownOutcome {
         detail: "The save may or may not have been recorded. Save the same download again; it returns the same attachment.".into(),
     })?;
-    let _ = std::fs::remove_file(dirs.downloads.join(id));
+    let _ = remove_file_at(&directory, id);
     Ok(prepared.attachment)
 }
 
@@ -544,6 +567,28 @@ async fn saved_as(
     Ok(attachment)
 }
 
+pub(super) async fn check_target_in(
+    tx: &mut Transaction<'_>,
+    owner: &str,
+    target: &Target<'_>,
+) -> BrowserResult<()> {
+    let directory_ok = attachment_queries::directory_owned_in(tx, owner, target.project)
+        .await
+        .map_err(save_storage_failed)?;
+    ensure_saved_target(directory_ok, || {
+        attachment_failure(Failure::Forbidden.into())
+    })?;
+    if let Some(chat) = target.chat {
+        let chat_ok = attachment_queries::chat_output_allowed(tx, owner, chat, target.project)
+            .await
+            .map_err(save_storage_failed)?;
+        ensure_saved_target(chat_ok, || {
+            failed("Choose a chat in that project, then try again.")
+        })?;
+    }
+    Ok(())
+}
+
 fn ensure_saved_target(ok: bool, refused: impl FnOnce() -> BrowserError) -> BrowserResult<()> {
     if ok {
         Ok(())
@@ -554,31 +599,64 @@ fn ensure_saved_target(ok: bool, refused: impl FnOnce() -> BrowserError) -> Brow
 
 fn attachment_failure(error: anyhow::Error) -> BrowserError {
     match error.downcast_ref::<Failure>() {
-        Some(failure) => failed(&failure.to_string()),
-        None => failed(SAVE_FAILED),
+        Some(Failure::Forbidden) => failed("Choose a different project to save into."),
+        Some(Failure::Invalid) => failed("This download cannot be saved as an attachment."),
+        None => save_storage_failed(error),
     }
 }
 
-/// Removes an unsaved download. The record goes first; the file follows, so a crash in
-/// between leaves a file with no record, which the next start removes.
+fn save_storage_failed(error: impl std::fmt::Display) -> BrowserError {
+    tracing::warn!(%error, "Browser download save failed");
+    failed(SAVE_FAILED)
+}
+
+/// Removes an unsaved download. Keep its record if the file cannot be removed so the
+/// owner can retry, including while the browser remains closed.
 pub(crate) async fn discard(
     database: &Database,
     data_dir: &Path,
     owner: &str,
     profile: &str,
     id: &str,
+    caller: Option<&AuthenticatedCaller>,
 ) -> BrowserResult<()> {
     let dirs = profiles::dirs(data_dir, owner, profile);
-    let deleted = queries::delete_download(database, owner, profile, id)
+    let discard_failed = || failed("The download could not be discarded.");
+    let mut tx = database
+        .write_transaction()
         .await
-        .map_err(|_| failed("The download could not be discarded."))?;
-    if deleted {
-        let _ = std::fs::remove_file(dirs.downloads.join(id));
-        return Ok(());
+        .map_err(|_| discard_failed())?;
+    if let Some(caller) = caller {
+        caller
+            .verify_in_transaction(&mut tx)
+            .await
+            .map_err(|_| BrowserError::Unauthorized)?;
+    } else if queries::profile_grant_in(&mut tx, owner, profile)
+        .await
+        .map_err(|_| discard_failed())?
+        != BrowserGrant::Full
+    {
+        return Err(BrowserError::NoGrant);
     }
-    let record = queries::download(database, owner, profile, id)
+    let pending = queries::begin_discard_in(&mut tx, owner, profile, id)
         .await
-        .map_err(|_| failed("The download could not be discarded."))?;
+        .map_err(|_| discard_failed())?;
+    if pending {
+        // Once there is no Ready row, a crash or sync failure cannot advertise a
+        // file that was already removed. The pending row remains available to retry.
+        tx.commit().await.map_err(|_| discard_failed())?;
+        match download_dir(&dirs.downloads, false) {
+            Ok(dir) => remove_discarded_file(&dir, id).map_err(|_| discard_failed())?,
+            Err(error) if is_missing(&error) => {}
+            Err(_) => return Err(discard_failed()),
+        }
+        return queries::finish_discard(database, owner, profile, id)
+            .await
+            .map_err(|_| discard_failed());
+    }
+    let record = queries::download_in(&mut tx, owner, profile, id)
+        .await
+        .map_err(|_| discard_failed())?;
     match record.map(|record| record.state) {
         Some(BrowserDownloadState::Downloading) => {
             Err(failed("This download is still in progress."))
@@ -586,6 +664,11 @@ pub(crate) async fn discard(
         Some(BrowserDownloadState::Saved) => Err(failed("Saved downloads stay in attachments.")),
         _ => Err(BrowserError::InvalidRequest),
     }
+}
+
+fn remove_discarded_file(dir: &Folder, id: &str) -> anyhow::Result<()> {
+    remove_file_at(dir, id)?;
+    Ok(sync(dir)?)
 }
 
 /// A download the browser ended without a file. The reason is kept, bounded.
@@ -596,27 +679,56 @@ pub(crate) async fn fail(database: &Database, owner: &str, profile: &str, id: &s
     }
 }
 
-/// The owner's downloads for one profile: every unsaved one, then at most 64 finished or
-/// saved ones.
+/// The owner's downloads for one profile: unsaved ones and pending discards, then at
+/// most 64 finished or saved ones.
 pub(crate) async fn list(
     database: &Database,
     owner: &str,
     profile: &str,
 ) -> BrowserResult<Vec<BrowserDownload>> {
-    let records = queries::list_downloads(database, owner, profile, MAX_LISTED)
+    let records = queries::list_downloads(database, owner, profile)
         .await
         .map_err(|_| failed("The downloads could not be read."))?;
-    Ok(records
-        .into_iter()
-        .map(|record| BrowserDownload {
-            id: record.id,
-            name: record.name,
-            state: record.state,
-            size: record.size,
-            detail: record.detail,
-            attachment_id: record.attachment_id,
+    Ok(records.into_iter().map(download_view).collect())
+}
+
+/// People can also save or discard ready files whose profiles are no longer listed.
+/// Those profiles are not reopened, and their old agent grants are not restored.
+pub(crate) async fn list_for_owner(
+    database: &Database,
+    owner: &str,
+    profile: &str,
+) -> BrowserResult<Vec<BrowserDownload>> {
+    let mut downloads = list(database, owner, profile).await?;
+    let unlisted = queries::unlisted_ready_downloads(database, owner, profile)
+        .await
+        .map_err(|_| failed("The downloads could not be read."))?;
+    let first_finished = downloads
+        .iter()
+        .position(|download| {
+            matches!(
+                download.state,
+                BrowserDownloadState::Failed | BrowserDownloadState::Saved
+            )
         })
-        .collect())
+        .unwrap_or(downloads.len());
+    drop(downloads.splice(
+        first_finished..first_finished,
+        unlisted.into_iter().map(download_view),
+    ));
+    Ok(downloads)
+}
+
+fn download_view(record: queries::DownloadRecord) -> BrowserDownload {
+    BrowserDownload {
+        id: record.id,
+        profile: record.profile,
+        name: record.name,
+        state: record.state,
+        size: record.size,
+        detail: record.detail,
+        attachment_id: record.attachment_id,
+    }
 }
 
 #[cfg(test)]
@@ -639,7 +751,7 @@ mod tests {
         profiles::ensure_private(&incoming_dir(&dirs)).unwrap();
         std::fs::write(incoming_dir(&dirs).join("browser-name"), b"hello download").unwrap();
         let id = "dl_00000000000000000000000000000001";
-        let copied = retain_file(&dirs, id, "browser-name").unwrap();
+        let (copied, _) = retain_file(&dirs, id, "browser-name").unwrap();
         assert_eq!(copied.size, 14);
         assert_eq!(
             copied.sha256,
@@ -652,6 +764,7 @@ mod tests {
         assert!(!incoming_dir(&dirs).join("browser-name").exists());
         std::fs::write(incoming_dir(&dirs).join("browser-name"), b"replacement").unwrap();
         assert!(retain_file(&dirs, id, "browser-name").is_err());
+        assert!(!incoming_dir(&dirs).join("browser-name").exists());
         assert_eq!(
             std::fs::read(dirs.downloads.join(id)).unwrap(),
             b"hello download"
@@ -659,6 +772,7 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_in_incoming_is_never_followed() {
         let root =
@@ -795,6 +909,25 @@ mod lifecycle_tests {
         id
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovery_and_stop_do_not_follow_a_symlinked_incoming_directory() {
+        let fixture = database().await;
+        let dirs = profiles::dirs(&fixture.root, "owner-a", "sandbox");
+        profiles::ensure_private(&dirs.downloads).unwrap();
+        let unrelated = fixture.root.join("unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        let kept = unrelated.join("kept");
+        std::fs::write(&kept, b"keep").unwrap();
+        std::os::unix::fs::symlink(&unrelated, incoming_dir(&dirs)).unwrap();
+
+        assert!(recover(&fixture.database, "owner-a", "sandbox", &dirs)
+            .await
+            .is_err());
+        stop(&fixture.database, "owner-a", "sandbox", &dirs).await;
+        assert_eq!(std::fs::read(kept).unwrap(), b"keep");
+    }
+
     #[tokio::test]
     async fn refused_completed_download_is_removed_without_touching_other_files() {
         let fixture = database().await;
@@ -825,9 +958,38 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn a_daemon_restart_fails_downloads_without_reopening_the_browser() {
-        let root =
-            std::env::temp_dir().join(format!("kanto-browser-restart-{}", uuid::Uuid::new_v4()));
+        const NAME: &str = "browser::downloads::lifecycle_tests::a_daemon_restart_fails_downloads_without_reopening_the_browser";
+        let Some(root) = std::env::var_os("KANTO_BROWSER_RESTART_FIXTURE") else {
+            let root = std::env::temp_dir().join(format!(
+                "kanto-browser-restart-%20?-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let url = crate::storage::installed::local_sqlite_url(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("KANTO_BROWSER_RESTART_FIXTURE", &root)
+                .env("KANTO_DATABASE_URL", url)
+                .env_remove("KANTO_STORAGE_PATH")
+                .env_remove("KANTO_STORAGE_KIND")
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(
+                status.success(),
+                "the isolated browser restart fixture failed"
+            );
+            return;
+        };
+        let root = PathBuf::from(root).canonicalize().unwrap();
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        let expected = root.join("kanto.sqlite3");
+        let url = std::env::var("KANTO_DATABASE_URL").unwrap();
+        let resolved = crate::storage::db::canonical_sqlite_file_from_url(&url).unwrap();
+        assert_eq!(resolved.as_deref(), Some(expected.as_path()));
         let resources = RuntimeResources::open(&root).await.unwrap();
+        assert_eq!(resources.store.sqlite_file(), Some(expected.as_path()));
         let database = &resources.store.database;
         let dirs = profiles::dirs(&root, "owner-a", "sandbox");
         profiles::ensure_private(&incoming_dir(&dirs)).unwrap();
@@ -839,6 +1001,7 @@ mod lifecycle_tests {
         drop(resources);
 
         let restarted = RuntimeResources::open(&root).await.unwrap();
+        assert_eq!(restarted.store.sqlite_file(), Some(expected.as_path()));
         let downloads = list(&restarted.store.database, "owner-a", "sandbox")
             .await
             .unwrap();
@@ -857,8 +1020,6 @@ mod lifecycle_tests {
             std::fs::read(dirs.downloads.join(&kept)).unwrap(),
             b"finished"
         );
-        drop(restarted);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -872,6 +1033,8 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         let kept = ready_download(database, &dirs, "owner-a", b"finished").await;
+        let missing = ready_download(database, &dirs, "owner-a", b"lost").await;
+        std::fs::remove_file(dirs.downloads.join(&missing)).unwrap();
         let orphan = "dl_00000000000000000000000000000009";
         std::fs::write(dirs.downloads.join(orphan), b"no record").unwrap();
         std::fs::write(incoming_dir(&dirs).join("left-over"), b"scratch").unwrap();
@@ -895,6 +1058,12 @@ mod lifecycle_tests {
             std::fs::read(dirs.downloads.join(&kept)).unwrap(),
             b"finished"
         );
+        let lost = queries::download(database, "owner-a", "sandbox", &missing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lost.state, BrowserDownloadState::Failed);
+        assert_eq!(lost.detail.as_deref(), Some(MISSING));
         assert!(!dirs.downloads.join(orphan).exists());
         assert!(!incoming_dir(&dirs).join("left-over").exists());
     }
@@ -942,16 +1111,39 @@ mod lifecycle_tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            discard(database, &fixture.root, "owner-a", "sandbox", &running).await,
+            discard(
+                database,
+                &fixture.root,
+                "owner-a",
+                "sandbox",
+                &running,
+                None
+            )
+            .await,
             Err(BrowserError::Failed { .. })
         ));
         let kept = ready_download(database, &dirs, "owner-a", b"bytes").await;
         // Another owner cannot name this download, even knowing its id.
         assert!(matches!(
-            discard(database, &fixture.root, "owner-b", "sandbox", &kept).await,
+            discard(database, &fixture.root, "owner-b", "sandbox", &kept, None).await,
             Err(BrowserError::InvalidRequest)
         ));
-        discard(database, &fixture.root, "owner-a", "sandbox", &kept)
+        let retained = dirs.downloads.join(&kept);
+        let backup = fixture.root.join("retained-backup");
+        std::fs::rename(&retained, &backup).unwrap();
+        // A directory at the retained pathname makes the file unlink fail.
+        std::fs::create_dir(&retained).unwrap();
+        assert!(matches!(
+            discard(database, &fixture.root, "owner-a", "sandbox", &kept, None).await,
+            Err(BrowserError::Failed { .. })
+        ));
+        let listed = list(database, "owner-a", "sandbox").await.unwrap();
+        let pending = listed.iter().find(|download| download.id == kept).unwrap();
+        assert_eq!(pending.state, BrowserDownloadState::Failed);
+
+        std::fs::remove_dir(&retained).unwrap();
+        std::fs::rename(&backup, &retained).unwrap();
+        discard(database, &fixture.root, "owner-a", "sandbox", &kept, None)
             .await
             .unwrap();
         assert!(queries::download(database, "owner-a", "sandbox", &kept)
@@ -1022,9 +1214,11 @@ mod lifecycle_tests {
         assert_eq!(saved.attachment_id.as_deref(), Some(first.file.id.as_str()));
         assert!(!dirs.downloads.join(&id).exists());
         // A saved download is kept as its attachment, so discarding it is refused.
-        assert!(discard(database, &fixture.root, "owner-a", "sandbox", &id)
-            .await
-            .is_err());
+        assert!(
+            discard(database, &fixture.root, "owner-a", "sandbox", &id, None)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1101,6 +1295,8 @@ mod lifecycle_tests {
                 run: "run-missing",
                 lifecycle: &lifecycle,
                 authority: None,
+                policy_revision: 0,
+                grant_allows: BrowserGrant::allows_input,
             },
         )
         .await;

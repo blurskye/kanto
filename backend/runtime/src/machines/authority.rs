@@ -1,6 +1,6 @@
 //! Opaque continuation proof minted only by actual device authentication.
 //! Rechecks use the same machine service, not caller labels or a different store.
-use super::{secret_hash, MachineService};
+use super::{secret_hash, MachineAccessError, MachineService};
 use crate::identity::{secrets_match, Principal};
 
 #[derive(Clone)]
@@ -47,11 +47,9 @@ impl DeviceAuthority {
     /// No secret-bearing Debug/serialization and no public unchecked constructor.
     /// This is a live check on every continuation, not permanent admitted authority.
     pub async fn revalidate(&self) -> anyhow::Result<()> {
-        let device = self
-            .service
-            .iroh_device(&self.device_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Device authority is unavailable."))?;
+        let device = self.service.iroh_device(&self.device_id).await?.ok_or(
+            MachineAccessError::DeviceProofRefused("Device authority is unavailable."),
+        )?;
         anyhow::ensure!(
             device.enabled
                 && device.revoked_at.is_none()
@@ -61,17 +59,19 @@ impl DeviceAuthority {
                     device.auth_secret_hash.as_bytes(),
                     self.secret_hash.as_bytes()
                 ),
-            "Device authority was revoked or changed."
+            MachineAccessError::DeviceProofRefused("Device authority was revoked or changed.")
         );
         let role = self
             .service
             .identity
             .user_role(self.principal.user_id())
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Device principal is unavailable."))?;
+            .ok_or(MachineAccessError::DeviceProofRefused(
+                "Device principal is unavailable.",
+            ))?;
         anyhow::ensure!(
             Principal::verified(self.principal.user_id().into(), role) == self.principal,
-            "Device principal authority changed."
+            MachineAccessError::DeviceProofRefused("Device principal authority changed.")
         );
         Ok(())
     }

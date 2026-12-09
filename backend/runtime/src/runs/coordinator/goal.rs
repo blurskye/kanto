@@ -146,7 +146,7 @@ mod tests {
                 .1;
             request.goal = Some(
                 crate::conversations::goals::save_chat_goal(
-                    db,
+                    &f.caller,
                     request.chat_id,
                     0,
                     Some("Finish the parser"),

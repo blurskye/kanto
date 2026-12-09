@@ -15,18 +15,24 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
     let Some(editor) = state.editor.clone() else {
         return rsx! {};
     };
-    let Some(view) = editor
+    let view = editor
         .id
-        .as_ref()
-        .and_then(|id| state.items.iter().find(|view| &view.definition.id == id))
-        .cloned()
-    else {
-        return rsx! {};
+        .as_deref()
+        .and_then(|id| state.saved_connection(id))
+        .cloned();
+    let tab = if view.is_none() && matches!(tab, Tab::Test | Tab::Activity) {
+        Tab::General
+    } else {
+        tab
     };
     let pending = state.pending;
     let composing = state.activity.composing;
-    let error = state.error.clone();
     let notice = state.notice.clone();
+    let changed = view.as_ref().is_some_and(|view| {
+        editor
+            .revision
+            .is_some_and(|revision| revision < view.definition.revision)
+    });
     let bots = state.bots.clone();
     let events = state.events.clone();
     let has_more = state.has_more;
@@ -53,12 +59,18 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
         })
         .collect::<Vec<_>>();
     let mention = editor.draft.access.response_mode == ResponseMode::MentionOrDirect;
-    let bound = view.binding.connection_id.as_ref() == Some(&view.definition.id);
-    let connected = view.status == ConnectorStatus::Connected;
+    let bound = view
+        .as_ref()
+        .is_some_and(|view| view.binding.connection_id.as_ref() == Some(&view.definition.id));
+    let connected = view
+        .as_ref()
+        .is_some_and(|view| view.status == ConnectorStatus::Connected);
     let people = senders(&editor.senders);
     let (source_label, conversation_label, thread_label) = chat_fields(service);
     let one_field = source_label == conversation_label;
-    let destinations = view.definition.draft.access.destinations.clone();
+    let destinations = view.as_ref().map_or(&[][..], |view| {
+        view.definition.draft.access.destinations.as_slice()
+    });
     let destination_options = destinations
         .iter()
         .enumerate()
@@ -80,18 +92,29 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
     };
     let blocked = pending || composing;
     let footer = {
-        let view = view.clone();
+        let view = view.as_ref();
         rsx! {
-            Button { r#type: "button", class: "sk-btn danger", disabled: blocked,
-                onclick: move |_| panel.write().confirmation = Some(super::super::state::Confirm::Lifecycle(view.clone(), LifecycleAction::Remove)), "Remove" }
-            span { class: "grow" }
-            Button { r#type: "button", class: "sk-btn", onclick: move |_| connections.close(), "Cancel" }
-            Button { r#type: "button", class: "sk-btn primary", disabled: !dirty || blocked,
-                onclick: move |_| controller::save(app, panel, token, app_token), if pending { "Saving…" } else { "Save" } }
+            if let Some(view) = view {
+                Button { r#type: "button", class: "sk-btn danger", disabled: blocked,
+                    onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Lifecycle(view.clone(), LifecycleAction::Remove)) },
+                    "Remove" }
+                span { class: "grow" }
+                if changed {
+                    Button { r#type: "button", class: "sk-btn", disabled: blocked,
+                        onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Resolve(view.clone())) },
+                        "Compare with saved settings" }
+                }
+                Button { r#type: "button", class: "sk-btn", disabled: pending, onclick: move |_| connections.close(), "Cancel" }
+                Button { r#type: "button", class: "sk-btn primary", disabled: !dirty || blocked || changed,
+                    onclick: move |_| controller::save(app, panel, token, app_token), if pending { "Saving…" } else { "Save" } }
+            } else {
+                span { class: "grow" }
+                Button { r#type: "button", class: "sk-btn", disabled: pending, onclick: move |_| connections.close(), "Discard changes" }
+            }
         }
     };
-    let body = match tab {
-        Tab::General => rsx! {
+    let body = match (tab, view.as_ref()) {
+        (Tab::General, _) => rsx! {
             div { class: "sk-form",
                 div { class: "sk-grid",
                     label { class: "sk-field", span { "Name" }
@@ -122,18 +145,20 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                     }
                 }
                 div { class: "sk-toolbar",
-                    Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
-                        onclick: { let view = view.clone(); move |_| controller::check(app, panel, view.clone()) }, "Check connection" }
-                    Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
-                        onclick: { let view = view.clone(); move |_| controller::lifecycle(app, panel, view.clone(), if connected { LifecycleAction::Pause } else { LifecycleAction::Reconnect }) },
-                        if connected { "Pause" } else { "Reconnect" } }
-                    if connected {
+                    if let Some(view) = view.as_ref() {
                         Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
-                            onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Lifecycle(view.clone(), LifecycleAction::Disconnect)) }, "Disconnect" }
-                    }
-                    if !bound {
+                            onclick: { let view = view.clone(); move |_| controller::check(app, panel, view.clone()) }, "Check connection" }
                         Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
-                            onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Bind(view.clone())) }, "Use for {bot_label}" }
+                            onclick: { let view = view.clone(); move |_| controller::lifecycle(app, panel, view.clone(), if connected { LifecycleAction::Pause } else { LifecycleAction::Reconnect }) },
+                            if connected { "Pause" } else { "Reconnect" } }
+                        if connected {
+                            Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
+                                onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Lifecycle(view.clone(), LifecycleAction::Disconnect)) }, "Disconnect" }
+                        }
+                        if !bound {
+                            Button { r#type: "button", class: "sk-btn", disabled: dirty || blocked,
+                                onclick: { let view = view.clone(); move |_| panel.write().confirmation = Some(super::super::state::Confirm::Bind(view.clone())) }, "Use for {bot_label}" }
+                        }
                     }
                     if let Some(notice) = notice { span { class: "sk-note", role: "status", "{notice}" } }
                 }
@@ -151,7 +176,7 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                 }
             }
         },
-        Tab::People => rsx! {
+        (Tab::People, view) => rsx! {
             SkSection { title: "People",
                 SkCard {
                     for sender in people.clone() {
@@ -212,9 +237,11 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                     }
                 }
             }
-            grants::SenderGrants { app, view: view.clone(), active: !blocked && !dirty }
+            if let Some(view) = view {
+                grants::SenderGrants { app, view: view.clone(), active: !blocked && !dirty }
+            }
         },
-        Tab::Test => rsx! {
+        (Tab::Test, Some(view)) => rsx! {
             if destinations.is_empty() {
                 div { class: "sk-empty", "No chats" }
             } else {
@@ -238,7 +265,7 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                     div { class: "sk-toolbar",
                         Button { r#type: "button", class: "sk-btn primary",
                             disabled: dirty || blocked || test_text.trim().is_empty() || test_used || !bound || !connected,
-                            onclick: move |_| panel.write().confirmation = Some(super::super::state::Confirm::Test),
+                            onclick: { let view = view.clone(); move |_| controller::review_test(app, panel, &view, selected, &test_text) },
                             SkIcon { name: "send", size: 13 } "Send" }
                         if let Some(delivery) = delivery.as_ref().filter(|_| settled) {
                             span { class: "sk-note", role: "status",
@@ -251,9 +278,9 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                 }
             }
         },
-        Tab::Activity => rsx! {
+        (Tab::Activity, Some(view)) => rsx! {
             if events.is_empty() {
-                div { class: "sk-empty", if pending { "Loading…" } else { "No activity" } }
+                if pending { crate::components::shared::loading::Loading { label: "Loading" } } else { div { class: "sk-empty", "No activity" } }
             } else {
                 div {
                     div { class: "sk-card",
@@ -261,26 +288,32 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                             SkRow { key: "{event.sequence}", title: if event.explanation.is_empty() { event.kind.clone() } else { event.explanation.clone() } }
                         }
                     }
-                    if has_more {
-                        Button { r#type: "button", class: "sk-btn ghost conn-more", disabled: pending,
-                            onclick: { let id = view.definition.id.clone(); move |_| controller::activity(app, panel, id.clone()) }, "Show more" }
-                    }
                 }
             }
+            Button { r#type: "button", class: "sk-btn ghost conn-more", disabled: pending,
+                onclick: { let id = view.definition.id.clone(); move |_| controller::activity(app, panel, id.clone()) },
+                if has_more { "Show more" } else { "Refresh activity" } }
         },
+        (_, None) => rsx! {},
     };
-    let activity_id = view.definition.id.clone();
+    let activity_id = view.as_ref().map(|view| view.definition.id.clone());
     rsx! {
         SubDetailPage { title, footer, on_close: move |_| connections.close(),
+            if view.is_none() {
+                p { class: "sk-alert", role: "status", "This connection is no longer available. Your edits were kept." }
+            }
             div { class: "sk-tabs", role: "tablist",
                 for (each, label) in TABS {
                     Button { key: "{label}", r#type: "button", role: "tab", class: if each == tab { "on" } else { "" }, aria_selected: (each == tab).to_string(),
+                        disabled: view.is_none() && matches!(each, Tab::Test | Tab::Activity),
                         onclick: {
                             let id = activity_id.clone();
                             move |_| {
                                 tab_signal.set(Some(each));
                                 if each == Tab::Activity && panel.peek().events.is_empty() {
-                                    controller::activity(app, panel, id.clone());
+                                    if let Some(id) = &id {
+                                        controller::activity(app, panel, id.clone());
+                                    }
                                 }
                             }
                         },
@@ -292,11 +325,9 @@ pub(crate) fn ConnectionPage(app: Signal<AppState>, connections: Connections) ->
                 oncompositionend: move |_| panel.write().activity.composition(false),
                 {body}
             }
-            if let Some(error) = error { p { class: "sk-alert", role: "alert", "{error}" } }
         }
-        if let Some(confirmation) = confirmation {
-            {confirm_dialog(app, connections, confirmation, &editor.draft.label, &bot_label,
-                &destinations.get(selected).map(destination_name).unwrap_or_default())}
+        if let Some(confirmation) = confirmation.filter(|_| view.is_some()) {
+            {confirm_dialog(app, connections, confirmation, &editor, &bot_label)}
         }
     }
 }
@@ -305,12 +336,13 @@ fn confirm_dialog(
     app: Signal<AppState>,
     connections: Connections,
     confirmation: super::super::state::Confirm,
-    label: &str,
+    editor: &super::super::state::Editor,
     bot: &str,
-    destination: &str,
 ) -> Element {
     use super::super::state::Confirm;
     let mut panel = connections.panel;
+    let label = &editor.draft.label;
+    let test_id = confirmation.test_id().map(str::to_owned);
     let (title, description, action) = match &confirmation {
         Confirm::Lifecycle(_, LifecycleAction::Remove) => (
             "Remove this connection?".to_owned(),
@@ -327,12 +359,17 @@ fn confirm_dialog(
             "Its other connections stop. Replies to old messages stay where they were.".to_owned(),
             "Switch",
         ),
-        Confirm::Test => (
+        Confirm::Test(request) => (
             "Send a test message?".to_owned(),
-            format!("Posts your text to {destination}."),
+            super::super::test_description(request),
             "Send",
         ),
-        Confirm::Select(_) | Confirm::New(_) | Confirm::Resolve(_) => (
+        Confirm::Resolve(view) => (
+            "Compare connector changes".to_owned(),
+            super::super::compare_description(view, Some(editor)),
+            "Keep my edits on the new version",
+        ),
+        Confirm::Select(_) | Confirm::New(_) => (
             "Discard changes?".to_owned(),
             "Your changes to this connection are lost.".to_owned(),
             "Discard",
@@ -340,7 +377,8 @@ fn confirm_dialog(
     };
     rsx! {
         crate::features::dialogs::ConfirmSettingsActionDialog { title, description, action: action.to_owned(),
+            multiline: matches!(&confirmation, Confirm::Test(_) | Confirm::Resolve(_)),
             on_cancel: move |_| panel.write().confirmation = None,
-            on_confirm: move |_| controller::confirm(app, panel, connections.token, connections.app_token) }
+            on_confirm: move |_| controller::confirm(app, panel, connections.token, connections.app_token, test_id.as_deref()) }
     }
 }

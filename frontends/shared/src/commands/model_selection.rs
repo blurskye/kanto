@@ -22,11 +22,11 @@ pub fn apply_defaults(
         return;
     };
     intent.agent_id = Some(defaults.agent_id.clone());
-    if intent.model_selection.is_none()
+    let inherit_model = intent.model_selection.is_none()
         && intent.preferred_provider_id.is_none()
         && intent.preferred_model_id.is_none()
-        && intent.preferred_account_id.is_none()
-    {
+        && intent.preferred_account_id.is_none();
+    if inherit_model {
         if let Some(selection) = &defaults.model_selection {
             bind(intent, Some(selection.clone()));
         } else {
@@ -34,7 +34,34 @@ pub fn apply_defaults(
             intent.preferred_model_id = Some(defaults.model_id.clone());
         }
     }
-    intent.thinking_variant = intent.thinking_variant.or(Some(defaults.thinking_variant));
+    if inherit_model || matches_saved_direct_model(intent, defaults) {
+        intent.thinking_variant = intent.thinking_variant.or(Some(defaults.thinking_variant));
+    }
+}
+
+fn matches_saved_direct_model(
+    intent: &AgentChatIntent,
+    defaults: &kanto_contracts::conversations::sessions::DefaultRuntimeSelection,
+) -> bool {
+    let (provider, model) = match &defaults.model_selection {
+        Some(ModelSelection::Direct {
+            provider_id,
+            model_id,
+            ..
+        }) => (provider_id, model_id),
+        None => (&defaults.provider_id, &defaults.model_id),
+        Some(ModelSelection::PoolAlias { .. }) => return false,
+    };
+    match &intent.model_selection {
+        Some(selection @ ModelSelection::Direct { .. }) => {
+            defaults.model_selection.as_ref() == Some(selection)
+        }
+        None => {
+            intent.preferred_provider_id.as_ref() == Some(provider)
+                && intent.preferred_model_id.as_ref() == Some(model)
+        }
+        Some(ModelSelection::PoolAlias { .. }) => false,
+    }
 }
 
 #[cfg(test)]
@@ -72,9 +99,13 @@ mod tests {
         apply_defaults(&mut intent, Some(&defaults));
         assert_eq!(intent.model_selection, Some(direct));
         intent.agent_id = None;
+        apply_defaults(&mut intent, Some(&defaults));
+        assert_eq!(intent.thinking_variant, None);
+        intent.agent_id = None;
         bind(&mut intent, None);
         apply_defaults(&mut intent, Some(&defaults));
         assert_eq!(intent.model_selection, defaults.model_selection);
+        assert_eq!(intent.thinking_variant, Some(defaults.thinking_variant));
     }
 
     #[test]

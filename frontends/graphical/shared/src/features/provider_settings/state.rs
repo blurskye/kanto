@@ -1,11 +1,36 @@
 //! Protected mounted form and retained intent. Equal bytes after A-B-A or IME
 //! completion do not acknowledge a newer draft. Never Debug/serialize secrets.
 use super::*;
+use crate::features::connections::new_account_operation_id;
 use crate::features::{
     draft::{Activity, Edit},
     run_view::Source,
 };
 use kanto_contracts::providers::accounts::*;
+
+/// Unsaved Add-provider drafts stay with the provider and method that own the key.
+#[derive(Default)]
+pub(super) struct CredentialDrafts(std::collections::BTreeMap<String, AccountDraft>);
+
+impl CredentialDrafts {
+    pub fn switch(&mut self, current: &mut AccountDraft, provider: &str) {
+        if current.provider == provider {
+            return;
+        }
+        let next = self.0.remove(provider).unwrap_or_else(|| {
+            let mut draft = AccountDraft {
+                enabled: true,
+                source: current.source.clone(),
+                ..Default::default()
+            };
+            draft.choose_provider(provider);
+            draft
+        });
+        let previous = std::mem::replace(current, next);
+        self.0.insert(previous.provider.clone(), previous);
+        current.edited();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct AccountDraft {
@@ -66,7 +91,7 @@ impl AccountDraft {
         {
             return None;
         }
-        let operation_id = new_operation_id();
+        let operation_id = new_account_operation_id().ok()?;
         self.confirmed = false;
         self.connect_operation = Some((operation_id.clone(), self.activity.edit.clone()));
         Some(ConnectProviderAccountRequest {
@@ -101,7 +126,7 @@ impl AccountDraft {
             return None;
         }
         let mut request = self.metadata()?;
-        request.operation_id = new_operation_id();
+        request.operation_id = new_account_operation_id().ok()?;
         self.confirmed = false;
         self.metadata_operation = Some((request.clone(), self.activity.edit.clone()));
         Some(request)
@@ -163,10 +188,11 @@ impl AccountDraft {
         let Some(found) = find_method(&self.provider, method) else {
             return false;
         };
-        if self.method != found.id {
-            // A key typed for one method is never sent to another.
-            self.secret.clear();
+        if self.method == found.id {
+            return false;
         }
+        // A key typed for one method is never sent to another.
+        self.secret.clear();
         self.method = found.id.to_owned();
         self.region = default_region(found).to_owned();
         self.flow = None;
@@ -182,6 +208,10 @@ impl AccountDraft {
         {
             return false;
         }
+        if self.region == region {
+            return false;
+        }
+        self.secret.clear();
         self.region = region.to_owned();
         true
     }
@@ -204,15 +234,29 @@ impl AccountDraft {
         self.flow = Some(flow);
         true
     }
+    /// Starts a sign-in: a new account, or signing a saved one in again once
+    /// its current version is known.
     pub fn begin_oauth(&mut self) -> Option<String> {
-        if self.uncertain || !self.id.is_empty() || self.retained() || self.activity.composing {
+        if self.uncertain
+            || (!self.id.is_empty() && self.revision.is_none())
+            || self.retained()
+            || self.activity.composing
+        {
             return None;
         }
-        let id = new_operation_id();
+        let id = new_account_operation_id().ok()?;
         self.confirmed = false;
         self.oauth_id = Some(id.clone());
         self.oauth_edit = Some(self.activity.edit.clone());
         Some(id)
+    }
+    /// The saved account a sign-in renews, at the version it was read at;
+    /// `None` for a new account.
+    pub fn oauth_target(&self) -> Option<OAuthTarget> {
+        (!self.id.is_empty()).then(|| OAuthTarget {
+            account_id: self.id.clone(),
+            expected_revision: self.revision.unwrap_or_default(),
+        })
     }
     /// Capture the exact typed read BEFORE await; never re-send Connect/Update.
     pub fn original_status(
@@ -424,12 +468,6 @@ pub(super) use kanto_frontend_shared::presentation::provider_accounts::{
     blocks_connection, default_oauth_flow,
 };
 
-pub(super) fn new_operation_id() -> String {
-    kanto_frontend_shared::presentation::provider_accounts::operation_id(
-        crate::platform::clock::now_nanos(),
-    )
-}
-
 #[derive(Clone)]
 pub(crate) struct RetainedRefresh {
     pub request: RefreshProviderAccountRequest,
@@ -441,6 +479,28 @@ pub(crate) type Refreshes = std::collections::BTreeMap<(String, String), Retaine
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credential_drafts_are_provider_local_and_do_not_require_global_state() {
+        let mut drafts = CredentialDrafts::default();
+        let mut draft = AccountDraft::default();
+        draft.choose_provider("zai");
+        assert!(draft.choose_method("coding_plan"));
+        let region = region_choices(draft.method_spec().unwrap())[1].id;
+        assert!(draft.choose_region(region));
+        draft.label = "A".into();
+        draft.secret = "synthetic-a".into();
+        drafts.switch(&mut draft, "openai");
+        assert!(draft.label.is_empty() && draft.secret.is_empty());
+        draft.label = "B".into();
+        draft.secret = "synthetic-b".into();
+        drafts.switch(&mut draft, "zai");
+        assert_eq!((&*draft.label, &*draft.secret), ("A", "synthetic-a"));
+        assert_eq!((&*draft.method, &*draft.region), ("coding_plan", region));
+        draft.secret = "new-a".into();
+        drafts.switch(&mut draft, "openai");
+        assert_eq!((&*draft.label, &*draft.secret), ("B", "synthetic-b"));
+    }
+
     #[test]
     fn unknown_connect_does_not_mint_retry_and_old_ack_cannot_clear_equal_new_bytes() {
         let mut draft = AccountDraft {
@@ -538,9 +598,25 @@ mod tests {
         assert!(!draft.metadata().unwrap().enabled);
         let mut oauth = AccountDraft::default();
         let id = oauth.begin_oauth().unwrap();
+        assert_eq!(oauth.oauth_target(), None);
         oauth.uncertain = true;
         assert!(oauth.begin_oauth().is_none());
         assert_eq!(oauth.oauth_id.as_deref(), Some(id.as_str()));
+        // A saved account signs in again only at a known version.
+        let mut saved = AccountDraft {
+            id: "account-1".into(),
+            ..Default::default()
+        };
+        assert!(saved.begin_oauth().is_none());
+        saved.revision = Some(4);
+        assert!(saved.begin_oauth().is_some());
+        assert_eq!(
+            saved.oauth_target(),
+            Some(OAuthTarget {
+                account_id: "account-1".into(),
+                expected_revision: 4
+            })
+        );
     }
     #[test]
     fn chosen_sign_in_flow_is_kept_until_a_sign_in_starts_and_unsupported_flows_are_refused() {

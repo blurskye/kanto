@@ -44,6 +44,7 @@ struct Loopback {
     command: Mutex<Option<String>>,
     arrived: tokio::sync::Notify,
     release: tokio::sync::Notify,
+    released_or_disconnected: tokio::sync::Notify,
 }
 
 /// Provider turns that reached a loopback, not counting chat-title requests.
@@ -93,6 +94,13 @@ async fn infer(
         );
     }
     if server.hold_next.swap(false, Ordering::SeqCst) {
+        struct SignalOnDrop<'a>(&'a tokio::sync::Notify);
+        impl Drop for SignalOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _finished = SignalOnDrop(&server.released_or_disconnected);
         server.arrived.notify_one();
         server.release.notified().await;
     }
@@ -256,7 +264,7 @@ async fn fixture(tag: &str) -> Fixture {
     .await
     .unwrap()[0]
         .catalog_revision;
-    kanto_runtime::bots::migrate_bots(&resources.store.database)
+    kanto_runtime::storage::db::migrations::bots::migrate(&resources.store.database)
         .await
         .unwrap();
 
@@ -535,7 +543,12 @@ async fn check() {
     // Releasing the held server response cannot revive the attempt or trigger a
     // retry: the aborted provider future is gone.
     a.server.release.notify_one();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        a.server.released_or_disconnected.notified(),
+    )
+    .await
+    .expect("the held provider request must be released or disconnected");
     assert_eq!(
         turns(&a.server),
         1,
@@ -602,8 +615,11 @@ async fn check() {
         "B must complete its own admitted run after A stopped"
     );
     wait_outstanding_zero(&b).await;
-    // Its answer, and the request that names the new chat.
-    assert_eq!(b.server.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        b.server.calls.lock().unwrap().len(),
+        1,
+        "B sends only the answer request, with no auxiliary title inference"
+    );
     let b_history = kanto_runtime::storage::db::queries::conversations::load_chat(
         &b.resources.store.database,
         chat_b,
@@ -644,9 +660,10 @@ async fn check_command() {
         }
     }
     let a = fixture("command").await;
-    let marker = a.project_path.join("owned-shutdown-command-started");
+    const MARKER: &str = "owned-shutdown-command-started";
+    let marker = a.project_path.join(MARKER);
     let run_a = "owned-shutdown-command-run";
-    *a.server.command.lock().unwrap() = Some(format!("touch '{}'; sleep 30", marker.display()));
+    *a.server.command.lock().unwrap() = Some(format!("touch {MARKER}; sleep 30"));
     a.server.tool_call_next.store(true, Ordering::SeqCst);
     start_run(
         &a,

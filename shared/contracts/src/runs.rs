@@ -1,5 +1,5 @@
 //! Durable run read/event wire contracts. No execution or transport ownership.
-use crate::providers::ProviderFailureReason;
+use crate::{decimal, providers::ProviderFailureReason};
 use serde::{Deserialize, Serialize};
 pub mod access;
 pub mod history;
@@ -215,7 +215,8 @@ pub struct AgentChatIntent {
     /// choice is frozen into this run's configuration snapshot only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode: Option<crate::configuration::Codemode>,
-    /// The chat's worktree as a path inside the project; None works in the project folder.
+    /// The chat's worktree as a path inside the project. None (Agent picks) starts on
+    /// the current checkout in the project folder without moving HEAD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
 }
@@ -244,6 +245,22 @@ pub struct ActiveAgentRun {
     pub pending_questions: Vec<questions::PendingQuestion>,
 }
 
+impl ActiveAgentRun {
+    /// Bounds shared by active discovery and exact run snapshots.
+    pub fn has_valid_bounds(&self) -> bool {
+        valid_run_id(&self.run_id)
+            && self.chat_id > 0
+            && self.snapshot_sequence >= 0
+            && self.transcript_message_id >= 0
+            && (0..=self.snapshot_sequence).contains(&self.replay_after)
+    }
+}
+
+/// Whether a run ID fits the observation wire.
+pub fn valid_run_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRunInspection {
     pub run_id: String,
@@ -255,6 +272,9 @@ pub struct AgentRunInspection {
     pub depth: i64,
     pub attempt: i64,
     pub last_sequence: i64,
+    /// Highest stored message ID when this run settled, if captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_through: Option<i64>,
     /// Bounded elapsed time on the serving machine at observation, for live runs only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -304,24 +324,25 @@ pub enum RunStop {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageLimitResume {
     pub stop: RunStop,
+    /// The stopped run remains eligible; admission still checks current authority and inputs.
+    pub can_resume: bool,
     pub resume_at_reset: bool,
     pub resumed: Option<ResumedRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ResumedRun {
-    /// Unix seconds.
-    pub at: i64,
-    pub account_label: String,
-    #[serde(default)]
-    pub trigger: ResumeTrigger,
+    /// Unix seconds, when saved.
+    pub at: Option<i64>,
+    pub account_label: Option<String>,
+    /// Absent when the saved history does not establish how the run resumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<ResumeTrigger>,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ResumeTrigger {
-    #[default]
-    Unknown,
     AtReset,
     OtherAccount,
 }
@@ -406,11 +427,8 @@ pub enum AgentEvent {
     ChildRunStarted {
         run_id: String,
         agent_id: String,
-        /// Older recorded events may not include the display name or task.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent_name: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        task: Option<String>,
+        agent_name: String,
+        task: String,
         depth: i64,
     },
     ChildRunProgress {
@@ -456,13 +474,13 @@ pub enum AgentEvent {
         #[serde(default)]
         cache_write_tokens: Option<u64>,
         context_window: Option<u64>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "decimal::optional")]
         input_cost: Option<f64>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "decimal::optional")]
         output_cost: Option<f64>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "decimal::optional")]
         cache_read_cost: Option<f64>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "decimal::optional")]
         cache_write_cost: Option<f64>,
     },
     ToolStarted {
@@ -500,6 +518,28 @@ pub enum AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_usage_replays_decimal_costs() {
+        let event = AgentEvent::ContextUsage {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+            input_tokens: 32,
+            output_tokens: 16,
+            cache_read_tokens: Some(7),
+            cache_write_tokens: Some(4),
+            context_window: Some(1024),
+            input_cost: Some(0.0000125),
+            output_cost: Some(0.0002),
+            cache_read_cost: Some(0.0),
+            cache_write_cost: None,
+        };
+        let saved = serde_json::to_string(&event).expect("serialize context usage");
+        assert_eq!(
+            serde_json::from_str::<AgentEvent>(&saved).expect("replay context usage"),
+            event
+        );
+    }
 
     #[test]
     fn run_mode_is_backward_compatible_and_explicit() {

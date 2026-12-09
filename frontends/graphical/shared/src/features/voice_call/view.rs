@@ -11,13 +11,13 @@ use crate::{
     models::AppState,
     primitives::controls::{Button, Div},
 };
-use dioxus::prelude::*;
+use dioxus::{html::input_data::MouseButton, prelude::*};
 use kanto_contracts::conversations::calls::CallEndReason;
 
-/// The Call control, and the sheet while it is open. `entry` shows the control; the phone drawer
-/// opens the sheet from its Actions page instead. `compact` selects the bottom-sheet layout.
+/// The call sheet while it is open. A call starts from the composer's send button when nothing is
+/// typed, or from the phone drawer's Call. `compact` selects the bottom-sheet layout.
 #[component]
-pub(crate) fn CallControls(app: Signal<AppState>, compact: bool, entry: bool) -> Element {
+pub(crate) fn CallControls(app: Signal<AppState>, compact: bool) -> Element {
     let voice = use_hook(try_consume_context::<VoiceCall>);
     use_effect(move || {
         // Any app change may move the call's chat, machine, project or session.
@@ -48,13 +48,6 @@ pub(crate) fn CallControls(app: Signal<AppState>, compact: bool, entry: bool) ->
     };
     rsx! {
         style { {include_str!("style.css")} }
-        if entry {
-            Button {
-                class: "kanto-call-open",
-                onclick: move |_| actions::open(app, voice),
-                "Call"
-            }
-        }
         if open {
             Div {
                 class: layout,
@@ -72,7 +65,7 @@ pub(crate) fn CallControls(app: Signal<AppState>, compact: bool, entry: bool) ->
                     // even after focus has moved inside the sheet.
                     if event.key() == Key::Character(" ".into()) {
                         event.prevent_default();
-                        actions::release(voice);
+                        actions::release(voice, None);
                     }
                 },
                 Div { class: "kanto-call-card",
@@ -113,7 +106,7 @@ fn phase_body(
         Phase::Idle => start_body(voice, app, None, consent),
         Phase::Ended(reason) => start_body(voice, app, reason.map(ended_text), consent),
         Phase::Checking => rsx! {
-            p { class: "kanto-call-status", "Checking the call…" }
+            crate::components::shared::loading::Loading { label: "Checking the call" }
         },
         Phase::Starting => rsx! {
             p { class: "kanto-call-status", "Starting the call…" }
@@ -163,7 +156,7 @@ fn start_body(
             }
         },
         None => rsx! {
-            p { class: "kanto-call-note", "Loading saved media settings…" }
+            crate::components::shared::loading::Loading { label: "Loading saved media settings" }
         },
     };
     rsx! {
@@ -208,17 +201,23 @@ fn live_body(voice: VoiceCall, call: &Call, turn: &Turn) -> Element {
             disabled: !can_hold,
             aria_pressed: holding,
             onpointerdown: move |event: PointerEvent| {
-                event.prevent_default();
-                actions::press(voice);
+                if event.is_primary() && event.trigger_button() == Some(MouseButton::Primary) {
+                    event.prevent_default();
+                    actions::press(voice, Some(event.pointer_id()));
+                }
             },
-            onpointerup: move |_| actions::release(voice),
-            onpointerleave: move |_| actions::release(voice),
-            onpointercancel: move |_| actions::cancel_hold(voice),
+            onpointerup: move |event: PointerEvent| {
+                if event.trigger_button() == Some(MouseButton::Primary) {
+                    actions::release(voice, Some(event.pointer_id()));
+                }
+            },
+            onpointerleave: move |event: PointerEvent| actions::release(voice, Some(event.pointer_id())),
+            onpointercancel: move |event: PointerEvent| actions::cancel_pointer(voice, event.pointer_id()),
             onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Character(" ".into()) {
                     event.prevent_default();
                     if !event.is_auto_repeating() {
-                        actions::press(voice);
+                        actions::press(voice, None);
                     }
                 }
             },

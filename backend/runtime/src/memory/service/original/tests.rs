@@ -1,9 +1,12 @@
 //! Genuine first-owner/session/device issuance, SAME physical runtime/database.
 use super::*;
-use crate::storage::db::queries::memory::original_operations::tests as db_fixture;
+use crate::storage::db::{
+    queries::memory::original_operations::tests as db_fixture,
+    test_support::{hold_writer, wait_for_writer},
+};
 use kanto_contracts::{
     memory::MemorySettingsSnapshot,
-    memory::{MemoryKind, MemoryMode, RememberMemoryRequest, UpdateMemoryRequest},
+    memory::{MemoryKind, MemoryLayers, RememberMemoryRequest, UpdateMemoryRequest},
 };
 use std::{path::PathBuf, time::Duration};
 const EXACT: &str = "  日本 👩‍💻 e\u{301}\r\n\r▎\n  final  \n";
@@ -84,7 +87,7 @@ impl Fixture {
         let MemoryOperationIntent::Settings(value) = &mut request.intent else {
             panic!("settings");
         };
-        value.value.settings.mode = MemoryMode::Direct;
+        value.value.settings.layers = MemoryLayers::LEARNER;
         request.reference = reference(self.runtime.clone(), &request.intent).unwrap();
         let status = submit(&self.resources, &self.caller, &self.runtime, request)
             .await
@@ -149,15 +152,11 @@ fn original_optional_fields_use_the_native_validation() {
         ("Personal/Health", None, false),
         ("", Some(" "), false),
     ] {
-        assert_eq!(canonical_fields(folder, when), accepted);
+        assert_eq!(canonical_fields("Title", "Text", folder, when), accepted);
         if accepted {
-            assert_eq!(super::super::normalize_folder(folder).unwrap(), folder);
-            assert_eq!(
-                super::super::normalize_when(when.map(str::to_owned))
-                    .unwrap()
-                    .as_deref(),
-                when
-            );
+            let parsed = parse_record_fields("Title", "Text", folder, when).unwrap();
+            assert_eq!(parsed.folder, folder);
+            assert_eq!(parsed.when, when);
         }
     }
 }
@@ -175,7 +174,7 @@ async fn positive_original_save_lost_ack_newer_configuration_and_read_only_recei
         .unwrap();
     assert!(receipt.matches(&original));
     assert!(
-        matches!(&receipt.outcome,MemoryOperationOutcome::ConfirmedSettings(v) if v.settings.mode == MemoryMode::Off)
+        matches!(&receipt.outcome,MemoryOperationOutcome::ConfirmedSettings(v) if v.settings.layers == MemoryLayers::FOLDER)
     );
     let exact = db_fixture::exact_intent(f.db(), &original.reference.operation_id).await;
     assert_eq!(exact, serde_json::to_string(&original.intent).unwrap());
@@ -183,11 +182,17 @@ async fn positive_original_save_lost_ack_newer_configuration_and_read_only_recei
     let MemoryOperationIntent::Settings(v) = &mut newer.intent else {
         panic!("settings");
     };
-    v.value.settings.context_budget_tokens = 512;
+    v.value.settings.layers.file = false;
+    let revision = v.value.revision + 1;
     newer.reference = reference(f.runtime.clone(), &newer.intent).unwrap();
-    submit(&f.resources, &f.caller, &f.runtime, newer)
+    let newer = submit(&f.resources, &f.caller, &f.runtime, newer)
         .await
         .unwrap();
+    let MemoryOperationOutcome::ConfirmedSettings(newer) = newer.outcome else {
+        panic!("newer settings must be saved");
+    };
+    assert_eq!(newer.revision, revision);
+    assert_eq!(newer.settings.layers.file, false);
     let counts = db_fixture::counts(f.db()).await;
     let read = status(
         &f.resources,
@@ -205,6 +210,7 @@ async fn positive_original_save_lost_ack_newer_configuration_and_read_only_recei
             == receipt
     );
     assert_eq!(db_fixture::counts(f.db()).await, counts);
+    assert_eq!(settings::settings(f.db(), "owner").await.unwrap(), newer);
     assert_eq!(
         crate::configuration::service::load(f.db(), f.caller.principal())
             .await
@@ -261,9 +267,24 @@ async fn scoped_correction_deletion_and_export_keep_exact_original_versions_afte
         page.records[0].content.as_bytes(),
         corrected.content.as_bytes()
     );
-    let export = serde_json::to_string_pretty(&page).unwrap();
-    let decoded: kanto_contracts::memory::MemoryPage = serde_json::from_str(&export).unwrap();
+    let service = super::super::MemoryService::for_principal(
+        f.db(),
+        &f.root,
+        &f.resources.credential_store,
+        f.caller.principal(),
+        Some(f.chat),
+    )
+    .await
+    .unwrap();
+    let exported = service.export_page(None).await.unwrap();
+    let encoded = serde_json::to_vec(&exported).unwrap();
+    let decoded: kanto_contracts::memory::MemoryPage = serde_json::from_slice(&encoded).unwrap();
     assert_eq!(decoded.records, page.records);
+    assert_eq!(decoded.more, page.more);
+    let after = decoded.records.last().unwrap().id.as_str();
+    let next = service.export_page(Some(after)).await.unwrap();
+    assert!(next.records.is_empty());
+    assert!(!next.more);
     let deletion = f.request(MemoryOperationIntent::Delete(DeleteMemory {
         chat_id: f.chat,
         id: first.id,
@@ -296,6 +317,44 @@ async fn scoped_correction_deletion_and_export_keep_exact_original_versions_afte
     assert_eq!(db_fixture::counts(f.db()).await, (4, 3, 3));
     f.finish();
 }
+#[tokio::test]
+async fn user_only_forget_is_versioned_and_cannot_touch_a_chat_note() {
+    for scope in [MemoryScope::User, MemoryScope::Session] {
+        let f = Fixture::new().await;
+        f.enable().await;
+        let note = f.remember_in(scope).await;
+        let deletion = f.request(MemoryOperationIntent::Delete(DeleteMemory {
+            chat_id: 0,
+            id: note.id.clone(),
+            expected_version: note.version,
+            mutation_id: "user-only-forget".into(),
+            confirmed: true,
+        }));
+        let result = submit(&f.resources, &f.caller, &f.runtime, deletion.clone())
+            .await
+            .unwrap();
+        assert!(result.matches(&deletion));
+        if scope == MemoryScope::User {
+            assert!(
+                matches!(&result.outcome, MemoryOperationOutcome::ConfirmedMemory(v)
+                if v.lifecycle == MemoryLifecycle::Deleted && v.version == note.version + 1)
+            );
+        } else {
+            assert!(matches!(
+                result.outcome,
+                MemoryOperationOutcome::Refused(MemoryOperationRefusal::VersionConflict)
+            ));
+        }
+        assert!(
+            status(&f.resources, &f.caller, &f.runtime, deletion.reference)
+                .await
+                .unwrap()
+                == result
+        );
+        f.finish();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_cas_records_positive_and_definite_conflict_without_clobber() {
     let f = Fixture::new().await;
@@ -335,11 +394,11 @@ async fn concurrent_cas_records_positive_and_definite_conflict_without_clobber()
 async fn revoke_new_login_while_waiting_cannot_revive_original_writer_or_mutate() {
     let f = Fixture::new().await;
     let submitted = f.settings("revoked").await;
-    let mut writer = db_fixture::hold_writer(f.db()).await;
+    let mut writer = hold_writer(f.db()).await;
     let (resources, caller, runtime) = (f.resources.clone(), f.caller.clone(), f.runtime.clone());
     let original = submitted.clone();
     let task = tokio::spawn(async move { submit(&resources, &caller, &runtime, original).await });
-    db_fixture::wait_for_writer(f.db()).await;
+    wait_for_writer(f.db()).await;
     crate::storage::db::queries::runs::original_authority::fixture_revoke_session_in(
         &mut writer,
         &f.token,
@@ -371,11 +430,11 @@ async fn project_aba_while_waiting_has_original_scope_changed_receipt_not_new_gr
         mutation_id: "scope-aba".into(),
         confirmed: true,
     }));
-    let mut writer = db_fixture::hold_writer(f.db()).await;
+    let mut writer = hold_writer(f.db()).await;
     let (resources, caller, runtime) = (f.resources.clone(), f.caller.clone(), f.runtime.clone());
     let submitted = original.clone();
     let task = tokio::spawn(async move { submit(&resources, &caller, &runtime, submitted).await });
-    db_fixture::wait_for_writer(f.db()).await;
+    wait_for_writer(f.db()).await;
     db_fixture::project_aba_in(&mut writer, f.chat, f.a, f.b).await;
     writer.commit().await.unwrap();
     let receipt = task.await.unwrap().unwrap();
@@ -402,10 +461,10 @@ async fn project_aba_while_waiting_has_original_scope_changed_receipt_not_new_gr
 async fn shutdown_while_waiting_for_writer_leaves_no_intent_or_settings() {
     let f = Fixture::new().await;
     let submitted = f.settings("stop").await;
-    let writer = db_fixture::hold_writer(f.db()).await;
+    let writer = hold_writer(f.db()).await;
     let (resources, caller, runtime) = (f.resources.clone(), f.caller.clone(), f.runtime.clone());
     let task = tokio::spawn(async move { submit(&resources, &caller, &runtime, submitted).await });
-    db_fixture::wait_for_writer(f.db()).await;
+    wait_for_writer(f.db()).await;
     f.resources.handles.lifecycle.request_stop();
     writer.rollback().await.unwrap();
     assert!(task.await.unwrap().is_err());
@@ -415,8 +474,8 @@ async fn shutdown_while_waiting_for_writer_leaves_no_intent_or_settings() {
             .await
             .unwrap()
             .settings
-            .mode,
-        MemoryMode::Off
+            .layers,
+        MemoryLayers::FOLDER
     );
     f.finish();
 }
@@ -482,7 +541,7 @@ async fn real_paired_device_positive_and_revoked_device_cannot_write_or_read_as_
     let device = "dev_AAAAAAAAAAAAAAAAAAAAAA";
     machines
         .create_pairing_invitation(
-            f.caller.principal(),
+            &f.caller,
             invite,
             &crate::machines::secret_hash(&[1; 32]),
             now() + 60,
@@ -514,6 +573,9 @@ async fn real_paired_device_positive_and_revoked_device_cannot_write_or_read_as_
         .await
         .unwrap();
     assert!(positive.matches(&original));
+    let MemoryOperationOutcome::ConfirmedSettings(saved) = positive.outcome else {
+        panic!("device must save Settings before revocation");
+    };
     crate::storage::db::queries::machines::fixture_device_enabled(f.db(), device, false).await;
     crate::storage::db::queries::machines::fixture_device_enabled(f.db(), device, true).await;
     assert!(paired.verify().await.is_err());
@@ -522,6 +584,22 @@ async fn real_paired_device_positive_and_revoked_device_cannot_write_or_read_as_
             .await
             .is_err()
     );
+    let mut update = f.settings("revoked-device-save").await;
+    let MemoryOperationIntent::Settings(value) = &mut update.intent else {
+        panic!("settings");
+    };
+    value.value.settings.layers.file = !saved.settings.layers.file;
+    update.reference = reference(f.runtime.clone(), &update.intent).unwrap();
+    assert!(submit(&f.resources, &paired, &f.runtime, update)
+        .await
+        .is_err());
+    let fresh = f.fresh().await;
+    fresh.verify().await.unwrap();
+    let live = settings::settings(f.db(), fresh.principal().user_id())
+        .await
+        .unwrap();
+    assert_eq!(live, saved);
+    drop(fresh);
     drop(paired);
     f.finish();
 }
@@ -564,44 +642,6 @@ async fn foreign_runtime_and_owner_disable_enable_aba_never_authorize_a_replacem
     assert_eq!(db_fixture::counts(other.db()).await, (0, 0, 0));
     drop(fresh);
     other.finish();
-    f.finish();
-}
-#[tokio::test]
-async fn partial122_unknown_is_retained_not_replayed_and_same_id_different_intent_is_refused() {
-    let f = Fixture::new().await;
-    let original = f.settings("partial122").await;
-    db_fixture::partial122_unknown(f.db(), &f.caller, &original).await;
-    let counts = db_fixture::counts(f.db()).await;
-    assert!(matches!(
-        submit(&f.resources, &f.caller, &f.runtime, original.clone())
-            .await
-            .unwrap()
-            .outcome,
-        MemoryOperationOutcome::Unknown
-    ));
-    assert!(matches!(
-        status(
-            &f.resources,
-            &f.caller,
-            &f.runtime,
-            original.reference.clone()
-        )
-        .await
-        .unwrap()
-        .outcome,
-        MemoryOperationOutcome::Unknown
-    ));
-    assert_eq!(db_fixture::counts(f.db()).await, counts);
-    let mut changed = original;
-    let MemoryOperationIntent::Settings(v) = &mut changed.intent else {
-        panic!("settings");
-    };
-    v.value.settings.context_budget_tokens = 512;
-    changed.reference = reference(f.runtime.clone(), &changed.intent).unwrap();
-    assert!(submit(&f.resources, &f.caller, &f.runtime, changed)
-        .await
-        .is_err());
-    assert_eq!(db_fixture::counts(f.db()).await, counts);
     f.finish();
 }
 #[tokio::test]

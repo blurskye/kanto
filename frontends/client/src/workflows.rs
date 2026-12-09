@@ -48,38 +48,56 @@ impl<T: crate::service::Transport> WorkflowsConnection for crate::service::Servi
         &self,
         input: StartWorkflow,
     ) -> Result<kanto_contracts::tasks::TaskHandle, ClientError> {
-        self.json(
-            "/api/workflows/runs/start",
-            serde_json::json!({"input":input}),
-        )
-        .await
+        let originating_chat = input.task.request.chat_id;
+        let handle = self
+            .json(
+                "/api/workflows/runs/start",
+                serde_json::json!({"input":input}),
+            )
+            .await?;
+        crate::tasks::check_started_handle(handle, originating_chat)
     }
     async fn inspect_workflow_run(&self, run_id: String) -> Result<WorkflowRunView, ClientError> {
-        self.json(
-            "/api/workflows/runs/inspect",
-            serde_json::json!({"run_id":run_id}),
-        )
-        .await
+        let view: WorkflowRunView = self
+            .json(
+                "/api/workflows/runs/inspect",
+                serde_json::json!({"run_id":run_id}),
+            )
+            .await?;
+        if view.run_id != run_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
     async fn stop_workflow_run(&self, run_id: String) -> Result<WorkflowRunView, ClientError> {
-        self.json_with(
-            "/api/workflows/runs/stop",
-            serde_json::json!({"run_id":run_id}),
-            crate::service::Deadline::Unary(std::time::Duration::from_secs(45)),
-            crate::service::MAX_RESPONSE,
-        )
-        .await
+        let view: WorkflowRunView = self
+            .json_with(
+                "/api/workflows/runs/stop",
+                serde_json::json!({"run_id":run_id}),
+                crate::service::Deadline::Unary(std::time::Duration::from_secs(45)),
+                crate::service::MAX_RESPONSE,
+            )
+            .await?;
+        if view.run_id != run_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
     async fn pause_workflow_run(
         &self,
         run_id: String,
         paused: bool,
     ) -> Result<WorkflowRunView, ClientError> {
-        self.json(
-            "/api/workflows/runs/pause",
-            serde_json::json!({"run_id":run_id,"paused":paused}),
-        )
-        .await
+        let view: WorkflowRunView = self
+            .json(
+                "/api/workflows/runs/pause",
+                serde_json::json!({"run_id":run_id,"paused":paused}),
+            )
+            .await?;
+        if view.run_id != run_id {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
     async fn list_workflow_definitions(
         &self,
@@ -105,31 +123,50 @@ impl<T: crate::service::Transport> WorkflowsConnection for crate::service::Servi
         &self,
         reference: Reference,
     ) -> Result<WorkflowView, ClientError> {
-        self.json(
-            "/api/workflows/definitions/load",
-            serde_json::json!({"reference":reference}),
-        )
-        .await
+        let view: WorkflowView = self
+            .json(
+                "/api/workflows/definitions/load",
+                serde_json::json!({"reference":reference}),
+            )
+            .await?;
+        if view.reference != reference {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
     async fn save_workflow_definition(
         &self,
         request: SaveWorkflow,
     ) -> Result<WorkflowView, ClientError> {
-        self.json(
-            "/api/workflows/definitions/save",
-            serde_json::json!({"request":request}),
-        )
-        .await
+        let view: WorkflowView = self
+            .json(
+                "/api/workflows/definitions/save",
+                serde_json::json!({"request":request}),
+            )
+            .await?;
+        if view.reference.id != request.id
+            || Some(view.reference.revision) != request.expected_revision.checked_add(1)
+            || view.definition != request.definition
+            || view.retired
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
     async fn retire_workflow_definition(
         &self,
         reference: Reference,
     ) -> Result<WorkflowView, ClientError> {
-        self.json(
-            "/api/workflows/definitions/retire",
-            serde_json::json!({"reference":reference}),
-        )
-        .await
+        let view: WorkflowView = self
+            .json(
+                "/api/workflows/definitions/retire",
+                serde_json::json!({"reference":reference}),
+            )
+            .await?;
+        if view.reference != reference || !view.retired {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(view)
     }
 }
 

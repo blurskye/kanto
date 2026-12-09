@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -7,11 +8,12 @@ import 'package:flutter/material.dart';
 import '../action_feedback.dart';
 import '../bridge.dart';
 import '../color_tokens.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
 import '../rust/api.dart' as api;
 import '../settings/phone_preferences.dart';
 import 'choice_page.dart';
-import 'advanced_model_settings_page.dart';
+import 'model_choice_sheet.dart';
 import 'saved_files_page.dart';
 
 /// Opens the "+" sheet for a chat, laid out as the web's composer sheet: Media and
@@ -24,11 +26,17 @@ Future<void> showComposerSheet(
   required String machineId,
   required int chatId,
   required void Function(api.AttachmentInfo file) onAttached,
+  Future<void> Function(api.SavedFileRow)? onAttachSaved,
+  Future<void> Function(api.SavedFileRow)? onRetireSaved,
+  bool Function(String)? canRetireSaved,
   required String speed,
   required void Function(String speed) onSpeed,
   bool initialAccess = false,
+  List<String> botIds = const [],
   String? projectLabel,
-  bool projectLocked = false,
+  bool Function()? isProjectLocked,
+  Listenable? projectLockChanges,
+  Future<api.ProjectChoice?> Function(String)? onChangeProject,
 }) {
   return showPhoneSheet<void>(
     context: context,
@@ -37,19 +45,35 @@ Future<void> showComposerSheet(
     curve: phoneDrawerEase,
     backgroundColor: Colors.transparent,
     barrierColor: Colors.black.withValues(alpha: 0.3),
-    builder: (_) => ComposerSheet(
-      bridge: bridge,
-      machineId: machineId,
-      chatId: chatId,
-      onAttached: onAttached,
-      speed: speed,
-      onSpeed: onSpeed,
-      initialAccess: initialAccess,
-      projectLabel: projectLabel,
-      projectLocked: projectLocked,
-    ),
+    builder: (_) {
+      Widget sheet() => ComposerSheet(
+        bridge: bridge,
+        machineId: machineId,
+        chatId: chatId,
+        onAttached: onAttached,
+        onAttachSaved: onAttachSaved,
+        onRetireSaved: onRetireSaved,
+        canRetireSaved: canRetireSaved,
+        speed: speed,
+        onSpeed: onSpeed,
+        initialAccess: initialAccess,
+        botIds: botIds,
+        projectLabel: projectLabel,
+        isProjectLocked: isProjectLocked,
+        onChangeProject: onChangeProject,
+      );
+      return projectLockChanges == null
+          ? sheet()
+          : ListenableBuilder(
+              listenable: projectLockChanges,
+              builder: (_, _) => sheet(),
+            );
+    },
   );
 }
+
+const attachmentProjectRequired =
+    'Choose a project for this bot before adding files.';
 
 enum _Read { agents, models, projects, runtime, context }
 
@@ -66,11 +90,16 @@ class ComposerSheet extends StatefulWidget {
     required this.machineId,
     required this.chatId,
     required this.onAttached,
+    this.onAttachSaved,
+    this.onRetireSaved,
+    this.canRetireSaved,
     required this.speed,
     required this.onSpeed,
     this.initialAccess = false,
+    this.botIds = const [],
     this.projectLabel,
-    this.projectLocked = false,
+    this.isProjectLocked,
+    this.onChangeProject,
     this.pickFiles = _pickFiles,
   });
 
@@ -78,15 +107,23 @@ class ComposerSheet extends StatefulWidget {
   final String machineId;
   final int chatId;
   final void Function(api.AttachmentInfo file) onAttached;
+  final Future<void> Function(api.SavedFileRow)? onAttachSaved;
+  final Future<void> Function(api.SavedFileRow)? onRetireSaved;
+  final bool Function(String)? canRetireSaved;
 
   /// The chat's speed when the sheet opened, and the callback that keeps it.
   final String speed;
   final void Function(String speed) onSpeed;
   final bool initialAccess;
+  final List<String> botIds;
   final String? projectLabel;
-  final bool projectLocked;
+  final bool Function()? isProjectLocked;
+  final Future<api.ProjectChoice?> Function(String)? onChangeProject;
   final Future<List<PickedComposerAttachment>> Function(FileType type)
   pickFiles;
+
+  // Keep this in step with the native bridge limit for in-memory uploads.
+  static const _maxAttachmentBytes = 32 * 1024 * 1024;
 
   static Future<List<PickedComposerAttachment>> _pickFiles(
     FileType type,
@@ -96,10 +133,21 @@ class ComposerSheet extends StatefulWidget {
       for (final file in files)
         (
           name: file.name,
-          read: () {
+          read: () async {
             final path = file.path;
             if (path == null) throw StateError('Missing file path');
-            return File(path).readAsBytes();
+            final source = File(path);
+            if (await source.length() > _maxAttachmentBytes) {
+              throw const _AttachmentTooLarge();
+            }
+            final bytes = BytesBuilder(copy: false);
+            await for (final chunk in source.openRead()) {
+              if (bytes.length + chunk.length > _maxAttachmentBytes) {
+                throw const _AttachmentTooLarge();
+              }
+              bytes.add(chunk);
+            }
+            return bytes.takeBytes();
           },
         ),
     ];
@@ -107,6 +155,10 @@ class ComposerSheet extends StatefulWidget {
 
   @override
   State<ComposerSheet> createState() => _ComposerSheetState();
+}
+
+class _AttachmentTooLarge implements Exception {
+  const _AttachmentTooLarge();
 }
 
 typedef PickedComposerAttachment = ({
@@ -118,17 +170,17 @@ class _ComposerSheetState extends State<ComposerSheet> {
   List<api.AgentChoice>? _agents;
   List<api.ProviderModels>? _models;
   List<api.ProjectChoice>? _projects;
-  StreamSubscription<List<api.ProviderModels>>? _modelUpdates;
+  StreamSubscription<api.ModelMenu>? _modelUpdates;
   api.ChatRuntime? _runtime;
   bool _runtimeLoaded = false;
   api.ContextUsage? _context;
-  final _toast = ComposerActionToast();
   final _reads = <_Read, Object>{};
   final _retries = <_Read, Timer>{};
   int _resource = 0;
   bool _uploading = false;
-  late String? _projectLabel = widget.projectLabel;
-  String? _projectDirectoryId;
+  bool _picking = false;
+  bool _openingSaved = false;
+  api.ProjectChoice? _project;
 
   /// The list or placeholder page that replaces the main page, if one is open.
   Widget? _page;
@@ -152,7 +204,6 @@ class _ComposerSheetState extends State<ComposerSheet> {
       return;
     }
     _resource++;
-    _toast.clear();
     _page = null;
     _modelsOpen = false;
     _agents = null;
@@ -162,8 +213,9 @@ class _ComposerSheetState extends State<ComposerSheet> {
     _runtimeLoaded = false;
     _context = null;
     _uploading = false;
-    _projectLabel = widget.projectLabel;
-    _projectDirectoryId = null;
+    _picking = false;
+    _openingSaved = false;
+    _project = null;
     _speed = widget.speed;
     _load();
   }
@@ -174,7 +226,6 @@ class _ComposerSheetState extends State<ComposerSheet> {
     for (final timer in _retries.values) {
       timer.cancel();
     }
-    _toast.clear();
     super.dispose();
   }
 
@@ -183,6 +234,7 @@ class _ComposerSheetState extends State<ComposerSheet> {
     Future<T> Function() load,
     ValueChanged<T> apply, {
     int delay = 0,
+    bool Function(T)? retryWhen,
   }) {
     final token = Object();
     final resource = _resource;
@@ -192,19 +244,23 @@ class _ComposerSheetState extends State<ComposerSheet> {
 
     Future<void> attempt(int delay) async {
       if (!current()) return;
+      void retry() {
+        _retries[kind] = Timer(Duration(milliseconds: delay), () {
+          _retries.remove(kind);
+          unawaited(attempt(delay < 8000 ? delay * 2 : delay));
+        });
+      }
+
       late final T value;
       try {
         value = await load();
       } catch (_) {
-        if (current()) {
-          _retries[kind] = Timer(Duration(milliseconds: delay), () {
-            _retries.remove(kind);
-            unawaited(attempt(delay < 8000 ? delay * 2 : delay));
-          });
-        }
+        if (current()) retry();
         return;
       }
-      if (current()) apply(value);
+      if (!current()) return;
+      apply(value);
+      if (current() && retryWhen?.call(value) == true) retry();
     }
 
     if (delay == 0) {
@@ -227,35 +283,66 @@ class _ComposerSheetState extends State<ComposerSheet> {
     );
     unawaited(_modelUpdates?.cancel());
     final resource = _resource;
+    bool current() => mounted && resource == _resource;
+
+    void retryModels() {
+      _read(
+        _Read.models,
+        () => bridge.modelMenu(machineId),
+        _applyModelMenu,
+        delay: 500,
+        retryWhen: _incompleteModelMenu,
+      );
+    }
+
     _modelUpdates = bridge
         .watchProviderAccountChanges(machineId, () async {
+          if (current()) {
+            _reads.remove(_Read.models);
+            _retries.remove(_Read.models)?.cancel();
+          }
           try {
             return await bridge.modelMenu(machineId);
           } catch (_) {
-            if (mounted && resource == _resource) {
-              _read(
-                _Read.models,
-                () => bridge.modelMenu(machineId),
-                (models) => setState(() => _models = models),
-                delay: 500,
-              );
-            }
+            if (current()) retryModels();
             rethrow;
           }
         })
-        .listen((models) {
-          if (mounted && resource == _resource) {
-            _reads.remove(_Read.models);
-            _retries.remove(_Read.models)?.cancel();
-            setState(() => _models = models);
-          }
+        .listen((menu) {
+          if (!current()) return;
+          _applyModelMenu(menu);
+          if (_incompleteModelMenu(menu)) retryModels();
         });
+    _loadProjects();
+    _refresh();
+  }
+
+  void _loadProjects() {
+    final bridge = widget.bridge;
+    final machineId = widget.machineId;
     _read(
       _Read.projects,
       () => bridge.projects(machineId),
       (projects) => setState(() => _projects = projects),
     );
-    _refresh();
+  }
+
+  void _applyModelMenu(api.ModelMenu menu) {
+    // Keep the last good choices only where this read could not refresh them.
+    final previous = _models ?? const <api.ProviderModels>[];
+    final byAccount = {
+      for (final row in previous) (row.providerId, row.accountId): row,
+    };
+    setState(() {
+      _models = [
+        for (final row in menu.accounts)
+          _catalogUnavailable(row)
+              ? (byAccount[(row.providerId, row.accountId)] ?? row)
+              : row,
+        for (final row in previous)
+          if (menu.unavailableProviders.contains(row.providerId)) row,
+      ];
+    });
   }
 
   /// Reads the summary back after a save, independently of the write.
@@ -263,18 +350,29 @@ class _ComposerSheetState extends State<ComposerSheet> {
     final bridge = widget.bridge;
     final machineId = widget.machineId;
     final chatId = widget.chatId;
-    _read(_Read.runtime, () => bridge.chatRuntime(machineId, chatId), (
-      runtime,
-    ) {
-      final openAccess =
-          !_runtimeLoaded && widget.initialAccess && _page == null;
-      setState(() {
-        _runtime = runtime;
-        _projectDirectoryId = runtime?.project?.directoryId;
-        _runtimeLoaded = true;
-      });
-      if (openAccess) _openAccess();
-    });
+    _read(
+      _Read.runtime,
+      () async {
+        final runtime = await bridge.chatRuntime(machineId, chatId);
+        final project = runtime != null
+            ? runtime.project
+            : chatId > 0
+            ? await bridge.chatProject(machineId, chatId)
+            : null;
+        return (runtime, project);
+      },
+      (view) {
+        final openAccess =
+            !_runtimeLoaded && widget.initialAccess && _page == null;
+        setState(() {
+          final (runtime, project) = view;
+          _runtime = runtime;
+          _project = project;
+          _runtimeLoaded = true;
+        });
+        if (openAccess) _openAccess();
+      },
+    );
     _read(
       _Read.context,
       () => bridge.contextUsage(machineId, chatId),
@@ -311,10 +409,27 @@ class _ComposerSheetState extends State<ComposerSheet> {
     _refresh();
   }
 
-  void _back() => setState(() {
-    _page = null;
-    _modelsOpen = false;
-  });
+  // Do not let a second pick build on the old runtime while saving a choice.
+  Future<void> _pick(Future<void> Function() save) async {
+    if (_picking) throw StateError('A choice is already being saved.');
+    final resource = _resource;
+    setState(() => _picking = true);
+    try {
+      await save();
+    } finally {
+      if (mounted && resource == _resource) {
+        setState(() => _picking = false);
+      }
+    }
+  }
+
+  void _back() {
+    if (_picking) return;
+    setState(() {
+      _page = null;
+      _modelsOpen = false;
+    });
+  }
 
   void _openPage<T>({
     required String title,
@@ -323,10 +438,8 @@ class _ComposerSheetState extends State<ComposerSheet> {
     required T? selected,
     required Future<void> Function(T value) onPick,
     bool searchable = false,
-    bool semiboldLabels = false,
     bool accessOptions = false,
   }) {
-    _toast.clear();
     setState(() {
       _page = ChoicePage<T>(
         key: ValueKey('page-$title'),
@@ -335,9 +448,8 @@ class _ComposerSheetState extends State<ComposerSheet> {
         items: items,
         selected: selected,
         searchable: searchable,
-        semiboldLabels: semiboldLabels,
         accessOptions: accessOptions,
-        onPick: onPick,
+        onPick: (value) => _pick(() => onPick(value)),
         onBack: _back,
       );
     });
@@ -345,16 +457,14 @@ class _ComposerSheetState extends State<ComposerSheet> {
 
   void _openAccess() => _openPage<api.AccessChoice>(
     title: 'Access',
-    failureText: "Couldn't change the access. Try again.",
+    failureText: "Couldn't change the access.",
     accessOptions: true,
     items: [
       for (final option in widget.bridge.accessOptions)
         ChoiceItem(
           value: option.choice,
           label: option.title,
-          detail: option.choice == api.AccessChoice.workspaceWrite
-              ? 'Edits and runs commands in the project.'
-              : option.hint,
+          detail: option.hint,
         ),
     ],
     selected: _runtime?.access ?? api.AccessChoice.workspaceWrite,
@@ -374,6 +484,8 @@ class _ComposerSheetState extends State<ComposerSheet> {
             modelId: current.modelId,
             effort: current.effort,
             access: access,
+            modelSelection: current.modelSelection,
+            project: current.project,
           ),
         );
       }
@@ -383,7 +495,7 @@ class _ComposerSheetState extends State<ComposerSheet> {
 
   void _openAgents(List<api.AgentChoice> agents) => _openPage<String>(
     title: 'Agent',
-    failureText: "Couldn't change the agent. Try again.",
+    failureText: "Couldn't change the agent.",
     searchable: true,
     items: [
       for (final agent in agents)
@@ -419,7 +531,7 @@ class _ComposerSheetState extends State<ComposerSheet> {
   void _openSpeeds(api.ModelChoice model) {
     _openPage<String>(
       title: 'Speed',
-      failureText: "Couldn't change the speed. Try again.",
+      failureText: "Couldn't change the speed.",
       items: [
         const ChoiceItem(value: _modelDefaultSpeed, label: 'Use model default'),
         for (final variant in model.speedVariants)
@@ -438,32 +550,21 @@ class _ComposerSheetState extends State<ComposerSheet> {
     widget.onSpeed(value);
   }
 
-  Widget _modelPage(List<api.ProviderModels> models, api.PhoneModelSelection? selection) {
+  Widget _modelPage(
+    List<api.ProviderModels> models,
+    api.PhoneModelSelection? selection,
+  ) {
     final favorites = PhonePreferencesScope.maybeOf(context)?.modelFavorites ??
         const <api.PhoneModelSelection>[];
-    final items = [
-      for (final entry in models)
-        for (final model in entry.models)
-          ChoiceItem<api.PhoneModelSelection>(
-            value: entry.select(model),
-            label: model.label,
-            detail: entry.accountLabel,
-            provider: entry.providerId,
-            logoSvg: entry.logoSvg,
-          ),
-    ];
     return ChoicePage<api.PhoneModelSelection>(
       key: const ValueKey('page-Model'),
       title: 'Model',
-      failureText: "Couldn't change the model. Try again.",
+      failureText: "Couldn't change the model.",
       searchable: true,
       onBack: _back,
-      items: [
-        ...items.where((item) => favorites.contains(item.value)),
-        ...items.where((item) => !favorites.contains(item.value)),
-      ],
+      items: modelChoiceItems(models, favorites: favorites),
       selected: selection,
-      onPick: (choice) async {
+      onPick: (choice) => _pick(() async {
         if (choice is! api.PhoneModelSelection_Direct) return;
         final current = _requireRuntime();
         await _saveRuntime(
@@ -478,7 +579,7 @@ class _ComposerSheetState extends State<ComposerSheet> {
           ),
           modelSelection: choice,
         );
-      },
+      }),
     );
   }
 
@@ -488,9 +589,8 @@ class _ComposerSheetState extends State<ComposerSheet> {
     final agentDefault = agent?.defaultEffort;
     _openPage<String>(
       title: 'Effort',
-      failureText: "Couldn't change the effort. Try again.",
+      failureText: "Couldn't change the effort.",
       searchable: true,
-      semiboldLabels: true,
       items: [
         if (agentDefault != null)
           ChoiceItem(
@@ -519,71 +619,160 @@ class _ComposerSheetState extends State<ComposerSheet> {
     );
   }
 
-  void _openProjects(List<api.ProjectChoice> projects) => _openPage<String>(
+  void _openProjects(
+    List<api.ProjectChoice> projects, {
+    bool forAttachment = false,
+  }) => _openPage<String>(
     title: 'Project',
-    failureText: "Couldn't change the project. Try again.",
+    failureText: "Couldn't change the project.",
     searchable: true,
     items: [
-      const ChoiceItem(
-        value: '',
-        label: 'Auto',
-        detail: 'A private working folder for this chat',
-      ),
+      if (!forAttachment)
+        const ChoiceItem(
+          value: '',
+          label: 'Auto',
+          detail: 'A private working folder for this chat',
+        ),
       for (final project in projects)
         ChoiceItem(value: project.value, label: project.label),
     ],
-    selected: null,
+    selected: _project?.value ?? '',
     onPick: (value) async {
-      final resource = _resource;
-      await widget.bridge.openProject(widget.machineId, widget.chatId, value);
-      if (mounted && resource == _resource) {
-        setState(() {
-          final project = value.isEmpty
-              ? null
-              : projects.firstWhere((project) => project.value == value);
-          _projectLabel = project?.label;
-          _projectDirectoryId = project?.directoryId;
-        });
+      if (_uploading || widget.isProjectLocked?.call() == true) {
+        throw StaleAction.draft;
       }
+      final resource = _resource;
+      final changeProject = widget.onChangeProject;
+      final api.ProjectChoice? project;
+      if (changeProject == null) {
+        project = await widget.bridge.openProject(
+          widget.machineId,
+          widget.chatId,
+          value,
+        );
+      } else {
+        project = await changeProject(value);
+      }
+      if (!mounted || resource != _resource) return;
+      setState(() => _project = project);
+      final projectValue = project?.value;
+      if (projectValue != null &&
+          !projects.any((item) => item.value == projectValue)) {
+        _loadProjects();
+      }
+      _refresh();
     },
   );
 
-  void _openSaved() {
-    _toast.clear();
-    final directoryId = _projectDirectoryId;
-    final projects = _projects;
-    if (directoryId == null && projects != null && !widget.projectLocked) {
-      _openProjects(projects);
-      return;
-    }
-    setState(() {
-      _page = SavedFilesPage(
-        bridge: widget.bridge,
-        machineId: widget.machineId,
-        directoryId: directoryId,
-        onBack: _back,
+  Future<void> _openSaved() async {
+    if (_openingSaved) return;
+    final resource = _resource;
+    setState(() => _openingSaved = true);
+    try {
+      final directoryId = await widget.bridge.savedFilesDirectory(
+        widget.machineId,
+        widget.chatId,
       );
-    });
+      if (!mounted || resource != _resource || _page != null || _modelsOpen) {
+        return;
+      }
+      final projects = _projects;
+      if (directoryId == null && widget.isProjectLocked?.call() != true && projects != null) {
+        _openProjects(projects);
+        return;
+      }
+      final attach = widget.onAttachSaved;
+      setState(() {
+        _page = directoryId == null
+            ? SavedFilesPage.withoutWorkspace(onBack: _back)
+            : SavedFilesPage(
+                bridge: widget.bridge,
+                machineId: widget.machineId,
+                directoryId: directoryId,
+                onAttach: attach == null
+                    ? null
+                    : (file) async {
+                        if (_uploading || !mounted || resource != _resource) return;
+                        setState(() => _uploading = true);
+                        try {
+                          await attach(file);
+                          if (mounted &&
+                              resource == _resource &&
+                              ModalRoute.of(context)?.isCurrent != false) {
+                            Navigator.of(context).pop();
+                          }
+                        } finally {
+                          if (mounted && resource == _resource) {
+                            setState(() => _uploading = false);
+                          }
+                        }
+                      },
+                onRetire: widget.onRetireSaved,
+                canRetire: widget.canRetireSaved,
+                onBack: _back,
+              );
+      });
+    } catch (_) {
+      if (mounted &&
+          resource == _resource &&
+          _page == null &&
+          !_modelsOpen &&
+          ModalRoute.of(context)?.isCurrent != false) {
+        showPhoneBanner(context, "Couldn't open Saved.");
+      }
+    } finally {
+      if (mounted && resource == _resource) {
+        setState(() => _openingSaved = false);
+      }
+    }
   }
 
-  void _openAdvanced(api.PhoneModelSelection_Direct selection) {
-    _toast.clear();
-    setState(() {
-      _page = AdvancedModelSettingsPage(
-        key: const ValueKey('page-advanced-model-settings'),
-        bridge: widget.bridge,
-        machineId: widget.machineId,
-        model: selection,
-        chatId: widget.chatId > 0 ? widget.chatId : null,
-        onBack: _back,
-      );
-    });
+  Future<void> _chooseAttachmentProject() async {
+    final resource = _resource;
+    final botIds = widget.botIds;
+    final bridge = widget.bridge;
+    final machineId = widget.machineId;
+    var projects = <api.ProjectChoice>[];
+    if (widget.isProjectLocked?.call() != true && botIds.isNotEmpty) {
+      try {
+        final bots = await bridge.listBots(machineId);
+        final access = {for (final bot in bots) bot.id: bot.projects};
+        final choices = await bridge.projects(machineId);
+        projects = [
+          for (final project in choices)
+            if (project.value.startsWith('d:') &&
+                botIds.every(
+                  (id) => switch (access[id]) {
+                    final projects? =>
+                      projects.anyProject ||
+                          projects.rows.any(
+                            (grant) => grant.projectId == project.directoryId,
+                          ),
+                    null => false,
+                  },
+                ))
+              project,
+        ];
+      } catch (_) {
+        // The ordinary Project row remains available if the lookup fails.
+      }
+    }
+    if (!mounted ||
+        resource != _resource ||
+        _page != null ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
+    if (projects.isNotEmpty) {
+      _openProjects(projects, forAttachment: true);
+    } else {
+      showPhoneBanner(context, attachmentProjectRequired);
+    }
   }
 
   /// Picks a file (Media or Files), uploads it into the chat, and closes the sheet.
   Future<void> _attach({bool media = false}) async {
     if (_uploading) return;
-    _toast.clear();
     setState(() => _uploading = true);
     final resource = _resource;
     final bridge = widget.bridge;
@@ -626,12 +815,22 @@ class _ComposerSheetState extends State<ComposerSheet> {
         Navigator.of(context).pop();
       }
     } catch (error) {
+      if (error == attachmentProjectRequired && current()) {
+        await _chooseAttachmentProject();
+        return;
+      }
       final stale = StaleAction.messageFor(error);
       if (mounted &&
           (resource == _resource || stale != null) &&
           _page == null &&
           ModalRoute.of(context)?.isCurrent != false) {
-        _toast.show(context, stale ?? "Couldn't add the file. Choose it again.");
+        showPhoneBanner(
+          context,
+          stale ??
+              (error is _AttachmentTooLarge
+                  ? 'Choose a file no larger than 32 MiB.'
+                  : "Couldn't add the file. Choose it again."),
+        );
       }
     } finally {
       if (current()) setState(() => _uploading = false);
@@ -649,11 +848,10 @@ class _ComposerSheetState extends State<ComposerSheet> {
     final models = _models;
     final projects = _projects;
     final runtime = _runtime;
-    final catalogModel = models == null || runtime == null
+    final selection = runtime?.modelSelection;
+    final model = models == null || runtime == null
         ? null
-        : _catalogModel(models, runtime);
-    final model = catalogModel?.$2;
-    final selection = runtime?.modelSelection ?? catalogModel?.$1;
+        : _runtimeModelCapabilities(models, runtime);
     final body =
         (_modelsOpen && models != null ? _modelPage(models, selection) : _page) ??
         _MainPage(
@@ -668,15 +866,12 @@ class _ComposerSheetState extends State<ComposerSheet> {
           agentName: _agentById(agents, runtime?.agentId)?.name,
           modelLabel: model?.label ?? runtime?.modelId,
           efforts: model?.efforts ?? const [],
-          showNoEffort:
-              _runtimeLoaded &&
-              models != null &&
-              (model == null || model.efforts.isEmpty),
+          showNoEffort: model != null && model.efforts.isEmpty,
           usage: _context,
-          uploading: _uploading,
+          uploading: _uploading || _openingSaved,
           onMedia: () => _attach(media: true),
           onFiles: () => _attach(),
-          onSaved: _openSaved,
+          onSaved: _runtimeLoaded ? _openSaved : null,
           onAccess: _runtimeLoaded ? _openAccess : null,
           onAgent: agents == null || !_runtimeLoaded
               ? null
@@ -692,18 +887,23 @@ class _ComposerSheetState extends State<ComposerSheet> {
           onSpeed: model == null || model.speedVariants.length < 2
               ? null
               : () => _openSpeeds(model),
-          onProject: widget.projectLocked || _uploading || projects == null
+          onProject:
+              widget.isProjectLocked?.call() == true ||
+                  _uploading ||
+                  _openingSaved ||
+                  !_runtimeLoaded ||
+                  projects == null
               ? null
               : () => _openProjects(projects),
-          projectLabel: _projectLabel ?? 'Auto',
-          onAdvanced: selection is api.PhoneModelSelection_Direct
-              ? () => _openAdvanced(selection)
-              : null,
+          projectLabel:
+              _project?.label ??
+              (_runtimeLoaded ? null : widget.projectLabel) ??
+              'Auto',
         );
     return Padding(
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: PopScope(
-        canPop: _page == null && !_modelsOpen,
+        canPop: _page == null && !_modelsOpen && !_picking,
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) _back();
         },
@@ -738,12 +938,14 @@ class _ComposerSheetState extends State<ComposerSheet> {
                 ),
                 const SizedBox(height: 12),
                 Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [body],
-                    ),
-                  ),
+                  child: body is SavedFilesPage
+                      ? body
+                      : SingleChildScrollView(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [body],
+                          ),
+                        ),
                 ),
               ],
             ),
@@ -778,7 +980,6 @@ class _MainPage extends StatelessWidget {
     required this.speedValue,
     required this.onSpeed,
     required this.onProject,
-    required this.onAdvanced,
     required this.projectLabel,
   });
 
@@ -794,7 +995,7 @@ class _MainPage extends StatelessWidget {
   final bool uploading;
   final VoidCallback onMedia;
   final VoidCallback onFiles;
-  final VoidCallback onSaved;
+  final VoidCallback? onSaved;
   final VoidCallback? onAccess;
   final VoidCallback? onAgent;
   final VoidCallback? onModel;
@@ -803,7 +1004,6 @@ class _MainPage extends StatelessWidget {
   final String speedValue;
   final VoidCallback? onSpeed;
   final VoidCallback? onProject;
-  final VoidCallback? onAdvanced;
   final String projectLabel;
 
   @override
@@ -866,12 +1066,6 @@ class _MainPage extends StatelessWidget {
             ),
           ),
         _RuntimeRow(label: 'Project', value: projectLabel, onTap: onProject),
-        _RuntimeRow(
-          label: 'Advanced model settings',
-          value: '',
-          onTap: onAdvanced,
-          chevronDown: true,
-        ),
         Divider(height: 18, color: colors.border),
         Row(
           children: [
@@ -946,13 +1140,11 @@ class _RuntimeRow extends StatelessWidget {
     required this.label,
     required this.value,
     required this.onTap,
-    this.chevronDown = false,
   });
 
   final String label;
   final String value;
   final VoidCallback? onTap;
-  final bool chevronDown;
 
   @override
   Widget build(BuildContext context) {
@@ -1005,12 +1197,6 @@ class _RuntimeRow extends StatelessWidget {
                     ),
                   ],
                 ),
-              )
-            else if (chevronDown)
-              Icon(
-                Icons.keyboard_arrow_down_rounded,
-                size: 20,
-                color: colors.textMuted,
               ),
           ],
         ),
@@ -1054,6 +1240,13 @@ class _Footer extends StatelessWidget {
   }
 }
 
+bool _catalogUnavailable(api.ProviderModels account) =>
+    account.ready && account.catalogRevision == null;
+
+bool _incompleteModelMenu(api.ModelMenu menu) =>
+    menu.unavailableProviders.isNotEmpty ||
+    menu.accounts.any(_catalogUnavailable);
+
 api.AgentChoice? _agentById(List<api.AgentChoice>? agents, String? id) {
   if (agents == null || id == null) return null;
   for (final agent in agents) {
@@ -1062,28 +1255,31 @@ api.AgentChoice? _agentById(List<api.AgentChoice>? agents, String? id) {
   return null;
 }
 
-(api.PhoneModelSelection_Direct, api.ModelChoice)? _catalogModel(
+api.ModelChoice? _runtimeModelCapabilities(
   List<api.ProviderModels> models,
   api.ChatRuntime runtime,
 ) {
   final selection = runtime.modelSelection;
   if (selection is api.PhoneModelSelection_PoolAlias) return null;
-  (api.PhoneModelSelection_Direct, api.ModelChoice)? match;
+  final direct = selection is api.PhoneModelSelection_Direct ? selection : null;
+  final providerId = direct?.providerId ?? runtime.providerId;
+  api.ModelChoice? unpinned;
   for (final entry in models) {
-    if (entry.providerId != runtime.providerId) continue;
+    if (entry.providerId != providerId ||
+        (direct != null && entry.accountId != direct.accountId)) {
+      continue;
+    }
     for (final model in entry.models) {
-      if (model.id != runtime.modelId) continue;
-      final candidate = entry.select(model);
-      if (selection != null) {
-        if (candidate == selection) return (candidate, model);
-      } else {
-        // Legacy chats have no pin. An ambiguous label is not a selection.
-        if (match != null) return null;
-        match = (candidate, model);
+      if (direct != null) {
+        if (entry.select(model) == direct) return model;
+      } else if (model.id == runtime.modelId) {
+        // Use an unambiguous catalog match for controls, never as a pin.
+        if (unpinned != null) return null;
+        unpinned = model;
       }
     }
   }
-  return match;
+  return unpinned;
 }
 
 String _effortLabel(List<api.EffortOption> efforts, String key) {

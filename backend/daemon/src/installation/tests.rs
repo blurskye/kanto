@@ -7,7 +7,14 @@ use kanto_client::projects::{language::LanguageConnection, ProjectConnection};
 use kanto_contracts::projects::language::*;
 use std::{
     fs::File,
-    os::unix::fs::DirBuilderExt,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::{SocketAddr, UnixListener},
+        },
+    },
+    path::Path,
     process::{Child, Command, Stdio},
     time::Duration,
 };
@@ -79,7 +86,6 @@ fn child_client() {
     )
     .unwrap();
 }
-use std::path::Path;
 struct ClientProcess(Child);
 impl std::ops::Deref for ClientProcess {
     type Target = Child;
@@ -103,13 +109,35 @@ impl Drop for ClientProcess {
 struct Fixture {
     root: std::path::PathBuf,
     port: u16,
+    _port_reservation: Option<UnixListener>,
 }
 impl Fixture {
     fn new() -> Self {
-        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        Self::new_on_port(port)
+        for _ in 0..128 {
+            let tcp = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            let _tcp6 = match std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+                Ok(listener) => Some(listener),
+                Err(error) if optional_ipv6_unavailable(&error) => None,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("Could not bind fixture IPv6 loopback: {error}"),
+            };
+            // Keep other fixture processes off this port through launches and
+            // restarts without leaving reservations behind on process exit.
+            let uid = rustix::process::geteuid().as_raw();
+            let name = format!("kanto-daemon-fixture-{uid}-{port}");
+            let addr = SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+            match UnixListener::bind_addr(&addr) {
+                Ok(reservation) => {
+                    let mut fixture = Self::new_on_port(port);
+                    fixture._port_reservation = Some(reservation);
+                    return fixture;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("Could not reserve fixture port {port}: {error}"),
+            }
+        }
+        panic!("Could not reserve a fixture port on both loopback families");
     }
 
     /// Builds the fixture for a port the caller already owns. The caller keeps
@@ -138,7 +166,11 @@ impl Fixture {
         .unwrap();
         file.set_permissions(std::fs::Permissions::from_mode(0o700))
             .unwrap();
-        Self { root, port }
+        Self {
+            root,
+            port,
+            _port_reservation: None,
+        }
     }
     fn installation(&self) -> LocalInstallation {
         LocalInstallation::open(&self.root.join("data"), self.port).unwrap()
@@ -169,6 +201,8 @@ impl Fixture {
                 .env("KANTO_DATA_DIR", self.root.join("data"))
                 .env("KANTO_DAEMON_PORT", self.port.to_string())
                 .env_remove("KANTO_DATABASE_URL")
+                .env_remove("KANTO_STORAGE_PATH")
+                .env_remove("KANTO_STORAGE_KIND")
                 .env("HOME", &self.root)
                 .env("XDG_CONFIG_HOME", &self.root)
                 .env("XDG_DATA_HOME", &self.root)
@@ -344,7 +378,10 @@ fn concurrent_processes_share_authority_auth_and_restart_persistence() {
             if lock.try_lock().is_ok() { break; }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(f.root.join("data/daemon.sock").exists());
+        let stale_socket = f.root.join("data/daemon.sock");
+        assert!(stale_socket.exists());
+        // A crash can leave the socket at its initial mode, before chmod.
+        std::fs::set_permissions(&stale_socket, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(f.client(7).wait().unwrap().success());
         let recovered = installation.connect().await.unwrap();
         f.record_owned_pid().await;
@@ -457,7 +494,6 @@ fn tcp_client() -> reqwest::Client {
 
 #[tokio::test]
 async fn first_local_attach_signs_in_the_owner_without_setup_or_password() {
-    use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let daemon = start_daemon(&f, 90).await;
     assert!(
@@ -479,8 +515,15 @@ async fn first_local_attach_signs_in_the_owner_without_setup_or_password() {
         serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
     assert_eq!(saved["user_id"].as_str(), Some(principal.user_id.as_str()));
     // A later attach reuses the saved owner session instead of minting another.
-    let (again, _) = daemon.connection().await.unwrap();
+    let attached = f.installation().connect().await.unwrap();
+    let (again, _) = attached.connection().await.unwrap();
     assert_eq!(again, principal);
+    let saved_again: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session_file).unwrap()).unwrap();
+    assert!(
+        saved["token"].as_str().is_some() && saved["token"] == saved_again["token"],
+        "the reattach must reuse the original session token"
+    );
     assert!(connection.selected_project().await.is_ok());
     daemon.shutdown().await.unwrap();
 }
@@ -517,10 +560,10 @@ async fn tcp_origin_and_forged_headers_never_sign_the_owner_in() {
         assert!(response.headers().get("set-cookie").is_none(), "{path}");
     }
     let guessed = tcp
-        .get(format!(
-            "{origin}/api/auth/link?token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        ))
+        .post(format!("{origin}/api/auth/link"))
         .header("origin", &origin)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("token=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
         .send()
         .await
         .unwrap();
@@ -552,7 +595,20 @@ async fn one_time_web_link_signs_a_browser_in_once_and_expires() {
         link.starts_with(&format!("{origin}/api/auth/link?token=")),
         "{link}"
     );
-    let response = tcp.get(link.as_str()).send().await.unwrap();
+    for method in [reqwest::Method::HEAD, reqwest::Method::GET] {
+        let preview = tcp.request(method, link.as_str()).send().await.unwrap();
+        assert_eq!(preview.status(), 200);
+        assert_eq!(preview.headers()["cache-control"], "no-store");
+        assert!(preview.headers().get("set-cookie").is_none());
+    }
+    let submit = |link: &str| {
+        let (_, token) = link.split_once("?token=").unwrap();
+        tcp.post(format!("{origin}/api/auth/link"))
+            .header("origin", &origin)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("token={token}"))
+    };
+    let response = submit(&link).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let cookie = response
         .headers()
@@ -586,7 +642,7 @@ async fn one_time_web_link_signs_a_browser_in_once_and_expires() {
         "the cookie is an ordinary owner session"
     );
     assert_eq!(
-        tcp.get(link.as_str()).send().await.unwrap().status(),
+        submit(&link).send().await.unwrap().status(),
         401,
         "a link is single use"
     );
@@ -596,7 +652,7 @@ async fn one_time_web_link_signs_a_browser_in_once_and_expires() {
         .execute("update auth_links set expires_at=0", [])
         .unwrap();
     assert_eq!(
-        tcp.get(expired.as_str()).send().await.unwrap().status(),
+        submit(&expired).send().await.unwrap().status(),
         401,
         "an expired link fails"
     );

@@ -42,6 +42,8 @@ pub enum ReasoningWireFormat {
     AnthropicManualEffort,
     GeminiThinkingLevel,
     GeminiThinkingBudget,
+    /// Claude Code's `--effort` flag on the session's command line.
+    ClaudeCodeEffort,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -101,7 +103,7 @@ pub struct ModelPricing {
     pub cache_write: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ModelProtocol {
     OpenAiCompatible,
     OpenAiResponses,
@@ -128,6 +130,10 @@ impl ModelProtocol {
 pub struct CatalogModelView {
     pub id: String,
     pub label: String,
+    /// The family the provider inventory names, e.g. "claude-opus"; absent when
+    /// it names none. Pools group the same model across accounts by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
     pub protocol: ModelProtocol,
     #[serde(default)]
     pub speed_variants: Vec<SpeedVariant>,

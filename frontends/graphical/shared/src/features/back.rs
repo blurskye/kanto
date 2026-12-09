@@ -1,9 +1,7 @@
-//! Android's system back gesture, answered by the app's own navigation stack.
+//! A back request, answered by the app's own navigation stack.
 //!
 //! Nothing here hardcodes a chain: every surface that can be popped registers a
-//! handler for as long as it is mounted, and the newest handler wins. The
-//! activity simply forwards the press; when nobody claims it, the app leaves
-//! the foreground the way a native app does.
+//! handler for as long as it is mounted, and the newest handler wins.
 use dioxus::{core::current_scope_id, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
@@ -48,6 +46,7 @@ pub(crate) fn use_back_handler(mut handler: impl FnMut() -> bool + 'static) {
 }
 
 /// Answer one press, newest surface first.
+#[cfg(test)]
 fn pop(back: &Back) -> bool {
     let handlers = back.handlers.read().clone();
     handlers
@@ -130,34 +129,4 @@ mod tests {
         assert!(!pop(&back));
         assert_eq!(back.handlers.read().len(), 1);
     }
-}
-
-/// Listen for presses forwarded by the activity. A press nobody claimed leaves
-/// the app: no surface is open, so back means "leave", like a native app.
-pub(crate) fn listen(back: Back) {
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        let window = use_context::<crate::platform::android::window::Window>();
-        let seen = use_hook(|| Rc::new(std::cell::Cell::new(0u64)));
-        use_effect(move || {
-            if let Some(facts) = (window.0)() {
-                let previous = seen.replace(facts.back);
-                for _ in previous..facts.back {
-                    if !pop(&back) {
-                        crate::platform::chrome::exit_app();
-                    }
-                }
-            }
-        });
-    }
-    #[cfg(not(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )))]
-    let _ = back;
 }

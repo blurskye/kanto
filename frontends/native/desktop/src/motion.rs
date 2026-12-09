@@ -4,6 +4,8 @@ use gpui::{
     div, prelude::*, Animation, AnimationExt, AnyElement, App, Div, Element, ElementId, Hsla,
     IntoElement, MouseButton, Stateful, Window,
 };
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub const HOVER: Duration = Duration::from_millis(120);
@@ -13,6 +15,20 @@ pub const BASE: Duration = Duration::from_millis(180);
 pub const SLOW: Duration = Duration::from_millis(220);
 pub const SIDEBAR: Duration = Duration::from_millis(340);
 
+/// The mock's overlay-motion.ts: every menu, popover, dialog, sheet, tooltip and toast enters in
+/// 160ms and leaves in 120ms, eased `cubicOut`.
+pub const POP_ENTER: Duration = Duration::from_millis(160);
+pub const POP_EXIT: Duration = Duration::from_millis(120);
+/// How far a popped surface travels: up into place for one that opens upward (positive), down
+/// for one that drops down (negative). The runtime picker travels 3px, toasts 8px.
+pub const POP_RISE: f32 = 4.;
+pub const POP_DROP: f32 = -4.;
+
+/// Svelte's `cubicOut`, the overlay curve.
+pub fn cubic_out(progress: f32) -> f32 {
+    1. - (1. - progress.clamp(0., 1.)).powi(3)
+}
+
 /// CSS `ease`, used by the sidebar's label crossfade.
 pub fn ease(progress: f32) -> f32 {
     bezier(progress, 0.25, 0.25, 0.1, 1.)
@@ -20,6 +36,12 @@ pub fn ease(progress: f32) -> f32 {
 
 pub fn ease_out(progress: f32) -> f32 {
     bezier(progress, 0.22, 0.36, 1., 1.)
+}
+
+/// CSS `ease-out`, cubic-bezier(0, 0, .58, 1): the "+" button's sink and spring, and the switch
+/// fade.
+pub fn css_ease_out(progress: f32) -> f32 {
+    bezier(progress, 0., 0.58, 0., 1.)
 }
 
 pub fn ease_in(progress: f32) -> f32 {
@@ -31,16 +53,89 @@ pub fn ease_in_out(progress: f32) -> f32 {
 }
 
 pub fn mix(from: Hsla, to: Hsla, progress: f32) -> Hsla {
-    // CSS interpolates colours in sRGB, not HSL.
+    if from == to || progress <= 0. {
+        return from;
+    }
+    if progress >= 1. {
+        return to;
+    }
+    // Interpolate premultiplied sRGB so a transparent endpoint doesn't tint the fade.
     let from = gpui::Rgba::from(from);
     let to = gpui::Rgba::from(to);
+    let left = from.a * (1. - progress);
+    let right = to.a * progress;
+    let alpha = left + right;
+    if alpha == 0. {
+        return gpui::transparent_black();
+    }
     gpui::Rgba {
-        r: from.r + (to.r - from.r) * progress,
-        g: from.g + (to.g - from.g) * progress,
-        b: from.b + (to.b - from.b) * progress,
-        a: from.a + (to.a - from.a) * progress,
+        r: (from.r * left + to.r * right) / alpha,
+        g: (from.g * left + to.g * right) / alpha,
+        b: (from.b * left + to.b * right) / alpha,
+        a: alpha,
     }
     .into()
+}
+
+/// A stable-size progress glyph; reduced motion keeps it still.
+pub fn spinner(id: impl Into<ElementId>, ink: Hsla, animated: bool) -> AnyElement {
+    let icon = gpui::svg()
+        .path(crate::icons::LU_LOADER)
+        .size(px(14.))
+        .text_color(ink);
+    if animated {
+        icon.with_animation(
+            id,
+            Animation::new(Duration::from_millis(900)).repeat(),
+            |icon, progress| {
+                icon.with_transformation(gpui::Transformation::rotate(gpui::percentage(progress)))
+            },
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    }
+}
+
+/// Content on its way, as the web's `Loading`: the one working ring (the mock's spinner.css,
+/// [`crate::workspace::status_running`]) centred in the space its words would fill. `label` is the
+/// words it stands for; GPUI has no screen-reader tree, so tests find it by that label.
+pub fn loading(label: &'static str, theme: crate::theme::Theme) -> Div {
+    div()
+        .w_full()
+        .min_h(px(44.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .debug_selector(move || format!("loading: {label}"))
+        .child(loading_mark(label, theme))
+}
+
+/// The same ring alone, where a value or one line's text goes.
+pub fn loading_mark(label: &'static str, theme: crate::theme::Theme) -> AnyElement {
+    crate::workspace::status_running(theme, format!("loading-{label}"))
+}
+
+/// A 6px dot that dims to 35% and back every 1.6s while something works; reduced motion keeps
+/// it still.
+pub fn pulse_dot(id: impl Into<ElementId>, color: Hsla, animated: bool) -> AnyElement {
+    let dot = div().flex_none().size(px(6.)).rounded_full().bg(color);
+    if !animated {
+        return dot.into_any_element();
+    }
+    dot.with_animation(
+        id,
+        Animation::new(Duration::from_millis(1600)).repeat(),
+        |dot, turn| {
+            let dim = ease_in_out(if turn < 0.5 {
+                turn * 2.
+            } else {
+                2. - turn * 2.
+            });
+            dot.opacity(1. - 0.65 * dim)
+        },
+    )
+    .into_any_element()
 }
 
 /// A surface that fades in where it is, unless reduced motion is enabled.
@@ -60,21 +155,108 @@ where
         .into_any_element()
 }
 
-/// A dialog surface that rises 4px, with the web's shorter opacity transition.
-pub fn rise(id: impl Into<ElementId>, duration: Duration, surface: AnyElement) -> AnyElement {
-    let wrapper = div().child(surface);
+/// A dialog surface entering: the mock's `pop`, rising 4px into place.
+pub fn rise(id: impl Into<ElementId>, _duration: Duration, surface: AnyElement) -> AnyElement {
+    pop(id, POP_RISE, surface)
+}
+
+/// The mock's `in:pop`: the surface fades in over 160ms while moving `y` px into place, eased
+/// `cubicOut`. GPUI can't scale a div, so the mock's 0.98 → 1 growth is left out. Reduced
+/// motion shows it at once. The surface is wrapped, so it may be positioned itself.
+pub fn pop(id: impl Into<ElementId>, y: f32, surface: impl IntoElement) -> AnyElement {
+    let wrapper = div().relative().child(surface);
     if prefs::reduces_motion() {
         return wrapper.into_any_element();
     }
     wrapper
-        .with_animation(id, Animation::new(duration), move |wrapper, progress| {
-            let opacity = ease_out(progress * duration.as_secs_f32() / BASE.as_secs_f32());
-            wrapper
-                .opacity(opacity)
-                .relative()
-                .top(px(4. * (1. - ease_out(progress))))
-        })
+        .with_animation(
+            id,
+            Animation::new(POP_ENTER).with_easing(cubic_out),
+            move |wrapper, progress| popped_style(wrapper, progress, y),
+        )
         .into_any_element()
+}
+
+/// A surface at `progress` of its pop (0 = gone, 1 = in place), for surfaces a [`Presence`]
+/// drives through both their entrance and their exit.
+pub fn popped(surface: impl IntoElement, progress: f32, y: f32) -> Div {
+    popped_style(div().relative().child(surface), progress, y)
+}
+
+fn popped_style(wrapper: Div, progress: f32, y: f32) -> Div {
+    wrapper.opacity(progress).top(px(y * (1. - progress)))
+}
+
+/// A start far enough back that any pop has finished.
+fn settled(now: Instant) -> Instant {
+    now.checked_sub(POP_ENTER).unwrap_or(now)
+}
+
+/// Something that stays drawn while it leaves, as the mock's `out:pop` and `out:leave`: it eases
+/// in over [`POP_ENTER`] and out over [`POP_EXIT`], and turning back halfway starts from where it
+/// is. Reduced motion opens and closes it at once.
+pub struct Presence {
+    open: bool,
+    from: f32,
+    started: Instant,
+}
+
+impl Presence {
+    pub fn new(open: bool) -> Self {
+        Self {
+            open,
+            from: if open { 1. } else { 0. },
+            started: settled(Instant::now()),
+        }
+    }
+
+    fn duration(&self) -> Duration {
+        if self.open {
+            POP_ENTER
+        } else {
+            POP_EXIT
+        }
+    }
+
+    fn at(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.started).as_secs_f32()
+            / self.duration().as_secs_f32();
+        let eased = cubic_out(t);
+        if self.open {
+            self.from + (1. - self.from) * eased
+        } else {
+            self.from * (1. - eased)
+        }
+    }
+
+    fn update(&mut self, open: bool, enabled: bool, now: Instant) -> Option<f32> {
+        if !enabled {
+            self.open = open;
+            self.from = if open { 1. } else { 0. };
+            self.started = settled(now);
+        } else if open != self.open {
+            self.from = self.at(now);
+            self.open = open;
+            self.started = now;
+        }
+        let value = self.at(now);
+        (self.open || value > 0.).then_some(value)
+    }
+
+    /// How far in the surface is this frame (1 = in place), or `None` once it has left.
+    pub fn draw(&mut self, open: bool, enabled: bool, window: &mut Window) -> Option<f32> {
+        let now = Instant::now();
+        let value = self.update(open, enabled, now);
+        if value.is_some_and(|value| if self.open { value < 1. } else { value > 0. }) {
+            window.request_animation_frame();
+        }
+        value
+    }
+
+    /// Whether it is on its way out: still drawn, but taking no clicks.
+    pub fn leaving(&self) -> bool {
+        !self.open
+    }
 }
 
 /// An interruptible CSS-style numeric transition, also used for measured heights.
@@ -97,7 +279,14 @@ impl Transition {
         }
     }
 
+    fn active(&self, now: Instant) -> bool {
+        self.from != self.target && now.saturating_duration_since(self.started) < self.duration
+    }
+
     fn at(&self, now: Instant) -> f32 {
+        if !self.active(now) {
+            return self.target;
+        }
         let progress =
             now.saturating_duration_since(self.started).as_secs_f32() / self.duration.as_secs_f32();
         self.from + (self.target - self.from) * (self.easing)(progress)
@@ -121,11 +310,36 @@ impl Transition {
     }
 
     pub fn draw(&mut self, target: f32, enabled: bool, window: &mut Window) -> f32 {
-        let value = self.update(target, enabled, Instant::now());
-        if value != self.target {
+        let now = Instant::now();
+        let value = self.update(target, enabled, now);
+        self.request_frame(now, window);
+        value
+    }
+
+    /// [`Self::draw`] for a CSS transition whose time depends on where it goes, such as a press
+    /// that sinks slowly and springs back fast: a new target starts from where the value is now
+    /// and takes `duration`.
+    pub fn draw_timed(
+        &mut self,
+        target: f32,
+        duration: Duration,
+        enabled: bool,
+        window: &mut Window,
+    ) -> f32 {
+        let now = Instant::now();
+        if enabled && target != self.target {
+            self.from = self.at(now);
+            self.target = target;
+            self.started = now;
+            self.duration = duration;
+        }
+        self.draw(target, enabled, window)
+    }
+
+    fn request_frame(&self, now: Instant, window: &mut Window) {
+        if self.active(now) {
             window.request_animation_frame();
         }
-        value
     }
 }
 
@@ -183,6 +397,7 @@ pub struct Feedback {
     easing: fn(f32) -> f32,
     children: Vec<FeedbackChild>,
     hover_listener: Option<Box<dyn Fn(&bool, &mut Window, &mut App)>>,
+    focus_handle: Option<gpui::FocusHandle>,
     focus_hover: bool,
     focus_border: Option<Hsla>,
     focus_outline: Option<Hsla>,
@@ -200,6 +415,11 @@ enum FeedbackChild {
 }
 
 impl Feedback {
+    pub fn with_focus_handle(mut self, handle: &gpui::FocusHandle) -> Self {
+        self.focus_handle = Some(handle.clone());
+        self
+    }
+
     /// Keyboard focus uses the same animated surface as pointer hover, without a ring.
     pub fn focus_hover(mut self) -> Self {
         self.focus_hover = true;
@@ -318,6 +538,7 @@ pub fn feedback(
         easing: ease,
         children: Vec::new(),
         hover_listener: None,
+        focus_handle: None,
         focus_hover: false,
         focus_border: None,
         focus_outline: None,
@@ -376,14 +597,18 @@ impl RenderOnce for Feedback {
             },
             children: Vec::new(),
         });
-        let has_focus =
-            self.focus_hover || self.focus_border.is_some() || self.focus_outline.is_some();
+        let has_focus = self.focus_handle.is_some()
+            || self.focus_hover
+            || self.focus_border.is_some()
+            || self.focus_outline.is_some();
         let focused = if has_focus {
-            let focus = state.update(cx, |state, cx| {
-                state
-                    .focus
-                    .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
-                    .clone()
+            let focus = self.focus_handle.take().unwrap_or_else(|| {
+                state.update(cx, |state, cx| {
+                    state
+                        .focus
+                        .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                        .clone()
+                })
             });
             self.element = self.element.track_focus(&focus);
             state.update(cx, |state, _| {
@@ -563,61 +788,600 @@ pub(crate) fn bezier(progress: f32, x1: f32, x2: f32, y1: f32, y2: f32) -> f32 {
     3. * (1. - t).powi(2) * t * y1 + 3. * (1. - t) * t * t * y2 + t * t * t
 }
 
-pub struct Slide {
-    from: f32,
-    target: f32,
-    started: Instant,
-    duration: Duration,
-}
+pub struct Slide(Transition);
 
 impl Slide {
+    /// Shows it fully open or shut at once, so the next draw slides from there: a tab switch
+    /// starts the side panel where the tab before showed it.
+    pub fn jump(&mut self, open: bool) {
+        let value = if open { 1. } else { 0. };
+        self.0.from = value;
+        self.0.target = value;
+    }
+
     pub fn new(open: bool) -> Self {
         Self::with_duration(open, FAST)
     }
 
     /// A slide that takes `duration`, such as the sidebar's collapse.
     pub fn with_duration(open: bool, duration: Duration) -> Self {
-        let value = if open { 1. } else { 0. };
-        Self {
-            from: value,
-            target: value,
-            started: Instant::now(),
-            duration,
-        }
-    }
-
-    fn at(&self, now: Instant) -> f32 {
-        let progress =
-            now.saturating_duration_since(self.started).as_secs_f32() / self.duration.as_secs_f32();
-        self.from + (self.target - self.from) * ease_out(progress)
-    }
-
-    fn update(&mut self, open: bool, enabled: bool, now: Instant) -> f32 {
-        let target = if open { 1. } else { 0. };
-        if !enabled {
-            self.from = target;
-            self.target = target;
-        } else if self.target != target {
-            self.from = self.at(now);
-            self.target = target;
-            self.started = now;
-        }
-        self.at(now)
+        Self(Transition::new(if open { 1. } else { 0. }, duration))
     }
 
     pub fn draw(&mut self, open: bool, enabled: bool, window: &mut Window) -> f32 {
         let now = Instant::now();
         let value = self.update(open, enabled, now);
-        if value != self.target {
+        self.0.request_frame(now, window);
+        value
+    }
+
+    fn update(&mut self, open: bool, enabled: bool, now: Instant) -> f32 {
+        self.0.update(if open { 1. } else { 0. }, enabled, now)
+    }
+}
+
+/// The mock's switch-motion.ts: a tab switch glides the composer and the side panel from where
+/// the tab before showed them, over 340ms eased (.22, 1, .36, 1).
+pub const SWITCH: Duration = Duration::from_millis(340);
+/// After a tab switch the chat around the composer fades in over 200ms, CSS ease-out.
+pub const SWITCH_FADE: Duration = Duration::from_millis(200);
+/// The first message glides the centred composer down to the bottom over 560ms.
+pub const SEND_GLIDE: Duration = Duration::from_millis(560);
+/// A project folding its chats open or shut, and Show all or Show less: 200ms.
+pub const FOLD: Duration = Duration::from_millis(200);
+
+/// The first message's glide, cubic-bezier(.32, .72, 0, 1).
+pub fn send_glide_ease(progress: f32) -> f32 {
+    bezier(progress, 0.32, 0., 0.72, 1.)
+}
+
+type Easing = fn(f32) -> f32;
+
+/// What the tab on screen shows of its composer and side panel, for the next tab to start from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// The composer's top in the window; None for a tab without one.
+    pub composer_top: Option<f32>,
+    /// How wide the side panel shows; 0 when shut, and a page tab has none.
+    pub pane_width: Option<f32>,
+}
+
+thread_local! {
+    static SHOWN: Cell<Shown> = const {
+        Cell::new(Shown {
+            composer_top: None,
+            pane_width: None,
+        })
+    };
+    static SWITCHED: Cell<Option<Shown>> = const { Cell::new(None) };
+}
+
+/// A chat tab's side panel as it draws, this wide.
+pub fn show_pane(width: f32) {
+    SHOWN.with(|shown| {
+        shown.set(Shown {
+            pane_width: Some(width),
+            ..shown.get()
+        })
+    });
+}
+
+fn show_composer(top: f32) {
+    SHOWN.with(|shown| {
+        shown.set(Shown {
+            composer_top: Some(top),
+            ..shown.get()
+        })
+    });
+}
+
+/// A page tab (Dashboard, Scheduled, an editor) on screen: no composer and no side panel.
+pub fn show_page() {
+    SHOWN.with(|shown| {
+        shown.set(Shown {
+            composer_top: None,
+            pane_width: Some(0.),
+        })
+    });
+}
+
+/// A tab switch: the tab coming in starts from what the one going out shows now.
+pub fn note_switch() {
+    let shown = SHOWN.with(Cell::get);
+    SWITCHED.with(|switched| switched.set(Some(shown)));
+}
+
+/// The switch the chat coming in plays, once. At start-up no tab has shown anything yet, so a
+/// restored tab appears in place.
+pub fn take_switch() -> Option<Shown> {
+    SWITCHED
+        .with(Cell::take)
+        .filter(|shown| *shown != Shown::default())
+}
+
+/// Where a box was drawn last and the move it is playing back: the web's FLIP, which lays the
+/// box out in its new place and draws it from the old one.
+#[derive(Default)]
+pub struct GlideState {
+    top: Option<f32>,
+    armed: Option<(f32, Duration, Easing)>,
+    running: Option<(f32, Instant, Duration, Easing)>,
+}
+
+impl GlideState {
+    /// The top the box was drawn at last.
+    pub fn top(&self) -> Option<f32> {
+        self.top
+    }
+
+    /// The next draw plays the move from from_top to wherever the box lands then.
+    pub fn arm(&mut self, from_top: f32, duration: Duration, easing: Easing) {
+        self.armed = Some((from_top, duration, easing));
+    }
+
+    /// How far from its laid-out top the box draws now.
+    fn offset(&mut self, top: f32, now: Instant) -> f32 {
+        self.top = Some(top);
+        if let Some((from, duration, easing)) = self.armed.take() {
+            let offset = from - top;
+            self.running = (offset.abs() >= 1.).then_some((offset, now, duration, easing));
+        }
+        let Some((offset, started, duration, easing)) = self.running else {
+            return 0.;
+        };
+        let progress =
+            now.saturating_duration_since(started).as_secs_f32() / duration.as_secs_f32();
+        if progress >= 1. {
+            self.running = None;
+            return 0.;
+        }
+        offset * (1. - easing(progress))
+    }
+}
+
+/// Draws its child where it lays out, played back from where it was when its state was armed.
+/// The composer's also notes where it sits, for the next tab.
+pub struct Glide {
+    state: Rc<RefCell<GlideState>>,
+    composer: bool,
+    child: AnyElement,
+}
+
+pub fn glide(state: &Rc<RefCell<GlideState>>, composer: bool, child: impl IntoElement) -> Glide {
+    Glide {
+        state: state.clone(),
+        composer,
+        child: child.into_any_element(),
+    }
+}
+
+impl IntoElement for Glide {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Glide {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let top = f32::from(bounds.origin.y);
+        let (offset, moving) = {
+            let mut state = self.state.borrow_mut();
+            let offset = state.offset(top, Instant::now());
+            (offset, state.running.is_some())
+        };
+        if moving {
             window.request_animation_frame();
         }
-        value
+        if self.composer {
+            show_composer(top);
+        }
+        window.with_element_offset(gpui::point(gpui::px(0.), gpui::px(offset)), |window| {
+            self.child.prepaint(window, cx);
+        });
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// Notes its child's laid-out height, so a fold knows how tall the open content is.
+struct Measured {
+    height: Rc<Cell<f32>>,
+    child: AnyElement,
+}
+
+impl IntoElement for Measured {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Measured {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.height.set(f32::from(bounds.size.height));
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// How the words of folding content show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FoldWords {
+    /// Svelte's slide: they show almost at once.
+    Slide,
+    /// fold-rows.ts: in late on the way open, out early on the way shut, so a half-squashed
+    /// row is never read.
+    Rows,
+}
+
+fn fold_opacity(words: FoldWords, open: bool, progress: f32) -> f32 {
+    match words {
+        FoldWords::Slide => ((if open { progress } else { 1. - progress }) * 20.).min(1.),
+        FoldWords::Rows if open => ((progress - 0.35) / 0.65).clamp(0., 1.),
+        FoldWords::Rows => (1. - progress / 0.45).clamp(0., 1.),
+    }
+}
+
+fn fold_frame(height: &Rc<Cell<f32>>, content: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .flex_none()
+        .child(Measured {
+            height: height.clone(),
+            // A flex column too: a plain block sizes to its widest row, so rows inside would
+            // not span the list and their times would leave the right edge.
+            child: div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(content)
+                .into_any_element(),
+        })
+}
+
+/// Content at rest in its fold, open. It notes its height, so it can fold shut from it later.
+pub fn folded(height: &Rc<Cell<f32>>, content: impl IntoElement) -> AnyElement {
+    fold_frame(height, content).into_any_element()
+}
+
+/// Content folding open or shut over [FOLD]: clipped to its open height, as last drawn, times
+/// how far open it is, and its share of the list's gap folds with it, so the rows below slide
+/// with it and land where they end up.
+pub fn fold(
+    id: impl Into<ElementId>,
+    open: bool,
+    height: &Rc<Cell<f32>>,
+    easing: Easing,
+    words: FoldWords,
+    gap: f32,
+    content: impl IntoElement,
+) -> AnyElement {
+    let measured = height.clone();
+    fold_frame(height, content)
+        .overflow_hidden()
+        .with_animation(
+            id,
+            Animation::new(FOLD).with_easing(easing),
+            move |frame, progress| {
+                let shown = if open { progress } else { 1. - progress };
+                frame
+                    .h(gpui::px(measured.get() * shown))
+                    .mt(px(-gap * (1. - shown)))
+                    .opacity(fold_opacity(words, open, progress))
+            },
+        )
+        .into_any_element()
+}
+
+/// Paints its child after the rest of the window, so it shows above the rows drawn after it
+/// (the web's z-index: 1), still clipped to the scroll pane it sits in: a deferred draw that
+/// keeps the clip it was placed under. It lays out in place.
+pub fn over(child: impl IntoElement) -> Over {
+    let clip = Rc::new(RefCell::new(None));
+    Over {
+        clip: clip.clone(),
+        child: Some(
+            Clipped {
+                clip,
+                child: child.into_any_element(),
+            }
+            .into_any_element(),
+        ),
+    }
+}
+
+type Clip = Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>;
+
+pub struct Over {
+    clip: Clip,
+    child: Option<AnyElement>,
+}
+
+impl IntoElement for Over {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Over {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let child = self.child.as_mut().expect("an over element lays out once");
+        (child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        *self.clip.borrow_mut() = Some(window.content_mask().bounds);
+        if let Some(child) = self.child.take() {
+            let offset = window.element_offset();
+            window.defer_draw(child, offset, 1);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+}
+
+/// The deferred child of [over], drawn inside the clip it was placed under.
+struct Clipped {
+    clip: Clip,
+    child: AnyElement,
+}
+
+impl IntoElement for Clipped {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Clipped {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mask = self
+            .clip
+            .borrow()
+            .clone()
+            .map(|bounds| gpui::ContentMask { bounds });
+        window.with_content_mask(mask, |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mask = self
+            .clip
+            .borrow()
+            .clone()
+            .map(|bounds| gpui::ContentMask { bounds });
+        window.with_content_mask(mask, |window| self.child.paint(window, cx));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glide_plays_the_move_back_and_ends_in_place() {
+        let mut state = GlideState::default();
+        let start = Instant::now();
+        assert_eq!(state.offset(500., start), 0.);
+        state.arm(500., SEND_GLIDE, send_glide_ease);
+        assert_eq!(state.offset(800., start), -300.);
+        let middle = state.offset(800., start + SEND_GLIDE / 2);
+        assert!(middle > -300. && middle < 0.);
+        assert_eq!(state.offset(800., start + SEND_GLIDE), 0.);
+        assert_eq!(state.top(), Some(800.));
+        // Less than a pixel to go is no move.
+        state.arm(800.5, SWITCH, ease_out);
+        assert_eq!(state.offset(800., start), 0.);
+    }
+
+    #[test]
+    fn a_switch_starts_from_what_the_tab_before_showed_and_start_up_has_none() {
+        assert_eq!(take_switch(), None);
+        note_switch();
+        assert_eq!(take_switch(), None, "nothing was shown yet");
+        show_pane(361.);
+        show_composer(420.);
+        note_switch();
+        show_page();
+        assert_eq!(
+            take_switch(),
+            Some(Shown {
+                composer_top: Some(420.),
+                pane_width: Some(361.)
+            })
+        );
+        assert_eq!(take_switch(), None, "a switch plays once");
+    }
+
+    #[test]
+    fn folding_rows_show_their_words_late_open_and_drop_them_early_shut() {
+        assert_eq!(fold_opacity(FoldWords::Rows, true, 0.3), 0.);
+        assert_eq!(fold_opacity(FoldWords::Rows, true, 1.), 1.);
+        assert_eq!(fold_opacity(FoldWords::Rows, false, 0.5), 0.);
+        assert!(fold_opacity(FoldWords::Slide, true, 0.1) == 1.);
+    }
+
+    #[test]
+    fn presence_enters_in_160ms_leaves_in_120ms_and_turns_back_in_place() {
+        let mut presence = Presence::new(false);
+        let start = Instant::now();
+        assert_eq!(presence.update(false, true, start), None);
+        assert_eq!(presence.update(true, true, start), Some(0.));
+        let middle = presence.update(true, true, start + POP_ENTER / 2).unwrap();
+        assert!(middle > 0.5 && middle < 1.);
+        assert_eq!(
+            presence.update(false, true, start + POP_ENTER / 2),
+            Some(middle)
+        );
+        assert!(presence.leaving());
+        let later = start + POP_ENTER / 2 + POP_EXIT;
+        assert_eq!(presence.update(false, true, later), None);
+        assert_eq!(presence.update(true, false, later), Some(1.));
+        assert_eq!(presence.update(false, false, later), None);
+        assert_eq!(cubic_out(0.5), 0.875);
+    }
 
     #[test]
     fn hover_feedback_uses_120ms_css_ease() {
@@ -717,13 +1481,13 @@ mod tests {
     #[test]
     fn slide_reverses_without_jumping_and_reduced_motion_finishes_immediately() {
         let mut slide = Slide::new(false);
-        let start = slide.started;
+        let start = slide.0.started;
         assert_eq!(slide.update(true, true, start), 0.);
         let middle = start + FAST / 2;
-        let before = slide.at(middle);
+        let before = slide.update(true, true, middle);
         assert!(before > 0.9 && before < 1.);
         assert_eq!(slide.update(false, true, middle), before);
-        assert_eq!(slide.at(middle + FAST), 0.);
+        assert_eq!(slide.update(false, true, middle + FAST), 0.);
         assert_eq!(slide.update(true, false, middle + FAST), 1.);
         assert_eq!(slide.update(false, false, middle + FAST), 0.);
     }
@@ -733,15 +1497,18 @@ mod tests {
         assert_eq!(SIDEBAR, Duration::from_millis(340));
         for open in [true, false] {
             let mut slide = Slide::with_duration(!open, SIDEBAR);
-            let start = slide.started;
-            let from = slide.update(open, true, start);
+            let start = slide.0.started;
             let target = if open { 1. } else { 0. };
+            let from = slide.update(open, true, start);
             assert_eq!(
-                slide.at(start + SIDEBAR / 2),
+                slide.update(open, true, start + SIDEBAR / 2),
                 from + (target - from) * ease_out(0.5)
             );
-            assert_ne!(slide.at(start + Duration::from_millis(330)), target);
-            assert_eq!(slide.at(start + SIDEBAR), target);
+            assert_ne!(
+                slide.update(open, true, start + Duration::from_millis(330)),
+                target
+            );
+            assert_eq!(slide.update(open, true, start + SIDEBAR), target);
             assert_eq!(slide.update(!open, false, start + SIDEBAR), from);
         }
     }
@@ -761,10 +1528,10 @@ mod tests {
     #[test]
     fn sidebar_collapse_takes_the_shell_duration() {
         let mut slide = Slide::with_duration(true, SIDEBAR);
-        let start = slide.started;
+        let start = slide.0.started;
         assert_eq!(slide.update(false, true, start), 1.);
-        let partway = slide.at(start + FAST);
+        let partway = slide.update(false, true, start + FAST);
         assert!(partway > 0. && partway < 0.5);
-        assert_eq!(slide.at(start + SIDEBAR), 0.);
+        assert_eq!(slide.update(false, true, start + SIDEBAR), 0.);
     }
 }

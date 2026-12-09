@@ -394,10 +394,7 @@ fn unchanged_verified_metadata_preserves_callback_generation_and_mounted_setting
     assert!(mounted.app.peek().ui == before.ui);
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn first_saved_model_preserves_paired_root_recovered_editor_and_one_notification_reader() {
     use crate::features::session::{fixtures, verify_paired_owner};

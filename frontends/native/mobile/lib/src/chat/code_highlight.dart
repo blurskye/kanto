@@ -2,6 +2,24 @@ import 'package:flutter/material.dart';
 
 import '../color_tokens.dart';
 
+final _numberStart = RegExp(r'^\d');
+final _typeStart = RegExp(r'^[A-Z]');
+final _callAfter = RegExp(r'\s*\(');
+final _propertyAfter = RegExp(r'\s*:');
+final _pythonTokens = RegExp(
+  r'''#[^\n]*|\"\"\"[\s\S]*?(?:\"\"\"|$)|'''
+      "'''[\\s\\S]*?(?:'''|\$)|"
+      r'''\"(?:\\[\s\S]|[^\"\\\n])*\"?|'(?:\\[\s\S]|[^'\\\n])*'?|\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*''',
+);
+// Match closed character literals before lifetimes and labels.
+final _rustTokens = RegExp(
+  r'''//[^\n]*|/\*[\s\S]*?(?:\*/|$)|"(?:\\[\s\S]|[^"\\\n])*"?|'(?:\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|[^\n])|[^'\\\n])'|'[A-Za-z_][\w]*|\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*''',
+  unicode: true,
+);
+final _commonTokens = RegExp(
+  r'''//[^\n]*|/\*[\s\S]*?(?:\*/|$)|\"(?:\\[\s\S]|[^\"\\\n])*\"?|'(?:\\[\s\S]|[^'\\\n])*'?|`(?:\\[\s\S]|[^`\\])*`?|\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*''',
+);
+
 /// Tokenize complete before/after sources so multiline strings and comments
 /// keep their color across unchanged and folded rows. Unknown files stay plain.
 List<List<TextSpan>> highlightCode(
@@ -96,13 +114,11 @@ List<List<TextSpan>> highlightCode(
     'with',
     'yield',
   };
-  final tokens = RegExp(
-    python
-        ? r'''#[^\n]*|\"\"\"[\s\S]*?(?:\"\"\"|$)|'''
-              "'''[\\s\\S]*?(?:'''|\$)|"
-              r'''\"(?:\\[\s\S]|[^\"\\\n])*\"?|'(?:\\[\s\S]|[^'\\\n])*'?|\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*'''
-        : r'''//[^\n]*|/\*[\s\S]*?(?:\*/|$)|\"(?:\\[\s\S]|[^\"\\\n])*\"?|'(?:\\[\s\S]|[^'\\\n])*'?|`(?:\\[\s\S]|[^`\\])*`?|\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)\b|[A-Za-z_$][\w$]*''',
-  );
+  final tokens = switch (extension) {
+    'py' => _pythonTokens,
+    'rs' => _rustTokens,
+    _ => _commonTokens,
+  };
   final rows = <List<TextSpan>>[[]];
   void append(String text, TextStyle? style) {
     final parts = text.split('\n');
@@ -122,15 +138,15 @@ List<List<TextSpan>> highlightCode(
         ? text.startsWith('#')
         : text.startsWith('//') || text.startsWith('/*');
     final string =
-        text.startsWith('"') || text.startsWith("'") || text.startsWith('`');
-    final number = RegExp(r'^\d').hasMatch(text);
-    final function =
-        !json && RegExp(r'^\s*\(').hasMatch(source.substring(token.end));
-    final type = !json && RegExp(r'^[A-Z]').hasMatch(text);
+        text.startsWith('"') ||
+        text.startsWith('`') ||
+        (text.startsWith("'") &&
+            (extension != 'rs' || text.endsWith("'")));
+    final number = _numberStart.hasMatch(text);
+    final function = !json && _callAfter.matchAsPrefix(source, token.end) != null;
+    final type = !json && _typeStart.hasMatch(text);
     final property =
-        json &&
-        string &&
-        RegExp(r'^\s*:').hasMatch(source.substring(token.end));
+        json && string && _propertyAfter.matchAsPrefix(source, token.end) != null;
     append(
       text,
       TextStyle(

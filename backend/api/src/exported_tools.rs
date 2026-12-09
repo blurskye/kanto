@@ -12,24 +12,26 @@ pub async fn list_exported_tool_bindings() -> Result<Vec<ExportedToolBindingView
     {
         return list_bindings_inner(principal.user_id())
             .await
+            .map(|views| views.into_iter().map(|(view, _)| view).collect())
             .map_err(server_error);
     }
     #[cfg(not(feature = "server"))]
     unreachable!("the generated client invokes the backend")
 }
 
-#[post("/api/provider/exported-tools/update", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/provider/exported-tools/update", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn update_exported_tool_binding(
     request: UpdateExportedToolBindingRequest,
 ) -> Result<ExportedToolBindingView, ServerFnError> {
     #[cfg(feature = "server")]
     {
+        let principal = caller.principal();
         let views = list_bindings_inner(principal.user_id())
             .await
             .map_err(server_error)?;
-        let view = views
+        let (view, eligible) = views
             .into_iter()
-            .find(|row| row.name == request.tool_name)
+            .find(|(row, _)| row.name == request.tool_name)
             .ok_or_else(|| ServerFnError::new("Provider tool is not registered."))?;
         validate_selection(&view, &request).map_err(server_error)?;
         let store = crate::resources::store().await.map_err(server_error)?;
@@ -73,9 +75,17 @@ pub async fn update_exported_tool_binding(
                 ));
             }
         }
+        let discovery_revision =
+            if !request.enabled && view.account_id.as_deref() == Some(account.id.as_str()) {
+                None
+            } else {
+                eligible
+                    .iter()
+                    .find(|(id, _)| id == &account.id)
+                    .and_then(|(_, revision)| *revision)
+            };
         kanto_runtime::providers::accounts::scoped::set_tool_binding(
-            &store.database,
-            principal.user_id(),
+            &caller,
             &ProviderToolBinding {
                 tool_name: request.tool_name,
                 provider_id: view.provider_id.clone(),
@@ -83,10 +93,21 @@ pub async fn update_exported_tool_binding(
                 enabled: request.enabled,
                 authorization_policy: "account_enabled".into(),
             },
+            discovery_revision,
             unix_now(),
         )
         .await
-        .map_err(server_error)?;
+        .map_err(|error| {
+            if error.is::<kanto_runtime::identity::caller::CallerRevoked>() {
+                ServerFnError::ServerError {
+                    code: 403,
+                    message: error.to_string(),
+                    details: None,
+                }
+            } else {
+                server_error(error)
+            }
+        })?;
         // Return the view used for validation; a second discovery must not turn
         // an already committed save into a failed response.
         return Ok(ExportedToolBindingView {
@@ -135,7 +156,9 @@ fn validate_selection(
 }
 
 #[cfg(feature = "server")]
-async fn list_bindings_inner(principal: &str) -> anyhow::Result<Vec<ExportedToolBindingView>> {
+async fn list_bindings_inner(
+    principal: &str,
+) -> anyhow::Result<Vec<(ExportedToolBindingView, Vec<(String, Option<i64>)>)>> {
     let store = crate::resources::store().await?;
     let credentials = crate::resources::credentials()?;
     let catalog = kanto_runtime::tools::exported::catalog_accounts(
@@ -159,13 +182,13 @@ async fn list_bindings_inner(principal: &str) -> anyhow::Result<Vec<ExportedTool
         )
         .await?
         .into_iter()
-        .filter(|a| eligible.contains(&a.id))
+        .filter(|a| eligible.iter().any(|(id, _)| id == &a.id))
         .map(|a| ExportedToolAccountView {
             id: a.id,
             label: a.label,
         })
         .collect();
-        views.push(ExportedToolBindingView {
+        let view = ExportedToolBindingView {
             name: tool.definition.name,
             label: tool.label,
             description: tool.definition.description,
@@ -178,12 +201,13 @@ async fn list_bindings_inner(principal: &str) -> anyhow::Result<Vec<ExportedTool
                 .map(|b| b.authorization_policy.clone())
                 .unwrap_or_else(|| "account_enabled".into()),
             accounts,
-        });
+        };
+        views.push((view, eligible));
     }
     // Dynamic discovery can be temporarily unavailable. A saved setting still
     // needs a control for disabling it; it does not grant execution eligibility.
     for binding in bindings {
-        if views.iter().any(|v| v.name == binding.tool_name) {
+        if views.iter().any(|(v, _)| v.name == binding.tool_name) {
             continue;
         }
         let Some(adapter) = kanto_runtime::providers::adapters::all_provider_adapters()
@@ -192,12 +216,19 @@ async fn list_bindings_inner(principal: &str) -> anyhow::Result<Vec<ExportedTool
         else {
             continue;
         };
-        views.push(ExportedToolBindingView {
-            label: binding.tool_name.clone(), name: binding.tool_name,
+        let view = ExportedToolBindingView {
+            label: binding.tool_name.clone(),
+            name: binding.tool_name,
             description: "Tool discovery is unavailable. Refresh to check compatible accounts, or disable the saved binding.".into(),
-            provider_id: binding.provider_id, provider_label: adapter.spec().label.into(), experimental: true,
-            enabled: binding.enabled, account_id: Some(binding.account_id), authorization_policy: binding.authorization_policy, accounts: Vec::new(),
-        });
+            provider_id: binding.provider_id,
+            provider_label: adapter.spec().label.into(),
+            experimental: true,
+            enabled: binding.enabled,
+            account_id: Some(binding.account_id),
+            authorization_policy: binding.authorization_policy,
+            accounts: Vec::new(),
+        };
+        views.push((view, Vec::new()));
     }
     Ok(views)
 }

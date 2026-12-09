@@ -56,7 +56,7 @@ async fn publish(
                 size: selected.file.size,
             },
             selected.read,
-            move |_, _| progress.current(),
+            move |_| progress.current(),
         )
         .await?;
     Ok(attachment.file.id)
@@ -66,53 +66,38 @@ fn finish(
     choice: &Choice,
     result: Result<Vec<String>, ClientError>,
     mut busy: Signal<bool>,
-    mut error: Signal<Option<String>>,
+    app: Signal<AppState>,
 ) {
     busy.set(false);
     match result {
-        Ok(ids) if choice.current() => {
-            if send_files(&choice.owner, choice.lease, choice.chooser.id.clone(), ids) { error.set(None); }
-            else { error.set(Some("Files are saved to the project. Choose them from Saved files to send them to the page.".into())); }
+        Ok(ids) => {
+            let owner = &choice.owner;
+            if let (Some(scope), Some(identity)) = (&owner.scope, owner.source.identity()) {
+                if owner.current() {
+                    let mut state = owner.handles.state;
+                    state.write().uploaded_files = Some(SavedUpload {
+                        scope: scope.clone(),
+                        owner: identity.clone(),
+                        profile: owner.profile.clone(),
+                        chooser: choice.chooser.id.clone(),
+                        attachment_ids: ids.clone(),
+                    });
+                    if choice.current() {
+                        send_files(owner, choice.lease, choice.chooser.id.clone(), ids);
+                    }
+                }
+            }
         }
-        Ok(_) => error.set(Some("The page or control changed. Uploaded files remain in the original project's Saved files.".into())),
-        Err(error_value) => error.set(Some(format!("{error_value} Check Saved files before uploading again."))),
+        Err(error) => crate::features::notice::show(
+            app,
+            format!("{error} Check Saved files before uploading again."),
+        ),
     }
 }
 
 #[component]
 pub(super) fn UploadFiles(app: Signal<AppState>, handles: Handles, disabled: bool) -> Element {
     let mut busy = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
-    #[cfg(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    ))]
-    {
-        return rsx! {
-            button { r#type: "button", disabled: disabled || busy(),
-                onclick: move |_| {
-                    let Some(choice) = Choice::capture(app, handles) else { return; };
-                    busy.set(true);
-                    spawn(async move {
-                        let result = async {
-                            let Some(selected) = attachments::selected_android_file("*/*").await? else { return Ok(vec![]); };
-                            if !choice.current() { return Err(ClientError::StaleContext); }
-                            Ok(vec![publish(&choice, selected).await?])
-                        }.await;
-                        if matches!(&result, Ok(ids) if ids.is_empty()) { busy.set(false); return; }
-                        finish(&choice, result, busy, error);
-                    });
-                }, "Upload file to page"
-            }
-            if let Some(error) = error() { p { role: "alert", "{error}" } }
-        };
-    }
-    #[cfg(not(all(
-        target_os = "android",
-        feature = "remote-client",
-        not(feature = "server")
-    )))]
     {
         let mut name = use_signal(|| None::<String>);
         let mut opened = use_signal(|| None::<Choice>);
@@ -153,7 +138,7 @@ pub(super) fn UploadFiles(app: Signal<AppState>, handles: Handles, disabled: boo
                             let Some(choice) = choice else { return; };
                             if files.is_empty() || !choice.current() { return; }
                             if files.len() > MAX_CHOSEN_FILES || (!choice.chooser.multiple && files.len() != 1) {
-                                error.set(Some(format!("Choose at most {} files.", if choice.chooser.multiple { MAX_CHOSEN_FILES } else { 1 })));
+                                crate::features::notice::show(app, format!("Choose at most {} files.", if choice.chooser.multiple { MAX_CHOSEN_FILES } else { 1 }));
                                 return;
                             }
                             // Capture descriptors synchronously after validating the original
@@ -170,13 +155,12 @@ pub(super) fn UploadFiles(app: Signal<AppState>, handles: Handles, disabled: boo
                                     }
                                     Ok(ids)
                                 }.await;
-                                finish(&choice, result, busy, error);
+                                finish(&choice, result, busy, app);
                             });
                         }
                     }
                 }
             }
-            if let Some(error) = error() { p { role: "alert", "{error}" } }
         }
     }
 }

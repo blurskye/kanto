@@ -53,67 +53,7 @@ pub(crate) fn file(
             Ok(Some(browser_file(file, metadata)))
         });
     }
-    #[cfg(all(not(target_arch = "wasm32"), feature = "webview"))]
-    {
-        // Capture the descriptor now, not a path to reopen after the queue moves.
-        let selected = kanto_platform::native_files::SelectedFile::capture(&file.path())
-            .map_err(|_| ClientError::InvalidRequest);
-        return Box::pin(async move {
-            let selected = std::sync::Arc::new(selected?);
-            let mut metadata = metadata;
-            metadata.size = selected.size;
-            metadata.name = selected.name.clone();
-            #[cfg(all(target_os = "linux", feature = "webview"))]
-            let image = {
-                static DECODERS: async_lock::Semaphore = async_lock::Semaphore::new(4);
-                let decoder = DECODERS.acquire().await;
-                let file = selected.clone();
-                blocking::unblock(move || {
-                    let _decoder = decoder;
-                    let stream = gio::ReadInputStream::new_seekable(file.duplicate().ok()?);
-                    let image = gdk_pixbuf::Pixbuf::from_stream_at_scale(
-                        &stream,
-                        256,
-                        256,
-                        true,
-                        None::<&gio::Cancellable>,
-                    )
-                    .ok()?;
-                    let image = image.apply_embedded_orientation().unwrap_or(image);
-                    image.save_to_bufferv("png", &[]).ok()
-                })
-                .await
-                .map(|bytes| Image::data("image/png", &bytes))
-            };
-            #[cfg(not(all(target_os = "linux", feature = "webview")))]
-            let image = None;
-            let video = metadata
-                .is_video()
-                .then(|| {
-                    selected
-                        .duplicate()
-                        .ok()
-                        .map(|file| super::video::Local(std::sync::Arc::new(file)))
-                })
-                .flatten();
-            Ok(Some(Selection {
-                file: metadata,
-                image,
-                video,
-                read: Box::new(move |offset| {
-                    let file = selected.clone();
-                    Box::pin(async move {
-                        blocking::unblock(move || {
-                            file.read_chunk(offset)
-                                .map_err(|_| ClientError::InvalidRequest)
-                        })
-                        .await
-                    })
-                }),
-            }))
-        });
-    }
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "webview")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = metadata;
         Box::pin(async { Err(ClientError::Incompatible) })
@@ -157,58 +97,4 @@ pub(super) fn browser_file(file: web_sys::File, metadata: StoredAttachment) -> S
             })
         }),
     }
-}
-
-#[cfg(all(
-    target_os = "android",
-    feature = "remote-client",
-    not(feature = "server")
-))]
-pub(crate) async fn android(mime: &'static str) -> Result<Option<Selection>, ClientError> {
-    let Some(picked) = crate::platform::files::pick(mime).await? else {
-        return Ok(None);
-    };
-    let file = StoredAttachment {
-        id: String::new(),
-        name: picked.name,
-        content_type: picked.content_type,
-        size: picked.size,
-    };
-    let image = picked.preview.map(|url| Rc::new(Image(url)));
-    let video = file
-        .is_video()
-        .then(|| {
-            picked
-                .file
-                .try_clone()
-                .ok()
-                .map(|file| super::video::Local(std::sync::Arc::new(file)))
-        })
-        .flatten();
-    let reader = std::sync::Arc::new(std::sync::Mutex::new((picked.file, 0u64)));
-    Ok(Some(Selection {
-        file,
-        image,
-        video,
-        read: Box::new(move |offset| {
-            let reader = reader.clone();
-            Box::pin(async move {
-                blocking::unblock(move || {
-                    use std::io::Read;
-                    let mut reader = reader.lock().map_err(|_| ClientError::InvalidRequest)?;
-                    if reader.1 != offset {
-                        return Err(ClientError::InvalidRequest);
-                    }
-                    let mut bytes = Vec::with_capacity(ATTACHMENT_CHUNK_BYTES);
-                    (&mut reader.0)
-                        .take(ATTACHMENT_CHUNK_BYTES as u64)
-                        .read_to_end(&mut bytes)
-                        .map_err(|_| ClientError::InvalidRequest)?;
-                    reader.1 += bytes.len() as u64;
-                    Ok(bytes)
-                })
-                .await
-            })
-        }),
-    }))
 }

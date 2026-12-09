@@ -1,8 +1,8 @@
 //! Genuine issued pair + registered original root.
-use super::records::{export_page, mutate_record};
+use super::records::{forget, mutate_record, search_by_meaning};
 use super::*;
 use crate::features::settings_services::paired_tests::{
-    mount, mount_panel, pump, Transport, EXACT,
+    mount, mount_panel, pump, pump_until, Transport, EXACT,
 };
 use kanto_client::connection::ClientError;
 use kanto_contracts::memory::{MemoryLifecycle, MemoryScope};
@@ -14,7 +14,7 @@ fn settings() -> MemorySettingsSnapshot {
     MemorySettingsSnapshot {
         revision: 4,
         settings: MemorySettings {
-            mode: MemoryMode::Direct,
+            layers: MemoryLayers::LEARNER,
             ..MemorySettings::default()
         },
     }
@@ -42,6 +42,7 @@ fn memory() -> StoredMemory {
 fn transport() -> Transport {
     Transport::new(|path, body| match path {
         "/api/settings/context/memory/load" => Ok(serde_json::to_vec(&settings()).unwrap()),
+        "/api/provider/pools/list" => Err(ClientError::Offline),
         "/api/embeddings/descriptors" => {
             Ok(serde_json::to_vec(&Vec::<EmbeddingDescriptor>::new()).unwrap())
         }
@@ -50,6 +51,7 @@ fn transport() -> Transport {
             more: false,
         })
         .unwrap()),
+        "/api/settings/context/memory/knowledge-count" => Ok(b"1".to_vec()),
         SUBMIT => {
             let submitted: SubmitMemoryOperation =
                 serde_json::from_value(body["submitted"].clone()).unwrap();
@@ -93,11 +95,6 @@ fn transport() -> Transport {
 fn panel(_: Signal<AppState>) -> Element {
     rsx! {MemorySettingsPanel {chat_id:1, compact: true}}
 }
-fn panel_without_chat(mut app: Signal<AppState>) -> Element {
-    // The panel captures the selected chat when it first renders.
-    use_hook(move || app.write().chat.selected_chat = 0);
-    rsx! {MemorySettingsPanel {chat_id:0, compact: true}}
-}
 fn private_calls(transport: &Transport) -> Vec<String> {
     transport
         .calls
@@ -117,7 +114,7 @@ async fn actual_composed_memory_panel_validates_each_read_and_never_enables_down
         [
             "/api/settings/context/memory/load",
             "/api/embeddings/descriptors",
-            "/api/settings/context/memory/inspect"
+            "/api/settings/context/memory/knowledge-count"
         ]
     );
     for call in t
@@ -143,8 +140,11 @@ async fn failed_fresh_memory_read_proof_stops_publication_and_next_private_reque
     pump(&mut dom);
     assert_eq!(private_calls(&t), ["/api/settings/context/memory/load"]);
     let html = dioxus::ssr::render(&dom);
-    assert!(!html.contains("role=\"alert\""));
-    assert!(!html.contains("Save memory settings"));
+    assert!(
+        html.contains("role=\"alert\"") && html.contains("Couldn&#39;t load memory settings"),
+        "{html}"
+    );
+    assert!(!html.contains("How agents remember"));
 }
 #[tokio::test]
 async fn settings_positive_exact_cas_and_lost_ack_or_edit_aba_retain_original_request() {
@@ -160,7 +160,7 @@ async fn settings_positive_exact_cas_and_lost_ack_or_edit_aba_retain_original_re
                 Signal::new(None::<String>),
             )
         });
-        draft.write().as_mut().unwrap().budget = "1024".into();
+        draft.write().as_mut().unwrap().value.layers.file = true;
         draft.write().as_mut().unwrap().edited();
         app.write().chat.input = EXACT.into();
         app.write().chat.draft_activity.composition(true);
@@ -187,9 +187,9 @@ async fn settings_positive_exact_cas_and_lost_ack_or_edit_aba_retain_original_re
             3 => {
                 draft.with_mut(|d| {
                     let d = d.as_mut().unwrap();
-                    d.budget = "512".into();
+                    d.value.layers.file = false;
                     d.edited();
-                    d.budget = "1024".into();
+                    d.value.layers.file = true;
                     d.edited();
                     d.composing = true;
                 });
@@ -214,7 +214,7 @@ async fn settings_positive_exact_cas_and_lost_ack_or_edit_aba_retain_original_re
         if stale == 0 {
             assert!(!d.pending && d.flight.is_none());
             assert_eq!(d.base.revision, 5);
-            assert_eq!(d.base.settings.mode, MemoryMode::Direct);
+            assert_eq!(d.base.settings.layers, MemoryLayers::BOTH);
         } else {
             assert!(d.pending);
             assert!(d.owns(&original));
@@ -239,21 +239,21 @@ async fn original_edit_change_during_fresh_preflight_prevents_dispatch_without_r
             Signal::new(None::<String>),
         )
     });
-    draft.write().as_mut().unwrap().budget = "1024".into();
+    draft.write().as_mut().unwrap().value.layers.file = true;
     draft.write().as_mut().unwrap().edited();
     let release = t.delay("/api/auth/status");
     dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner));
     pump(&mut dom);
     draft.with_mut(|d| {
         let d = d.as_mut().unwrap();
-        d.budget = "512".into();
+        d.value.layers.file = false;
         d.edited();
     });
     release.send(()).unwrap();
     pump(&mut dom);
     assert!(private_calls(&t).is_empty());
     assert!(!draft.peek().as_ref().unwrap().pending);
-    assert_eq!(draft.peek().as_ref().unwrap().budget, "512");
+    assert_eq!(draft.peek().as_ref().unwrap().value.layers.file, false);
 }
 #[tokio::test]
 async fn scoped_record_correction_and_deletion_positive_or_project_aba_keep_exact_frozen_identity()
@@ -354,57 +354,62 @@ async fn scoped_record_correction_and_deletion_positive_or_project_aba_keep_exac
     }
 }
 #[tokio::test]
-async fn export_exact_json_and_scoped_query_cursor_are_fenced_before_and_after_failure() {
-    let encoded = serde_json::to_string_pretty(&MemoryPage {
-        records: vec![memory()],
-        more: false,
-    })
-    .unwrap();
-    let expected = encoded.clone();
+async fn meaning_matches_keep_their_rank_and_a_late_answer_without_fresh_proof_is_dropped() {
+    let mut second = memory();
+    second.id = "record-0".into();
+    let ranked = kanto_contracts::memory::MemoryMeaningMatches {
+        records: vec![memory(), second.clone()],
+        by_meaning: true,
+    };
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
     let t = Transport::new(move |path, body| {
-        assert_eq!(path, "/api/settings/context/memory/export");
+        assert_eq!(path, "/api/settings/context/memory/meaning");
         sink.borrow_mut().push(body);
-        Ok(serde_json::to_vec(&encoded).unwrap())
+        Ok(serde_json::to_vec(&ranked).unwrap())
     });
     let (mut dom, probe) = mount(t.owner().await);
     let owner = RequestOwner::view(probe.borrow().source.clone().unwrap());
-    let (page, generation, error) = dom.in_scope(ScopeId::APP, || {
+    let (query, edit, records, generation) = dom.in_scope(ScopeId::APP, || {
         (
-            Signal::new(None::<ExportPage>),
+            Signal::new("coffee\r\n▎".to_owned()),
             Signal::new(0u64),
-            Signal::new(None::<String>),
+            Signal::new(RecordPages::default()),
+            Signal::new(0u64),
         )
     });
     dom.in_scope(ScopeId::APP, || {
-        export_page(
-            owner.clone(),
-            1,
-            Some("literal\r\n▎".into()),
-            page,
-            generation,
-            error,
-        )
+        search_by_meaning(owner.clone(), 1, query, edit, records, generation)
     });
     pump(&mut dom);
-    assert_eq!(
-        page.peek().as_ref().unwrap().text.as_bytes(),
-        expected.as_bytes()
-    );
-    assert_eq!(seen.borrow()[0]["after"], "literal\r\n▎");
-    let release = t.delay("/api/settings/context/memory/export");
+    assert_eq!(seen.borrow()[0]["chat_id"], 1);
+    assert_eq!(seen.borrow()[0]["query"], "coffee\r\n▎");
+    {
+        let pages = records.peek();
+        assert_eq!(pages.query, "coffee\r\n▎");
+        let ids: Vec<_> = pages
+            .page
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        // Ranked, not sorted by id.
+        assert_eq!(ids, ["record-a", "record-0"]);
+        assert!(!pages.page.as_ref().unwrap().more);
+    }
+    let mut query = query;
+    let release = t.delay("/api/settings/context/memory/meaning");
+    query.set("tea".into());
     dom.in_scope(ScopeId::APP, || {
-        export_page(owner, 1, None, page, generation, error)
+        search_by_meaning(owner, 1, query, edit, records, generation)
     });
     pump(&mut dom);
     t.status.borrow_mut().authenticated = false;
     release.send(()).unwrap();
     pump(&mut dom);
-    assert_eq!(
-        page.peek().as_ref().unwrap().text.as_bytes(),
-        expected.as_bytes()
-    );
+    assert_eq!(records.peek().query, "coffee\r\n▎");
     assert_eq!(t.calls.borrow().last().unwrap(), "/api/auth/status");
     let source = probe.borrow().source.clone().unwrap();
     assert!(
@@ -424,6 +429,7 @@ async fn embedding_unknown_is_inspected_by_original_id_without_regenerating_or_r
                 operation_id: "original-init".into(),
                 descriptor_id: "saved-descriptor".into(),
                 state: EmbeddingInitializationState::Completed,
+                download: None,
             })
             .unwrap())
         }
@@ -531,6 +537,7 @@ async fn original_initialization_unknown_retains_id_and_inspects_without_replayi
                 operation_id: stored.borrow().clone().unwrap(),
                 descriptor_id: "saved-descriptor".into(),
                 state: EmbeddingInitializationState::Completed,
+                download: None,
             })
             .unwrap())
         }
@@ -558,7 +565,7 @@ async fn original_initialization_unknown_retains_id_and_inspects_without_replayi
     assert_eq!(original.operation, operation.borrow().clone().unwrap());
     draft.with_mut(|d| {
         let d = d.as_mut().unwrap();
-        d.budget = EXACT.into();
+        d.value.layers = MemoryLayers::OFF;
         d.edited();
         d.composing = true;
         d.value.embedding_descriptor = Some("newer-unsaved-descriptor".into());
@@ -580,8 +587,8 @@ async fn original_initialization_unknown_retains_id_and_inspects_without_replayi
         EmbeddingInitializationState::Completed
     );
     assert_eq!(
-        draft.peek().as_ref().unwrap().budget.as_bytes(),
-        EXACT.as_bytes()
+        draft.peek().as_ref().unwrap().value.layers,
+        MemoryLayers::OFF
     );
     assert!(draft.peek().as_ref().unwrap().composing);
     assert_eq!(
@@ -603,7 +610,7 @@ async fn generic_memory_conflict_is_unknown_not_receipt_of_a_refused_post_commit
             Signal::new(None::<String>),
         )
     });
-    draft.write().as_mut().unwrap().budget = "1024".into();
+    draft.write().as_mut().unwrap().value.layers.file = true;
     draft.write().as_mut().unwrap().edited();
     dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner));
     pump(&mut dom);
@@ -622,7 +629,7 @@ fn retained_panel(mut app: Signal<AppState>) -> Element {
             let mut draft = editor.draft;
             draft.with_mut(|d| {
                 let d = d.as_mut().unwrap();
-                d.budget = "1024".into();
+                d.value.layers.file = true;
                 d.edited();
             });
             save_settings(draft, editor.error, owner.clone());
@@ -656,9 +663,10 @@ async fn root_supplied_same_memory_graph_retains_unknown_across_child_disposal_a
     app.write().chat.input = "reopen-child".into();
     pump(&mut dom);
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Save memory settings"));
-    assert!(html.contains("1024"));
-    assert!(html.contains("Check or retry save"));
+    // The unknown save keeps only its recovery button; the words were a notice.
+    assert!(html.contains(">Check saved settings<"), "{html}");
+    let folder = html.split("aria-label=\"Memory folder\"").nth(1).unwrap();
+    assert!(folder.split('>').next().unwrap().contains("checked"));
     assert_eq!(
         private_calls(&t)
             .iter()
@@ -668,15 +676,77 @@ async fn root_supplied_same_memory_graph_retains_unknown_across_child_disposal_a
     );
 }
 
-fn file_transport(
-    text: &'static str,
-    save: impl Fn(serde_json::Value) -> Result<Vec<u8>, ClientError> + 'static,
-) -> Transport {
-    Transport::new(move |path, body| match path {
+/// Whether the switch with this label is on in the rendered page.
+fn switched_on(html: &str, label: &str) -> bool {
+    let after = html
+        .split(&format!("aria-label=\"{label}\""))
+        .nth(1)
+        .unwrap_or_else(|| panic!("no {label} switch"));
+    after.split('>').next().unwrap().contains("checked")
+}
+#[tokio::test]
+async fn how_agents_remember_is_two_switches_then_the_memory_agent() {
+    let t = transport();
+    let (mut dom, _) = mount_panel(t.owner().await, Some(panel));
+    pump(&mut dom);
+    let html = dioxus::ssr::render(&dom);
+    let mut from = 0;
+    for label in [
+        "How agents remember",
+        "Memory folder",
+        "Memory agent",
+        "Bots always have both.",
+        "aria-label=\"Memory agent model\"",
+        "Embeddings",
+        "What it knows",
+        "Search what it knows",
+    ] {
+        let at = html[from..]
+            .find(label)
+            .unwrap_or_else(|| panic!("{label} is missing or out of order"));
+        from += at;
+    }
+    assert!(!switched_on(&html, "Memory folder"));
+    assert!(switched_on(&html, "Memory agent"));
+    assert!(!switched_on(&html, "Embeddings"));
+    assert!(html.contains("Off: searches memories by their words"));
+    // The phone's model row is the mock's sheet row: its name and value, no line under it.
+    assert!(!html.contains("Recalls and learns"), "{html}");
+    for old in [
+        "Mode",
+        "Saved memories",
+        "Export",
+        "Memory budget (tokens)",
+        "Enable memory",
+    ] {
+        assert!(!html.contains(&format!(">{old}<")), "{old} is still shown");
+    }
+}
+
+#[tokio::test]
+async fn with_both_switches_off_what_it_knows_can_still_be_searched() {
+    let html = page_for(
+        MemorySettings {
+            layers: MemoryLayers::OFF,
+            ..MemorySettings::default()
+        },
+        3,
+    )
+    .await;
+    assert!(!switched_on(&html, "Memory folder"));
+    assert!(!switched_on(&html, "Memory agent"));
+    assert!(html.contains("Search what it knows"));
+    assert!(html.contains("<span class=\"sk-count\">3</span>"));
+    assert!(!html.contains("Nothing learned yet"));
+}
+
+#[tokio::test]
+async fn opening_the_page_reads_the_count_but_lists_no_memories() {
+    let t = Transport::new(move |path, _| match path {
         "/api/settings/context/memory/load" => Ok(serde_json::to_vec(&MemorySettingsSnapshot {
             revision: 4,
             settings: MemorySettings {
-                mode: MemoryMode::File,
+                layers: MemoryLayers::OFF,
                 ..MemorySettings::default()
             },
         })
@@ -684,95 +754,25 @@ fn file_transport(
         "/api/embeddings/descriptors" => {
             Ok(serde_json::to_vec(&Vec::<EmbeddingDescriptor>::new()).unwrap())
         }
-        "/api/settings/context/memory/file/load" => Ok(serde_json::to_vec(text).unwrap()),
-        "/api/settings/context/memory/file/save" => save(body),
-        _ => panic!("unexpected effect: {path}"),
-    })
-}
-#[tokio::test]
-async fn file_mode_shows_the_memory_file_editor_and_no_memory_list() {
-    let t = file_transport("Likes tea.\n", |_| panic!("nothing is saved"));
-    let (mut dom, _) = mount_panel(t.owner().await, Some(panel));
-    pump(&mut dom);
-    assert_eq!(
-        private_calls(&t),
-        [
-            "/api/settings/context/memory/load",
-            "/api/embeddings/descriptors",
-            "/api/settings/context/memory/file/load"
-        ]
-    );
-    let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Likes tea."));
-    assert!(html.contains("Save file"));
-    assert!(html.contains("Memory budget (tokens)"));
-    assert!(!html.contains("Saved memories"));
-    assert!(!html.contains("Search memories"));
-    assert!(!html.contains("Embeddings"));
-}
-#[tokio::test]
-async fn mode_picker_lists_the_four_modes_in_order_and_hides_the_agent_model() {
-    let t = transport();
-    let (mut dom, _) = mount_panel(t.owner().await, Some(panel));
-    pump(&mut dom);
-    let html = dioxus::ssr::render(&dom);
-    let mut from = 0;
-    for label in [
-        "Off",
-        "Memory file only",
-        "Main agent handles memory",
-        "Dedicated memory agent",
-    ] {
-        let at = html[from..]
-            .find(&format!(">{label}</option>"))
-            .unwrap_or_else(|| panic!("{label} is missing or out of order"));
-        from += at;
-    }
-    assert!(!html.contains("Agent model"));
-    assert!(html.contains("Memory budget (tokens)"));
-    assert!(html.contains("Saved memories"));
-}
-
-#[tokio::test]
-async fn off_mode_keeps_saved_memories_accessible_without_enabling_memory() {
-    let html = page_for(MemorySettings::default()).await;
-    assert!(html.contains("Off until you turn it on"));
-    assert!(html.contains("Tokens per lookup"));
-    assert!(html.contains("Saved memories"));
-    assert!(html.contains("Search memories"));
-    let toggle = html.split("aria-label=\"Enable memory\"").nth(1).unwrap();
-    let toggle = toggle.split('>').next().unwrap();
-    assert!(!toggle.contains("checked"), "{toggle}");
-}
-
-#[tokio::test]
-async fn memory_off_does_not_request_record_apis_that_require_memory_to_be_on() {
-    let t = Transport::new(move |path, _| match path {
-        "/api/settings/context/memory/load" => Ok(serde_json::to_vec(&MemorySettingsSnapshot {
-            revision: 4,
-            settings: MemorySettings::default(),
-        })
-        .unwrap()),
-        "/api/embeddings/descriptors" => {
-            Ok(serde_json::to_vec(&Vec::<EmbeddingDescriptor>::new()).unwrap())
-        }
+        "/api/settings/context/memory/knowledge-count" => Ok(b"0".to_vec()),
         "/api/provider/pools/list" => Err(ClientError::Offline),
-        _ => panic!("unexpected effect while memory is off: {path}"),
+        _ => panic!("unexpected effect on open: {path}"),
     });
     let (mut dom, _) = mount_panel(t.owner().await, Some(panel));
     pump(&mut dom);
     let calls = private_calls(&t);
-    assert!(calls.contains(&"/api/settings/context/memory/load".to_string()));
+    assert!(calls.contains(&"/api/settings/context/memory/knowledge-count".to_string()));
     assert!(!calls.contains(&"/api/settings/context/memory/inspect".to_string()));
     assert!(!calls.contains(&"/api/settings/context/memory/index".to_string()));
     let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Turn on memory to browse"));
-    assert!(!html.contains("Memories could not be loaded"));
+    assert!(html.contains("Nothing learned yet"));
+    assert!(!html.contains("Search what it knows"));
+    assert!(!html.contains("class=\"sk-count\""));
 }
 
 #[tokio::test]
 async fn failed_record_page_keeps_the_search_and_old_records_until_recovery() {
-    let first = std::cell::Cell::new(true);
+    let first = Cell::new(true);
     let t = Transport::new(move |path, body| {
         assert_eq!(path, "/api/settings/context/memory/inspect");
         assert_eq!(body["after"], "record-a");
@@ -792,6 +792,7 @@ async fn failed_record_page_keeps_the_search_and_old_records_until_recovery() {
     let records = dom.in_scope(ScopeId::APP, || {
         let records = Signal::new(RecordPages {
             query: "find".into(),
+            after: Some("record-a".into()),
             page: Some(MemoryPage {
                 records: vec![memory()],
                 more: true,
@@ -815,16 +816,93 @@ async fn failed_record_page_keeps_the_search_and_old_records_until_recovery() {
         records.peek().page.as_ref().unwrap().records,
         vec![memory()]
     );
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    pump(&mut dom);
+    pump_until(&mut dom, |_| !records.peek().can_append("find")).await;
     let resolved = records.peek();
     assert_eq!(resolved.query, "find");
     assert_eq!(resolved.page.as_ref().unwrap().records[1].id, "record-b");
     assert!(!resolved.can_append("find"));
 }
 
-/// The saved settings with an empty memory list, for a page that only reads.
-async fn page_for(settings: MemorySettings) -> String {
+fn cited() -> kanto_contracts::memory::MemoryAgentMatch {
+    kanto_contracts::memory::MemoryAgentMatch {
+        id: "record-a".into(),
+        version: 2,
+        text: "It rains on Tuesdays.".into(),
+    }
+}
+
+#[tokio::test]
+async fn the_memory_agent_answers_the_question_sent_and_a_newer_one_drops_it() {
+    use super::records::{ask, Asked};
+    let t = Transport::new(move |path, body| {
+        assert_eq!(path, "/api/settings/context/memory/ask");
+        assert_eq!(body["chat_id"], 1);
+        assert_eq!(body["question"], "When does it rain?");
+        Ok(
+            serde_json::to_vec(&kanto_contracts::memory::MemoryAgentAnswer {
+                answer: "On Tuesdays.".into(),
+                matches: vec![cited()],
+            })
+            .unwrap(),
+        )
+    });
+    let (mut dom, probe) = mount(t.owner().await);
+    let owner = RequestOwner::view(probe.borrow().source.clone().unwrap());
+    let (asked, generation) = dom.in_scope(ScopeId::APP, || {
+        let (asked, generation) = (Signal::new(Asked::Nothing), Signal::new(0u64));
+        ask(
+            owner.clone(),
+            1,
+            "  When does it rain? ".into(),
+            generation,
+            asked,
+        );
+        (asked, generation)
+    });
+    assert_eq!(*asked.peek(), Asked::Asking);
+    pump_until(&mut dom, |_| *asked.peek() != Asked::Asking).await;
+    assert_eq!(
+        *asked.peek(),
+        Asked::Answer("On Tuesdays.".into(), vec![cited()])
+    );
+
+    // Typing again before the answer lands drops it: the question is sent
+    // and held, a newer one replaces it, then its answer arrives too late.
+    let asks = |t: &Transport| {
+        t.calls
+            .borrow()
+            .iter()
+            .filter(|p| p.ends_with("/memory/ask"))
+            .count()
+    };
+    let release = t.delay("/api/settings/context/memory/ask");
+    let (asked, mut generation) = dom.in_scope(ScopeId::APP, || {
+        ask(owner, 1, "When does it rain?".into(), generation, asked);
+        (asked, generation)
+    });
+    assert_eq!(*asked.peek(), Asked::Asking);
+    pump_until(&mut dom, |_| asks(&t) == 2).await;
+    dom.in_scope(ScopeId::APP, || {
+        generation += 1;
+        let mut asked = asked;
+        asked.set(Asked::Nothing);
+    });
+    release.send(()).unwrap();
+    // The late answer is checked once more against the owner, then dropped.
+    let checked_after = |t: &Transport| {
+        let calls = t.calls.borrow();
+        calls
+            .iter()
+            .rposition(|p| p.ends_with("/memory/ask"))
+            .is_some_and(|at| at + 1 < calls.len())
+    };
+    pump_until(&mut dom, |_| checked_after(&t)).await;
+    pump(&mut dom);
+    assert_eq!(*asked.peek(), Asked::Nothing);
+}
+
+/// The saved settings and how many memories there are, for a page that only reads.
+async fn page_for(settings: MemorySettings, known: u64) -> String {
     let t = Transport::new(move |path, _| match path {
         "/api/settings/context/memory/load" => Ok(serde_json::to_vec(&MemorySettingsSnapshot {
             revision: 4,
@@ -834,11 +912,7 @@ async fn page_for(settings: MemorySettings) -> String {
         "/api/embeddings/descriptors" => {
             Ok(serde_json::to_vec(&Vec::<EmbeddingDescriptor>::new()).unwrap())
         }
-        "/api/settings/context/memory/inspect" => Ok(serde_json::to_vec(&MemoryPage {
-            records: vec![],
-            more: false,
-        })
-        .unwrap()),
+        "/api/settings/context/memory/knowledge-count" => Ok(known.to_string().into_bytes()),
         "/api/provider/pools/list" => Err(ClientError::Offline),
         _ => panic!("unexpected effect: {path}"),
     });
@@ -847,209 +921,55 @@ async fn page_for(settings: MemorySettings) -> String {
     dioxus::ssr::render(&dom)
 }
 #[tokio::test]
-async fn agent_mode_has_one_model_control_that_starts_as_the_chats_model() {
-    let html = page_for(MemorySettings {
-        mode: MemoryMode::Agent,
-        ..MemorySettings::default()
-    })
+async fn agent_mode_has_one_model_control_that_starts_with_flash() {
+    let html = page_for(
+        MemorySettings {
+            layers: MemoryLayers::LEARNER,
+            ..MemorySettings::default()
+        },
+        0,
+    )
     .await;
-    assert!(html.contains("Agent model"));
-    assert!(html.contains("Same as the chat"));
+    assert!(html.contains("Memory agent model"));
+    assert!(html.contains("DeepSeek V4.1 Flash"));
     assert!(!html.contains("Choose a model"));
 }
 #[tokio::test]
-async fn index_progress_stays_quiet_even_when_an_embedding_model_is_saved() {
-    let off = page_for(MemorySettings {
-        mode: MemoryMode::Direct,
-        ..MemorySettings::default()
-    })
+async fn a_saved_embedding_model_that_is_not_ready_searches_by_words_quietly() {
+    let off = page_for(
+        MemorySettings {
+            layers: MemoryLayers::LEARNER,
+            ..MemorySettings::default()
+        },
+        0,
+    )
     .await;
-    assert!(off.contains("Export"));
+    assert!(!off.contains("Embedding model"));
     assert!(!off.contains("Refresh index status"));
     assert!(!off.contains("Indexing:"));
-    let on = page_for(MemorySettings {
-        mode: MemoryMode::Direct,
-        embedding_descriptor: Some("space".into()),
-        ..MemorySettings::default()
-    })
+    let on = page_for(
+        MemorySettings {
+            layers: MemoryLayers::LEARNER,
+            embedding_descriptor: Some("space".into()),
+            ..MemorySettings::default()
+        },
+        0,
+    )
     .await;
-    assert!(on.contains("Export"));
+    assert!(switched_on(&on, "Embeddings"));
+    assert!(on.contains("Embedding model"));
+    assert!(on.contains("Searches by words until the model is downloaded"));
+    assert!(!on.contains("Downloading"));
     assert!(!on.contains("Refresh index status"));
     assert!(!on.contains("Indexing:"));
 }
 #[tokio::test]
-async fn file_save_sends_loaded_and_typed_text_and_a_conflict_keeps_the_typed_text() {
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = seen.clone();
-    let conflict = Rc::new(Cell::new(false));
-    let refuse = conflict.clone();
-    let t = file_transport("loaded\n", move |body| {
-        sink.borrow_mut().push(body);
-        if refuse.get() {
-            Err(ClientError::Conflict)
-        } else {
-            Ok(b"null".to_vec())
-        }
-    });
-    let (mut dom, probe) = mount(t.owner().await);
-    let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
-    let mut draft = dom.in_scope(ScopeId::APP, || {
-        Signal::new(Some(FileDraft::new("loaded\n".into())))
-    });
-    draft.with_mut(|f| f.as_mut().unwrap().text = EXACT.into());
-    dom.in_scope(ScopeId::APP, || file::save_file(draft, owner.clone()));
-    pump(&mut dom);
-    assert_eq!(seen.borrow()[0]["expected"], "loaded\n");
-    assert_eq!(seen.borrow()[0]["text"], EXACT);
-    {
-        let f = draft.peek();
-        let f = f.as_ref().unwrap();
-        assert_eq!(f.loaded.as_bytes(), EXACT.as_bytes());
-        assert!(!f.dirty() && f.state == FileState::Ready);
-    }
-    conflict.set(true);
-    let newer = format!("{EXACT}more");
-    draft.with_mut(|f| f.as_mut().unwrap().text = newer.clone());
-    dom.in_scope(ScopeId::APP, || file::save_file(draft, owner));
-    pump(&mut dom);
-    assert_eq!(seen.borrow()[1]["expected"], EXACT);
-    let f = draft.peek();
-    let f = f.as_ref().unwrap();
-    assert_eq!(f.text, newer);
-    assert_eq!(f.loaded.as_bytes(), EXACT.as_bytes());
-    assert!(f.state == FileState::Changed);
-}
-#[tokio::test]
-async fn reloading_the_file_never_replaces_unsaved_text() {
-    let t = file_transport("changed elsewhere\n", |_| panic!("nothing is saved"));
-    let (mut dom, probe) = mount(t.owner().await);
-    let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
-    let (mut draft, reading, error) = dom.in_scope(ScopeId::APP, || {
-        (
-            Signal::new(Some(FileDraft::new("loaded\n".into()))),
-            Signal::new(false),
-            Signal::new(None::<String>),
-        )
-    });
-    draft.with_mut(|f| f.as_mut().unwrap().text = "my edit\n".into());
-    dom.in_scope(ScopeId::APP, || {
-        file::reload_file(draft, reading, error, owner)
-    });
-    pump(&mut dom);
-    let f = draft.peek();
-    let f = f.as_ref().unwrap();
-    assert_eq!(f.text, "my edit\n");
-    assert_eq!(f.incoming.as_deref(), Some("changed elsewhere\n"));
-    assert_eq!(
-        private_calls(&t),
-        ["/api/settings/context/memory/file/load"]
-    );
-    assert!(!*reading.peek());
-}
-#[tokio::test]
-async fn only_one_file_read_runs_at_a_time() {
-    let t = file_transport("newest\n", |_| panic!("nothing is saved"));
-    let (mut dom, probe) = mount(t.owner().await);
-    let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
-    let (draft, reading, error) = dom.in_scope(ScopeId::APP, || {
-        (
-            Signal::new(Some(FileDraft::new("loaded\n".into()))),
-            Signal::new(false),
-            Signal::new(None::<String>),
-        )
-    });
-    let release = t.delay("/api/settings/context/memory/file/load");
-    dom.in_scope(ScopeId::APP, || {
-        file::reload_file(draft, reading, error, owner.clone())
-    });
-    pump(&mut dom);
-    assert!(*reading.peek());
-    dom.in_scope(ScopeId::APP, || {
-        file::reload_file(draft, reading, error, owner)
-    });
-    pump(&mut dom);
-    assert_eq!(
-        private_calls(&t),
-        ["/api/settings/context/memory/file/load"]
-    );
-    release.send(()).unwrap();
-    pump(&mut dom);
-    assert!(!*reading.peek());
-    assert_eq!(draft.peek().as_ref().unwrap().text, "newest\n");
-    assert_eq!(
-        private_calls(&t),
-        ["/api/settings/context/memory/file/load"]
-    );
-}
-#[tokio::test]
-async fn the_memory_file_loads_even_when_the_embedding_models_cannot_be_listed() {
-    let t = Transport::new(|path, _| match path {
-        "/api/settings/context/memory/load" => Ok(serde_json::to_vec(&MemorySettingsSnapshot {
-            revision: 4,
-            settings: MemorySettings {
-                mode: MemoryMode::File,
-                ..MemorySettings::default()
-            },
-        })
-        .unwrap()),
-        "/api/embeddings/descriptors" => Err(ClientError::Offline),
-        "/api/settings/context/memory/file/load" => Ok(serde_json::to_vec("Likes tea.\n").unwrap()),
-        _ => panic!("unexpected effect: {path}"),
-    });
-    let (mut dom, _) = mount_panel(t.owner().await, Some(panel));
-    pump(&mut dom);
-    assert_eq!(
-        private_calls(&t),
-        [
-            "/api/settings/context/memory/load",
-            "/api/embeddings/descriptors",
-            "/api/settings/context/memory/file/load"
-        ]
-    );
-    let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Likes tea."));
-    assert!(!html.contains("role=\"alert\""));
-}
-fn file_panel(app: Signal<AppState>) -> Element {
-    let editor = use_context_provider(MemoryEditor::new);
-    use_effect(move || {
-        if app.read().chat.input == "leave-file" {
-            let (mut draft, mut file) = (editor.draft, editor.file);
-            draft.with_mut(|d| {
-                if let Some(d) = d {
-                    d.value.mode = MemoryMode::Off;
-                    d.edited();
-                }
-            });
-            file.with_mut(|f| {
-                if let Some(f) = f {
-                    f.text = "my edit".into();
-                }
-            });
-        }
-    });
-    rsx! {MemorySettingsPanel {chat_id:1, compact: true}}
-}
-#[tokio::test]
-async fn unsaved_file_text_stops_the_mode_being_saved_away_from_file() {
-    let t = file_transport("loaded\n", |_| panic!("nothing is saved"));
-    let (mut dom, probe) = mount_panel(t.owner().await, Some(file_panel));
-    pump(&mut dom);
-    let mut app = probe.borrow().app.unwrap();
-    let help = "Save or reload the memory file before changing the mode.";
-    assert!(!dioxus::ssr::render(&dom).contains(help));
-    app.write().chat.input = "leave-file".into();
-    pump(&mut dom);
-    assert!(dioxus::ssr::render(&dom).contains(help));
-}
-#[tokio::test]
-async fn pinning_saves_the_stored_fields_with_only_the_pin_changed_and_keeps_edits() {
+async fn forget_sends_one_confirmed_delete_and_drops_the_match() {
     let t = transport();
     let (mut dom, probe) = mount(t.owner().await);
     let owner = RequestOwner::view(probe.borrow().source.clone().unwrap());
-    let (mut editor, mut records, generation, error) = dom.in_scope(ScopeId::APP, || {
+    let (mut records, generation, error) = dom.in_scope(ScopeId::APP, || {
         (
-            Signal::new(RecordEditor::new(memory())),
             Signal::new(RecordPages::default()),
             Signal::new(0u64),
             Signal::new(None::<String>),
@@ -1066,55 +986,63 @@ async fn pinning_saves_the_stored_fields_with_only_the_pin_changed_and_keeps_edi
             scope,
         )
     });
-    editor.write().title = "unsaved title".into();
-    editor.write().edited();
-    let d = editor.peek().clone();
-    let flight = RecordFlight {
-        identity: Default::default(),
-        owner,
-        request: RecordRequest::Correct(d.pin_toggle(1, "pin-record".into())),
-        edit: d.edit,
-    };
+    let editor = records.peek().retained[0].editor;
     dom.in_scope(ScopeId::APP, || {
-        mutate_record(editor, flight, records, generation, error)
+        forget(owner.clone(), editor, 1, records, generation, error)
+    });
+    // A second press while it is on its way sends nothing more.
+    dom.in_scope(ScopeId::APP, || {
+        forget(owner, editor, 1, records, generation, error)
     });
     pump(&mut dom);
-    let e = editor.peek();
-    assert!(e.flight.is_none() && e.base.pinned && e.base.version == 3);
-    assert_eq!(e.title, "unsaved title");
-    let page = records.peek();
-    let saved = &page.page.as_ref().unwrap().records[0];
-    assert!(saved.pinned);
-    assert_eq!(saved.title.as_bytes(), EXACT.as_bytes());
-    assert_eq!(saved.folder, "personal/health");
-    assert_eq!(saved.when.as_deref(), Some("when it rains"));
+    assert!(editor.peek().flight.is_none());
+    assert_eq!(editor.peek().base.lifecycle, MemoryLifecycle::Deleted);
+    assert!(records.peek().page.as_ref().unwrap().records.is_empty());
+    assert_eq!(
+        records.peek().retained[0].observed.lifecycle,
+        MemoryLifecycle::Deleted
+    );
+    assert!(error.peek().is_none());
     assert_eq!(private_calls(&t), [SUBMIT]);
 }
 #[tokio::test]
-async fn memory_settings_without_a_chat_lists_my_memories_read_only() {
+async fn forgetting_a_cited_match_sends_its_version_and_drops_it_from_the_answer() {
+    use super::records::{forget_match, Asked};
     let t = transport();
-    let (mut dom, _) = mount_panel(t.owner().await, Some(panel_without_chat));
-    pump(&mut dom);
-    assert!(private_calls(&t).contains(&"/api/settings/context/memory/inspect".to_string()));
-    let html = dioxus::ssr::render(&dom);
-    assert!(html.contains("Saved memories"));
-    assert!(html.contains(EXACT));
-    assert!(html.contains(
-        "Project and chat memories are listed when Settings is opened from a saved chat"
-    ));
-    assert!(!html.contains("Open the saved chat or project"));
-    assert!(!html.contains("Delete "));
-    assert!(!html.contains(">Pin<"));
+    let (mut dom, probe) = mount(t.owner().await);
+    let owner = RequestOwner::view(probe.borrow().source.clone().unwrap());
+    let (asked, forgetting, known, error) = dom.in_scope(ScopeId::APP, || {
+        (
+            Signal::new(Asked::Answer("On Tuesdays.".into(), vec![cited()])),
+            Signal::new(Vec::<String>::new()),
+            Signal::new(Some(3u64)),
+            Signal::new(None::<String>),
+        )
+    });
+    dom.in_scope(ScopeId::APP, || {
+        forget_match(owner.clone(), 1, cited(), asked, forgetting, known, error)
+    });
+    // A second press while it is on its way sends nothing more.
+    dom.in_scope(ScopeId::APP, || {
+        forget_match(owner, 1, cited(), asked, forgetting, known, error)
+    });
+    pump_until(&mut dom, |_| forgetting.peek().is_empty()).await;
+    assert_eq!(
+        *asked.peek(),
+        Asked::Answer("On Tuesdays.".into(), Vec::new())
+    );
+    assert_eq!(*known.peek(), Some(2));
+    assert!(error.peek().is_none());
+    assert_eq!(private_calls(&t), [SUBMIT]);
 }
-
 fn desktop_panel(app: Signal<AppState>) -> Element {
     let editor = use_context_provider(MemoryEditor::new);
     use_effect(move || {
         if app.read().chat.input == "edit-desktop" {
             let mut draft = editor.draft;
             draft.with_mut(|d| {
-                if let Some(d) = d.as_mut().filter(|d| d.budget != "1024") {
-                    d.budget = "1024".into();
+                if let Some(d) = d.as_mut().filter(|d| !d.value.layers.file) {
+                    d.value.layers.file = true;
                     d.edited();
                 }
             });
@@ -1129,19 +1057,17 @@ async fn memory_settings_desktop_rows_save_each_change_once() {
     pump(&mut dom);
     let html = dioxus::ssr::render(&dom);
     for label in [
-        "Enable memory",
-        "Mode",
-        "Main agent handles memory",
-        "Memory size",
+        "Memory folder",
+        "Memory agent",
         "Embeddings",
-        "Saved memories",
-        "Search memories",
-        "All memories",
+        "What it knows",
+        "Search what it knows",
     ] {
         assert!(html.contains(label), "missing {label}");
     }
     assert!(!html.contains("<select"));
-    assert!(!html.contains("Save memory settings"));
+    assert!(!html.contains("Memory size"));
+    assert!(!html.contains(">Save<"));
     let submits = |t: &Transport| {
         private_calls(t)
             .iter()

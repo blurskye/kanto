@@ -2,6 +2,48 @@
 
 use super::*;
 
+/// The daemon joins its discovery loops after requesting runtime shutdown.
+pub(crate) struct DispatchLoop {
+    name: &'static str,
+    task: Option<JoinHandle<()>>,
+}
+
+impl DispatchLoop {
+    pub(crate) fn new(name: &'static str, task: Option<JoinHandle<()>>) -> Self {
+        Self { name, task }
+    }
+
+    pub(crate) async fn stop(mut self, bound: Duration) -> bool {
+        let Some(task) = self.task.as_mut() else {
+            return true;
+        };
+        match tokio::time::timeout(bound, &mut *task).await {
+            Ok(result) => {
+                self.task.take();
+                if let Err(error) = result {
+                    tracing::error!(dispatcher = self.name, %error, "Dispatch loop ended abnormally");
+                    return false;
+                }
+                true
+            }
+            Err(_) => {
+                task.abort();
+                let _ = tokio::time::timeout(bound, task).await;
+                self.task.take();
+                false
+            }
+        }
+    }
+}
+
+impl Drop for DispatchLoop {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 /// Owns one spawned task future together with its registration retirement.
 /// Fields drop in declaration order, so the real future's cleanup always
 /// completes before the registration retires — including the abort-before-
@@ -73,7 +115,33 @@ impl Drop for Retirement {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct TerminalCleanup(Arc<RuntimeLifecycle>);
+
+#[cfg(target_os = "linux")]
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        self.0.lock_registry().terminal_cleanups -= 1;
+        self.0.tasks_idle.notify_one();
+    }
+}
+
 impl RuntimeLifecycle {
+    /// Finish the stop of an existing PTY even after admission closes. Its
+    /// owner registers this before retiring, and shutdown waits for both.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawn_terminal_cleanup(
+        self: &Arc<Self>,
+        cleanup: impl Future<Output = ()> + Send + 'static,
+    ) {
+        self.lock_registry().terminal_cleanups += 1;
+        let guard = TerminalCleanup(Arc::clone(self));
+        drop(tokio::spawn(async move {
+            cleanup.await;
+            drop(guard);
+        }));
+    }
+
     /// Retire one registration after the owned future's cleanup and wake
     /// shutdown waiters. Called by the task's own retirement and, for a task
     /// that finished before registration, by `spawn`.
@@ -82,7 +150,7 @@ impl RuntimeLifecycle {
             let mut registry = self.lock_registry();
             Self::remove_task(&mut registry, id, completed);
         }
-        self.tasks_idle.notify_one();
+        self.tasks_idle.notify_waiters();
     }
 
     /// Remove a registration and bookkeep an observed completion. Every
@@ -117,6 +185,31 @@ impl RuntimeLifecycle {
         if admission.stopping {
             return None;
         }
+        let handle = self.spawn_registered(work, run_id, future);
+        drop(admission);
+        Some(handle)
+    }
+
+    /// Finish saving a rotation already received by an owned account refresh,
+    /// even if shutdown closes admission or sends abort during token receipt.
+    pub(crate) fn spawn_account_rotation<F, T>(self: &Arc<Self>, write: F) -> JoinHandle<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.spawn_registered(OwnedWork::AccountRotation, None, write)
+    }
+
+    fn spawn_registered<F, T>(
+        self: &Arc<Self>,
+        work: OwnedWork,
+        run_id: Option<String>,
+        future: F,
+    ) -> JoinHandle<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let id = self.next_task.fetch_add(1, Ordering::Relaxed);
         // The real future and its retirement are one owner created before the
         // task can run. Whatever drops that owner — normal completion, a
@@ -142,8 +235,7 @@ impl RuntimeLifecycle {
             &retired,
             &completed,
         );
-        drop(admission);
-        Some(handle)
+        handle
     }
 
     fn register_task(
@@ -169,7 +261,7 @@ impl RuntimeLifecycle {
         if retired.load(Ordering::SeqCst) {
             Self::remove_task(&mut registry, id, completed.load(Ordering::SeqCst));
             drop(registry);
-            self.tasks_idle.notify_one();
+            self.tasks_idle.notify_waiters();
         }
     }
 
@@ -217,7 +309,11 @@ impl RuntimeLifecycle {
     /// Number of owned tasks whose completion or drop cleanup has not been
     /// observed yet.
     pub fn outstanding(&self) -> usize {
-        self.lock_registry().tasks.len()
+        let registry = self.lock_registry();
+        let count = registry.tasks.len();
+        #[cfg(target_os = "linux")]
+        let count = count + registry.terminal_cleanups;
+        count
     }
 
     /// Whether this runtime still owns a provider stream for `run_id`. The

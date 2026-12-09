@@ -1,12 +1,12 @@
 use super::Composer;
 use crate::{
-    icons, motion, net,
+    icons, net,
     single_line::SingleLine,
     theme::{px, Theme, ROW, TEXT_BASE, TEXT_CAPTION, TEXT_SMALL},
 };
 use gpui::{
-    div, prelude::*, AnyElement, ClickEvent, Context, Focusable, KeyDownEvent, MouseButton, Task,
-    Window,
+    div, prelude::*, AnyElement, ClickEvent, Context, Focusable, KeyDownEvent, MouseButton,
+    ScrollHandle, Task, Window,
 };
 use kanto_client::{native::NativeConnection, project_files::ProjectFilesConnection};
 use kanto_contracts::projects::file_tree::{
@@ -20,6 +20,7 @@ pub(super) struct Mention {
     pub range: Range<usize>,
     query: String,
     lines: Option<LineRange>,
+    file_only: bool,
 }
 
 pub(super) fn at(text: &str, caret: usize) -> Option<Mention> {
@@ -31,18 +32,31 @@ pub(super) fn at(text: &str, caret: usize) -> Option<Mention> {
     if word.contains('@') {
         return None;
     }
-    let (query, lines) = word.split_once('#').unwrap_or((word, ""));
-    let number = |n: &str| n.strip_prefix(['L', 'l']).unwrap_or(n).parse::<u32>().ok();
-    let lines = (|| {
-        let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
-        let first = number(first)?;
-        let last = number(last)?;
-        (first > 0 && last >= first).then_some((first, last))
-    })();
+    let range_suffix = word.rsplit_once('#').and_then(|(query, suffix)| {
+        let (first, last) = suffix.split_once('-').unwrap_or((suffix, suffix));
+        let first = first.strip_prefix(['L', 'l']).unwrap_or(first);
+        let last = last.strip_prefix(['L', 'l']).unwrap_or(last);
+        (!first.is_empty()
+            && first.bytes().all(|byte| byte.is_ascii_digit())
+            && last.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some((query, first, last))
+    });
+    let (query, lines) = match range_suffix {
+        None => (word, None),
+        Some((query, first, last)) => {
+            let first = first.parse::<u32>().ok()?;
+            let last = last.parse::<u32>().ok()?;
+            if first == 0 || last < first {
+                return None;
+            }
+            (query, Some((first, last)))
+        }
+    };
     Some(Mention {
         range: start..caret,
         query: query.to_lowercase(),
         lines,
+        file_only: word.contains('#'),
     })
 }
 
@@ -81,109 +95,138 @@ fn ranked_files<'a>(files: &'a [String], query: &str) -> Vec<&'a str> {
 pub(super) struct Mentions {
     pub connection: Option<NativeConnection>,
     active: Option<Mention>,
-    project: Option<String>,
+    root: Option<DirectoryTarget>,
     files: Vec<String>,
     selected: usize,
+    scroll: ScrollHandle,
     load: Option<Task<()>>,
 }
 
-async fn project_files(connection: NativeConnection, project: String) -> Vec<String> {
+async fn project_files(connection: NativeConnection, root: DirectoryTarget) -> Option<Vec<String>> {
     let mut directories = vec![String::new()];
     let mut files = BTreeSet::new();
     let mut seen = BTreeSet::new();
     let mut scanned = 0;
-    while let Some(path) = directories.pop() {
+    'directories: while let Some(path) = directories.pop() {
         if !seen.insert(path.clone()) {
             continue;
         }
         let target = DirectoryTarget {
-            project_directory_id: project.clone(),
-            path,
+            project_directory_id: root.project_directory_id.clone(),
+            path: match (root.path.is_empty(), path.is_empty()) {
+                (true, _) => path.clone(),
+                (_, true) => root.path.clone(),
+                _ => format!("{}/{path}", root.path),
+            },
         };
         let mut cursor = None;
         let mut restarted = false;
+        let mut entries = Vec::new();
         loop {
             let request = ListDirectory {
                 target: target.clone(),
                 cursor,
                 limit: MAX_PAGE_ENTRIES,
             };
-            let page = match connection.list_directory(request.clone()).await {
+            let has_cursor = request.cursor.is_some();
+            let listing = match connection.list_directory(request.clone()).await {
+                Err(_) => connection.list_directory(request).await,
+                listing => listing,
+            };
+            let page = match listing {
                 Ok(DirectoryListing::Page(page)) => page,
-                // A transient read or stale cursor gets one quiet retry.
-                Ok(DirectoryListing::StaleCursor) if !restarted && request.cursor.is_some() => {
+                Ok(DirectoryListing::StaleCursor) if !restarted && has_cursor => {
                     cursor = None;
                     restarted = true;
+                    // Discard the old listing, but still count the work against the scan cap.
+                    entries.clear();
                     continue;
                 }
-                Err(_) => match connection.list_directory(request).await {
-                    Ok(DirectoryListing::Page(page)) => page,
-                    _ => break,
-                },
-                _ => break,
+                _ if path.is_empty() => return None,
+                _ => continue 'directories,
             };
             for entry in page.entries.into_iter().take(MAX_SCAN_ENTRIES - scanned) {
                 scanned += 1;
-                if entry.name == ".git" {
-                    continue;
-                }
-                let name = if target.path.is_empty() {
-                    entry.name
-                } else {
-                    format!("{}/{}", target.path, entry.name)
-                };
-                match entry.kind {
-                    EntryKind::Directory => directories.push(name),
-                    EntryKind::File => {
-                        files.insert(name);
-                    }
-                    _ => {}
-                }
+                entries.push(entry);
             }
             cursor = page.next_cursor;
-            if scanned == MAX_SCAN_ENTRIES {
-                return files.into_iter().collect();
-            }
-            if cursor.is_none() {
+            if scanned == MAX_SCAN_ENTRIES || cursor.is_none() {
                 break;
             }
         }
+        for entry in entries {
+            if entry.name == ".git" {
+                continue;
+            }
+            let name = if path.is_empty() {
+                entry.name
+            } else {
+                format!("{path}/{}", entry.name)
+            };
+            match entry.kind {
+                EntryKind::Directory => directories.push(name),
+                EntryKind::File => {
+                    files.insert(name);
+                }
+                _ => {}
+            }
+        }
+        if scanned == MAX_SCAN_ENTRIES {
+            break;
+        }
     }
-    files.into_iter().collect()
+    Some(files.into_iter().collect())
 }
 
 impl Composer {
     pub(super) fn update_mentions(&mut self, cx: &mut Context<Self>) {
         let mention = self.input.read(cx).mention();
-        let project_changed = self.mentions.project != self.state.mention_project;
-        if project_changed {
+        let root_changed = self.mentions.root != self.state.mention_root;
+        if root_changed {
             self.mentions.files.clear();
-            self.mentions
-                .project
-                .clone_from(&self.state.mention_project);
+            self.mentions.root.clone_from(&self.state.mention_root);
             self.mentions.load = None;
         }
         let new_trigger = mention
             .as_ref()
             .zip(self.mentions.active.as_ref())
             .is_none_or(|(next, old)| next.range.start != old.range.start);
-        if mention != self.mentions.active {
+        if mention != self.mentions.active || root_changed {
             self.mentions.selected = 0;
+            self.mentions.scroll = ScrollHandle::new();
         }
         self.mentions.active = mention;
-        if self.mentions.active.is_some() && (new_trigger || project_changed) {
-            if let Some((connection, project)) = self
+        if self.mentions.active.is_some()
+            && self.mentions.load.is_none()
+            && (new_trigger || root_changed)
+        {
+            if let Some((connection, root)) = self
                 .mentions
                 .connection
                 .clone()
-                .zip(self.mentions.project.clone())
+                .zip(self.mentions.root.clone())
             {
-                let request = net::spawn(cx, project_files(connection, project.clone()));
+                let request = net::spawn(cx, project_files(connection, root.clone()));
                 self.mentions.load = Some(cx.spawn(async move |this, cx| {
                     let files = request.await;
                     this.update(cx, |this, cx| {
-                        if this.mentions.project.as_ref() == Some(&project) && !files.is_empty() {
+                        if this.mentions.root.as_ref() != Some(&root) {
+                            return;
+                        }
+                        this.mentions.load = None;
+                        if let Some(files) = files {
+                            let selected = this
+                                .mention_choices()
+                                .into_iter()
+                                .nth(this.mentions.selected);
                             this.mentions.files = files;
+                            let rows = this.mention_choices();
+                            this.mentions.selected = selected
+                                .and_then(|selected| rows.iter().position(|row| *row == selected))
+                                .unwrap_or(0);
+                            if !rows.is_empty() {
+                                this.mentions.scroll.scroll_to_item(this.mentions.selected);
+                            }
                             this.update_mention_keys(cx);
                             cx.notify();
                         }
@@ -204,7 +247,7 @@ impl Composer {
             .state
             .mention_agents
             .iter()
-            .filter(|name| active.lines.is_none() && name.to_lowercase().contains(&active.query))
+            .filter(|name| !active.file_only && name.to_lowercase().contains(&active.query))
             .take(4)
             .map(|name| ChipKind::Agent { name: name.clone() })
             .collect::<Vec<_>>();
@@ -258,6 +301,9 @@ impl Composer {
             Some(false) => self.mentions.selected = (at + 1) % len,
             None => self.pick_mention(rows.swap_remove(at), cx),
         }
+        if older.is_some() {
+            self.mentions.scroll.scroll_to_item(self.mentions.selected);
+        }
         cx.notify();
         true
     }
@@ -308,7 +354,8 @@ impl Composer {
             .bottom(gpui::relative(1.))
             .mb(px(super::POPUP_GAP))
             .max_h(self.popup_space())
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&self.mentions.scroll);
         let mut previous = None;
         for (index, chip) in rows.into_iter().enumerate() {
             let (agent, face, name, detail, range) = match &chip {
@@ -323,39 +370,22 @@ impl Composer {
                     });
                     (
                         false,
-                        icons::icon(icons::LU_FILE_CODE, px(13.), theme.muted).into_any_element(),
+                        Some(
+                            icons::icon(icons::LU_FILE_CODE, px(13.), theme.muted)
+                                .into_any_element(),
+                        ),
                         name.to_owned(),
                         dir.to_owned(),
                         range,
                     )
                 }
-                ChipKind::Agent { name } => {
-                    let (hue, initial) = agent_face(name);
-                    (
-                        true,
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(14.))
-                            .rounded(px(4.2))
-                            .border_1()
-                            .border_color(hue.opacity(0.24))
-                            .bg(motion::mix(theme.bg, hue, 0.17))
-                            .text_size(px(7.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(motion::mix(theme.text, hue, 0.7))
-                            .child(initial)
-                            .into_any_element(),
-                        name.clone(),
-                        "Subagent".to_owned(),
-                        None,
-                    )
-                }
+                // Agents are names only, under their "Agents" heading.
+                ChipKind::Agent { name } => (true, None, name.clone(), "Subagent".to_owned(), None),
                 _ => unreachable!(),
             };
+            let mut item = div().flex_none().flex().flex_col();
             if previous != Some(agent) && (previous.is_some() || agent) {
-                menu = menu.child(
+                item = item.child(
                     div()
                         .flex_none()
                         .px(px(8.))
@@ -369,74 +399,59 @@ impl Composer {
             }
             previous = Some(agent);
             menu = menu.child(
-                div()
-                    .id(("mention", index))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(ROW))
-                    .flex_none()
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .when(index == highlighted, |row| row.bg(theme.hover))
-                    .hover(|row| row.bg(theme.hover))
-                    .active(|row| row.bg(theme.hover))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered && this.mentions.selected != index {
-                            this.mentions.selected = index;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.pick_mention(chip.clone(), cx)
-                    }))
-                    .child(face)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .single_line()
-                            .text_size(px(TEXT_BASE))
-                            .text_color(theme.text)
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .single_line()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(theme.muted)
-                            .child(detail),
-                    )
-                    .children(range.map(|range| {
-                        div()
-                            .flex_none()
-                            .font_family(theme.mono)
-                            .text_size(px(TEXT_CAPTION))
-                            .text_color(theme.secondary)
-                            .child(range)
-                    })),
+                item.child(
+                    div()
+                        .id(("mention", index))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(ROW))
+                        .flex_none()
+                        .px(px(8.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(index == highlighted, |row| row.bg(theme.hover))
+                        .hover(|row| row.bg(theme.hover))
+                        .active(|row| row.bg(theme.hover))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered && this.mentions.selected != index {
+                                this.mentions.selected = index;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.pick_mention(chip.clone(), cx)
+                        }))
+                        .children(face)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .single_line()
+                                .text_size(px(TEXT_BASE))
+                                .text_color(theme.text)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .single_line()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(theme.muted)
+                                .child(detail),
+                        )
+                        .children(range.map(|range| {
+                            div()
+                                .flex_none()
+                                .font_family(theme.mono)
+                                .text_size(px(TEXT_CAPTION))
+                                .text_color(theme.secondary)
+                                .child(range)
+                        })),
+                ),
             );
         }
         Some(gpui::deferred(menu).priority(2).into_any_element())
     }
-}
-
-pub(super) fn agent_face(name: &str) -> (gpui::Hsla, String) {
-    const HUES: [u32; 7] = [
-        0x6aa5ff, 0x5fd0a4, 0xe0a458, 0xb994f7, 0xd98ad6, 0x58c4dc, 0xc7c76a,
-    ];
-    let hash = name.chars().fold(7usize, |hash, letter| {
-        (hash * 31 + letter as usize) % HUES.len()
-    });
-    let initial = name
-        .trim()
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
-    (gpui::rgb(HUES[hash]).into(), initial)
 }

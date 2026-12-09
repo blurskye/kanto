@@ -3,7 +3,7 @@ use super::*;
 use gpui::{AppContext, TestAppContext};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 static RUNTIME: LazyLock<tokio::runtime::Runtime> =
     LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
@@ -30,6 +30,12 @@ impl Drop for Server {
 }
 
 async fn connection() -> (Session, Server) {
+    connection_with_status_gate(None).await
+}
+
+async fn connection_with_status_gate(
+    status_gate: Option<tokio::sync::watch::Receiver<bool>>,
+) -> (Session, Server) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     // Default Open resolves to a saved human profile, not the agent sandbox.
@@ -52,6 +58,7 @@ async fn connection() -> (Session, Server) {
             let (mut socket, _) = listener.accept().await.unwrap();
             let state = server_state.clone();
             let mut events = server_events.subscribe();
+            let status_gate = status_gate.clone();
             requests.spawn(async move {
                 let mut request = Vec::new();
                 let header_end = loop {
@@ -83,21 +90,26 @@ async fn connection() -> (Session, Server) {
                 if headers.starts_with("POST /api/browser/session/stream ") {
                     assert_eq!(body["request"]["profile"], "personal");
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/stream+json\r\nConnection: close\r\n\r\n").await.unwrap();
-                    // Headers alone must not let Take run. Only the first event
-                    // confirms the daemon has attached the viewer.
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    if let Some(mut gate) = status_gate {
+                        if !*gate.borrow() {
+                            // A non-running status is observable proof that the client read
+                            // the headers, but does not confirm an attached viewer.
+                            let mut view = state.lock().unwrap().view.clone();
+                            view.phase = BrowserPhase::Ended;
+                            write_status(&mut socket, view).await;
+                            if gate.wait_for(|open| *open).await.is_err() {
+                                return;
+                            }
+                            state.lock().unwrap().view.revision += 1;
+                        }
+                    }
                     let view = {
                         let mut state = state.lock().unwrap();
                         state.streams += 1;
                         state.watching = true;
                         state.view.clone()
                     };
-                    let body = serde_json::to_vec(&BrowserStreamEvent::Status { view }).unwrap();
-                    assert!(body.len() < u16::MAX as usize);
-                    let mut frame = vec![0x82, 126];
-                    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
-                    frame.extend(body);
-                    socket.write_all(&frame).await.unwrap();
+                    write_status(&mut socket, view).await;
                     loop {
                         let mut byte = [0; 1];
                         tokio::select! {
@@ -165,7 +177,7 @@ async fn connection() -> (Session, Server) {
                                                 audible: false, muted: false, icon: None,
                                             });
                                         }
-                                        BrowserCommand::Navigate { url } => {
+                                        BrowserCommand::Navigate { url, .. } => {
                                             state.view.url = url.clone();
                                             state.view.tabs[0].url = url;
                                         }
@@ -189,6 +201,7 @@ async fn connection() -> (Session, Server) {
     });
     (
         Session {
+            machine: None,
             connection: kanto_client::http::HttpConnection::new(&origin, "test-token")
                 .unwrap()
                 .into(),
@@ -202,6 +215,15 @@ async fn connection() -> (Session, Server) {
     )
 }
 
+async fn write_status(socket: &mut tokio::net::TcpStream, view: BrowserSessionView) {
+    let body = serde_json::to_vec(&BrowserStreamEvent::Status { view, viewer: None }).unwrap();
+    assert!(body.len() < u16::MAX as usize);
+    let mut frame = vec![0x82, 126];
+    frame.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    frame.extend(body);
+    socket.write_all(&frame).await.unwrap();
+}
+
 async fn settled(browser: &Entity<BrowserView>, cx: &mut TestAppContext) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while browser.read_with(cx, |browser, _| browser.busy) {
@@ -213,15 +235,18 @@ async fn settled(browser: &Entity<BrowserView>, cx: &mut TestAppContext) {
         })
         .await;
     }
-    browser.read_with(cx, |browser, _| {
-        assert_eq!(browser.action_failure, None);
+    browser.read_with(cx, |browser, cx| {
+        assert!(!browser.address_invalid && crate::toast::shown(cx).is_none());
     });
 }
 
 #[gpui::test]
 async fn navigate_waits_for_the_viewer_and_reuses_its_stream(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
+    cx.update(|cx| {
+        cx.set_global(net::Runtime(RUNTIME.handle().clone()));
+        crate::toast::install(cx);
+    });
     let (session, server) = RUNTIME.block_on(connection());
     let browser = cx.new(|cx| BrowserView::new(session, cx));
     // A newly opened blank tab must not show an error before any navigation.
@@ -255,8 +280,12 @@ async fn navigate_waits_for_the_viewer_and_reuses_its_stream(cx: &mut TestAppCon
 #[gpui::test]
 async fn use_here_opens_a_stream_before_taking_control(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
-    let (session, server) = RUNTIME.block_on(connection());
+    cx.update(|cx| {
+        cx.set_global(net::Runtime(RUNTIME.handle().clone()));
+        crate::toast::install(cx);
+    });
+    let (status_gate, waiting) = tokio::sync::watch::channel(false);
+    let (session, server) = RUNTIME.block_on(connection_with_status_gate(Some(waiting)));
     let initial = {
         let mut state = server.state.lock().unwrap();
         state.view.input_owner = BrowserInputOwner::Person;
@@ -279,9 +308,28 @@ async fn use_here_opens_a_stream_before_taking_control(cx: &mut TestAppContext) 
     let browser = cx.new(|cx| BrowserView::new(session, cx));
     browser.update(cx, |browser, cx| {
         browser.bind(initial, 1, cx);
+        assert!(!browser.active, "an adopted page waits for selection");
         assert!(browser.held_elsewhere());
+        browser.activate(cx);
         browser.take_control(cx);
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while browser.read_with(cx, |browser, _| {
+        browser.view.as_ref().unwrap().phase != BrowserPhase::Ended
+    }) {
+        assert!(Instant::now() < deadline, "stream probe did not arrive");
+        pause(cx).await;
+    }
+    browser.read_with(cx, |browser, _| {
+        assert!(browser.busy, "Take must still be waiting for the viewer");
+        assert!(browser.stream_ready.as_ref().unwrap().borrow().is_none());
+    });
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.takes, 0);
+        assert_eq!(state.refused, 0);
+    }
+    status_gate.send_replace(true);
     settled(&browser, cx).await;
     browser.read_with(cx, |browser, _| assert!(!browser.held_elsewhere()));
     let state = server.state.lock().unwrap();
@@ -307,7 +355,10 @@ async fn page_area_resize_is_debounced_and_uses_logical_pixels_and_window_scale(
     cx: &mut TestAppContext,
 ) {
     cx.executor().allow_parking();
-    cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
+    cx.update(|cx| {
+        cx.set_global(net::Runtime(RUNTIME.handle().clone()));
+        crate::toast::install(cx);
+    });
     let (session, server) = RUNTIME.block_on(connection());
     let initial = server.state.lock().unwrap().view.clone();
     let browser = cx.new(|cx| BrowserView::new(session, cx));
@@ -368,7 +419,10 @@ async fn page_area_resize_is_debounced_and_uses_logical_pixels_and_window_scale(
 #[gpui::test]
 async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
+    cx.update(|cx| {
+        cx.set_global(net::Runtime(RUNTIME.handle().clone()));
+        crate::toast::install(cx);
+    });
     let (session, server) = RUNTIME.block_on(connection());
     let browser = cx.new(|cx| BrowserView::new(session, cx));
     let url = "https://example.org/hello";
@@ -378,10 +432,7 @@ async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppCo
         assert_eq!(browser.tab, Some(1));
         assert_eq!(browser.address.read(cx).text(), url);
         assert_eq!(browser.view.as_ref().unwrap().url, url);
-        assert!(
-            browser.loading,
-            "keep the start tiles until the first picture"
-        );
+        assert!(!browser.loading, "the tab status finished navigation");
         assert!(browser.frame_size.is_none());
         assert!(browser.picture.read(cx).frame.is_none());
     });
@@ -391,9 +442,11 @@ async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppCo
             .events
             .send(BrowserStreamEvent::Frame {
                 sequence: 1,
+                replayed: false,
                 tab,
                 width: 1,
                 height: 1,
+                fallback: true,
                 data: data.into(),
             })
             .unwrap();
@@ -407,16 +460,18 @@ async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppCo
             "the start tiles must remain visible"
         );
         assert!(browser.picture.read(cx).frame.is_none());
-        assert!(browser.loading);
-        assert_eq!(browser.action_failure, None);
+        assert!(!browser.loading);
+        assert!(!browser.address_invalid && crate::toast::shown(cx).is_none());
     });
     server
         .events
         .send(BrowserStreamEvent::Frame {
             sequence: 2,
+            replayed: false,
             tab: 1,
             width: 1,
             height: 1,
+            fallback: true,
             data: JPEG.into(),
         })
         .unwrap();
@@ -435,9 +490,11 @@ async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppCo
         .events
         .send(BrowserStreamEvent::Frame {
             sequence: 3,
+            replayed: false,
             tab: 1,
             width: 1,
             height: 1,
+            fallback: true,
             data: "invalid".into(),
         })
         .unwrap();
@@ -461,7 +518,9 @@ async fn navigate_from_a_new_view_keeps_the_requested_address(cx: &mut TestAppCo
             browser.picture.read(cx).frame.as_ref().unwrap(),
             &first
         ));
-        assert_eq!(browser.action_failure, None);
+        // The reattached page takes input at once; its last picture stays until a new one.
+        assert!(browser.page_ready() && browser.shows_page());
+        assert!(!browser.address_invalid && crate::toast::shown(cx).is_none());
         assert_eq!(browser.tab, Some(1));
         assert_eq!(browser.view.as_ref().unwrap().url, url);
     });
@@ -485,7 +544,7 @@ async fn send_status_and_wait(
     let revision = view.revision;
     server
         .events
-        .send(BrowserStreamEvent::Status { view })
+        .send(BrowserStreamEvent::Status { view, viewer: None })
         .unwrap();
     while browser.read_with(cx, |browser, _| {
         browser.view.as_ref().unwrap().revision < revision

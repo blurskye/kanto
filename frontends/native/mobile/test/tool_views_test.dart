@@ -1,11 +1,13 @@
-import 'dart:convert';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/chat/message_views.dart';
 import 'package:kanto/src/chat/tool_views.dart';
+import 'package:kanto/src/mock_icons.dart';
 import 'package:kanto/src/rust/api.dart';
+import 'package:kanto/src/sidebar/sidebar_parts.dart'
+    show RunningSpinner, WorkEnd, WorkMark;
 import 'package:kanto/src/theme.dart';
+import 'package:kanto/src/workspace/command_output.dart';
 import 'package:url_launcher_platform_interface/url_launcher_platform_interface.dart';
 
 import 'support/golden_fonts.dart';
@@ -24,7 +26,7 @@ class _Launcher extends UrlLauncherPlatform {
 void main() {
   if (autoUpdateGoldenFiles) setUpAll(loadPhoneFonts);
   testWidgets(
-    'a failed captured start keeps its status without its recorded note',
+    'a spawn that never started says so in one quiet line',
     (tester) async {
       const note = 'Child authority is no longer enabled.';
       if (autoUpdateGoldenFiles) {
@@ -42,8 +44,16 @@ void main() {
               title: 'Delegate',
               target: 'Atlas',
               state: ToolState.failed,
-              details:
-                  '$note\n\nRaw presentation:\n{"version":1,"kind":"delegate","title":"Delegate","arguments":{"agent_id":"Atlas","task":"Check the sources","background":true}}',
+              details: '$note\n\nArguments:\n{}',
+              presentation: const PhoneToolPresentation(
+                kind: 'delegate',
+                agent: 'Atlas',
+                task: 'Check the sources',
+                background: true,
+                failure: note,
+                askHasCall: false,
+                sources: [],
+              ),
               durationMs: null,
               shown: true,
               onTap: () {},
@@ -51,11 +61,13 @@ void main() {
           ),
         ),
       );
-      expect(
-        find.text('Spawned agent · Atlas · Check the sources'),
-        findsOneWidget,
-      );
-      expect(find.text(note), findsNothing);
+      expect(find.text('Atlas'), findsOneWidget);
+      expect(find.text('Check the sources'), findsOneWidget);
+      // No letter tile, no mode chip and not the machine's own words.
+      expect(find.text('A'), findsNothing);
+      expect(find.text('background'), findsNothing);
+      expect(find.textContaining(note), findsNothing);
+      expect(find.text("This agent didn't start."), findsOneWidget);
       if (autoUpdateGoldenFiles) {
         await expectLater(
           find.byType(MaterialApp),
@@ -63,9 +75,77 @@ void main() {
         );
       }
       expect(find.text('Failed'), findsOneWidget);
-      expect(tester.widget<InkWell>(find.byType(InkWell)).onTap, isNull);
+      // There is no conversation to open.
+      expect(find.byType(InkWell), findsNothing);
     },
   );
+
+  testWidgets('a spawned agent follows its run and opens its conversation', (
+    tester,
+  ) async {
+    const presentation = PhoneToolPresentation(
+      kind: 'delegate',
+      agent: 'Atlas',
+      task: 'Check the sources\nThen report back',
+      background: true,
+      workerRunId: 'run-1',
+      askHasCall: false,
+      sources: [],
+    );
+    PhoneWorker worker(PhoneWorkerStatus status) => PhoneWorker(
+      runId: 'run-1',
+      chatId: 8,
+      name: 'Atlas',
+      assignment: 'Check the sources\nThen report back',
+      status: status,
+      active: status == PhoneWorkerStatus.running,
+    );
+    final opened = <PhoneWorker>[];
+    Future<void> show(PhoneWorkerStatus status) => tester.pumpWidget(
+      MaterialApp(
+        theme: kantoTheme(Brightness.light),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(disableAnimations: true),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: ToolLine(
+            title: 'Delegate',
+            target: 'Atlas',
+            state: ToolState.succeeded,
+            details: '',
+            presentation: presentation,
+            durationMs: null,
+            shown: false,
+            minimal: true,
+            onTap: () {},
+            worker: worker(status),
+            onOpenWorker: opened.add,
+          ),
+        ),
+      ),
+    );
+
+    await show(PhoneWorkerStatus.running);
+    expect(find.byType(RunningSpinner), findsOneWidget);
+    expect(find.text('Atlas'), findsOneWidget);
+    expect(find.text('Check the sources'), findsOneWidget);
+
+    await show(PhoneWorkerStatus.done);
+    expect(find.byType(RunningSpinner), findsNothing);
+    expect(
+      tester.widget<WorkMark>(find.byType(WorkMark)).end,
+      WorkEnd.done,
+    );
+    expect(find.text('Failed'), findsNothing);
+    await tester.tap(find.text('Check the sources'));
+    expect(opened.single.runId, 'run-1');
+
+    await show(PhoneWorkerStatus.failed);
+    // It started, so its conversation says what happened.
+    expect(find.text('Failed'), findsOneWidget);
+    expect(find.text("This agent didn't start."), findsNothing);
+  });
 
   testWidgets('error notices stay out of the transcript', (tester) async {
     await tester.pumpWidget(
@@ -76,6 +156,52 @@ void main() {
       ),
     );
     expect(find.text('Private run reason'), findsNothing);
+  });
+
+  testWidgets('a sent reminder names the prompts it sent', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kantoTheme(Brightness.light),
+        home: const Scaffold(
+          body: NoticeLine(
+            text: 'Stay in budget.',
+            kind: NoticeKind.reminder,
+            names: ['Stay in budget', 'Cite sources'],
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Reminded: Stay in budget, Cite sources'), findsOneWidget);
+    await tester.tap(find.text('Reminded: Stay in budget, Cite sources'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stay in budget.'), findsOneWidget);
+  });
+
+  testWidgets('a sent reminder is a quiet line that opens to its text', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kantoTheme(Brightness.light),
+        home: const Scaffold(
+          body: NoticeLine(
+            text: 'Stay in budget.\nAsk before spending.',
+            kind: NoticeKind.reminder,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Reminded'), findsOneWidget);
+    expect(find.byType(MockIcon), findsNWidgets(2));
+    expect(find.text('Stay in budget.\nAsk before spending.'), findsNothing);
+
+    await tester.tap(find.text('Reminded'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stay in budget.\nAsk before spending.'), findsOneWidget);
+
+    await tester.tap(find.text('Reminded'));
+    await tester.pumpAndSettle();
+    expect(find.text('Stay in budget.\nAsk before spending.'), findsNothing);
   });
 
   testWidgets('other Delegate calls keep their ordinary disclosure', (
@@ -92,6 +218,7 @@ void main() {
             state: ToolState.succeeded,
             details:
                 'ok\n\nRaw presentation:\n{"kind":"delegate","arguments":{"run_id":"sources-run","message":"Continue"}}',
+            presentation: const PhoneToolPresentation(kind: 'delegate', askHasCall: false, sources: []),
             durationMs: null,
             shown: false,
             onTap: () => tapped = true,
@@ -101,6 +228,77 @@ void main() {
     );
     await tester.tap(find.text('Delegate Sisyphus'));
     expect(tapped, isTrue);
+  });
+
+  testWidgets('a background command opens its output instead of details', (
+    tester,
+  ) async {
+    final job = 'job-${'0' * 31}7';
+    final opened = <CommandJob>[];
+    var toggled = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kantoTheme(Brightness.dark),
+        home: Scaffold(
+          body: ToolLine(
+            title: 'Run command',
+            target: 'pytest',
+            state: ToolState.succeeded,
+            details: '{"job_id":"$job","status":"running"}',
+            presentation: PhoneToolPresentation(
+              kind: 'command',
+              askHasCall: false,
+              sources: const [],
+              jobId: job,
+            ),
+            durationMs: null,
+            shown: false,
+            onTap: () => toggled = true,
+            onOpenOutput: opened.add,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Started pytest in background'));
+    expect(opened, [(id: job, command: 'pytest')]);
+    expect(toggled, isFalse);
+  });
+
+  testWidgets('a background command says where it is', (tester) async {
+    Future<void> show(PhoneJobState state) => tester.pumpWidget(
+      MaterialApp(
+        theme: kantoTheme(Brightness.dark),
+        home: Scaffold(
+          body: ToolLine(
+            title: 'Run command',
+            target: 'pytest',
+            state: ToolState.succeeded,
+            details: '',
+            presentation: PhoneToolPresentation(
+              kind: 'command',
+              askHasCall: false,
+              sources: const [],
+              jobId: 'job-1',
+            ),
+            durationMs: null,
+            shown: false,
+            minimal: true,
+            onTap: () {},
+            jobState: state,
+          ),
+        ),
+      ),
+    );
+    await show(PhoneJobState.running);
+    expect(find.text('Running pytest in background'), findsOneWidget);
+    expect(find.text('Running'), findsNothing);
+    await show(PhoneJobState.done);
+    expect(find.text('Ran pytest in background'), findsOneWidget);
+    await show(PhoneJobState.failed);
+    expect(find.text('Run pytest in background'), findsOneWidget);
+    expect(find.text('Failed'), findsOneWidget);
+    await show(PhoneJobState.stopped);
+    expect(find.text('Stopped'), findsOneWidget);
   });
 
   test(
@@ -130,16 +328,6 @@ void main() {
     final launcher = _Launcher();
     UrlLauncherPlatform.instance = launcher;
     addTearDown(() => UrlLauncherPlatform.instance = previous);
-    final details =
-        'Raw presentation:\n${jsonEncode({
-          'kind': 'search',
-          'sources': {
-            'links': [
-              {'title': 'Safe', 'url': 'https://example.org/research'},
-              {'title': 'Unsafe', 'url': 'javascript:alert(1)'},
-            ],
-          },
-        })}';
     await tester.pumpWidget(
       MaterialApp(
         theme: kantoTheme(Brightness.light),
@@ -148,7 +336,15 @@ void main() {
             title: 'Search',
             target: null,
             state: ToolState.succeeded,
-            details: details,
+            details: '',
+            presentation: const PhoneToolPresentation(
+              kind: 'search',
+              askHasCall: false,
+              sources: [
+                PhoneToolSource(title: 'Safe', url: 'https://example.org/research'),
+                PhoneToolSource(title: 'Unsafe', url: 'javascript:alert(1)'),
+              ],
+            ),
             durationMs: null,
             shown: true,
             onTap: () {},
@@ -173,8 +369,17 @@ void main() {
             title: 'Claude web search',
             target: null,
             state: ToolState.succeeded,
-            details:
-                'Raw presentation:\n{"kind":"search","sources":{"links":[{"title":"Source","url":"https://example.org/research"}]}}',
+            details: '',
+            presentation: const PhoneToolPresentation(
+              kind: 'search',
+              askHasCall: false,
+              sources: [
+                PhoneToolSource(
+                  title: 'Source',
+                  url: 'https://example.org/research',
+                ),
+              ],
+            ),
             durationMs: null,
             shown: true,
             onTap: () {},
@@ -184,6 +389,30 @@ void main() {
     );
     expect(find.text('Source'), findsOneWidget);
     expect(find.text('https://example.org/research'), findsOneWidget);
+
+    {
+      const details =
+          'Plain output\n\nRaw presentation:\n{"kind":"search"}';
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ToolLine(
+              title: 'Claude web search',
+              target: null,
+              state: ToolState.succeeded,
+              details: details,
+              durationMs: null,
+              shown: true,
+              onTap: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.text(details), findsOneWidget);
+      expect(find.text('Raw output'), findsNothing);
+      expect(find.text('Source'), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
   });
 
   testWidgets('the failed group count has the mock eight-pixel gap', (
@@ -209,7 +438,7 @@ void main() {
     );
   });
 
-  testWidgets('Minimal hides status, chevron and output until tapped', (
+  testWidgets('Minimal hides output until tapped; success has no word', (
     tester,
   ) async {
     var open = false;
@@ -223,6 +452,7 @@ void main() {
               target: 'sources',
               state: ToolState.succeeded,
               details: 'result\n\nRaw presentation:\n{"kind":"search"}',
+              presentation: const PhoneToolPresentation(kind: 'search', askHasCall: false, sources: []),
               durationMs: null,
               shown: open,
               minimal: !open,
@@ -236,7 +466,8 @@ void main() {
     expect(find.byType(SelectableText), findsNothing);
     await tester.tap(find.byType(InkWell));
     await tester.pumpAndSettle();
-    expect(find.text('Done'), findsOneWidget);
+    // Success never gets a word, opened or not.
+    expect(find.text('Done'), findsNothing);
     expect(find.text('Raw output'), findsOneWidget);
     await tester.tap(find.text('Raw output'));
     await tester.pumpAndSettle();

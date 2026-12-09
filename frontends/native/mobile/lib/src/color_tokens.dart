@@ -27,6 +27,8 @@ class KantoColors {
     required this.success,
     required this.diffAdd,
     required this.diffRemove,
+    required this.diffAddText,
+    required this.diffRemoveText,
     required this.switchTrack,
   });
 
@@ -50,6 +52,8 @@ class KantoColors {
     success: Color(0xFF78C995),
     diffAdd: Color(0xFF173B27),
     diffRemove: Color(0xFF4A211F),
+    diffAddText: Color(0xFF78C995),
+    diffRemoveText: Color(0xFFFF9DA6),
     switchTrack: Color(0xFF707070),
   );
 
@@ -73,6 +77,8 @@ class KantoColors {
     success: Color(0xFF246F40),
     diffAdd: Color(0xFFDFF3E6),
     diffRemove: Color(0xFFF8DFDD),
+    diffAddText: Color(0xFF246F40),
+    diffRemoveText: Color(0xFFA9323B),
     switchTrack: Color(0xFF85857F),
   );
 
@@ -83,32 +89,16 @@ class KantoColors {
     return forAppearance(
       isDark,
       palette: isDark ? preferences?.themeDark : preferences?.themeLight,
-      accent: preferences?.accent,
-      diff: preferences?.diffColors,
     );
   }
 
-  static KantoColors forAppearance(
-    bool isDark, {
-    int? palette,
-    int? accent,
-    int? diff,
-  }) {
+  static KantoColors forAppearance(bool isDark, {int? palette}) {
     final base = isDark ? dark : light;
-    if ((palette ?? 0) == 0 && accent == null && (diff ?? 0) == 0) return base;
+    if ((palette ?? 0) == 0) return base;
     Color surface(Color original, double darkL, double lightL) =>
         (palette ?? 0) == 0
         ? original
         : paletteSurface(palette!, isDark ? darkL : lightL);
-    final difference = switch ((diff, isDark)) {
-      (1, true) => [0x6cb6ff, 0xffad5c, 0x132f4c, 0x4a2d10],
-      (1, false) => [0x1f63c4, 0xb35400, 0xdbeaff, 0xfde6cf],
-      (2, true) => [0xa6f4c0, 0xffbcc2, 0x1e5b36, 0x6b2723],
-      (2, false) => [0x0f5127, 0x86141f, 0xbfe9cd, 0xf5c4bf],
-      _ => null,
-    };
-    Color differenceColor(int i, Color fallback) =>
-        difference == null ? fallback : Color(0xff000000 | difference[i]);
     return KantoColors(
       canvas: surface(base.canvas, .215, .975),
       sidebar: surface(base.sidebar, .185, .95),
@@ -123,21 +113,23 @@ class KantoColors {
       textSecondary: base.textSecondary,
       textMuted: base.textMuted,
       textInverse: base.textInverse,
-      link: accent != null
-          ? Color(0xff000000 | accent)
-          : (palette ?? 0) == 0
-          ? base.link
-          : paletteAccent(palette, isDark),
-      danger: differenceColor(1, base.danger),
-      success: differenceColor(0, base.success),
+      link: (palette ?? 0) == 0 ? base.link : paletteAccent(palette, isDark),
+      danger: base.danger,
+      success: base.success,
       warning: base.warning,
-      diffAdd: differenceColor(2, base.diffAdd),
-      diffRemove: differenceColor(3, base.diffRemove),
+      diffAdd: base.diffAdd,
+      diffRemove: base.diffRemove,
+      diffAddText: base.diffAddText,
+      diffRemoveText: base.diffRemoveText,
       switchTrack: base.switchTrack,
     );
   }
 
   Color get chatCanvas => canvas;
+
+  /// `--accent`: filled controls and counts, and the link colour of a theme
+  /// palette.
+  Color get accent => link == dark.link ? const Color(0xff2f80ed) : link;
   // The phone shell overrides these tokens without changing Settings.
   Color get navigationCanvas =>
       sidebar == dark.sidebar ? const Color(0xff141414) : sidebar;
@@ -189,6 +181,8 @@ class KantoColors {
   final Color success;
   final Color diffAdd;
   final Color diffRemove;
+  final Color diffAddText;
+  final Color diffRemoveText;
 
   /// The track of a switch and the account circle.
   final Color switchTrack;

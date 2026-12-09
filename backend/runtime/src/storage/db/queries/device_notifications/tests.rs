@@ -40,7 +40,6 @@ async fn accepted(db: &Database, occurrence: &str, with_capture: bool) -> TaskHa
             state: OccurrenceState::Admitting,
             reason: None,
             manual_key: None,
-            source_run: None,
         }
     )
     .await
@@ -224,8 +223,8 @@ async fn restart_reconciliation_publishes_fast_terminal_once_but_baseline_never_
             .await
             .unwrap()
     );
-    schedules::recover(&db).await.unwrap();
-    schedules::recover(&db).await.unwrap();
+    schedules::recover(&db, 0).await.unwrap();
+    schedules::recover(&db, 0).await.unwrap();
     let p = events(&db, "owner").await;
     assert_eq!(p.events.len(), 2);
     assert_eq!(p.events[1].kind, NotificationKind::Schedule);
@@ -385,4 +384,171 @@ async fn page_bound_and_current_revocation_are_real_database_predicates() {
         .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn scheduled_outcomes_use_committed_facts_even_when_binding_loses_the_race() {
+    use kanto_contracts::{
+        providers::ProviderFailureReason,
+        runs::AgentEvent,
+        schedules::{ResultDelivery, ScheduleOutcome},
+    };
+    for (report, event, terminal, expected) in [
+        (
+            false,
+            None,
+            TerminalStatus::Completed,
+            ScheduleOutcome::Done,
+        ),
+        (
+            true,
+            None,
+            TerminalStatus::Completed,
+            ScheduleOutcome::NothingChanged,
+        ),
+        (
+            true,
+            Some(AgentEvent::RetryScheduled {
+                turn: 0,
+                attempt: 1,
+                max: 2,
+                delay_ms: 100,
+                reason: ProviderFailureReason::Overloaded,
+                user_started: false,
+            }),
+            TerminalStatus::Completed,
+            ScheduleOutcome::Failed,
+        ),
+        (
+            false,
+            Some(AgentEvent::ToolResult {
+                call_id: "broken".into(),
+                name: "fixture".into(),
+                target: None,
+                presentation_json: None,
+                output: "tool error".into(),
+                ok: false,
+                outcome: None,
+                duration_ms: None,
+            }),
+            TerminalStatus::Completed,
+            ScheduleOutcome::Failed,
+        ),
+        (
+            true,
+            Some(AgentEvent::Error {
+                message: "503".into(),
+            }),
+            TerminalStatus::Failed,
+            ScheduleOutcome::Failed,
+        ),
+    ] {
+        let db = fixture().await;
+        let handle = accepted(&db, "outcome", true).await;
+        let result: i64 = sqlx::query_scalar(
+            "insert into messages(chat_id,role,content) values(9,'assistant','Done') returning id",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if report {
+            assert!(schedules::report_no_change(&db, &handle.run_id)
+                .await
+                .unwrap());
+        }
+        if let Some(event) = event {
+            crate::runs::events::append_event(&db, &handle.run_id, &event)
+                .await
+                .unwrap();
+        }
+        assert!(
+            crate::runs::lifecycle::settle(&db, &handle.run_id, terminal, None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !crate::runs::lifecycle::settle(&db, &handle.run_id, terminal, None)
+                .await
+                .unwrap()
+        );
+        schedules::bind_work(&db, "outcome", &handle).await.unwrap();
+        schedules::bind_work(&db, "outcome", &handle).await.unwrap();
+        let rows =
+            schedules::activity_page(&db, "owner", "00000000-0000-4000-8000-000000000071", None)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.outcome, Some(expected));
+        assert_eq!(rows[0].1.work.as_ref(), Some(&handle));
+        let notices = events(&db, "owner").await.events;
+        if expected.is_quiet() {
+            assert!(notices.is_empty());
+            assert_eq!(rows[0].1.delivery, ResultDelivery::NotSent);
+            let seen: i64 = sqlx::query_scalar(
+                "select seen_through from chat_seen where chat_id=9 and owner_id='owner'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(seen, result);
+        } else {
+            assert_eq!(rows[0].1.delivery, ResultDelivery::Unknown);
+            assert_eq!(
+                notices
+                    .iter()
+                    .filter(|n| n.kind == NotificationKind::Schedule)
+                    .count(),
+                1
+            );
+            assert!(notices.iter().any(|n| n.kind
+                == if expected == ScheduleOutcome::Failed {
+                    NotificationKind::Failure
+                } else {
+                    NotificationKind::Completion
+                }));
+            let last: i64 = sqlx::query_scalar("select max(id) from messages where chat_id=9")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+            let mut tx = db.write_transaction().await.unwrap();
+            assert!(
+                crate::storage::db::queries::conversations::chats::mark_seen_in(
+                    &mut tx, "owner", 9, last
+                )
+                .await
+                .unwrap()
+            );
+            tx.commit().await.unwrap();
+            let rows = schedules::activity_page(
+                &db,
+                "owner",
+                "00000000-0000-4000-8000-000000000071",
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rows[0].1.delivery, ResultDelivery::Sent);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pending_question_is_a_blocked_schedule_until_resolved() {
+    use kanto_contracts::schedules::ScheduleOutcome;
+    let db = fixture().await;
+    let handle = accepted(&db, "wait", true).await;
+    schedules::bind_work(&db, "wait", &handle).await.unwrap();
+    sqlx::query("insert into pending_questions(id,chat_id,run_id,tool_call_id,questions_json,created_at,status) values('wait',9,'accepted-run','call','[]',1,'pending')")
+        .execute(db.pool()).await.unwrap();
+    let history =
+        || schedules::activity_page(&db, "owner", "00000000-0000-4000-8000-000000000071", None);
+    assert_eq!(
+        history().await.unwrap()[0].1.outcome,
+        Some(ScheduleOutcome::Blocked)
+    );
+    sqlx::query("update pending_questions set status='answered' where id='wait'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(history().await.unwrap()[0].1.outcome, None);
 }

@@ -2,7 +2,7 @@
 //! loopback-only; no native engine, inference, alternate runtime or fake proof.
 use crate::{
     auth::http::HttpState,
-    host::{harness_mcp::MCP, headless_frontend, router, Router},
+    host::{headless_frontend, router, Router, ENGINE_MCP_PATH},
 };
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -40,7 +40,7 @@ use kanto_runtime::{
 use serde_json::{json, Value};
 use std::{
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -53,7 +53,6 @@ use tower::ServiceExt;
 const WAIT: Duration = Duration::from_secs(10);
 const CHILD: &str = "KANTO_REGISTERED_HTTP_MCP_FIXTURE";
 const FILTER: &str = "host::tests::harness_mcp::registered::registered_mcp_uses_original_owner_through_full_http_router";
-const EXECUTED: &str = "REGISTERED_HTTP_MCP_CHILD_EXECUTED";
 const PROMPT: &str = "  original 雪 e\u{301}\r\n\r|▎\0\n";
 const EXACT: &str = "  原文 e\u{301} 👩‍💻|▎\n末尾\n";
 
@@ -70,71 +69,11 @@ fn created_exact(path: &str) -> String {
 
 #[test]
 fn registered_mcp_uses_original_owner_through_full_http_router() {
-    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+    crate::test_directory::run_in_child(CHILD, FILTER, &[], |root| {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(Box::pin(check()));
-        println!("{EXECUTED}");
-        return;
-    }
-    use std::os::unix::fs::DirBuilderExt;
-    let root = std::env::temp_dir().join(format!(
-        "kanto-registered-http-mcp-{:032x}",
-        rand::random::<u128>()
-    ));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .unwrap();
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command.env_clear();
-    for key in [
-        "PATH",
-        "LD_LIBRARY_PATH",
-        "SSL_CERT_FILE",
-        "NIX_SSL_CERT_FILE",
-        "LANG",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
-    }
-    for key in [
-        "HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-        "KANTO_DATA_DIR",
-        "TMPDIR",
-    ] {
-        command.env(key, &root);
-    }
-    let output = command
-        .args(["--exact", FILTER, "--nocapture"])
-        .env(CHILD, "1")
-        .env("NO_PROXY", "localhost,127.0.0.1,::1")
-        .current_dir(&root)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "registered HTTP MCP child failed in {}:\n{}\n{}",
-        root.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains(EXECUTED),
-        "child must complete the real assertions"
-    );
-    assert!(
-        stdout.contains("test result: ok. 1 passed;"),
-        "exact child filter must run one test, not zero"
-    );
-    std::fs::remove_dir_all(root).unwrap();
+            .block_on(Box::pin(check(root)));
+    });
 }
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
@@ -170,13 +109,7 @@ struct Fixture {
     peer: AbortTask<()>,
 }
 impl Fixture {
-    async fn new() -> Self {
-        let root = PathBuf::from(std::env::var_os("HOME").unwrap());
-        assert_eq!(
-            std::env::current_dir().unwrap(),
-            root,
-            "owned child cwd and HOME agree"
-        );
+    async fn new(root: &Path) -> Self {
         let models = Arc::new(AtomicUsize::new(0));
         let inference = Arc::new(AtomicUsize::new(0));
         let discovered = models.clone();
@@ -198,9 +131,12 @@ impl Fixture {
         let peer = AbortTask(tokio::spawn(async move {
             axum::serve(listener, provider).await.unwrap();
         }));
+        // The isolated config root can hold the fallback vault, outside installation data.
+        let data_dir = root.join("data");
+        std::fs::create_dir(&data_dir).unwrap();
         let store = bounded(DurableStore::connect_at(
-            &format!("sqlite://{}", root.join("fixture.sqlite3").display()),
-            &root,
+            &format!("sqlite://{}", data_dir.join("fixture.sqlite3").display()),
+            &data_dir,
         ))
         .await
         .unwrap();
@@ -218,7 +154,7 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let resources = RuntimeResources::from_store(store.clone(), &root).unwrap();
+        let resources = RuntimeResources::from_store(store.clone(), &data_dir).unwrap();
         let login = bounded(
             store
                 .identity()
@@ -289,7 +225,8 @@ impl Fixture {
         .await
         .unwrap();
         quiet.preferences.subagents_enabled = false;
-        quiet.preferences.codemode = kanto_contracts::configuration::Codemode::Off;
+        quiet.preferences.model_rules.all.codemode =
+            Some(kanto_contracts::configuration::Codemode::Off);
         bounded(kanto_runtime::configuration::service::save_verified(
             &resources, &caller, quiet,
         ))
@@ -382,7 +319,7 @@ fn rpc(id: u64, method: &str, params: Value) -> Vec<u8> {
 }
 fn mcp_request(token: &str, session: Option<&str>, body: Body) -> Request<Body> {
     let mut builder = Request::builder()
-        .uri(MCP)
+        .uri(ENGINE_MCP_PATH)
         .method("POST")
         .header("host", "kanto.test")
         .header("origin", "https://kanto.test")
@@ -500,9 +437,16 @@ async fn ready(f: &Fixture, registered: &RegisteredMcp) -> String {
     session
 }
 
+#[derive(Debug, PartialEq)]
+struct CanonicalReplay {
+    events: Value,
+    messages: Vec<kanto_runtime::conversations::StoredMessage>,
+    goal: Value,
+}
+
 // Full canonical checkpoint, including event sequence, replay/presentation and
 // goal state. ExecutionFacts Debug deliberately does not print the snapshot.
-async fn canonical(f: &Fixture, run: &str, chat: i64) -> (ExecutionFacts, Value) {
+async fn canonical(f: &Fixture, run: &str, chat: i64) -> (ExecutionFacts, CanonicalReplay) {
     let database = &f.resources.store.database;
     let facts = bounded(execution_facts(database, run)).await;
     let events = bounded(kanto_runtime::runs::events::events_after(database, run, 0))
@@ -516,7 +460,11 @@ async fn canonical(f: &Fixture, run: &str, chat: i64) -> (ExecutionFacts, Value)
         .unwrap();
     (
         facts,
-        json!({"events":events,"messages":messages,"goal":goal}),
+        CanonicalReplay {
+            events: json!(events),
+            messages,
+            goal: json!(goal),
+        },
     )
 }
 fn assert_spent(before: &ExecutionFacts, after: &ExecutionFacts) {
@@ -724,6 +672,44 @@ async fn framing_denials(f: &Fixture, registered: &RegisteredMcp, session: &str)
     let run = registered.run_id();
     let chat = registered.request().chat_id();
     let before = canonical(f, run, chat).await;
+    let mut ping = rpc(4, "ping", json!({}));
+    ping.resize(MCP_BODY_LIMIT - 1, b' ');
+    let reply = json_reply(
+        f,
+        mcp_request(registered.token(), Some(session), Body::from(ping.clone())),
+        session,
+    )
+    .await;
+    assert_eq!(reply, json!({"jsonrpc":"2.0","id":4,"result":{}}));
+    ping.push(b' ');
+    denied(
+        f,
+        mcp_request(registered.token(), Some(session), Body::from(ping)),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        b"",
+    )
+    .await;
+    for params in [
+        json!({"name":"file_patch","arguments":[]}),
+        json!({"name":"unknown-fixture-tool","arguments":{}}),
+    ] {
+        let reply = json_reply(
+            f,
+            mcp_request(
+                registered.token(),
+                Some(session),
+                Body::from(rpc(5, "tools/call", params)),
+            ),
+            session,
+        )
+        .await;
+        assert_eq!(
+            reply,
+            json!({"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"Invalid MCP tool name or arguments."}})
+        );
+    }
+    assert_eq!(canonical(f, run, chat).await, before);
+
     let bytes = rpc(
         3,
         "tools/call",
@@ -867,7 +853,7 @@ async fn framing_denials(f: &Fixture, registered: &RegisteredMcp, session: &str)
                 StatusCode::METHOD_NOT_ALLOWED
             }
             "query" => {
-                *request.uri_mut() = format!("{MCP}?replay=1").parse().unwrap();
+                *request.uri_mut() = format!("{ENGINE_MCP_PATH}?replay=1").parse().unwrap();
                 StatusCode::BAD_REQUEST
             }
             _ => unreachable!(),
@@ -1220,6 +1206,25 @@ async fn session_denial_precedes_body(f: &Fixture) {
     let registered = f.admit("registered-http-session-preflight").await;
     let run = registered.run_id().to_owned();
     let chat = registered.request().chat_id();
+    for (id, params) in [(10, json!({})), (11, json!({"protocolVersion": 1}))] {
+        let response = send(
+            f,
+            mcp_request(
+                registered.token(),
+                None,
+                Body::from(rpc(id, "initialize", params)),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("mcp-session-id"));
+        let bytes = bounded(to_bytes(response.into_body(), MCP_BODY_LIMIT))
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["id"], id);
+        assert_eq!(payload["error"]["code"], -32602);
+    }
     let session = ready(f, &registered).await;
     assert_ne!(session, "foreign-session");
     let before = canonical(f, &run, chat).await;
@@ -1290,8 +1295,8 @@ async fn blocked_bodies_wake_on_original_runtime_stop(f: &Fixture) {
     owner_retired(f, &run).await;
 }
 
-async fn check() {
-    let mut f = Fixture::new().await;
+async fn check(root: &Path) {
+    let mut f = Fixture::new(root).await;
     let memory = bounded(
         kanto_runtime::memory::service::MemoryService::for_principal(
             &f.resources.store.database,
@@ -1305,7 +1310,7 @@ async fn check() {
     .unwrap();
     let memory_before = bounded(memory.settings_snapshot()).await.unwrap();
     assert!(
-        !memory_before.settings.mode.enabled(),
+        !memory_before.settings.layers.agent,
         "memory remains disabled unless explicitly opted in"
     );
     let configuration = bounded(kanto_runtime::configuration::service::load(

@@ -2,9 +2,10 @@
 //! needs. A watch keeps its state for the life of one run.
 
 use crate::api::{
-    ActiveRun, ChatGoal, ChatHistory, ChatSidebar, ChatSummary, DraftState, EarlierRows,
-    GoalIntent, PhoneRowStatus, PhoneUsageAccount, PhoneUsageLimit, ProjectGroup, RunOutcome,
-    RunStatus, RunUpdate, SendOutcome,
+    ActiveRun, AskedChatView, ChatEditSnapshot, ChatGoal, ChatHistory, ChatSendFailure,
+    ChatSidebar, ChatSummary, DraftState, EarlierRows, GoalIntent, PhoneRowStatus,
+    PhoneUsageAccount, PhoneUsageLimit, ProjectGroup, RememberedChatSummary, RowTime, RowWriter,
+    RunOutcome, RunStatus, RunUpdate, SendOutcome,
 };
 use crate::frb_generated::StreamSink;
 use crate::machines::{self, describe};
@@ -21,15 +22,15 @@ use kanto_client::{
     conversations::{drafts::ComposerDraftConnection, ConversationConnection, SteerChatError},
     iroh::IrohConnection,
     providers::ProviderAccountsConnection,
-    runs::RunHistoryConnection,
+    service::{ServiceConnection, Transport},
 };
 use kanto_contracts::{
     attention::AttentionFeed,
     conversations::{
-        browse::ChatPlacement,
+        browse::{ChatGroup, ChatPageRequest, ChatPlacement},
         drafts::{ComposerDraft, SaveComposerDraft},
-        sessions::{ChatProjectChange, StoredMessage},
-        transcript::{ContentRequest, TranscriptEntry, TranscriptRequest, PAGE_SIZE},
+        sessions::{ChatProjectChange, StoredChatSummary},
+        transcript::{TranscriptEntry, TranscriptRequest, PAGE_SIZE},
     },
     runs::{
         access::AccessScope,
@@ -39,7 +40,7 @@ use kanto_contracts::{
             ComposerDraftDisposition, ComposerSubmissionReceipt, ComposerSubmissionReference,
             ComposerSubmissionStatus, SubmitComposerRun,
         },
-        AgentChatIntent, AgentRunInspection, AgentRunMode, RunLifecycleState, RunStop,
+        AgentChatIntent, AgentRunInspection, AgentRunMode, RunStop,
     },
 };
 use kanto_frontend_shared::commands::goal::{self, GoalCommand};
@@ -50,7 +51,7 @@ use kanto_frontend_shared::presentation::{
     runtime_selection::is_ready,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 use tokio::time::sleep;
 
 const ACTIVE_CHECK_CONCURRENCY: usize = 6;
@@ -64,17 +65,155 @@ const MAX_BOUNDARY_PAGES: usize = 50;
 struct Page {
     items: Vec<Item>,
     next_before: Option<i64>,
+    last_message_id: Option<i64>,
+    started_by: Option<String>,
+    times: Vec<RowTime>,
+    writers: Vec<RowWriter>,
 }
 
-pub(crate) async fn list(machine_id: String) -> Result<ChatSidebar, String> {
+pub(crate) async fn list(machine_id: String) -> Result<Vec<ProjectGroup>, String> {
     let connection = machines::connection(&machine_id)?;
-    let projects = connection.list_projects().await.map_err(describe)?;
-    let (chats, revision) = connection
-        .all_chats_with_revision()
+    let chats = connection.all_chats().await.map_err(describe)?;
+    groups(&connection, chats).await
+}
+
+pub(crate) async fn sidebar(
+    machine_id: String,
+    after: Option<String>,
+) -> Result<ChatSidebar, String> {
+    let connection = machines::connection(&machine_id)?;
+    let after = after
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| describe(ClientError::InvalidRequest))?;
+    let page = connection
+        .chat_page(ChatPageRequest {
+            group: ChatGroup::All,
+            query: String::new(),
+            after,
+            limit: 100,
+        })
         .await
         .map_err(describe)?;
+    let next = page
+        .next
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| describe(ClientError::InvalidResponse))?;
+    let groups = groups(&connection, page.chats).await?;
+    Ok(ChatSidebar {
+        revision: page.revision,
+        groups,
+        next,
+    })
+}
+
+pub(crate) async fn remembered(
+    machine_id: String,
+    chat_id: i64,
+) -> Result<Option<RememberedChatSummary>, String> {
+    remembered_from(&machines::connection(&machine_id)?, chat_id).await
+}
+
+async fn remembered_from<T: Transport>(
+    connection: &ServiceConnection<T>,
+    chat_id: i64,
+) -> Result<Option<RememberedChatSummary>, String> {
+    let chats = connection
+        .chat_summaries(&[chat_id])
+        .await
+        .map_err(describe)?;
+    Ok(chats.into_iter().next().map(remembered_row))
+}
+
+/// The project chat a bot asked: its status and, once settled, what the
+/// project's agent said last. A gone chat reads as idle with no chat.
+pub(crate) async fn asked(machine_id: String, chat_id: i64) -> Result<AskedChatView, String> {
+    let connection = machines::connection(&machine_id)?;
+    let stored = connection
+        .chat_summaries(&[chat_id])
+        .await
+        .map_err(describe)?
+        .into_iter()
+        .next();
+    let Some(stored) = stored else {
+        return Ok(AskedChatView {
+            chat: None,
+            status: PhoneRowStatus::Idle,
+            answer: None,
+            answered_at: None,
+        });
+    };
+    let (running, attention) =
+        futures_util::join!(connection.active_run(chat_id), connection.attention());
+    let running = matches!(running, Ok(Some(_)));
+    // A failed attention read must not hide the chat's own state.
+    let attention = attention.unwrap_or_else(|_| AttentionFeed {
+        rows: Vec::new(),
+        count: 0,
+    });
+    let status = phone_status(row_status(&facts_from(&attention, &stored, running)));
+    let settled = matches!(status, PhoneRowStatus::Done | PhoneRowStatus::Idle);
+    let reply = if settled {
+        connection
+            .transcript_page(TranscriptRequest {
+                chat_id,
+                before: None,
+                through: i64::MAX,
+                limit: PAGE_SIZE,
+            })
+            .await
+            .ok()
+            .and_then(|page| last_reply(&page.entries))
+    } else {
+        None
+    };
+    let (answer, answered_at) = reply.unzip();
+    Ok(AskedChatView {
+        chat: Some(remembered_row(stored)),
+        status,
+        answer,
+        answered_at: answered_at.flatten(),
+    })
+}
+
+/// The newest non-empty reply of the chat's agent, with when it came.
+fn last_reply(entries: &[TranscriptEntry]) -> Option<(String, Option<i64>)> {
+    entries
+        .iter()
+        .rev()
+        .map(|entry| &entry.message)
+        .find(|message| message.role == "assistant" && !message.content.trim().is_empty())
+        .map(|message| (message.content.clone(), message.created_at))
+}
+
+fn remembered_row(chat: StoredChatSummary) -> RememberedChatSummary {
+    RememberedChatSummary {
+        project_id: chat.project_id,
+        chat: ChatSummary {
+            id: chat.id,
+            title: chat.title,
+            bot_ids: chat.bot_ids,
+            updated_at: parse_timestamp(&chat.updated_at),
+            seen_through: chat.seen_through,
+            last_message_id: chat.last_message_id,
+            unread: chat.unread,
+            running_run_id: None,
+            status: None,
+            bot_status: None,
+        },
+    }
+}
+
+async fn groups(
+    connection: &IrohConnection,
+    chats: Vec<StoredChatSummary>,
+) -> Result<Vec<ProjectGroup>, String> {
+    let projects = connection.list_projects().await.map_err(describe)?;
     let (mut running, attention) = futures_util::join!(
-        running_runs(&connection, chats.iter().map(|chat| chat.id).collect()),
+        running_runs(connection, chats.iter().map(|chat| chat.id).collect()),
         connection.attention(),
     );
     // A failed attention read must not hide the chat list or its seen cursors.
@@ -106,6 +245,7 @@ pub(crate) async fn list(machine_id: String) -> Result<ChatSidebar, String> {
             bot_status: Some(bot_status),
             seen_through: chat.seen_through,
             last_message_id: chat.last_message_id,
+            unread: chat.unread,
             id: chat.id,
             title: chat.title,
             bot_ids: chat.bot_ids,
@@ -122,13 +262,12 @@ pub(crate) async fn list(machine_id: String) -> Result<ChatSidebar, String> {
     if !loose.chats.is_empty() {
         groups.push(loose);
     }
-    Ok(ChatSidebar { revision, groups })
+    Ok(groups)
 }
 
-fn phone_statuses(mut facts: StatusFacts) -> (PhoneRowStatus, PhoneRowStatus) {
-    let bot = phone_status(row_status(&facts));
-    facts.bot_ask = false;
-    (phone_status(row_status(&facts)), bot)
+fn phone_statuses(facts: StatusFacts) -> (PhoneRowStatus, PhoneRowStatus) {
+    let status = phone_status(row_status(&facts));
+    (status, status)
 }
 
 fn phone_status(status: RowStatus) -> PhoneRowStatus {
@@ -149,7 +288,7 @@ pub(crate) async fn mark_seen(
     through: i64,
 ) -> Result<(), String> {
     machines::connection(&machine_id)?
-        .mark_seen(chat_id, through)
+        .mark_read(chat_id, through)
         .await
         .map_err(describe)
 }
@@ -169,6 +308,22 @@ async fn running_runs(connection: &IrohConnection, chat_ids: Vec<i64>) -> HashMa
     running
 }
 
+pub(crate) async fn edit_snapshot(
+    machine_id: String,
+    chat_id: i64,
+) -> Result<ChatEditSnapshot, String> {
+    let snapshot = machines::connection(&machine_id)?
+        .chat_edit_snapshot(chat_id)
+        .await
+        .map_err(describe)?;
+    Ok(ChatEditSnapshot {
+        title: snapshot.title,
+        project_id: snapshot.project_id,
+        project_title: snapshot.project_title,
+        last_message_id: snapshot.last_message_id,
+    })
+}
+
 pub(crate) async fn edit(
     machine_id: String,
     chat_id: i64,
@@ -176,9 +331,9 @@ pub(crate) async fn edit(
     expected_project_id: Option<i64>,
     title: Option<String>,
     last_message_id: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use kanto_contracts::conversations::edit::{ChatAction, ChatEdit};
-    machines::connection(&machine_id)?
+    let result = machines::connection(&machine_id)?
         .edit_chat(ChatEdit {
             chat_id,
             expected_title,
@@ -188,21 +343,12 @@ pub(crate) async fn edit(
                 None => ChatAction::Delete { last_message_id },
             },
         })
-        .await
-        .map_err(describe)
-}
-
-pub(crate) async fn last_message(machine_id: String, chat_id: i64) -> Result<i64, String> {
-    let page = machines::connection(&machine_id)?
-        .transcript_page(TranscriptRequest {
-            chat_id,
-            before: None,
-            through: i64::MAX,
-            limit: 1,
-        })
-        .await
-        .map_err(describe)?;
-    Ok(page.entries.last().map_or(0, |entry| entry.message.id))
+        .await;
+    match result {
+        Ok(()) => Ok(true),
+        Err(ClientError::Conflict) => Ok(false),
+        Err(error) => Err(describe(error)),
+    }
 }
 
 pub(crate) async fn move_to(
@@ -237,7 +383,7 @@ pub(crate) async fn place(
     machines::connection(&machine_id)?
         .place_chat(request)
         .await
-        .map_err(|_| "Couldn't move the chat. Try again.".into())
+        .map_err(|_| "Couldn't move the chat.".into())
 }
 
 pub(crate) async fn fork(
@@ -257,6 +403,7 @@ pub(crate) async fn fork(
         bot_status: None,
         seen_through: chat.seen_through,
         last_message_id: chat.last_message_id,
+        unread: chat.unread,
         bot_ids: chat.bot_ids,
         updated_at: parse_timestamp(&chat.updated_at),
     })
@@ -286,6 +433,13 @@ pub(crate) async fn create(machine_id: String, project_id: Option<i64>) -> Resul
             .map_err(describe)?;
     }
     Ok(chat_id)
+}
+
+pub(crate) async fn create_with_bot(machine_id: String, bot_id: String) -> Result<i64, String> {
+    machines::connection(&machine_id)?
+        .create_chat_with_bot("New chat".to_owned(), bot_id)
+        .await
+        .map_err(describe)
 }
 
 pub(crate) fn parse_goal(text: &str) -> Option<GoalIntent> {
@@ -364,19 +518,7 @@ pub(crate) async fn open(machine_id: String, chat_id: i64) -> Result<ChatHistory
         Some(run) => history_boundary(&connection, chat_id, run.transcript_message_id).await?,
         None => i64::MAX,
     };
-    let mut page = load_page(&connection, chat_id, None, through, None, active.is_some()).await?;
-    // Only the newest visible turn may receive actions. Older plain markers
-    // have no run ID and must never be matched to an unrelated run.
-    if let Some(item) = page.items.iter_mut().rev()
-        .take_while(|item| !matches!(item, Item::User { .. }))
-        .find(|item| matches!(item, Item::Notice { text, .. } if text == transcript::USAGE_LIMIT_MARKER))
-    {
-        if let Some(limit) = latest_usage_limit(&connection, chat_id).await {
-            if let Item::Notice { id, .. } = item {
-                *item = Item::UsageLimit { id: id.clone(), limit };
-            }
-        }
-    }
+    let page = load_page(&connection, chat_id, None, through, None, active.is_some()).await?;
     Ok(ChatHistory {
         rows: transcript::fold_rows(&page.items),
         next_before: page.next_before,
@@ -384,54 +526,11 @@ pub(crate) async fn open(machine_id: String, chat_id: i64) -> Result<ChatHistory
             run_id: run.run_id,
             replay_after: run.replay_after,
         }),
+        last_message_id: page.last_message_id,
+        started_by: page.started_by,
+        times: page.times,
+        writers: page.writers,
     })
-}
-
-/// A persisted usage-limit marker doesn't identify its run. The latest root
-/// can own it, or a failed root linked to that root as its continuation.
-async fn latest_usage_limit(connection: &IrohConnection, chat_id: i64) -> Option<PhoneUsageLimit> {
-    let latest_id = connection.workers(chat_id).await.ok()?.root_run_id?;
-    let latest = checked_run(connection, chat_id, &latest_id).await.ok()?;
-    if let Some(state) = latest.usage_limit {
-        return Some(transcript::usage_limit(
-            latest_id,
-            state,
-            latest.latest_continuation_run_id,
-        ));
-    }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let runs = connection
-        .list_runs(RunListRequest {
-            from: 0,
-            to: i64::try_from(now).ok()?.saturating_add(1),
-            before: None,
-            limit: 200,
-        })
-        .await
-        .ok()?;
-    for run in runs
-        .runs
-        .into_iter()
-        .filter(|run| {
-            run.chat_id == chat_id
-                && run.parent_run_id.is_none()
-                && run.status == RunLifecycleState::Failed
-        })
-        .take(12)
-    {
-        let Ok(previous) = checked_run(connection, chat_id, &run.run_id).await else {
-            continue;
-        };
-        if previous.latest_continuation_run_id.as_ref() == Some(&latest_id) {
-            if let Some(state) = previous.usage_limit.filter(|state| state.resumed.is_some()) {
-                return Some(transcript::usage_limit(run.run_id, state, Some(latest_id)));
-            }
-        }
-    }
-    None
 }
 
 async fn checked_run(
@@ -512,7 +611,7 @@ pub(crate) async fn usage_accounts(
     let state = run
         .usage_limit
         .ok_or_else(|| describe(ClientError::InvalidRequest))?;
-    if state.resumed.is_some() || run.latest_continuation_run_id.is_some() {
+    if !state.can_resume || run.latest_continuation_run_id.is_some() {
         return Err(describe(ClientError::InvalidRequest));
     }
     available_accounts(&connection, &state.stop).await
@@ -583,16 +682,11 @@ fn boundary_in(entries: &[TranscriptEntry]) -> Option<i64> {
     entries
         .iter()
         .rev()
-        .find(|entry| marks_turn_boundary(&entry.message))
+        .find(|entry| {
+            matches!(entry.message.role.as_str(), "user" | "assistant")
+                || entry.usage_limit.is_some()
+        })
         .map(|entry| entry.message.id)
-}
-
-/// User messages and assistant rows. Every assistant completion writes an
-/// assistant row, empty tool-call turns included, and that completion is the
-/// replay point, so each one counts even when it has no visible text.
-fn marks_turn_boundary(message: &StoredMessage) -> bool {
-    matches!(message.role.as_str(), "user" | "assistant")
-        || (message.role == "error" && message.content == transcript::USAGE_LIMIT_MARKER)
 }
 
 pub(crate) async fn earlier(
@@ -629,6 +723,8 @@ pub(crate) async fn earlier(
     Ok(EarlierRows {
         rows: transcript::fold_rows(&page.items),
         next_before: page.next_before,
+        times: page.times,
+        writers: page.writers,
     })
 }
 
@@ -650,20 +746,54 @@ async fn load_page(
         .await
         .map_err(describe)?;
     let mut items = Vec::with_capacity(page.entries.len());
+    let mut last_message_id = None;
+    let mut times = Vec::new();
+    let mut writers = Vec::new();
     let mut boundary = next_role.map_or(!run_active, |role| role == "user");
-    for entry in page.entries.into_iter().rev() {
+    for mut entry in page.entries.into_iter().rev() {
         let final_answer = history_final(&mut boundary, &entry.message.role);
+        let created_at = entry.message.created_at;
+        if let Some(notice) = entry.usage_limit.take() {
+            let id = format!("m:{}", entry.message.id);
+            if let Some(at) = created_at {
+                times.push(RowTime { id: id.clone(), at });
+            }
+            items.push(Item::UsageLimit {
+                id,
+                limit: transcript::usage_limit(notice.run_id, notice.state, None),
+            });
+            continue;
+        }
         let entry = load_full_entry(connection, chat_id, entry).await?;
         if let Some(item) =
             transcript::stored_item(&entry.message, entry.tool_call_id, entry.failed_run)
         {
+            last_message_id.get_or_insert(entry.message.id);
+            if let Some(at) = created_at {
+                times.push(RowTime {
+                    id: item.id().to_owned(),
+                    at,
+                });
+            }
+            if let Some(bot_id) = transcript::writer(&entry.message) {
+                writers.push(RowWriter {
+                    id: item.id().to_owned(),
+                    bot_id,
+                });
+            }
             items.push(item.with_final_answer(final_answer));
         }
     }
     items.reverse();
+    times.reverse();
+    writers.reverse();
     Ok(Page {
         items,
         next_before: page.next_before,
+        last_message_id,
+        started_by: page.started_by,
+        times,
+        writers,
     })
 }
 
@@ -685,35 +815,10 @@ async fn load_full_entry(
     chat_id: i64,
     mut entry: TranscriptEntry,
 ) -> Result<TranscriptEntry, String> {
-    let message = &mut entry.message;
-    let mut offset = u32::try_from(message.content.chars().count()).unwrap_or(u32::MAX);
-    while u64::from(offset) < entry.content_chars {
-        let page = connection
-            .content_page(ContentRequest {
-                chat_id,
-                message_id: message.id,
-                offset,
-            })
-            .await
-            .map_err(describe)?;
-        if page.text.is_empty() || page.total_chars != entry.content_chars {
-            return Err(describe(ClientError::InvalidResponse));
-        }
-        message.content.push_str(&page.text);
-        offset = offset.saturating_add(u32::try_from(page.text.chars().count()).unwrap_or(0));
-    }
-    if u64::from(offset) != entry.content_chars {
-        return Err(describe(ClientError::InvalidResponse));
-    }
-    if entry.presentation_deferred && message.tool_presentation_json.is_none() {
-        message.tool_presentation_json = Some(
-            connection
-                .tool_presentation(chat_id, message.id)
-                .await
-                .map_err(describe)?
-                .ok_or_else(|| describe(ClientError::InvalidResponse))?,
-        );
-    }
+    connection
+        .hydrate_transcript_entry(chat_id, &mut entry)
+        .await
+        .map_err(describe)?;
     Ok(entry)
 }
 
@@ -771,38 +876,44 @@ pub(crate) async fn send(
     speed: String,
     bot_id: Option<String>,
     queued_id: Option<String>,
-) -> Result<SendOutcome, String> {
+    read_only: bool,
+) -> Result<SendOutcome, ChatSendFailure> {
     if text.trim().is_empty() && attachment_ids.is_empty() {
-        return Err("Write a message first.".to_owned());
+        return Err(ChatSendFailure::Rejected);
     }
     // Goal commands are sent through apply_chat_goal, not as model requests.
     if parse_goal(&text).is_some() {
-        return Err(ClientError::InvalidRequest.to_string());
+        return Err(ChatSendFailure::Rejected);
     }
-    let began_at = revision(draft_revision)?;
-    let connection = machines::connection(&machine_id)?;
-    let runtime_id = machines::runtime_id(&machine_id, &connection).await?;
-    let selection = connection
-        .load_chat_runtime(chat_id)
+    let began_at = revision(draft_revision).map_err(|_| ChatSendFailure::Rejected)?;
+    let connection = machines::connection(&machine_id).map_err(|_| ChatSendFailure::Rejected)?;
+    let runtime_id = machines::runtime_id(&machine_id, &connection)
         .await
-        .map_err(describe)?;
-    let access_scope = selection
-        .as_ref()
-        .and_then(|runtime| runtime.access_scope)
-        .unwrap_or_default();
+        .map_err(|_| ChatSendFailure::Rejected)?;
     let reference = ComposerSubmissionReference {
         runtime_id,
         nonce: queued_id
             .clone()
-            .unwrap_or_else(|| submission_nonce(chat_id, began_at, &text, access_scope)),
+            .unwrap_or_else(|| submission_nonce(chat_id, began_at, &text)),
     };
     if let ComposerSubmissionStatus::Accepted(receipt) = connection
         .original_composer_status(reference.clone())
         .await
-        .map_err(describe)?
+        .map_err(|_| ChatSendFailure::Rejected)?
     {
         return Ok(send_outcome(receipt, began_at, true));
     }
+    if read_only {
+        return Err(ChatSendFailure::NotObserved);
+    }
+    let selection = connection
+        .load_chat_runtime(chat_id)
+        .await
+        .map_err(|_| ChatSendFailure::Rejected)?;
+    let access_scope = selection
+        .as_ref()
+        .and_then(|runtime| runtime.access_scope)
+        .unwrap_or_default();
 
     // A queued send does not touch the live draft. A normal send must never
     // replace a draft written by another client after this send began.
@@ -812,7 +923,7 @@ pub(crate) async fn send(
         let current = connection
             .load_composer_draft(chat_id)
             .await
-            .map_err(describe)?;
+            .map_err(|_| ChatSendFailure::Rejected)?;
         Some(if current.revision == began_at && current.text == text {
             current
         } else {
@@ -823,10 +934,19 @@ pub(crate) async fn send(
                     text: text.clone(),
                 })
                 .await
-                .map_err(describe)?
+                .map_err(|error| match error {
+                    ClientError::Conflict => ChatSendFailure::DraftChanged,
+                    _ => ChatSendFailure::Rejected,
+                })?
         })
     };
-    let plan = kanto_frontend_shared::commands::plan::parse(&text);
+    let plan = kanto_contracts::plan_command::parse(&text);
+    let mode = if plan.is_some() {
+        AgentRunMode::Plan
+    } else {
+        AgentRunMode::Build
+    };
+    let prompt = plan.map(str::to_owned).unwrap_or(text);
     let submitted = SubmitComposerRun {
         reference,
         intent: AgentChatIntent {
@@ -839,12 +959,8 @@ pub(crate) async fn send(
             chat_id,
             bot_id,
             access_scope,
-            mode: if plan.is_some() {
-                AgentRunMode::Plan
-            } else {
-                AgentRunMode::Build
-            },
-            prompt: plan.unwrap_or(text),
+            mode,
+            prompt,
             agent_id: selection
                 .as_ref()
                 .map(|runtime| runtime.agent_id.clone())
@@ -879,12 +995,7 @@ pub(crate) async fn send(
     let admission = connection
         .submit_original_composer(submitted)
         .await
-        .map_err(|error| match error {
-            ClientError::Offline => {
-                "Sending was not confirmed. Send again to check the chat.".to_owned()
-            }
-            other => describe(other),
-        })?;
+        .map_err(chat_send_failure)?;
     Ok(send_outcome(
         admission.receipt,
         saved.map_or(began_at, |draft| draft.revision),
@@ -895,27 +1006,37 @@ pub(crate) async fn send(
 pub(crate) async fn steer(
     machine_id: String,
     chat_id: i64,
+    run_id: String,
     text: String,
     attachment_ids: Vec<String>,
     client_id: String,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let connection = machines::connection(&machine_id)?;
     match connection
-        .steer_chat(chat_id, text, attachment_ids, client_id)
+        .steer_chat(chat_id, run_id, text, attachment_ids, client_id)
         .await
     {
-        Ok(()) => Ok(true),
-        Err(SteerChatError::NoActiveRun) => Ok(false),
+        Ok(()) => Ok(()),
+        Err(SteerChatError::RunChanged) => {
+            Err("The run changed before the message was sent.".into())
+        }
         Err(SteerChatError::Request(error)) => Err(describe(error)),
     }
 }
 
-/// The same message from the same draft revision and access gets the same
-/// reference. A new send from a later revision gets a new one.
-fn submission_nonce(chat_id: i64, began_at: u64, text: &str, access_scope: AccessScope) -> String {
+fn chat_send_failure(error: ClientError) -> ChatSendFailure {
+    if error.definitely_rejected() {
+        ChatSendFailure::Rejected
+    } else {
+        ChatSendFailure::Unconfirmed
+    }
+}
+
+/// A retry must find the original send even after the chat's choices change.
+/// A new send from a later draft revision still gets a new reference.
+fn submission_nonce(chat_id: i64, began_at: u64, text: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher
-        .update(format!("kanto-mobile-send\n{chat_id}\n{began_at}\n{access_scope:?}\n").as_bytes());
+    hasher.update(format!("kanto-mobile-send\n{chat_id}\n{began_at}\n").as_bytes());
     hasher.update(text.as_bytes());
     hasher
         .finalize()
@@ -940,6 +1061,7 @@ fn send_outcome(
     };
     SendOutcome {
         run_id: receipt.run.run_id,
+        user_message_id: receipt.user_message_id,
         draft_revision: draft_revision as i64,
         draft_consumed,
         reconciled,
@@ -1053,14 +1175,10 @@ pub(crate) async fn watch_run(
                 if !watch.report(RunStatus::Reconnecting { reason }) {
                     return;
                 }
-                sleep(reconnect_delay(failures)).await;
+                sleep(kanto_client::events::reconnect_delay(failures)).await;
             }
         }
     }
-}
-
-fn reconnect_delay(failures: u32) -> Duration {
-    Duration::from_millis((500_u64 << failures.min(6)).min(30_000))
 }
 
 enum Stop {
@@ -1180,11 +1298,15 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanto_contracts::conversations::transcript::TranscriptEntry;
+    use kanto_contracts::conversations::transcript::TranscriptMessage;
 
     fn row(id: i64, role: &str, content: &str) -> TranscriptEntry {
         TranscriptEntry {
-            message: StoredMessage {
+            signed_out: None,
+            message: TranscriptMessage {
+                created_at: None,
+                reminder_prompt_names: Vec::new(),
+                sender: None,
                 steered: false,
                 bot_id: None,
                 attachments: Vec::new(),
@@ -1197,7 +1319,6 @@ mod tests {
                 tool_target: None,
                 tool_success: None,
                 tool_presentation_json: None,
-                provider_payload_json: None,
             },
             content_chars: content.chars().count() as u64,
             tool_call_id: None,
@@ -1205,6 +1326,39 @@ mod tests {
             usage_limit: None,
             failed_run: None,
         }
+    }
+
+    #[tokio::test]
+    async fn remembered_chat_needs_only_the_authorized_summary() {
+        use kanto_client::in_process::{InProcessBody, InProcessConnection};
+        use serde_json::json;
+
+        let connection = InProcessConnection::from_dispatch(|path, body, stream| {
+            assert!(!stream);
+            assert_eq!(path, "/api/app/chats", "no project or status lookup");
+            let rows = match body["chat_ids"][0].as_i64() {
+                Some(7) => json!([{
+                    "id": 7, "title": "Remembered", "updated_at": "2026-11-21T00:00:00Z",
+                    "project_id": 12, "bot_ids": ["research"],
+                    "seen_through": 3, "last_message_id": 5,
+                }]),
+                Some(8) => json!([]),
+                _ => panic!("expected a by-ID lookup"),
+            };
+            Box::pin(async move {
+                Ok(InProcessBody::from_bytes(
+                    serde_json::to_vec(&rows).unwrap(),
+                ))
+            })
+        });
+        let result = remembered_from(&connection, 7).await.unwrap().unwrap();
+        assert_eq!(result.project_id, Some(12));
+        assert_eq!(result.chat.id, 7);
+        assert_eq!(result.chat.bot_ids, ["research"]);
+        assert_eq!(result.chat.seen_through, Some(3));
+        assert_eq!(result.chat.last_message_id, Some(5));
+        assert_eq!(result.chat.running_run_id, None);
+        assert!(remembered_from(&connection, 8).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1356,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn bot_asks_outrank_questions_only_in_bot_rows() {
+    fn bot_asks_outrank_questions_in_chat_and_bot_rows() {
         assert_eq!(
             phone_statuses(StatusFacts {
                 bot_ask: true,
@@ -1364,7 +1518,7 @@ mod tests {
                 working: true,
                 ..StatusFacts::default()
             }),
-            (PhoneRowStatus::Question, PhoneRowStatus::Ask)
+            (PhoneRowStatus::Ask, PhoneRowStatus::Ask)
         );
     }
 

@@ -73,6 +73,12 @@ pub(crate) fn MatchIcon(name: String) -> Element {
         },
         "workflow" => rsx! { IconWorkflow {} },
         "agent" => rsx! { IconAgent {} },
+        "laptop" => rsx! {
+            svg { style: OUTLINE_ICON_STYLE, view_box: "0 0 24 24", class: "size-5",
+                path { d: "M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z" }
+                path { d: "M20.054 15.987H3.946" }
+            }
+        },
         "settings" => rsx! { IconSettings {} },
         "chat" => rsx! { IconChat {} },
         "code" => rsx! { IconCode {} },
@@ -221,21 +227,9 @@ fn IconWorkflow() -> Element {
 fn IconAgent() -> Element {
     rsx! {
         svg { style: OUTLINE_ICON_STYLE, view_box: "0 0 24 24", class: "size-5",
-            rect { x: "4", y: "7", width: "16", height: "12", rx: "3" }
-            path { d: "M9 7V4h6v3" }
-            circle { cx: "9", cy: "13", r: "1" }
-            circle { cx: "15", cy: "13", r: "1" }
-            path { d: "M10 17h4" }
-        }
-    }
-}
-
-#[component]
-pub(crate) fn IconUser() -> Element {
-    rsx! {
-        svg { style: OUTLINE_ICON_STYLE, view_box: "0 0 24 24", class: "size-4",
-            path { d: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" }
-            circle { cx: "12", cy: "7", r: "4" }
+            path { d: "M12 20v2M12 2v2M17 20v2M17 2v2M2 12h2M2 17h2M2 7h2M20 12h2M20 17h2M20 7h2M7 20v2M7 2v2" }
+            rect { x: "4", y: "4", width: "16", height: "16", rx: "2" }
+            rect { x: "8", y: "8", width: "8", height: "8", rx: "1" }
         }
     }
 }
@@ -320,6 +314,21 @@ pub(crate) fn IconSettings() -> Element {
             // Feather settings: keep the full arc pairs and centred 1..23 bounds.
             // Source: feathericons/feather/icons/settings.svg (licenses/feather.txt).
             path { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" }
+        }
+    }
+}
+
+/// A Lucide-style line icon of `size` px; the paths are its children.
+#[component]
+pub(crate) fn LineIcon(
+    size: u32,
+    #[props(default = 1.65)] stroke: f64,
+    children: Element,
+) -> Element {
+    rsx! {
+        svg { width: "{size}", height: "{size}", view_box: "0 0 24 24", fill: "none", stroke: "currentColor",
+            stroke_width: "{stroke}", stroke_linecap: "round", stroke_linejoin: "round", "aria-hidden": "true",
+            {children}
         }
     }
 }

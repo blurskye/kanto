@@ -118,7 +118,13 @@ class DbBoundaryTest(unittest.TestCase):
                     "use crate::storage::db::queries::conversations;\n"
                     "pub async fn list(db: &Database) { conversations::list_chats(db).await; }\n"
                 ),
-            }
+            },
+            api_manifest=API_MANIFEST.replace(
+                'server = ["dep:anyhow"]', 'server = ["dep:anyhow", "helper/test-support"]'
+            ) + """
+[target.'cfg(unix)'.build-dependencies]
+helper = { package = "other-helper", version = "1", features = ["test-support"] }
+""",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("fixtures and raw handles are test-support only", result.stdout)
@@ -158,12 +164,26 @@ class DbBoundaryTest(unittest.TestCase):
         self.assertIn("must stay gated behind cfg(test)/test-support", result.stderr)
 
     def test_rejects_production_test_support_dependency(self):
-        result = self.run_guard(
-            {"backend/api/src/lib.rs": "pub fn ok() {}\n"},
-            api_manifest=MANIFEST_WITH_PROD_TEST_SUPPORT,
+        target_build = API_MANIFEST + """
+[target.'cfg(unix)'.build-dependencies]
+fixture-runtime = { package = "kanto-runtime", path = "../runtime", features = ["test-support"] }
+"""
+        workspace_build = target_build.replace(
+            'package = "kanto-runtime", path = "../runtime", ', "workspace = true, "
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("kanto-runtime/test-support", result.stderr)
+        workspace = {
+            "Cargo.toml": '[workspace.dependencies]\n'
+            'fixture-runtime = { package = "kanto-runtime", path = "backend/runtime" }\n',
+        }
+        for manifest, files in (
+            (MANIFEST_WITH_PROD_TEST_SUPPORT, {}),
+            (target_build, {}),
+            (workspace_build, workspace),
+        ):
+            with self.subTest(manifest=manifest):
+                result = self.run_guard(files, api_manifest=manifest)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("kanto-runtime/test-support", result.stderr)
 
     def test_rejects_ingress_store_construction(self):
         result = self.run_guard(

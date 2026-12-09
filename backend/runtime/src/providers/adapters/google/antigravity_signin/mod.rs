@@ -4,7 +4,7 @@ pub(super) use super::*;
 mod quota;
 
 use super::{
-    google, ChatRequest, ChatResponse, HeaderPair, Model, PreparedRequest, Provider,
+    code_assist, google, ChatRequest, ChatResponse, HeaderPair, Model, PreparedRequest, Provider,
     ProviderAdapter, ProviderCapability, ProviderStreamParser, ToolDefinition,
 };
 use serde_json::Value;
@@ -19,16 +19,17 @@ use {
     rand::Rng,
     serde::{Deserialize, Serialize},
     serde_json::json,
+    sha2::{Digest, Sha256},
     std::{
         collections::HashMap,
         sync::{Mutex, OnceLock},
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     },
     tokio::{net::TcpListener, sync::oneshot},
 };
 
-const CLIENT_ID: &str = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-const CLIENT_SECRET: &str = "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";
+const CLIENT_ID: &str = "ci-placeholder.apps.googleusercontent.com";
+const CLIENT_SECRET: &str = "GOCSPX-ci-placeholder";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 const SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
@@ -92,7 +93,7 @@ impl ProviderAdapter for AntigravitySubscriptionAdapter {
             .await
             .map_err(|_| anyhow::anyhow!("Antigravity authorization timed out"))??
             .map_err(anyhow::Error::msg)?;
-            let mut credential = exchange(client, &code).await?;
+            let mut credential = exchange(client, &code, &state.verifier).await?;
             initialize_account(client, &mut credential).await?;
             let serialized = serde_json::to_string(&credential)?;
             let remote = discover(client, &credential).await?;
@@ -208,6 +209,7 @@ impl std::fmt::Debug for Credential {
 #[derive(Serialize, Deserialize)]
 struct LoginState {
     state: String,
+    verifier: String,
 }
 type Callback = oneshot::Receiver<Result<String, String>>;
 fn callbacks() -> &'static Mutex<HashMap<String, Callback>> {
@@ -220,6 +222,10 @@ async fn start_login() -> anyhow::Result<OAuthDeviceAuthorization> {
         .await
         .map_err(|e| anyhow::anyhow!("Antigravity callback port 51121 unavailable: {e}"))?;
     let state = random_id();
+    let mut verifier_bytes = [0u8; 48];
+    rand::rng().fill_bytes(&mut verifier_bytes);
+    let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let mut url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")?;
     url.query_pairs_mut()
         .append_pair("access_type", "offline")
@@ -228,6 +234,8 @@ async fn start_login() -> anyhow::Result<OAuthDeviceAuthorization> {
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("response_type", "code")
         .append_pair("scope", SCOPES)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
         .append_pair("state", &state);
     let (sender, receiver) = oneshot::channel();
     callbacks()
@@ -259,7 +267,7 @@ async fn start_login() -> anyhow::Result<OAuthDeviceAuthorization> {
         user_code: String::new(),
         expires_in_seconds: 300,
         poll_interval_seconds: 1,
-        state: serde_json::to_string(&LoginState { state })?,
+        state: serde_json::to_string(&LoginState { state, verifier })?,
         enterprise_domain: None,
     })
 }
@@ -271,11 +279,13 @@ async fn receive_callback(listener: TcpListener, expected: &str) -> Result<Strin
 async fn exchange(
     client: &crate::providers::data::AdapterClient,
     code: &str,
+    verifier: &str,
 ) -> anyhow::Result<Credential> {
     let response = client
         .post(TOKEN_URL)
         .form(&[
             ("code", code),
+            ("code_verifier", verifier),
             ("client_id", CLIENT_ID),
             ("client_secret", CLIENT_SECRET),
             ("redirect_uri", REDIRECT_URI),
@@ -291,11 +301,7 @@ async fn exchange(
     Ok(Credential {
         access_token: required(&raw, "access_token")?,
         refresh_token: required(&raw, "refresh_token")?,
-        expires_at: now()
-            + raw
-                .get("expires_in")
-                .and_then(Value::as_i64)
-                .unwrap_or(3600),
+        expires_at: token_expiry(&raw)?,
         project_id: String::new(),
         email: None,
     })
@@ -305,7 +311,7 @@ async fn refresh(
     client: &crate::providers::data::AdapterClient,
     c: &mut Credential,
 ) -> anyhow::Result<bool> {
-    if c.expires_at > now() + 120 {
+    if c.expires_at > now().saturating_add(120) {
         return Ok(false);
     }
     let response = client
@@ -323,19 +329,30 @@ async fn refresh(
     if !status.is_success() {
         anyhow::bail!("Antigravity token refresh returned HTTP {status}")
     };
+    let expires_at = token_expiry(&raw)?;
     c.access_token = required(&raw, "access_token")?;
     if let Some(v) = raw.get("refresh_token").and_then(Value::as_str) {
         c.refresh_token = v.into()
     };
-    c.expires_at = now()
-        + raw
-            .get("expires_in")
-            .and_then(Value::as_i64)
-            .unwrap_or(3600);
+    c.expires_at = expires_at;
     // The rotated refresh token is saved before discovery, which can still fail. The
     // result says whether the caller must still persist it.
     let saved = client.token_received(serde_json::to_string(c)?).await?;
     Ok(!saved)
+}
+
+fn token_expiry(raw: &Value) -> anyhow::Result<i64> {
+    const MAX_TOKEN_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
+    let seconds = match raw.get("expires_in") {
+        Some(value) => value
+            .as_i64()
+            .filter(|seconds| (1..=MAX_TOKEN_LIFETIME_SECONDS).contains(seconds))
+            .ok_or_else(|| anyhow::anyhow!("Antigravity token response has an invalid lifetime"))?,
+        None => 3600,
+    };
+    now()
+        .checked_add(seconds)
+        .ok_or_else(|| anyhow::anyhow!("Antigravity token expiry is out of range"))
 }
 
 async fn initialize_account(
@@ -359,36 +376,30 @@ async fn initialize_account(
         json!({"metadata":{"ideType":"ANTIGRAVITY"}}),
     )
     .await?;
-    c.project_id = project(&load).unwrap_or_default();
+    c.project_id = code_assist::project_id(&load).unwrap_or_default();
     if c.project_id.is_empty() {
-        let tier = load
-            .get("allowedTiers")
-            .and_then(Value::as_array)
-            .and_then(|v| {
-                v.iter()
-                    .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
-                    .or_else(|| v.first())
-            })
-            .and_then(|t| t.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("free-tier");
-        let body = json!({
-            "tier_id": tier,
-            "metadata": {"ide_type":"ANTIGRAVITY", "ide_name":"antigravity"}
-        });
-        for _ in 0..5 {
-            let operation =
-                post(client, DAILY, "onboardUser", &c.access_token, body.clone()).await?;
-            c.project_id = project(&operation).unwrap_or_default();
-            if !c.project_id.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        }
+        let tier = code_assist::offered_tier(&load)?;
+        let operation = post(
+            client,
+            DAILY,
+            "onboardUser",
+            &c.access_token,
+            json!({
+                "tier_id": tier,
+                "metadata": {"ide_type":"ANTIGRAVITY", "ide_name":"antigravity"}
+            }),
+        )
+        .await?;
+        c.project_id = code_assist::wait_for_project(
+            client,
+            &format!("{DAILY}/v1internal"),
+            auth_headers(&c.access_token),
+            operation,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+        )
+        .await?;
     }
-    if c.project_id.is_empty() {
-        anyhow::bail!("Antigravity account returned no project")
-    };
     Ok(())
 }
 
@@ -440,6 +451,7 @@ async fn discover(
         payg: super::payg::Status::Unavailable,
         account_label: c.email.clone().filter(|value| !value.is_empty()),
         updated_credential: None,
+        codex_usage: None,
     })
 }
 
@@ -464,22 +476,6 @@ async fn post(
         anyhow::bail!("Antigravity {method} returned HTTP {status}")
     };
     Ok(raw)
-}
-fn project(v: &Value) -> Option<String> {
-    ["cloudaicompanionProject", "projectId", "project"]
-        .iter()
-        .find_map(|k| {
-            v.get(k).and_then(|x| {
-                x.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| x.get("id").and_then(Value::as_str).map(str::to_owned))
-            })
-        })
-        .or_else(|| {
-            v.pointer("/response/cloudaicompanionProject/id")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
 }
 fn auth_headers(token: &str) -> Vec<HeaderPair> {
     vec![
@@ -569,7 +565,7 @@ mod tests {
     fn truncated_text_without_a_finish_reason_is_not_completion() {
         let mut parser = parser();
         let events = parser
-            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}}\n")
+            .push("data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial answer\"}]}}]}}\n\n")
             .unwrap();
         assert_eq!(
             events,
@@ -584,15 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn truncated_function_call_on_the_last_line_does_not_complete() {
+    fn function_call_without_a_finish_reason_does_not_complete() {
         let mut parser = parser();
         let input = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"write_file\",\"args\":{\"path\":\"proof\"}}}]}}]}}";
         assert!(parser.push(input).unwrap().is_empty());
-        let events = parser.finish().unwrap();
+        let mut events = parser.push("\n\n").unwrap();
         assert!(
             matches!(&events[0], ChatStreamEvent::ToolCall { call } if call.name == "write_file" && call.id.starts_with("antigravity-call-")),
             "the observed call is surfaced: {events:?}"
         );
+        events.extend(parser.finish().unwrap());
         assert!(
             events.iter().all(|event| !matches!(
                 event,
@@ -603,21 +600,11 @@ mod tests {
     }
 
     #[test]
-    fn flushes_the_last_line_with_an_explicit_finish_reason() {
+    fn finish_reason_requires_a_complete_sse_event() {
         let mut parser = parser();
         let input = "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}]}}";
         assert!(parser.push(input).unwrap().is_empty());
-        assert_eq!(
-            parser.finish().unwrap(),
-            vec![
-                ChatStreamEvent::Delta {
-                    text: "answer".into()
-                },
-                ChatStreamEvent::Finish {
-                    reason: crate::providers::FinishReason::Stop
-                },
-                ChatStreamEvent::Done
-            ]
-        );
+        assert!(parser.push("\n").unwrap().is_empty());
+        assert!(parser.finish().unwrap().is_empty());
     }
 }

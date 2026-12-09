@@ -8,7 +8,9 @@ use kanto_frontend_shared::{
     conversations::chips::{self, Chip, ChipKind},
 };
 use wasm_bindgen::{closure::Closure, JsCast};
-use web_sys::{Document, Element as DomElement, HtmlElement, HtmlTextAreaElement, Node};
+use web_sys::{
+    CharacterData, Document, Element as DomElement, HtmlElement, HtmlTextAreaElement, Node, Range,
+};
 
 fn document() -> Option<Document> {
     web_sys::window()?.document()
@@ -19,20 +21,10 @@ pub(crate) fn add(mut app: Signal<AppState>, kind: ChipKind) -> bool {
         return false;
     };
     let snapshot = app.peek();
-    let Some(owner) = chat_sessions::active_owner(&snapshot) else {
+    let Some((owner, field)) = document().and_then(|doc| composer(&doc, &snapshot)) else {
         return false;
     };
-    let field_id = format!("chat-message-editor-{owner}");
-    let Some(field) = document()
-        .and_then(|doc| doc.get_element_by_id(&field_id))
-        .and_then(|field| field.dyn_into::<HtmlTextAreaElement>().ok())
-        .filter(|field| visible(field) && !field.read_only() && !field.disabled())
-    else {
-        return false;
-    };
-    if snapshot.chat.draft_activity.composing {
-        return false;
-    }
+    let field_id = field.id();
     let mut draft = chips::parse(&snapshot.chat.input);
     let chip = Chip::new(kind, &draft.chips);
     let offset = field.selection_end().ok().flatten().unwrap_or(0) as usize;
@@ -77,7 +69,23 @@ pub(crate) enum Source {
     Terminal,
 }
 
-type Picked = (ChipKind, f64, f64);
+fn composer(doc: &Document, state: &AppState) -> Option<(u64, HtmlTextAreaElement)> {
+    if state.chat.draft_activity.composing {
+        return None;
+    }
+    let owner = chat_sessions::active_owner(state)?;
+    let field = doc
+        .get_element_by_id(&format!("chat-message-editor-{owner}"))?
+        .dyn_into::<HtmlTextAreaElement>()
+        .ok()
+        .filter(|field| visible(field) && !field.read_only() && !field.disabled())?;
+    Some((owner, field))
+}
+
+const NO_SELECTION: &str = "Select some text first.";
+const NO_COMPOSER: &str = "The composer isn't available.";
+const LONG_SELECTION: &str = "The selection is too long.";
+const MAX_SELECTION_UNITS: u32 = 16_384;
 
 fn closest(element: &DomElement, selector: &str) -> Option<DomElement> {
     element.closest(selector).ok().flatten()
@@ -94,7 +102,15 @@ fn node_element(node: Node) -> Option<DomElement> {
         .or_else(|| node.parent_element())
 }
 
-fn read(doc: &Document, source: Source, focused: bool) -> Option<Picked> {
+struct SelectedRange {
+    selection: web_sys::Selection,
+    range: web_sys::Range,
+    start: DomElement,
+    host: DomElement,
+    phone: bool,
+}
+
+fn selected_range(doc: &Document, source: Source, focused: bool) -> Option<SelectedRange> {
     let (row, pane) = match source {
         Source::Answer => (
             "[data-answer-text] .transcript-markdown",
@@ -126,28 +142,115 @@ fn read(doc: &Document, source: Source, focused: bool) -> Option<Picked> {
             return None;
         }
     }
-    let text = String::from(selection.to_string()).replace("\r\n", "\n");
-    if text.trim().is_empty() {
-        return None;
+    Some(SelectedRange {
+        selection,
+        range,
+        start,
+        host,
+        phone,
+    })
+}
+
+fn after_subtree(mut node: Node, root: &Node) -> Option<Node> {
+    while &node != root {
+        if let Some(next) = node.next_sibling() {
+            return Some(next);
+        }
+        node = node.parent_node()?;
     }
-    let rect = range.get_bounding_client_rect();
-    let bounds = host.get_bounding_client_rect();
-    if rect.bottom() < bounds.top() || rect.top() > bounds.bottom() {
-        return None;
+    None
+}
+
+// Count exact UTF-16 slices without copying text. Also bound the number of
+// visited nodes, since rendered selection text can add block/line separators.
+fn count_range(range: &Range, units: &mut u32, nodes: &mut u32) -> Result<(), &'static str> {
+    let root = range
+        .common_ancestor_container()
+        .map_err(|_| NO_SELECTION)?;
+    let start = range.start_container().map_err(|_| NO_SELECTION)?;
+    let end = range.end_container().map_err(|_| NO_SELECTION)?;
+    let from = range.start_offset().map_err(|_| NO_SELECTION)?;
+    let to = range.end_offset().map_err(|_| NO_SELECTION)?;
+    let mut next = if start.node_type() == Node::TEXT_NODE {
+        Some(start.clone())
+    } else {
+        start
+            .child_nodes()
+            .item(from)
+            .or_else(|| after_subtree(start.clone(), &root))
+    };
+    while let Some(node) = next {
+        if range.compare_point(&node, 0).map_err(|_| NO_SELECTION)? > 0 {
+            break;
+        }
+        *nodes += 1;
+        if node.node_type() == Node::TEXT_NODE {
+            let text = node.dyn_ref::<CharacterData>().ok_or(NO_SELECTION)?;
+            let first = if node == start { from } else { 0 };
+            let last = if node == end { to } else { text.length() };
+            *units = units.saturating_add(last.saturating_sub(first));
+        }
+        if *units > MAX_SELECTION_UNITS || *nodes > 4 * MAX_SELECTION_UNITS {
+            return Err(LONG_SELECTION);
+        }
+        next = node.first_child().or_else(|| after_subtree(node, &root));
     }
-    match source {
-        Source::Answer => Some((
-            ChipKind::Quote {
+    Ok(())
+}
+
+impl SelectedRange {
+    fn spot(&self, source: Source) -> Option<(f64, f64)> {
+        let rect = self.range.get_bounding_client_rect();
+        let bounds = self.host.get_bounding_client_rect();
+        if rect.bottom() < bounds.top() || rect.top() > bounds.bottom() {
+            return None;
+        }
+        let inset = if self.phone { 52.0 } else { 96.0 };
+        Some(match source {
+            Source::Answer => (
+                (rect.left() + rect.width() / 2.0)
+                    .max(bounds.left() + inset)
+                    .min(bounds.right() - inset),
+                rect.top(),
+            ),
+            Source::Terminal => (
+                bounds.right() - 8.0,
+                (rect.top() - 4.0).max(bounds.top() + 4.0),
+            ),
+        })
+    }
+
+    fn text(&self) -> Result<String, &'static str> {
+        // Firefox can keep several ranges. Check each before asking the browser
+        // for the rendered text, which preserves line breaks between blocks.
+        let mut nodes = self.selection.range_count();
+        if nodes > MAX_SELECTION_UNITS {
+            return Err(LONG_SELECTION);
+        }
+        let mut units = 0;
+        for i in 0..nodes {
+            let range = self.selection.get_range_at(i).map_err(|_| NO_SELECTION)?;
+            count_range(&range, &mut units, &mut nodes)?;
+        }
+        let text = self.selection.to_string();
+        if text.length() > MAX_SELECTION_UNITS {
+            return Err(LONG_SELECTION);
+        }
+        let text = String::from(text).replace("\r\n", "\n");
+        if text.trim().is_empty() {
+            return Err(NO_SELECTION);
+        }
+        Ok(text)
+    }
+
+    fn chip(&self, source: Source) -> Result<ChipKind, &'static str> {
+        let text = self.text()?;
+        Ok(match source {
+            Source::Answer => ChipKind::Quote {
                 text: text.trim().into(),
                 note: String::new(),
             },
-            (rect.left() + rect.width() / 2.0)
-                .max(bounds.left() + if phone { 52.0 } else { 96.0 })
-                .min(bounds.right() - if phone { 52.0 } else { 96.0 }),
-            rect.top(),
-        )),
-        Source::Terminal => Some((
-            ChipKind::Terminal {
+            Source::Terminal => ChipKind::Terminal {
                 source: None,
                 text: text
                     .lines()
@@ -156,31 +259,37 @@ fn read(doc: &Document, source: Source, focused: bool) -> Option<Picked> {
                     .join("\n"),
                 note: String::new(),
             },
-            bounds.right() - 8.0,
-            (rect.top() - 4.0).max(bounds.top() + 4.0),
-        )),
+        })
     }
 }
 
-fn import_dom(app: Signal<AppState>, doc: &Document, source: Source, focused: bool) -> bool {
-    let Some((kind, _, _)) = read(doc, source, focused) else {
-        return false;
-    };
+fn import_dom(
+    app: Signal<AppState>,
+    doc: &Document,
+    source: Source,
+    selected: SelectedRange,
+) -> Result<(), &'static str> {
+    if composer(doc, &app.peek()).is_none() {
+        return Err(NO_COMPOSER);
+    }
+    let kind = selected.chip(source)?;
     if !add(app, kind) {
-        return false;
+        return Err("Couldn't add the selection.");
     }
-    if let Ok(Some(selection)) = doc.get_selection() {
-        let _ = selection.remove_all_ranges();
-    }
-    true
+    let _ = selected.selection.remove_all_ranges();
+    Ok(())
 }
 
 pub(crate) fn terminal_selected() -> bool {
-    document().is_some_and(|doc| read(&doc, Source::Terminal, false).is_some())
+    document().is_some_and(|doc| {
+        selected_range(&doc, Source::Terminal, false).is_some_and(|selected| {
+            selected.spot(Source::Terminal).is_some() && selected.text().is_ok()
+        })
+    })
 }
 
-pub(crate) fn import_focused(app: Signal<AppState>) -> bool {
-    let Some(doc) = document() else { return false };
+pub(crate) fn import_focused(app: Signal<AppState>) -> Result<(), &'static str> {
+    let doc = document().ok_or(NO_SELECTION)?;
     if let Some(active) = doc.active_element() {
         if active
             .matches(".kanto-editor-input-receiver")
@@ -195,13 +304,21 @@ pub(crate) fn import_focused(app: Signal<AppState>) -> bool {
                 })
                 .and_then(|button| button.dyn_into::<HtmlElement>().ok())
             {
+                if composer(&doc, &app.peek()).is_none() {
+                    return Err(NO_COMPOSER);
+                }
                 button.click();
-                return true;
+                return Ok(());
             }
-            return false;
+            return Err(NO_SELECTION);
         }
     }
-    import_dom(app, &doc, Source::Answer, true) || import_dom(app, &doc, Source::Terminal, true)
+    for source in [Source::Answer, Source::Terminal] {
+        if let Some(selected) = selected_range(&doc, source, true) {
+            return import_dom(app, &doc, source, selected);
+        }
+    }
+    Err(NO_SELECTION)
 }
 
 struct SelectionListener {
@@ -238,11 +355,9 @@ pub(crate) fn DomSelection(
         let quote_row = std::rc::Rc::new(std::cell::RefCell::new(None::<DomElement>));
         let selected = quote_row.clone();
         let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            let range = selected_range(&doc, source, false);
             if source == Source::Answer && event.type_() == "selectionchange" {
-                let row = read(&doc, source, false).and_then(|_| {
-                    let anchor = node_element(doc.get_selection().ok()??.anchor_node()?)?;
-                    closest(&anchor, "[data-answer-text] .transcript-markdown")
-                });
+                let row = range.as_ref().map(|range| range.start.clone());
                 let mut selected = selected.borrow_mut();
                 if *selected != row {
                     if let Some(old) = selected.take() {
@@ -254,8 +369,9 @@ pub(crate) fn DomSelection(
                     *selected = row;
                 }
             }
-            let next = read(&doc, source, false)
-                .map(|(_, x, y)| (x, y))
+            let next = range
+                .as_ref()
+                .and_then(|range| range.spot(source))
                 .filter(|&(_, y)| {
                     source != Source::Answer
                         || selected
@@ -288,12 +404,20 @@ pub(crate) fn DomSelection(
         }
         Some(listener)
     });
-    let Some((x, y)) = spot() else {
+    let Some((x, y)) = spot().filter(|_| {
+        document()
+            .and_then(|doc| composer(&doc, &app.read()))
+            .is_some()
+    }) else {
         return rsx! { if source == Source::Answer { style { {include_str!("selection.css")} } } };
     };
     let import = move || {
-        if let Some(doc) = document() {
-            import_dom(app, &doc, source, false);
+        let result = document().ok_or(NO_SELECTION).and_then(|doc| {
+            let selected = selected_range(&doc, source, false).ok_or(NO_SELECTION)?;
+            import_dom(app, &doc, source, selected)
+        });
+        if let Err(message) = result {
+            crate::features::notice::show(app, message);
         }
     };
     let style = format!("left:{x}px;top:{y}px");

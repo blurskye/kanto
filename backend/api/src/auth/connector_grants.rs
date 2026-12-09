@@ -1,5 +1,6 @@
 //! GrantSession injection shared by authenticated HTTP, ApplicationRpc/Iroh and
 //! SSR ingress. Caller proof is established here, never decoded from intent.
+use super::http::Credential;
 use dioxus::server::axum::{extract::Request, http::StatusCode};
 use kanto_runtime::{
     identity::Principal,
@@ -18,11 +19,12 @@ pub(crate) fn is_grant_request(path: &str) -> bool {
 /// Parent auth/http gate calls AFTER its origin/runtime/session/principal checks
 /// and BEFORE next.run. Device is cloned only from VerifiedDevice's opaque
 /// authenticated authority; SSR Principal-only extensions are not device proof.
-pub(crate) async fn inject(
+pub(super) async fn inject(
     request: &mut Request,
     runtime: &ConnectorRuntime,
     principal: &Principal,
     device: Option<DeviceAuthority>,
+    credential: Option<&Credential>,
 ) -> Result<(), StatusCode> {
     // Never reuse an extension captured by a previous request/session/runtime.
     request.extensions_mut().remove::<GrantSession>();
@@ -32,8 +34,7 @@ pub(crate) async fn inject(
     let session = if let Some(device) = device {
         runtime.grant_device(principal, device).await
     } else {
-        let credential =
-            super::http::credential(request.headers())?.ok_or(StatusCode::UNAUTHORIZED)?;
+        let credential = credential.ok_or(StatusCode::UNAUTHORIZED)?;
         // Verify AGAIN against this supplied connector runtime. A caller from a
         // sibling installation, fingerprint or Principal-only SSR cannot grant.
         runtime.grant_session(principal, credential.token()).await
@@ -64,6 +65,15 @@ mod tests {
             Box::pin(async { Ok(None) })
         }
     }
+    async fn inject_from_headers(
+        request: &mut Request,
+        runtime: &ConnectorRuntime,
+        principal: &Principal,
+    ) -> Result<(), StatusCode> {
+        let credential = super::super::http::credential(request.headers())?;
+        inject(request, runtime, principal, None, credential.as_ref()).await
+    }
+
     #[tokio::test]
     async fn grant_ingress_rejects_principal_only_fingerprint_and_conflicting_credentials() {
         let root =
@@ -127,7 +137,7 @@ mod tests {
                 .body(dioxus::server::axum::body::Body::empty())
                 .unwrap();
             assert_eq!(
-                inject(&mut request, &runtime, &principal, None).await,
+                inject_from_headers(&mut request, &runtime, &principal).await,
                 Err(StatusCode::UNAUTHORIZED)
             );
             assert!(request.extensions().get::<GrantSession>().is_none());
@@ -138,7 +148,7 @@ mod tests {
             .header("authorization", format!("Bearer {}", session.token))
             .body(dioxus::server::axum::body::Body::empty())
             .unwrap();
-        inject(&mut request, &runtime, &principal, None)
+        inject_from_headers(&mut request, &runtime, &principal)
             .await
             .unwrap();
         assert!(request.extensions().get::<GrantSession>().is_some());
@@ -149,7 +159,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            inject(&mut request, &runtime, &principal, None).await,
+            inject_from_headers(&mut request, &runtime, &principal).await,
             Err(StatusCode::UNAUTHORIZED)
         );
         assert!(request.extensions().get::<GrantSession>().is_none());

@@ -10,10 +10,10 @@ import 'package:kanto/src/chat/question_card.dart';
 import 'package:kanto/src/composer/choice_page.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/phone_preferences.dart';
-import 'package:kanto/src/sidebar/bot_page.dart';
 import 'package:kanto/src/sidebar/chat_options.dart';
 import 'package:kanto/src/theme.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
 
@@ -49,9 +49,27 @@ Future<void> phone(
   await tester.pumpAndSettle();
 }
 
+List<api.ProjectGroup> _chatGroups(int lastMessageId) => [
+  api.ProjectGroup(
+    projectId: 2,
+    title: 'Project',
+    chats: [
+      api.ChatSummary(
+        unread: 0,
+        id: 3,
+        title: 'Old title',
+        botIds: [],
+        lastMessageId: lastMessageId,
+      ),
+    ],
+  ),
+];
+
 class _RefusesChatDeletion extends FakeBridge {
+  _RefusesChatDeletion({super.groups});
+
   @override
-  Future<void> editChat(
+  Future<bool> editChat(
     String machineId,
     int chatId,
     String expectedTitle,
@@ -62,12 +80,12 @@ class _RefusesChatDeletion extends FakeBridge {
     await super.editChat(
       machineId, chatId, expectedTitle, projectId, title, lastMessageId,
     );
-    throw StateError('The chat changed.');
+    return false;
   }
 }
 
 class _ActionBridge extends FakeBridge {
-  _ActionBridge({super.history});
+  _ActionBridge({super.history, super.groups});
 
   bool refuseAnswer = true;
   bool refuseStop = true;
@@ -86,7 +104,7 @@ class _ActionBridge extends FakeBridge {
   }
 
   @override
-  Future<void> editChat(
+  Future<bool> editChat(
     String machineId,
     int chatId,
     String expectedTitle,
@@ -98,7 +116,7 @@ class _ActionBridge extends FakeBridge {
       (machineId, chatId, expectedTitle, projectId),
       ('m', 3, 'Old title', 2),
     );
-    await super.editChat(
+    final saved = await super.editChat(
       machineId,
       chatId,
       expectedTitle,
@@ -107,6 +125,7 @@ class _ActionBridge extends FakeBridge {
       lastMessageId,
     );
     if (refuseChatAction) throw StateError('private chat detail');
+    return saved;
   }
 
   @override
@@ -163,6 +182,11 @@ void main() {
       DiffView(
         file: api.DiffFile(
           path: 'pipeline.py',
+          after: [
+            for (var i = 1; i <= 10; i++) 'unchanged $i',
+            'return None',
+            '',
+          ].join('\n'),
           lines: [
             for (var i = 1; i <= 10; i++)
               api.DiffLine(
@@ -209,7 +233,7 @@ void main() {
       tester,
       ChoicePage<String>(
         title: 'Model',
-        failureText: "Couldn't change the model. Try again.",
+        failureText: "Couldn't change the model.",
         searchable: true,
         selected: 'gpt',
         onBack: () {},
@@ -257,13 +281,14 @@ void main() {
       await tester.tap(send);
       await tester.pumpAndSettle();
 
-      const message = "Couldn't send. Try again.";
+      const message = "Couldn't send.";
       expect(find.text(message), findsOneWidget);
       expect(find.textContaining('the runtime did not confirm'), findsNothing);
       expect(
         tester.widget<TextField>(field).controller!.text,
         'Keep this draft',
       );
+      await dismissBanner(tester);
       await tester.tap(send);
       await tester.pumpAndSettle();
       expect(find.text(message), findsNothing);
@@ -276,7 +301,7 @@ void main() {
     tester,
   ) async {
     final bridge = _ActionBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [],
         nextBefore: null,
         activeRun: api.ActiveRun(runId: 'running', replayAfter: 0),
@@ -287,10 +312,11 @@ void main() {
     await tester.tap(stop);
     await tester.pumpAndSettle();
 
-    const message = "Couldn't stop it. Try again.";
+    const message = "Couldn't stop it.";
     expect(find.text(message), findsOneWidget);
     expect(find.textContaining('private stop detail'), findsNothing);
     bridge.refuseStop = false;
+    await dismissBanner(tester);
     await tester.tap(stop);
     await tester.pump();
     expect(find.text(message), findsNothing);
@@ -311,6 +337,8 @@ void main() {
             text: 'Which sample should the regression check use?',
             kind: api.PromptKind.choice,
             options: ['The 2025 holdout', 'A fresh 2026 split'],
+            optionDescriptions: ['', ''],
+            answerLimit: 16384,
             multiSelect: false,
             allowOther: true,
           ),
@@ -318,7 +346,7 @@ void main() {
       );
       final bridge =
           _ActionBridge(
-              history: api.ChatHistory(
+              history: api.ChatHistory(writers: [], times: [],
                 rows: [
                   const api.ChatRow.assistant(
                     id: 'm:1',
@@ -359,7 +387,6 @@ void main() {
                 role: '',
                 description: '',
                 modelLine: '',
-                modelReadiness: api.AgentModelReadiness.notSelected,
                 icon: '',
               ),
             ];
@@ -377,28 +404,34 @@ void main() {
       );
       final screen = find.byType(ChatScreen);
       await expectLater(screen, matchesGoldenFile('goldens/question_dark.png'));
-      await tester.tap(find.text('Other…'));
+      await tester.tap(find.text('Something else'));
       await tester.pumpAndSettle();
       await expectLater(
         screen,
         matchesGoldenFile('goldens/question_other_dark.png'),
       );
 
-      await tester.enterText(find.byType(TextField), 'The validation split');
+      expect(find.text('Type your own answer'), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('composer-field')),
+        'The validation split',
+      );
       await tester.pump();
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.bySemanticsLabel('Answer the question'));
       await tester.pumpAndSettle();
-      const message = "Couldn't send your answer. Try again.";
+      const message = "Couldn't send your answer.";
       expect(find.text(message), findsOneWidget);
       expect(find.textContaining('private answer detail'), findsNothing);
 
       bridge.refuseAnswer = false;
-      await tester.tap(find.text('Send'));
+      await tester.tap(find.bySemanticsLabel('Answer the question'));
       await tester.pumpAndSettle();
       expect(bridge.answers.map((answer) => answer.other), [
         ['The validation split'],
         ['The validation split'],
       ]);
+      // A sent answer leaves the composer empty.
+      expect(find.text('The validation split'), findsNothing);
 
       final next = question.copyWith(id: 'q:next', questionId: 'next');
       bridge.runs.add(
@@ -422,7 +455,7 @@ void main() {
         screen,
         matchesGoldenFile('goldens/question_rows_dark.png'),
       );
-      await tester.tap(find.text('Dismiss'));
+      await tester.tap(find.byTooltip('Dismiss'));
       await tester.pumpAndSettle();
       expect(bridge.dismissedQuestions, [('m', 'run-1', 'next')]);
       expect(
@@ -472,7 +505,7 @@ void main() {
     (tester) async {
       final bridge =
           FakeBridge(
-              history: const api.ChatHistory(
+              history: const api.ChatHistory(writers: [], times: [],
                 rows: [
                   api.ChatRow.assistant(
                     id: 'a',
@@ -547,7 +580,17 @@ void main() {
       await tester.tap(send);
       await tester.pumpAndSettle();
       await tester.tap(stop);
-      bridge.history = api.ChatHistory(rows: bridge.history!.rows);
+      bridge.history = api.ChatHistory(writers: [], times: [],
+        rows: [
+          ...bridge.history!.rows,
+          const api.ChatRow.user(
+            id: 'm:2',
+            text: 'Then update the README and notes',
+            attachments: [],
+            steered: true,
+          ),
+        ],
+      );
       bridge.runs.add(
         const api.RunUpdate(
           runId: 'running',
@@ -559,7 +602,11 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('Paused · 1'), findsOneWidget);
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      expect(find.text('1 paused'), findsOneWidget);
+      expect(find.text('Then update the README and notes'), findsOneWidget);
+      expect(find.text('Sent while it worked'), findsOneWidget);
       await expectLater(
         chat,
         matchesGoldenFile('goldens/queue_paused_dark.png'),
@@ -584,6 +631,7 @@ void main() {
             name: 'notes.txt',
             contentType: 'text/plain',
             size: BigInt.from(2048),
+            sizeLabel: '2 KB',
           ),
         ],
         onRemove: (id) => removed = id,
@@ -598,7 +646,7 @@ void main() {
     expect(removed, 'a');
   });
 
-  testWidgets('bot identity is passed to the real send boundary', (
+  testWidgets('chat sends let the machine select the current bot', (
     tester,
   ) async {
     final bridge = FakeBridge();
@@ -606,56 +654,18 @@ void main() {
       bridge: bridge,
       machineId: 'm',
       chatId: 1,
-      botId: 'researcher',
       pendingSends: PendingSends(),
     );
     addTearDown(controller.dispose);
     await controller.open();
     await controller.send('Investigate the sources');
-    expect(bridge.sentBotIds, ['researcher']);
-  });
-
-  testWidgets('bot editor saves instructions and the selected agent', (
-    tester,
-  ) async {
-    final bridge = FakeBridge()
-      ..agentChoices = const [
-        api.AgentChoice(
-          id: 'main',
-          name: 'Main',
-          isMainAgent: true,
-          isSubagent: false,
-          defaultEffort: 'low',
-          defaultEffortLabel: 'Low',
-        ),
-      ];
-    await phone(tester, BotPage(bridge: bridge, machineId: 'm'));
-    await tester.enterText(find.byType(TextField).first, 'Researcher');
-    await tester.tap(find.widgetWithText(OutlinedButton, 'Choose an agent'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Main').last);
-    await tester.pumpAndSettle();
-    await tester.enterText(
-      find.byType(TextField).last,
-      'Cite primary sources.',
-    );
-    await tester.tap(find.text('Create bot'));
-    await tester.pumpAndSettle();
-    expect(bridge.bots.single.name, 'Researcher');
-    expect(bridge.bots.single.agentId, 'main');
-    expect(bridge.bots.single.instructions, 'Cite primary sources.');
-    expect(bridge.bots.single.engine, const api.BotEngine.host());
-    expect(bridge.bots.single.secrets, isEmpty);
-    expect(
-      bridge.bots.single.projects,
-      const api.BotProjects.chosen(grants: []),
-    );
+    expect(bridge.sentBotIds, [null]);
   });
 
   testWidgets('both confirmation choices keep the chat when deletion is refused', (
     tester,
   ) async {
-    final bridge = _RefusesChatDeletion();
+    final bridge = _RefusesChatDeletion(groups: _chatGroups(18));
     final preferences = PhonePreferences(bridge);
     await preferences.load();
     addTearDown(preferences.dispose);
@@ -674,9 +684,11 @@ void main() {
                   bridge: bridge,
                   machineId: 'm',
                   chat: const api.ChatSummary(
+                    unread: 0,
                     id: 3,
                     title: 'Old title',
                     botIds: [],
+                    lastMessageId: 17,
                   ),
                   projectId: 2,
                 ),
@@ -691,23 +703,40 @@ void main() {
     await tester.tap(find.text('Remove chat'));
     await tester.pumpAndSettle();
     expect(bridge.chatEdits, isEmpty);
+    bridge.groups[0] = _chatGroups(19).single;
     await tester.tap(find.widgetWithText(TextButton, 'Delete'));
     await tester.pumpAndSettle();
+    expect(bridge.chatEdits.single.lastMessageId, 18);
+    expect(outcomes, isEmpty);
+    expect(find.widgetWithText(TextButton, 'Delete'), findsNothing);
+    await tester.tap(find.widgetWithText(TextButton, 'Reload'));
+    await tester.pumpAndSettle();
+    expect(bridge.chatEdits, hasLength(1));
+    await tester.tap(find.widgetWithText(TextButton, 'Delete'));
+    await tester.pumpAndSettle();
+    expect(bridge.chatEdits.last.lastMessageId, 19);
     expect(outcomes, isEmpty);
     await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
     await tester.pumpAndSettle();
     expect(outcomes, [null]);
 
-    await preferences.update(preferences.value!.copyWith(confirmDelete: false));
+    await preferences.update((saved) => saved.copyWith(confirmDelete: false));
     await tester.tap(find.text('Remove chat'));
     await tester.pumpAndSettle();
     expect(find.byType(AlertDialog), findsNothing);
     expect(outcomes, [null, null]);
     expect(
       bridge.chatEdits,
-      List.filled(2, (id: 3, title: null, lastMessageId: 17)),
+      [
+        (id: 3, title: null, lastMessageId: 18),
+        (id: 3, title: null, lastMessageId: 19),
+        (id: 3, title: null, lastMessageId: 19),
+      ],
     );
-    expect(find.text("Couldn't delete the chat. Try again."), findsOneWidget);
+    expect(
+      find.text('The chat changed or is busy. Choose Delete again.'),
+      findsOneWidget,
+    );
     await tester.pump(const Duration(seconds: 4));
     await tester.pumpAndSettle();
   });
@@ -716,7 +745,7 @@ void main() {
     tester,
   ) async {
     final bridge = _ActionBridge(
-      history: const api.ChatHistory(
+      history: const api.ChatHistory(writers: [], times: [],
         rows: [
           api.ChatRow.assistant(
             id: 'm:17',
@@ -741,7 +770,7 @@ void main() {
         onFork: (chat) => fork = chat,
       ),
     );
-    const message = "Couldn't fork the chat. Try again.";
+    const message = "Couldn't fork the chat.";
     await tester.tap(find.bySemanticsLabel('Fork chat'));
     await tester.pumpAndSettle();
     expect(bridge.forks, [('m', 1, 17)]);
@@ -755,6 +784,7 @@ void main() {
       );
     }
     bridge.refuseChatAction = false;
+    await dismissBanner(tester);
     await tester.tap(find.bySemanticsLabel('Fork chat'));
     await tester.pumpAndSettle();
     expect(find.text(message), findsNothing);
@@ -771,7 +801,12 @@ void main() {
       Builder(
         builder: (context) => TextButton(
           onPressed: () async {
-            const chat = api.ChatSummary(id: 3, title: 'Old title', botIds: []);
+            const chat = api.ChatSummary(
+              id: 3,
+              title: 'Old title',
+              botIds: [],
+              unread: 0,
+            );
             final choice = await showChatSheet(
               context,
               chat: chat,
@@ -799,12 +834,13 @@ void main() {
     await tester.enterText(find.byType(TextField), 'New title');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
-    const message = "Couldn't rename the chat. Try again.";
+    const message = "Couldn't rename the chat.";
     expect(find.text(message), findsOneWidget);
     expect(find.textContaining('private chat detail'), findsNothing);
     expect(find.text('New title'), findsOneWidget);
     expect(title, isNull);
     bridge.refuseChatAction = false;
+    await dismissBanner(tester);
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(bridge.chatEdits.map((edit) => edit.title), [
@@ -822,7 +858,7 @@ void main() {
     testWidgets('rejected $action leaves the chat alone and shows one toast', (
       tester,
     ) async {
-      final bridge = _ActionBridge();
+      final bridge = _ActionBridge(groups: _chatGroups(17));
       String? result;
       await phone(
         tester,
@@ -834,9 +870,11 @@ void main() {
               bridge: bridge,
               machineId: 'm',
               chat: const api.ChatSummary(
+                unread: 0,
                 id: 3,
                 title: 'Old title',
                 botIds: [],
+                lastMessageId: 17,
               ),
               projectId: 2,
             ),
@@ -859,7 +897,7 @@ void main() {
       expect(result, isNull);
       expect(find.text('Old title'), findsOneWidget);
       expect(
-        find.text("Couldn't $action the chat. Try again."),
+        find.text("Couldn't $action the chat."),
         findsOneWidget,
       );
       expect(find.textContaining('private chat detail'), findsNothing);

@@ -45,8 +45,9 @@ impl CustodyFixture {
                     id: "bound-secret".into(),
                     expected_revision: None,
                     definition: SecretDefinition {
+                        owner: kanto_contracts::secrets::SecretOwner::You,
+                        metadata: None,
                         name: "Scoped hook credential".into(),
-                        project_id: None,
                         expires_at: None,
                         consumers: vec![SecretConsumer {
                             kind: SecretConsumerKind::HookEnvironment,
@@ -85,9 +86,16 @@ async fn environment_custody_injects_only_bound_values_never_probe_or_argv() {
     let reference = f.save("SERVICE_TOKEN").await;
     let env = f.resolve("SERVICE_TOKEN", &reference).await;
     assert_eq!(format!("{env:?}"), "SecretEnvironment([REDACTED])");
-    let mut command = Command::new("not-executed-systemd-run");
-    command.env("UNRELATED_DAEMON_SECRET", "must-not-inherit");
-    apply_environment(&mut command, &env).unwrap();
+    let mut command = supervisor(Path::new("not-executed-systemd-run"));
+    let request = Invocation::Typed(invocation(b"{\"event\":\"safe\"}".to_vec()).unwrap());
+    let place = Place {
+        granted_roots: vec!["/tmp".into()],
+        cwd: "/tmp".into(),
+    };
+    validate_environment(&env).unwrap();
+    request
+        .apply_local_arguments(&mut command, &place, Some(&env))
+        .unwrap();
     let entries: Vec<_> = command.as_std().get_envs().collect();
     assert_eq!(
         entries.len(),
@@ -99,7 +107,10 @@ async fn environment_custody_injects_only_bound_values_never_probe_or_argv() {
     assert!(!entries
         .iter()
         .any(|(name, _)| *name == "UNRELATED_DAEMON_SECRET"));
-    assert!(command.as_std().get_args().next().is_none());
+    assert!(command
+        .as_std()
+        .get_args()
+        .all(|arg| !arg.to_string_lossy().contains("secret-token")));
     let request = Invocation::Typed(
         TypedInvocation::new(
             PathBuf::from("/usr/bin/check"),
@@ -159,15 +170,12 @@ async fn secret_owner_accepted_supervisor_slot_is_rejected_at_physical_boundary(
     // Defend manager/environment integrity even if the consumer owner's allowed
     // slots evolve: the runner has no generic env map public escape hatch.
     let f = CustodyFixture::new().await;
-    assert!(!crate::credentials::named::valid_environment_slot(
+    assert!(!kanto_contracts::secrets::valid_environment_slot(
         "SYSTEMD_UNIT_PATH"
     ));
     let reference = f.save("NOTIFY_SOCKET").await;
     let env = f.resolve("NOTIFY_SOCKET", &reference).await;
-    let mut command = Command::new("not-executed-systemd-run");
-    let error = apply_environment(&mut command, &env)
-        .unwrap_err()
-        .to_string();
+    let error = validate_environment(&env).unwrap_err().to_string();
     assert!(!error.contains("secret-token"));
     assert!(error.contains("No command started"));
     std::fs::remove_dir_all(f.root).unwrap();

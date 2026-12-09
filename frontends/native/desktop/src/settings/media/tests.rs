@@ -3,6 +3,7 @@ use gpui::{AppContext, TestAppContext};
 
 fn session() -> Session {
     Session {
+        machine: None,
         connection: kanto_client::http::HttpConnection::new("http://localhost:9", "test")
             .unwrap()
             .into(),
@@ -38,6 +39,9 @@ fn reload_preserves_media_draft_and_original_revision(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn failed_media_reload_and_rejected_save_keep_the_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::toast::install(cx);
+    });
     let page = cx.new(|cx| MediaPage::new(session(), cx));
     page.update(cx, |page, cx| {
         page.accept(
@@ -49,14 +53,21 @@ fn failed_media_reload_and_rejected_save_keep_the_draft(cx: &mut TestAppContext)
         );
         page.set_choice(Field::SpeechVoice, "nova".into(), cx);
         let draft = page.draft.clone().unwrap();
-        page.finish_read(None, None, true, cx);
+        page.finish_read(
+            Err(ClientError::Offline),
+            Err(ClientError::Offline),
+            true,
+            cx,
+        );
         assert_eq!(page.draft.as_ref(), Some(&draft));
         assert!(page.message.is_none());
-        page.finish_save(Err("private details".into()), &draft, cx);
+        let raw = page.raw_text(cx);
+        page.finish_save(Err(ClientError::Offline), &draft, &raw, cx);
         assert_eq!(page.draft.as_ref(), Some(&draft));
+        assert!(page.message.is_none());
         assert_eq!(
-            page.message.as_deref(),
-            Some("Couldn't save the media settings. Try again.")
+            crate::toast::shown(cx).as_deref(),
+            Some("Couldn't save the media settings.")
         );
     });
 }

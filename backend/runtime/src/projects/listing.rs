@@ -14,10 +14,12 @@ pub async fn list(
     request: ListDirectory,
     continuation: LiveAuthority,
 ) -> Result<DirectoryListing> {
-    ensure!(
-        request.valid(),
-        "Choose a bounded relative project directory."
-    );
+    if !request.valid() {
+        return Err(super::selection::InvalidProjectInput(
+            "Choose a bounded relative project directory.".into(),
+        )
+        .into());
+    }
     continuation().await?;
     let frozen = Arc::new(authorized_directory(resources, principal, &request.target).await?);
     let reader = Arc::clone(&frozen);
@@ -98,7 +100,7 @@ fn entry_name<'a>(
     }
     Ok(name)
 }
-fn scan(directory: &Directory, request: ListDirectory) -> Result<DirectoryListing> {
+pub(super) fn scan(directory: &Directory, request: ListDirectory) -> Result<DirectoryListing> {
     let dir = directory.listing_directory(&request.target.path)?;
     let observed = revision(&dir)?;
     let mut entries = Vec::new();

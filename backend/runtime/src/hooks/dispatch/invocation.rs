@@ -1,6 +1,7 @@
 //! Claims hook invocations, tracks their owned execution and commits actual outcomes.
 
 use super::*;
+use sha2::Digest;
 
 pub(super) fn settlement(
     result: Result<HookEffectResult>,
@@ -12,12 +13,13 @@ pub(super) fn settlement(
         HookInvocationState::Warned
     };
     if let Err(error) = &result {
-        if let Some(safe) = error.downcast_ref::<crate::hooks_effects::HookSetupError>() {
+        if let Some(safe) = error.downcast_ref::<HookSetupError>() {
             return (blocked, safe.to_string());
         }
     }
     let (state, summary) = match result {
         Ok(HookEffectResult::Passed) => (HookInvocationState::Passed, "Check/action completed with a confirmed result."),
+        Ok(HookEffectResult::Formatted) => (HookInvocationState::Passed, "Formatter applied its changes."),
         Ok(HookEffectResult::Denied) => (blocked, "Hook denied or check failed. Original accepted effects, if any, remain."),
         Ok(HookEffectResult::TimedOut) => (blocked, "Hook timed out; physical owner reports settled cleanup. Earlier effects remain."),
         Ok(HookEffectResult::Cancelled) => (HookInvocationState::Cancelled, "Hook cancelled. Earlier effects remain; cancellation is not failure."),
@@ -29,22 +31,21 @@ pub(super) fn settlement(
     };
     (state, summary.into())
 }
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod failure_tests {
     use super::*;
     #[test]
     fn safe_setup_failures_are_distinct_but_raw_diagnostics_are_withheld() {
-        let (_, directory) = settlement(
-            Err(crate::hooks_effects::HookSetupError::WorkingDirectory.into()),
-            false,
-        );
-        let (_, formatter) = settlement(
-            Err(crate::hooks_effects::HookSetupError::FormatterProtocol.into()),
-            true,
-        );
-        assert!(directory.contains("working directory"));
-        assert!(formatter.contains("formatted_content JSON"));
-        assert_ne!(directory, formatter);
+        let (_, secrets) = settlement(Err(HookSetupError::NamedSecrets.into()), false);
+        assert!(secrets.contains("named secrets"));
+        #[cfg(target_os = "linux")]
+        {
+            let (_, directory) = settlement(Err(HookSetupError::WorkingDirectory.into()), false);
+            let (_, formatter) = settlement(Err(HookSetupError::FormatterProtocol.into()), true);
+            assert!(directory.contains("working directory"));
+            assert!(formatter.contains("formatted_content JSON"));
+            assert_ne!(directory, formatter);
+        }
         let (_, raw) = settlement(
             Err(anyhow::anyhow!("fixture-secret: raw script output")),
             false,
@@ -58,38 +59,43 @@ async fn invoke(
     context: HookContext,
     hook: q::StoredHook,
     event: HookEvent,
-    mut view: HookInvocationView,
+    view: HookInvocationView,
     installation: HookInstallation,
-) -> Result<HookInvocationView> {
+    stdin_metadata: Arc<[u8]>,
+    fingerprint: Arc<str>,
+) -> Result<(HookInvocationView, bool)> {
     let database = &context.resources.store.database;
+    let mut view = match q::claim(database, &context.capture, &view, &fingerprint).await? {
+        q::Claim::Existing(view, formatted) => return Ok((view, formatted)),
+        q::Claim::New(view) => view,
+    };
+    let deadline = matches!(
+        hook.definition.draft.action,
+        HookAction::ConnectorNotification { .. }
+    )
+    .then(|| {
+        std::time::SystemTime::now()
+            + std::time::Duration::from_secs(u64::from(hook.definition.draft.timeout_seconds))
+    });
+    let deadline_nanos = deadline.map(super::notifications::unix_nanos).transpose()?;
     ensure!(
-        q::start(database, &view.id).await?,
+        q::start(database, &view.id, deadline_nanos).await?,
         "Hook claim changed; no action dispatched."
     );
     let began = std::time::Instant::now();
-    let builtin = matches!(
-        hook.definition.draft.action,
-        HookAction::Check {
-            check: HookCheck::FileExists { .. } | HookCheck::FileRevisionUnchanged
-        }
-    );
-    let result = if builtin {
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(u64::from(hook.definition.draft.timeout_seconds)),
-            execute(&context, &hook, &event, &view.id, &installation),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Ok(HookEffectResult::TimedOut),
-        }
-    } else {
-        // Never drop an in-flight mutating effect on timeout. Its authoritative
-        // process/connector/publication owner must stop and settle it physically.
-        execute(&context, &hook, &event, &view.id, &installation).await
-    };
+    let result = execute(
+        &context,
+        &hook,
+        &event,
+        &view.id,
+        &installation,
+        &stdin_metadata,
+        deadline,
+    )
+    .await;
     let required =
         hook.definition.draft.failure_policy == HookFailurePolicy::Required && event.kind.is_gate();
+    let formatted = matches!(&result, Ok(HookEffectResult::Formatted));
     let (state, summary) = settlement(result, required);
     view.state = state;
     view.summary = summary.into();
@@ -97,28 +103,37 @@ async fn invoke(
     // Never publish until settlement commits. Unknown/panic stays claimed and is
     // reconciled at restart. No output is logged or relayed to model context.
     ensure!(
-        q::settle(database, &view).await?,
+        q::settle(database, &view, formatted).await?,
         "Hook settlement lost; inspect activity and do not replay."
     );
-    Ok(view)
+    Ok((view, formatted))
 }
 pub(crate) async fn dispatch(
     context: &HookContext,
     event: HookEvent,
     installation: &HookInstallation,
 ) -> Result<HookGateView> {
+    let globs = context
+        .capture
+        .hooks
+        .iter()
+        .map(|hook| filters::compile_captured(&hook.definition.draft))
+        .collect::<Result<Vec<_>>>()?;
+    let (view, _) = dispatch_with_globs(context, event, installation, &globs).await?;
+    Ok(view)
+}
+
+pub(in crate::hooks) async fn dispatch_with_globs(
+    context: &HookContext,
+    event: HookEvent,
+    installation: &HookInstallation,
+    globs: &[Option<globset::GlobSet>],
+) -> Result<(HookGateView, Vec<q::StoredHook>)> {
     validation::id(&event.id)?;
     ensure!(
         context.expected_event.is_none_or(|kind| kind == event.kind),
         "Hook context/event lifecycle mismatch."
     );
-    if event.origin == HookOrigin::Hook {
-        return Ok(HookGateView {
-            allowed: true,
-            invocations: vec![],
-            explanation: "Hook-origin event suppressed; no recursive hooks.".into(),
-        });
-    }
     // A previously passing receipt never resurrects revoked/stopped authority.
     // The physical effect owner must ALSO recheck immediately at its own begin.
     if event.kind.is_gate() {
@@ -127,12 +142,14 @@ pub(crate) async fn dispatch(
     if let Some(tool) = &event.tool_kind {
         validation::id(tool)?;
     }
-    if let Some(target) = &event.file_target {
+    if let Some(target) = event
+        .file_target
+        .as_ref()
+        .or_else(|| event.file.as_ref().map(|file| &file.target))
+    {
         ensure!(
-            target.valid()
-                && context.capture.directory_id.as_deref()
-                    == Some(target.project_directory_id.as_str()),
-            "Hook file target differs from frozen project."
+            context.file_directory_id.as_deref() == Some(target.project_directory_id.as_str()),
+            "Hook file target differs from accepted file scope."
         );
         ensure!(
             event
@@ -142,9 +159,16 @@ pub(crate) async fn dispatch(
             "Hook snapshot/target mismatch."
         );
     }
+    ensure!(
+        !event.file_absent
+            || (event.kind == HookEventKind::BeforeTool
+                && event.file_target.is_some()
+                && event.file.is_none()),
+        "Invalid absent file revision."
+    );
     if let Some(file) = &event.file {
         ensure!(
-            file.target.valid() && file.revision.valid() && file.content.len() <= 512 * 1024,
+            file.revision.valid() && file.content.len() <= 512 * 1024,
             "Invalid bounded file event."
         );
     }
@@ -177,8 +201,23 @@ pub(crate) async fn dispatch(
     }
     let mut invocations = Vec::new();
     let mut allowed = true;
-    for hook in &context.capture.hooks {
-        if !filters::matches(&hook.definition.draft, &event)? {
+    let mut required_hooks = Vec::new();
+    ensure!(
+        context.capture.hooks.len() == globs.len(),
+        "Hook filters differ from capture."
+    );
+    let mut skip_formatters = false;
+    let mut metadata_and_fingerprint = None;
+    for (hook, globs) in context.capture.hooks.iter().zip(globs) {
+        let Some(globs) = globs else { continue };
+        let formatter = matches!(
+            hook.definition.draft.action,
+            HookAction::ManagedFormatter { .. }
+        );
+        if formatter && (skip_formatters || event.file.is_none()) {
+            continue;
+        }
+        if !filters::matches(&hook.definition.draft, globs, &event)? {
             continue;
         }
         let view = HookInvocationView {
@@ -199,62 +238,71 @@ pub(crate) async fn dispatch(
             stderr: None,
             output_withheld: true,
         };
-        use sha2::Digest;
-        let fingerprint = data_encoding::HEXLOWER
-            .encode(&sha2::Sha256::digest(metadata(&event, &context.capture)?));
-        let claimed = q::claim(
-            &context.resources.store.database,
-            &context.capture,
-            &view,
-            &fingerprint,
-        )
-        .await?;
-        let view = match claimed {
-            q::Claim::Existing(view) => view,
-            q::Claim::New(view) => {
-                let task = context.resources.handles.lifecycle.spawn(
-                    OwnedWork::Effect,
-                    context.capture.run_id.clone(),
-                    invoke(
-                        context.clone(),
-                        hook.clone(),
-                        event.clone(),
-                        view,
-                        installation.clone(),
-                    ),
-                );
-                let Some(task) = task else {
-                    anyhow::bail!(
-                        "Runtime stopped after claim. Hook remains pending/unknown; no replay."
-                    );
-                };
-                task.await.map_err(|_| {
-                    anyhow::anyhow!("Hook owner interrupted; outcome unknown. No replay.")
-                })??
-            }
-        };
+        if metadata_and_fingerprint.is_none() {
+            let bytes: Arc<[u8]> = metadata(&event, &context.capture)?.into();
+            let fingerprint: Arc<str> = data_encoding::HEXLOWER
+                .encode(&sha2::Sha256::digest(bytes.as_ref()))
+                .into();
+            metadata_and_fingerprint = Some((bytes, fingerprint));
+        }
+        let (stdin_metadata, fingerprint) = metadata_and_fingerprint
+            .as_ref()
+            .expect("hook metadata prepared above");
+        // Register before claiming so a dropped waiter cannot strand a Pending row.
+        let task = context
+            .resources
+            .handles
+            .lifecycle
+            .spawn(
+                OwnedWork::Effect,
+                context.capture.run_id.clone(),
+                invoke(
+                    context.clone(),
+                    hook.clone(),
+                    event.clone(),
+                    view,
+                    installation.clone(),
+                    Arc::clone(stdin_metadata),
+                    Arc::clone(fingerprint),
+                ),
+            )
+            .ok_or_else(|| anyhow::anyhow!("Runtime stopped before hook claim."))?;
+        let (view, changed) = task.await.map_err(|_| {
+            anyhow::anyhow!("Hook owner interrupted; outcome unknown. No replay.")
+        })??;
+        skip_formatters |= formatter
+            && (changed
+                || matches!(
+                    view.state,
+                    HookInvocationState::Pending | HookInvocationState::Running
+                ));
         let required = hook.definition.draft.failure_policy == HookFailurePolicy::Required
             && event.kind.is_gate();
-        if required
-            && (view.state != HookInvocationState::Passed || current(context, hook).await.is_err())
-        {
-            allowed = false;
+        if required {
+            if view.state == HookInvocationState::Passed && current(context, hook).await.is_ok() {
+                required_hooks.push(hook.clone());
+            } else {
+                allowed = false;
+            }
         }
         invocations.push(view);
         if !allowed {
             break;
-        } // Saved stable order; no later action after gate denial.
-    }
-    Ok(HookGateView {
-        allowed,
-        invocations,
-        explanation: if allowed {
-            "Applicable hooks observed. Original effect outcome is unchanged."
-        } else {
-            "Required check did not pass. Protected dispatch/success finalization must not proceed."
         }
-        .into(),
-    })
+    }
+    Ok((
+        HookGateView {
+            allowed,
+            invocations,
+            explanation: if allowed {
+                "Applicable hooks observed. Original effect outcome is unchanged."
+            } else {
+                "Required check did not pass. Protected dispatch/success finalization must not proceed."
+            }
+            .into(),
+        },
+        required_hooks,
+    ))
 }
 pub async fn recover(database: &Database) -> Result<u64> {
     q::mark_unsettled_unknown(database).await

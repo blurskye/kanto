@@ -220,7 +220,7 @@ fn writes_and_multifile_edits_have_scoped_panels_and_no_argument_or_result_json(
     assert!(
         rendered.contains("- old") && rendered.contains("+ new") && rendered.contains("+ after")
     );
-    assert!(!rendered.contains("1 more changed files not shown"));
+    assert!(rendered.contains("File previews not captured: 1"));
     assert!(
         !rendered.contains("REQUEST ARGUMENT")
             && !rendered.contains("files_changed")
@@ -462,8 +462,8 @@ fn a_call_whose_presentation_is_deferred_never_folds_into_a_summary() {
     deferred.message.tool_success = Some(true);
     deferred.tool_call_id = Some("call-1".into());
     deferred.presentation_deferred = true;
-    t.upsert_entry(deferred).unwrap();
-    tool(
+    let deferred_block = t.upsert_entry(deferred).unwrap();
+    let known = tool(
         &mut t,
         2,
         ToolPresentation {
@@ -474,8 +474,32 @@ fn a_call_whose_presentation_is_deferred_never_folds_into_a_summary() {
         "contents",
         true,
     );
-    let shown = visible(&t);
-    assert!(!shown.contains("Read 1 file"), "{shown}");
+    for block in [deferred_block, known.block] {
+        assert!(matches!(t.block(block).unwrap().fold, Fold::None));
+        assert!(t.lines().iter().any(|line| {
+            line.anchor.block == block.0 && matches!(line.layout, SourceLayout::ToolHeader { .. })
+        }));
+    }
+    let next = tool(
+        &mut t,
+        3,
+        ToolPresentation {
+            kind: K::Read,
+            target: Some("b.rs".into()),
+            ..Default::default()
+        },
+        "contents",
+        true,
+    );
+    assert!(matches!(t.block(deferred_block).unwrap().fold, Fold::None));
+    assert!(matches!(
+        t.block(known.block).unwrap().fold,
+        Fold::Head { .. }
+    ));
+    assert!(matches!(
+        t.block(next.block).unwrap().fold,
+        Fold::Member { .. }
+    ));
 }
 
 #[test]
@@ -483,7 +507,7 @@ fn script_joins_only_recorded_children_with_method_status_and_time() {
     let mut t = transcript(false);
     t.set_tool_calls(ToolCallView::Full);
     t.set_codemode_calls(CodemodeCallView::Script);
-    let mut parent = entry(1, "tool", "result");
+    let mut parent = entry(2, "tool", "result");
     parent.tool_call_id = Some("script".into());
     parent.message.tool_name = Some("exec".into());
     parent.message.tool_success = Some(true);
@@ -494,10 +518,9 @@ fn script_joins_only_recorded_children_with_method_status_and_time() {
         })
         .unwrap(),
     );
-    t.upsert_entry(parent).unwrap();
-    tool(
+    let child = tool(
         &mut t,
-        2,
+        1,
         ToolPresentation {
             parent_call_id: Some("script".into()),
             script_method: Some("file.read".into()),
@@ -508,6 +531,15 @@ fn script_joins_only_recorded_children_with_method_status_and_time() {
         "result",
         false,
     );
+    assert!(t
+        .lines()
+        .iter()
+        .any(|line| line.anchor.block == child.block.0));
+    t.upsert_entry(parent).unwrap();
+    assert!(!t
+        .lines()
+        .iter()
+        .any(|line| line.anchor.block == child.block.0));
     tool(
         &mut t,
         3,

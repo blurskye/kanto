@@ -86,12 +86,13 @@ async fn language_effect_context_requires_live_session_or_real_paired_proof() {
         StatusCode::UNAUTHORIZED
     );
 
+    let (_pairing_root, pairing_caller) = crate::test_directory::pairing_caller(&store).await;
     let endpoint = "a".repeat(64);
-    let id = "device_AAAAAAAAAAAAAAAAAAAA";
+    let id = "dev_AAAAAAAAAAAAAAAAAAAA";
     store
         .machines()
         .create_pairing_invitation(
-            &owner,
+            &pairing_caller,
             "invite_AAAAAAAAAAAAAAAAAAAA",
             &kanto_runtime::machines::secret_hash(&[1; 32]),
             timestamp + 60,
@@ -130,7 +131,7 @@ async fn language_effect_context_requires_live_session_or_real_paired_proof() {
     );
     store
         .machines()
-        .revoke_device(&owner, id, timestamp)
+        .revoke_device(&pairing_caller, id)
         .await
         .unwrap();
     assert_eq!(

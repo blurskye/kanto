@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
 
+import '../settings/settings_widgets.dart' show PhoneField;
+
+// Both chat edits and project creation count Unicode scalars, not graphemes.
+const nameLengthLimit = 80;
+const nameLengthError = 'Use at most $nameLengthLimit characters.';
+
 /// The field owns its controller through the dialog's closing animation.
 class NameDialog extends StatefulWidget {
   const NameDialog({
@@ -7,12 +13,10 @@ class NameDialog extends StatefulWidget {
     required this.title,
     required this.action,
     this.initial = '',
-    this.maxLength,
   });
   final String title;
   final String action;
   final String initial;
-  final int? maxLength;
 
   @override
   State<NameDialog> createState() => _NameDialogState();
@@ -27,20 +31,28 @@ class _NameDialogState extends State<NameDialog> {
   }
 
   void _save() {
-    if (_text.text.trim().isNotEmpty) {
-      Navigator.pop(context, _text.text.trim());
+    final name = _text.text.trim();
+    if (name.isNotEmpty && name.runes.length <= nameLengthLimit) {
+      Navigator.pop(context, name);
     }
   }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
     title: Text(widget.title),
-    content: TextField(
-      controller: _text,
-      autofocus: true,
-      maxLength: widget.maxLength,
-      decoration: const InputDecoration(labelText: 'Name'),
-      onSubmitted: (_) => _save(),
+    content: PhoneField(
+      label: 'Name',
+      child: TextField(
+        controller: _text,
+        autofocus: true,
+        onChanged: (_) => setState(() {}),
+        decoration: InputDecoration(
+          errorText: _text.text.trim().runes.length > nameLengthLimit
+              ? nameLengthError
+              : null,
+        ),
+        onSubmitted: (_) => _save(),
+      ),
     ),
     actions: [
       TextButton(

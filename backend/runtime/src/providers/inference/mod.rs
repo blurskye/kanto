@@ -6,13 +6,40 @@ pub use crate::providers::{
     ChatContentPart, ChatMessage, ChatRequest, ChatResponse, ChatRole, ChatStreamEvent,
     FinishReason, ToolCall, ToolChoice, ToolDefinition,
 };
-use futures_util::StreamExt as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum wait for HTTP response headers; not a total generation deadline.
 pub const PROVIDER_TTFT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const PROVIDER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Debug)]
+pub(crate) enum ProviderTimeout {
+    Headers,
+    FirstOutput,
+    TransportIdle,
+    OutputIdle,
+}
+
+impl std::fmt::Display for ProviderTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (message, duration) = match self {
+            Self::Headers => ("provider did not start a response", PROVIDER_TTFT_TIMEOUT),
+            Self::FirstOutput => ("provider produced no model output", PROVIDER_TTFT_TIMEOUT),
+            Self::TransportIdle => (
+                "provider sent no response data",
+                PROVIDER_STREAM_IDLE_TIMEOUT,
+            ),
+            Self::OutputIdle => (
+                "provider produced no further model output",
+                PROVIDER_STREAM_IDLE_TIMEOUT,
+            ),
+        };
+        write!(f, "{message} within {} seconds", duration.as_secs())
+    }
+}
+
+impl std::error::Error for ProviderTimeout {}
 
 pub(crate) mod errors;
 pub use kanto_contracts::providers::ProviderFailureReason;
@@ -26,24 +53,42 @@ pub mod framing;
 pub(crate) mod network;
 pub mod session;
 
+#[cfg(test)]
+async fn read_fixture_http_head(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        let mut chunk = [0; 1024];
+        loop {
+            let remaining = 8192 - bytes.len();
+            assert!(remaining > 0, "fixture HTTP header exceeded its byte limit");
+            let count = socket
+                .read(&mut chunk[..remaining.min(1024)])
+                .await
+                .unwrap();
+            assert!(count > 0, "fixture peer closed before the HTTP header");
+            bytes.extend_from_slice(&chunk[..count]);
+            if let Some(end) = bytes.windows(4).position(|tail| tail == b"\r\n\r\n") {
+                return String::from_utf8(bytes[..end].to_vec()).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for the fixture HTTP header")
+}
+
 pub async fn response_json_or_text(
     response: reqwest::Response,
 ) -> anyhow::Result<serde_json::Value> {
     const MAX_ERROR_DETAIL_BYTES: usize = 32 * 1024;
 
-    let mut chunks = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = tokio::time::timeout(PROVIDER_STREAM_IDLE_TIMEOUT, chunks.next())
-        .await
-        .map_err(|_| anyhow::anyhow!("provider response body timed out"))?
-    {
-        let chunk = chunk?;
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= 4 * 1024 * 1024,
-            "Provider response exceeds 4 MiB."
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = network::read_bounded_bytes(
+        response,
+        4 * 1024 * 1024,
+        Some(PROVIDER_STREAM_IDLE_TIMEOUT),
+    )
+    .await?;
     if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         return Ok(raw);
     }
@@ -56,14 +101,6 @@ pub async fn response_json_or_text(
             detail.as_str()
         }
     }))
-}
-
-pub fn remaining_ttft(deadline: Instant) -> anyhow::Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        anyhow::bail!("provider produced no model output within the 2-minute TTFT timeout")
-    }
-    Ok(remaining)
 }
 
 pub fn meaningful_stream_event(event: &ChatStreamEvent) -> bool {
@@ -124,6 +161,14 @@ pub(crate) fn provider_error_detail_for_request(
     raw: &serde_json::Value,
     headers: &[providers::HeaderPair],
 ) -> Option<String> {
+    provider_error_detail_scrubbed(raw, headers, &Default::default())
+}
+
+pub(crate) fn provider_error_detail_scrubbed(
+    raw: &serde_json::Value,
+    headers: &[providers::HeaderPair],
+    scrub: &crate::credentials::scrub::Scrubber,
+) -> Option<String> {
     const MAX_CHARS: usize = 300;
     let text = [
         raw.pointer("/error/message"),
@@ -140,20 +185,23 @@ pub(crate) fn provider_error_detail_for_request(
     .find(|text| !text.trim().is_empty())?;
     // Remove exact request secrets before truncating or applying heuristic
     // cleanup. Opaque passwords need not resemble a recognizable API token.
-    let mut text = text.to_owned();
-    for header in headers.iter().filter(|header| {
-        let name = header.name.to_ascii_lowercase();
-        name.contains("auth") || name.contains("key") || name.contains("token") || name == "cookie"
-    }) {
-        if !header.value.is_empty() {
-            text = text.replace(&header.value, "[redacted]");
-            if let Some((_, secret)) = header.value.split_once(' ') {
-                if !secret.is_empty() {
-                    text = text.replace(secret, "[redacted]");
-                }
-            }
-        }
-    }
+    let headers = crate::credentials::scrub::Scrubber::for_consumer(
+        headers
+            .iter()
+            .filter(|header| {
+                let name = header.name.to_ascii_lowercase();
+                name.contains("auth")
+                    || name.contains("key")
+                    || name.contains("token")
+                    || name == "cookie"
+            })
+            .flat_map(|header| {
+                std::iter::once(header.value.as_str())
+                    .chain(header.value.split_once(' ').map(|(_, value)| value))
+            })
+            .map(|value| ("", value)),
+    );
+    let text = scrub.combined(&headers).redact_output(text);
     // An HTML error page says nothing useful in two lines.
     if text.trim_start().starts_with('<') {
         return None;
@@ -183,13 +231,35 @@ pub(crate) fn public_stream_event(
 ) -> providers::wire::ChatStreamEvent {
     use providers::wire::ChatStreamEvent;
     match event {
-        ChatStreamEvent::Error { message, retryable } => ChatStreamEvent::Error {
+        ChatStreamEvent::Error { message, .. } => ChatStreamEvent::Error {
             message: provider_error_detail_for_request(
                 &serde_json::json!({"message": message}),
                 headers,
             )
             .unwrap_or_else(|| "Couldn't finish.".into()),
-            retryable,
+            retryable: false,
+        },
+        event => event,
+    }
+}
+
+/// Only normalize the wire view after observers have distinguished invalid updates from omissions.
+fn bounded_stream_usage(
+    event: providers::wire::ChatStreamEvent,
+) -> providers::wire::ChatStreamEvent {
+    use super::usage_reporting::bounded_token_count;
+    use providers::wire::ChatStreamEvent;
+    match event {
+        ChatStreamEvent::Usage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+        } => ChatStreamEvent::Usage {
+            input_tokens: input_tokens.and_then(bounded_token_count),
+            output_tokens: output_tokens.and_then(bounded_token_count),
+            cache_read_tokens: cache_read_tokens.and_then(bounded_token_count),
+            cache_write_tokens: cache_write_tokens.and_then(bounded_token_count),
         },
         event => event,
     }
@@ -263,16 +333,9 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
     if let Some(error) = error.downcast_ref::<ProviderHttpError>() {
         return error.retryable;
     }
-    if error.chain().any(|source| {
+    error.chain().any(|source| {
         source
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|error| error.is_timeout() || error.is_connect())
-    }) {
-        return true;
-    }
-    matches!(
-        error.to_string().as_str(),
-        "provider did not start a response within 2 minutes"
-            | "provider produced no model output within the 2-minute TTFT timeout"
-    )
+            .is_some_and(reqwest::Error::is_connect)
+    })
 }

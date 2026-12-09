@@ -1,33 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/chat/composer.dart';
 import 'package:kanto/src/chat/message_views.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/settings/chat_input_page.dart';
-import 'package:kanto/src/settings/general_profile_page.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
-import 'package:kanto/src/settings/pools_models_page.dart';
 
 import 'support/fake_bridge.dart';
-
-Future<void> pumpChatInput(WidgetTester tester, FakeBridge bridge) async {
-  final preferences = PhonePreferences(bridge);
-  await preferences.load();
-  await tester.pumpWidget(
-    PhonePreferencesScope(
-      preferences: preferences,
-      child: MaterialApp(
-        home: ChatInputPage(
-          bridge: bridge,
-          machineId: 'machine-a',
-          onOpenConnectedMachines: () {},
-        ),
-      ),
-    ),
-  );
-  await tester.pumpAndSettle();
-}
 
 /// With [settle] false, only a frame is pumped, for a child that animates
 /// for as long as it shows.
@@ -72,46 +52,6 @@ Composer composer(
 );
 
 void main() {
-  testWidgets('send keys opens General Chat controls and returns', (
-    tester,
-  ) async {
-    final bridge = FakeBridge();
-    await pumpChatInput(tester, bridge);
-    await tester.tap(find.text('Keys'));
-    await tester.pumpAndSettle();
-    final page = tester.widget<GeneralProfilePage>(
-      find.byType(GeneralProfilePage),
-    );
-    expect(page.bridge, same(bridge));
-    expect(page.machineId, 'machine-a');
-    await tester.tap(find.text('Enter'));
-    await tester.pumpAndSettle();
-    expect(
-      bridge.devicePreferencesSaves.single.sendShortcut,
-      api.PhoneSendShortcut.enter,
-    );
-    await tester.pageBack();
-    await tester.pumpAndSettle();
-    expect(find.byType(ChatInputPage), findsOneWidget);
-  });
-
-  testWidgets(
-    'model defaults opens Pools with the invoking context and returns',
-    (tester) async {
-      final bridge = FakeBridge();
-      await pumpChatInput(tester, bridge);
-      await tester.tap(find.text('Defaults for new chats'));
-      await tester.pumpAndSettle();
-      final page = tester.widget<PoolsModelsPage>(find.byType(PoolsModelsPage));
-      expect(page.bridge, same(bridge));
-      expect(page.machineId, 'machine-a');
-      expect(find.text('Pools'), findsOneWidget);
-      await tester.tap(find.byTooltip('Back to settings'));
-      await tester.pumpAndSettle();
-      expect(find.byType(ChatInputPage), findsOneWidget);
-    },
-  );
-
   testWidgets('Markdown code uses the bundled mono font', (tester) async {
     await pumpWithPreferences(
       tester,
@@ -129,65 +69,6 @@ void main() {
     for (final body in markdown) {
       expect(body.styleSheet?.code?.fontFamily, 'Phone Mono');
     }
-  });
-
-  testWidgets('only working composer settings are shown', (tester) async {
-    await pumpChatInput(tester, FakeBridge());
-
-    expect(find.text('Phone composer'), findsNothing);
-    expect(find.text('Unavailable'), findsNothing);
-    expect(find.text('Drafts'), findsNothing);
-  });
-
-  testWidgets('the send key choice is saved on this phone', (tester) async {
-    final bridge = FakeBridge();
-    await pumpChatInput(tester, bridge);
-
-    await tester.tap(find.text('Enter'));
-    await tester.pumpAndSettle();
-
-    expect(
-      bridge.devicePreferencesSaves.single.sendShortcut,
-      api.PhoneSendShortcut.enter,
-    );
-  });
-
-  testWidgets('a rejected send key choice shows one toast and rolls back', (
-    tester,
-  ) async {
-    final bridge = FakeBridge()..devicePreferencesSaveFails = true;
-    await pumpChatInput(tester, bridge);
-    await tester.tap(find.text('Enter'));
-    await tester.pumpAndSettle();
-
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
-    expect(find.byType(PhoneSettingsToast), findsOneWidget);
-    expect(find.textContaining("Couldn't save phone settings."), findsNothing);
-    expect(
-      PhonePreferencesScope.of(
-        tester.element(find.byType(ChatInputPage)),
-      ).value?.sendShortcut,
-      api.PhoneSendShortcut.controlEnter,
-    );
-    await tester.pump(const Duration(seconds: 5));
-    await tester.pumpAndSettle();
-    expect(find.byType(PhoneSettingsToast), findsNothing);
-  });
-
-  testWidgets('the copy actions switch saves the setting on this phone', (
-    tester,
-  ) async {
-    final bridge = FakeBridge();
-    tester.view.physicalSize = const Size(390, 1000);
-    tester.view.devicePixelRatio = 1.0;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
-    await pumpChatInput(tester, bridge);
-
-    await tester.tap(find.byType(Switch).last);
-    await tester.pumpAndSettle();
-
-    expect(bridge.devicePreferencesSaves.single.clipboardCopy, isFalse);
   });
 
   testWidgets(
@@ -227,6 +108,11 @@ void main() {
         find.byKey(const ValueKey('composer-field')),
       );
       expect(field.textInputAction, TextInputAction.newline);
+      await tester.tap(find.byKey(const ValueKey('composer-field')));
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.newline);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pump();
       expect(sent, 0);
     },
   );
@@ -257,7 +143,7 @@ void main() {
     final saved = PhonePreferences(bridge);
     await saved.load();
     await saved.update(
-      saved.value!.copyWith(
+      (current) => current.copyWith(
         expandReasoning: true,
         thinking: api.PhoneThinkingView.compressed,
       ),
@@ -279,7 +165,7 @@ void main() {
     final reloaded = PhonePreferencesScope.of(
       tester.element(find.byType(ThinkingBlock)),
     );
-    await reloaded.update(reloaded.value!.copyWith(expandReasoning: false));
+    await reloaded.update((current) => current.copyWith(expandReasoning: false));
     await tester.pumpAndSettle();
     expect(find.text(text, findRichText: true), findsNothing);
     await tester.tap(find.text('Thought'));
@@ -287,7 +173,7 @@ void main() {
     expect(find.text(text, findRichText: true), findsOneWidget);
     await tester.tap(find.text('Thought'));
     await tester.pumpAndSettle();
-    await reloaded.update(reloaded.value!.copyWith(expandReasoning: true));
+    await reloaded.update((current) => current.copyWith(expandReasoning: true));
     await tester.pumpAndSettle();
     expect(find.text(text, findRichText: true), findsOneWidget);
   });

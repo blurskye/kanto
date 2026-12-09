@@ -41,17 +41,6 @@ class RustUiTest(unittest.TestCase):
     def test_static_svg_is_allowed(self):
         self.assertEqual(self.check_source(".svg", '<svg><path d="M0 0L1 1"/></svg>'), [])
 
-    def test_native_host_cannot_hide_an_application_script(self):
-        for source in (
-            'view.evaluateJavascript("application()", null)',
-            'view.addJavascriptInterface(Host(), "App")',
-            '@JavascriptInterface fun read() = "value"',
-        ):
-            with self.subTest(source=source):
-                self.assertEqual(len(self.check_source(".kt", source)), 1)
-        self.assertEqual(self.check_source(".kt", '@Keep fun close() { source.close() }'), [])
-        self.assertIn("frontends/graphical/mobile/android", gate.DIRECTORIES)
-
 
 if __name__ == "__main__":
     unittest.main()

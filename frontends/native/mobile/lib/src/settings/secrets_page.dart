@@ -1,43 +1,50 @@
-import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../bot_avatar.dart';
 import '../bridge.dart';
 import '../color_tokens.dart';
-import '../phone_motion.dart';
-import 'settings_icon.dart';
-import 'focus_settings_dialog.dart';
+import '../mock_icons.dart';
 import '../rust/api.dart' as api;
+import '../sidebar/bot_page.dart' show showBotPage;
 import 'phone_settings_detail.dart';
+import 'schedule_time.dart';
+import 'secret_detail_page.dart';
+import 'secret_kinds.dart';
 import 'settings_widgets.dart';
-import 'settings_form_dialog.dart';
 
-/// Safe metadata crosses the bridge; stored values are never fetched.
+/// Settings › Secrets: every secret belongs to one place, yours, a project's
+/// or a bot's, and the list groups them that way with Yours first. A row opens
+/// its page; the first card's last row adds one. Values never cross here.
 class SecretsPage extends StatefulWidget {
-  const SecretsPage({
-    super.key,
-    required this.bridge,
-    required this.machineId,
-    this.projectId,
-  });
+  const SecretsPage({super.key, required this.bridge, required this.machineId});
 
   final KantoBridge bridge;
   final String? machineId;
-  final int? projectId;
 
   @override
   State<SecretsPage> createState() => _SecretsPageState();
 }
 
+typedef _Group = ({SecretPlace place, String title, List<api.SecretRow> rows});
+
 class _SecretsPageState extends State<SecretsPage> {
   late String? _machineId = widget.machineId;
-  bool _projectScope = false;
-  final _secrets = SettingsRead<List<api.SecretRow>>();
+  final _read = SettingsRead<
+    ({
+      List<api.SecretRow> secrets,
+      List<api.ProjectChoice> projects,
+      List<api.BotInfo> bots,
+    })
+  >();
+  var _query = '';
+  var _limit = 10;
 
   @override
   void initState() {
     super.initState();
-    _reload();
+    _load();
   }
 
   @override
@@ -45,277 +52,312 @@ class _SecretsPageState extends State<SecretsPage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.bridge != widget.bridge ||
         oldWidget.machineId != widget.machineId) {
-      _select(widget.machineId, _projectScope && widget.projectId != null);
-    } else if (_projectScope && oldWidget.projectId != widget.projectId) {
-      _select(_machineId, widget.projectId != null);
+      _machineId = widget.machineId;
+      _load(clear: true);
     }
   }
 
   @override
   void dispose() {
-    _secrets.cancel();
+    _read.cancel();
     super.dispose();
   }
 
-  void _select(String? machineId, bool project) {
-    if (_machineId != machineId || _projectScope != project) {
-      setState(() {
-        _machineId = machineId;
-        _projectScope = project;
-      });
+  void _load({bool clear = false}) {
+    if (clear) _read.cancel(clear: true);
+    final id = _machineId;
+    if (id == null) return;
+    final bridge = widget.bridge;
+    _read.load(() async {
+      final (yours, projects, bots) = await (
+        bridge.secretsList(id),
+        bridge.botProjects(id),
+        bridge.listBots(id),
+      ).wait;
+      final places = await Future.wait([
+        for (final project in projects)
+          if (project.directoryId case final directory?)
+            bridge.projectSecrets(id, directory),
+        for (final bot in bots) bridge.botSecrets(id, bot.id),
+      ]);
+      return (
+        secrets: [...yours, for (final rows in places) ...rows],
+        projects: projects,
+        bots: bots,
+      );
+    }, () => setState(() {}));
+  }
+
+  List<_Group> _groups(
+    List<api.SecretRow> secrets,
+    List<api.ProjectChoice> projects,
+    List<api.BotInfo> bots,
+  ) {
+    final order = [
+      const SecretPlace.yours(),
+      for (final project in projects)
+        if (project.directoryId case final id?) SecretPlace.project(id),
+      for (final bot in bots) SecretPlace.bot(bot.id),
+    ];
+    final groups = <SecretPlace, List<api.SecretRow>>{};
+    for (final secret in secrets) {
+      groups.putIfAbsent(secretPlace(secret), () => []).add(secret);
     }
-    _secrets.cancel(clear: true);
-    _reload();
-  }
+    int rank(SecretPlace place) {
+      final at = order.indexOf(place);
+      return at < 0 ? order.length : at;
+    }
 
-  Future<void> _reload() async {
-    final machineId = _machineId;
-    if (machineId == null) return;
-    final bridge = widget.bridge;
-    final project = _projectScope ? widget.projectId : null;
-    await _secrets.load(
-      () => project == null
-          ? bridge.secretsList(machineId)
-          : bridge.projectSecrets(machineId, project),
-      () => setState(() {}),
-    );
-  }
-
-  Future<void> _edit([api.SecretRow? secret]) async {
-    final machineId = _machineId!;
-    final bridge = widget.bridge;
-    final project = _projectScope ? widget.projectId : null;
-    final definition = secret == null
-        ? <String, dynamic>{
-            'name': '',
-            'project_id': project?.toString(),
-            'expires_at': null,
-            'consumers': <dynamic>[],
-          }
-        : jsonDecode(secret.definition) as Map<String, dynamic>;
-    final name = TextEditingController(text: definition['name'] as String);
-    final value = TextEditingController();
-    var revealed = false;
-    int? expires = definition['expires_at'] as int?;
-    final id = secret?.id ?? 'secret-${DateTime.now().microsecondsSinceEpoch}';
-    final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final saved = await showPhoneSheet<bool>(
-      context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (context, update) => SettingsFormDialog(
-          title: secret?.name ?? 'Add secret',
-          controllers: [name, value],
-          removeMessage: secret == null
-              ? null
-              : '${secret.name} stops being used right away.',
-          onRemove: secret == null
-              ? null
-              : () => bridge.deleteSecret(machineId, id, secret.revision),
-          onRevoke: secret == null || secret.state == 'Revoked'
-              ? null
-              : () => bridge.revokeSecret(machineId, id, secret.revision),
-          fields: [
-            TextFormField(
-              controller: name,
-              autofocus: true,
-              decoration: const InputDecoration(
-                labelText: 'Name',
-                hintText: 'GITHUB_TOKEN',
-              ),
-              validator: (text) => text == null || text.trim().isEmpty
-                  ? 'Add a name and a value.'
-                  : null,
-            ),
-            TextFormField(
-              controller: value,
-              obscureText: !revealed,
-              autocorrect: false,
-              enableSuggestions: false,
-              decoration: InputDecoration(
-                labelText: secret == null ? 'Value' : 'Replace value',
-                hintText: secret == null ? null : 'Saved',
-              ),
-              validator: (text) =>
-                  secret == null && (text == null || text.isEmpty)
-                  ? 'Add a name and a value.'
-                  : null,
-            ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: OutlinedButton(
-                onPressed: () => update(() => revealed = !revealed),
-                child: Text(revealed ? 'Hide' : 'Reveal'),
-              ),
-            ),
-            DropdownButtonFormField<int>(
-              initialValue: expires ?? 0,
-              decoration: const InputDecoration(labelText: 'Expires'),
-              items: [
-                const DropdownMenuItem(value: 0, child: Text('Never')),
-                if (expires != null &&
-                    ![
-                      now + 30 * 86400,
-                      now + 90 * 86400,
-                      now + 365 * 86400,
-                    ].contains(expires))
-                  DropdownMenuItem(
-                    value: expires,
-                    child: Text(
-                      DateTime.fromMillisecondsSinceEpoch(
-                        expires! * 1000,
-                      ).toLocal().toString(),
-                    ),
-                  ),
-                DropdownMenuItem(
-                  value: now + 30 * 86400,
-                  child: const Text('In 30 days'),
-                ),
-                DropdownMenuItem(
-                  value: now + 90 * 86400,
-                  child: const Text('In 90 days'),
-                ),
-                DropdownMenuItem(
-                  value: now + 365 * 86400,
-                  child: const Text('In a year'),
-                ),
-              ],
-              onChanged: (next) => expires = next == 0 ? null : next,
-            ),
-          ],
-          onSave: () => bridge.saveSecret(
-            machineId,
-            jsonEncode({
-              'id': id,
-              'expected_revision': secret?.revision,
-              'definition': {
-                ...definition,
-                'name': name.text.trim(),
-                'expires_at': expires,
-              },
-              'replacement': value.text.isEmpty ? null : value.text,
-            }),
-          ),
+    return [
+      for (final place in groups.keys.toList()
+        ..sort((a, b) => rank(a) - rank(b)))
+        (
+          place: place,
+          title: placeName(place, projects, bots),
+          rows: groups[place]!,
         ),
-      ),
-    );
+    ];
+  }
 
-    if (saved == true &&
-        mounted &&
-        machineId == _machineId &&
-        bridge == widget.bridge &&
-        project == (_projectScope ? widget.projectId : null)) {
-      await _reload();
+  String _usedBy(
+    api.SecretRow secret,
+    List<api.ProjectChoice> projects,
+    List<api.BotInfo> bots,
+  ) {
+    final place = secretPlace(secret);
+    if (place.botId != null || place.spaceId != null) return '';
+    bool uses(api.BotInfo bot) => switch (place.projectId) {
+      final id? =>
+        bot.projects.rows.any((grant) => grant.projectId == id) ||
+            bot.projects.anyProject,
+      null => bot.secrets.any((grant) => grant.id == secret.id),
+    };
+    final names = [
+      for (final bot in bots)
+        if (uses(bot)) bot.name,
+    ];
+    if (names.isEmpty) return '';
+    final list = names.length > 2
+        ? '${names[0]}, ${names[1]} +${names.length - 2}'
+        : names.join(', ');
+    return 'Used by $list';
+  }
+
+  String _meta(
+    api.SecretRow secret,
+    List<api.SecretRow> all,
+    List<api.ProjectChoice> projects,
+    List<api.BotInfo> bots,
+  ) {
+    final definition = secretDefinition(secret);
+    final uses = (definition['consumers'] as List? ?? const [])
+        .where((consumer) => !isShellConsumer(consumer))
+        .length;
+    final expires = definition['expires_at'];
+    return [
+      secretLine(secret),
+      _usedBy(secret, projects, bots),
+      overrideHint(secret, all, projects),
+      if (uses > 0) uses == 1 ? '1 use' : '$uses uses',
+      if (expires is int && secret.state == 'Configured')
+        'Expires ${dayAndTime(expires, DateTime.now())}',
+    ].where((part) => part.isNotEmpty).join(' · ');
+  }
+
+  Future<void> _open(api.SecretRow secret) async {
+    final id = _machineId;
+    final value = _read.value;
+    if (id == null || value == null) return;
+    await showSecretDetail(
+      context,
+      bridge: widget.bridge,
+      machineId: id,
+      secret: secret,
+      all: value.secrets,
+      projects: value.projects,
+      bots: value.bots,
+      onOpenBot: (bot) =>
+          showBotPage(context, bridge: widget.bridge, machineId: id, bot: bot),
+    );
+    if (mounted && id == _machineId) _load();
+  }
+
+  Future<void> _add() async {
+    final id = _machineId;
+    final value = _read.value;
+    if (id == null || value == null) return;
+    final saved = await showNewSecretSheet(
+      context,
+      bridge: widget.bridge,
+      machineId: id,
+      existing: value.secrets,
+      projects: value.projects,
+      bots: value.bots,
+    );
+    if (saved != null && mounted && id == _machineId) _load();
+  }
+
+  /// The group's face or icon before its title.
+  Widget _groupLeading(SecretPlace place, List<api.BotInfo> bots) {
+    final bot = place.botId == null
+        ? null
+        : bots.where((bot) => bot.id == place.botId).firstOrNull;
+    if (bot != null) {
+      return BotAvatar(seed: faceSeed(bot), picture: bot.icon, size: 16);
     }
+    return MockIcon(
+      place.isYours ? 'user' : 'folder',
+      size: 14,
+      color: KantoColors.of(context).textMuted,
+    );
+  }
+
+  /// Two places with one name say which is which.
+  String _groupTitle(_Group group, List<_Group> groups) {
+    final clash = groups.any(
+      (other) => other.place != group.place && other.title == group.title,
+    );
+    if (!clash) return group.title;
+    final kind = group.place.isYours ? 'yours' : group.place.kind;
+    return '${group.title} · $kind';
   }
 
   @override
   Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
+    final value = _read.value;
+    final words = _query.trim().toLowerCase();
+    final groups = value == null
+        ? const <_Group>[]
+        : [
+            for (final group in _groups(
+              value.secrets,
+              value.projects,
+              value.bots,
+            ))
+              (
+                place: group.place,
+                title: group.title,
+                rows: [
+                  for (final secret in group.rows)
+                    if (words.isEmpty ||
+                        [
+                          secret.name,
+                          secretKind(secret).username,
+                          group.title,
+                        ].join(' ').toLowerCase().contains(words))
+                      secret,
+                ],
+              ),
+          ].where((group) => group.rows.isNotEmpty).toList();
+    // Show more counts rows across the groups, in their order.
+    var left = words.isEmpty
+        ? _limit
+        : groups.fold(0, (count, group) => count + group.rows.length);
+    final shown = <({_Group group, List<api.SecretRow> rows})>[];
+    for (final group in groups) {
+      if (left <= 0) break;
+      final rows = group.rows.take(left).toList();
+      left -= rows.length;
+      shown.add((group: group, rows: rows));
+    }
+    final total = value?.secrets.length ?? 0;
     return PhoneSettingsDetail(
       title: 'Secrets',
       referenceStyle: true,
-      surfaceColor: focusSettingsBackground(context),
-      onRefresh: _reload,
       machinePicker: PhoneSettingsMachinePicker(
         bridge: widget.bridge,
         referenceStyle: true,
         fontSize: 13,
         value: _machineId,
-        onChanged: (value) => _select(value, _projectScope),
+        onChanged: (id) {
+          if (id == _machineId) return;
+          setState(() {
+            _machineId = id;
+            _limit = 10;
+          });
+          _load(clear: true);
+        },
       ),
       children: [
         if (_machineId == null)
           const SettingsNote('No machine is chosen.')
-        else ...[
-          Row(
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 9, right: 28),
-                child: Text(
-                  'Secrets',
-                  style: TextStyle(fontSize: 11, color: colors.textMuted),
-                ),
+        else if (value != null) ...[
+          if (total > 3) ...[
+            PhoneSearchField(
+              hint: 'Search secrets',
+              onChanged: (text) => setState(() => _query = text),
+            ),
+            const SizedBox(height: 22),
+          ],
+          for (final (index, entry) in shown.indexed)
+            PhoneSettingsSection(
+              key: ValueKey('secret-group-${entry.group.place.key}'),
+              referenceStyle: true,
+              title: _groupTitle(entry.group, groups),
+              leading: _groupLeading(entry.group.place, value.bots),
+              count: entry.group.rows.length,
+              child: PhoneSettingsCard(
+                iconRows: true,
+                children: [
+                  for (final secret in entry.rows)
+                    PhoneSettingsTile(
+                      key: ValueKey('secret-${secret.id}'),
+                      referenceStyle: true,
+                      monoTitle: true,
+                      title: secret.name,
+                      subtitle: _meta(
+                        secret,
+                        value.secrets,
+                        value.projects,
+                        value.bots,
+                      ),
+                      iconWidget: MockIcon(secretIcon(secret), size: 16),
+                      trailing: _mark(secret),
+                      onTap: () => _open(secret),
+                    ),
+                  if (index == 0) PhoneAddRow(label: 'Add secret', onTap: _add),
+                ],
               ),
-              Expanded(
-                child: Container(
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    color: colors.raised,
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Row(
-                    children: [
-                      for (final (label, project) in [
-                        ('Machine', false),
-                        ('This project', true),
-                      ])
-                        Expanded(
-                          child: Semantics(
-                            selected: _projectScope == project,
-                            child: TextButton(
-                              onPressed: project && widget.projectId == null
-                                  ? null
-                                  : () {
-                                      if (_projectScope != project) {
-                                        _select(_machineId, project);
-                                      }
-                                    },
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(44, 44),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                ),
-                                foregroundColor: _projectScope == project
-                                    ? colors.textPrimary
-                                    : colors.textMuted,
-                                backgroundColor: _projectScope == project
-                                    ? colors.selected
-                                    : Colors.transparent,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                textStyle: const TextStyle(
-                                  fontFamily: 'Phone Sans',
-                                  fontSize: 13,
-                                  letterSpacing: 0,
-                                ),
-                              ),
-                              child: Text(label, maxLines: 1),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              OutlinedButton(
-                onPressed: () => _edit(),
-                child: const Text('+ Add secret'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          if (_secrets.value case final secrets?)
+            ),
+          if (shown.isEmpty)
             PhoneSettingsCard(
               children: [
-                if (secrets.isEmpty) const PhoneSettingsEmpty('No secrets yet'),
-                for (final secret in secrets)
-                  PhoneSettingsTile(
-                    title: secret.name,
-                    subtitle: switch (secret.state) {
-                      'Expired' => 'Expired',
-                      'Revoked' => 'Revoked',
-                      _ => null,
-                    },
-                    iconWidget: const SettingsIcon('Secrets'),
-                    referenceStyle: true,
-                    onTap: () => _edit(secret),
-                  ),
+                PhoneEmptyLine(
+                  words.isEmpty ? 'No secrets yet' : 'No secrets match',
+                ),
+                if (words.isEmpty)
+                  PhoneAddRow(label: 'Add secret', onTap: _add),
               ],
             ),
+          if (words.isEmpty && total > _limit)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton(
+                onPressed: () => setState(() => _limit += 10),
+                child: const Text('Show more'),
+              ),
+            ),
         ],
+      ],
+    );
+  }
+
+  /// Only exceptions get a mark: revoked, expired or missing.
+  Widget? _mark(api.SecretRow secret) {
+    final text = switch (secret.state) {
+      'Revoked' => 'Revoked',
+      'Expired' => 'Expired',
+      'Unavailable' => 'Missing',
+      _ => null,
+    };
+    if (text == null) return null;
+    final colors = KantoColors.of(context);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(text, style: TextStyle(color: colors.danger, fontSize: 12)),
+        const SizedBox(width: 6),
+        MockIcon('right', size: 14, color: colors.textMuted),
       ],
     );
   }

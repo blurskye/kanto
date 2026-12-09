@@ -1,6 +1,6 @@
 //! Continue a stopped ordinary chat without duplicating its input or granting a
 //! new budget. The reset timer has no live caller and inherits accepted authority.
-use super::{freeze_prepared_in, original_authority, resolve_selection};
+use super::{continuation, original_authority, resolve_selection};
 use crate::{
     identity::{IdentityService, Principal},
     runs::{
@@ -11,18 +11,15 @@ use crate::{
     storage::{
         db::queries::{
             providers::pools as accounts,
-            runs::{
-                chat_admission, observation, original_authority as authority, resume as repo,
-                root_reports,
-            },
+            runs::{chat_admission, observation, original_authority as authority, resume as repo},
             tasks as budgets,
         },
         unix_timestamp,
     },
 };
 use kanto_contracts::{
-    providers::{model_settings::ModelSettingsTarget, pools::ModelSelection},
-    runs::{ResumedRun, RunStop, StartedAgentRun, UsageLimitResume},
+    providers::pools::ModelSelection,
+    runs::{RunStop, StartedAgentRun, UsageLimitResume},
 };
 
 const NOT_READY: &str = "Stopped chat cannot be continued.";
@@ -48,11 +45,18 @@ pub async fn set_at_reset(
     let RunStop::UsageLimit { resets_at, .. } = &state.stop;
     if on {
         let request = AdmittedRunRequest::decode_stored_snapshot(&raw)?;
+        let reset = resets_at.ok_or_else(|| anyhow::anyhow!(NOT_READY))?;
         anyhow::ensure!(
-            resets_at.is_some()
-                && supported(&request)
-                && authority::current_in(&mut tx, run, &request).await?,
+            supported(&request) && authority::current_in(&mut tx, run, &request).await?,
             NOT_READY
+        );
+        let deadline = budgets::accepted_work_limits_in(&mut tx, run)
+            .await?
+            .deadline;
+        let now = i64::try_from(unix_timestamp()?)?;
+        anyhow::ensure!(
+            reset.max(now) < deadline,
+            "This chat's time limit ends before it can resume at reset."
         );
     }
     repo::set_flag_in(&mut tx, run, on).await?;
@@ -80,11 +84,20 @@ pub async fn on_account(
     Ok(admitted)
 }
 
-pub(crate) async fn tick_at(context: &RunContext<'_>, now: i64) -> anyhow::Result<()> {
-    for run in repo::due(context.database, now).await? {
+pub(crate) async fn tick_at(
+    context: &RunContext<'_>,
+    now: i64,
+    after: &mut i64,
+) -> anyhow::Result<()> {
+    let page = repo::due(context.database, now, *after).await?;
+    if page.is_empty() {
+        *after = 0;
+    }
+    for (rowid, run) in page {
         let Some(_admission) = context.handles.lifecycle.try_admit() else {
             break;
         };
+        *after = rowid;
         match admit(context, &run, None, now).await {
             Ok(Some(admitted)) => start(context, &admitted).await,
             Ok(None) => {}
@@ -169,21 +182,14 @@ async fn admit(
         ..
     } = &state.stop;
     let mut request = original.clone();
-    let (account, keep_model) = match manual {
+    let account = match manual {
         Some((caller, account)) => {
             anyhow::ensure!(caller == &principal && account != account_id, NOT_READY);
-            let (_, catalog) = crate::providers::accounts::observation::account_observation(
-                database, owner, provider, account,
-            )
-            .await?;
-            let offers_model = catalog.models.iter().any(|m| {
-                m.id == *model && m.supports(crate::providers::ProviderOperation::Conversation)
-            });
-            (account, offers_model)
+            account
         }
-        None => (account_id.as_str(), true),
+        None => account_id.as_str(),
     };
-    if request.preferred_model_id.as_deref() != Some(model) || !keep_model {
+    if request.preferred_model_id.as_deref() != Some(model) {
         request.thinking_variant = None;
         request.speed_variant = None;
     }
@@ -191,19 +197,20 @@ async fn admit(
         context,
         owner,
         Some(provider),
-        keep_model.then_some(model.as_str()),
+        Some(model),
         Some(account),
         request.thinking_variant,
         request.speed_variant,
     )
     .await?;
     let model = &selected.model_ids[0];
-    let protocol = selected
+    let selected_model = selected
         .models
         .iter()
         .find(|entry| entry.id == *model)
-        .ok_or(super::ModelUnavailable)?
-        .protocol;
+        .ok_or(super::ModelUnavailable)?;
+    let protocol = selected_model.protocol;
+    request.text_only = !crate::runs::context::accepts_images(selected_model);
     request.preferred_provider_id = Some(provider.clone());
     request.preferred_account_id = Some(account.to_owned());
     request.preferred_model_id = Some(model.clone());
@@ -215,22 +222,6 @@ async fn admit(
         model_id: model.clone(),
         protocol,
     });
-    (request.model_settings_revision, request.model_settings) =
-        crate::configuration::model_settings::freeze(
-            database,
-            owner,
-            ModelSettingsTarget {
-                provider_id: provider.clone(),
-                account_id: account.to_owned(),
-                model_id: model.clone(),
-                catalog_revision: selected.catalog_revision,
-                chat_id: Some(chat),
-            },
-            request.thinking_variant,
-        )
-        .await?;
-    request.attachment_ids.clear();
-
     let next = service::new_run_id();
     let mut tx = database.write_transaction().await?;
     if let Some((caller, _)) = manual {
@@ -245,10 +236,6 @@ async fn admit(
         tx.rollback().await?;
         return Ok(None);
     }
-    anyhow::ensure!(
-        authority::current_in(&mut tx, run, &original).await?,
-        NOT_READY
-    );
     let account = accounts::account_snapshot(&mut tx, owner, account, false)
         .await?
         .filter(|a| {
@@ -258,42 +245,19 @@ async fn admit(
                 && a.model_revision == selected.catalog_revision
         })
         .ok_or(super::ModelUnavailable)?;
-    let goal = chat_admission::load_goal(&mut tx, chat).await?;
-    request.bind_chat(chat, request.prompt.clone(), goal);
     crate::runs::context::require_replay_selection_in(&mut tx, &request, &context.data_dir).await?;
-
-    let provisional = request.encode_snapshot()?;
-    root_reports::insert_continuation_in(&mut tx, &next, chat, &provisional, run).await?;
-    anyhow::ensure!(
-        budgets::continue_budget(&mut tx, owner, run, &next, now).await?,
-        NOT_READY
-    );
-    freeze_prepared_in(&mut tx, context, &principal, &next, &mut request).await?;
-    anyhow::ensure!(
-        chat_admission::freeze_queued_request(
-            &mut tx,
-            &next,
-            owner,
-            &provisional,
-            &request.encode_snapshot()?
-        )
-        .await?,
-        NOT_READY
-    );
-    original_authority::continue_in(&mut tx, run, &next, &request).await?;
+    continuation::write_in(&mut tx, context, &principal, run, &next, &mut request, now).await?;
     let title = repo::title_in(&mut tx, chat).await?;
     repo::record_in(
         &mut tx,
         run,
         &next,
-        &ResumedRun {
-            at: now,
-            account_label: account.label,
-            trigger: if manual.is_some() {
-                kanto_contracts::runs::ResumeTrigger::OtherAccount
-            } else {
-                kanto_contracts::runs::ResumeTrigger::AtReset
-            },
+        now,
+        &account.label,
+        if manual.is_some() {
+            kanto_contracts::runs::ResumeTrigger::OtherAccount
+        } else {
+            kanto_contracts::runs::ResumeTrigger::AtReset
         },
     )
     .await?;

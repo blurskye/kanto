@@ -1,45 +1,22 @@
 //! Appearance choices apply to this app immediately, not to the selected machine.
 
-pub(crate) mod background;
-use super::general::with_feedback;
-use super::layout::{
-    alert, card, footer, group, input_box, outline_button, page, primary_button, row, row_text,
-    seg, select, CONTROL_NARROW,
-};
+use super::layout::{card, group, page, row, row_text, seg, select, CONTROL_NARROW};
 use super::prefs::{self, DiffColors, MotionChoice, Palette, Prefs, ThemeChoice};
 use super::{Menu, Settings};
 use crate::theme::{px, Theme, TEXT_SMALL};
-use gpui::{
-    div, prelude::*, rgb, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Window,
-};
+use gpui::{div, prelude::*, rgb, ClickEvent, Context, Div, FontWeight, Hsla, SharedString};
 use kanto_frontend_shared::presentation::appearance::{CODE_SIZES, SCALES};
 
-const SAVE_ERROR: &str = "Couldn't save the appearance. Try again.";
+const SAVE_ERROR: &str = "Couldn't save the appearance.";
 
-/// The accent dots: the theme's own accent, then the fixed choices.
-const ACCENTS: [Option<u32>; 6] = [
-    None,
-    Some(0x8b5cf6),
-    Some(0xec4899),
-    Some(0xef4444),
-    Some(0xf59e0b),
-    Some(0x10b981),
-];
-
-pub fn render(
-    settings: &Settings,
-    theme: Theme,
-    window: &mut Window,
-    cx: &mut Context<Settings>,
-) -> impl IntoElement {
+pub fn render(settings: &Settings, theme: Theme, cx: &mut Context<Settings>) -> impl IntoElement {
     let current = prefs::current();
     let scales: Vec<SharedString> = SCALES.iter().map(|s| format!("{s}%").into()).collect();
     let sizes: Vec<u16> = CODE_SIZES.collect();
     let size_labels: Vec<SharedString> = sizes.iter().map(|s| format!("{s} px").into()).collect();
     let motions = [MotionChoice::System, MotionChoice::On, MotionChoice::Off];
     let interface = card(theme)
-        .child(with_feedback(
-            false,
+        .child(
             row(theme, false)
                 .child(row_text("Size", "", theme))
                 .child(select(
@@ -54,22 +31,14 @@ pub fn render(
                     |this, open, cx| this.toggle_menu(Menu::Scale, open, cx),
                     |this, index, cx| {
                         this.save_preference(
-                            "interface-size",
                             SAVE_ERROR,
-                            Prefs {
-                                interface_scale: SCALES[index],
-                                ..prefs::current()
-                            },
+                            move |prefs| prefs.interface_scale = SCALES[index],
                             cx,
                         )
                     },
                 )),
-            &settings.preference_feedback,
-            "interface-size",
-            theme,
-        ))
-        .child(with_feedback(
-            false,
+        )
+        .child(
             row(theme, false)
                 .child(row_text("Density", "", theme))
                 .child(seg(
@@ -80,22 +49,14 @@ pub fn render(
                     cx,
                     |this, index, cx| {
                         this.save_preference(
-                            "density",
                             SAVE_ERROR,
-                            Prefs {
-                                compact_density: index == 1,
-                                ..prefs::current()
-                            },
+                            move |prefs| prefs.compact_density = index == 1,
                             cx,
                         )
                     },
                 )),
-            &settings.preference_feedback,
-            "density",
-            theme,
-        ))
-        .child(with_feedback(
-            false,
+        )
+        .child(
             row(theme, false)
                 .child(row_text("Chat width", "", theme))
                 .child(seg(
@@ -106,22 +67,14 @@ pub fn render(
                     cx,
                     |this, index, cx| {
                         this.save_preference(
-                            "chat-width",
                             SAVE_ERROR,
-                            Prefs {
-                                wide_chat: index == 1,
-                                ..prefs::current()
-                            },
+                            move |prefs| prefs.wide_chat = index == 1,
                             cx,
                         )
                     },
                 )),
-            &settings.preference_feedback,
-            "chat-width",
-            theme,
-        ))
-        .child(with_feedback(
-            true,
+        )
+        .child(
             row(theme, true)
                 .child(row_text("Reduce motion", "", theme))
                 .child(seg(
@@ -132,22 +85,14 @@ pub fn render(
                     cx,
                     move |this, index, cx| {
                         this.save_preference(
-                            "motion",
                             SAVE_ERROR,
-                            Prefs {
-                                reduced_motion: motions[index],
-                                ..prefs::current()
-                            },
+                            move |prefs| prefs.reduced_motion = motions[index],
                             cx,
                         )
                     },
                 )),
-            &settings.preference_feedback,
-            "motion",
-            theme,
-        ));
-    let typography = card(theme).child(with_feedback(
-        true,
+        );
+    let typography = card(theme).child(
         row(theme, true)
             .child(row_text(
                 "Code size",
@@ -165,126 +110,20 @@ pub fn render(
                 cx,
                 |this, open, cx| this.toggle_menu(Menu::CodeSize, open, cx),
                 move |this, index, cx| {
-                    this.save_preference(
-                        "code-size",
-                        SAVE_ERROR,
-                        Prefs {
-                            code_size: sizes[index],
-                            ..prefs::current()
-                        },
-                        cx,
-                    )
+                    let size = sizes[index];
+                    this.save_preference(SAVE_ERROR, move |prefs| prefs.code_size = size, cx)
                 },
             )),
-        &settings.preference_feedback,
-        "code-size",
-        theme,
-    ));
-    let mut page = page()
+    );
+    page()
         .child(group(
             "Color scheme",
-            with_feedback(
-                true,
-                scheme_cards(current.theme, theme, cx),
-                &settings.preference_feedback,
-                "color-scheme",
-                theme,
-            ),
+            scheme_cards(current.theme, theme, cx),
         ))
-        .child(group(
-            "Themes",
-            with_feedback(
-                true,
-                palette_cards(current, theme, cx),
-                &settings.preference_feedback,
-                "themes",
-                theme,
-            ),
-        ))
-        .child(group(
-            "Colors",
-            color_controls(current, &settings.preference_feedback, theme, cx),
-        ))
-        .child(group(
-            "Chat background",
-            background::render(settings.background_error, theme, cx),
-        ))
+        .child(group("Themes", palette_cards(current, theme, cx)))
         .child(group("Interface", interface))
-        .child(group("Typography", typography));
-    if settings.custom_accent_open {
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.secondary)
-                    .child("Hex color"),
-            )
-            .child(input_box(settings.custom_accent.clone(), theme));
-        if let Some(error) = settings.appearance_error.clone() {
-            body = body.child(alert(error, theme));
-        }
-        let buttons = footer()
-            .child(
-                outline_button("cancel-custom-accent", "Cancel", theme).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| close_custom_accent(this, cx)),
-                ),
-            )
-            .child(
-                primary_button("save-custom-accent", "Save", theme).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        let raw = this.custom_accent.read(cx).text().to_owned();
-                        match hex_color(&raw) {
-                            Some(color) => {
-                                match prefs::set(Prefs {
-                                    accent: Some(color),
-                                    ..prefs::current()
-                                }) {
-                                    Ok(()) => {
-                                        cx.refresh_windows();
-                                        close_custom_accent(this, cx);
-                                    }
-                                    Err(_) => {
-                                        this.appearance_error = Some(SAVE_ERROR.into());
-                                        cx.notify();
-                                    }
-                                }
-                            }
-                            None => {
-                                this.appearance_error = Some("Enter a six-digit hex color.".into());
-                                cx.notify();
-                            }
-                        }
-                    },
-                )),
-            );
-        page = page.child(super::modal::render(
-            "Custom accent color",
-            body,
-            buttons,
-            theme,
-            window,
-            cx,
-            close_custom_accent,
-        ));
-    }
-    page
-}
-
-pub(super) fn close_custom_accent(settings: &mut Settings, cx: &mut Context<Settings>) {
-    settings.custom_accent_open = false;
-    settings.appearance_error = None;
-    cx.notify();
-}
-
-/// `#RRGGBB` or `RRGGBB` as a colour.
-fn hex_color(raw: &str) -> Option<u32> {
-    let raw = raw.trim().trim_start_matches('#');
-    (raw.len() == 6)
-        .then(|| u32::from_str_radix(raw, 16).ok())
-        .flatten()
+        .child(group("Typography", typography))
+        .child(group("Colors", color_controls(current, theme, cx)))
 }
 
 fn scheme_cards(selected: ThemeChoice, theme: Theme, cx: &mut Context<Settings>) -> Div {
@@ -302,7 +141,11 @@ fn scheme_cards(selected: ThemeChoice, theme: Theme, cx: &mut Context<Settings>)
             .flex()
             .rounded(px(7.))
             .overflow_hidden()
-            .child(preview_plane(choice == ThemeChoice::Dark, theme.accent));
+            .child(preview_plane(
+                choice == ThemeChoice::Dark,
+                theme.accent,
+                None,
+            ));
         if choice == ThemeChoice::System {
             // Overlay the right half of one full-size dark preview, as the web clips it.
             preview = preview.child(
@@ -319,13 +162,14 @@ fn scheme_cards(selected: ThemeChoice, theme: Theme, cx: &mut Context<Settings>)
                             .right_0()
                             .w(gpui::relative(2.))
                             .h_full()
-                            .child(preview_plane(true, theme.accent)),
+                            .child(preview_plane(true, theme.accent, None)),
                     ),
             );
         }
         cards = cards.child(
             div()
                 .id(("color-scheme", choice as usize))
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -339,15 +183,7 @@ fn scheme_cards(selected: ThemeChoice, theme: Theme, cx: &mut Context<Settings>)
                 .cursor_pointer()
                 .hover(move |s| s.bg(theme.hover))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.save_preference(
-                        "color-scheme",
-                        SAVE_ERROR,
-                        Prefs {
-                            theme: choice,
-                            ..prefs::current()
-                        },
-                        cx,
-                    );
+                    this.save_preference(SAVE_ERROR, move |prefs| prefs.theme = choice, cx);
                 }))
                 .child(preview)
                 .child(
@@ -356,28 +192,46 @@ fn scheme_cards(selected: ThemeChoice, theme: Theme, cx: &mut Context<Settings>)
                         .line_height(px(16.))
                         .text_color(if selected { theme.text } else { theme.muted })
                         .child(label),
-                ),
+                )
+                .when(selected, |card| card.child(picked(8., 8., theme))),
         );
     }
     cards
 }
 
-fn preview_plane(dark: bool, accent: Hsla) -> Div {
-    let (background, side, line, bar): (Hsla, Hsla, Hsla, Hsla) = if dark {
-        (
-            rgb(0x17181b).into(),
-            rgb(0x101114).into(),
-            rgb(0x2c2e33).into(),
-            rgb(0x3a3d44).into(),
-        )
+/// The accent check on a picked card's corner.
+fn picked(bottom: f32, right: f32, theme: Theme) -> Div {
+    div()
+        .absolute()
+        .bottom(px(bottom))
+        .right(px(right))
+        .size(px(18.))
+        .rounded_full()
+        .bg(theme.accent)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(crate::icons::icon(
+            crate::icons::KIT_CHECK,
+            px(12.),
+            gpui::white(),
+        ))
+}
+
+/// A small window in light or dark. A theme's window takes a faint wash of its colour.
+fn preview_plane(dark: bool, accent: Hsla, tint: Option<u32>) -> Div {
+    let base: [u32; 4] = if dark {
+        [0x17181b, 0x101114, 0x2c2e33, 0x3a3d44]
     } else {
-        (
-            rgb(0xffffff).into(),
-            rgb(0xe9ecf1).into(),
-            rgb(0xd3d7de).into(),
-            rgb(0xc6cbd3).into(),
-        )
+        [0xffffff, 0xe9ecf1, 0xd3d7de, 0xc6cbd3]
     };
+    let [background, side, line, bar]: [Hsla; 4] = base.map(|color| {
+        let color = match tint {
+            Some(tint) => mix(color, tint, if dark { 0.1 } else { 0.06 }),
+            None => color,
+        };
+        rgb(color).into()
+    });
     div()
         .flex_1()
         .min_w_0()
@@ -443,109 +297,120 @@ fn preview_bar(width: f32, color: Hsla) -> Div {
         .bg(color)
 }
 
+/// Each theme is its window in light and dark: the card uses it for both, each half for that
+/// mode only, as the mock's.
 fn palette_cards(current: Prefs, theme: Theme, cx: &mut Context<Settings>) -> Div {
     let mut grid = div().flex().flex_col().gap(px(12.));
     for palettes in Palette::ALL.chunks(3) {
         let mut line = div().flex().gap(px(12.));
         for &palette in palettes {
-            let mut orbs = div().flex().justify_center().gap(px(10.));
+            let light_on = current.theme_light == palette;
+            let dark_on = current.theme_dark == palette;
+            let (both, any) = (light_on && dark_on, light_on || dark_on);
+            let tint = (palette != Palette::Kanto).then(|| palette.accent(false));
+            let mut look = div().h(px(72.)).flex().rounded(px(7.)).overflow_hidden();
             for dark in [false, true] {
-                let selected = if dark {
-                    current.theme_dark == palette
-                } else {
-                    current.theme_light == palette
-                };
-                // A 48px pick around a 40px orb; the ring takes the padding's place.
-                let mut orb = div()
-                    .id(("palette-orb", palette as usize * 2 + usize::from(dark)))
-                    .relative()
-                    .size(px(48.))
-                    .flex_none()
-                    .rounded_full()
-                    .when(selected, |s| {
-                        s.border_2().border_color(theme.accent).p(px(2.))
-                    })
-                    .when(!selected, |s| {
-                        s.p(px(4.)).hover(move |style| {
-                            style.border_1().border_color(theme.line_strong).p(px(3.))
-                        })
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        let mut next = prefs::current();
-                        if dark {
-                            next.theme_dark = palette;
-                        } else {
-                            next.theme_light = palette;
-                        }
-                        this.save_preference("themes", SAVE_ERROR, next, cx);
-                    }))
-                    .child(orb_image(palette.accent(dark), dark));
-                if selected {
-                    orb = orb.child(
-                        div()
-                            .absolute()
-                            .right(px(-2.))
-                            .bottom(px(-2.))
-                            .size(px(18.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(theme.line_strong)
-                            .bg(theme.bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(crate::icons::icon(
-                                if dark {
-                                    crate::icons::KIT_MOON
-                                } else {
-                                    crate::icons::KIT_SUN
+                let on = if dark { dark_on } else { light_on };
+                let accent: Hsla = rgb(palette.accent(dark)).into();
+                look = look.child(
+                    div()
+                        .id(("palette-half", palette as usize * 2 + usize::from(dark)))
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.save_preference(
+                                SAVE_ERROR,
+                                move |prefs| {
+                                    if dark {
+                                        prefs.theme_dark = palette;
+                                    } else {
+                                        prefs.theme_light = palette;
+                                    }
                                 },
-                                px(11.),
-                                theme.text,
-                            )),
-                    );
-                }
-                orbs = orbs.child(orb);
+                                cx,
+                            );
+                        }))
+                        .child(preview_plane(
+                            dark,
+                            accent,
+                            tint.map(|_| palette.accent(dark)),
+                        ))
+                        .when(on && !both, |half| {
+                            half.child(
+                                div()
+                                    .absolute()
+                                    .top(px(5.))
+                                    .left(px(5.))
+                                    .size(px(18.))
+                                    .rounded_full()
+                                    .bg(accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(crate::icons::icon(
+                                        if dark {
+                                            crate::icons::KIT_MOON
+                                        } else {
+                                            crate::icons::KIT_SUN
+                                        },
+                                        px(11.),
+                                        gpui::white(),
+                                    )),
+                            )
+                        }),
+                );
+            }
+            let mut name = div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(TEXT_SMALL))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(palette.name());
+            if any && !both {
+                name = name.child(
+                    div()
+                        .text_color(theme.muted)
+                        .font_weight(FontWeight::NORMAL)
+                        .child(if light_on { "Light mode" } else { "Dark mode" }),
+                );
             }
             line = line.child(
                 div()
                     .id(("palette", palette as usize))
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
-                    .pt(px(14.))
+                    .gap(px(8.))
+                    .py(px(10.))
                     .px(px(12.))
-                    .pb(px(12.))
                     .border_1()
-                    .border_color(theme.line)
-                    .rounded(px(10.))
+                    .border_color(if any { theme.accent } else { theme.line })
+                    .rounded(px(12.))
                     .bg(theme.panel)
                     .cursor_pointer()
                     .hover(move |s| s.bg(theme.hover))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.save_preference(
-                            "themes",
                             SAVE_ERROR,
-                            Prefs {
-                                theme_light: palette,
-                                theme_dark: palette,
-                                ..prefs::current()
+                            move |prefs| {
+                                prefs.theme_light = palette;
+                                prefs.theme_dark = palette;
                             },
                             cx,
                         )
                     }))
-                    .child(orbs)
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SMALL))
-                            .line_height(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(palette.name()),
-                    ),
+                    .child(look)
+                    .child(name)
+                    .when(any, |card| card.child(picked(10., 12., theme))),
             );
         }
         grid = grid.child(line);
@@ -563,171 +428,28 @@ fn mix(a: u32, b: u32, amount: f32) -> u32 {
     result
 }
 
-/// A flat 40px orb: the accent mixed into white for light mode, into near-black for dark.
-fn orb_image(accent: u32, dark: bool) -> Div {
-    let color = if dark {
-        mix(0x101014, accent, 0.6)
-    } else {
-        mix(0xffffff, accent, 0.28)
-    };
-    div()
-        .size(px(40.))
-        .flex_none()
-        .rounded_full()
-        .bg(rgb(color))
-}
-
-fn color_controls(
-    current: Prefs,
-    feedback: &prefs::Feedback,
-    theme: Theme,
-    cx: &mut Context<Settings>,
-) -> Div {
-    let mut accents = div().flex().items_center().gap(px(8.));
-    for (index, accent) in ACCENTS.into_iter().enumerate() {
-        let color = accent.map(|v| rgb(v).into()).unwrap_or(theme.accent);
-        accents = accents.child(
-            accent_dot(
-                ("accent", index),
-                current.accent == accent,
-                div().bg(color),
-                theme,
-            )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.save_preference(
-                    "accent",
-                    SAVE_ERROR,
-                    Prefs {
-                        accent,
-                        ..prefs::current()
-                    },
-                    cx,
-                )
-            })),
-        );
-    }
-    let custom = current
-        .accent
-        .filter(|accent| !ACCENTS.contains(&Some(*accent)));
-    // The web's rainbow swatch, in four quarters; a chosen custom colour fills it instead.
-    let face = match custom {
-        Some(color) => div().bg(rgb(color)),
-        None => div().child(
-            div()
-                .size_full()
-                .rounded_full()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .child(div().flex_1().bg(rgb(0x8b5cf6)))
-                        .child(div().flex_1().bg(rgb(0xef4444))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .child(div().flex_1().bg(rgb(0x3b82f6)))
-                        .child(div().flex_1().bg(rgb(0x10b981))),
-                ),
-        ),
-    };
-    let swatch = accent_dot("custom-accent", custom.is_some(), face, theme);
-    accents = accents.child(swatch.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-        let color = prefs::current().accent.unwrap_or(0x2f80ed);
-        this.custom_accent
-            .update(cx, |input, cx| input.set_text(&format!("#{color:06x}"), cx));
-        this.preference_feedback = prefs::Feedback::default();
-        this.custom_accent_open = true;
-        cx.notify();
-    })));
+fn color_controls(current: Prefs, theme: Theme, cx: &mut Context<Settings>) -> Div {
     let diffs = [
         DiffColors::Default,
         DiffColors::Colorblind,
         DiffColors::HighContrast,
     ];
-    card(theme)
-        .child(with_feedback(
-            false,
-            row(theme, false)
-                .child(row_text("Accent color", "", theme))
-                .child(accents),
-            feedback,
-            "accent",
-            theme,
-        ))
-        .child(with_feedback(
-            true,
-            row(theme, true)
-                .child(row_text("Diff colors", "", theme))
-                .child(seg(
-                    "diff-colors",
-                    &["Default", "Colorblind", "High contrast"],
-                    diffs.iter().position(|d| *d == current.diff_colors),
-                    theme,
-                    cx,
-                    move |this, index, cx| {
-                        this.save_preference(
-                            "diff-colors",
-                            SAVE_ERROR,
-                            Prefs {
-                                diff_colors: diffs[index],
-                                ..prefs::current()
-                            },
-                            cx,
-                        )
-                    },
-                )),
-            feedback,
-            "diff-colors",
-            theme,
-        ))
-}
-
-/// An 18px accent dot. The chosen one wears a ring in the text colour, 2px out.
-fn accent_dot(
-    id: impl Into<gpui::ElementId>,
-    on: bool,
-    face: Div,
-    theme: Theme,
-) -> crate::motion::Feedback {
-    let clear = gpui::transparent_black();
-    crate::motion::feedback(
-        div()
-            .id(id)
-            .size(px(18.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer(),
-        clear,
-        clear,
-        clear,
-        theme.motion,
+    card(theme).child(
+        row(theme, true)
+            .child(row_text("Diff colors", "", theme))
+            .child(seg(
+                "diff-colors",
+                &["Default", "Colorblind", "High contrast"],
+                diffs.iter().position(|d| *d == current.diff_colors),
+                theme,
+                cx,
+                move |this, index, cx| {
+                    this.save_preference(
+                        SAVE_ERROR,
+                        move |prefs| prefs.diff_colors = diffs[index],
+                        cx,
+                    )
+                },
+            )),
     )
-    .timing(std::time::Duration::from_millis(140), crate::motion::ease)
-    .hover_scale(1.22)
-    .face(1.22, move |_, scale| {
-        face.relative()
-            .size(px(18. * scale))
-            .flex_none()
-            .rounded_full()
-            .when(on, |s| {
-                s.child(
-                    div()
-                        .absolute()
-                        .left(-px(4. * scale))
-                        .top(-px(4. * scale))
-                        .size(px(26. * scale))
-                        .rounded_full()
-                        .border(px(2. * scale))
-                        .border_color(theme.text),
-                )
-            })
-            .into_any_element()
-    })
 }

@@ -8,7 +8,9 @@
 //! any call that must stay on screen, breaks a run.
 
 use crate::conversations::run_projection::{ToolCall, ToolStatus};
-use kanto_contracts::tools::{ToolPresentation, ToolPresentationKind as Kind};
+use kanto_contracts::tools::{
+    project::ProjectToolDetails, ToolPresentation, ToolPresentationKind as Kind,
+};
 
 /// Two or more consecutive tool calls, `start..end` in the sequence given to [`runs`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +31,8 @@ pub struct Call<'a> {
     /// The file or command the call acted on, so repeated reads and edits of one
     /// file count once.
     pub target: Option<&'a str>,
+    /// Known edit count when there is no single path to deduplicate.
+    pub file_count: Option<usize>,
     pub failed: bool,
     /// Stays on screen instead of folding.
     pub visible: bool,
@@ -44,6 +48,19 @@ pub fn visible(presentation: &ToolPresentation) -> bool {
         || (presentation.kind == Kind::Other && presentation.after.is_some())
 }
 
+pub fn file_count(presentation: &ToolPresentation) -> Option<usize> {
+    match &presentation.project_details {
+        Some(ProjectToolDetails::FileEdits {
+            files,
+            omitted_files,
+        }) => {
+            let count = files.len().saturating_add(*omitted_files);
+            (count != 1).then_some(count)
+        }
+        _ => None,
+    }
+}
+
 /// The call as the graphical client stores it. A call whose presentation is absent or
 /// deferred is unknown: it stays on screen rather than folding into a summary.
 pub fn call(tool: &ToolCall) -> Option<Call<'_>> {
@@ -55,6 +72,7 @@ pub fn call(tool: &ToolCall) -> Option<Call<'_>> {
         kind: presentation.as_ref().map_or(Kind::Other, |p| p.kind),
         title: &tool.title,
         target: tool.target.as_deref(),
+        file_count: presentation.as_ref().and_then(file_count),
         failed: matches!(
             tool.status,
             ToolStatus::Failed
@@ -62,7 +80,7 @@ pub fn call(tool: &ToolCall) -> Option<Call<'_>> {
                 | ToolStatus::Cancelled
                 | ToolStatus::Unknown
         ),
-        visible: presentation.as_ref().map_or(true, visible),
+        visible: presentation.as_ref().is_none_or(visible),
     })
 }
 
@@ -97,26 +115,25 @@ pub fn runs<'a>(items: impl IntoIterator<Item = Option<Call<'a>>>) -> Vec<Run> {
     found
 }
 
+fn count_files(calls: &[Call], kinds: &[Kind]) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    let mut unnamed = 0usize;
+    for call in calls.iter().filter(|call| kinds.contains(&call.kind)) {
+        match (call.file_count, call.target) {
+            (Some(count), _) => unnamed = unnamed.saturating_add(count),
+            (None, Some(path)) => {
+                seen.insert(path);
+            }
+            (None, None) => unnamed = unnamed.saturating_add(1),
+        }
+    }
+    seen.len().saturating_add(unnamed)
+}
+
 /// "Read 3 files · edited 2 files · ran 1 command", with "1 failed" last when something failed.
 fn summary(calls: &[Call]) -> String {
     let count = |wanted: Kind| calls.iter().filter(|c| c.kind == wanted).count();
-    // Files are counted once however often they were read or edited. A call
-    // without a target counts as one file; a multi-file edit says "N files".
-    let files = |wanted: &[Kind]| {
-        let mut seen = Vec::new();
-        let mut unnamed = 0;
-        for call in calls.iter().filter(|c| wanted.contains(&c.kind)) {
-            match call.target {
-                Some(target) => match target.strip_suffix(" files").map(str::parse::<usize>) {
-                    Some(Ok(n)) => unnamed += n,
-                    _ if !seen.contains(&target) => seen.push(target),
-                    _ => {}
-                },
-                None => unnamed += 1,
-            }
-        }
-        seen.len() + unnamed
-    };
+    let files = |wanted: &[Kind]| count_files(calls, wanted);
     let plural =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let mut parts = Vec::new();
@@ -183,18 +200,7 @@ fn summary(calls: &[Call]) -> String {
 /// run. Failures are shown apart from it. Files count once however often they were used.
 pub fn listing(calls: &[Call]) -> String {
     let count = |wanted: &[Kind]| calls.iter().filter(|c| wanted.contains(&c.kind)).count();
-    let files = |wanted: &[Kind]| {
-        let mut seen = Vec::new();
-        let mut unnamed = 0;
-        for call in calls.iter().filter(|c| wanted.contains(&c.kind)) {
-            match call.target {
-                Some(target) if !seen.contains(&target) => seen.push(target),
-                Some(_) => {}
-                None => unnamed += 1,
-            }
-        }
-        seen.len() + unnamed
-    };
+    let files = |wanted: &[Kind]| count_files(calls, wanted);
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
     let other = calls.len()
         - count(&[
@@ -228,7 +234,9 @@ pub fn listing(calls: &[Call]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanto_contracts::runs::questions::{PendingQuestion, QuestionStatus};
+    use kanto_contracts::runs::questions::{
+        PendingQuestion, Question, QuestionKind, QuestionStatus,
+    };
 
     /// A call whose presentation is `presentation`, with the given outcome.
     fn presented(presentation: ToolPresentation, status: ToolStatus) -> ToolCall {
@@ -240,7 +248,6 @@ mod tests {
             presentation_json: Some(serde_json::to_string(&presentation).unwrap()),
             arguments_json: "{}".into(),
             details: String::new(),
-            success: status == ToolStatus::Succeeded,
             status,
             duration_ms: None,
         }
@@ -275,7 +282,15 @@ mod tests {
             chat_id: 7,
             run_id: "run".into(),
             tool_call_id: "ask".into(),
-            questions: Vec::new(),
+            handoff: None,
+            questions: vec![Question {
+                question: "What should I use?".into(),
+                header: None,
+                options: Vec::new(),
+                multi_select: false,
+                kind: QuestionKind::Text,
+                allow_other: false,
+            }],
             created_at: 1,
             answers: None,
             answered_at: None,
@@ -291,7 +306,7 @@ mod tests {
     fn a_run_becomes_one_line_with_counts() {
         let found = fold(&[
             at(Kind::Read, "a.rs"),
-            at(Kind::Read, "b.rs"),
+            at(Kind::Read, &format!("{} files", usize::MAX)),
             at(Kind::Read, "c.rs"),
             at(Kind::Edit, "x.rs"),
             at(Kind::Write, "y.rs"),
@@ -312,7 +327,30 @@ mod tests {
             at(Kind::Write, "a.txt"),
             at(Kind::Read, "a.txt"),
             at(Kind::Edit, "a.txt"),
-            at(Kind::Edit, "3 files"),
+            Some(presented(
+                ToolPresentation {
+                    kind: Kind::Edit,
+                    target: Some("3 files".into()),
+                    project_details: Some(ProjectToolDetails::FileEdits {
+                        files: Vec::new(),
+                        omitted_files: 3,
+                    }),
+                    ..Default::default()
+                },
+                ToolStatus::Succeeded,
+            )),
+            Some(presented(
+                ToolPresentation {
+                    kind: Kind::Edit,
+                    target: Some("0 files".into()),
+                    project_details: Some(ProjectToolDetails::FileEdits {
+                        files: Vec::new(),
+                        omitted_files: 0,
+                    }),
+                    ..Default::default()
+                },
+                ToolStatus::Succeeded,
+            )),
         ]);
         assert_eq!(found[0].summary, "Read 1 file · edited 4 files");
     }

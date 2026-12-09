@@ -3,26 +3,24 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:kanto/src/settings/machine_defaults_section.dart';
-import 'package:kanto/src/settings/machine_settings_body.dart';
+import 'package:kanto/src/settings/phone_settings_dropdown.dart';
 import 'package:kanto/src/settings/phone_settings_detail.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/settings/access_devices_page.dart';
-import 'package:kanto/src/settings/appearance_page.dart';
-import 'package:kanto/src/settings/chat_input_page.dart';
-import 'package:kanto/src/settings/diagnostics_page.dart';
+import 'package:kanto/src/settings/bots_page.dart';
+import 'package:kanto/src/settings/about_page.dart';
+import 'package:kanto/src/settings/connected_machines_page.dart';
 import 'package:kanto/src/settings/general_profile_page.dart';
 import 'package:kanto/src/settings/model_overrides_page.dart';
-import 'package:kanto/src/settings/schedules_page.dart';
 import 'package:kanto/src/settings/skills_page.dart';
 import 'package:kanto/src/settings/tools_permissions_page.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
 import 'package:kanto/src/settings/settings_screen.dart';
-import 'package:kanto/src/settings/settings_widgets.dart';
 import 'package:kanto/src/settings/shortcuts_page.dart';
 
 import 'package:kanto/src/theme.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 import 'support/golden_fonts.dart';
 
@@ -76,10 +74,10 @@ class _PreferencesBridge extends FakeBridge {
   bool rejectRead = false;
 
   @override
-  Future<api.DevicePreferences> devicePreferences() async {
+  Future<api.DevicePreferences> devicePreferences({bool reset = false}) async {
     reads++;
     if (rejectRead) throw StateError('raw-read-marker');
-    return super.devicePreferences();
+    return super.devicePreferences(reset: reset);
   }
 
   @override
@@ -88,6 +86,13 @@ class _PreferencesBridge extends FakeBridge {
     return super.saveDevicePreferences(value);
   }
 }
+
+const _poolSelection = {
+  'kind': 'pool_alias',
+  'pool_id': 'pool-one',
+  'alias_id': 'alias-one',
+  'revision': 3,
+};
 
 class _DefaultsBridge extends FakeBridge {
   int agentReads = 0;
@@ -103,7 +108,9 @@ class _DefaultsBridge extends FakeBridge {
   Future<void> saveMachineDefaults(String machineId, String request) async {
     defaultSaves++;
     await super.saveMachineDefaults(machineId, request);
-    defaultsValue = request;
+    final saved = jsonDecode(request) as Map<String, dynamic>;
+    saved['revision'] = (saved['revision'] as int) + 1;
+    defaultsValue = jsonEncode(saved);
   }
 }
 
@@ -125,13 +132,36 @@ void main() {
         expect(find.textContaining('private shortcut read'), findsNothing);
         expect(find.text('Retry'), findsNothing);
         expect(
+          find.text('Could not load shortcuts. You can restore defaults.'),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<PhoneSettingsTile>(
+                find.widgetWithText(PhoneSettingsTile, 'Restore defaults'),
+              )
+              .onTap,
+          isNotNull,
+        );
+        expect(
           find.text('Device shortcuts have not loaded yet.'),
           findsNothing,
         );
+        await tester.tap(find.text('Restore defaults'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Restore'));
+        await tester.pumpAndSettle();
+        expect(bridge.writes.single, isEmpty);
+        expect(
+          find.text("Couldn't restore the shortcuts."),
+          findsOneWidget,
+        );
+
         bridge.rejectReads = false;
+        final readsBeforeRecovery = bridge.reads;
         await tester.pump(const Duration(seconds: 1));
         await tester.pumpAndSettle();
-        expect(bridge.reads, 2);
+        expect(bridge.reads, readsBeforeRecovery + 1);
         for (final title in [
           'Select model',
           'Select main agent',
@@ -151,7 +181,7 @@ void main() {
     ) async {
       final bridge = _ShortcutBridge();
       final row = bridge.shortcutRows.firstWhere(
-        (r) => r['id'] == 'app.chat.new',
+        (r) => r['id'] == 'app.tools.expand',
       );
       bridge.shortcutOverrides[row['id'] as String] = row['chords'];
       await pumpPhone(
@@ -160,11 +190,17 @@ void main() {
         bridge,
         theme: kantoTheme(Brightness.dark),
       );
-      const restoreMessage = "Couldn't restore the shortcuts. Try again.";
-      const saveMessage = "Couldn't save the shortcut. Try again.";
-      await tester.tap(find.byType(OutlinedButton).last);
-      await tester.pumpAndSettle();
+      const restoreMessage = "Couldn't restore the shortcuts.";
+      const saveMessage = "Couldn't save the shortcut.";
+      await tester.scrollUntilVisible(
+        find.text('Restore defaults'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.tap(find.text('Restore defaults'));
+      await tester.pumpAndSettle();
+      expect(find.text('Restore all shortcuts?'), findsOneWidget);
+      await tester.tap(find.text('Restore'));
       await tester.pumpAndSettle();
       expect(bridge.writes.single, isEmpty);
       expect(find.text(restoreMessage), findsOneWidget);
@@ -176,18 +212,32 @@ void main() {
       }
       expect(find.textContaining('private shortcut write'), findsNothing);
 
-      await tester.tap(find.text('New chat'));
+      await dismissBanner(tester);
+      // The search sits at the top; the list scrolled past it to Restore.
+      await tester.scrollUntilVisible(
+        find.byType(TextField),
+        -300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.enterText(find.byType(TextField), 'Expand tool results');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data == 'Expand tool results',
+      ));
       await tester.pumpAndSettle();
       expect(find.text(restoreMessage), findsNothing);
-      expect(find.text('Ctrl+Shift+O'), findsOneWidget);
+      expect(find.text('Press keys to replace'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.f8);
       await tester.pump();
       await tester.tap(find.text('Save'));
       await tester.pumpAndSettle();
-      expect(bridge.writes.last['app.chat.new'].single['key'], 'F8');
+      expect(bridge.writes.last['app.tools.expand'].single['key'], 'F8');
       expect(bridge.writes, hasLength(2));
-      expect(bridge.shortcutOverrides['app.chat.new'].single['key'], 'o');
-      expect(find.byType(AlertDialog), findsOneWidget);
+      expect(bridge.shortcutOverrides['app.tools.expand'].single['key'], 'o');
+      expect(
+        find.text('Choose a binding, then press the keys you want.'),
+        findsOneWidget,
+      );
       expect(find.text('F8'), findsOneWidget);
       expect(find.text(saveMessage), findsOneWidget);
       if (autoUpdateGoldenFiles) {
@@ -197,32 +247,31 @@ void main() {
         );
       }
       expect(find.textContaining('private shortcut write'), findsNothing);
-      await tester.tap(find.text('Cancel'));
+      await dismissBanner(tester);
+      // A tap above the sheet closes it.
+      await tester.tapAt(const Offset(195, 40));
       await tester.pumpAndSettle();
       expect(find.text(saveMessage), findsNothing);
     });
   });
 
   testWidgets(
-    'both machine pickers recover silently without losing the choice',
+    'the machine picker recovers silently without losing the choice',
     (tester) async {
+      // The picker only shows with a second machine to switch to.
       final bridge = FakeBridge(
         machines: [
           api.MachineSummary(id: 'desk', label: 'Desk', isDefault: true),
+          api.MachineSummary(id: 'lab', label: 'Lab', isDefault: false),
         ],
       )..failPairedReads = 2;
       await pumpPhone(
         tester,
         Scaffold(
-          body: MachineSettingsBody(
+          body: PhoneSettingsMachinePicker(
             bridge: bridge,
-            machineId: 'desk',
+            value: 'desk',
             onChanged: (_) {},
-            child: PhoneSettingsMachinePicker(
-              bridge: bridge,
-              value: 'desk',
-              onChanged: (_) {},
-            ),
           ),
         ),
         bridge,
@@ -230,9 +279,10 @@ void main() {
       expect(find.textContaining('load machines'), findsNothing);
       expect(find.textContaining('paired read detail'), findsNothing);
       await tester.pump(const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 2));
       await tester.pump();
-      expect(bridge.pairedReads, 4);
-      expect(find.text('Desk'), findsNWidgets(2));
+      expect(bridge.pairedReads, 3);
+      expect(find.text('Desk'), findsOneWidget);
     },
   );
 
@@ -240,8 +290,16 @@ void main() {
     'defaults keep a missing choice and retry a rejected draft explicitly',
     (tester) async {
       final bridge = _DefaultsBridge()
-        ..defaultsValue =
-            '{"revision":1,"selection":{"agent_id":"saved-agent","provider_id":"p","model_id":"saved-model","thinking_variant":"High","model_selection":{"pool":"exact"}}}'
+        ..defaultsValue = jsonEncode({
+          'revision': 1,
+          'selection': {
+            'agent_id': 'saved-agent',
+            'provider_id': 'p',
+            'model_id': 'saved-model',
+            'thinking_variant': 'High',
+            'model_selection': _poolSelection,
+          },
+        })
         ..agentChoices = [
           api.AgentChoice(
             id: 'main',
@@ -260,9 +318,9 @@ void main() {
         ),
         bridge,
       );
-      final fields = find.byType(DropdownButtonFormField<String>);
+      final fields = find.byType(PhoneSettingsDropdown<String>);
       expect(
-        tester.widget<DropdownButtonFormField<String>>(fields.first).onChanged,
+        tester.widget<PhoneSettingsDropdown<String>>(fields.first).onChanged,
         isNull,
       );
       expect(find.text('saved-agent'), findsOneWidget);
@@ -285,17 +343,19 @@ void main() {
 
       await pickMain();
       expect(find.text('Main'), findsOneWidget);
-      expect(find.text("Couldn't save. Try again."), findsOneWidget);
-      expect(find.byType(PhoneSettingsToast), findsOneWidget);
+      expect(find.text("Couldn't save."), findsOneWidget);
+      expect(banner, findsOneWidget);
       expect(bridge.defaultSaves, 1);
+      await dismissBanner(tester);
       bridge.settingsSaveFails = false;
       await pickMain();
-      expect(find.byType(PhoneSettingsToast), findsNothing);
+      expect(banner, findsNothing);
       expect(bridge.defaultSaves, 2);
-      expect(
-        jsonDecode(bridge.savedDefaults.single)['selection']['model_selection'],
-        {'pool': 'exact'},
-      );
+      final request = jsonDecode(bridge.savedDefaults.single);
+      expect(request['revision'], 1);
+      expect(request['selection']['agent_id'], 'main');
+      expect(request['selection']['model_selection'], _poolSelection);
+      expect(jsonDecode(bridge.defaultsValue)['revision'], 2);
     },
   );
 
@@ -331,26 +391,32 @@ void main() {
       GeneralProfilePage(
         bridge: bridge,
         machineId: null,
-        onOpenConnectedMachines: () {},
+        onOpenMachine: (_) async {},
       ),
       bridge,
+    );
+    await tester.scrollUntilVisible(
+      find.text('Ctrl+Enter'),
+      200,
+      scrollable: find.byType(Scrollable).first,
     );
     await tester.tap(find.text('Enter'));
     await tester.pumpAndSettle();
 
     expect(bridge.writes, 1);
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
-    expect(find.byType(PhoneSettingsToast), findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
+    expect(banner, findsOneWidget);
     expect(find.textContaining("Couldn't save phone settings."), findsNothing);
     final preferences = PhonePreferencesScope.of(
       tester.element(find.byType(GeneralProfilePage)),
     );
     expect(preferences.value?.sendShortcut, api.PhoneSendShortcut.controlEnter);
 
+    await dismissBanner(tester);
     bridge.devicePreferencesSaveFails = false;
     await tester.tap(find.text('Enter'));
     await tester.pumpAndSettle();
-    expect(find.byType(PhoneSettingsToast), findsNothing);
+    expect(banner, findsNothing);
     expect(
       bridge.devicePreferencesSaves.single.sendShortcut,
       api.PhoneSendShortcut.enter,
@@ -376,6 +442,7 @@ void main() {
     await tester.tap(find.text('Two').last);
     await tester.pumpAndSettle();
     await tester.ensureVisible(find.text('Codemode per model'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Codemode per model'));
     await tester.pumpAndSettle();
     final page = tester.widget<ModelOverridesPage>(
@@ -383,54 +450,19 @@ void main() {
     );
     expect(page.bridge, same(bridge));
     expect(page.machineId, 'two');
-    expect(find.text('All models'), findsOneWidget);
+    expect(find.text('Defaults for every model'), findsOneWidget);
     expect(tester.takeException(), isNull);
-  });
-
-  testWidgets(
-    'appearance fits seven accent targets across and keeps their actions',
-    (tester) async {
-      final bridge = FakeBridge();
-      await pumpPhone(tester, AppearancePage(bridge: bridge), bridge);
-      final first = find.byTooltip('Theme accent');
-      final last = find.byTooltip('Accent #10b981');
-      final custom = find.byTooltip('Custom accent color');
-      await tester.ensureVisible(custom);
-      expect(tester.getTopLeft(first).dy, tester.getTopLeft(last).dy);
-      expect(tester.getTopLeft(custom).dy - tester.getTopLeft(first).dy, 47.5);
-      expect(tester.getCenter(last).dx, 330);
-      expect(tester.getSize(last), const Size(44, 44));
-      await tester.tap(last);
-      await tester.pumpAndSettle();
-      expect(
-        PhonePreferencesScope.of(tester.element(last)).value!.accent,
-        0x10b981,
-      );
-    },
-  );
-
-  testWidgets('appearance diff choices save the existing setting', (
-    tester,
-  ) async {
-    final bridge = FakeBridge();
-    await pumpPhone(tester, AppearancePage(bridge: bridge), bridge);
-    await tester.ensureVisible(find.text('Colorblind'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Colorblind'));
-    await tester.pumpAndSettle();
-    expect(
-      PhonePreferencesScope.of(
-        tester.element(find.text('Colorblind')),
-      ).value!.diffColors,
-      1,
-    );
   });
 
   testWidgets('index search keeps its query when returning from a page', (
     tester,
   ) async {
     final bridge = FakeBridge();
-    await pumpPhone(tester, SettingsScreen(bridge: bridge), bridge);
+    await pumpPhone(
+      tester,
+      SettingsScreen(bridge: bridge),
+      bridge,
+    );
     expect(find.text('General'), findsOneWidget);
     expect(find.text('Chat & input'), findsNothing);
     await tester.enterText(find.byType(TextField), 'appearance');
@@ -453,52 +485,76 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('General keeps the Chat & input page reachable', (tester) async {
+  testWidgets('General holds the chat settings; Chat & input is gone', (
+    tester,
+  ) async {
     final bridge = FakeBridge();
-    await pumpPhone(tester, SettingsScreen(bridge: bridge), bridge);
+    await pumpPhone(
+      tester,
+      SettingsScreen(bridge: bridge),
+      bridge,
+    );
     await tester.tap(find.text('General'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('More settings'));
-    await tester.pumpAndSettle();
-    await tester.dragUntilVisible(
-      find.text('Chat & input'),
-      find.byType(ListView),
-      const Offset(0, -200),
-    );
-    await tester.ensureVisible(find.text('Chat & input'));
-    await tester.tap(find.text('Chat & input'));
-    await tester.pumpAndSettle();
-    expect(find.byType(ChatInputPage), findsOneWidget);
-    expect(find.text('Send with'), findsOneWidget);
+    for (final label in [
+      'Open with',
+      'Send with',
+      'Paste files as attachments',
+      'Copy buttons',
+      'Sound when a chat ends',
+    ]) {
+      await tester.scrollUntilVisible(
+        find.text(label),
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(find.text(label), findsOneWidget);
+    }
+    expect(find.text('Chat & input'), findsNothing);
     expect(find.text('Expand received reasoning'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('existing machine and tool settings remain reachable', (
+  testWidgets('the index uses the mock groups and searches keywords', (
     tester,
   ) async {
     final bridge = FakeBridge();
     await pumpPhone(tester, SettingsScreen(bridge: bridge), bridge);
-    for (final (label, page) in <(String, Type)>[
-      ('Skills', SkillsPage),
-      ('Schedules', SchedulesPage),
-      ('Access & devices', AccessDevicesPage),
-      ('Diagnostics', DiagnosticsPage),
+    expect(find.text('Settings'), findsOneWidget);
+    for (final group in ['App', 'AI', 'Tools', 'Machine', 'Data & updates']) {
+      await tester.dragUntilVisible(
+        find.text(group),
+        find.byType(ListView),
+        const Offset(0, -200),
+      );
+      expect(find.text(group), findsOneWidget);
+    }
+    await tester.drag(find.byType(ListView), const Offset(0, 3000));
+    await tester.pumpAndSettle();
+    // Shortcuts need a keyboard and mouse; the phone has neither here.
+    expect(find.text('Shortcuts'), findsNothing);
+    for (final (query, label, page) in <(String, String, Type)>[
+      ('Skills', 'Skills', SkillsPage),
+      ('bot defaults', 'Bots', BotsPage),
+      ('paired devices', 'Machines', ConnectedMachinesPage),
+      ('diagnostics', 'About', AboutUpdatesPage),
     ]) {
-      await tester.enterText(find.byType(TextField), label);
+      await tester.enterText(find.byType(TextField), query);
       await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(SettingsRow, label));
+      // The row, not the search field that holds the same word.
+      await tester.tap(
+        find.byWidgetPredicate((widget) => widget is Text && widget.data == label),
+      );
       await tester.pumpAndSettle();
       expect(find.byType(page), findsOneWidget);
-      if (page == SkillsPage) {
-        await tester.tap(find.byTooltip('Back to settings'));
-      } else if (page == SchedulesPage) {
-        await tester.tap(find.byTooltip('Back'));
-      } else {
-        await tester.tap(find.byTooltip('Back to settings'));
-      }
+      await tester.tap(find.byTooltip('Back to settings').last);
       await tester.pumpAndSettle();
     }
+    await tester.enterText(find.byType(TextField), 'co');
+    await tester.pumpAndSettle();
+    expect(find.text('Connectors'), findsOneWidget);
+    expect(find.text('Appearance'), findsOneWidget);
+    expect(find.text('Memory'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -506,97 +562,14 @@ void main() {
     tester,
   ) async {
     final bridge = FakeBridge();
-    await pumpPhone(tester, SettingsScreen(bridge: bridge), bridge);
+    await pumpPhone(
+      tester,
+      SettingsScreen(bridge: bridge),
+      bridge,
+    );
     await tester.enterText(find.byType(TextField), 'workflow');
     await tester.pumpAndSettle();
     expect(find.text('No settings found'), findsOneWidget);
   });
 
-  testWidgets(
-    'model search opens a sheet and saves the model default revision',
-    (tester) async {
-      const values = api.ModelSettingsValues(
-        maxOutputTokens: '',
-        temperature: '1',
-        topP: '',
-        presencePenalty: '',
-        frequencyPenalty: '',
-        stops: '',
-        format: 'default',
-        schemaName: '',
-        schema: '',
-      );
-      final bridge = FakeBridge()
-        ..modelChoices = const [
-          api.ProviderModels(
-            providerId: 'openai',
-            accountId: 'a1',
-            accountLabel: 'openai',
-            ready: true,
-            catalogRevision: 9,
-            models: [
-              api.ModelChoice(
-                protocol: api.PhoneModelProtocol.openAiResponses,
-                supportsForcedToolChoice: false,
-                id: 'gpt-5',
-                label: 'GPT-5',
-                efforts: [],
-                speedVariants: [],
-              ),
-            ],
-          ),
-        ]
-        ..modelSettingsPage = const api.ModelSettingsPage(
-          target: api.ModelSettingsTarget(
-            providerId: 'openai',
-            accountId: 'a1',
-            modelId: 'gpt-5',
-            catalogRevision: 9,
-          ),
-          revision: 7,
-          hasChatOverride: false,
-          modelDefault: values,
-          effective: values,
-          capabilities: api.ModelSettingsCapabilities(
-            temperature: api.ModelSettingsLimit(
-              min: 0,
-              max: 2,
-              defaultHint: '1',
-            ),
-            verbosity: [],
-            text: false,
-            json: false,
-            jsonSchema: false,
-          ),
-        );
-      await pumpPhone(
-        tester,
-        ModelOverridesPage(bridge: bridge, machineId: 'machine-a'),
-        bridge,
-      );
-      await tester.enterText(find.byType(TextField), 'unavailable');
-      await tester.pumpAndSettle();
-      expect(find.text('No models found.'), findsOneWidget);
-      await tester.enterText(find.byType(TextField), 'GPT');
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('GPT-5'));
-      await tester.pumpAndSettle();
-      expect(find.byType(BottomSheet), findsOneWidget);
-      await tester.enterText(
-        find.byKey(const ValueKey('model-setting-1')),
-        '0.5',
-      );
-      await tester.ensureVisible(find.text('Save'));
-      await tester.tap(find.text('Save'));
-      await tester.pumpAndSettle();
-      final save = bridge.modelSettingsSaves.single;
-      expect(save.scopeModelDefault, isTrue);
-      expect(save.target.chatId, isNull);
-      expect(save.target.accountId, 'a1');
-      expect(save.revision, 7);
-      expect(save.values.temperature, '0.5');
-      expect(find.byType(BottomSheet), findsNothing);
-      expect(tester.takeException(), isNull);
-    },
-  );
 }

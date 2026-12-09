@@ -1,13 +1,63 @@
 import 'package:flutter/material.dart';
 
+enum CodeLanguage {
+  python('Python', hashComments: true),
+  rust('Rust'),
+  dart('Dart'),
+  javascript('JavaScript'),
+  typescript('TypeScript'),
+  json('JSON'),
+  yaml('YAML', hashComments: true),
+  css('CSS'),
+  shell('Shell', hashComments: true),
+  markdown('Markdown', highlight: false),
+  html('HTML', highlight: false),
+  plain('Plain text', highlight: false);
+
+  const CodeLanguage(
+    this.label, {
+    this.highlight = true,
+    this.hashComments = false,
+  });
+
+  final String label;
+  final bool highlight;
+  final bool hashComments;
+
+  static CodeLanguage forPath(String path) {
+    final name = path.split('/').last;
+    final dot = name.lastIndexOf('.');
+    if (dot <= 0) return plain;
+    return switch (name.substring(dot + 1).toLowerCase()) {
+      'py' => python,
+      'rs' => rust,
+      'dart' => dart,
+      'js' || 'jsx' => javascript,
+      'ts' || 'tsx' => typescript,
+      'json' => json,
+      'yaml' || 'yml' => yaml,
+      'css' => css,
+      'sh' => shell,
+      'md' => markdown,
+      'html' => html,
+      _ => plain,
+    };
+  }
+}
+
 /// Small lexical highlighting for editable source; IME ranges stay owned by Flutter.
 class CodeController extends TextEditingController {
-  CodeController({required String text, required this.path})
-    : super(text: text);
-  final String path;
-  static final _tokens = RegExp(
-    r'''("""[\s\S]*?"""|\x27\x27\x27[\s\S]*?\x27\x27\x27|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/|\#[^\n]*|@[\w.]+|\b\d+(?:\.\d+)?\b|\b[A-Za-z_]\w*\b|[()\[\]{}])''',
-    multiLine: true,
+  CodeController({required String text, required String path})
+    : language = CodeLanguage.forPath(path),
+      super(text: text);
+  final CodeLanguage language;
+  // Large files remain editable without synchronously building thousands of spans.
+  static const _highlightLimit = 64 * 1024;
+  static final _word = RegExp(r'@[\w.]+|\d+(?:\.\d+)?|[A-Za-z_]\w*');
+  static final _call = RegExp(r'\s*\(');
+  static final _rustLifetime = RegExp(
+    r"'[_\p{XID_Start}]\p{XID_Continue}*",
+    unicode: true,
   );
   static const _keywords = {
     'as',
@@ -87,21 +137,7 @@ class CodeController extends TextEditingController {
         withComposing: withComposing,
       );
     }
-    final extension = path.split('.').last.toLowerCase();
-    if (!{
-      'py',
-      'rs',
-      'dart',
-      'js',
-      'ts',
-      'jsx',
-      'tsx',
-      'json',
-      'css',
-      'yaml',
-      'yml',
-      'sh',
-    }.contains(extension)) {
+    if (text.length > _highlightLimit || !language.highlight) {
       return TextSpan(text: text, style: style);
     }
     final dark = Theme.of(context).brightness == Brightness.dark;
@@ -113,42 +149,81 @@ class CodeController extends TextEditingController {
     final function = dark ? const Color(0xffdcdcaa) : const Color(0xff795e26);
     final bracket = dark ? const Color(0xffffff00) : const Color(0xff0431fa);
     final spans = <TextSpan>[];
-    var end = 0;
-    for (final match in _tokens.allMatches(text)) {
-      if (match.start > end) {
-        spans.add(TextSpan(text: text.substring(end, match.start)));
-      }
-      final token = match[0]!;
+    final hashComments = language.hashComments;
+    final slashComments = !hashComments && language != CodeLanguage.json;
+    var plain = 0;
+    var start = 0;
+    while (start < text.length) {
+      final first = text[start];
+      var end = start + 1;
       Color? color;
-      if (token.startsWith('#') &&
-              {'py', 'sh', 'yaml', 'yml'}.contains(extension) ||
-          token.startsWith('//') ||
-          token.startsWith('/*')) {
+      if ((hashComments && first == '#') ||
+          (slashComments && text.startsWith('//', start))) {
+        final newline = text.indexOf('\n', end);
+        end = newline == -1 ? text.length : newline;
         color = green;
-      } else if (token.startsWith('"') ||
-          token.startsWith("'") ||
-          token.startsWith('`')) {
+      } else if (slashComments && text.startsWith('/*', start)) {
+        final close = text.indexOf('*/', start + 2);
+        end = close == -1 ? text.length : close + 2;
+        color = green;
+      } else if (language == CodeLanguage.rust && first == "'") {
+        final lifetime = _rustLifetime.matchAsPrefix(text, start);
+        if (lifetime != null && !text.startsWith("'", lifetime.end)) {
+          end = lifetime.end;
+        } else {
+          end = _stringEnd(text, start, first);
+          color = orange;
+        }
+      } else if (first == '"' || first == "'" || first == '`') {
+        final triple = first * 3;
+        final delimiter = first != '`' && text.startsWith(triple, start)
+            ? triple
+            : first;
+        end = _stringEnd(text, start, delimiter);
         color = orange;
-      } else if (token.startsWith('@')) {
-        color = blue;
-      } else if (RegExp(r'^\d').hasMatch(token)) {
-        color = number;
-      } else if (_keywords.contains(token)) {
-        color = purple;
-      } else if (RegExp(r'^[()\[\]{}]$').hasMatch(token)) {
+      } else if ('()[]{}'.contains(first)) {
         color = bracket;
-      } else if (RegExp(r'^\s*\(').hasMatch(text.substring(match.end))) {
-        color = function;
+      } else if (_word.matchAsPrefix(text, start) case final match?) {
+        end = match.end;
+        final token = match[0]!;
+        if (first == '@') {
+          color = blue;
+        } else if ('0123456789'.contains(first)) {
+          color = number;
+        } else if (_keywords.contains(token)) {
+          color = purple;
+        } else if (_call.matchAsPrefix(text, end) != null) {
+          color = function;
+        }
       }
-      spans.add(
-        TextSpan(
-          text: token,
-          style: color == null ? null : TextStyle(color: color),
-        ),
-      );
-      end = match.end;
+      if (color != null) {
+        if (plain < start) {
+          spans.add(TextSpan(text: text.substring(plain, start)));
+        }
+        spans.add(
+          TextSpan(
+            text: text.substring(start, end),
+            style: TextStyle(color: color),
+          ),
+        );
+        plain = end;
+      }
+      start = end;
     }
-    if (end < text.length) spans.add(TextSpan(text: text.substring(end)));
+    if (plain < text.length) spans.add(TextSpan(text: text.substring(plain)));
     return TextSpan(style: style, children: spans);
+  }
+
+  static int _stringEnd(String text, int start, String delimiter) {
+    var index = start + delimiter.length;
+    while (index < text.length) {
+      if (text.startsWith(delimiter, index)) return index + delimiter.length;
+      if (text.codeUnitAt(index) == 0x5c) {
+        index += 2;
+      } else {
+        index++;
+      }
+    }
+    return text.length;
   }
 }

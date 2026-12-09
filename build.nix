@@ -1,21 +1,30 @@
-{ pkgs }:
+{ pkgs, compat }:
 let
+  workspace = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+  dioxusVersion = pkgs.lib.removePrefix "=" workspace.workspace.dependencies.dioxus.version;
   rust = pkgs.rust-bin.stable."1.97.0".default.override {
     extensions = [
       "rust-src"
       "clippy"
       "rustfmt"
     ];
-    targets = [ "wasm32-unknown-unknown" ];
+    targets = [
+      "wasm32-unknown-unknown"
+      # Check-only: the Linux-only AgentFox crate must still build on Windows and macOS.
+      "x86_64-pc-windows-gnu"
+      "aarch64-apple-darwin"
+      # The Linux ARM64 package (linux-compat shell).
+      "aarch64-unknown-linux-gnu"
+    ];
   };
   # ARM64 is the device package; x86_64 runs the same application in the owned
   # hardware-accelerated Android emulator used for native acceptance.
   androidRust = rust.override { targets = [ "aarch64-linux-android" "x86_64-linux-android" ]; };
   dx = pkgs.stdenvNoCC.mkDerivation {
     pname = "dioxus-cli";
-    version = "0.7.10";
+    version = dioxusVersion;
     src = pkgs.fetchurl {
-      url = "https://github.com/DioxusLabs/dioxus/releases/download/v0.7.10/dx-x86_64-unknown-linux-gnu.tar.gz";
+      url = "https://github.com/DioxusLabs/dioxus/releases/download/v${dioxusVersion}/dx-x86_64-unknown-linux-gnu.tar.gz";
       hash = "sha256-Q2Pk7So/Hrf0040tWa7VnOQyccRMFrQl6SyJpkdh++c=";
     };
     sourceRoot = ".";
@@ -47,23 +56,16 @@ let
     unzip
     patchelf
   ];
-  # WebKitGTK 2.54.1 crashes when GTK reports unavailable clipboard targets.
-  # Keep the upstream 2.54 stable-branch fix until the pinned release includes it.
-  webkit = pkgs.webkitgtk_4_1.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./packaging/patches/webkitgtk-empty-clipboard.patch ];
-  });
   libraries = with pkgs; [
     openssl
     zlib
     fontconfig
     alsa-lib
-    gtk3
-    libsoup_3
+    libpulseaudio
     libxkbcommon
-    xdotool
   ];
   # GPUI (native desktop app) windowing, GPU and text libraries. Only the linux
-  # shell builds it; the other shells are unchanged.
+  # shell builds it.
   gpuiLibraries = with pkgs; [
     wayland
     vulkan-loader
@@ -73,20 +75,12 @@ let
     libxrandr
     libxi
     freetype
+    # The live browser picture decodes on VA-API through FFmpeg (the engine's FFmpeg build).
+    ffmpeg-headless
+    libva
   ];
-  sdk =
-    (pkgs.androidenv.composeAndroidPackages {
-      platformVersions = [ "34" ];
-      buildToolsVersions = [
-        "34.0.0"
-        "35.0.0"
-      ];
-      includeNDK = true;
-      ndkVersions = [ "28.2.13676358" ];
-      includeEmulator = false;
-    }).androidsdk;
-  # Flutter's Android plugins compile against newer platforms and build tools
-  # than the Dioxus shell's SDK, so the Flutter shell composes its own set.
+  androidPins = builtins.fromJSON (builtins.readFile ./frontends/native/mobile/android/versions.json);
+  # Flutter's Android plugins compile against these platforms and build tools.
   flutterSdk =
     (pkgs.androidenv.composeAndroidPackages {
       platformVersions = [
@@ -100,14 +94,40 @@ let
         "36.0.0"
       ];
       includeNDK = true;
-      ndkVersions = [ "28.2.13676358" ];
+      ndkVersions = [ androidPins.ndkVersion ];
       # A Flutter plugin builds native code with CMake; the SDK is read-only, so it must come from Nix.
       cmakeVersions = [ "3.22.1" ];
       includeEmulator = false;
     }).androidsdk;
-  flutterNdkBin = "${flutterSdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin";
+  androidEnv = sdkPackage:
+    let
+      androidHome = "${sdkPackage}/libexec/android-sdk";
+      ndk = "${androidHome}/ndk/${androidPins.ndkVersion}";
+      bin = "${ndk}/toolchains/llvm/prebuilt/linux-x86_64/bin";
+      api = toString androidPins.minSdk;
+      armClang = "${bin}/aarch64-linux-android${api}-clang";
+      x86Clang = "${bin}/x86_64-linux-android${api}-clang";
+      # OpenH264, the phone's software video decoder, is C++.
+      armClangxx = "${bin}/aarch64-linux-android${api}-clang++";
+      x86Clangxx = "${bin}/x86_64-linux-android${api}-clang++";
+    in
+    {
+      JAVA_HOME = "${pkgs.jdk21}";
+      ANDROID_HOME = androidHome;
+      ANDROID_SDK_ROOT = androidHome;
+      ANDROID_NDK_HOME = ndk;
+      ANDROID_NDK_ROOT = ndk;
+      CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = armClang;
+      CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = x86Clang;
+      CC_aarch64_linux_android = armClang;
+      CC_x86_64_linux_android = x86Clang;
+      CXX_aarch64_linux_android = armClangxx;
+      CXX_x86_64_linux_android = x86Clangxx;
+      AR_aarch64_linux_android = "${bin}/llvm-ar";
+      AR_x86_64_linux_android = "${bin}/llvm-ar";
+    };
 in
-{
+rec {
   linux = pkgs.mkShell {
     packages = [
       rust
@@ -115,32 +135,33 @@ in
       tailwind
       # The official Claude SDK wheel lock and installer target CPython 3.11.
       pkgs.python311
-      # Packaged WebView acceptance uses real input, screenshots and clipboard.
+      # Isolated window captures use real input, screenshots and clipboard.
       pkgs.xvfb-run
       pkgs.dbus
       pkgs.xdotool
       pkgs.xclip
       pkgs.imagemagick
+      # GPUI gallery marker and click localization.
+      pkgs.tesseract
       pkgs.mesa
       pkgs.dejavu_fonts
-      # Browser audio: pulseaudio serves one private sink per session and parecord
-      # records it. The browser helper's pinned Python packages are in
-      # backend/runtime/src/execution/browser/requirements.txt.
-      pkgs.pulseaudio
       # Bot sandbox: shell commands run under bubblewrap (the sandbox tests need bwrap).
       pkgs.bubblewrap
     ]
     ++ nativeTools;
-    buildInputs = libraries ++ [ webkit ] ++ gpuiLibraries;
+    buildInputs = libraries ++ gpuiLibraries;
     LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath gpuiLibraries;
     KANTO_CAPTURE_VULKAN_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
     LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-    # GCC's COLLECT_GCC_OPTIONS exceeds its single-variable limit with GTK's
-    # large header closure plus Rust's library list. Clang has no such limit.
+    # GCC's COLLECT_GCC_OPTIONS has a single-variable limit that large native
+    # library closures exceed. Clang has no such limit.
     CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
     TAILWIND = "${tailwind}/bin/tailwindcss";
     KANTO_DX = "${dx}/bin/dx";
   };
+  # The linux shell plus the glibc 2.31 compat toolchain for both release
+  # targets (agentfox/compat/shell.nix): what the Linux packages build in.
+  linux-compat = linux.overrideAttrs (_: import ./agentfox/compat/shell.nix { inherit pkgs compat; });
   web = pkgs.mkShell {
     packages = [
       rust
@@ -156,35 +177,7 @@ in
     TAILWIND = "${tailwind}/bin/tailwindcss";
     KANTO_DX = "${dx}/bin/dx";
   };
-  android = pkgs.mkShell {
-    packages = [
-      androidRust
-      dx
-      tailwind
-      sdk
-      pkgs.jdk21
-    ]
-    ++ nativeTools;
-    # dx's host asset collector does not run GTK. Android renders with its
-    # system WebView, so its host tools need not build the Linux-only repair.
-    buildInputs = libraries ++ [ pkgs.webkitgtk_4_1 ];
-    JAVA_HOME = "${pkgs.jdk21}";
-    ANDROID_HOME = "${sdk}/libexec/android-sdk";
-    ANDROID_SDK_ROOT = "${sdk}/libexec/android-sdk";
-    ANDROID_NDK_HOME = "${sdk}/libexec/android-sdk/ndk/28.2.13676358";
-    ANDROID_NDK_ROOT = "${sdk}/libexec/android-sdk/ndk/28.2.13676358";
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER = "${pkgs.clang}/bin/clang";
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang";
-    CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang";
-    CC_aarch64_linux_android = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang";
-    CC_x86_64_linux_android = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang";
-    AR_aarch64_linux_android = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar";
-    AR_x86_64_linux_android = "${sdk}/libexec/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar";
-    LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-    TAILWIND = "${tailwind}/bin/tailwindcss";
-    KANTO_DX = "${dx}/bin/dx";
-  };
-  flutter = pkgs.mkShell {
+  flutter = pkgs.mkShell ((androidEnv flutterSdk) // {
     packages = [
       androidRust
       pkgs.flutter
@@ -201,16 +194,5 @@ in
       pkgs.zlib
     ];
     LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-    JAVA_HOME = "${pkgs.jdk21}";
-    ANDROID_HOME = "${flutterSdk}/libexec/android-sdk";
-    ANDROID_SDK_ROOT = "${flutterSdk}/libexec/android-sdk";
-    ANDROID_NDK_HOME = "${flutterSdk}/libexec/android-sdk/ndk/28.2.13676358";
-    ANDROID_NDK_ROOT = "${flutterSdk}/libexec/android-sdk/ndk/28.2.13676358";
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${flutterNdkBin}/aarch64-linux-android24-clang";
-    CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = "${flutterNdkBin}/x86_64-linux-android24-clang";
-    CC_aarch64_linux_android = "${flutterNdkBin}/aarch64-linux-android24-clang";
-    CC_x86_64_linux_android = "${flutterNdkBin}/x86_64-linux-android24-clang";
-    AR_aarch64_linux_android = "${flutterNdkBin}/llvm-ar";
-    AR_x86_64_linux_android = "${flutterNdkBin}/llvm-ar";
-  };
+  });
 }

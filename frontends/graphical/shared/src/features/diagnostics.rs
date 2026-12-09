@@ -1,10 +1,13 @@
-//! Bounded, redacted runtime diagnostic bundle through existing typed ingress.
+//! Bounded, redacted runtime diagnostic bundle through existing typed ingress,
+//! copied as a report with the installed builds.
 use crate::primitives::controls::Button;
 use crate::{
-    features::storage::maintenance::RequestStamp, models::AppState, platform::clipboard::Clipboard,
+    features::{storage::maintenance::RequestStamp, update_metadata::Updates},
+    models::AppState,
+    platform::clipboard::Clipboard,
 };
 use dioxus::prelude::*;
-use kanto_contracts::data_maintenance::DiagnosticsView;
+use kanto_contracts::{data_maintenance::DiagnosticsView, update_metadata::InstalledBuild};
 
 async fn observe(
     stamp: &RequestStamp,
@@ -28,19 +31,7 @@ async fn observe(
     }
     result
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(
-        feature = "server",
-        not(any(
-            feature = "desktop-client",
-            feature = "webview",
-            feature = "device-store"
-        ))
-    )
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 
 #[component]
@@ -49,13 +40,93 @@ pub(crate) fn DiagnosticsSettingsPanel(
     #[props(default = true)] active: bool,
     #[props(default = true)] compact: bool,
 ) -> Element {
-    let mut details_open = use_signal(|| false);
-    let mut bundle = use_signal(|| None::<DiagnosticsView>);
-    let mut source = use_signal(|| None::<RequestStamp>);
-    let mut generation = use_signal(|| 0u64);
-    let mut busy = use_signal(|| false);
-    let mut error = use_signal(|| None::<String>);
+    let bundle = use_signal(|| None::<DiagnosticsView>);
+    let source = use_signal(|| None::<RequestStamp>);
+    let generation = use_signal(|| 0u64);
+    let busy = use_signal(|| false);
+    if !compact {
+        return rsx! { DesktopDiagnostics { app, active, bundle, source, generation, busy } };
+    }
+    rsx! { PhoneDiagnostics { app, active, bundle, source, generation, busy } }
+}
+
+/// The report sent with a bug: the machine's redacted bundle plus what is installed.
+fn report_text(value: &DiagnosticsView, updates: Option<Updates>) -> Option<String> {
+    let mut report = serde_json::to_value(value).ok()?;
+    let (app, server) = installed(updates);
+    let object = report.as_object_mut()?;
+    object.insert(
+        "app".into(),
+        serde_json::json!({
+            "version": app.as_ref().map_or(env!("CARGO_PKG_VERSION"), |b| b.version.as_str()),
+            "build": app.as_ref().map(|b| b.build_id.clone()),
+            "installed": app.as_ref().and_then(|b| b.installed_at.clone()),
+        }),
+    );
+    if let Some(server) = server {
+        object.insert(
+            "server".into(),
+            serde_json::json!({ "version": server.version, "build": server.build_id, "runs_on": runs_on(&server.target) }),
+        );
+    }
+    serde_json::to_string_pretty(&report).ok()
+}
+
+/// This app's build and the server's, as far as they are known.
+fn installed(updates: Option<Updates>) -> (Option<InstalledBuild>, Option<InstalledBuild>) {
+    let Some(updates) = updates else {
+        return (None, None);
+    };
+    let app = updates.frontend.try_peek().ok().and_then(|b| (*b).clone());
+    let server = updates
+        .metadata
+        .try_peek()
+        .ok()
+        .and_then(|m| (*m).as_ref().map(|m| m.daemon.clone()))
+        .filter(|_| updates.current());
+    (app, server)
+}
+
+/// "x86_64-unknown-linux-gnu" reads "Linux x86-64".
+fn runs_on(target: &str) -> String {
+    let parts: Vec<&str> = target.split('-').collect();
+    let system = if parts.contains(&"linux") {
+        "Linux"
+    } else if parts.contains(&"darwin") || parts.contains(&"apple") {
+        "macOS"
+    } else if parts.contains(&"windows") {
+        "Windows"
+    } else {
+        return target.to_owned();
+    };
+    let arch = match parts.first().copied() {
+        Some("x86_64") => "x86-64",
+        Some("aarch64") => "ARM64",
+        Some(other) => other,
+        None => "",
+    };
+    format!("{system} {arch}").trim_end().to_owned()
+}
+
+/// The phone layout: one health row with its check and copy, the checks it
+/// read, and the installed builds behind a row.
+#[component]
+fn PhoneDiagnostics(
+    app: Signal<AppState>,
+    active: bool,
+    bundle: Signal<Option<DiagnosticsView>>,
+    source: Signal<Option<RequestStamp>>,
+    generation: Signal<u64>,
+    busy: Signal<bool>,
+) -> Element {
     let clipboard = try_consume_context::<Clipboard>().unwrap_or_default();
+    let updates = try_consume_context::<Updates>();
+    let mut copied = use_signal(|| false);
+    let mut details = use_signal(|| false);
+    let mut generation = generation;
+    let mut busy = busy;
+    let mut bundle = bundle;
+    let mut source = source;
     let _context = app.read().runtime.selection_epoch.clone();
     let current = source
         .read()
@@ -68,30 +139,26 @@ pub(crate) fn DiagnosticsSettingsPanel(
         generation += 1;
         let stamp = RequestStamp::capture(app, generation());
         busy.set(true);
+        copied.set(false);
         spawn(async move {
             let response = observe(&stamp, generation).await;
-            if matches!(
-                response,
-                Err(kanto_client::connection::ClientError::StaleContext
-                    | kanto_client::connection::ClientError::Unauthorized)
-            ) || !stamp.current(generation())
-            {
+            if stamp.generation == generation() {
+                busy.set(false);
+            }
+            if !stamp.current(generation()) {
                 return;
             }
             match response {
                 Ok(value) => {
                     bundle.set(Some(value));
                     source.set(Some(stamp));
-                    error.set(None);
                 }
-                Err(_) => error.set(Some("Couldn't load diagnostics.".into())),
+                Err(_) => crate::features::notice::show(app, "Couldn't reach the machine."),
             }
-            busy.set(false);
         });
     };
-    let copying = clipboard.clone();
     let copy = move |_| {
-        if !active {
+        if !active || busy() {
             return;
         }
         let Some(stamp) = source.peek().clone().filter(|s| s.current(generation())) else {
@@ -101,75 +168,104 @@ pub(crate) fn DiagnosticsSettingsPanel(
             return;
         };
         let owner = super::settings_services::RequestOwner::runtime(stamp.source.clone());
-        let clipboard = copying.clone();
+        let clipboard = clipboard.clone();
         spawn(async move {
             if owner.revalidate().await.is_err() || !owner.current() || !stamp.current(generation())
             {
                 return;
             }
-            let Ok(text) = serde_json::to_string_pretty(&value) else {
-                error.set(Some("Couldn't create the diagnostics report.".into()));
+            let Some(text) = report_text(&value, updates) else {
+                crate::features::notice::show(app, "Couldn't create the report.");
                 return;
             };
             let result = clipboard.write(text).await;
-            if owner.revalidate().await.is_err() || !owner.current() || !stamp.current(generation())
-            {
+            if !stamp.current(generation()) {
                 return;
             }
-            if result.is_err() {
-                error.set(Some("Couldn't copy diagnostics.".into()));
+            match result {
+                Ok(_) => {
+                    copied.set(true);
+                }
+                Err(_) => crate::features::notice::show(app, "Couldn't copy the report."),
             }
         });
     };
-    if !compact {
-        return rsx! { DesktopDiagnostics { app, active, bundle, source, generation, busy, error } };
-    }
-    let report = rsx! {
-            if current {
-                if let Some(value)=bundle(){
-                    p {class:"mt-3 text-xs text-kanto-muted","Version {value.runtime_version} · checked {value.observed_at}"}
-                    dl {class:"mt-3 text-sm",for check in value.checks {dt {class:"mt-3 font-medium","{check.name} · {check.state}"} dd {class:"text-xs text-kanto-muted","{check.explanation}"}}}
-                    h2 {class:"mt-5 font-semibold","Safe maintenance events"}
-                    table {class:"mt-2 w-full text-left text-xs",
-                        caption {class:"text-kanto-muted","Your last 100 events. Messages, request bodies and URLs are left out."}
-                        thead {tr {th {"Time"} th {"Operation"} th {"Observed outcome"}}}
-                        tbody {for event in value.events {tr {td {"{event.at}"} td {"{event.operation}"} td {"{event.outcome}"}}}}
-                    }
-                    ul {class:"mt-3 text-xs text-kanto-muted",for item in value.exclusions {li {"{item}"}}}
-                    p {class:"mt-3 text-xs text-kanto-warning","{value.protected_backup_support}"}
-                    Button {class:"kanto-button mt-3",disabled:!active,onclick:copy,"Copy redacted diagnostic JSON"}
-                }
-            } else {p {class:"mt-3 text-xs text-kanto-muted","No diagnostics yet."}}
-            details {class:"mt-5 text-xs text-kanto-muted",summary {"Unavailable diagnostics"}
-                p {"Provider checks, logs and file export aren't available here yet."}
-            }
-    };
+    let shown = bundle().filter(|_| current);
+    let now = crate::platform::clock::now_seconds();
+    let offset = crate::platform::clock::utc_offset_minutes(now);
+    let meta = shown.as_ref().map_or_else(String::new, |value| {
+        format!(
+            "Checked {}",
+            crate::features::workspace::dashboard::today::day_and_time(
+                value.observed_at,
+                now,
+                offset
+            )
+        )
+    });
+    let copied = copied() && current;
+    use crate::features::settings::kit::{SkCard, SkIcon, SkRow, SkSection};
     rsx! {
-        section {class:"settings-diagnostics",aria_label:"Diagnostics",
-            if compact {
-                h1 {"Diagnostics"}
-                p {class:"mt-2 text-xs text-kanto-muted","Selected machine · admins only"}
-                Button {class:"kanto-button mt-3",disabled:!active||busy(),onclick:refresh,"Refresh safe diagnostics"}
-            } else {
-                div {class:"settings-section-head",
-                    h2 {"Diagnostics"}
-                    div {class:"flex items-center gap-2",
-                        Button {class:"kanto-button",disabled:!active,onclick:move |_|details_open.set(true),"Details"}
-                        Button {class:"kanto-button",disabled:!active||busy(),onclick:refresh,if busy(){"Checking…"}else{"Run check"}}
+        SkSection { title: "Diagnostics",
+            SkCard {
+                SkRow { title: "Server health", icon: "activity", meta,
+                    end: rsx! {
+                        if shown.is_some() {
+                            Button { r#type: "button", class: "sk-btn", disabled: !active || busy(), onclick: copy,
+                                SkIcon { name: if copied { "check" } else { "copy" }, size: 13 }
+                                if copied { "Copied" } else { "Copy report" }
+                            }
+                        }
+                        Button { r#type: "button", class: "sk-btn", disabled: !active || busy(), onclick: refresh,
+                            if busy() { "Checking…" } else if shown.is_some() { "Check again" } else { "Run check" } }
+                    } }
+                if let Some(value) = shown.clone() {
+                    for check in value.checks {
+                        SkRow { key: "{check.name}", title: check.name.clone(), icon: "monitor", meta: check.explanation.clone(),
+                            end: rsx! { if trouble(&check.state) { span { class: "sk-chip bad", "{check.state}" } } } }
                     }
                 }
-                div {class:"settings-card settings-diagnostics-summary",role:"status",
-                    if busy() {"Checking the server…"}
-                    else if current {if let Some(value)=bundle(){"Version {value.runtime_version} · checked {value.observed_at}"}}
-                    else {"Run a check to see the server's health"}
-                }
+                SkRow { title: "Installation details", icon: "info", onclick: move |_| details.set(true) }
             }
-            if let Some(message)=error(){p {role:"alert",class:"mt-3 text-xs text-kanto-danger","{message}"}}
-            if compact {{report}} else {
-                crate::features::settings_controls::SettingsModal {
-                    title:"Diagnostics",open:active && details_open(),on_close:move |_|details_open.set(false),
-                    p {class:"settings-release-help","Selected machine · admins only. Reports leave out messages, request bodies and URLs."}
-                    {report}
+        }
+        if active && details() {
+            InstallationDetails { on_close: move |_| details.set(false) }
+        }
+    }
+}
+
+/// What is installed on this device and on the machine.
+#[component]
+fn InstallationDetails(on_close: EventHandler<()>) -> Element {
+    use crate::features::settings::kit::{SkCard, SkRow, SkSection};
+    let updates = try_consume_context::<Updates>();
+    // Read so the rows follow a reload of the installation.
+    let _ = updates.map(|u| ((u.frontend)(), (u.metadata)()));
+    let (app, server) = installed(updates);
+    let version = app.as_ref().map_or_else(
+        || env!("CARGO_PKG_VERSION").to_owned(),
+        |b| b.version.clone(),
+    );
+    rsx! {
+        crate::features::dialogs::SettingsDialog { title: "Installation details", sheet: true, on_close: move |_| on_close.call(()),
+            div { class: "sk-form",
+                SkSection { title: "Kanto app",
+                    SkCard {
+                        SkRow { title: "Version", meta: version }
+                        if let Some(app) = app.clone() {
+                            SkRow { title: "Build", meta: app.build_id }
+                            if let Some(at) = app.installed_at { SkRow { title: "Installed", meta: at } }
+                        }
+                    }
+                }
+                if let Some(server) = server {
+                    SkSection { title: "Kanto server",
+                        SkCard {
+                            SkRow { title: "Version", meta: server.version }
+                            SkRow { title: "Build", meta: server.build_id }
+                            SkRow { title: "Runs on", meta: runs_on(&server.target) }
+                        }
+                    }
                 }
             }
         }
@@ -194,20 +290,19 @@ fn DesktopDiagnostics(
     source: Signal<Option<RequestStamp>>,
     generation: Signal<u64>,
     busy: Signal<bool>,
-    error: Signal<Option<String>>,
 ) -> Element {
     let clipboard = try_consume_context::<Clipboard>().unwrap_or_default();
+    let updates = try_consume_context::<Updates>();
     let mut copied = use_signal(|| false);
     let mut generation = generation;
     let mut busy = busy;
-    let mut error = error;
     let mut bundle = bundle;
     let mut source = source;
     let current = source
         .read()
         .as_ref()
         .is_some_and(|s| s.current(generation()));
-    let copy = move |_| {
+    let mut copy = move |_: ()| {
         if !active || busy() {
             return;
         }
@@ -215,35 +310,44 @@ fn DesktopDiagnostics(
         let stamp = RequestStamp::capture(app, generation());
         busy.set(true);
         copied.set(false);
-        error.set(None);
         let clipboard = clipboard.clone();
         spawn(async move {
             let response = observe(&stamp, generation).await;
+            if !stamp.current(generation()) {
+                if stamp.generation == generation() {
+                    busy.set(false);
+                }
+                return;
+            }
+            let value = match response {
+                Ok(value) => value,
+                Err(_) => {
+                    busy.set(false);
+                    crate::features::notice::show(app, "Couldn't read the machine.");
+                    return;
+                }
+            };
+            bundle.set(Some(value.clone()));
+            source.set(Some(stamp.clone()));
+            let Some(text) = report_text(&value, updates) else {
+                busy.set(false);
+                crate::features::notice::show(app, "Couldn't create the diagnostics report.");
+                return;
+            };
+            let result = clipboard.write(text).await;
             if stamp.generation == generation() {
                 busy.set(false);
             }
             if !stamp.current(generation()) {
                 return;
             }
-            let value = match response {
-                Ok(value) => value,
-                Err(_) => {
-                    error.set(Some("Couldn't read the machine.".into()));
-                    return;
-                }
-            };
-            bundle.set(Some(value.clone()));
-            source.set(Some(stamp));
-            let Ok(text) = serde_json::to_string_pretty(&value) else {
-                error.set(Some("Couldn't create the diagnostics report.".into()));
-                return;
-            };
-            match clipboard.write(text).await {
+            match result {
                 Ok(_) => copied.set(true),
-                Err(_) => error.set(Some("Couldn't copy diagnostics.".into())),
+                Err(_) => crate::features::notice::show(app, "Couldn't copy diagnostics."),
             }
         });
     };
+    let copied = copied() && current;
     let problems: Vec<_> = bundle()
         .filter(|_| current)
         .map(|value| {
@@ -254,24 +358,33 @@ fn DesktopDiagnostics(
                 .collect()
         })
         .unwrap_or_default();
-    use crate::features::settings::kit::{SkCard, SkIcon, SkRow, SkSection};
+    use crate::features::settings::kit::{SkCard, SkRow, SkSection};
+    let blocked = !active || busy();
     rsx! {
-        SkSection { title: "Diagnostics",
-            actions: rsx! {
-                Button { r#type: "button", class: "sk-btn", disabled: !active || busy(), onclick: copy,
-                    SkIcon { name: if copied() { "check" } else { "copy" }, size: 14 }
-                    if copied() { "Copied" } else if busy() { "Checking…" } else { "Copy diagnostics" }
-                }
-            },
-            if let Some(message) = error() { p { role: "alert", class: "sk-alert", "{message}" } }
-            if !problems.is_empty() {
-                SkCard {
-                    for check in problems {
-                        SkRow { key: "{check.name}", title: check.name.clone(), meta: check.explanation.clone(),
-                            end: rsx! { span { class: "sk-chip bad", "{check.state}" } } }
-                    }
+        SkSection { title: "Help",
+            SkCard {
+                SkRow { title: if copied { "Copied" } else if busy() { "Checking…" } else { "Copy diagnostics" },
+                    icon: if copied { "check" } else { "copy" }, meta: "A report to send with a bug", disabled: blocked,
+                    onclick: move |_| if !blocked { copy(()) } }
+                for check in problems {
+                    SkRow { key: "{check.name}", title: check.name.clone(), icon: "error", meta: check.explanation.clone(),
+                        end: rsx! { span { class: "sk-chip bad", "{check.state}" } } }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_target_reads_as_the_system_and_chip() {
+        assert_eq!(super::runs_on("x86_64-unknown-linux-gnu"), "Linux x86-64");
+        assert_eq!(super::runs_on("aarch64-apple-darwin"), "macOS ARM64");
+        assert_eq!(super::runs_on("x86_64-pc-windows-msvc"), "Windows x86-64");
+        assert_eq!(
+            super::runs_on("wasm32-unknown-unknown"),
+            "wasm32-unknown-unknown"
+        );
     }
 }

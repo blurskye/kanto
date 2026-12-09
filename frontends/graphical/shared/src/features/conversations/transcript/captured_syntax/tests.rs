@@ -209,13 +209,23 @@ fn overlay_keeps_unicode_whitespace_and_diff_marks_independent() {
             .collect::<String>(),
         text
     );
-    let excessive = vec![spans[0].clone(); 257];
-    let plain = parts(text, 100, &excessive, Some(changed));
-    assert!(plain.iter().all(|p| p.class.is_empty()));
+    let overlapping = vec![spans[0].clone(); 257];
+    let dense = parts(text, 100, &overlapping, Some(changed));
     assert_eq!(
-        plain.iter().map(|p| p.text.as_str()).collect::<String>(),
+        dense.iter().map(|p| p.text.as_str()).collect::<String>(),
         text
     );
+    assert_eq!(
+        dense
+            .iter()
+            .filter(|p| p.changed)
+            .map(|p| p.text.as_str())
+            .collect::<String>(),
+        "🙂中"
+    );
+    assert!(dense
+        .iter()
+        .any(|p| p.changed && p.class == "text-kanto-success"));
 }
 fn paint(text: &str) -> Rc<SyntaxPaint> {
     let mut reader = Reader::default();

@@ -12,8 +12,15 @@ use tower::ServiceExt;
 #[cfg(target_os = "linux")]
 mod access_protocol;
 mod assets;
+mod bot_chat_create;
+#[cfg(target_os = "linux")]
+mod browser_data;
+mod browser_device_profile;
 mod client_ingress;
 mod configuration;
+mod daily_provider_costs;
+#[cfg(all(feature = "iroh", target_os = "linux"))]
+mod desktops;
 mod development_proxy;
 #[cfg(feature = "iroh")]
 mod device_profile;
@@ -21,6 +28,7 @@ mod device_profile;
 mod harness_mcp;
 mod mcp_settings;
 mod skills;
+mod transcript;
 
 async fn app() -> (crate::test_directory::TestDirectory, DurableStore, Router) {
     app_with_assets(Router::new().route("/assets/public.css", get(|| async { "body{}" }))).await
@@ -67,6 +75,172 @@ fn request(path: &str, method: &str, token: Option<&str>, body: &str) -> Request
         request = request.header("authorization", format!("Bearer {token}"));
     }
     request.body(Body::from(body.to_owned())).unwrap()
+}
+
+#[tokio::test]
+async fn schedule_writes_and_setup_status_receive_caller_proof() {
+    use crate::auth::http::VerifiedDevice;
+    use serde_json::json;
+
+    let (_root, store, app) = app().await;
+    let now = crate::auth::http::now().unwrap();
+    let token = store
+        .identity()
+        .issue_session("owner", now)
+        .await
+        .unwrap()
+        .token;
+    let principal = store
+        .identity()
+        .authenticate(&token, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let resources = RuntimeResources::from_store(store.clone(), &_root).unwrap();
+    let caller = kanto_runtime::identity::caller::AuthenticatedCaller::from_session(
+        resources,
+        token.clone(),
+    )
+    .await
+    .unwrap();
+    let endpoint = "a".repeat(64);
+    let invite = "invite_SCHEDULEAAAAAAAAA";
+    let device = "dev_SCHEDULEAAAAAAAAAAAA";
+    let machines = store.machines();
+    machines
+        .create_pairing_invitation(
+            &caller,
+            invite,
+            &kanto_runtime::machines::secret_hash(&[1; 32]),
+            now + 60,
+            now,
+        )
+        .await
+        .unwrap();
+    machines
+        .pair_device(
+            invite,
+            &[1; 32],
+            &endpoint,
+            device,
+            "Schedule fixture",
+            &[2; 32],
+            now,
+        )
+        .await
+        .unwrap();
+    let authority = machines
+        .authenticate_device_authority(&endpoint, device, &[2; 32], now)
+        .await
+        .unwrap();
+
+    let pool = store.database.sqlite_pool().unwrap();
+    sqlx::raw_sql("update machine_configuration set payload=json_set(payload,'$.agents[0].is_main_agent',json('true')) where id=1;
+        insert into provider_accounts(id,provider_id,label,enabled,created_at,updated_at) values('fixture-account','openai','Fixture',1,0,0);")
+        .execute(pool).await.unwrap();
+    let account = kanto_runtime::storage::db::queries::providers::account_by_id(
+        &store.database,
+        "fixture-account",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    kanto_runtime::storage::db::queries::providers::upsert_account(
+        &store.database,
+        &account,
+        Some("schedule-fixture-token"),
+        0,
+    )
+    .await
+    .unwrap();
+    sqlx::query("insert into provider_account_scopes(account_id,principal_id,valid,observation) values('fixture-account','owner',1,$1)")
+        .bind(json!({"models":[{"id":"fixture","name":"Fixture","endpoint":"https://provider.invalid/v1/responses","protocol":"OpenAiResponses","thinking_variants":[],"supports_forced_tool_choice":false,"operations":["conversation"]}],"usage":{"subscription_quota":{"status":"unavailable"},"payg":{"status":"unavailable"}},"cached_at":0}).to_string())
+        .execute(pool).await.unwrap();
+    for paired in [false, true] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let target = |revision| json!({"id": id, "expected_revision": revision});
+        // The stored route is selectable; no dispatcher or live provider is started.
+        let definition = json!({
+            "name": "Ingress fixture", "prompt": "Check schedule ingress",
+            "selection": {
+                "kind": "direct", "provider_id": "openai",
+                "account_id": "fixture-account", "model_id": "fixture"
+            },
+            "access_scope": "read_only",
+            "timing": {"kind": "once", "at": now + 3600, "timezone": "UTC"},
+            "overlap": "skip_while_active",
+            "missed": {"kind": "skip"},
+            "limits": {"model_attempts": 1, "tool_calls": 0, "parallel_workers": 0, "elapsed_seconds": 60},
+            "paused": true
+        });
+        let mut occurrence = None;
+        for (path, mut body, field, expected) in [
+            (
+                "/api/setup/status",
+                json!({}),
+                "machine_paired",
+                json!(paired),
+            ),
+            (
+                "/api/settings/schedules/save",
+                json!({"request": {"id": id, "expected_revision": 0, "definition": definition}}),
+                "revision",
+                json!(1),
+            ),
+            (
+                "/api/settings/schedules/pause",
+                json!({"request": {"target": target(1), "paused": true}}),
+                "revision",
+                json!(2),
+            ),
+            (
+                "/api/settings/schedules/run-now",
+                json!({"request": {"target": target(2), "operation_id": id}}),
+                "state",
+                json!("pending_confirmation"),
+            ),
+            (
+                "/api/settings/schedules/decide",
+                json!({"request": {"target": target(2), "decision": "skip"}}),
+                "state",
+                json!("skipped"),
+            ),
+            (
+                "/api/settings/schedules/retire",
+                json!({"request": target(2)}),
+                "retired",
+                json!(true),
+            ),
+        ] {
+            if path.ends_with("/decide") {
+                body["request"]["occurrence_id"] = json!(occurrence.as_ref().unwrap());
+            }
+            let mut req = request(
+                path,
+                "POST",
+                (!paired).then_some(token.as_str()),
+                &body.to_string(),
+            );
+            if paired {
+                req.extensions_mut()
+                    .insert(VerifiedDevice::from_device(authority.clone()));
+            }
+            let response = app.clone().oneshot(req).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{path} (paired={paired}): {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if path.ends_with("/run-now") {
+                occurrence = Some(body["id"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(body.get(field), Some(&expected), "{path} (paired={paired})");
+        }
+    }
 }
 
 #[tokio::test]
@@ -127,25 +301,51 @@ async fn password_write_rechecks_the_session_after_reading_a_delayed_body() {
 
 #[tokio::test]
 async fn configured_owner_does_not_authenticate_any_http_route() {
-    let (_root, _, app) = app().await;
-    for path in [
-        "/v1/models",
-        "/v1beta/models",
-        "/api/provider/accounts/list",
-        "/api/conversations/goal",
-        "/api/agent/context/inspect",
-        "/api/memory/settings",
-        "/api/setup/complete",
-        "/api/provider/oauth/status",
-        "/api/test/principal",
+    let (_root, store, app) = app().await;
+    let token = store
+        .identity()
+        .issue_session("owner", crate::auth::http::now().unwrap())
+        .await
+        .unwrap()
+        .token;
+    let chat = store.create_chat("Authentication fixture").await.unwrap();
+    let goal = format!(r#"{{"chat_id":{chat}}}"#);
+    let context = format!(r#"{{"request":{{"chat_id":{chat},"offset":0}}}}"#);
+    for (path, method, body) in [
+        ("/v1/models", "GET", ""),
+        ("/v1beta/models", "GET", ""),
+        (
+            "/api/provider/accounts/list",
+            "POST",
+            r#"{"provider_id":"custom"}"#,
+        ),
+        ("/api/conversations/goal", "POST", &goal),
+        ("/api/agent/context/inspect", "POST", &context),
+        ("/api/settings/context/memory/load", "POST", "{}"),
+        ("/api/settings/context/memory/knowledge-count", "POST", "{}"),
+        ("/api/setup/complete", "POST", r#"{"outcome":"skipped"}"#),
+        ("/api/test/principal", "GET", ""),
     ] {
         let response = app
             .clone()
-            .oneshot(request(path, "POST", None, "{}"))
+            .oneshot(request(path, method, None, body))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let live = app
+            .clone()
+            .oneshot(request(path, method, Some(&token), body))
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK, "{path}");
     }
+    // An obsolete route must stay absent even with a valid session.
+    let removed = app
+        .clone()
+        .oneshot(request("/api/memory/settings", "POST", Some(&token), "{}"))
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::NOT_FOUND);
     for path in ["/", "/anything"] {
         let response = app
             .clone()
@@ -178,8 +378,10 @@ async fn configured_owner_does_not_authenticate_any_http_route() {
 #[tokio::test]
 async fn provider_accounts_oauth_start_round_trips_a_bound_attempt() {
     use kanto_client::{
+        connection::ClientError,
         in_process::{InProcessBody, InProcessConnection},
         providers::ProviderAccountsConnection,
+        service::check_response_body,
     };
     use kanto_contracts::{
         events::{AppEvent, ChangeDomain},
@@ -212,42 +414,67 @@ async fn provider_accounts_oauth_start_round_trips_a_bound_attempt() {
     .await
     .unwrap();
 
+    let oauth_status = request(
+        "/api/provider/oauth/status",
+        "POST",
+        None,
+        r#"{"attempt_id":"retained"}"#,
+    );
+    assert_eq!(
+        app.clone().oneshot(oauth_status).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
     let client = InProcessConnection::from_dispatch(move |path, body, _| {
         let router = app.clone();
         let req = request(path, "POST", Some(&token), &body.to_string());
         Box::pin(async move {
             let res = router.oneshot(req).await.unwrap();
-            let status = res.status();
+            let status = res.status().as_u16();
+            let content_type = res
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let bytes = to_bytes(res.into_body(), 256 * 1024).await.unwrap();
-            if status.is_success() {
-                Ok(InProcessBody::from_bytes(bytes.to_vec()))
-            } else {
-                Err(kanto_client::service::refusal_from_bytes(
-                    status.as_u16(),
-                    &bytes,
-                ))
-            }
+            let mut body = InProcessBody::from_bytes(bytes.to_vec());
+            check_response_body(status, content_type.as_deref(), false, &mut body).await?;
+            Ok(body)
         })
     });
     let mut events = store.database.signals().subscribe();
-    // Gemini's browser start only opens an ephemeral loopback listener; no
-    // request goes to the provider without an approved callback.
-    let ack = client
-        .start_provider_oauth(OAuthStartIntent {
-            provider_id: "google".into(),
-            method: "gemini_signin".into(),
-            attempt_id: "retained".into(),
-            flow: OAuthFlow::Browser,
-            target: Some(OAuthTarget {
-                account_id: "original".into(),
-                expected_revision: 0,
-            }),
-        })
-        .await
-        .unwrap();
+    let mut intent = OAuthStartIntent {
+        provider_id: "google".into(),
+        method: "gemini_signin".into(),
+        attempt_id: "retained".into(),
+        flow: OAuthFlow::Browser,
+        target: Some(OAuthTarget {
+            account_id: "original".into(),
+            expected_revision: 1,
+        }),
+    };
+    let rejected = client.start_provider_oauth(intent.clone()).await;
+    assert!(matches!(
+        rejected,
+        Err(ClientError::Refused { status: 422, .. })
+    ));
+    assert!(events.try_recv().is_err());
+
+    // The refusal didn't reserve the ID. Gemini's browser start opens only an
+    // ephemeral loopback listener; it doesn't call the provider before approval.
+    intent.target.as_mut().unwrap().expected_revision = 0;
+    let ack = client.start_provider_oauth(intent).await.unwrap();
     assert_eq!(ack.id, "retained");
     assert_eq!(ack.account_id.as_deref(), Some("original"));
     assert_eq!(ack.status, "browser_authorization_required");
+    assert_eq!(
+        client
+            .provider_oauth_status(ack.id.clone())
+            .await
+            .unwrap()
+            .id,
+        ack.id
+    );
     let committed = events.try_recv().unwrap();
     assert_eq!(committed.principal, "owner");
     assert_eq!(
@@ -319,6 +546,7 @@ async fn revoked_cookie_expectations_report_public_status_and_reject_private_cal
         .clone()
         .oneshot(stale_cookie_request(
             "/api/auth/status",
+            "POST",
             &session.token,
             &binding,
         ))
@@ -332,6 +560,7 @@ async fn revoked_cookie_expectations_report_public_status_and_reject_private_cal
     let private = app
         .oneshot(stale_cookie_request(
             "/api/test/principal",
+            "GET",
             &session.token,
             &binding,
         ))
@@ -342,10 +571,11 @@ async fn revoked_cookie_expectations_report_public_status_and_reject_private_cal
 
 fn stale_cookie_request(
     path: &str,
+    method: &str,
     token: &str,
     binding: &kanto_contracts::identity::SessionBinding,
 ) -> Request<Body> {
-    let mut request = request(path, "POST", None, "{}");
+    let mut request = request(path, method, None, "{}");
     request
         .headers_mut()
         .insert("origin", "https://kanto.test".parse().unwrap());
@@ -527,7 +757,12 @@ async fn login_is_bounded_and_obsolete_setup_no_longer_exists() {
         .token;
     assert_eq!(
         app.clone()
-            .oneshot(request("/api/setup/complete", "POST", Some(&token), "{}"))
+            .oneshot(request(
+                "/api/provider/setup/status",
+                "POST",
+                Some(&token),
+                "{}"
+            ))
             .await
             .unwrap()
             .status(),
@@ -565,9 +800,9 @@ fn public_deployment_requires_explicit_secure_origin() {
 }
 
 #[tokio::test]
-async fn chat_seen_mark_advances_and_exposes_the_next_answer() {
+async fn chat_read_mark_advances_and_counts_only_new_answers() {
     use kanto_contracts::{
-        conversations::{browse::ChatPage, sessions::StoredChatSummary},
+        conversations::browse::ChatPage,
         events::{AppEvent, ChangeDomain},
     };
     let (_root, store, app) = app().await;
@@ -596,7 +831,7 @@ async fn chat_seen_mark_advances_and_exposes_the_next_answer() {
         let res = app
             .clone()
             .oneshot(request(
-                &format!("/api/chats/{chat}/seen"),
+                &format!("/api/chats/{chat}/read"),
                 "PUT",
                 Some(&token),
                 &format!(r#"{{"through":{through}}}"#),
@@ -615,6 +850,8 @@ async fn chat_seen_mark_advances_and_exposes_the_next_answer() {
     );
     assert!(changes.try_recv().is_err());
 
+    append("tool").await;
+    append("user").await;
     let answer = append("assistant").await;
     let res = app
         .clone()
@@ -629,21 +866,14 @@ async fn chat_seen_mark_advances_and_exposes_the_next_answer() {
     assert_eq!(res.status(), StatusCode::OK);
     let page: ChatPage =
         serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
-    let res = app
-        .oneshot(request("/api/app/chats", "POST", Some(&token), "{}"))
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let legacy: Vec<StoredChatSummary> =
-        serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
-    for summary in [&page.chats[0], &legacy[0]] {
-        assert_eq!(summary.seen_through, Some(seen));
-        assert_eq!(summary.last_message_id, Some(answer));
-    }
+    let summary = &page.chats[0];
+    assert_eq!(summary.unread, 1);
+    assert_eq!(summary.seen_through, Some(seen));
+    assert_eq!(summary.last_message_id, Some(answer));
 }
 
 #[tokio::test]
-async fn chat_steering_without_an_active_run_returns_typed_conflict() {
+async fn chat_steering_to_a_closed_run_returns_a_run_changed_conflict() {
     use kanto_contracts::conversations::steering::ChatSteerConflict;
     let (_root, store, app) = app().await;
     let chat = store.create_chat("Chat").await.unwrap();
@@ -658,7 +888,7 @@ async fn chat_steering_without_an_active_run_returns_typed_conflict() {
             &format!("/api/chats/{chat}/steer"),
             "POST",
             Some(&token),
-            r#"{"text":"Use the notes","attachments":[],"client_id":"send-now"}"#,
+            r#"{"run_id":"displayed-run","text":"Use the notes","attachments":[],"client_id":"send-now"}"#,
         ))
         .await
         .unwrap();
@@ -666,6 +896,6 @@ async fn chat_steering_without_an_active_run_returns_typed_conflict() {
     let body = to_bytes(res.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<ChatSteerConflict>(&body).unwrap(),
-        ChatSteerConflict::NoActiveRun
+        ChatSteerConflict::RunChanged
     );
 }

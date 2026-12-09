@@ -1,33 +1,52 @@
 //! Installed extensions and MCP servers, with installation, grants and discovery in dialogs.
 
 use super::layout::{
-    card, change_failure, compact_row, compact_section, empty, input_box, labelled, note, on_off,
-    outline_button, run, switch, tall_box,
+    add_row, card, change_failure, compact_row, compact_section, input_box, labelled, link_row,
+    note, on_off, outline_button, primary_button_off, row_icon, run, switch, tall_box,
 };
 use super::modal::render as modal;
 use crate::composer::input::TextInput;
-use crate::icons::{icon, CHEVRON_RIGHT, SET_CONNECTORS, SET_EXTENSIONS};
+use crate::icons::{SET_CONNECTORS, SET_EXTENSIONS};
 use crate::session::Session;
 use crate::theme::{px, Theme};
-use gpui::{div, prelude::*, ClickEvent, Context, Div, Entity, Render, Window};
+use gpui::{div, prelude::*, ClickEvent, Context, Div, Entity, Render, SharedString, Task, Window};
 use kanto_client::connection::ClientError;
 use kanto_client::extension_settings::ExtensionSettingsConnection;
 use kanto_client::mcp_settings::McpSettingsConnection;
 use kanto_contracts::extension_settings::{
-    ConfigureExtension, ExtensionBundle, ExtensionView, InstallExtension, RollbackExtension,
+    ConfigureExtension, ExtensionBundle, ExtensionRef, ExtensionVersionPage, ExtensionView,
+    InstallExtension, RollbackExtension,
 };
 use kanto_contracts::mcp_settings::{
-    ConfigureMcpServer, DiscoverMcpTools, McpDefinition, McpServerView, McpTransport, SaveMcpServer,
+    ConfigureMcpServer, DiscoverMcpTools, DiscoveryState, McpDefinition, McpRef, McpServerView,
+    McpTransport, SaveMcpServer,
 };
 use kanto_frontend_shared::presentation::extensions::extension_kind_label;
 use kanto_frontend_shared::presentation::mcp::discovery_label;
-use std::future::Future;
+use std::{collections::HashMap, future::Future};
 
-/// Which kind of item a removal names.
+const EMBEDDED_EXTENSION_VERSIONS: usize = 32;
+
+/// Which list owns the selected ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Extension,
     Server,
+}
+
+#[derive(PartialEq, Eq)]
+enum Confirmation {
+    Uninstall(ExtensionRef),
+    Restore(ExtensionRef, i64),
+    Remove(McpRef),
+    Discover(McpRef),
+}
+
+#[derive(Clone, Copy)]
+enum LoadState {
+    Loading,
+    Ready,
+    Failed,
 }
 
 #[derive(Clone, Copy)]
@@ -52,19 +71,22 @@ pub struct ExtensionsMcpPage {
     session: Session,
     extensions: Vec<ExtensionView>,
     servers: Vec<McpServerView>,
-    /// A removal waits for a second click on the same item.
-    confirming: Option<(Kind, String)>,
-    selected: Option<(Kind, usize)>,
+    confirming: Option<Confirmation>,
+    selected: Option<(Kind, String)>,
+    older_versions: Option<ExtensionVersionPage>,
+    discoveries: HashMap<String, DiscoverMcpTools>,
     adding: Option<AddDialog>,
     inputs: InstallInputs,
     local: bool,
     busy: bool,
-    edit_id: Option<(String, i64)>,
+    original_server: Option<McpServerView>,
     new_id: u64,
     focus: gpui::FocusHandle,
     focus_pending: bool,
-    loaded: bool,
-    failed: bool,
+    extensions_state: LoadState,
+    servers_state: LoadState,
+    _extensions_read: Option<Task<()>>,
+    _servers_read: Option<Task<()>>,
     message: Option<String>,
 }
 
@@ -81,74 +103,179 @@ impl ExtensionsMcpPage {
             servers: Vec::new(),
             confirming: None,
             selected: None,
+            older_versions: None,
+            discoveries: HashMap::new(),
             adding: None,
             inputs: InstallInputs {
-                name: cx.new(|cx| TextInput::new(cx, "Name", false, false)),
-                version: cx.new(|cx| TextInput::new(cx, "1", false, false)),
-                text: cx.new(|cx| TextInput::new(cx, "", true, false)),
-                address: cx.new(|cx| TextInput::new(cx, "https://example.com/mcp", false, false)),
-                arguments: cx.new(|cx| TextInput::new(cx, "One argument per line", true, false)),
-                project: cx.new(|cx| TextInput::new(cx, "Project directory ID", false, false)),
+                name: cx.new(|cx| TextInput::new(cx, "Name", false, false).faint_placeholder()),
+                version: cx.new(|cx| TextInput::new(cx, "1", false, false).faint_placeholder()),
+                text: cx.new(|cx| TextInput::new(cx, "", true, false).faint_placeholder()),
+                address: cx.new(|cx| {
+                    TextInput::new(cx, "https://example.com/mcp", false, false).faint_placeholder()
+                }),
+                arguments: cx.new(|cx| {
+                    TextInput::new(cx, r#"["--flag", "value"]"#, true, false).faint_placeholder()
+                }),
+                project: cx.new(|cx| {
+                    TextInput::new(cx, "Project directory ID", false, false).faint_placeholder()
+                }),
             },
             local: false,
             busy: false,
-            edit_id: None,
+            original_server: None,
             new_id: 0,
             focus: cx.focus_handle(),
             focus_pending: false,
-            loaded: false,
-            failed: false,
+            extensions_state: LoadState::Loading,
+            servers_state: LoadState::Loading,
+            _extensions_read: None,
+            _servers_read: None,
             message: None,
         }
     }
 
-    /// Reads every extension and every MCP server, page by page.
     fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_extensions(cx);
+        self.load_servers(cx);
+    }
+
+    fn load_extensions(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.extensions_state, LoadState::Ready) {
+            self.extensions_state = LoadState::Loading;
+        }
         let connection = self.session.connection.clone();
-        run(
-            cx,
-            async move {
-                let mut extensions = Vec::new();
-                let mut after = None;
-                loop {
-                    let page = connection
-                        .list_extensions(after.clone())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    extensions.extend(page.items);
-                    match page.next_after {
-                        Some(next) if after.as_ref() != Some(&next) => after = Some(next),
-                        _ => break,
-                    }
+        let pending = crate::net::spawn(cx, async move {
+            let mut extensions = Vec::new();
+            let mut after = None;
+            loop {
+                let page = connection.list_extensions(after).await?;
+                extensions.extend(page.items);
+                after = page.next_after;
+                if after.is_none() {
+                    return Ok::<_, ClientError>(extensions);
                 }
-                let mut servers = Vec::new();
-                let mut after = None;
-                loop {
-                    let page = connection
-                        .list_mcp_settings(after.clone())
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    servers.extend(page.items);
-                    match page.next_after {
-                        Some(next) if after.as_ref() != Some(&next) => after = Some(next),
-                        _ => break,
-                    }
-                }
-                Ok::<(Vec<ExtensionView>, Vec<McpServerView>), String>((extensions, servers))
-            },
-            |page, result, cx| {
+            }
+        });
+        self._extensions_read = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            this.update(cx, |page, cx| {
                 match result {
-                    Ok((extensions, servers)) => {
+                    Ok(extensions) => {
                         page.extensions = extensions;
-                        page.servers = servers;
-                        page.loaded = true;
-                        page.failed = false;
+                        page.extensions_state = LoadState::Ready;
+                        page.close_missing_detail(Kind::Extension, cx);
                     }
-                    Err(_) => page.failed = true,
+                    Err(_) => page.extensions_state = LoadState::Failed,
                 }
                 cx.notify();
-            },
-        );
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn load_servers(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.servers_state, LoadState::Ready) {
+            self.servers_state = LoadState::Loading;
+        }
+        let connection = self.session.connection.clone();
+        let pending = crate::net::spawn(cx, async move {
+            let mut servers = Vec::new();
+            let mut after = None;
+            loop {
+                let page = connection.list_mcp_settings(after).await?;
+                servers.extend(page.items);
+                after = page.next_after;
+                if after.is_none() {
+                    return Ok::<_, ClientError>(servers);
+                }
+            }
+        });
+        self._servers_read = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            this.update(cx, |page, cx| {
+                match result {
+                    Ok(servers) => {
+                        page.servers = servers;
+                        page.servers_state = LoadState::Ready;
+                        page.close_missing_detail(Kind::Server, cx);
+                    }
+                    Err(_) => page.servers_state = LoadState::Failed,
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn close_missing_detail(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        let Some((selected_kind, id)) = &self.selected else {
+            return;
+        };
+        if *selected_kind == kind && !self.has_detail(kind, id) {
+            self.clear_detail();
+            self.message = None;
+            cx.notify();
+        }
+    }
+
+    fn has_detail(&self, kind: Kind, id: &str) -> bool {
+        match kind {
+            Kind::Extension => extension_by_id(&self.extensions, id).is_some(),
+            Kind::Server => self.server(id).is_some(),
+        }
+    }
+
+    fn select_detail(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) {
+        if self.busy || !self.has_detail(kind, id) {
+            return;
+        }
+        self.clear_detail();
+        self.message = None;
+        self.selected = Some((kind, id.to_owned()));
+        self.focus_pending = true;
+        cx.notify();
+    }
+
+    fn clear_detail(&mut self) {
+        self.selected = None;
+        self.older_versions = None;
+        self.confirming = None;
+    }
+
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.clear_detail();
+            self.adding = None;
+            self.original_server = None;
+            self.message = None;
+            cx.notify();
+        }
+    }
+
+    fn server(&self, id: &str) -> Option<&McpServerView> {
+        self.servers.iter().find(|server| server.reference.id == id)
+    }
+
+    fn current_extension(&self, reference: &ExtensionRef) -> Option<&ExtensionView> {
+        extension_by_id(&self.extensions, &reference.id).filter(|v| &v.reference == reference)
+    }
+
+    fn current_server(&self, reference: &McpRef) -> Option<&McpServerView> {
+        self.server(&reference.id)
+            .filter(|v| &v.reference == reference)
+    }
+
+    fn begin_change(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.message = None;
+        self.confirming = None;
+        cx.notify();
+        true
     }
 
     /// Runs one change, then reloads both lists. A failure keeps the lists and says what failed.
@@ -156,13 +283,10 @@ impl ExtensionsMcpPage {
     where
         F: Future<Output = Result<(), ClientError>> + Send + 'static,
     {
-        if self.busy {
+        if !self.begin_change(cx) {
             return;
         }
-        self.busy = true;
         let submitted = (self.input_texts(cx), self.local);
-        self.message = None;
-        self.confirming = None;
         run(
             cx,
             async move { work.await.map_err(change_failure) },
@@ -170,29 +294,30 @@ impl ExtensionsMcpPage {
                 page.busy = false;
                 match result {
                     Ok(()) => {
-                        if (page.input_texts(cx), page.local) == submitted {
-                            page.adding = None;
+                        if page.adding.is_some() && (page.input_texts(cx), page.local) == submitted
+                        {
+                            page.close_dialog(cx);
                         }
                         page.reload(cx);
                     }
-                    Err(error) => page.message = Some(format!("Couldn't {action}: {error}")),
+                    Err(error) => crate::toast::show(format!("Couldn't {action}: {error}"), cx),
                 }
                 cx.notify();
             },
         );
     }
 
-    /// The first click asks for confirmation; the second confirms the removal.
-    fn confirmed(&mut self, kind: Kind, id: &str, cx: &mut Context<Self>) -> bool {
+    /// The second click must confirm the same action on the same revision.
+    fn confirmed(&mut self, action: Confirmation, cx: &mut Context<Self>) -> bool {
         if self.busy {
             return false;
         }
-        let key = (kind, id.to_owned());
-        if self.confirming.as_ref() == Some(&key) {
+        if self.confirming.as_ref() == Some(&action) {
             self.confirming = None;
             return true;
         }
-        self.confirming = Some(key);
+        self.confirming = Some(action);
+        self.message = None;
         cx.notify();
         false
     }
@@ -216,8 +341,8 @@ impl ExtensionsMcpPage {
             return;
         }
         self.adding = Some(kind);
-        self.selected = None;
-        self.edit_id = None;
+        self.clear_detail();
+        self.original_server = None;
         self.message = None;
         self.local = false;
         for input in [
@@ -236,23 +361,22 @@ impl ExtensionsMcpPage {
         cx.notify();
     }
 
-    fn edit_server(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn edit_server(&mut self, reference: &McpRef, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let Some(server) = self.servers.get(index).cloned() else {
+        let Some(server) = self.current_server(reference).cloned() else {
             return;
         };
         self.begin_add(AddDialog::Server, cx);
-        self.edit_id = Some((server.reference.id.clone(), server.reference.revision));
         self.inputs
             .name
             .update(cx, |input, cx| input.set_text(&server.definition.label, cx));
-        match server.definition.transport {
+        match &server.definition.transport {
             McpTransport::StreamableHttp { endpoint, .. } => {
                 self.inputs
                     .address
-                    .update(cx, |input, cx| input.set_text(&endpoint, cx));
+                    .update(cx, |input, cx| input.set_text(endpoint, cx));
             }
             McpTransport::Stdio {
                 executable,
@@ -263,16 +387,31 @@ impl ExtensionsMcpPage {
                 self.local = true;
                 self.inputs
                     .address
-                    .update(cx, |input, cx| input.set_text(&executable, cx));
+                    .update(cx, |input, cx| input.set_text(executable, cx));
+                let arguments = serde_json::to_string(arguments)
+                    .expect("serializing a list of argument strings cannot fail");
                 self.inputs
                     .arguments
-                    .update(cx, |input, cx| input.set_text(&arguments.join("\n"), cx));
+                    .update(cx, |input, cx| input.set_text(&arguments, cx));
                 self.inputs
                     .project
-                    .update(cx, |input, cx| input.set_text(&project_id, cx));
+                    .update(cx, |input, cx| input.set_text(project_id, cx));
             }
         }
+        self.original_server = Some(server);
         cx.notify();
+    }
+
+    fn next_id(&mut self) -> String {
+        self.new_id += 1;
+        format!(
+            "desktop-{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros(),
+            self.new_id
+        )
     }
 
     fn install(&mut self, cx: &mut Context<Self>) {
@@ -282,22 +421,6 @@ impl ExtensionsMcpPage {
         let Some(kind) = self.adding else {
             return;
         };
-        self.new_id += 1;
-        let id = self
-            .edit_id
-            .as_ref()
-            .map(|(id, _)| id.clone())
-            .unwrap_or_else(|| {
-                format!(
-                    "desktop-{}-{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros(),
-                    self.new_id
-                )
-            });
-        let expected_revision = self.edit_id.as_ref().map(|(_, revision)| *revision);
         let connection = self.session.connection.clone();
         match kind {
             AddDialog::Choose => {}
@@ -315,111 +438,231 @@ impl ExtensionsMcpPage {
                     }
                 } else {
                     ExtensionBundle::Instructions {
-                        id: id.clone(),
+                        id: self.next_id(),
                         name: self.inputs.name.read(cx).text().trim().to_owned(),
                         version: self.inputs.version.read(cx).text().trim().to_owned(),
                         text: self.inputs.text.read(cx).text().to_owned(),
                     }
                 };
-                if expected_revision.is_some() && bundle.id() != id {
-                    self.message = Some("An update must keep the installed ID.".into());
-                    cx.notify();
-                    return;
-                }
                 self.perform(cx, "install the extension", async move {
                     connection
                         .install_extension(InstallExtension {
-                            expected_revision,
+                            expected_revision: None,
                             bundle,
                         })
                         .await
                         .map(|_| ())
                 });
             }
-            AddDialog::Server => {
-                let transport = if self.local {
-                    McpTransport::Stdio {
-                        executable: self.inputs.address.read(cx).text().trim().to_owned(),
-                        arguments: self
-                            .inputs
-                            .arguments
-                            .read(cx)
-                            .text()
-                            .lines()
-                            .map(str::to_owned)
-                            .collect(),
-                        project_id: self.inputs.project.read(cx).text().trim().to_owned(),
-                        environment: self
-                            .servers
-                            .iter()
-                            .find(|server| server.definition.id == id)
-                            .and_then(|server| match &server.definition.transport {
-                                McpTransport::Stdio { environment, .. } => {
-                                    Some(environment.clone())
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                    }
+            AddDialog::Server => self.save_server(cx),
+        }
+    }
+
+    fn read_server_definition(&self, id: String, cx: &gpui::App) -> Result<McpDefinition, String> {
+        let original = self.original_server.as_ref().map(|v| &v.definition);
+        let label = form_value(
+            self.inputs.name.read(cx).text(),
+            original.map(|d| d.label.as_str()),
+        );
+        let mut transport = match (self.local, original.map(|d| &d.transport)) {
+            (true, Some(transport @ McpTransport::Stdio { .. }))
+            | (false, Some(transport @ McpTransport::StreamableHttp { .. })) => transport.clone(),
+            (true, _) => McpTransport::Stdio {
+                executable: String::new(),
+                arguments: Vec::new(),
+                project_id: String::new(),
+                environment: Vec::new(),
+            },
+            (false, _) => McpTransport::StreamableHttp {
+                endpoint: String::new(),
+                bearer: None,
+            },
+        };
+        let address = self.inputs.address.read(cx).text();
+        match &mut transport {
+            McpTransport::Stdio {
+                executable,
+                arguments,
+                project_id,
+                ..
+            } => {
+                let input = self.inputs.arguments.read(cx).text().trim();
+                *arguments = if input.is_empty() {
+                    Vec::new()
                 } else {
-                    McpTransport::StreamableHttp {
-                        endpoint: self.inputs.address.read(cx).text().trim().to_owned(),
-                        bearer: self
-                            .servers
-                            .iter()
-                            .find(|server| server.definition.id == id)
-                            .and_then(|server| match &server.definition.transport {
-                                McpTransport::StreamableHttp { bearer, .. } => bearer.clone(),
-                                _ => None,
-                            }),
-                    }
+                    serde_json::from_str(input)
+                        .map_err(|_| "Enter arguments as a JSON list of strings.".to_owned())?
                 };
-                let definition = McpDefinition {
-                    id,
-                    label: self.inputs.name.read(cx).text().trim().to_owned(),
-                    transport,
-                };
-                self.perform(cx, "save the server", async move {
-                    connection
-                        .save_mcp_settings(SaveMcpServer {
-                            expected_revision,
-                            definition,
-                        })
-                        .await
-                        .map(|_| ())
-                });
+                *executable = form_value(address, Some(executable.as_str()));
+                *project_id = form_value(
+                    self.inputs.project.read(cx).text(),
+                    Some(project_id.as_str()),
+                );
+            }
+            McpTransport::StreamableHttp { endpoint, .. } => {
+                *endpoint = form_value(address, Some(endpoint.as_str()));
             }
         }
+        Ok(McpDefinition {
+            id,
+            label,
+            transport,
+        })
     }
 
-    fn discover(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(reference) = self.servers.get(index).map(|s| s.reference.clone()) else {
-            return;
+    fn save_server(&mut self, cx: &mut Context<Self>) {
+        let (id, expected_revision) = match &self.original_server {
+            Some(server) => (server.reference.id.clone(), Some(server.reference.revision)),
+            None => (self.next_id(), None),
         };
-        if !self.confirmed(Kind::Server, &format!("discover-{}", reference.id), cx) {
+        let definition = match self.read_server_definition(id, cx) {
+            Ok(definition) => definition,
+            Err(error) => {
+                self.message = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        if self
+            .original_server
+            .as_ref()
+            .is_some_and(|original| original.definition == definition)
+        {
+            self.close_dialog(cx);
             return;
         }
-        let operation_id = format!(
-            "discover-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros()
-        );
+        if !self.begin_change(cx) {
+            return;
+        }
+        let submitted = (self.input_texts(cx), self.local);
         let connection = self.session.connection.clone();
-        self.perform(cx, "find the server's tools", async move {
-            connection
-                .discover_mcp_settings(DiscoverMcpTools {
-                    reference,
-                    operation_id,
-                })
-                .await
-                .map(|_| ())
-        });
+        run(
+            cx,
+            async move {
+                connection
+                    .save_mcp_settings(SaveMcpServer {
+                        expected_revision,
+                        definition,
+                    })
+                    .await
+                    .map_err(change_failure)
+            },
+            move |page, result, cx| {
+                page.busy = false;
+                match result {
+                    Ok(server) => {
+                        if (page.input_texts(cx), page.local) == submitted {
+                            page.close_dialog(cx);
+                        } else {
+                            page.original_server = Some(server);
+                        }
+                        page.load_servers(cx);
+                    }
+                    Err(error) => {
+                        crate::toast::show(format!("Couldn't save the server: {error}"), cx);
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
-    fn set_extension_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
-        let Some(extension) = self.extensions.get(index).cloned() else {
+    fn discover(&mut self, reference: &McpRef, cx: &mut Context<Self>) {
+        if self.discoveries.contains_key(&reference.id)
+            || !self
+                .current_server(reference)
+                .is_some_and(|server| server.enabled)
+            || !self.confirmed(Confirmation::Discover(reference.clone()), cx)
+            || !self.begin_change(cx)
+        {
+            return;
+        }
+        let request = DiscoverMcpTools {
+            reference: reference.clone(),
+            operation_id: self.next_id(),
+        };
+        self.discoveries
+            .insert(reference.id.clone(), request.clone());
+        let id = reference.id.clone();
+        let connection = self.session.connection.clone();
+        run(
+            cx,
+            async move {
+                connection
+                    .discover_mcp_settings(request)
+                    .await
+                    .map_err(change_failure)
+            },
+            move |page, result, cx| {
+                page.busy = false;
+                match result {
+                    Ok(_) => {
+                        page.discoveries.remove(&id);
+                    }
+                    Err(error) => {
+                        crate::toast::show(
+                            format!("Couldn't find the server's tools: {error}"),
+                            cx,
+                        );
+                    }
+                }
+                page.load_servers(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn check_discovery(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(request) = self.discoveries.get(id).cloned() else {
+            return;
+        };
+        if !self.begin_change(cx) {
+            return;
+        }
+        let connection = self.session.connection.clone();
+        let reference = request.reference;
+        let expected = reference.clone();
+        run(
+            cx,
+            async move {
+                let view = connection
+                    .inspect_mcp_discovery(request.operation_id)
+                    .await
+                    .map_err(change_failure)?;
+                if view.as_ref().is_some_and(|view| view.reference != expected) {
+                    return Err(change_failure(ClientError::InvalidResponse));
+                }
+                Ok(view.map(|view| view.state))
+            },
+            move |page, result, cx| {
+                page.busy = false;
+                match result {
+                    Ok(state) => {
+                        if state != Some(DiscoveryState::Pending) {
+                            page.discoveries.remove(&reference.id);
+                        }
+                        page.message = Some(match state {
+                            Some(state) => format!("Finding tools: {}.", discovery_label(state)),
+                            None => "No discovery found.".into(),
+                        });
+                    }
+                    Err(_) => {
+                        crate::toast::show("Couldn't check status.", cx);
+                    }
+                }
+                page.load_servers(cx);
+                cx.notify();
+            },
+        );
+    }
+
+    fn set_extension_enabled(
+        &mut self,
+        reference: &ExtensionRef,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extension) = self.current_extension(reference).cloned() else {
             return;
         };
         let connection = self.session.connection.clone();
@@ -427,8 +670,9 @@ impl ExtensionsMcpPage {
             connection
                 .configure_extension(ConfigureExtension {
                     reference: extension.reference,
+                    policy_revision: extension.policy_revision,
                     enabled,
-                    granted_tools: extension.granted_tools,
+                    allowed_tools: extension.allowed_tools,
                     instructions_granted: extension.instructions_granted,
                 })
                 .await
@@ -438,22 +682,23 @@ impl ExtensionsMcpPage {
 
     fn set_extension_tool(
         &mut self,
-        index: usize,
+        reference: &ExtensionRef,
         tool: String,
         granted: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(extension) = self.extensions.get(index).cloned() else {
+        let Some(extension) = self.current_extension(reference).cloned() else {
             return;
         };
-        let granted_tools = with_grant(&extension.granted_tools, &tool, granted);
+        let allowed_tools = with_grant(&extension.allowed_tools, &tool, granted);
         let connection = self.session.connection.clone();
         self.perform(cx, "change the tool grants", async move {
             connection
                 .configure_extension(ConfigureExtension {
                     reference: extension.reference,
+                    policy_revision: extension.policy_revision,
                     enabled: extension.enabled,
-                    granted_tools,
+                    allowed_tools,
                     instructions_granted: extension.instructions_granted,
                 })
                 .await
@@ -461,8 +706,13 @@ impl ExtensionsMcpPage {
         });
     }
 
-    fn set_extension_instructions(&mut self, index: usize, granted: bool, cx: &mut Context<Self>) {
-        let Some(extension) = self.extensions.get(index).cloned() else {
+    fn set_extension_instructions(
+        &mut self,
+        reference: &ExtensionRef,
+        granted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extension) = self.current_extension(reference).cloned() else {
             return;
         };
         let connection = self.session.connection.clone();
@@ -470,8 +720,9 @@ impl ExtensionsMcpPage {
             connection
                 .configure_extension(ConfigureExtension {
                     reference: extension.reference,
+                    policy_revision: extension.policy_revision,
                     enabled: extension.enabled,
-                    granted_tools: extension.granted_tools,
+                    allowed_tools: extension.allowed_tools,
                     instructions_granted: granted,
                 })
                 .await
@@ -479,22 +730,105 @@ impl ExtensionsMcpPage {
         });
     }
 
-    fn uninstall_extension(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(reference) = self.extensions.get(index).map(|e| e.reference.clone()) else {
-            return;
-        };
-        if !self.confirmed(Kind::Extension, &reference.id.clone(), cx) {
+    fn uninstall_extension(&mut self, reference: &ExtensionRef, cx: &mut Context<Self>) {
+        if self.current_extension(reference).is_none()
+            || !self.confirmed(Confirmation::Uninstall(reference.clone()), cx)
+        {
             return;
         }
+        let reference = reference.clone();
         let connection = self.session.connection.clone();
-        self.selected = None;
         self.perform(cx, "uninstall the extension", async move {
             connection.uninstall_extension(reference).await
         });
     }
 
-    fn set_server_enabled(&mut self, index: usize, enabled: bool, cx: &mut Context<Self>) {
-        let Some(server) = self.servers.get(index).cloned() else {
+    fn restore_extension(
+        &mut self,
+        reference: &ExtensionRef,
+        revision: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.current_extension(reference).is_none() {
+            return;
+        }
+        if !self.confirmed(Confirmation::Restore(reference.clone(), revision), cx) {
+            self.message = Some(
+                "Restore this install? It turns off and its tools need allowing again. Click Restore again to confirm."
+                    .into(),
+            );
+            return;
+        }
+        let reference = reference.clone();
+        let connection = self.session.connection.clone();
+        self.perform(cx, "restore the extension", async move {
+            connection
+                .rollback_extension(RollbackExtension {
+                    reference,
+                    version_revision: revision,
+                })
+                .await
+                .map(|_| ())
+        });
+    }
+
+    fn load_older_versions(&mut self, reference: &ExtensionRef, cx: &mut Context<Self>) {
+        let Some(extension) = self.current_extension(reference) else {
+            return;
+        };
+        let history = self
+            .older_versions
+            .as_ref()
+            .filter(|page| &page.reference == reference);
+        let before = match history {
+            Some(page) => page.next_before,
+            None => extension.versions.last().copied(),
+        };
+        let Some(before) = before else {
+            return;
+        };
+        if !self.begin_change(cx) {
+            return;
+        }
+        let connection = self.session.connection.clone();
+        let reference = reference.clone();
+        let requested = reference.clone();
+        run(
+            cx,
+            async move {
+                connection
+                    .extension_versions(requested, Some(before))
+                    .await
+                    .map_err(change_failure)
+            },
+            move |page, result, cx| {
+                page.busy = false;
+                let selected =
+                    matches!(&page.selected, Some((Kind::Extension, id)) if id == &reference.id);
+                if selected && page.current_extension(&reference).is_some() {
+                    match result {
+                        Ok(older) => match &mut page.older_versions {
+                            Some(history) if history.reference == older.reference => {
+                                history.revisions.extend(older.revisions);
+                                history.next_before = older.next_before;
+                            }
+                            _ => page.older_versions = Some(older),
+                        },
+                        Err(error) => {
+                            crate::toast::show(
+                                format!("Couldn't load older versions: {error}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn set_server_enabled(&mut self, reference: &McpRef, enabled: bool, cx: &mut Context<Self>) {
+        let Some(server) = self.current_server(reference).cloned() else {
             return;
         };
         let connection = self.session.connection.clone();
@@ -502,8 +836,10 @@ impl ExtensionsMcpPage {
             connection
                 .configure_mcp_settings(ConfigureMcpServer {
                     reference: server.reference,
+                    policy_revision: server.policy_revision,
+                    expected_discovery: None,
                     enabled,
-                    granted_tools: server.granted_tools,
+                    allowed_tools: server.allowed_tools,
                 })
                 .await
                 .map(|_| ())
@@ -512,37 +848,38 @@ impl ExtensionsMcpPage {
 
     fn set_server_tool(
         &mut self,
-        index: usize,
+        reference: &McpRef,
         tool: String,
         granted: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(server) = self.servers.get(index).cloned() else {
+        let Some(server) = self.current_server(reference).cloned() else {
             return;
         };
-        let granted_tools = with_grant(&server.granted_tools, &tool, granted);
+        let allowed_tools = with_grant(&server.allowed_tools, &tool, granted);
         let connection = self.session.connection.clone();
         self.perform(cx, "change the tool grants", async move {
             connection
                 .configure_mcp_settings(ConfigureMcpServer {
                     reference: server.reference,
+                    policy_revision: server.policy_revision,
+                    expected_discovery: None,
                     enabled: server.enabled,
-                    granted_tools,
+                    allowed_tools,
                 })
                 .await
                 .map(|_| ())
         });
     }
 
-    fn remove_server(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(reference) = self.servers.get(index).map(|s| s.reference.clone()) else {
-            return;
-        };
-        if !self.confirmed(Kind::Server, &reference.id.clone(), cx) {
+    fn remove_server(&mut self, reference: &McpRef, cx: &mut Context<Self>) {
+        if self.current_server(reference).is_none()
+            || !self.confirmed(Confirmation::Remove(reference.clone()), cx)
+        {
             return;
         }
+        let reference = reference.clone();
         let connection = self.session.connection.clone();
-        self.selected = None;
         self.perform(cx, "remove the MCP server", async move {
             connection.remove_mcp_settings(reference).await
         });
@@ -566,52 +903,27 @@ impl Render for ExtensionsMcpPage {
                     && (this.selected.is_some() || this.adding.is_some())
                     && !this.busy
                 {
-                    this.selected = None;
-                    this.adding = None;
+                    this.close_dialog(cx);
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }));
-        if self.failed {
-            let retry = cx.listener(|this, _: &ClickEvent, _, cx| this.reload(cx));
-            return page
-                .child(note("Couldn't load extensions and MCP servers.", theme))
-                .child(outline_button("ext-retry", "Try again", theme).on_click(retry));
-        }
-        if !self.loaded {
-            return page.child(note("Loading…", theme));
-        }
-        let mut page = page;
-        if let Some(message) = &self.message {
-            page = page.child(note(message.clone(), theme));
-        }
         let mut page = page
             .child(self.extensions_section(cx, theme))
             .child(self.servers_section(cx, theme));
         if self.adding.is_some() {
             page = page.child(self.install_dialog(window, cx, theme));
-        } else if let Some((kind, index)) = self.selected {
+        } else if let Some((kind, id)) = &self.selected {
             let detail = match kind {
-                Kind::Extension => self.extensions.get(index).map(|entry| {
+                Kind::Extension => extension_by_id(&self.extensions, id)
+                    .map(|entry| (entry.name.as_str(), self.extension_row(entry, cx, theme))),
+                Kind::Server => self.server(id).map(|entry| {
                     (
-                        entry.name.clone(),
-                        self.extension_row(index, entry, cx, theme),
-                    )
-                }),
-                Kind::Server => self.servers.get(index).map(|entry| {
-                    (
-                        entry.definition.label.clone(),
-                        self.server_row(index, entry, cx, theme),
+                        entry.definition.label.as_str(),
+                        self.server_row(entry, cx, theme),
                     )
                 }),
             };
             if let Some((title, body)) = detail {
-                let close = |this: &mut Self, cx: &mut Context<Self>| {
-                    if !this.busy {
-                        this.selected = None;
-                        cx.notify();
-                    }
-                };
                 let body = div()
                     .flex()
                     .flex_col()
@@ -621,22 +933,18 @@ impl Render for ExtensionsMcpPage {
                         s.child(note(message, theme))
                     });
                 page = page.child(modal(
-                    &title,
+                    title,
                     body,
-                    outline_button("extensions-close", "Close", theme).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            if !this.busy {
-                                this.selected = None;
-                                cx.notify();
-                            }
-                        },
-                    )),
+                    outline_button("extensions-close", "Close", theme)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_dialog(cx))),
                     theme,
                     window,
                     cx,
-                    close,
+                    Self::close_dialog,
                 ));
             }
+        } else if let Some(message) = &self.message {
+            page = page.child(note(message.clone(), theme));
         }
         page
     }
@@ -654,7 +962,7 @@ impl ExtensionsMcpPage {
             AddDialog::Choose => "Add extension",
             AddDialog::Instructions => "Add instruction bundle",
             AddDialog::Bundle => "Import extension",
-            AddDialog::Server if self.edit_id.is_some() => "Edit definition",
+            AddDialog::Server if self.original_server.is_some() => "Edit definition",
             AddDialog::Server => "Add server",
         };
         let mut body = div().flex().flex_col().gap(px(12.));
@@ -710,13 +1018,17 @@ impl ExtensionsMcpPage {
                     .child(input_box(self.inputs.address.clone(), theme));
                 if self.local {
                     body = body
-                        .child(note("Arguments (one per line)", theme))
+                        .child(note("Arguments (JSON list)", theme))
                         .child(tall_box(self.inputs.arguments.clone(), theme))
                         .child(note("Project directory ID", theme))
                         .child(input_box(self.inputs.project.clone(), theme));
                 }
                 body = body.child(note(
-                    "Starts off. Find tools after saving; nothing gets allowed automatically.",
+                    if self.original_server.is_some() {
+                        "Changes turn the server off and clear tool grants."
+                    } else {
+                        "Starts off. Enable it before finding tools. No tools are allowed yet."
+                    },
                     theme,
                 ));
             }
@@ -724,141 +1036,105 @@ impl ExtensionsMcpPage {
         if let Some(message) = &self.message {
             body = body.child(note(message.clone(), theme));
         }
-        let close = |this: &mut Self, cx: &mut Context<Self>| {
-            if !this.busy {
-                this.adding = None;
-                cx.notify();
-            }
-        };
         let mut footer = div().flex().justify_end().gap(px(8.)).child(
-            outline_button("install-cancel", "Cancel", theme).on_click(cx.listener(
-                |this, _: &ClickEvent, _, cx| {
-                    if !this.busy {
-                        this.adding = None;
-                        cx.notify();
-                    }
-                },
-            )),
+            outline_button("install-cancel", "Cancel", theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_dialog(cx))),
         );
         if !matches!(kind, AddDialog::Choose) {
             footer = footer.child(
-                outline_button(
+                super::layout::outline_action(
                     "install-save",
-                    if self.busy {
-                        "Saving…"
-                    } else if matches!(kind, AddDialog::Server) {
+                    if matches!(kind, AddDialog::Server) {
                         "Save"
                     } else {
                         "Install"
                     },
+                    self.busy,
                     theme,
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install(cx))),
+                .when(!self.busy, |button| {
+                    button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.install(cx)))
+                }),
             );
         }
-        modal(title, body, footer, theme, window, cx, close)
+        modal(title, body, footer, theme, window, cx, Self::close_dialog)
     }
 
     fn extensions_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
         let mut list = card(theme);
-        if self.extensions.is_empty() {
-            list = list.child(empty("Nothing installed", theme));
+        match self.extensions_state {
+            LoadState::Loading => list = list.child(crate::motion::loading("Loading", theme)),
+            LoadState::Failed => {
+                list = list.child(list_retry(
+                    "Couldn't load extensions.",
+                    "retry-extensions",
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.load_extensions(cx)),
+                ));
+            }
+            LoadState::Ready => {}
         }
-        for (index, extension) in self.extensions.iter().enumerate() {
-            let meta = format!(
-                "{} · Version {}",
-                if extension.kind
-                    == kanto_contracts::extension_settings::ExtensionKind::Instructions
-                {
-                    "Instructions".to_owned()
-                } else {
-                    format!(
-                        "{} of {} tools allowed",
-                        extension.granted_tools.len(),
-                        extension.available_tools.len()
-                    )
-                },
-                extension.version
-            );
+        // Like the mock: a kit row per extension ("1 of 2 tools on · 1.0.0"), then Add extension.
+        for extension in &self.extensions {
+            let id = extension.reference.id.clone();
+            let mut meta = if extension.kind
+                == kanto_contracts::extension_settings::ExtensionKind::Instructions
+            {
+                "Instructions".to_owned()
+            } else {
+                format!(
+                    "{} of {} tools on",
+                    extension.allowed_tools.len(),
+                    extension.available_tools.len()
+                )
+            };
+            meta.push_str(&format!(" · {}", extension.version));
+            if !extension.enabled {
+                meta.push_str(" · Off");
+            }
             list = list.child(
-                div()
-                    .id(("extension-open", index))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.hover))
-                    .when(index > 0, |s| s.border_t_1().border_color(theme.line))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.selected = Some((Kind::Extension, index));
-                        this.focus_pending = true;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .pl(px(13.))
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .bg(theme.hover)
-                                    .child(icon(SET_EXTENSIONS, px(18.), theme.text)),
-                            )
-                            .child(
-                                compact_row(
-                                    &extension.name,
-                                    &meta,
-                                    note(if extension.enabled { "" } else { "Off" }, theme),
-                                    theme,
-                                )
-                                .flex_1(),
-                            ),
-                    ),
+                link_row(
+                    SharedString::from(format!("extension-open-{id}")),
+                    row_icon(SET_EXTENSIONS, theme).into_any_element(),
+                    extension.name.clone(),
+                    meta,
+                    None,
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_detail(Kind::Extension, &id, cx);
+                })),
             );
         }
-        compact_section(
-            "Extensions",
-            outline_button("extension-add", "+ Add extension", theme)
-                .bg(theme.text)
-                .text_color(theme.panel)
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.begin_add(AddDialog::Choose, cx)
-                    }),
-                ),
-            list,
-            theme,
-        )
+        list = list.child(add_row("extension-add", "Add extension", theme).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| this.begin_add(AddDialog::Choose, cx)),
+        ));
+        compact_section("Extensions", div(), list, theme)
     }
 
     fn extension_row(
         &self,
-        index: usize,
         extension: &ExtensionView,
         cx: &mut Context<Self>,
         theme: Theme,
     ) -> Div {
+        let reference = extension.reference.clone();
         let enable_on = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.set_extension_enabled(index, true, cx)
+            this.set_extension_enabled(&reference, true, cx)
         });
+        let reference = extension.reference.clone();
         let enable_off = cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.set_extension_enabled(index, false, cx)
+            this.set_extension_enabled(&reference, false, cx)
         });
-        let confirming = self
-            .confirming
-            .as_ref()
-            .is_some_and(|(kind, id)| *kind == Kind::Extension && *id == extension.reference.id);
-        let remove_label = if confirming {
+        let reference = extension.reference.clone();
+        let remove_label = if self.confirming == Some(Confirmation::Uninstall(reference.clone())) {
             "Confirm uninstall"
         } else {
             "Uninstall"
         };
-        let uninstall =
-            cx.listener(move |this, _: &ClickEvent, _, cx| this.uninstall_extension(index, cx));
+        let uninstall = cx
+            .listener(move |this, _: &ClickEvent, _, cx| this.uninstall_extension(&reference, cx));
         let mut row = div()
             .flex()
             .flex_col()
@@ -883,7 +1159,7 @@ impl ExtensionsMcpPage {
             .child(labelled(
                 "Enabled",
                 on_off(
-                    ("ext-enabled", index),
+                    ("ext-enabled", 0),
                     extension.enabled,
                     theme,
                     enable_on,
@@ -894,29 +1170,32 @@ impl ExtensionsMcpPage {
         if !extension.available_tools.is_empty() {
             row = row.child(note("Tools the agent may use", theme));
             for (tool_index, tool) in extension.available_tools.iter().enumerate() {
+                let reference = extension.reference.clone();
                 row = row.child(self.grant_row(
-                    ("ext-tool", index * 1000 + tool_index),
+                    ("ext-tool", tool_index),
                     tool,
-                    extension.granted_tools.contains(tool),
+                    extension.allowed_tools.contains(tool),
                     cx,
                     theme,
                     move |this, tool, granted, cx| {
-                        this.set_extension_tool(index, tool, granted, cx)
+                        this.set_extension_tool(&reference, tool, granted, cx)
                     },
                 ));
             }
         }
         if extension.kind == kanto_contracts::extension_settings::ExtensionKind::Instructions {
+            let reference = extension.reference.clone();
             let grant_on = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.set_extension_instructions(index, true, cx)
+                this.set_extension_instructions(&reference, true, cx)
             });
+            let reference = extension.reference.clone();
             let grant_off = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.set_extension_instructions(index, false, cx)
+                this.set_extension_instructions(&reference, false, cx)
             });
             row = row.child(labelled(
                 "Instructions granted",
                 on_off(
-                    ("ext-instructions", index),
+                    ("ext-instructions", 0),
                     extension.instructions_granted,
                     theme,
                     grant_on,
@@ -925,110 +1204,130 @@ impl ExtensionsMcpPage {
                 theme,
             ));
         }
-        for revision in &extension.versions {
-            if *revision == extension.reference.revision {
+        let older = self
+            .older_versions
+            .as_ref()
+            .filter(|page| page.reference == extension.reference);
+        let revisions = extension
+            .versions
+            .iter()
+            .chain(older.into_iter().flat_map(|page| &page.revisions));
+        for &revision in revisions {
+            if revision == extension.reference.revision {
                 continue;
             }
-            let revision = *revision;
             let reference = extension.reference.clone();
-            row = row.child(outline_button(("ext-restore", revision as usize), &format!("Restore install {revision}"), theme).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.confirmed(Kind::Extension, &format!("{}-{revision}", reference.id), cx) { this.message = Some("Restore this install? It turns off and its tools need allowing again. Click Restore again to confirm.".into()); return; }
-                let connection = this.session.connection.clone();
-                let reference = reference.clone();
-                this.perform(cx, "restore the extension", async move { connection.rollback_extension(RollbackExtension { reference, version_revision: revision }).await.map(|_| ()) });
-            })));
+            row = row.child(
+                outline_button(
+                    SharedString::from(format!("ext-restore-{revision}")),
+                    &format!("Restore install {revision}"),
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.restore_extension(&reference, revision, cx)
+                })),
+            );
         }
-        row.child(div().child(
-            outline_button(("ext-uninstall", index), remove_label, theme).on_click(uninstall),
-        ))
+        let has_older = older.map_or(
+            extension.versions.len() == EMBEDDED_EXTENSION_VERSIONS,
+            |page| page.next_before.is_some(),
+        );
+        if has_older {
+            let reference = extension.reference.clone();
+            row = row.child(
+                outline_button("ext-older-versions", "Older versions", theme).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.load_older_versions(&reference, cx)
+                    }),
+                ),
+            );
+        }
+        row.child(
+            div().child(outline_button("ext-uninstall", remove_label, theme).on_click(uninstall)),
+        )
     }
 
     fn servers_section(&self, cx: &mut Context<Self>, theme: Theme) -> impl IntoElement {
         let mut list = card(theme);
-        if self.servers.is_empty() {
-            list = list.child(empty("No servers yet", theme));
+        match self.servers_state {
+            LoadState::Loading => list = list.child(crate::motion::loading("Loading", theme)),
+            LoadState::Failed => {
+                list = list.child(list_retry(
+                    "Couldn't load MCP servers.",
+                    "retry-mcp-servers",
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.load_servers(cx)),
+                ));
+            }
+            LoadState::Ready => {}
         }
-        for (index, server) in self.servers.iter().enumerate() {
+        // Like the mock: the tools that are on once discovered, else where it runs; a switch and
+        // the chevron; then Add server.
+        for server in &self.servers {
+            let id = server.reference.id.clone();
+            let meta = if server.discovery == DiscoveryState::Confirmed {
+                format!(
+                    "{} of {} tools on",
+                    server.allowed_tools.len(),
+                    server.tools.len()
+                )
+            } else {
+                match &server.definition.transport {
+                    McpTransport::StreamableHttp { endpoint, .. } => endpoint.clone(),
+                    McpTransport::Stdio { executable, .. } => executable.clone(),
+                }
+            };
+            let reference = server.reference.clone();
+            let enabled = server.enabled;
+            let toggle = switch(
+                SharedString::from(format!("server-on-{id}")),
+                enabled,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.set_server_enabled(&reference, !enabled, cx);
+            }));
             list = list.child(
-                div()
-                    .id(("server-open", index))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.hover))
-                    .when(index > 0, |s| s.border_t_1().border_color(theme.line))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.selected = Some((Kind::Server, index));
-                        this.focus_pending = true;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .pl(px(13.))
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .bg(theme.hover)
-                                    .child(icon(SET_CONNECTORS, px(18.), theme.text)),
-                            )
-                            .child(
-                                compact_row(
-                                    &server.definition.label,
-                                    &format!(
-                                        "{} of {} tools allowed",
-                                        server.granted_tools.len(),
-                                        server.tools.len()
-                                    ),
-                                    icon(CHEVRON_RIGHT, px(14.), theme.muted),
-                                    theme,
-                                )
-                                .flex_1(),
-                            ),
-                    ),
+                link_row(
+                    SharedString::from(format!("server-open-{id}")),
+                    row_icon(SET_CONNECTORS, theme).into_any_element(),
+                    server.definition.label.clone(),
+                    meta,
+                    Some(toggle.into_any_element()),
+                    false,
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_detail(Kind::Server, &id, cx);
+                })),
             );
         }
-        compact_section(
-            "MCP servers",
-            outline_button("server-add", "+ Add server", theme)
-                .bg(theme.text)
-                .text_color(theme.panel)
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.begin_add(AddDialog::Server, cx)
-                    }),
-                ),
-            list,
-            theme,
-        )
+        list = list.child(add_row("server-add", "Add server", theme).on_click(
+            cx.listener(|this, _: &ClickEvent, _, cx| this.begin_add(AddDialog::Server, cx)),
+        ));
+        compact_section("MCP servers", div(), list, theme)
     }
 
-    fn server_row(
-        &self,
-        index: usize,
-        server: &McpServerView,
-        cx: &mut Context<Self>,
-        theme: Theme,
-    ) -> Div {
-        let enable_on = cx
-            .listener(move |this, _: &ClickEvent, _, cx| this.set_server_enabled(index, true, cx));
-        let enable_off = cx
-            .listener(move |this, _: &ClickEvent, _, cx| this.set_server_enabled(index, false, cx));
-        let confirming = self
-            .confirming
-            .as_ref()
-            .is_some_and(|(kind, id)| *kind == Kind::Server && *id == server.reference.id);
-        let remove_label = if confirming {
+    fn server_row(&self, server: &McpServerView, cx: &mut Context<Self>, theme: Theme) -> Div {
+        let reference = server.reference.clone();
+        let enable_on = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.set_server_enabled(&reference, true, cx)
+        });
+        let reference = server.reference.clone();
+        let enable_off = cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.set_server_enabled(&reference, false, cx)
+        });
+        let reference = server.reference.clone();
+        let remove_label = if self.confirming == Some(Confirmation::Remove(reference.clone())) {
             "Confirm remove"
         } else {
             "Remove"
         };
-        let remove = cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_server(index, cx));
+        let remove =
+            cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_server(&reference, cx));
+        let reference = server.reference.clone();
+        let edit = cx.listener(move |this, _: &ClickEvent, _, cx| this.edit_server(&reference, cx));
         let mut row = div()
             .flex()
             .flex_col()
@@ -1042,20 +1341,10 @@ impl ExtensionsMcpPage {
                     .text_color(theme.text)
                     .child(server.definition.label.clone()),
             )
-            .child(
-                outline_button(
-                    ("mcp-discover", index),
-                    if self.confirming.as_ref().is_some_and(|(kind, id)| {
-                        *kind == Kind::Server && *id == format!("discover-{}", server.reference.id)
-                    }) {
-                        "Confirm: contact server"
-                    } else {
-                        "Find tools"
-                    },
-                    theme,
-                )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.discover(index, cx))),
-            )
+            .child(self.discovery_button(server, cx, theme))
+            .when(!server.enabled, |row| {
+                row.child(note("Enable this server to find tools.", theme))
+            })
             .child(note(
                 format!(
                     "{} · tools {}",
@@ -1067,7 +1356,7 @@ impl ExtensionsMcpPage {
             .child(labelled(
                 "Enabled",
                 on_off(
-                    ("mcp-enabled", index),
+                    ("mcp-enabled", 0),
                     server.enabled,
                     theme,
                     enable_on,
@@ -1078,13 +1367,16 @@ impl ExtensionsMcpPage {
         if !server.tools.is_empty() {
             row = row.child(note("Tools the agent may use", theme));
             for (tool_index, tool) in server.tools.iter().enumerate() {
+                let reference = server.reference.clone();
                 row = row.child(self.grant_row(
-                    ("mcp-tool", index * 1000 + tool_index),
+                    ("mcp-tool", tool_index),
                     &tool.name,
-                    server.granted_tools.contains(&tool.name),
+                    server.allowed_tools.contains(&tool.name),
                     cx,
                     theme,
-                    move |this, tool, granted, cx| this.set_server_tool(index, tool, granted, cx),
+                    move |this, tool, granted, cx| {
+                        this.set_server_tool(&reference, tool, granted, cx)
+                    },
                 ));
             }
         }
@@ -1092,13 +1384,36 @@ impl ExtensionsMcpPage {
             div()
                 .flex()
                 .gap(px(8.))
-                .child(outline_button(("mcp-remove", index), remove_label, theme).on_click(remove))
-                .child(
-                    outline_button(("mcp-edit", index), "Edit definition", theme).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.edit_server(index, cx)),
-                    ),
-                ),
+                .child(outline_button("mcp-remove", remove_label, theme).on_click(remove))
+                .child(outline_button("mcp-edit", "Edit definition", theme).on_click(edit)),
         )
+    }
+
+    fn discovery_button(
+        &self,
+        server: &McpServerView,
+        cx: &mut Context<Self>,
+        theme: Theme,
+    ) -> gpui::AnyElement {
+        let reference = server.reference.clone();
+        if self.discoveries.contains_key(&reference.id) {
+            return outline_button("mcp-discover", "Check status", theme)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.check_discovery(&reference.id, cx)
+                }))
+                .into_any_element();
+        }
+        if !server.enabled {
+            return primary_button_off("mcp-discover", "Find tools", theme).into_any_element();
+        }
+        let label = if self.confirming == Some(Confirmation::Discover(reference.clone())) {
+            "Confirm: contact server"
+        } else {
+            "Find tools"
+        };
+        outline_button("mcp-discover", label, theme)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.discover(&reference, cx)))
+            .into_any_element()
     }
 
     /// One tool: its name, and whether the agent may use it.
@@ -1120,6 +1435,37 @@ impl ExtensionsMcpPage {
             })),
             theme,
         )
+    }
+}
+
+fn list_retry(
+    message: &str,
+    button: &'static str,
+    theme: Theme,
+    retry: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .p(px(12.))
+        .child(note(message.to_owned(), theme))
+        .child(outline_button(button, "Try again", theme).on_click(retry))
+}
+
+fn extension_by_id<'a>(extensions: &'a [ExtensionView], id: &str) -> Option<&'a ExtensionView> {
+    extensions
+        .iter()
+        .find(|extension| extension.reference.id == id)
+}
+
+/// Keep valid stored text exactly as it was unless the field was edited.
+fn form_value(text: &str, original: Option<&str>) -> String {
+    if original == Some(text) {
+        text.to_owned()
+    } else {
+        text.trim().to_owned()
     }
 }
 
@@ -1146,6 +1492,32 @@ fn transport_label(transport: &McpTransport) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_changes_do_not_retarget_an_open_extension() {
+        let extension = |id: &str| ExtensionView {
+            reference: ExtensionRef {
+                id: id.into(),
+                revision: 1,
+            },
+            name: id.into(),
+            version: "1".into(),
+            kind: kanto_contracts::extension_settings::ExtensionKind::Instructions,
+            enabled: false,
+            policy_revision: 0,
+            allowed_tools: vec![],
+            instructions_granted: false,
+            available_tools: vec![],
+            digest: String::new(),
+            versions: vec![1],
+        };
+        let mut extensions = vec![extension("b")];
+        let selected = extensions[0].reference.id.clone();
+        extensions.insert(0, extension("a"));
+        assert_eq!(extension_by_id(&extensions, &selected), extensions.get(1));
+        extensions.remove(1);
+        assert!(extension_by_id(&extensions, &selected).is_none());
+    }
 
     #[test]
     fn granting_one_tool_preserves_other_grants_without_duplicates() {

@@ -12,11 +12,14 @@ const MAX_ALLOC: u64 = 1024 * 1024;
 /// Validate a bounded PNG/JPEG URL using the pinned raster decoder.
 /// Limits are configured before decoding; large persisted images are rejected,
 /// never resized into validity. Errors contain no saved image or local path.
-pub fn validate_saved(value: &str) -> Result<()> {
-    validate_with_alloc(value, MAX_ALLOC)
+/// Drop an invalid avatar projection so the caller can draw its generated face.
+pub fn clear_invalid(value: &mut String) {
+    if !value.is_empty() && validate_saved(value).is_err() {
+        value.clear();
+    }
 }
 
-fn validate_with_alloc(value: &str, max_alloc: u64) -> Result<()> {
+pub fn validate_saved(value: &str) -> Result<()> {
     ensure!(value.len() <= MAX_BYTES, "Saved avatar is too large.");
     let (format, encoded) = if let Some(data) = value.strip_prefix("data:image/png;base64,") {
         (ImageFormat::Png, data)
@@ -37,7 +40,7 @@ fn validate_with_alloc(value: &str, max_alloc: u64) -> Result<()> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(EDGE);
     limits.max_image_height = Some(EDGE);
-    limits.max_alloc = Some(max_alloc);
+    limits.max_alloc = Some(MAX_ALLOC);
     let mut reader = ImageReader::with_format(Cursor::new(bytes.as_slice()), format);
     reader.limits(limits);
     let decoded = reader

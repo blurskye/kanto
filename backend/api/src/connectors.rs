@@ -8,7 +8,10 @@ use dioxus::prelude::*;
 use dioxus::server::axum::Extension;
 use kanto_contracts::connectors::*;
 #[cfg(feature = "server")]
-use kanto_runtime::{identity::Principal, integrations::communication::ConnectorRuntime};
+use kanto_runtime::{
+    identity::{caller::AuthenticatedCaller, Principal},
+    integrations::communication::{ConnectorRefused, ConnectorRevisionConflict, ConnectorRuntime},
+};
 
 #[post("/api/connectors/list", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
 pub async fn list_connectors() -> Result<Vec<ConnectorView>, ServerFnError> {
@@ -19,54 +22,94 @@ pub async fn list_connectors() -> Result<Vec<ConnectorView>, ServerFnError> {
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
-#[post("/api/connectors/save", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
+#[post("/api/connectors/save", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
 pub async fn save_connector(request: SaveConnector) -> Result<ConnectorView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        runtime.save(&principal, request).await.map_err(error)
+        runtime.save(&caller, request).await.map_err(save_error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
-#[post("/api/connectors/switch", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
+#[post("/api/connectors/switch", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
 pub async fn switch_connector(
     request: SwitchConnector,
 ) -> Result<BotConnectorBinding, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        runtime.switch(&principal, request).await.map_err(error)
+        runtime.switch(&caller, request).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
-#[post("/api/connectors/lifecycle", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
+#[post("/api/connectors/lifecycle", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
 pub async fn connector_lifecycle(request: ConnectorLifecycle) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
-        runtime.lifecycle(&principal, request).await.map_err(error)
+        runtime.lifecycle(&caller, request).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
-#[post("/api/connectors/check", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
+#[post("/api/connectors/check", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
 pub async fn check_connector(request: ConnectorRevision) -> Result<CredentialCheck, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        runtime.check(&principal, request).await.map_err(error)
+        runtime.check(&caller, request).await.map_err(error)
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
-#[post("/api/connectors/test", principal: Extension<Principal>, runtime: Extension<ConnectorRuntime>)]
+#[post("/api/connectors/pair/code", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
+pub async fn issue_connector_pair_code(
+    request: ConnectorRevision,
+) -> Result<ConnectorPairCode, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        runtime
+            .issue_pair_code(&caller, request)
+            .await
+            .map_err(revision_error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("authenticated backend operation")
+}
+
+#[post("/api/connectors/pair/candidates", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
+pub async fn connector_pair_candidates(
+    request: ConnectorRevision,
+) -> Result<Vec<ConnectorPairCandidate>, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        runtime
+            .pair_candidates(&caller, request)
+            .await
+            .map_err(revision_error)
+    }
+    #[cfg(not(feature = "server"))]
+    unreachable!("authenticated backend operation")
+}
+
+#[post("/api/connectors/test", caller: Extension<AuthenticatedCaller>, runtime: Extension<ConnectorRuntime>)]
 pub async fn test_connector_message(
     request: TestConnectorMessage,
 ) -> Result<DeliveryView, ServerFnError> {
     #[cfg(feature = "server")]
     {
         runtime
-            .test_message(&principal, request)
+            .test_message(&caller, request)
             .await
-            .map_err(error)
+            .map_err(|failure| {
+                if let Some(refusal) = failure.downcast_ref::<ConnectorRefused>() {
+                    ServerFnError::ServerError {
+                        code: 400,
+                        message: refusal.to_string(),
+                        details: None,
+                    }
+                } else {
+                    revision_error(failure)
+                }
+            })
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
@@ -165,13 +208,41 @@ pub async fn revoke_connector_sender_grant(
         runtime
             .revoke_sender_grant(&principal, &session, &request.id, request.expected_revision)
             .await
-            .map_err(error)
+            .map_err(|failure| {
+                if failure.is::<kanto_runtime::policy::SenderGrantRevisionConflict>() {
+                    ServerFnError::ServerError {
+                        code: 409,
+                        message: failure.to_string(),
+                        details: None,
+                    }
+                } else {
+                    error(failure)
+                }
+            })
     }
     #[cfg(not(feature = "server"))]
     unreachable!("authenticated backend operation")
 }
 #[cfg(feature = "server")]
+fn revision_error(failure: anyhow::Error) -> ServerFnError {
+    if failure.is::<ConnectorRevisionConflict>() {
+        ServerFnError::ServerError {
+            code: 409,
+            message: failure.to_string(),
+            details: None,
+        }
+    } else {
+        error(failure)
+    }
+}
+
+#[cfg(feature = "server")]
 fn error(error: anyhow::Error) -> ServerFnError {
+    ServerFnError::new(safe_message(error))
+}
+
+#[cfg(feature = "server")]
+fn safe_message(error: anyhow::Error) -> String {
     // Domain/adapter diagnostics contain only reviewed static support messages;
     // never include driver/request/source error chains or upstream bodies/URLs.
     let text = error.to_string();
@@ -198,9 +269,21 @@ fn error(error: anyhow::Error) -> ServerFnError {
         "External ",
         "Attachment ",
     ];
-    ServerFnError::new(if reviewed.iter().any(|prefix| text.starts_with(prefix)) {
+    if reviewed.iter().any(|prefix| text.starts_with(prefix)) {
         text
     } else {
         "Couldn't complete the connector change. Your edits were kept; check Diagnostics before trying again.".into()
-    })
+    }
+}
+
+#[cfg(feature = "server")]
+fn save_error(failure: anyhow::Error) -> ServerFnError {
+    if failure.is::<ConnectorRevisionConflict>() {
+        return revision_error(failure);
+    }
+    ServerFnError::ServerError {
+        code: 503,
+        message: "Couldn't confirm the connector save.".into(),
+        details: None,
+    }
 }

@@ -248,10 +248,7 @@ pub(super) fn heading_line(
                 },
             ),
             Span::raw(" · "),
-            Span::styled(
-                display_text(name),
-                style(theme::subagent_name_color(name), no_color),
-            ),
+            Span::styled(display_text(name), style(theme::TEXT, no_color)),
         ];
         let task = theme::task_line(task);
         if !task.is_empty() {

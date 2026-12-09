@@ -1,19 +1,21 @@
 //! Shared project catalog and root-owned selection for every graphical entry point.
 use crate::{
-    features::{draft::Edit, projects::state::SidebarItem, run_view},
+    features::{
+        draft::Edit,
+        projects::state::{sidebar_project_from_store, SidebarItem},
+        run_view,
+    },
     models::AppState,
 };
 use dioxus::prelude::*;
 use kanto_client::{
     connection::ClientError, conversations::ConversationConnection, projects::ProjectConnection,
 };
-use kanto_contracts::{
-    conversations::sessions::StoredProject,
-    projects::{ProjectSelection, ProjectTarget},
-};
+use kanto_contracts::projects::{ProjectSelection, ProjectTarget};
 
 pub(super) enum Intent {
     Open(ProjectTarget),
+    OpenFromEditorLink(ProjectTarget),
     Refresh,
 }
 
@@ -46,6 +48,7 @@ pub(crate) fn catalog(state: &AppState) -> Vec<SidebarItem> {
                 title: d.label.clone(),
                 location: Some(d.path.clone()),
                 directory_id: Some(d.id.clone()),
+                made_by: None,
             }),
     );
     rows
@@ -73,16 +76,23 @@ pub(crate) fn selected_value(state: &AppState) -> String {
 }
 
 pub(crate) fn selected_label(state: &AppState) -> String {
-    let value = selected_value(state);
-    if value.is_empty() {
+    if selected_value(state).is_empty() {
         "Auto".into()
     } else {
-        catalog(state)
-            .into_iter()
-            .find(|p| key(p) == value)
-            .map(|p| p.title)
-            .unwrap_or_else(|| "Unavailable project".into())
+        selected_title(state).unwrap_or_else(|| "Unavailable project".into())
     }
+}
+
+/// The selected project's title, when one is selected and still known.
+pub(crate) fn selected_title(state: &AppState) -> Option<String> {
+    let value = selected_value(state);
+    if value.is_empty() {
+        return None;
+    }
+    catalog(state)
+        .into_iter()
+        .find(|p| key(p) == value)
+        .map(|p| p.title)
 }
 
 pub(crate) fn refresh_chat_project(mut app: Signal<AppState>) {
@@ -117,18 +127,14 @@ pub(crate) fn apply_chat_snapshot(state: &mut AppState, selection: ProjectSelect
     if state.projects.pending.is_some() {
         return;
     }
-    let id = selection.record.as_ref().map(|p| p.id as usize);
+    let record = selection.record.and_then(sidebar_project_from_store);
+    let id = record.as_ref().map(|p| p.id);
     let changed = state.chat.pinned_project_id != id;
-    if let Some(record) = selection.record {
-        if let Some(old) = state
-            .projects
-            .items
-            .iter_mut()
-            .find(|p| p.id as i64 == record.id)
-        {
-            *old = item(record);
+    if let Some(record) = record {
+        if let Some(old) = state.projects.items.iter_mut().find(|p| p.id == record.id) {
+            *old = record;
         } else {
-            state.projects.items.push(item(record));
+            state.projects.items.push(record);
         }
     }
     state.projects.selected_id = selection.directory.as_ref().map(|d| d.id.clone());
@@ -195,13 +201,6 @@ pub(crate) fn selected_record(state: &AppState) -> Option<usize> {
         .filter(|id| *id > 0)
 }
 
-pub(crate) fn open_catalog(mut app: Signal<AppState>) {
-    app.with_mut(|state| {
-        state.ui.project_selection_view = Edit::default();
-        state.ui.active_modal = Some(crate::models::ModalView::Projects);
-    });
-}
-
 pub(crate) fn blocker(state: &AppState) -> Option<&'static str> {
     if state.chat.loading_chat {
         Some("Wait for this chat to finish loading.")
@@ -227,28 +226,35 @@ pub(crate) fn select_value(
     value: String,
     acknowledged: impl FnOnce() + 'static,
 ) {
-    let target = if value.is_empty() {
-        ProjectTarget::Default
+    if let Some(target) = selection_target(&value) {
+        submit(app, Intent::Open(target), acknowledged);
+    }
+}
+
+pub(super) fn select_for_editor_link(
+    app: Signal<AppState>,
+    value: &str,
+    acknowledged: impl FnOnce() + 'static,
+) {
+    if let Some(target) = selection_target(value) {
+        submit(app, Intent::OpenFromEditorLink(target), acknowledged);
+    }
+}
+
+fn selection_target(value: &str) -> Option<ProjectTarget> {
+    if value.is_empty() {
+        Some(ProjectTarget::Default)
     } else if let Some(id) = value
         .strip_prefix("p:")
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|id| *id > 0)
     {
-        ProjectTarget::Saved(id)
-    } else if let Some(id) = value.strip_prefix("d:").filter(|id| !id.is_empty()) {
-        ProjectTarget::Registered(id.into())
+        Some(ProjectTarget::Saved(id))
     } else {
-        return;
-    };
-    submit(app, Intent::Open(target), acknowledged);
-}
-
-fn item(record: StoredProject) -> SidebarItem {
-    SidebarItem {
-        id: record.id as usize,
-        title: record.title,
-        location: record.location,
-        directory_id: None,
+        value
+            .strip_prefix("d:")
+            .filter(|id| !id.is_empty())
+            .map(|id| ProjectTarget::Registered(id.into()))
     }
 }
 
@@ -263,16 +269,14 @@ pub(super) fn submit(
         return;
     }
     let source = run_view::capture(app);
+    let access = try_consume_context::<crate::features::conversations::composer::access::Store>();
     let ticket = Edit::default();
-    app.with_mut(|state| {
-        state.projects.pending = Some(ticket.clone());
-        state.projects.error = None;
-    });
+    app.write().projects.pending = Some(ticket.clone());
     source.clone().spawn(async move {
         let result = async {
             let endpoint = source.endpoint()?;
             match intent {
-                Intent::Open(target) => {
+                Intent::Open(target) | Intent::OpenFromEditorLink(target) => {
                     let selected = endpoint
                         .open_project(target, (source.chat_id > 0).then_some(source.chat_id))
                         .await?;
@@ -281,7 +285,9 @@ pub(super) fn submit(
                 Intent::Refresh => {
                     let directories = endpoint.projects().await?;
                     let records = endpoint.list_projects().await?;
-                    Ok((None, Some((directories, records))))
+                    // Quiet: a failed read keeps the access already known.
+                    let remembered = endpoint.remembered_access().await.ok();
+                    Ok((None, Some((directories, records, remembered))))
                 }
             }
         }
@@ -299,17 +305,13 @@ pub(super) fn submit(
         state.projects.pending = None;
         match result {
             Ok((Some(ProjectSelection { record, directory }), _)) => {
-                let record_id = record.as_ref().map(|p| p.id as usize);
+                let record = record.and_then(sidebar_project_from_store);
+                let record_id = record.as_ref().map(|p| p.id);
                 if let Some(record) = record {
-                    if let Some(old) = state
-                        .projects
-                        .items
-                        .iter_mut()
-                        .find(|p| p.id == record.id as usize)
-                    {
-                        *old = item(record);
+                    if let Some(old) = state.projects.items.iter_mut().find(|p| p.id == record.id) {
+                        *old = record;
                     } else {
-                        state.projects.items.insert(0, item(record));
+                        state.projects.items.insert(0, record);
                     }
                 }
                 if let Some(row) = &directory {
@@ -345,24 +347,30 @@ pub(super) fn submit(
                     state.chat.attachment_epoch = state.chat.attachment_epoch.wrapping_add(1);
                     state.chat.draft_activity.edited();
                     drop(state);
+                    // An empty new chat follows the access remembered in its new project.
+                    crate::features::conversations::composer::access::follow_project(app, access);
                     acknowledged();
                 }
             }
-            Ok((_, Some((directories, records)))) if current => {
+            Ok((_, Some((directories, records, remembered)))) if current => {
                 state.projects.registered = directories;
-                state.projects.items = records.into_iter().map(item).collect();
+                let owner = super::state::access_owner(&state);
+                if let (Some(saved), Some(owner)) = (remembered, owner) {
+                    state.projects.remembered.settle(owner, Some(saved));
+                }
+                state.projects.items = records
+                    .into_iter()
+                    .filter_map(sidebar_project_from_store)
+                    .collect();
                 drop(state);
                 acknowledged();
             }
             Err(ClientError::StaleContext) => {}
-            Err(error) if current => {
-                state.projects.error = Some(
-                    crate::features::errors::client_message(
-                        &error,
-                        "Couldn't change the project. Try again.",
-                    )
-                    .into(),
-                )
+            Err(error) if current && !crate::features::errors::session(&error) => {
+                let message =
+                    crate::features::errors::client_message(&error, "Couldn't change the project.");
+                drop(state);
+                crate::features::notice::show(app, message);
             }
             _ => {}
         }

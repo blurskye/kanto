@@ -13,7 +13,9 @@ use gpui::{
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, SharedString, Size,
     Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
-use kanto_contracts::device_preferences::SendShortcut;
+use kanto_contracts::{
+    conversations::drafts::MAX_COMPOSER_DRAFT_BYTES, device_preferences::SendShortcut,
+};
 use kanto_frontend_shared::conversations::chips::{self, Chip, ChipKind, DeleteDirection};
 use std::cell::RefCell;
 use std::ops::Range;
@@ -91,45 +93,53 @@ impl super::Composer {
     ) {
         let opening_note = matches!(&kind, ChipKind::Quote { .. });
         let token = self.input.update(cx, |input, cx| {
-            let chip = Chip::new(kind, &input.chips);
-            let token = chip.token().to_owned();
-            let range = input.whole_chips(
-                input
-                    .marked_range
-                    .clone()
-                    .unwrap_or(input.selected_range.clone()),
-            );
-            let caret = chips::insert_token(&mut input.content, range, &chip)?;
-            input.chips.push(chip);
-            input.finish_edit(caret, cx);
-            Some(token)
+            let range = input.insertion_range();
+            input.insert_draft_chip(kind, range, cx)
         });
+        let Some(token) = token else {
+            return;
+        };
         self.quote_note = None;
-        if let Some(token) = token.filter(|_| opening_note && self.question_focus.is_none()) {
+        if opening_note && self.question_focus.is_none() {
             let field = cx.new(|cx| TextInput::new(cx, "Add a note", false, false));
             let chip_token = token.clone();
-            cx.subscribe(&field, move |this, field, event, cx| {
+            cx.subscribe_in(&field, window, move |this, field, event, window, cx| {
                 if !this
                     .quote_note
                     .as_ref()
-                    .is_some_and(|(_, current)| *current == field)
+                    .is_some_and(|(_, current)| current == field)
                 {
                     return;
                 }
                 match event {
                     InputEvent::Changed => {
                         let value = field.read(cx).text().to_owned();
-                        this.input.update(cx, |input, cx| {
-                            if let Some(ChipKind::Quote { note, .. }) = input
-                                .chips
-                                .iter_mut()
-                                .find(|chip| chip.token() == chip_token)
-                                .map(|chip| &mut chip.kind)
-                            {
-                                *note = value;
-                                cx.emit(InputEvent::Changed);
+                        let previous = this.input.update(cx, |input, cx| {
+                            let mut next = input.chips.clone();
+                            let chip = next.iter_mut().find(|chip| chip.token() == chip_token)?;
+                            let ChipKind::Quote { note, .. } = &mut chip.kind else {
+                                return None;
+                            };
+                            if value.len() > MAX_COMPOSER_DRAFT_BYTES {
+                                return Some(note.clone());
                             }
+                            let previous = std::mem::replace(note, value);
+                            if !draft_fits(&input.content, &next) {
+                                return Some(previous);
+                            }
+                            input.chips = next;
+                            cx.emit(InputEvent::Changed);
+                            None
                         });
+                        if let Some(previous) = previous {
+                            field.update(cx, |field, cx| field.set_text(&previous, cx));
+                            crate::toast::show(DRAFT_TOO_LARGE, cx);
+                        }
+                    }
+                    InputEvent::Submit => {
+                        this.quote_note = None;
+                        this.focus(window, cx);
+                        cx.notify();
                     }
                     _ => {}
                 }
@@ -194,7 +204,7 @@ impl super::Composer {
                     cx.notify();
                 }))
                 .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "escape" | "enter")
+                    if event.keystroke.key == "escape"
                         && event.keystroke.modifiers == gpui::Modifiers::default()
                     {
                         this.quote_note = None;
@@ -249,6 +259,12 @@ pub struct PasteText {
     text: Option<String>,
 }
 
+impl PasteText {
+    pub(crate) fn has_text(&self) -> bool {
+        self.text.as_ref().is_some_and(|text| !text.is_empty())
+    }
+}
+
 type FilePaste = Box<dyn Fn(PasteText, &mut Context<TextInput>)>;
 
 pub struct TextInput {
@@ -260,6 +276,8 @@ pub struct TextInput {
     mention_dismissed: bool,
     pub(super) mention_choices_ready: bool,
     placeholder: SharedString,
+    /// A Settings field's placeholder is fainter, so it never reads as a typed value.
+    faint_placeholder: bool,
     multiline: bool,
     /// Set on the chat composer, where the send key sends instead of starting a new line.
     sends_on_enter: bool,
@@ -267,8 +285,14 @@ pub struct TextInput {
     submit_on_enter: bool,
     recalled_prompt: Option<usize>,
     masked: bool,
+    max_bytes: Option<usize>,
+    read_only: bool,
+    reject_multiline_paste: bool,
+    rejected_multiline: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
+    // The start of a wrapped row shares its byte offset with the previous row's end.
+    caret_at_wrap_start: bool,
     marked_range: Option<Range<usize>>,
     /// Layout from the last paint, used for hit testing and IME placement.
     lines: Vec<Line>,
@@ -322,7 +346,37 @@ struct Line {
     top: Pixels,
 }
 
+struct CaretHit {
+    offset: usize,
+    wrap_start: bool,
+}
+
+impl CaretHit {
+    fn plain(offset: usize) -> Self {
+        Self {
+            offset,
+            wrap_start: false,
+        }
+    }
+}
+
+pub(super) const DRAFT_TOO_LARGE: &str = "That would make the draft too long.";
+
+fn draft_fits(content: &str, chips: &[Chip]) -> bool {
+    chips::expand(content, chips).len() <= MAX_COMPOSER_DRAFT_BYTES
+}
+
+pub(super) struct DraftTooLarge;
+
+impl EventEmitter<DraftTooLarge> for TextInput {}
+pub(crate) struct InputTooLarge;
+
+/// Ctrl+X was pressed without a selection; only the chat composer uses it.
+pub(super) struct CutWithoutSelection;
+
 impl EventEmitter<InputEvent> for TextInput {}
+impl EventEmitter<CutWithoutSelection> for TextInput {}
+impl EventEmitter<InputTooLarge> for TextInput {}
 
 impl TextInput {
     pub fn new(
@@ -340,14 +394,20 @@ impl TextInput {
             mention_dismissed: true,
             mention_choices_ready: false,
             placeholder: placeholder.into(),
+            faint_placeholder: false,
             multiline,
             sends_on_enter: false,
             file_paste: None,
             submit_on_enter: false,
             recalled_prompt: None,
             masked,
+            max_bytes: None,
+            read_only: false,
+            reject_multiline_paste: false,
+            rejected_multiline: false,
             selected_range: 0..0,
             selection_reversed: false,
+            caret_at_wrap_start: false,
             marked_range: None,
             lines: Vec::new(),
             line_height: px(0.),
@@ -366,6 +426,7 @@ impl TextInput {
     /// Makes the send key send here, as the chat composer does. Other multi-line fields take a
     /// line break for it.
     pub fn sends_on_enter(mut self) -> Self {
+        self.focus_handle = self.focus_handle.tab_index(0).tab_stop(true);
         self.sends_on_enter = true;
         self
     }
@@ -377,12 +438,44 @@ impl TextInput {
         self
     }
 
+    pub(crate) fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.set_max_bytes(max_bytes);
+        self
+    }
+
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = Some(max_bytes);
+    }
+
+    /// Draws the placeholder as the mock's Settings fields do: muted at 70%.
+    pub(crate) fn faint_placeholder(mut self) -> Self {
+        self.faint_placeholder = true;
+        self
+    }
+
+    pub(crate) fn tab_stop(mut self) -> Self {
+        self.set_tab_stop(true);
+        self
+    }
+
+    pub(crate) fn set_tab_stop(&mut self, enabled: bool) {
+        self.focus_handle = self.focus_handle.clone().tab_index(0).tab_stop(enabled);
+    }
+
+    pub(crate) fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
     pub fn text(&self) -> &str {
         &self.content
     }
 
     pub(super) fn expanded_text(&self) -> String {
         chips::expand(&self.content, &self.chips)
+    }
+
+    pub(super) fn has_chip(&self, token: &str) -> bool {
+        self.chips.iter().any(|chip| chip.token() == token)
     }
 
     pub(super) fn mention(&self) -> Option<mentions::Mention> {
@@ -413,11 +506,7 @@ impl TextInput {
         let Some(mention) = self.mention() else {
             return;
         };
-        let chip = Chip::new(kind, &self.chips);
-        if let Some(caret) = chips::insert_token(&mut self.content, mention.range, &chip) {
-            self.chips.push(chip);
-            self.finish_edit(caret, cx);
-        }
+        self.insert_draft_chip(kind, mention.range, cx);
     }
 
     /// The text shown while the field is empty. A runtime list's search names its list.
@@ -434,6 +523,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.rejected_multiline = false;
         if self.sends_on_enter {
             let draft = chips::parse(text);
             self.content = draft.text;
@@ -448,7 +538,15 @@ impl TextInput {
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        self.invalidate_hit_layout();
+        self.reveal_caret = true;
         cx.notify();
+    }
+
+    fn invalidate_hit_layout(&mut self) {
+        self.caret_at_wrap_start = false;
+        self.lines.clear();
+        self.paste_pills.clear();
     }
 
     /// Replace `range_utf16`, or the selection, with `new_text` and report the change.
@@ -464,11 +562,58 @@ impl TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let range = self.whole_chips(range);
-        self.content.replace_range(range.clone(), new_text);
-        self.finish_edit(range.start + new_text.len(), cx);
+        let caret = range.start + new_text.len();
+        if self.replace_checked(range, new_text, cx) {
+            self.finish_edit(caret, cx);
+        } else if self.marked_range.take().is_some() {
+            // A rejected commit must not leave the previous preedit marked.
+            cx.notify();
+        }
+    }
+
+    fn replace_checked(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.accepts_edit(range.len(), text.len(), cx) {
+            return false;
+        }
+        let accepts = |old, new| new <= MAX_COMPOSER_DRAFT_BYTES || new < old;
+        if !self.sends_on_enter {
+            self.content.replace_range(range, text);
+        } else if self.chips.is_empty() {
+            let len = self.content.len() - range.len() + text.len();
+            if !accepts(self.content.len(), len) {
+                cx.emit(DraftTooLarge);
+                return false;
+            }
+            self.content.replace_range(range, text);
+        } else {
+            let mut next = self.content.clone();
+            next.replace_range(range, text);
+            let len = chips::expand(&next, &self.chips).len();
+            if len > MAX_COMPOSER_DRAFT_BYTES && !accepts(self.expanded_text().len(), len) {
+                cx.emit(DraftTooLarge);
+                return false;
+            }
+            self.content = next;
+        }
+        true
+    }
+
+    fn accepts_edit(&self, removed: usize, added: usize, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        if self.max_bytes.is_some_and(|limit| {
+            (self.content.len() - removed).saturating_add(added) > limit && added > removed
+        }) {
+            cx.emit(InputTooLarge);
+            return false;
+        }
+        true
     }
 
     fn finish_edit(&mut self, caret: usize, cx: &mut Context<Self>) {
+        self.invalidate_hit_layout();
+        self.rejected_multiline = false;
         self.prune_chips();
         self.paste_peek = None;
         self.mention_dismissed = false;
@@ -539,12 +684,14 @@ impl TextInput {
         self.reveal_caret = true;
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.caret_at_wrap_start = false;
         cx.notify();
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
         let offset = self.chip_edge(offset);
         self.reveal_caret = true;
+        self.caret_at_wrap_start = false;
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -555,6 +702,15 @@ impl TextInput {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         cx.notify();
+    }
+
+    fn apply_hit(&mut self, hit: CaretHit, extend: bool, cx: &mut Context<Self>) {
+        if extend {
+            self.select_to(hit.offset, cx);
+        } else {
+            self.move_to(hit.offset, cx);
+        }
+        self.caret_at_wrap_start = hit.wrap_start && self.cursor_offset() == hit.offset;
     }
 
     fn cursor_offset(&self) -> usize {
@@ -626,7 +782,7 @@ impl TextInput {
         cx.emit(InputEvent::Changed);
     }
 
-    fn move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline
             || self.choosing_mention()
             || self.sends_on_enter
@@ -637,11 +793,11 @@ impl TextInput {
             cx.emit(InputEvent::Up);
             return;
         }
-        let target = self.vertical_target(-1);
-        self.move_to(target, cx);
+        self.refresh_hit_layout(window);
+        self.apply_hit(self.vertical_target(-1), false, cx);
     }
 
-    fn move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
         if !self.multiline
             || self.choosing_mention()
             || self.sends_on_enter
@@ -652,26 +808,35 @@ impl TextInput {
             cx.emit(InputEvent::Down);
             return;
         }
-        let target = self.vertical_target(1);
-        self.move_to(target, cx);
+        self.refresh_hit_layout(window);
+        self.apply_hit(self.vertical_target(1), false, cx);
     }
 
-    fn select_up(&mut self, _: &SelectUp, _: &mut Window, cx: &mut Context<Self>) {
-        let target = self.vertical_target(-1);
-        self.select_to(target, cx);
+    fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_hit_layout(window);
+        self.apply_hit(self.vertical_target(-1), true, cx);
     }
 
-    fn select_down(&mut self, _: &SelectDown, _: &mut Window, cx: &mut Context<Self>) {
-        let target = self.vertical_target(1);
-        self.select_to(target, cx);
+    fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_hit_layout(window);
+        self.apply_hit(self.vertical_target(1), true, cx);
     }
 
-    fn move_line_start(&mut self, _: &MoveLineStart, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_line_start(&mut self, _: &MoveLineStart, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_hit_layout(window);
         let target = self.line_bounds_at_cursor().0;
-        self.move_to(target, cx);
+        self.apply_hit(
+            CaretHit {
+                offset: target,
+                wrap_start: true,
+            },
+            false,
+            cx,
+        );
     }
 
-    fn move_line_end(&mut self, _: &MoveLineEnd, _: &mut Window, cx: &mut Context<Self>) {
+    fn move_line_end(&mut self, _: &MoveLineEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_hit_layout(window);
         let target = self.line_bounds_at_cursor().1;
         self.move_to(target, cx);
     }
@@ -686,7 +851,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             let text = chips::expand(&self.content[self.selected_range.clone()], &self.chips);
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
@@ -698,9 +863,13 @@ impl TextInput {
 
     fn cut(&mut self, _: &CutSelection, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            let text = chips::expand(&self.content[self.selected_range.clone()], &self.chips);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if !self.masked {
+                let text = chips::expand(&self.content[self.selected_range.clone()], &self.chips);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
             self.replace_text_in_range(None, "", window, cx);
+        } else if !self.has_selected_text() {
+            cx.emit(CutWithoutSelection);
         }
     }
 
@@ -713,7 +882,28 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &PasteClipboard, _: &mut Window, cx: &mut Context<Self>) {
-        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if self.read_only {
+            return;
+        }
+        let item = cx.read_from_clipboard();
+        if let Some(item) = item.as_ref().filter(|_| self.max_bytes.is_some()) {
+            let bytes = item
+                .entries()
+                .iter()
+                .fold(0_usize, |bytes, entry| match entry {
+                    gpui::ClipboardEntry::String(text) => bytes.saturating_add(text.text().len()),
+                    gpui::ClipboardEntry::Image(_) => bytes,
+                });
+            let range = self.whole_chips(
+                self.marked_range
+                    .clone()
+                    .unwrap_or(self.selected_range.clone()),
+            );
+            if !self.accepts_edit(range.len(), bytes, cx) {
+                return;
+            }
+        }
+        let text = item.and_then(|item| item.text());
         if let Some(handler) = self.file_paste.as_ref().filter(|_| {
             self.marked_range.is_none()
                 && prefs::current().paste_files
@@ -743,19 +933,68 @@ impl TextInput {
         }
     }
 
+    fn insertion_range(&self) -> Range<usize> {
+        self.whole_chips(
+            self.marked_range
+                .clone()
+                .unwrap_or(self.selected_range.clone()),
+        )
+    }
+
+    fn insert_draft_chip(
+        &mut self,
+        kind: ChipKind,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let mut next = self.chips.clone();
+        let chip = Chip::new(kind, &next);
+        let token = chip.token().to_owned();
+        let mut content = self.content.clone();
+        let caret = chips::insert_token(&mut content, range, &chip)?;
+        next.push(chip);
+        if !draft_fits(&content, &next) {
+            cx.emit(DraftTooLarge);
+            return None;
+        }
+        self.content = content;
+        self.chips = next;
+        self.finish_edit(caret, cx);
+        Some(token)
+    }
+
+    /// Rejects multiline pastes rather than changing their contents.
+    pub(crate) fn reject_multiline_paste(mut self) -> Self {
+        self.reject_multiline_paste = true;
+        self
+    }
+
+    pub(crate) fn rejected_multiline(&self) -> bool {
+        self.rejected_multiline
+    }
+
     fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = text.replace("\r\n", "\n");
-        if self.sends_on_enter && chips::is_large_paste(&text) {
-            let chip = Chip::new(ChipKind::Paste { text }, &self.chips);
-            let range = self.whole_chips(
-                self.marked_range
-                    .clone()
-                    .unwrap_or(self.selected_range.clone()),
-            );
-            if let Some(caret) = chips::insert_token(&mut self.content, range, &chip) {
-                self.chips.push(chip);
-                self.finish_edit(caret, cx);
+        if self.reject_multiline_paste && !self.multiline {
+            if text.contains(['\r', '\n']) {
+                self.rejected_multiline = true;
+                cx.notify();
+            } else {
+                self.replace_content(None, text, cx);
             }
+            return;
+        }
+        let text = text.replace("\r\n", "\n");
+        if self.sends_on_enter {
+            if text.len() > MAX_COMPOSER_DRAFT_BYTES {
+                cx.emit(DraftTooLarge);
+                return;
+            }
+            if chips::is_large_paste(&text) {
+                let range = self.insertion_range();
+                self.insert_draft_chip(ChipKind::Paste { text }, range, cx);
+                return;
+            }
+            self.replace_content(None, &text, cx);
         } else if self.multiline {
             self.replace_content(None, &text, cx);
         } else {
@@ -790,7 +1029,9 @@ impl TextInput {
         let end = start + chip.token().len();
         let caret = if expand {
             let text = text.to_owned();
-            self.content.replace_range(start..end, &text);
+            if !self.replace_checked(start..end, &text, cx) {
+                return;
+            }
             start + text.len()
         } else {
             let Some((caret, _)) = chips::delete_token(
@@ -863,22 +1104,27 @@ impl TextInput {
         }
         self.close_paste_peek(cx);
         self.is_selecting = true;
-        let offset = self.offset_at(self.local(event.position));
-        if event.modifiers.shift {
-            self.select_to(offset, cx);
-        } else {
-            self.move_to(offset, cx);
-        }
+        self.refresh_hit_layout(window);
+        self.apply_hit(
+            self.hit_at(self.local(event.position)),
+            event.modifiers.shift,
+            cx,
+        );
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
         self.is_selecting = false;
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_selecting {
-            let offset = self.offset_at(self.local(event.position));
-            self.select_to(offset, cx);
+            self.refresh_hit_layout(window);
+            self.apply_hit(self.hit_at(self.local(event.position)), true, cx);
         }
     }
 
@@ -925,36 +1171,67 @@ impl TextInput {
         }
     }
 
-    fn vertical_target(&self, rows: i32) -> usize {
-        let cursor = self.cursor_offset();
-        let Some(caret) = self.point_for_offset(cursor) else {
-            return cursor;
+    fn vertical_target(&self, rows: i32) -> CaretHit {
+        let Some(caret) = self.cursor_point(&self.lines, self.line_height) else {
+            return CaretHit {
+                offset: self.cursor_offset(),
+                wrap_start: self.caret_at_wrap_start,
+            };
         };
-        let y = caret.y + self.line_height * rows as f32;
+        let y = caret.y + self.line_height * (rows as f32 + 0.5);
         let bottom = self
             .lines
             .last()
             .map_or(px(0.), |line| line.top + line.height(self.line_height));
         if y < px(0.) {
-            return 0;
+            return CaretHit::plain(0);
         }
         if y >= bottom {
-            return self.content.len();
+            return CaretHit::plain(self.content.len());
         }
-        self.offset_at(point(caret.x, y))
+        self.hit_at(point(caret.x, y))
     }
 
-    /// Content offsets of the paragraph that holds the cursor.
+    /// Refresh byte positions after an edit, using the field's last painted metrics.
+    fn refresh_hit_layout(&mut self, window: &Window) {
+        if !self.lines.is_empty() {
+            return;
+        }
+        if let Some(shaped) = self.shaped.get_mut().as_ref() {
+            let mut style = shaped.key.clone();
+            style.width = self.wrap_width.filter(|_| self.multiline).or(style.width);
+            self.line_height = style.line_height;
+            self.lines = self.build_lines(window, &style);
+        }
+    }
+
+    /// Content offsets of the wrapped row that holds the cursor.
     fn line_bounds_at_cursor(&self) -> (usize, usize) {
         let display = self.to_display(self.cursor_offset());
         let line = line_index_in(&self.lines, display);
         match line.and_then(|index| self.lines.get(index)) {
-            Some(line) => {
-                let start = self.to_content(line.start);
-                let end = self.to_content(line.start + line.shaped.text.len());
+            Some(line) if !self.content.is_empty() => {
+                let row = self
+                    .cursor_point(&self.lines, self.line_height)
+                    .map_or(px(0.), |point| point.y - line.top);
+                let y = row + self.line_height * 0.5;
+                let edge = |x| {
+                    let index = line
+                        .shaped
+                        .closest_index_for_position(point(x, y), self.line_height)
+                        .unwrap_or_else(|nearest| nearest);
+                    self.to_content(line.start + index)
+                };
+                (edge(-Pixels::MAX), edge(Pixels::MAX))
+            }
+            _ => {
+                let cursor = self.cursor_offset();
+                let start = self.content[..cursor].rfind('\n').map_or(0, |at| at + 1);
+                let end = self.content[cursor..]
+                    .find('\n')
+                    .map_or(self.content.len(), |at| cursor + at);
                 (start, end)
             }
-            None => (0, self.content.len()),
         }
     }
 
@@ -974,13 +1251,25 @@ impl TextInput {
                 .nth(index)
                 .map_or(self.content.len(), |(byte, _)| byte)
         } else {
-            offset.min(self.content.len())
+            self.content
+                .floor_char_boundary(offset.min(self.content.len()))
         }
     }
 
-    /// Bounds-relative position of a content offset's caret, in the layout last painted.
-    fn point_for_offset(&self, offset: usize) -> Option<Point<Pixels>> {
-        self.caret_in(&self.lines, self.line_height, offset)
+    fn cursor_point(&self, lines: &[Line], line_height: Pixels) -> Option<Point<Pixels>> {
+        let cursor = self.cursor_offset();
+        if self.caret_at_wrap_start {
+            let display = self.to_display(cursor);
+            let line = &lines[line_index_in(lines, display)?];
+            let at = display.saturating_sub(line.start);
+            let wrap = line.shaped.wrap_boundaries().iter().position(|boundary| {
+                line.shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index == at
+            });
+            if let Some(row) = wrap {
+                return Some(point(px(0.), line.top + line_height * (row + 1) as f32));
+            }
+        }
+        self.caret_in(lines, line_height, cursor)
     }
 
     /// Bounds-relative position of a content offset's caret in `lines`, which may be newer than
@@ -998,10 +1287,10 @@ impl TextInput {
         Some(point(position.x, position.y + line.top))
     }
 
-    /// Content offset closest to a bounds-relative position.
-    fn offset_at(&self, position: Point<Pixels>) -> usize {
+    /// Caret closest to a bounds-relative position, including its side of a soft wrap.
+    fn hit_at(&self, position: Point<Pixels>) -> CaretHit {
         if self.content.is_empty() || self.lines.is_empty() {
-            return 0;
+            return CaretHit::plain(0);
         }
         let index = self
             .lines
@@ -1014,8 +1303,18 @@ impl TextInput {
             .shaped
             .closest_index_for_position(local, self.line_height)
             .unwrap_or_else(|nearest| nearest);
+        let row = (local.y / self.line_height) as usize;
+        let wrap_start = row
+            .checked_sub(1)
+            .and_then(|previous| line.shaped.wrap_boundaries().get(previous))
+            .is_some_and(|boundary| {
+                line.shaped.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index == within
+            });
         let display = line.start + within.min(line.shaped.text.len());
-        self.to_content(display)
+        CaretHit {
+            offset: self.to_content(display),
+            wrap_start,
+        }
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -1070,34 +1369,23 @@ impl TextInput {
         self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
     }
 
-    /// Shaped paragraphs for the current text at `width`. Each paragraph
-    /// keeps its display offset so offsets map back to the content.
-    fn build_lines(&self, window: &mut Window, width: Option<Pixels>) -> Vec<Line> {
-        // A single-line field never wraps; it scrolls instead.
-        let width = if self.multiline { width } else { None };
-        let style = window.text_style();
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let (text, color): (SharedString, Hsla) = if self.content.is_empty() {
-            (
-                self.placeholder.clone(),
-                Theme::for_appearance(window.appearance()).muted,
-            )
+    /// Shape the current text with the field's metrics and track paragraph byte offsets.
+    fn build_lines(&self, window: &Window, style: &ShapeKey) -> Vec<Line> {
+        let text: SharedString = if self.content.is_empty() {
+            self.placeholder.clone()
         } else if self.masked {
-            (
-                self.content
-                    .chars()
-                    .map(|_| MASK)
-                    .collect::<String>()
-                    .into(),
-                style.color,
-            )
+            self.content
+                .chars()
+                .map(|_| MASK)
+                .collect::<String>()
+                .into()
         } else {
-            (self.content.clone().into(), style.color)
+            self.content.clone().into()
         };
         let base = TextRun {
             len: text.len(),
-            font: style.font(),
-            color,
+            font: style.font.clone(),
+            color: style.color,
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -1112,10 +1400,10 @@ impl TextInput {
         let runs = runs_for(text.len(), &base, marked);
         let shaped = window
             .text_system()
-            .shape_text(text, font_size, &runs, width, None)
+            .shape_text(text, style.font_size, &runs, style.width, None)
             .map(|lines| lines.into_iter().collect::<Vec<WrappedLine>>())
             .unwrap_or_default();
-        let line_height = window.line_height();
+        let line_height = style.line_height;
         let mut start = 0;
         let mut top = px(0.);
         let mut built = Vec::with_capacity(shaped.len());
@@ -1137,7 +1425,12 @@ impl TextInput {
     fn shape_key(&self, window: &Window, width: Option<Pixels>) -> ShapeKey {
         let style = window.text_style();
         let color = if self.content.is_empty() {
-            Theme::for_appearance(window.appearance()).muted
+            let muted = Theme::for_appearance(window.appearance()).muted;
+            if self.faint_placeholder {
+                muted.opacity(0.7)
+            } else {
+                muted
+            }
         } else {
             style.color
         };
@@ -1162,8 +1455,8 @@ impl TextInput {
         if let Some(shaped) = cache.as_ref().filter(|shaped| shaped.key == key) {
             return (shaped.lines.clone(), shaped.rows);
         }
-        let lines = self.build_lines(window, width);
-        let line_height = window.line_height();
+        let lines = self.build_lines(window, &key);
+        let line_height = key.line_height;
         let rows = lines.last().map_or(1, |line| {
             (line.top / line_height).round() as usize + line.shaped.wrap_boundaries().len() + 1
         });
@@ -1335,8 +1628,10 @@ impl EntityInputHandler for TextInput {
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(
@@ -1363,7 +1658,10 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let range = self.whole_chips(range);
-        self.content.replace_range(range.clone(), new_text);
+        if !self.replace_checked(range.clone(), new_text, cx) {
+            return;
+        }
+        self.invalidate_hit_layout();
         self.prune_chips();
         self.mention_dismissed = false;
         self.recalled_prompt = None;
@@ -1390,11 +1688,17 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        self.refresh_hit_layout(window);
         let range = self.range_from_utf16(&range_utf16);
-        let caret = self.point_for_offset(range.start)?;
+        let position = if range.start == self.cursor_offset() {
+            self.cursor_point(&self.lines, self.line_height)
+        } else {
+            self.caret_in(&self.lines, self.line_height, range.start)
+        };
+        let caret = position?;
         Some(Bounds::new(
             point(
                 bounds.left() + caret.x - self.scroll_for_mouse(),
@@ -1407,12 +1711,13 @@ impl EntityInputHandler for TextInput {
     fn character_index_for_point(
         &mut self,
         position: Point<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        self.refresh_hit_layout(window);
         // Only a point inside the field maps to text; the text is then read at its scrolled place.
         self.bounds?.localize(&position)?;
-        Some(self.offset_to_utf16(self.offset_at(self.local(position))))
+        Some(self.offset_to_utf16(self.hit_at(self.local(position)).offset))
     }
 }
 
@@ -1520,10 +1825,15 @@ impl Element for InputElement {
             // The width the layout gives this field. Before the width is known, the text is
             // measured at the width it was last painted at, so the estimate matches the paint.
             let width = known.width.or(definite(available.width));
+            // A sizing pass can hand the field no width, or only the padding of an empty box
+            // around it. Wrapping there makes every glyph a row and grows the field to its
+            // maximum, so the text wraps only at its own width or its painted one, and only
+            // when that is at least a pixel wide. Without either it is measured unwrapped.
+            let real = |width: Pixels| (width >= px(1.)).then_some(width);
             let wrap = known
                 .width
-                .or(field.wrap_width)
-                .or(definite(available.width));
+                .and_then(real)
+                .or(field.wrap_width.and_then(real));
             let (_, rows) = field.shaped(window, wrap);
             let mut height = line_height * rows as f32;
             if let Some(max) = field.max_height {
@@ -1560,7 +1870,7 @@ impl Element for InputElement {
         } else {
             px(0.)
         };
-        let caret = input.caret_in(&lines, line_height, input.cursor_offset());
+        let caret = input.cursor_point(&lines, line_height);
         let mut scroll_y = within(input.scroll_y, max_scroll_y);
         if input.reveal_caret {
             if let Some(caret) = caret {
@@ -1713,9 +2023,16 @@ impl Element for InputElement {
             for selection in prepaint.selections.drain(..) {
                 window.paint_quad(selection);
             }
+            // Keep the insertion caret at the start of an empty field without
+            // painting it over the first glyph of the placeholder.
+            let placeholder_gap = if self.input.read(cx).content.is_empty() {
+                px(3.)
+            } else {
+                px(0.)
+            };
             for line in &prepaint.lines {
                 let origin = point(
-                    bounds.origin.x - prepaint.scroll_x,
+                    bounds.origin.x - prepaint.scroll_x + placeholder_gap,
                     bounds.origin.y + line.top - prepaint.scroll_y,
                 );
                 line.shaped
@@ -1772,92 +2089,65 @@ pub(crate) fn paint_chip_face(
     kind: &ChipKind,
     theme: Theme,
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
 ) {
+    // Agents are names only: no icon, and their token has no em space for one.
+    if matches!(kind, ChipKind::Agent { .. }) {
+        return;
+    }
     let x = pill.left() + px(2.);
     let y = pill.top() + (pill.size.height - px(12.)) / 2.;
-    if let ChipKind::Agent { name } = kind {
-        let (hue, initial) = mentions::agent_face(name);
-        window.paint_quad(gpui::quad(
-            Bounds::new(point(x, y), size(px(12.), px(12.))),
-            px(3.6),
-            crate::motion::mix(theme.bg, hue, 0.17),
-            px(1.),
-            hue.opacity(0.24),
-            gpui::BorderStyle::default(),
-        ));
-        let run = TextRun {
-            len: initial.len(),
-            font: window.text_style().font(),
-            color: crate::motion::mix(theme.text, hue, 0.7),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let initial = window
-            .text_system()
-            .shape_line(initial.into(), px(6.), &[run], None);
-        initial
-            .paint(
-                point(x + (px(12.) - initial.width) / 2., y),
-                px(12.),
-                window,
-                cx,
-            )
-            .ok();
-    } else {
-        let mut path = gpui::PathBuilder::stroke(px(0.95));
-        // The desktop's file-code glyph at 12px, within the token's leading em space.
-        let at = |a: f32, b: f32| point(x + px(a * 0.5), y + px(b * 0.5));
-        if matches!(kind, ChipKind::Quote { .. }) {
-            // Keep a clear gap before the label's opening quote.
-            for x in [-2., 7.] {
-                path.move_to(at(x + 5., 20.));
-                path.line_to(at(x + 8., 17.));
-                path.line_to(at(x + 10., 12.));
-                path.line_to(at(x + 10., 6.));
-                path.line_to(at(x + 3., 6.));
-                path.line_to(at(x + 3., 13.));
-                path.line_to(at(x + 10., 13.));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, theme.muted);
-            }
-            return;
-        }
-        path.move_to(at(6., 2.));
-        for (a, b) in [
-            (14., 2.),
-            (20., 8.),
-            (20., 20.),
-            (18., 22.),
-            (6., 22.),
-            (4., 20.),
-            (4., 4.),
-            (6., 2.),
-        ] {
-            path.line_to(at(a, b));
-        }
-        path.move_to(at(14., 2.));
-        path.line_to(at(14., 8.));
-        path.line_to(at(20., 8.));
-        if matches!(kind, ChipKind::File { .. } | ChipKind::Editor { .. }) {
-            for (a, b) in [(10., 12.), (14., 12.)] {
-                let step = if a == 10. { -2. } else { 2. };
-                path.move_to(at(a, b));
-                path.line_to(at(a + step, b + 2.));
-                path.line_to(at(a, b + 4.));
-            }
-        }
-        if matches!(kind, ChipKind::Paste { .. }) {
-            for y in [12., 16.] {
-                path.move_to(at(8., y));
-                path.line_to(at(16., y));
-            }
+    let mut path = gpui::PathBuilder::stroke(px(0.95));
+    // The desktop's file-code glyph at 12px, within the token's leading em space.
+    let at = |a: f32, b: f32| point(x + px(a * 0.5), y + px(b * 0.5));
+    if matches!(kind, ChipKind::Quote { .. }) {
+        // Keep a clear gap before the label's opening quote.
+        for x in [-2., 7.] {
+            path.move_to(at(x + 5., 20.));
+            path.line_to(at(x + 8., 17.));
+            path.line_to(at(x + 10., 12.));
+            path.line_to(at(x + 10., 6.));
+            path.line_to(at(x + 3., 6.));
+            path.line_to(at(x + 3., 13.));
+            path.line_to(at(x + 10., 13.));
         }
         if let Ok(path) = path.build() {
-            window.paint_path(path, theme.secondary);
+            window.paint_path(path, theme.muted);
         }
+        return;
+    }
+    path.move_to(at(6., 2.));
+    for (a, b) in [
+        (14., 2.),
+        (20., 8.),
+        (20., 20.),
+        (18., 22.),
+        (6., 22.),
+        (4., 20.),
+        (4., 4.),
+        (6., 2.),
+    ] {
+        path.line_to(at(a, b));
+    }
+    path.move_to(at(14., 2.));
+    path.line_to(at(14., 8.));
+    path.line_to(at(20., 8.));
+    if matches!(kind, ChipKind::File { .. } | ChipKind::Editor { .. }) {
+        for (a, b) in [(10., 12.), (14., 12.)] {
+            let step = if a == 10. { -2. } else { 2. };
+            path.move_to(at(a, b));
+            path.line_to(at(a + step, b + 2.));
+            path.line_to(at(a, b + 4.));
+        }
+    }
+    if matches!(kind, ChipKind::Paste { .. }) {
+        for y in [12., 16.] {
+            path.move_to(at(8., y));
+            path.line_to(at(16., y));
+        }
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, theme.secondary);
     }
 }
 
@@ -1881,7 +2171,7 @@ mod tests {
             input.pick_mention(file, cx);
             assert_eq!(input.chips.len(), 2);
             assert_eq!(input.chips[0].label(), "research/pipeline.py · L12–20");
-            assert_eq!(input.chips[1].label(), input.chips[0].label());
+            assert_eq!(input.chips[1].label(), "research/pipeline.py · L12–20");
             assert_ne!(input.chips[1].token(), input.chips[0].token());
             let first = input.chips[0].clone();
             assert!(input.delete_chip(DeleteDirection::Backward, cx));
@@ -1948,6 +2238,18 @@ mod tests {
         assert_eq!(step(Some(1), true), None);
         assert_eq!(step(Some(1), false), Some((Some(0), "Newest")));
         assert_eq!(step(Some(0), false), Some((None, "")));
+    }
+
+    #[gpui::test]
+    fn hit_offsets_cannot_split_a_utf8_character(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| TextInput::new(cx, "", true, false));
+        input.update(cx, |input, cx| {
+            input.set_text("éx", cx);
+            let hit = input.to_content(1);
+            input.move_to(hit, cx);
+            input.replace_content(None, "!", cx);
+            assert_eq!(input.text(), "!éx");
+        });
     }
 
     #[test]

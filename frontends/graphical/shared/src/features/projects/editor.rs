@@ -8,14 +8,7 @@ mod history;
 mod input;
 mod language;
 mod layout;
-mod link;
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    not(feature = "device-store"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 mod projection;
 mod quick_open;
@@ -25,67 +18,70 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 pub(crate) use discard::DiscardHost;
-pub(crate) use link::{parse as parse_link, EditorLink};
+use kanto_frontend_shared::editor::link::EditorLink;
 pub(crate) use store::{EditorScope, EditorStore};
 pub(crate) use tabs::EditorTabs;
 
 use crate::{
+    components::shared::icons::LineIcon,
     models::AppState,
-    primitives::controls::{Button, Div},
+    primitives::controls::{Aside, Button, Div},
 };
 use dioxus::prelude::*;
 use explorer::Row;
-use kanto_client::projects::git::GitConnection;
-use kanto_contracts::projects::git::{
-    context::GitHeadState, GitQuery, GitQueryRequest, GitQueryResult, GitScope,
-};
+use kanto_contracts::projects::language::LanguageOperation;
 
-/// The project editor: an activity bar, the Explorer tree, file tabs and the
-/// text surface. Keep `store` above workspace tabs/Settings. Hidden panes do not reload buffers.
+/// The project editor, laid out like the design mock: file tabs over the code, a
+/// status row under it, and the History / Explorer side panel on the right. Keep
+/// `store` above workspace tabs/Settings. Hidden panes do not reload buffers.
 #[component]
 pub(crate) fn EditorPane(
     app: Signal<AppState>,
     scope: Option<EditorScope>,
-    mut store: Signal<EditorStore>,
+    store: Signal<EditorStore>,
     active: bool,
     #[props(default)] phone: bool,
-    #[props(default)] desktop: bool,
+    /// Phone: the top bar's back button.
+    #[props(default)]
+    on_back: Option<EventHandler<()>>,
 ) -> Element {
-    let mut explorer_open = use_signal(|| false);
     // Authority loss may temporarily remove the caller's current context. Keep
     // the SAME native receiver below; only fresh scope + verification can
     // expose it. This retained address is custody, never read/effect authority.
     let retained = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None::<EditorScope>)));
-    // The Explorer width is remembered per viewer and loads once this editor mounts.
-    let mut side_width = use_signal(|| {
-        if desktop {
-            220.0
-        } else {
-            layout::DEFAULT_WIDTH
-        }
-    });
+    // A width the viewer dragged the side panel to, remembered per viewer. Until
+    // then the panel takes the mock's share of the pane.
+    let mut side_width = use_signal(|| None::<f64>);
+    let mut measured_side = use_signal(|| 0.0_f64);
     let mut resize = use_signal(|| None::<Resize>);
-    // The bottom panel is closed until the viewer opens it with Ctrl+J or a problem count.
-    let panel = use_signal(|| None::<PanelTab>);
-    let mut tree_open = use_signal(|| true);
+    // Wide panes show the side panel until it is closed; narrow ones (600px and
+    // under) show it on demand, or while no file is open.
+    let mut pane_width = use_signal(|| 0.0_f64);
+    let mut tree_closed = use_signal(|| false);
+    let mut tree_open = use_signal(|| false);
+    let mut history = use_signal(|| false);
     let mut go_to_file = use_signal(|| false);
+    let mut files_sheet = use_signal(|| false);
+    // Markdown files open on their preview; Source is chosen per file.
+    let mut sources = use_signal(std::collections::HashSet::<String>::new);
     use_future(move || async move {
         if let Some(width) = layout::load().await {
             if let Ok(mut current) = side_width.try_write() {
-                *current = width;
+                *current = Some(width);
             }
         }
     });
     if let Some(scope) = &scope {
         *retained.borrow_mut() = Some(scope.clone());
     }
+    let panel_keys = crate::features::workspace::panel_keys::use_listener();
     let verified = crate::features::workspace::use_verified_source(
         app,
         active && scope.as_ref().is_some_and(|s| s.current(&app.read())),
     );
     let fresh = scope.is_some();
     let Some(scope) = scope.or_else(|| retained.borrow().clone()) else {
-        return rsx! { Div { class: "p-4 text-sm text-kanto-muted", role: "status", "Choose a project to open files." } };
+        return rsx! { Div { class: "kanto-editor-notice", role: "status", "Choose a project to open files." } };
     };
     // Keep the actual receiver/model mounted while private projections are
     // unverified. Neither a cached label nor a hidden DOM node is read authority.
@@ -94,13 +90,11 @@ pub(crate) fn EditorPane(
     let snapshot = store.read();
     let workspace = snapshot.view(&scope);
     let selected = workspace.and_then(|w| w.selected);
-    let error = workspace.filter(|_| exposed).and_then(|w| w.error.clone());
-    let pending = workspace.is_some_and(|w| w.pending_open.is_some());
+    let composing = selected.is_some_and(|i| snapshot.documents[i].buffer.composing());
     let tabs: Vec<(usize, String, String, bool)> = snapshot
-        .documents
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.resource == scope.resource() && !d.closed)
+        .open_files(&scope)
+        .into_iter()
+        .filter_map(|i| snapshot.documents.get(i).map(|d| (i, d)))
         .map(|(i, d)| {
             let path = if exposed {
                 d.buffer.target.path.clone()
@@ -114,317 +108,502 @@ pub(crate) fn EditorPane(
         .filter(|_| exposed)
         .map(|i| snapshot.documents[i].buffer.target.path.clone());
     drop(snapshot);
-    let (min, max, width) = (layout::MIN_WIDTH, layout::MAX_WIDTH, side_width());
+    let blocked = !current || composing;
+    let narrow = phone || (pane_width() > 0.0 && pane_width() <= NARROW_PANE);
+    let show_tree = if narrow {
+        tree_open() || selected_path.is_none()
+    } else {
+        !tree_closed()
+    };
+    let markdown = selected_path.as_deref().is_some_and(is_markdown);
+    let preview = markdown
+        && selected_path
+            .as_ref()
+            .is_some_and(|path| !sources.read().contains(path));
+    let tab_order: Vec<usize> = tabs.iter().map(|(index, ..)| *index).collect();
+    let title = selected_path
+        .as_deref()
+        .map(file_name)
+        .unwrap_or_else(|| "Editor".into());
+    let side_style = side_width()
+        .filter(|_| !narrow)
+        .map(|width| format!("--editor-side-width:{width}px"));
+    let (min, max) = (layout::MIN_WIDTH, layout::MAX_WIDTH);
+    let now = side_width().unwrap_or(measured_side());
+    // Leader then E, O, [, ] or X on the editor tab the panel shows, with the
+    // same rules as the Files button, Go to file and the file tabs.
+    if current {
+        let scope = scope.clone();
+        let order = tab_order.clone();
+        let files_ready = !composing && !(narrow && selected_path.is_none());
+        panel_keys.listen(move |key| {
+            use crate::features::workspace::panel_keys::PanelKey;
+            let (mut tree_open, mut tree_closed, mut go_to_file) =
+                (tree_open, tree_closed, go_to_file);
+            match key {
+                PanelKey::Files if files_ready => {
+                    if narrow {
+                        tree_open.toggle();
+                    } else {
+                        tree_closed.toggle();
+                    }
+                }
+                PanelKey::GoToFile if !blocked => go_to_file.set(true),
+                PanelKey::PreviousFile | PanelKey::NextFile if !blocked => {
+                    let Some(at) =
+                        selected.and_then(|index| order.iter().position(|i| *i == index))
+                    else {
+                        return;
+                    };
+                    let next = if key == PanelKey::PreviousFile {
+                        (at + order.len() - 1) % order.len()
+                    } else {
+                        (at + 1) % order.len()
+                    };
+                    controller::select(app, store, &scope, order[next]);
+                }
+                PanelKey::CloseFile if !blocked => {
+                    if let Some(index) = selected {
+                        controller::request_close(app, store, scope.clone(), index);
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
     rsx! {
         style { dangerous_inner_html: include_str!("editor/editor.css") }
-        Div { class: "kanto-source-editor", "data-phone": phone.to_string(), "data-explorer": explorer_open().to_string(), "inert": (!current).then_some("true"), aria_label: "Project editor",
-            "data-desktop": desktop.to_string(), "data-tree": tree_open().to_string(),
-            if phone { style { dangerous_inner_html: include_str!("editor/phone.css") } }
-            if !exposed { p { role: "status", "Editor contents are hidden until you sign in again. Your text and Undo history were kept." } }
+        if phone { style { dangerous_inner_html: include_str!("editor/phone.css") } }
+        Div { class: "kanto-source-editor", "data-phone": phone.to_string(), "inert": (!current).then_some("true"), aria_label: "Project editor",
+            onresize: move |event: ResizeEvent| {
+                if let Ok(size) = event.data().get_border_box_size() {
+                    if (size.width - *pane_width.peek()).abs() > 0.5 { pane_width.set(size.width); }
+                }
+            },
+            // Ctrl/Cmd+S saves the selected file wherever focus is in the editor, and
+            // Ctrl/Cmd+P goes to a file. The text receiver handles Save first.
+            onkeydown: { let scope = scope.clone(); move |event: KeyboardEvent| {
+                let modifiers = event.modifiers();
+                let command = modifiers.intersects(Modifiers::CONTROL | Modifiers::META)
+                    && !modifiers.contains(Modifiers::ALT)
+                    && !event.is_composing();
+                let key = |name: &str| matches!(event.key(), Key::Character(ref key) if key.eq_ignore_ascii_case(name));
+                if let (true, Some(index)) = (command && key("s"), selected) {
+                    event.prevent_default();
+                    controller::save(app, store, scope.clone(), index);
+                }
+                if command && key("p") {
+                    event.prevent_default(); event.stop_propagation();
+                    go_to_file.set(true);
+                }
+            } },
             if scope.checkout_id.is_some() {
                 p { class: "kanto-editor-error", role: "status", "Files aren't available for this checkout." }
+            } else if !exposed {
+                p { class: "kanto-editor-feedback", role: "status", "Editor contents are hidden until you sign in again. Your text and Undo history were kept." }
             }
-            Div { class: "kanto-ide",
+            Div { class: "kanto-editor-layout", "data-tree": if show_tree { "open" } else { "closed" }, "data-narrow": narrow.to_string(), style: side_style,
                 onpointermove: move |event: PointerEvent| {
                     if let Some(drag) = resize() {
                         let delta = event.client_coordinates().x - drag.start_x;
-                        side_width.set(layout::clamp(drag.start_width + if desktop { -delta } else { delta }));
+                        side_width.set(Some(layout::clamp(drag.start_width - delta)));
                     }
                 },
                 onpointerup: move |_| end_resize(resize, side_width),
                 onpointercancel: move |_| end_resize(resize, side_width),
                 onpointerleave: move |_| end_resize(resize, side_width),
-                // Ctrl/Cmd+S saves the selected file wherever focus is in the editor.
-                // The text receiver handles it first and stops it there.
-                onkeydown: { let scope = scope.clone(); move |event: KeyboardEvent| {
-                    let modifiers = event.modifiers();
-                    let save = modifiers.intersects(Modifiers::CONTROL | Modifiers::META)
-                        && !modifiers.contains(Modifiers::ALT)
-                        && !event.is_composing()
-                        && matches!(event.key(), Key::Character(ref key) if key.eq_ignore_ascii_case("s"));
-                    if let (true, Some(index)) = (save, selected) {
-                        event.prevent_default();
-                        controller::save(app, store, scope.clone(), index);
-                    }
-                    let toggle = modifiers.contains(Modifiers::CONTROL)
-                        && !modifiers.contains(Modifiers::ALT)
-                        && !event.is_composing()
-                        && matches!(event.key(), Key::Character(ref key) if key.eq_ignore_ascii_case("j"));
-                    if toggle {
-                        event.prevent_default();
-                        let mut panel = panel;
-                        let next = if panel.peek().is_some() { None } else { Some(if desktop { PanelTab::Terminal } else { PanelTab::Problems }) };
-                        panel.set(next);
-                    }
-                    if desktop && modifiers.intersects(Modifiers::CONTROL | Modifiers::META)
-                        && !modifiers.contains(Modifiers::ALT) && !event.is_composing()
-                        && matches!(event.key(), Key::Character(ref key) if key.eq_ignore_ascii_case("p")) {
-                        event.prevent_default(); event.stop_propagation();
-                        go_to_file.set(true);
-                    }
-                } },
-                Div { class: "kanto-ide-activity", aria_label: "Activity bar",
-                    Button { r#type: "button", class: "kanto-ide-activity-item", aria_label: "Explorer", title: "Explorer", aria_pressed: "true",
-                        crate::components::shared::icons::MatchIcon { name: "folder" } }
-                    Button { r#type: "button", class: "kanto-ide-activity-item", aria_label: "Search", title: "Search", disabled: true,
-                        crate::components::shared::icons::MatchIcon { name: "search" } }
-                    Button { r#type: "button", class: "kanto-ide-activity-item", aria_label: "Problems", title: "Problems", disabled: !current,
-                        onclick: move |_| { let mut panel = panel; panel.set(Some(PanelTab::Problems)); },
-                        crate::components::shared::icons::MatchIcon { name: "alert" } }
-                }
-                ExplorerPane { app, store, scope: scope.clone(), exposed, active: current, selected: selected_path.clone(), width, desktop, go_to_file }
-                Div { class: "kanto-ide-splitter", role: "separator", aria_orientation: "vertical", aria_label: "Resize Explorer",
-                    aria_valuemin: "{min}", aria_valuemax: "{max}", aria_valuenow: "{width}", tabindex: "0",
-                    onpointerdown: move |event: PointerEvent| {
-                        event.prevent_default();
-                        resize.set(Some(Resize { start_x: event.client_coordinates().x, start_width: side_width() }));
-                    },
-                    onkeydown: move |event: KeyboardEvent| {
-                        let step = match event.key() {
-                            Key::ArrowLeft => if desktop { 16.0 } else { -16.0 },
-                            Key::ArrowRight => if desktop { -16.0 } else { 16.0 },
-                            _ => return,
-                        };
-                        event.prevent_default();
-                        let next = layout::clamp(side_width() + step);
-                        side_width.set(next);
-                        spawn(layout::save(next));
-                    },
-                }
-                Div { class: "kanto-ide-main",
-                    if let Some(error) = error { p { class: "kanto-editor-error", role: "alert", "{error}" } }
-                    Div { class: "kanto-editor-file-tabs", role: "tablist", aria_label: "Open files",
-                        if phone {
-                            Button { class: "phone-editor-explorer", aria_label: "Explorer", title: "Explorer", aria_pressed: explorer_open(), onclick: move |_| explorer_open.toggle(),
-                                svg { width: "16", height: "16", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.5", "aria-hidden": "true",
-                                    rect { x: "3", y: "3", width: "18", height: "18", rx: "2" }
-                                    path { d: "M15 3v18" }
+                Div { class: "kanto-editor-main",
+                    if phone {
+                        header { class: "phone-tool-top kanto-editor-phonebar",
+                            if let Some(on_back) = on_back {
+                                Button { r#type: "button", class: "kanto-editor-phonebar-icon", aria_label: "Back to chat", onclick: move |_| on_back.call(()),
+                                    LineIcon { size: 20, path { d: "m12 19-7-7 7-7" } path { d: "M19 12H5" } }
                                 }
                             }
+                            h2 { title: selected_path.clone(), "{title}" }
+                            Button { r#type: "button", class: "kanto-editor-phonebar-icon", aria_label: "Files", aria_haspopup: "dialog", disabled: !current || composing,
+                                onclick: move |_| files_sheet.set(true),
+                                FolderTreeIcon { size: 20 }
+                            }
                         }
-                        for (index, label, path, dirty) in tabs {
-                            Div { key: "{index}", class: match (selected == Some(index), dirty) { (true, true) => "kanto-editor-file selected dirty", (true, false) => "kanto-editor-file selected", (false, true) => "kanto-editor-file dirty", (false, false) => "kanto-editor-file" }, role: "presentation",
-                                Button { id: file_tab_id(&scope, index), r#type: "button", role: "tab", class: "kanto-editor-file-tab",
-                                    aria_selected: (selected == Some(index)).to_string(), title: "{path}", disabled: !current,
-                                    onclick: { let scope = scope.clone(); move |_| controller::select(app, store, &scope, index) },
-                                    if phone {
-                                        svg { class: "phone-editor-file-icon", width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.5", "aria-hidden": "true",
-                                            path { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6m-10 4-3 3 3 3m4-6 3 3-3 3" }
+                    } else {
+                        Div { class: "kanto-editor-tabbar", "data-focus-region": "true", "data-focus-entry": "selected",
+                            Div { class: "kanto-editor-file-tabs", role: "tablist", aria_label: "Open files",
+                                for (index, label, path, dirty) in tabs.clone() {
+                                    {
+                                        let is_selected = selected == Some(index);
+                                        let order = tab_order.clone();
+                                        rsx! {
+                                            Div { key: "{index}", class: if is_selected { "kanto-editor-file-tab active" } else { "kanto-editor-file-tab" }, role: "presentation",
+                                                Button { id: file_tab_id(&scope, index), r#type: "button", role: "tab", class: "kanto-editor-file-tab-main",
+                                                    aria_selected: is_selected.to_string(), tabindex: if is_selected { "0" } else { "-1" }, title: "{path}", disabled: blocked,
+                                                    onclick: { let scope = scope.clone(); move |_| controller::select(app, store, &scope, index) },
+                                                    onmousedown: { let scope = scope.clone(); move |event: MouseEvent| {
+                                                        if event.trigger_button() == Some(dioxus::html::input_data::MouseButton::Auxiliary) {
+                                                            event.prevent_default();
+                                                            controller::request_close(app, store, scope.clone(), index);
+                                                        }
+                                                    } },
+                                                    onkeydown: { let scope = scope.clone(); move |event: KeyboardEvent| {
+                                                        if event.is_composing() || event.modifiers().intersects(Modifiers::CONTROL | Modifiers::META | Modifiers::ALT) { return; }
+                                                        let at = order.iter().position(|i| *i == index).unwrap_or(0);
+                                                        let next = match event.key() {
+                                                            Key::ArrowRight => at.saturating_add(1).min(order.len().saturating_sub(1)),
+                                                            Key::ArrowLeft => at.saturating_sub(1),
+                                                            Key::Home => 0,
+                                                            Key::End => order.len().saturating_sub(1),
+                                                            Key::Delete => {
+                                                                event.prevent_default(); event.stop_propagation();
+                                                                controller::request_close(app, store, scope.clone(), index);
+                                                                return;
+                                                            }
+                                                            _ => return,
+                                                        };
+                                                        event.prevent_default(); event.stop_propagation();
+                                                        if let Some(target) = order.get(next).copied() {
+                                                            controller::select(app, store, &scope, target);
+                                                            crate::primitives::focus::current().request(&file_tab_id(&scope, target));
+                                                        }
+                                                    } },
+                                                    span { class: "kanto-editor-file-tab-icon", style: "color:{file_tint(&path)}", FileIcon { path: path.clone(), size: 14 } }
+                                                    span { class: "kanto-editor-file-tab-name", "{label}" }
+                                                    if dirty { span { class: "kanto-modified-dot", role: "img", aria_label: "Unsaved changes" } }
+                                                }
+                                                Button { r#type: "button", class: "kanto-editor-file-tab-close", tabindex: "-1", aria_label: "Close {label}", title: "Close {label}", disabled: blocked,
+                                                    onclick: { let scope = scope.clone(); move |_| controller::request_close(app, store, scope.clone(), index) },
+                                                    LineIcon { size: 12, stroke: 1.8, path { d: "M18 6 6 18" } path { d: "m6 6 12 12" } }
+                                                }
+                                            }
                                         }
-                                    } else if desktop { crate::components::shared::icons::MatchIcon { name: "file" } }
-                                    span { class: "kanto-editor-file-name", "{label}" }
+                                    }
                                 }
-                                if dirty { span { class: "kanto-editor-dirty", aria_label: "Unsaved", "●" } }
-                                Button { r#type: "button", class: "kanto-editor-close", aria_label: "Close {label}", title: "Close", disabled: !current,
-                                    onclick: { let scope = scope.clone(); move |_| controller::request_close(app, store, scope.clone(), index) },
-                                    "×" }
                             }
-                        }
-                        if desktop {
-                            Button { r#type: "button", class: "kanto-editor-files-toggle", aria_label: "Toggle Explorer", title: "Toggle Explorer",
-                                aria_pressed: tree_open().to_string(), disabled: !current,
-                                onclick: move |_| tree_open.toggle(),
-                                crate::components::shared::icons::IconPanel {} }
+                            Button { r#type: "button", class: "kanto-editor-icon kanto-editor-files-toggle", aria_label: "Files", title: "Files",
+                                aria_expanded: show_tree.to_string(), aria_pressed: show_tree.to_string(),
+                                disabled: !current || composing || (narrow && selected_path.is_none()),
+                                onclick: move |_| { if narrow { tree_open.toggle(); } else { tree_closed.toggle(); } },
+                                FolderTreeIcon { size: 16 }
+                            }
                         }
                     }
                     if let Some(index) = selected {
-                        surface::EditorSurface { key: "{index}", app, store, scope: scope.clone(), index, active: current, exposed }
-                    } else if desktop {
-                        Div { class: "kanto-editor-empty",
-                            p { "No file open" }
-                            small { "Pick a file, or press Ctrl+P to search." }
-                            Button { r#type: "button", class: "kanto-editor-history-refresh", disabled: !current, onclick: move |_| go_to_file.set(true), "Go to file…" }
+                        Div { class: "kanto-editor-code", "data-focus-region": "true", "data-focus-main": "true",
+                            "data-focus-entry": (!preview).then_some("Source text input"),
+                            if markdown && exposed {
+                                Div { class: "kanto-editor-float",
+                                    Div { class: "kanto-segmented", role: "group", aria_label: "View",
+                                        Button { r#type: "button", aria_pressed: preview.to_string(), disabled: composing,
+                                            onclick: { let path = selected_path.clone(); move |_| if let Some(path) = &path { sources.write().remove(path); } },
+                                            "Preview" }
+                                        Button { r#type: "button", aria_pressed: (!preview).to_string(), disabled: composing,
+                                            onclick: { let path = selected_path.clone(); move |_| if let Some(path) = &path { sources.write().insert(path.clone()); } },
+                                            "Source" }
+                                    }
+                                }
+                            }
+                            Div { class: "kanto-editor-source", hidden: preview,
+                                surface::EditorSurface { key: "{index}", app, store, scope: scope.clone(), index, active: current && !preview, exposed }
+                            }
+                            if preview {
+                                MarkdownPreview { store, index }
+                            }
+                            StatusRow { app, store, scope: scope.clone(), index, exposed, active: current, phone }
                         }
                     } else {
-                        p { class: "p-4 text-sm text-kanto-muted", "Choose a file in Explorer. Edits stay local until Save." }
+                        Div { class: "kanto-editor-empty", "data-focus-region": "true", "data-focus-main": "true",
+                            p { class: "kanto-editor-empty-title", "No file open" }
+                            Button { r#type: "button", class: "kanto-button", disabled: blocked, onclick: move |_| go_to_file.set(true), "Go to file…" }
+                        }
                     }
-                    if desktop && exposed && go_to_file() {
-                        quick_open::QuickOpen { app, store, scope: scope.clone(), selected, active: current, on_close: move |_| go_to_file.set(false) }
+                    if exposed && go_to_file() {
+                        quick_open::QuickOpen { key: "{scope.view}:{scope.project_directory_id}", app, store, scope: scope.clone(), selected, active: current,
+                            on_close: move |_| { go_to_file.set(false); tree_open.set(false); } }
                     }
-                    if exposed && panel().is_some() {
-                        BottomPanel { app, store, scope: scope.clone(), index: selected, panel, active: current, desktop, phone }
+                }
+                if !narrow && show_tree {
+                    Div { class: "kanto-editor-splitter", role: "separator", aria_orientation: "vertical", aria_label: "Resize side panel",
+                        aria_valuemin: "{min}", aria_valuemax: "{max}", aria_valuenow: "{now}", tabindex: "0",
+                        onpointerdown: move |event: PointerEvent| {
+                            event.prevent_default();
+                            let start = side_width.peek().unwrap_or(*measured_side.peek());
+                            resize.set(Some(Resize { start_x: event.client_coordinates().x, start_width: start }));
+                        },
+                        onkeydown: move |event: KeyboardEvent| {
+                            let step = match event.key() {
+                                Key::ArrowLeft => 16.0,
+                                Key::ArrowRight => -16.0,
+                                _ => return,
+                            };
+                            event.prevent_default();
+                            let next = layout::clamp(side_width.peek().unwrap_or(*measured_side.peek()) + step);
+                            side_width.set(Some(next));
+                            spawn(layout::save(next));
+                        },
+                    }
+                }
+                Aside { class: "kanto-editor-tree", aria_label: "Explorer", "data-focus-region": "true", "data-focus-entry": "selected",
+                    onresize: move |event: ResizeEvent| {
+                        if let Ok(size) = event.data().get_border_box_size() {
+                            if size.width > 0.0 && (size.width - *measured_side.peek()).abs() > 0.5 { measured_side.set(size.width); }
+                        }
+                    },
+                    Div { class: "kanto-explorer-head",
+                        Div { class: "kanto-segmented", role: "group", aria_label: "Side panel",
+                            Button { r#type: "button", aria_pressed: history().to_string(), onclick: move |_| history.set(true), "History" }
+                            Button { r#type: "button", aria_pressed: (!history()).to_string(), onclick: move |_| history.set(false), "Explorer" }
+                        }
+                    }
+                    if history() {
+                        Div { class: "kanto-explorer-scroll",
+                            history::History { app, scope: scope.clone(), active: current && show_tree }
+                        }
+                    } else {
+                        ExplorerPane { app, store, scope: scope.clone(), exposed, active: current, blocked, selected: selected_path.clone(), go_to_file,
+                            on_open: move |_| tree_open.set(false) }
                     }
                 }
             }
-            StatusBar { app, store, index: selected, exposed, scope: scope.clone(), panel, phone, desktop, path: selected_path.unwrap_or_default() }
-            if desktop {
-                Button { r#type: "button", class: "kanto-editor-terminal-toggle", title: "Toggle terminal", aria_expanded: (panel() == Some(PanelTab::Terminal)).to_string(),
-                    disabled: !current,
-                    onclick: move |_| { let mut panel = panel; let next = if panel() == Some(PanelTab::Terminal) { None } else { Some(PanelTab::Terminal) }; panel.set(next); },
-                    svg { width: "14", height: "14", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.65", "aria-hidden": "true", path { d: "m4 5 7 7-7 7m9 0h7" } }
-                    "Terminal"
-                }
-            }
+        }
+        if phone && files_sheet() {
+            FilesSheet { app, store, scope: scope.clone(), tabs, selected, blocked,
+                on_close: move |_| files_sheet.set(false),
+                on_go_to_file: move |_| { files_sheet.set(false); go_to_file.set(true); } }
         }
     }
 }
 
-/// The tabs of the panel under the editor.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PanelTab {
-    Problems,
-    Terminal,
+/// At this pane width and under, the side panel floats over the code on demand.
+const NARROW_PANE: f64 = 600.0;
+
+fn is_markdown(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    matches!(extension.as_deref(), Some("md" | "markdown" | "mdx"))
 }
 
-/// The panel under the open file: the Problems the server reported for it, and a terminal.
+/// A Markdown file's preview, from the text in the editor (unsaved edits too).
 #[component]
-fn BottomPanel(
-    app: Signal<AppState>,
-    store: Signal<EditorStore>,
-    scope: EditorScope,
-    index: Option<usize>,
-    panel: Signal<Option<PanelTab>>,
-    active: bool,
-    desktop: bool,
-    phone: bool,
-) -> Element {
-    let Some(tab) = panel() else {
-        return rsx! {};
-    };
-    let problems = index
-        .and_then(|i| {
-            store
-                .read()
-                .documents
-                .get(i)
-                .map(|d| d.language.diagnostics.len())
-        })
-        .unwrap_or(0);
+fn MarkdownPreview(store: Signal<EditorStore>, index: usize) -> Element {
+    let content = store
+        .read()
+        .documents
+        .get(index)
+        .map(|d| d.buffer.source())
+        .unwrap_or_default();
     rsx! {
-        Div { class: "kanto-editor-panel", aria_label: "Panel",
-            Div { class: "kanto-editor-panel-tabs", role: "tablist",
-                Button { r#type: "button", role: "tab", class: "kanto-editor-panel-tab", aria_selected: (tab == PanelTab::Problems).to_string(),
-                    onclick: move |_| { let mut panel = panel; panel.set(Some(PanelTab::Problems)); },
-                    "Problems"
-                    span { class: "kanto-editor-panel-count", "{problems}" }
-                }
-                Button { r#type: "button", role: "tab", class: "kanto-editor-panel-tab", aria_selected: (tab == PanelTab::Terminal).to_string(),
-                    onclick: move |_| { let mut panel = panel; panel.set(Some(PanelTab::Terminal)); },
-                    "Terminal"
-                }
-                Button { r#type: "button", class: "kanto-editor-panel-close", aria_label: "Close panel", title: "Close panel",
-                    onclick: move |_| { let mut panel = panel; panel.set(None); }, "×" }
-            }
-            {match (tab, index) {
-                (PanelTab::Problems, Some(index)) => rsx! { language::ProblemsList { app, store, scope: scope.clone(), index } },
-                (PanelTab::Problems, None) => rsx! { p { class: "kanto-editor-problems-empty", role: "status", "Choose a file to see its problems." } },
-                (PanelTab::Terminal, _) => rsx! { PanelTerminal { app, scope: scope.clone(), active, desktop, phone } },
-            }}
+        Div { class: "kanto-editor-preview", tabindex: "0", role: "region", aria_label: "Preview",
+            crate::features::conversations::transcript::Markdown { content, class: "kanto-editor-preview-body" }
         }
     }
 }
 
-/// The status bar under the editor: the caret, the file's language and its problem count.
+/// The row under the code: the path, Save while there are edits, the caret and
+/// the language, which opens Code assistance.
 #[component]
-fn StatusBar(
+fn StatusRow(
     app: Signal<AppState>,
     store: Signal<EditorStore>,
-    index: Option<usize>,
-    exposed: bool,
     scope: EditorScope,
-    panel: Signal<Option<PanelTab>>,
+    index: usize,
+    exposed: bool,
+    active: bool,
     phone: bool,
-    desktop: bool,
-    path: String,
 ) -> Element {
-    let branch = use_signal(|| None::<String>);
-    use_effect(use_reactive((&exposed, &scope), move |(exposed, scope)| {
-        if exposed && !desktop {
-            load_branch(app, branch, scope);
+    let mut menu = use_signal(|| false);
+    let gate = crate::components::mobile::sheet::use_sheet_gate();
+    let shown = exposed
+        .then(|| {
+            let state = store.read();
+            state.documents.get(index).map(|d| {
+                let (line, column) = d.buffer.position(d.buffer.selections()[0].head);
+                (
+                    d.buffer.target.path.clone(),
+                    line + 1,
+                    column + 1,
+                    d.buffer.dirty(),
+                    d.custody.is_some(),
+                    d.pending_save.is_some(),
+                    d.buffer.composing(),
+                    language_name(buffer::language_id(&d.buffer.target.path)),
+                )
+            })
+        })
+        .flatten();
+    let Some((path, line, column, dirty, held, saving, composing, language)) = shown else {
+        return rsx! { Div { class: "kanto-editor-status" } };
+    };
+    let save_scope = scope.clone();
+    rsx! {
+        Div { class: "kanto-editor-status",
+            if !phone { span { class: "kanto-editor-path", aria_label: "File path", title: "{path}", "{path}" } }
+            if held { span { "Unconfirmed" } }
+            else if saving { span { "Saving…" } }
+            else if dirty {
+                Button { r#type: "button", class: "kanto-button", disabled: composing || !active,
+                    onclick: move |_| controller::save(app, store, save_scope.clone(), index), "Save" }
+            }
+            span { class: "grow" }
+            span { class: "kanto-editor-cursor", "Ln {line}, Col {column}" }
+            if phone {
+                Button { r#type: "button", class: "kanto-editor-language-trigger", aria_haspopup: "dialog", onclick: move |_| menu.set(true), "{language}" }
+            } else {
+                if menu() {
+                    Button { r#type: "button", class: "kanto-editor-language-backdrop", tabindex: "-1", aria_label: "Close code assistance",
+                        onclick: move |_| menu.set(false) }
+                }
+                details { class: "kanto-editor-language", open: menu(),
+                    onkeydown: move |event: KeyboardEvent| {
+                        if event.key() == Key::Escape && menu() {
+                            event.prevent_default(); event.stop_propagation(); menu.set(false);
+                        }
+                    },
+                    summary { title: "Code assistance",
+                        onclick: move |event: MouseEvent| { event.prevent_default(); menu.toggle(); },
+                        "{language}" }
+                    if menu() {
+                        Div { class: "kanto-editor-language-body",
+                            CodeAssistance { app, store, scope: scope.clone(), index, active, composing }
+                        }
+                    }
+                }
+            }
         }
-    }));
-    let shown = index.filter(|_| exposed).and_then(|i| {
+        if phone && menu() {
+            crate::components::mobile::sheet::Sheet { label: "{language}", gate, on_close: move |_| menu.set(false),
+                h2 { class: "kanto-editor-sheet-title", "{language}" }
+                CodeAssistance { app, store, scope: scope.clone(), index, active, composing }
+            }
+        }
+    }
+}
+
+/// Code assistance for the open file: what its language server answers at the
+/// caret, the problems it reported, and a way to end a request in flight.
+#[component]
+fn CodeAssistance(
+    app: Signal<AppState>,
+    store: Signal<EditorStore>,
+    scope: EditorScope,
+    index: usize,
+    active: bool,
+    composing: bool,
+) -> Element {
+    let details = {
         let state = store.read();
-        state.documents.get(i).map(|d| {
-            let (line, column) = d.buffer.position(d.buffer.selections()[0].head);
+        state.documents.get(index).map(|d| {
+            let head = d.buffer.selections()[0].head;
             (
-                line + 1,
-                column + 1,
-                d.buffer.selections().len(),
-                d.buffer.dirty(),
-                language_name(buffer::language_id(&d.buffer.target.path)),
-                d.language.diagnostics.len(),
+                head,
+                d.language.selected_server.clone(),
+                d.language.lsp.is_some() || d.language.queued.is_some(),
+                d.language
+                    .hover
+                    .as_ref()
+                    .filter(|hover| hover.at == head)
+                    .map(|hover| hover.contents.join("\n\n")),
+                d.language.completion.as_ref().map(|c| {
+                    (
+                        c.items.len(),
+                        c.items
+                            .iter()
+                            .take(3)
+                            .map(|i| i.label.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                }),
             )
         })
-    });
-    if phone {
-        let path = index
-            .filter(|_| exposed)
-            .and_then(|i| {
-                store
-                    .read()
-                    .documents
-                    .get(i)
-                    .map(|d| d.buffer.target.path.clone())
-            })
-            .unwrap_or_default();
-        let language = shown.as_ref().map(|s| s.4.as_str()).unwrap_or("");
-        return rsx! { Div { class: "phone-editor-statusbar",
-            span { title: path.clone(), "{path}" }
-            span { "{language}" }
-            if let Some((line, column, ..)) = &shown { span { "Ln {line}, Col {column}" } }
-        } };
-    }
-    let Some((line, column, cursors, dirty, language, problems)) = shown else {
-        return rsx! {
-            Div { class: "kanto-editor-statusbar", role: "status",
-                Div { if let Some(name) = branch() { span { "Branch {name}" } } }
-            }
-        };
     };
-    let noun = if problems == 1 { "problem" } else { "problems" };
+    let Some((head, server, pending, hover, completion)) = details else {
+        return rsx! {};
+    };
+    let can_request = active && !composing && !pending;
+    let hover_scope = scope.clone();
+    let completion_scope = scope.clone();
+    let cancel_scope = scope.clone();
     rsx! {
-        Div { class: "kanto-editor-statusbar", role: "status",
-            Div {
-                if desktop { span { class: "kanto-editor-status-path", "{path}" } }
-                else if let Some(name) = branch() { span { "Branch {name}" } }
-                if !desktop { span { "Ln {line}, Col {column}" } }
-                if cursors > 1 { span { "{cursors} cursors" } }
-                if dirty { span { "Unsaved" } }
+        details { class: "kanto-editor-language-panel", open: true,
+            summary { "Code assistance" }
+            if let Some(server) = server { p { class: "kanto-editor-language-server", "{server}" } }
+            Div { class: "kanto-editor-language-actions",
+                Button { r#type: "button", class: "kanto-button", disabled: !can_request,
+                    onclick: move |_| language::ask(app, store, &hover_scope, index, LanguageOperation::Hover { offset: head as u32 }),
+                    "Hover at caret" }
+                Button { r#type: "button", class: "kanto-button", disabled: !can_request,
+                    onclick: move |_| language::ask(app, store, &completion_scope, index, LanguageOperation::Completion { offset: head as u32 }),
+                    "Completion preview" }
+                Button { r#type: "button", class: "kanto-button", disabled: !active || !pending,
+                    onclick: move |_| language::cancel(app, store, &cancel_scope, index),
+                    "Cancel request" }
             }
-            Div {
-                if desktop { span { "Ln {line}, Col {column}" } }
-                span { "{language}" }
-                Button { r#type: "button", class: "kanto-editor-statusbar-problems", aria_label: "Problems: {problems}",
-                    onclick: move |_| { let mut panel = panel; panel.set(Some(PanelTab::Problems)); },
-                    "{problems} {noun}" }
+            if pending { p { role: "status", "Waiting…" } }
+            if hover.is_some() || completion.is_some() {
+                Div { class: "kanto-editor-language-result",
+                    if let Some(hover) = hover { pre { "{hover}" } }
+                    if let Some((count, labels)) = completion {
+                        p { if count == 1 { "1 suggestion" } else { "{count} suggestions" } }
+                        pre { {labels.join("\n")} }
+                    }
+                }
+            }
+            details { class: "kanto-editor-language-problems",
+                summary { "Problems" }
+                language::ProblemsList { app, store, scope: scope.clone(), index }
             }
         }
     }
 }
 
-/// The tab id of the editor panel's terminal. Dock Terminal tabs have ids of their own, so this
-/// one is a terminal of its own.
-const PANEL_TERMINAL_TAB: u64 = u64::MAX;
-
-/// The panel's terminal for the chat on screen, once a project is ready and the chat is saved.
+/// Phone: the open files, and Go to file, behind the top bar's Files button.
 #[component]
-fn PanelTerminal(
+fn FilesSheet(
     app: Signal<AppState>,
+    store: Signal<EditorStore>,
     scope: EditorScope,
-    active: bool,
-    desktop: bool,
-    phone: bool,
+    tabs: Vec<(usize, String, String, bool)>,
+    selected: Option<usize>,
+    blocked: bool,
+    on_close: EventHandler<()>,
+    on_go_to_file: EventHandler<()>,
 ) -> Element {
-    let terminal = crate::features::terminal::terminal_scope(&app.read(), PANEL_TERMINAL_TAB).map(
-        |terminal| crate::features::terminal::TerminalScope {
-            // The composition epoch moves with the chat and project, as the editor's does.
-            epoch: scope.chat_epoch,
-            ..terminal
-        },
-    );
-    match (crate::features::workspace::terminal_store(), terminal) {
-        (Some(store), Some(terminal)) => rsx! {
-            crate::features::terminal::TerminalPane { app, scope: terminal, store, active, desktop, phone, phone_controls: phone }
-        },
-        _ => rsx! { UnavailableTerminal {} },
+    let gate = crate::components::mobile::sheet::use_sheet_gate();
+    rsx! {
+        crate::components::mobile::sheet::Sheet { label: "Files", gate, variant: "tools", on_close,
+            h2 { class: "kanto-editor-sheet-title", "Files" }
+            ul { class: "phone-tool-list", aria_label: "Open files",
+                if tabs.is_empty() { li { class: "kanto-editor-sheet-empty", "No files open" } }
+                for (index, label, path, _) in tabs {
+                    li { key: "{index}", class: "phone-tool-card",
+                        Button { class: "phone-tool-open", r#type: "button", aria_current: (selected == Some(index)).then_some("page"),
+                            onclick: { let scope = scope.clone(); move |_| {
+                                if gate.swallowed() { return; }
+                                controller::select(app, store, &scope, index);
+                                on_close.call(());
+                            } },
+                            span { class: "phone-tool-icon", style: "color:{file_tint(&path)}", FileIcon { path: path.clone(), size: 16 } }
+                            span { class: "phone-tool-text",
+                                span { class: "phone-tool-name", "{label}" }
+                                span { class: "phone-tool-where", "{path}" }
+                            }
+                            if selected == Some(index) {
+                                span { class: "kanto-editor-sheet-check", LineIcon { size: 16, path { d: "M20 6 9 17l-5-5" } } }
+                            }
+                        }
+                        Button { class: "phone-tool-close", r#type: "button", aria_label: "Close {label}", disabled: blocked,
+                            onclick: { let scope = scope.clone(); move |_| { if !gate.swallowed() { controller::request_close(app, store, scope.clone(), index); } } },
+                            LineIcon { size: 16, stroke: 1.8, path { d: "M18 6 6 18" } path { d: "m6 6 12 12" } }
+                        }
+                    }
+                }
+                li { class: "phone-tool-card",
+                    Button { class: "phone-tool-open", r#type: "button", disabled: blocked,
+                        onclick: move |_| { if !gate.swallowed() { on_go_to_file.call(()); } },
+                        span { class: "phone-tool-icon", LineIcon { size: 16, path { d: "m21 21-4.34-4.34" } circle { cx: "11", cy: "11", r: "8" } } }
+                        span { class: "phone-tool-text", span { class: "phone-tool-name", "Go to file…" } }
+                    }
+                }
+            }
+        }
     }
-}
-
-/// Shown where no terminal can run: no project is ready, or the chat is not saved yet.
-#[component]
-fn UnavailableTerminal() -> Element {
-    rsx! { p { class: "kanto-editor-problems-empty", role: "status", "Open a project and save this chat to use the terminal." } }
 }
 
 /// The name a language is shown with, such as Rust for rust.
@@ -436,71 +615,22 @@ fn language_name(language_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The branch the project's folder is on, for the status bar. The status bar reads it when it shows.
-fn load_branch(app: Signal<AppState>, mut branch: Signal<Option<String>>, scope: EditorScope) {
-    let source = crate::features::run_view::capture(app);
-    spawn(async move {
-        let result = async {
-            source.revalidate().await?;
-            let request = GitQueryRequest {
-                scope: GitScope {
-                    runtime_id: scope.binding.runtime_id.clone(),
-                    project_directory_id: scope.project_directory_id.clone(),
-                    chat_id: None,
-                },
-                query: GitQuery::Context,
-                expected_state: None,
-            };
-            source.endpoint()?.git_query(request).await
-        }
-        .await;
-        if !source.current() || !scope.current(&app.peek()) {
-            return;
-        }
-        if let Ok(GitQueryResult::Context(context)) = result {
-            branch.set(branch_of(&context.head));
-        }
-    });
-}
-
-/// The branch the head names, or what the head is when it is not on a branch.
-pub(crate) fn branch_of(head: &GitHeadState) -> Option<String> {
-    match head {
-        GitHeadState::Attached { reference, .. } | GitHeadState::Unborn { reference } => Some(
-            reference
-                .strip_prefix("refs/heads/")
-                .unwrap_or(reference.as_str())
-                .to_owned(),
-        ),
-        GitHeadState::Detached { object_id } => Some(format!(
-            "detached {}",
-            object_id.get(..7).unwrap_or(object_id.as_str())
-        )),
-        GitHeadState::Unavailable => None,
-    }
-}
-
-/// The Explorer side panel. The root folder loads once per visible editor; other
-/// folders load when they are expanded.
+/// The Explorer: its tools (Collapse folders, Go to file, the working copy) and
+/// the file tree. The root folder loads once per visible editor; other folders
+/// load when they are expanded.
 #[component]
 fn ExplorerPane(
     app: Signal<AppState>,
-    store: Signal<EditorStore>,
+    mut store: Signal<EditorStore>,
     scope: EditorScope,
     exposed: bool,
     active: bool,
+    blocked: bool,
     selected: Option<String>,
-    width: f64,
-    desktop: bool,
     mut go_to_file: Signal<bool>,
+    on_open: EventHandler<()>,
 ) -> Element {
-    let branch = use_signal(|| None::<String>);
-    let mut history_open = use_signal(|| false);
-    use_effect(use_reactive((&exposed, &scope), move |(exposed, scope)| {
-        if desktop && exposed {
-            load_branch(app, branch, scope);
-        }
-    }));
+    let mut root_open = use_signal(|| true);
     let project = app
         .read()
         .projects
@@ -542,50 +672,48 @@ fn ExplorerPane(
         .into_iter()
         .map(|row| (format!("{row:?}"), row))
         .collect();
+    let collapse_scope = scope.clone();
     rsx! {
-        Div { class: "kanto-ide-side", style: "width:{width}px", aria_label: "Explorer",
-            if desktop {
-                Div { class: "kanto-ide-side-title", role: "group", aria_label: "Explorer view",
-                    Button { r#type: "button", aria_pressed: history_open().to_string(), disabled: !active,
-                        onclick: move |_| history_open.set(true), "History" }
-                    Button { r#type: "button", aria_pressed: (!history_open()).to_string(), disabled: !active,
-                        onclick: move |_| history_open.set(false), "Explorer" }
+        Div { class: "kanto-explorer-tools",
+            Button { r#type: "button", class: "kanto-editor-icon", aria_label: "Collapse folders", title: "Collapse folders", disabled: blocked,
+                onclick: move |_| {
+                    if collapse_scope.current(&app.peek()) { store.write().workspace(&collapse_scope).explorer.collapse_all(); }
+                },
+                LineIcon { size: 15,
+                    path { d: "M10 5h11" } path { d: "M10 12h11" } path { d: "M10 19h11" }
+                    path { d: "m3 10 3-3-3-3" } path { d: "m3 20 3-3-3-3" }
                 }
-            } else { span { class: "kanto-ide-side-title", "Explorer" } }
-            if desktop && history_open() {
-                history::History { app, scope: scope.clone(), active: active && exposed }
             }
-            if desktop && !history_open() {
-                Div { class: "kanto-editor-tree-tools",
-                    Button { r#type: "button", class: "kanto-editor-tree-icon", aria_label: "Collapse folders", title: "Collapse folders", disabled: !active,
-                        onclick: { let scope = scope.clone(); move |_| {
-                            if scope.current(&app.peek()) { store.write().workspace(&scope).explorer.collapse_all(); }
-                        } },
-                        svg { width: "15", height: "15", view_box: "0 0 24 24", style: crate::components::shared::icons::OUTLINE_ICON_STYLE, "aria-hidden": "true",
-                            path { d: "m3 3 3 3-3 3m0 6 3 3-3 3M10 6h11M10 12h11M10 18h11" }
-                        }
-                    }
-                    Button { r#type: "button", class: "kanto-editor-tree-icon", aria_label: "Go to file", title: "Go to file (Ctrl+P)", aria_keyshortcuts: "Control+P Meta+P", disabled: !active,
-                        onclick: move |_| go_to_file.toggle(),
-                        crate::components::shared::icons::MatchIcon { name: "search" }
-                    }
-                    if let Some(name) = branch().filter(|_| exposed) {
-                        span { class: "kanto-editor-tree-branch", title: "Branch {name}. Worktree switching isn't available for the editor yet.",
-                            svg { width: "13", height: "13", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.65", "aria-hidden": "true",
-                                circle { cx: "6", cy: "5", r: "3" } circle { cx: "6", cy: "19", r: "3" } circle { cx: "18", cy: "6", r: "3" }
-                                path { d: "M6 8v8m12-7a9 9 0 0 1-9 9" }
+            Button { r#type: "button", class: "kanto-editor-icon", aria_label: "Go to file", title: "Go to file (Ctrl+P)", aria_keyshortcuts: "Control+P Meta+P", disabled: blocked,
+                onclick: move |_| go_to_file.set(true),
+                LineIcon { size: 15, path { d: "m21 21-4.34-4.34" } circle { cx: "11", cy: "11", r: "8" } }
+            }
+            // Which branch and worktree the Editor shows; the agent and Terminal follow the same working copy.
+            Div { class: "kanto-explorer-branch",
+                crate::features::projects::worktrees::WorktreePicker { app }
+            }
+        }
+        Div { class: "kanto-explorer-scroll",
+            Div { class: "kanto-tree", role: "tree", aria_label: "Project files",
+                if !project.is_empty() {
+                    Button { r#type: "button", class: "kanto-tree-row", "data-kind": "root", role: "treeitem", aria_level: "1",
+                        aria_expanded: root_open().to_string(), style: "--depth:0",
+                        onclick: move |_| root_open.toggle(),
+                        span { class: "kanto-tree-chevron", Chevron { open: root_open() } }
+                        span { class: "kanto-tree-icon",
+                            LineIcon { size: 15,
+                                path { d: "M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" }
+                                path { d: "m3.3 7 8.7 5 8.7-5" }
+                                path { d: "M12 22V12" }
                             }
-                            span { "{name}" }
                         }
+                        span { class: "kanto-tree-name", "{project}" }
                     }
                 }
-                Div { class: "kanto-editor-tree-context",
-                    strong { crate::components::shared::icons::MatchIcon { name: "folder" } "{project}" }
-                }
-            }
-            Div { class: "kanto-ide-tree", aria_label: "Project files", hidden: desktop && history_open(),
-                for (key, row) in rows {
-                    TreeRow { key: "{key}", app, store, scope: scope.clone(), row, selected: selected.clone(), active }
+                if root_open() || project.is_empty() {
+                    for (key, row) in rows {
+                        TreeRow { key: "{key}", app, store, scope: scope.clone(), row, selected: selected.clone(), active: !blocked, on_open }
+                    }
                 }
             }
         }
@@ -600,6 +728,7 @@ fn TreeRow(
     row: Row,
     selected: Option<String>,
     active: bool,
+    on_open: EventHandler<()>,
 ) -> Element {
     match row {
         Row::Folder {
@@ -608,46 +737,177 @@ fn TreeRow(
             depth,
             expanded,
         } => rsx! {
-            Button { r#type: "button", class: "kanto-ide-row", style: "--depth:{depth}", aria_expanded: expanded.to_string(), disabled: !active,
+            Button { r#type: "button", class: "kanto-tree-row", "data-kind": "dir", role: "treeitem", aria_level: "{depth + 2}",
+                style: "--depth:{depth + 1}", aria_expanded: expanded.to_string(), disabled: !active,
                 onclick: { let scope = scope.clone(); move |_| explorer::toggle(app, store, scope.clone(), path.clone()) },
-                span { class: "kanto-ide-caret", aria_hidden: "true", if expanded { "▾" } else { "▸" } }
-                crate::components::shared::icons::MatchIcon { name: "folder" }
-                span { class: "kanto-ide-name", "{name}" }
+                span { class: "kanto-tree-chevron", Chevron { open: expanded } }
+                span { class: "kanto-tree-icon", FolderIcon { open: expanded } }
+                span { class: "kanto-tree-name", "{name}" }
             }
         },
         Row::File { path, name, depth } => {
             let is_selected = selected.as_deref() == Some(path.as_str());
+            let dirty = {
+                let state = store.read();
+                state.documents.iter().any(|d| {
+                    d.resource == scope.resource()
+                        && !d.closed
+                        && d.buffer.target.path == path
+                        && d.buffer.dirty()
+                })
+            };
             rsx! {
-                Button { r#type: "button", class: if is_selected { "kanto-ide-row selected" } else { "kanto-ide-row" },
-                    style: "--depth:{depth}", title: "{path}", aria_current: is_selected.then_some("true"), disabled: !active,
-                    onclick: { let scope = scope.clone(); move |_| { controller::open_path(app, store, scope.clone(), path.clone()); } },
-                    crate::components::shared::icons::MatchIcon { name: "file" }
-                    span { class: "kanto-ide-name", "{name}" }
+                Button { r#type: "button", class: "kanto-tree-row", "data-kind": "file", "data-selected": is_selected.to_string(), role: "treeitem",
+                    aria_level: "{depth + 2}", aria_selected: is_selected.to_string(),
+                    style: "--depth:{depth + 1}", title: "{path}", disabled: !active,
+                    onclick: { let scope = scope.clone(); let path = path.clone(); move |_| {
+                        controller::open_from_tree(app, store, scope.clone(), path.clone(), None);
+                        on_open.call(());
+                    } },
+                    span { class: "kanto-tree-chevron" }
+                    span { class: "kanto-tree-icon", style: "color:{file_tint(&path)}", FileIcon { path: path.clone(), size: 15 } }
+                    span { class: "kanto-tree-name", "{name}" }
+                    if dirty { span { class: "kanto-modified-dot", role: "img", aria_label: "Unsaved changes" } }
                 }
             }
         }
         Row::Plain { name, depth, .. } => rsx! {
-            Div { class: "kanto-ide-row kanto-ide-plain", style: "--depth:{depth}",
-                span { class: "kanto-ide-name", "{name}" }
+            Div { class: "kanto-tree-row kanto-tree-plain", style: "--depth:{depth + 1}",
+                span { class: "kanto-tree-chevron" }
+                span { class: "kanto-tree-name", "{name}" }
             }
         },
         Row::Note { text, depth, .. } => rsx! {
-            Div { class: "kanto-ide-note", style: "--depth:{depth}", "{text}" }
+            Div { class: "kanto-tree-note", style: "--depth:{depth + 1}", "{text}" }
+        },
+        Row::Loading { depth, .. } => rsx! {
+            Div { class: "kanto-tree-note", style: "--depth:{depth + 1}", crate::components::shared::loading::LoadingMark { label: "Loading folder" } }
         },
         Row::Retry { path, depth } => rsx! {
-            Div { class: "kanto-ide-note", style: "--depth:{depth}",
-                Button { r#type: "button", class: "kanto-button kanto-ide-action", disabled: !active,
+            Div { class: "kanto-tree-note", style: "--depth:{depth + 1}",
+                Button { r#type: "button", class: "kanto-button kanto-tree-action", disabled: !active,
                     onclick: { let scope = scope.clone(); move |_| explorer::list(app, store, scope.clone(), path.clone(), None) },
                     "Try again" }
             }
         },
         Row::More { path, depth, busy } => rsx! {
-            Div { class: "kanto-ide-note", style: "--depth:{depth}",
-                Button { r#type: "button", class: "kanto-button kanto-ide-action", disabled: !active || busy,
+            Div { class: "kanto-tree-note", style: "--depth:{depth + 1}",
+                Button { r#type: "button", class: "kanto-button kanto-tree-action sk-busy-control", disabled: !active || busy, aria_busy: busy,
                     onclick: { let scope = scope.clone(); move |_| explorer::list_next(app, store, scope.clone(), path.clone()) },
-                    if busy { "Loading…" } else { "Show more" } }
+                    crate::features::settings::kit::BusyLabel { label: "Show more", busy } }
             }
         },
+    }
+}
+
+#[component]
+fn Chevron(open: bool) -> Element {
+    rsx! {
+        LineIcon { size: 14, stroke: 1.8,
+            if open { path { d: "m6 9 6 6 6-6" } } else { path { d: "m9 18 6-6-6-6" } }
+        }
+    }
+}
+
+#[component]
+fn FolderIcon(open: bool) -> Element {
+    rsx! {
+        LineIcon { size: 15,
+            if open {
+                path { d: "m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" }
+            } else {
+                path { d: "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" }
+            }
+        }
+    }
+}
+
+#[component]
+fn FolderTreeIcon(size: u32) -> Element {
+    rsx! {
+        LineIcon { size,
+            path { d: "M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" }
+            path { d: "M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" }
+            path { d: "M3 5a2 2 0 0 0 2 2h3" }
+            path { d: "M3 3v13a2 2 0 0 0 2 2h3" }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileKind {
+    Code,
+    Text,
+    Config,
+    Plain,
+}
+
+fn extension(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn file_kind(path: &str) -> FileKind {
+    match extension(path).as_str() {
+        "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "svelte" | "css" | "html"
+        | "sh" | "go" | "c" | "h" | "cpp" | "java" | "rb" | "dart" | "kt" | "swift" => {
+            FileKind::Code
+        }
+        "md" | "mdx" | "markdown" | "txt" | "rst" => FileKind::Text,
+        "json" | "toml" | "yaml" | "yml" | "lock" | "ini" | "cfg" | "env" => FileKind::Config,
+        _ => FileKind::Plain,
+    }
+}
+
+/// The colour a file's type icon takes, so a folder can be scanned by type.
+fn file_tint(path: &str) -> &'static str {
+    match extension(path).as_str() {
+        "py" | "ts" | "tsx" | "go" | "c" | "h" | "cpp" => "var(--kanto-link)",
+        "js" | "jsx" | "mjs" | "cjs" | "rs" | "java" | "json" | "toml" | "yaml" | "yml" => {
+            "var(--orange, var(--kanto-text-muted))"
+        }
+        "md" | "mdx" | "css" => "var(--purple, var(--kanto-text-muted))",
+        "svelte" | "html" | "rb" => "var(--kanto-danger)",
+        "sh" => "var(--kanto-success)",
+        _ => "var(--kanto-text-muted)",
+    }
+}
+
+/// The file-type icon: Lucide File, FileCode, FileText or FileCog.
+#[component]
+fn FileIcon(path: String, size: u32) -> Element {
+    let kind = file_kind(&path);
+    rsx! {
+        LineIcon { size,
+            if kind == FileKind::Config {
+                path { d: "M15 8a1 1 0 0 1-1-1V2a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8z" }
+                path { d: "M20 8v12a2 2 0 0 1-2 2h-4.182" }
+                path { d: "m3.305 19.53.923-.382" }
+                path { d: "M4 10.592V4a2 2 0 0 1 2-2h8" }
+                path { d: "m4.228 16.852-.924-.383" }
+                path { d: "m5.852 15.228-.383-.923" }
+                path { d: "m5.852 20.772-.383.924" }
+                path { d: "m8.148 15.228.383-.923" }
+                path { d: "m8.53 21.696-.382-.924" }
+                path { d: "m9.773 16.852.922-.383" }
+                path { d: "m9.773 19.148.922.383" }
+                circle { cx: "7", cy: "18", r: "3" }
+            } else {
+                path { d: "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" }
+                path { d: "M14 2v5a1 1 0 0 0 1 1h5" }
+                if kind == FileKind::Code {
+                    path { d: "M10 12.5 8 15l2 2.5" }
+                    path { d: "m14 12.5 2 2.5-2 2.5" }
+                }
+                if kind == FileKind::Text {
+                    path { d: "M10 9H8" }
+                    path { d: "M16 13H8" }
+                    path { d: "M16 17H8" }
+                }
+            }
+        }
     }
 }
 
@@ -685,34 +945,40 @@ struct Resize {
 }
 
 /// Ends a drag and remembers the width the viewer chose.
-fn end_resize(mut resize: Signal<Option<Resize>>, width: Signal<f64>) {
+fn end_resize(mut resize: Signal<Option<Resize>>, width: Signal<Option<f64>>) {
     if resize.peek().is_some() {
         resize.set(None);
-        spawn(layout::save(*width.peek()));
+        if let Some(width) = *width.peek() {
+            spawn(layout::save(width));
+        }
     }
 }
 
 /// Opens the selected project's Editor tab. The launcher's Editor button uses this.
-pub(crate) fn open_selected_project(app: Signal<AppState>) {
+pub(crate) fn open_selected_project(app: Signal<AppState>) -> bool {
     let project = app.peek().projects.selected_id.clone();
     if let Some(project) = project {
         open_link(
             app,
             EditorLink {
                 project,
-                path: String::new(),
+                path: None,
             },
         );
+        showing(&app.peek()).is_some()
+    } else {
+        false
     }
 }
 
-/// The project picker's value for a registered project: `p:<record>` when it is saved.
+/// The editor is bound to an exact registered directory, not just a project record.
 fn project_value(state: &AppState, id: &str) -> Option<String> {
-    let directory = state.projects.registered.iter().find(|d| d.id == id)?;
-    Some(match directory.record_id {
-        Some(record) if record > 0 => format!("p:{record}"),
-        _ => format!("d:{id}"),
-    })
+    state
+        .projects
+        .registered
+        .iter()
+        .any(|directory| directory.id == id)
+        .then(|| format!("d:{id}"))
 }
 
 /// A chat link opens its project's Editor tab in the chat strip, with the file.
@@ -736,32 +1002,47 @@ pub(crate) fn open_link(mut app: Signal<AppState>, link: EditorLink) {
         )
     };
     let Some(owner) = owner else {
-        app.write().chat.submission_notice = Some("Open a chat to see its project files.".into());
+        crate::features::notice::show(app, "Open a chat to see its project files.");
         return;
     };
-    if !selected {
+    let show = move || {
+        app.with_mut(|state| {
+            if crate::features::chat_sessions::active_owner(state) == Some(owner)
+                && state.projects.selected_id.as_deref() == Some(link.project.as_str())
+            {
+                crate::features::workspace::tabs::show_chat(state);
+                state.projects.editor_tabs.open(owner, &link, label);
+            }
+        });
+    };
+    if selected {
+        show();
+    } else {
         match (value, blocked) {
             (_, Some(reason)) => {
-                app.write().chat.submission_notice = Some(reason.into());
+                crate::features::notice::show(app, reason);
                 return;
             }
             (None, None) => {
-                app.write().chat.submission_notice =
-                    Some("That project isn't on this machine.".into());
+                crate::features::notice::show(app, "That project isn't on this machine.");
                 return;
             }
             (Some(value), None) => {
-                crate::features::projects::controller::select_value(app, value, || {});
+                crate::features::projects::controller::select_for_editor_link(app, &value, show);
             }
         }
     }
-    app.write().projects.editor_tabs.open(owner, &link, label);
 }
 
 /// A chat tab or a sidebar chat takes the main area back from an Editor tab.
 pub(crate) fn show_chat(mut app: Signal<AppState>) {
-    if app.peek().projects.editor_tabs.selected.is_some() {
-        app.write().projects.editor_tabs.show_chat();
+    if app.peek().projects.editor_tabs.selected.is_some()
+        || crate::features::workspace::tabs::showing(&app.peek())
+    {
+        app.with_mut(|state| {
+            crate::features::workspace::tabs::show_chat(state);
+            state.projects.editor_tabs.show_chat();
+        });
     }
 }
 
@@ -774,7 +1055,12 @@ pub(crate) fn select_tab(mut app: Signal<AppState>, id: u64) {
     if active != Some(owner) {
         crate::features::chat_sessions::select(app, owner);
     }
-    app.write().projects.editor_tabs.select(id);
+    app.with_mut(|state| {
+        if crate::features::chat_sessions::active_owner(state) == Some(owner) {
+            crate::features::workspace::tabs::show_chat(state);
+            state.projects.editor_tabs.select(id);
+        }
+    });
 }
 
 /// Closes an Editor tab. Its files stay in the store with their unsaved edits.
@@ -813,42 +1099,36 @@ pub(crate) fn EditorTabView(
     tab: u64,
     #[props(default)] phone: bool,
 ) -> Element {
-    let (label, scope, ready, pending) = {
+    let (label, scope, ready, pending, value, busy, blocked) = {
         let state = app.read();
-        let label = state
-            .projects
-            .editor_tabs
-            .tab(tab)
-            .map(|t| t.label.clone())
-            .unwrap_or_default();
-        let scope = tab_scope(&state, tab);
+        let tab = state.projects.editor_tabs.tab(tab);
+        let label = tab.map(|t| t.label.clone()).unwrap_or_default();
+        let scope = tab.and_then(|t| tab_scope(&state, t.id));
         let ready = scope.as_ref().is_some_and(|scope| scope.current(&state));
-        let pending = state
-            .projects
-            .editor_tabs
-            .tab(tab)
-            .and_then(|t| t.pending_path.clone());
-        (label, scope, ready, pending)
+        let pending = tab.and_then(|t| t.pending_path.clone());
+        let value = tab.and_then(|t| project_value(&state, &t.project));
+        let busy = state.projects.pending.is_some();
+        let blocked = super::blocker(&state);
+        (label, scope, ready, pending, value, busy, blocked)
     };
     let store = crate::features::workspace::editor_store();
-    let status = if app.peek().projects.pending.is_some() {
-        format!("Opening {label}…")
-    } else {
-        format!("Choose {label} to open its files.")
-    };
-    // Another open may still be running. Its end re-runs the effect for a queued file.
-    let opening = match (store, scope.as_ref()) {
-        (Some(store), Some(scope)) => store
-            .read()
-            .view(scope)
-            .is_some_and(|w| w.pending_open.is_some()),
-        _ => false,
+    // A queued link waits for both the previous open and native composition to finish.
+    let (opening, composing) = match (store, scope.as_ref()) {
+        (Some(store), Some(scope)) => {
+            let state = store.read();
+            let opening = state.view(scope).is_some_and(|w| w.pending_open.is_some());
+            let composing = state
+                .selected(scope)
+                .is_some_and(|i| state.documents[i].buffer.composing());
+            (opening, composing)
+        }
+        _ => (false, false),
     };
     // A link's file opens once its project is the selected one, then leaves the queue.
     use_effect(use_reactive(
-        (&ready, &pending, &opening),
-        move |(ready, pending, opening)| {
-            let Some(path) = pending.filter(|_| ready && !opening) else {
+        (&ready, &pending, &opening, &composing),
+        move |(ready, pending, opening, composing)| {
+            let Some(path) = pending.filter(|_| ready && !opening && !composing) else {
                 return;
             };
             let Some(scope) = tab_scope(&app.peek(), tab).filter(|s| s.current(&app.peek())) else {
@@ -866,9 +1146,25 @@ pub(crate) fn EditorTabView(
         style { dangerous_inner_html: include_str!("editor/editor.css") }
         Div { class: "kanto-ide-tab", aria_label: "Editor",
             if let (Some(scope), Some(store)) = (scope, store) {
-                EditorPane { app, scope: Some(scope), store, active: true, phone, desktop: !phone }
+                EditorPane { app, scope: Some(scope), store, active: true, phone,
+                    on_back: move |_| show_chat(app) }
+            } else if busy {
+                // The editor is on its way: the one spinner, centred where the editor opens.
+                crate::components::shared::loading::Loading { label: "Opening {label}", class: "h-full" }
             } else {
-                p { class: "p-4 text-sm text-kanto-muted", role: "status", "{status}" }
+                Div { class: "p-4 text-sm",
+                    if let Some(value) = value {
+                        Button { class: "kanto-button", r#type: "button", disabled: blocked.is_some(),
+                            onclick: move |_| super::select_value(app, value.clone(), || {}),
+                            "Open {label}"
+                        }
+                        if let Some(reason) = blocked {
+                            p { class: "text-kanto-muted", role: "status", "{reason}" }
+                        }
+                    } else {
+                        p { class: "text-kanto-muted", role: "status", "That project isn't on this machine." }
+                    }
+                }
             }
             // The chat strip owns tab switching on desktop. A phone has no strip: the
             // tools panel's bottom bar leads back to the chat and the other tools.

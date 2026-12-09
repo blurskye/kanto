@@ -135,23 +135,16 @@ async fn migrate_is_idempotent_and_creates_the_link_tables() {
 }
 
 #[tokio::test]
-async fn project_lookup_creation_and_sidebar_listing() {
+async fn project_creation_and_sidebar_listing() {
     let database = database().await;
-    assert_eq!(
-        project_id_by_title(&database, "Missing").await.unwrap(),
-        None
-    );
     let first = create_project(&database, "Alpha", None).await.unwrap();
     let second = create_project(&database, "Beta", Some("/tmp/beta"))
         .await
         .unwrap();
-    assert_eq!(
-        project_id_by_title(&database, "alpha").await.unwrap(),
-        Some(first)
-    );
     let listed = list_sidebar_projects(&database).await.unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id, second, "newest project first");
+    assert_eq!(listed[1].id, first);
     assert_eq!(listed[1].location, None);
 }
 

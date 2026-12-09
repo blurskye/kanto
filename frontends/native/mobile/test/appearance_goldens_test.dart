@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/appearance_page.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
-import 'package:kanto/src/settings/phone_settings_shell.dart';
 import 'package:kanto/src/theme.dart';
 
 import 'support/fake_bridge.dart';
@@ -22,7 +21,7 @@ void main() {
       await preferences.load();
       addTearDown(preferences.dispose);
       await preferences.update(
-        preferences.value!.copyWith(
+        (saved) => saved.copyWith(
           theme: brightness == Brightness.dark
               ? api.PhoneTheme.dark
               : api.PhoneTheme.light,
@@ -39,28 +38,35 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      for (final label in ['Kanto', 'Accent color', 'Diff colors']) {
-        final rich = tester.widget<RichText>(
-          find.descendant(
-            of: find.text(label),
-            matching: find.byType(RichText),
-          ),
-        );
-        expect(rich.text.style?.fontWeight, FontWeight.w400);
-      }
-      final diff = find.ancestor(
-        of: find.text('Default'),
-        matching: find.byType(PhoneSettingsChoices<int>),
+      final rich = tester.widget<RichText>(
+        find.descendant(
+          of: find.text('Light'),
+          matching: find.byType(RichText),
+        ),
       );
-      expect(tester.getTopLeft(diff).dy, lessThan(844));
-      for (final label in ['Default', 'Colorblind', 'High contrast']) {
+      expect(rich.text.style?.fontWeight, FontWeight.w400);
+      // The theme cards are the mock's window previews, two to a row.
+      expect(
+        tester.getTopLeft(find.text('Kanto')).dy,
+        tester.getTopLeft(find.text('Ocean')).dy,
+      );
+      // Density's segments; tool calls and thinking have a Compact too.
+      for (final label in ['Comfortable', 'Compact']) {
+        await tester.ensureVisible(find.text(label).first);
+        await tester.pumpAndSettle();
         final button = find.ancestor(
-          of: find.text(label),
+          of: find.text(label).first,
           matching: find.byType(TextButton),
         );
         expect(tester.getSize(button).width, greaterThanOrEqualTo(44));
         expect(tester.getSize(button).height, greaterThanOrEqualTo(44));
       }
+      await tester.scrollUntilVisible(
+        find.text('Color scheme'),
+        -200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
       await expectLater(
         find.byType(MaterialApp),
         matchesGoldenFile('goldens/settings_appearance_${brightness.name}.png'),

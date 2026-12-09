@@ -3,6 +3,7 @@ use super::{
     state::{TerminalScope, TerminalStore},
     transport::Calls,
 };
+use crate::primitives::controls::Div;
 use dioxus::prelude::*;
 use kanto_client::terminal::execute;
 use kanto_contracts::projects::terminal::*;
@@ -14,13 +15,7 @@ struct ViewBinding {
     scope: TerminalScope,
     active: bool,
 }
-#[cfg(all(
-    test,
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    not(feature = "device-store"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(test, target_os = "linux", not(target_arch = "wasm32")))]
 mod paired_tests;
 
 #[component]
@@ -53,14 +48,28 @@ pub(crate) fn TerminalPane(
         if active {
             store.write().activate(&effect_scope, effect_owner.clone());
         } else if store.peek().current(&effect_scope, &effect_owner) {
-            store.write().owner = None;
+            store.write().deactivate(&effect_scope, &effect_owner);
         }
     }));
+    let drop_owner = owner.clone();
+    use_drop(move || {
+        if let Ok(mut store) = store.try_write() {
+            if let Some(scope) = store.binding.clone() {
+                store.deactivate(&scope, &drop_owner);
+            }
+        }
+    });
+    let mut retained_stop = use_signal(|| None::<TerminalScope>);
     let mut host = use_signal(|| None::<Rc<MountedData>>);
     let mut measure = use_signal(|| None::<Rc<MountedData>>);
     let mut sink = use_signal(|| None::<Rc<MountedData>>);
-    // The first start asks once, in a small dialog. The answer holds for this terminal.
-    let mut confirm = use_signal(|| false);
+    // The shell starts by itself once the pane is shown to a signed-in owner.
+    let mut exposure = use_signal(|| exposed);
+    use_effect(use_reactive!(|exposed| {
+        if *exposure.peek() != exposed {
+            exposure.set(exposed);
+        }
+    }));
     let driver_owner = owner.clone();
     // The engine picks each call; this loop sends it through the authority gate and hands the reply
     // back. Captured endpoint is NEVER replaced inside a request.
@@ -81,27 +90,42 @@ pub(crate) fn TerminalPane(
                 {
                     continue;
                 }
-                let reset_capture = {
-                    let mut retained = store.write();
-                    let model = retained.model_mut(&captured.scope);
-                    if (model.capture_reset || model.capture_text.len() > 32 * 1024)
-                        && !model.composing
-                        && model.settled()
-                        && (model.capture_reset
-                            || crate::platform::clock::now_nanos()
-                                .saturating_sub(model.last_input_at)
-                                > 1_000_000_000)
-                    {
-                        // A changed controlled value MUST reach the renderer
-                        // before another native input event can use its baseline.
-                        model.capture_reset = true;
-                        model.capture_text.clear();
-                        true
-                    } else {
-                        false
-                    }
+                let still_mounted = |store: Signal<TerminalStore>| {
+                    *binding.peek() == captured
+                        && store.peek().current(&captured.scope, &driver_owner)
                 };
+                let retired = !source.root_current();
+                let reset_capture = !retired
+                    && store.peek().model(&captured.scope).is_some_and(|model| {
+                        !model.composing
+                            && (model.capture_rejected.is_some()
+                                || (model.settled()
+                                    && (model.capture_reset
+                                        || (model.capture_text.len() > 32 * 1024
+                                            && crate::platform::clock::now_nanos()
+                                                .saturating_sub(model.last_input_at)
+                                                > 1_000_000_000))))
+                    });
                 if reset_capture {
+                    if store
+                        .peek()
+                        .model(&captured.scope)
+                        .is_some_and(|m| m.capture_rejected.is_some())
+                    {
+                        // Render the rejected native value before clearing the scratch.
+                        crate::platform::frame::next().await;
+                        crate::platform::frame::next().await;
+                        if !still_mounted(store) {
+                            continue;
+                        }
+                    }
+                    {
+                        let mut retained = store.write();
+                        let model = retained.model_mut(&captured.scope);
+                        model.capture_reset = true;
+                        model.capture_rejected = None;
+                        model.capture_text.clear();
+                    }
                     crate::platform::frame::next().await;
                     crate::platform::frame::next().await;
                     // The signal's borrow ends here, so nothing is held across the await.
@@ -109,26 +133,20 @@ pub(crate) fn TerminalPane(
                     if let Some(element) = target {
                         let _ = element.get_client_rect().await;
                     }
-                    if !source.current()
-                        || *binding.peek() != captured
-                        || !store.peek().current(&captured.scope, &driver_owner)
-                    {
+                    if !still_mounted(store) {
                         continue;
                     }
                     store.write().model_mut(&captured.scope).capture_reset = false;
                 }
                 // Real renderer geometry yields the PTY dimensions; no guessed
                 // character widths. Measurement callbacks are scope/epoch gated.
-                let elements = (host.peek().clone(), measure.peek().clone());
-                if let (Some(host), Some(measure)) = elements {
+                let elements = (!retired).then(|| (host.peek().clone(), measure.peek().clone()));
+                if let Some((Some(host), Some(measure))) = elements {
                     if let (Ok(rect), Ok(cell)) = (
                         host.get_client_rect().await,
                         measure.get_client_rect().await,
                     ) {
-                        if !source.current()
-                            || *binding.peek() != captured
-                            || !store.peek().current(&captured.scope, &driver_owner)
-                        {
+                        if !still_mounted(store) {
                             continue;
                         }
                         if cell.size.width > 0.0
@@ -146,19 +164,46 @@ pub(crate) fn TerminalPane(
                                     .clamp(2.0, MAX_COLS as f64)
                                     as u16,
                             };
-                            store.write().model_mut(&captured.scope).grid = Some(dimensions);
+                            if store.peek().model(&captured.scope).and_then(|m| m.grid)
+                                != Some(dimensions)
+                            {
+                                store.write().model_mut(&captured.scope).grid = Some(dimensions);
+                            }
                         }
                     }
                 }
-                // A retired root may only read or stop; the session holds anything else.
+                // A retired root may only read or stop.
                 let retired = !source.root_current();
+                // A new tab, or one whose shell vanished, starts a shell as soon as it is shown.
+                // One that ended or was refused waits for Start again.
+                if !retired
+                    && *exposure.peek()
+                    && store
+                        .peek()
+                        .model(&captured.scope)
+                        .is_some_and(|m| m.fresh())
+                {
+                    store.write().start(&captured.scope);
+                }
+                if !store
+                    .peek()
+                    .model(&captured.scope)
+                    .is_some_and(|m| m.needs_request(retired))
+                {
+                    continue;
+                }
                 let request = store
                     .write()
                     .model_mut(&captured.scope)
-                    .next_request(retired);
+                    .next_request(retired, &driver_owner);
                 let Some(request) = request else {
                     continue;
                 };
+                let verifies_retained = retired
+                    && matches!(
+                        &request.call,
+                        kanto_frontend_shared::terminal::Call::Read(_)
+                    );
                 let reply = execute(
                     &Calls {
                         source: &source,
@@ -167,6 +212,12 @@ pub(crate) fn TerminalPane(
                     request,
                 )
                 .await;
+                if verifies_retained && still_mounted(store) {
+                    let verified = reply.result.is_ok().then(|| captured.scope.clone());
+                    if *retained_stop.peek() != verified {
+                        retained_stop.set(verified);
+                    }
+                }
                 store.write().model_mut(&captured.scope).finish(reply);
             }
         }
@@ -174,32 +225,49 @@ pub(crate) fn TerminalPane(
     let current = store.read();
     let model = current.model(&scope);
     let shown = model.filter(|_| exposed);
-    let snapshot = shown.and_then(|m| m.session.snapshot().cloned());
-    let screen = snapshot.as_ref().and_then(|s| s.screen.clone());
-    let error = shown.and_then(|m| m.error.clone());
+    let snapshot = shown.and_then(|m| m.session.snapshot());
+    let screen = snapshot.and_then(|s| s.screen.as_ref());
+    let screen_version = snapshot.and_then(|s| {
+        s.screen
+            .as_ref()
+            .map(|screen| (s.session_id.clone(), s.revision, screen.scrollback))
+    });
+    let error = shown.and_then(|m| m.error()).map(str::to_owned);
     let retry_pending = shown.is_some_and(|m| m.session.pending().is_some());
-    let text = shown.map(|m| m.capture_text.clone()).unwrap_or_default();
-    let acknowledgement = model.is_some_and(|m| m.acknowledgement);
+    let text = shown
+        .map(|m| {
+            m.capture_rejected
+                .as_ref()
+                .unwrap_or(&m.capture_text)
+                .clone()
+        })
+        .unwrap_or_default();
     let in_flight = model.is_some_and(|m| m.in_flight);
     let capture_reset = model.is_some_and(|m| m.capture_reset);
     let scrollback = model.map(|m| m.session.scrollback()).unwrap_or_default();
     let call_waiting = model.is_some_and(|m| m.session.pending().is_some());
     let unavailable = model.is_some_and(|m| m.session.unavailable());
-    drop(current);
-    let running = snapshot
-        .as_ref()
-        .is_some_and(|s| s.status.phase == TerminalPhase::Running);
-    let starting = snapshot
-        .as_ref()
-        .is_some_and(|s| s.status.phase == TerminalPhase::Starting);
-    let closed = snapshot
-        .as_ref()
-        .is_some_and(|s| s.status.cleanup_confirmed);
-    let restartable = snapshot.is_none() || closed;
+    // A failed action goes to the notice; the Retry below stays.
+    let failure = error.clone().filter(|_| !unavailable);
+    use_effect(use_reactive!(|failure| {
+        if let Some(message) = failure {
+            crate::features::notice::show(app, message);
+        }
+    }));
+    let can_stop_retained = active
+        && !exposed
+        && retained_stop.read().as_ref() == Some(&scope)
+        && scope.matches_app(&app.peek())
+        && current.current(&scope, &owner)
+        && model.is_some_and(|m| m.stoppable() || m.session.stopping());
+    let running = snapshot.is_some_and(|s| s.status.phase == TerminalPhase::Running);
+    let starting = snapshot.is_some_and(|s| s.status.phase == TerminalPhase::Starting);
+    let closed = snapshot.is_some_and(|s| s.status.cleanup_confirmed);
     let live = active && exposed && store.peek().current(&scope, &owner);
     let start_scope = scope.clone();
-    let confirm_scope = scope.clone();
     let stop_scope = scope.clone();
+    let stop_owner = owner.clone();
+    let has_screen = screen.is_some();
     let retry_scope = scope.clone();
     let unavailable_scope = scope.clone();
     let history_scope = scope.clone();
@@ -214,17 +282,8 @@ pub(crate) fn TerminalPane(
     let composition_owner = owner.clone();
     let focus_scope = scope.clone();
     let focus_owner = owner.clone();
-    let status = if exposed {
-        snapshot
-            .as_ref()
-            .map(|_| String::new())
-            .unwrap_or_else(|| "Start a terminal for this chat.".into())
-    } else {
-        "Sign in again to use this terminal.".into()
-    };
-    let terminal_status = snapshot.as_ref().and_then(|s| status_text(&s.status));
+    let terminal_status = snapshot.and_then(|s| status_text(&s.status));
     let geometry = screen
-        .as_ref()
         .map(|s| {
             format!(
                 "--terminal-cursor-row:{};--terminal-cursor-col:{};",
@@ -232,16 +291,32 @@ pub(crate) fn TerminalPane(
             )
         })
         .unwrap_or_default();
+    drop(current);
     rsx! {
         style { {include_str!("style.css")} }
-        section { class: "kanto-terminal", aria_label: "Project host terminal", hidden: !active, inert: (!live).then_some("true"),
+        section { class: "kanto-terminal", aria_label: "Project host terminal", hidden: !active, inert: (!live && !can_stop_retained).then_some("true"),
             if !exposed { p { role: "status", "Terminal output is hidden until you sign in again." } }
+            if can_stop_retained {
+                { let scope = scope.clone(); let owner = owner.clone(); rsx! {
+                    button { r#type: "button", onclick: move |_| {
+                        if retained_stop.peek().as_ref() == Some(&scope)
+                            && scope.matches_app(&app.peek()) && store.peek().current(&scope, &owner)
+                        {
+                            store.write().stop_retained(&scope);
+                        }
+                    }, "Stop" }
+                } }
+            }
             if running || starting {
                 details { class: "kanto-terminal-controls", open: !desktop, hidden: phone && !phone_controls,
                 summary { hidden: !desktop, aria_label: "Terminal controls", title: "Terminal controls", "⋯" }
                 div { class: "kanto-terminal-tools",
-                button { disabled: !live || !(running || starting), onclick: move |_| { store.write().stop(&stop_scope); }, "Stop" }
-                button { disabled: !live || screen.is_none(), onclick: move |_| {
+                button { disabled: !live || !(running || starting), onclick: move |_| {
+                    if active && store.peek().current(&stop_scope, &stop_owner) {
+                        store.write().stop(&stop_scope);
+                    }
+                }, "Stop" }
+                button { disabled: !live || !has_screen, onclick: move |_| {
                     if !active || store.peek().binding.as_ref() != Some(&history_scope) { return; }
                     let mut state = store.write(); let model = state.model_mut(&history_scope);
                     let rows = (model.session.scrollback() + 10).min(SCROLLBACK_ROWS);
@@ -251,42 +326,31 @@ pub(crate) fn TerminalPane(
                 }
                 }
             }
-            if restartable && !unavailable {
+            if closed || unavailable {
                 div { class: "kanto-terminal-start",
-                    if !status.is_empty() { p { role: "status", "{status}" } }
                     button { class: "kanto-button", r#type: "button", disabled: !live || in_flight || call_waiting, onclick: move |_| {
-                        if !active || store.peek().binding.as_ref() != Some(&start_scope) { return; }
-                        if acknowledgement { store.write().start(&start_scope); } else { confirm.set(true); }
-                    }, "Start" }
-                }
-            }
-            if confirm() {
-                div { class: "kanto-terminal-confirm", role: "dialog", aria_modal: "true", aria_label: "Start the terminal",
-                    p { "A shell started here has full access to this computer: its files, network and programs. Only admins can start it." }
-                    div { class: "kanto-terminal-confirm-actions",
-                        button { class: "kanto-button", r#type: "button", onclick: move |_| confirm.set(false), "Cancel" }
-                        button { class: "kanto-button", r#type: "button", disabled: !live || in_flight || call_waiting, onclick: move |_| {
-                            if !active || store.peek().binding.as_ref() != Some(&confirm_scope) { return; }
-                            store.write().model_mut(&confirm_scope).acknowledgement = true;
-                            store.write().start(&confirm_scope);
-                            confirm.set(false);
-                        }, "Start terminal" }
-                    }
+                        if active && store.peek().binding.as_ref() == Some(&start_scope) { store.write().start(&start_scope); }
+                    }, "Start again" }
                 }
             }
             {
                 #[cfg(target_arch = "wasm32")]
-                let action = rsx! { if desktop && !phone && live && screen.is_some() {
+                let action = rsx! { if desktop && !phone && live && has_screen {
                     crate::features::shortcuts::selection::DomSelection { app, source: crate::features::shortcuts::selection::Source::Terminal }
                 } };
                 #[cfg(not(target_arch = "wasm32"))]
                 let action = VNode::empty();
                 action
             }
-            div { class: "kanto-terminal-grid", style: "{geometry}",
+            Div { class: "kanto-terminal-grid", style: "{geometry}",
                 "data-terminal-selection": (cfg!(target_arch = "wasm32") && desktop && !phone && live).then_some("true"),
                 tabindex: (cfg!(target_arch = "wasm32") && desktop && !phone && live).then_some("-1"),
-                onmounted: move |event| host.set(Some(event.data())),
+                onmounted: move |event: MountedEvent| host.set(Some(event.data())),
+                // Moving to the terminal pane lands in its input.
+                onfocus: move |_| {
+                    if !active || !live { return; }
+                    if let Some(element) = sink.peek().clone() { spawn(async move { let _ = element.set_focus(true).await; }); }
+                },
                 onclick: move |_| {
                     if !active || !store.peek().current(&focus_scope, &focus_owner) { return; }
                     #[cfg(target_arch = "wasm32")]
@@ -297,16 +361,8 @@ pub(crate) fn TerminalPane(
                     }); }
                 },
                 span { class: "kanto-terminal-measure", aria_hidden: "true", onmounted: move |event| measure.set(Some(event.data())), "M" }
-                if let Some(screen) = &screen {
-                    for (row_number, row) in screen.rows.iter().enumerate() {
-                        div { key: "terminal-row-{row_number}", class: "kanto-terminal-row",
-                            for (col, cell) in row.cells.iter().enumerate().filter(|(_, c)| !c.continuation) {
-                                span { key: "terminal-cell-{col}", class: if screen.cursor_visible && screen.cursor_row as usize == row_number && screen.cursor_col as usize == col { "kanto-terminal-cell cursor" } else { "kanto-terminal-cell" },
-                                    style: "{cell_style(cell)}", if cell.text.is_empty() { " " } else { "{cell.text}" }
-                                }
-                            }
-                        }
-                    }
+                if let Some(version) = screen_version {
+                    TerminalRows { store, scope: scope.clone(), version }
                 }
                 textarea { class: "kanto-terminal-input", aria_label: "Terminal input (full host access)", value: "{text}",
                     disabled: !live || !running || scrollback != 0 || capture_reset, spellcheck: "false", autocomplete: "off", autocapitalize: "off", maxlength: 65536,
@@ -319,25 +375,30 @@ pub(crate) fn TerminalPane(
                     oncompositionend: move |event: CompositionEvent| {
                         if !active || !store.peek().current(&compose_end_scope, &composition_owner) { return; }
                         let text = event.data().data();
-                        {
-                            let mut state = store.write(); let model = state.model_mut(&compose_end_scope);
-                            model.composing = false; model.capture_text = format!("{}{text}", model.capture_base);
-                        }
-                        if !text.is_empty() { store.write().input(&compose_end_scope, text, false); }
+                        let mut state = store.write();
+                        let value = {
+                            let model = state.model_mut(&compose_end_scope);
+                            if !model.composing || model.capture_reset { return; }
+                            model.composing = false;
+                            model.capture_text = std::mem::take(&mut model.capture_base);
+                            format!("{}{text}", model.capture_text)
+                        };
+                        let accepted = state.input(&compose_end_scope, text, false);
+                        state.model_mut(&compose_end_scope).accept_native_edit(value, accepted);
                     },
                     oninput: move |event: FormEvent| {
                         if !active || !store.peek().current(&input_scope, &input_owner) { return; }
                         let value = event.value();
-                        let typed = {
-                            let mut state = store.write(); let model = state.model_mut(&input_scope);
+                        let mut state = store.write();
+                        let (text, paste) = {
+                            let model = state.model_mut(&input_scope);
                             if model.capture_reset { return; }
                             if model.composing { model.capture_text = value; return; }
                             let text = input::scratch_delta(&model.capture_text, &value);
-                            let paste = std::mem::take(&mut model.paste_next);
-                            model.capture_text = value;
-                            (!text.is_empty()).then_some((text, paste))
+                            (text, std::mem::take(&mut model.paste_next))
                         };
-                        if let Some((text, paste)) = typed { store.write().input(&input_scope, text, paste); }
+                        let accepted = state.input(&input_scope, text, paste);
+                        state.model_mut(&input_scope).accept_native_edit(value, accepted);
                     },
                     onkeydown: move |event: KeyboardEvent| {
                         if !active || !store.peek().current(&key_scope, &key_owner) || event.is_composing() || store.peek().model(&key_scope).is_some_and(|m| m.composing || m.capture_reset) { return; }
@@ -351,8 +412,10 @@ pub(crate) fn TerminalPane(
                         });
                         let application = crate::features::shortcuts::effective().resolve(crate::platform::input::shortcut_platform(),
                             kanto_frontend_shared::commands::shortcuts::ShortcutContext { editable: true, surface_open: crate::primitives::focus::modal_open(), run_active },
-                            &event.key().to_string(), ctrl, meta, alt, shift);
-                        if application.is_some() || meta || (ctrl && shift) || (ctrl && event.key().to_string().eq_ignore_ascii_case("v")) { return; }
+                            kanto_frontend_shared::commands::shortcuts::EffectiveBinding { key: &event.key().to_string(), control: ctrl, meta, alt, shift });
+                        // Ctrl+` and Ctrl+Shift+` belong to the workspace (a Terminal tab); the shell would get NUL.
+                        let backquote = ctrl && !alt && event.code() == Code::Backquote;
+                        if application.is_some() || meta || backquote || (ctrl && shift) || (ctrl && event.key().to_string().eq_ignore_ascii_case("v")) { return; }
                         let modes = store.peek().model(&key_scope).and_then(|m| m.session.snapshot()).and_then(|s| s.screen.as_ref()).map(|s| s.modes).unwrap_or_default();
                         let typed = input::terminal_key(&event.key().to_string(), &event.code().to_string(), ctrl, alt, shift, modes)
                             .and_then(|key| encode_key(key, modes))
@@ -394,28 +457,58 @@ pub(crate) fn TerminalPane(
             }
             if unavailable {
                 div { class: "kanto-terminal-error", role: "alert",
-                    "The terminal could not be read. Pending work was retained."
+                    {error.as_deref().unwrap_or("The terminal could not be read.")}
                     button { r#type: "button", disabled: !live || in_flight, onclick: move |_| {
                         if !active || store.peek().binding.as_ref() != Some(&unavailable_scope) { return; }
                         store.write().retry(&unavailable_scope);
                     }, "Retry" }
                 }
-            } else if let Some(error) = error {
-                div { class: "kanto-terminal-error", role: "alert", "{error}"
-                    if retry_pending {
-                        button { disabled: !live || in_flight, onclick: move |_| {
-                            if !active || store.peek().binding.as_ref() != Some(&retry_scope) { return; }
-                            store.write().retry(&retry_scope);
-                        }, "Retry same operation" }
-                    }
+            } else if error.is_some() && retry_pending {
+                div { class: "kanto-terminal-error",
+                    button { disabled: !live || in_flight, onclick: move |_| {
+                        if !active || store.peek().binding.as_ref() != Some(&retry_scope) { return; }
+                        store.write().retry(&retry_scope);
+                    }, "Retry same operation" }
                 }
             }
+
             if let Some(status) = terminal_status {
                 div { class: "kanto-terminal-status", role: "status", "{status}" }
             }
         }
     }
 }
+/// Grid rows only rerender when the displayed screen changes, not when input or a read is pending.
+#[component]
+fn TerminalRows(
+    store: Signal<TerminalStore>,
+    scope: TerminalScope,
+    version: (String, u64, usize),
+) -> Element {
+    let store = store.peek();
+    let Some(snapshot) = store.model(&scope).and_then(|m| m.session.snapshot()) else {
+        return VNode::empty();
+    };
+    let Some(screen) = snapshot.screen.as_ref().filter(|screen| {
+        snapshot.session_id == version.0
+            && snapshot.revision == version.1
+            && screen.scrollback == version.2
+    }) else {
+        return VNode::empty();
+    };
+    rsx! {
+        for (row_number, row) in screen.rows.iter().enumerate() {
+            div { key: "terminal-row-{row_number}", class: "kanto-terminal-row",
+                for (col, cell) in row.cells.iter().enumerate().filter(|(_, c)| !c.continuation) {
+                    span { key: "terminal-cell-{col}", class: if screen.cursor_visible && screen.cursor_row as usize == row_number && screen.cursor_col as usize == col { "kanto-terminal-cell cursor" } else { "kanto-terminal-cell" },
+                        style: "{cell_style(cell)}", if cell.text.is_empty() { " " } else { "{cell.text}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Only settled phases have a label; backend details never belong on screen.
 fn status_text(status: &TerminalStatus) -> Option<String> {
     let label = match status.phase {

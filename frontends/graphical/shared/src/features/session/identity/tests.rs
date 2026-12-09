@@ -41,11 +41,7 @@ fn paired_status_cannot_be_a_cookie_profile_or_anonymous_identity() {
     );
 }
 
-#[cfg(all(
-    target_os = "linux",
-    not(target_arch = "wasm32"),
-    any(feature = "server", not(feature = "desktop-client"))
-))]
+#[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn typed_verified_owner_keeps_exact_client_session_and_fresh_device_checks() {
     use crate::features::session::fixtures;
@@ -81,6 +77,12 @@ async fn typed_verified_owner_keeps_exact_client_session_and_fresh_device_checks
     });
     assert!(identity != cookie);
     assert!(!format!("{cookie:?}").contains(&"b".repeat(64)));
+    status.borrow_mut().setup_required = true;
+    assert!(matches!(
+        verify_paired_owner(session.clone()).await,
+        Err(ClientError::Unauthorized)
+    ));
+    status.borrow_mut().setup_required = false;
     status.borrow_mut().runtime_id = "c".repeat(32);
     assert!(matches!(
         verify_paired_owner(session.clone()).await,

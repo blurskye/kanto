@@ -15,6 +15,7 @@ impl TuiApp {
             RequestKind::Mutation
         };
         let owner = self.sessions.capture_request(self.selected_id(), kind)?;
+        let project = self.selected().effective_project();
         let job = self
             .selected_mut()
             .transcript
@@ -22,7 +23,8 @@ impl TuiApp {
             .mcp
             .begin(owner.clone(), operation.clone());
         match job {
-            Ok(job) => {
+            Ok(mut job) => {
+                job.projects.extend(project);
                 let sender = self.sender.clone();
                 if let Some(runtime) = self.state.runtime.clone() {
                     runtime.spawn(async move {
@@ -37,8 +39,13 @@ impl TuiApp {
             }
             Err(_) => {
                 let _ = self.sessions.finish_request(&owner);
-                if !operation.failure().is_empty() {
-                    self.selected_mut().transcript.settings.mcp.status = operation.failure().into();
+                let panel = &mut self.selected_mut().transcript.settings.mcp;
+                if operation.read() {
+                    panel.read_error = operation.failure();
+                } else if panel.reread_before_change {
+                    panel.status = "Refresh with F5 before saving changes.".into();
+                } else {
+                    panel.status = operation.failure().into();
                 }
             }
         }

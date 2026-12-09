@@ -64,18 +64,41 @@ pub(super) fn status(
     let quiet = theme::style(no_color, theme::MUTED, theme::PANEL);
     let mode = if tab.details {
         "DETAILS"
-    } else if terminals.acknowledgement {
+    } else if terminals.acknowledgement || terminals.forget_confirmation {
         "CONFIRM"
     } else {
         tab.mode_label()
     };
-    let mode = format!(" {mode} ");
+    let mut mode = format!(" {mode} ");
     let current = format!("{} {}", terminals.selected + 1, tab.state_label());
     let mut remaining =
         usize::from(area.width).saturating_sub(UnicodeWidthStr::width(mode.as_str()));
     let mut content = String::new();
-    let notice = (!tab.message.is_empty() && !tab.details).then_some(tab.message.as_str());
-    if tab.details {
+    let stale_read = tab.read_retry.is_some() && tab.session.observation_failed();
+    let notice =
+        (!tab.message.is_empty() && !tab.details && !stale_read && !tab.session.unavailable())
+            .then_some(tab.message.as_str());
+    // If the mode would hide the only recovery key, give the key the row.
+    if !tab.details
+        && !terminals.acknowledgement
+        && remaining < 2
+        && (tab.can_forget() || tab.session.uncertain())
+    {
+        mode.clear();
+        remaining = usize::from(area.width);
+    }
+    if terminals.forget_confirmation {
+        if remaining < "y/Esc".width() {
+            mode.clear();
+            remaining = usize::from(area.width);
+        }
+        content = recovery(
+            "Forget terminal?",
+            "y forget · Esc cancel",
+            "y/Esc",
+            remaining,
+        );
+    } else if tab.details {
         hints(
             &mut content,
             &mut remaining,
@@ -85,19 +108,30 @@ pub(super) fn status(
         content.push_str("· Full access");
         remaining = remaining.saturating_sub(UnicodeWidthStr::width(content.as_str()));
         hints(&mut content, &mut remaining, &["Esc cancel"]);
+    } else if tab.can_forget() {
+        content = recovery(tab.state_label(), "F4 forget", "F4", remaining);
+    } else if tab.session.unavailable() || stale_read {
+        content = if tab.session.uncertain() {
+            recovery(tab.state_label(), "F3 retry", "F3", remaining)
+        } else {
+            crate::tui::widgets::fit_text(tab.state_label(), remaining)
+        };
     } else if let Some(notice) = notice {
-        let retry = "F3 retry";
-        let retry_width = retry.width();
-        if tab.session.uncertain() && remaining >= retry_width {
-            let notice_width = remaining.saturating_sub(retry_width + " · ".width());
-            if notice_width > 0 {
-                content = crate::tui::views::shell::fit_text(notice, notice_width);
-                content.push_str(" · ");
-            }
-            content.push_str(retry);
+        if tab.session.uncertain() {
+            let stale = format!("{notice} Last known screen.");
+            let notice = if tab.session.snapshot().is_some()
+                && stale.width() + " · F3 retry".width() <= remaining
+            {
+                stale.as_str()
+            } else {
+                notice
+            };
+            content = recovery(notice, "F3 retry", "F3", remaining);
         } else {
             content.push_str(notice);
         }
+    } else if tab.session.observation_failed() {
+        content = crate::tui::widgets::fit_text(tab.state_label(), remaining);
     } else if tab.prefix {
         content.push_str("· prefix pending");
         remaining = remaining.saturating_sub(UnicodeWidthStr::width(content.as_str()));
@@ -165,6 +199,19 @@ pub(super) fn status(
         .style(quiet),
         Rect::new(area.x, area.y + area.height - 1, area.width, 1),
     );
+}
+
+fn recovery(notice: &str, full: &str, key: &str, width: usize) -> String {
+    if width < key.width() {
+        return String::new();
+    }
+    let hint = if width >= full.width() { full } else { key };
+    let notice_width = width.saturating_sub(hint.width() + " · ".width());
+    if notice_width == 0 {
+        return hint.into();
+    }
+    let notice = crate::tui::widgets::fit_text(notice, notice_width);
+    format!("{notice} · {hint}")
 }
 
 /// Hints drop as whole entries at narrow widths; never advertise a partial key.

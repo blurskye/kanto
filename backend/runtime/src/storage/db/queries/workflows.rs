@@ -16,10 +16,11 @@ fn decode(
     retired: bool,
 ) -> anyhow::Result<WorkflowView> {
     anyhow::ensure!(
-        payload.len() <= 262144 && revision > 0,
+        payload.len() <= crate::workflows::MAX_DEFINITION_BYTES && revision > 0,
         "Stored workflow exceeds codec bounds."
     );
     let definition: Definition = serde_json::from_str(&payload)?;
+    crate::workflows::validate_fields(&definition)?;
     Ok(WorkflowView {
         reference: Reference { id, revision },
         definition,
@@ -180,13 +181,13 @@ pub(crate) async fn run_error(
 
 /// Pausing needs an active run. Resume always clears the flag, even after the
 /// run has finished.
-pub(crate) async fn set_run_paused(
-    database: &crate::storage::db::Database,
+pub(crate) async fn set_run_paused_in(
+    tx: &mut Transaction<'_>,
     run: &str,
     paused: bool,
 ) -> anyhow::Result<bool> {
     Ok(sqlx::query("update agent_runs set workflow_paused=$2 where id=$1 and (lifecycle_status in ('queued','running','cancelling') or $2=0)")
-        .bind(run).bind(i64::from(paused)).execute(database.pool()).await?.rows_affected() == 1)
+        .bind(run).bind(i64::from(paused)).execute(&mut **tx.transaction_mut()).await?.rows_affected() == 1)
 }
 
 pub(crate) async fn run_paused(
@@ -233,7 +234,8 @@ pub(crate) async fn finish_script(
     chat: i64,
     output: &str,
 ) -> anyhow::Result<()> {
-    use kanto_contracts::{conversations::sessions::StoredMessage, runs::AgentEvent};
+    use crate::conversations::StoredMessage;
+    use kanto_contracts::runs::AgentEvent;
     let mut tx = database.write_transaction().await?;
     sqlx::query(
         "insert into worker_results(run_id,content) values($1,$2) on conflict(run_id) do nothing",
@@ -274,12 +276,13 @@ pub(crate) async fn finish_script(
 }
 
 /// A script cannot retry an ambiguous child operation just because the child
-/// reached a terminal lifecycle value. Keep effect outcome separate from status.
+/// reached a terminal lifecycle value. Cancellation alone does not imply an
+/// unknown effect; unfinished tools are recorded as unknown on cancellation.
 pub(crate) async fn worker_has_unknown_effects(
     database: &crate::storage::db::Database,
     run: &str,
 ) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("with recursive subtree(id) as (select id from agent_runs where id=$1 union select r.id from agent_runs r join subtree s on r.parent_run_id=s.id or r.previous_run_id=s.id) select exists(select 1 from agent_runs r join subtree s on s.id=r.id where r.lifecycle_status in ('interrupted','cancelled')) or exists(select 1 from agent_run_events e join subtree s on s.id=e.run_id where json_extract(e.event_json,'$.type')='tool_result' and json_extract(e.event_json,'$.outcome')='unknown') or exists(select 1 from background_jobs j join subtree s on s.id=j.started_by_run_id where j.status='interrupted')")
+    Ok(sqlx::query_scalar("with recursive subtree(id) as (select id from agent_runs where id=$1 union select r.id from agent_runs r join subtree s on r.parent_run_id=s.id or r.previous_run_id=s.id) select exists(select 1 from agent_runs r join subtree s on s.id=r.id where r.lifecycle_status='interrupted') or exists(select 1 from agent_run_events e join subtree s on s.id=e.run_id where json_extract(e.event_json,'$.type')='tool_result' and json_extract(e.event_json,'$.outcome')='unknown') or exists(select 1 from background_jobs j join subtree s on s.id=j.started_by_run_id where j.status='interrupted')")
         .bind(run).fetch_one(database.pool()).await?)
 }
 

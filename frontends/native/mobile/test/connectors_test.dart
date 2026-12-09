@@ -2,8 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/connectors_page.dart';
-import 'package:kanto/src/settings/phone_preferences.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<void> pump(WidgetTester tester, Widget page) async {
@@ -44,18 +44,18 @@ void main() {
       ];
     await pump(tester, ConnectorsPage(bridge: bridge, machineId: 'desk'));
 
-    await tester.scrollUntilVisible(find.text('Ops bot · Discord'), 250);
+    await tester.scrollUntilVisible(find.text('Ops bot'), 250);
     expect(find.text('Connected'), findsOneWidget);
-    expect(find.text('Ops bot · Discord'), findsOneWidget);
+    expect(find.text('Ops bot'), findsOneWidget);
     final refresh = tester.widget<RefreshIndicator>(
       find.byType(RefreshIndicator),
     );
     await refresh.onRefresh();
     await tester.pump();
     expect(bridge.reads, 2);
-    expect(find.text('Ops bot · Discord'), findsOneWidget);
+    expect(find.text('Ops bot'), findsOneWidget);
     expect(find.textContaining('private connection lookup'), findsNothing);
-    expect(find.text('Reconnect required'), findsNothing);
+    expect(find.text('Discord · Reconnect required'), findsOneWidget);
     expect(
       find.text('Discord needs the bot to be added to the server again.'),
       findsNothing,
@@ -63,7 +63,7 @@ void main() {
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
     expect(bridge.reads, 3);
-    expect(find.text('Ops bot · Discord'), findsOneWidget);
+    expect(find.text('Ops bot'), findsOneWidget);
     expect(find.byType(Switch), findsNothing);
   });
 
@@ -72,14 +72,14 @@ void main() {
     await pump(tester, ConnectorsPage(bridge: bridge, machineId: 'desk'));
     await tester.tap(find.text('Telegram'));
     await tester.pump();
-    expect(find.byType(PhoneSettingsToast), findsNothing);
+    expect(banner, findsNothing);
     await tester.pump(const Duration(seconds: 1));
     await tester.pump(const Duration(seconds: 2));
     await tester.pump();
     expect(bridge.setupReads, 3);
-    expect(find.byType(PhoneSettingsToast), findsOneWidget);
+    expect(banner, findsOneWidget);
     expect(
-      find.text("Couldn't open the connection. Try again."),
+      find.text("Couldn't open the connection."),
       findsOneWidget,
     );
     expect(find.textContaining('private setup lookup'), findsNothing);

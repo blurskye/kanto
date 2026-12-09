@@ -5,13 +5,14 @@ use super::{
     RunObservation, RunTicket, RuntimeEnvelope, RuntimeEvent, SessionError, SubmissionPreparation,
     TabId,
 };
+use kanto_contracts::runs::access::AccessScope;
 use std::sync::{Arc, OnceLock};
 
 impl SubmissionPreparation {
     pub(crate) fn owner(&self) -> &RequestOwner {
         &self.owner
     }
-    pub(crate) fn access(&self) -> crate::access::NextRunAccess {
+    pub(crate) fn access(&self) -> AccessScope {
         self.access
     }
     pub(crate) fn context(&self) -> &ComposerContext {
@@ -38,6 +39,16 @@ impl SubmissionPreparation {
     }
 }
 
+impl<T, W> super::SessionState<T, W> {
+    /// Capture the displayed choice; an unpinned send checks that it is still current.
+    pub(crate) fn next_run_access(&self) -> AccessScope {
+        self.context
+            .selected_access
+            .or(self.saved_next_access)
+            .unwrap_or_default()
+    }
+}
+
 impl<T, W> RetainedSessions<T, W> {
     pub(crate) fn begin_submission(
         &mut self,
@@ -60,10 +71,7 @@ impl<T, W> RetainedSessions<T, W> {
         let state = self.get_mut(id).unwrap();
         state.pending = Some(PendingSend {
             owner: owner.clone(),
-            access: crate::access::NextRunAccess {
-                chat_id: state.chat_id,
-                requested: state.context.selected_access,
-            },
+            access: state.next_run_access(),
             context: state.context.clone(),
             display,
             editor_revision: state.editor.revision(),
@@ -88,8 +96,12 @@ impl<T, W> RetainedSessions<T, W> {
         context: ComposerContext,
     ) -> Result<RequestOwner, SessionError> {
         let owner = self.begin_submission(id, display)?;
-        let receipt = self.get_mut(id).unwrap().pending.as_mut().unwrap();
-        receipt.access.requested = context.selected_access;
+        let state = self.get_mut(id).unwrap();
+        let receipt = state.pending.as_mut().unwrap();
+        receipt.access = context
+            .selected_access
+            .or(state.saved_next_access)
+            .unwrap_or_default();
         receipt.context = context;
         receipt.consume_editor = false;
         Ok(owner)
@@ -205,7 +217,7 @@ impl<T, W> RetainedSessions<T, W> {
         let submitted = pending.submitted().ok_or(SessionError::InvalidSnapshot)?;
         if pending.owner.request_generation != owner.request_generation
             || accepted.reference.runtime_id != owner.session.context().runtime_id
-            || !crate::app::original::receipt_matches(submitted, accepted)
+            || !kanto_client::runs::submissions::receipt_matches(submitted, accepted)
         {
             return Err(SessionError::InvalidSnapshot);
         }
@@ -248,8 +260,8 @@ impl<T, W> RetainedSessions<T, W> {
         )
     }
 
-    /// Durable admission promotes the same boxed owner. Returning the receipt
-    /// lets the existing transcript reducer insert the submitted user row once.
+    /// Promote the draft unless the chat already has a retained owner.
+    /// Returning the receipt lets the transcript reducer insert the user row once.
     pub(crate) fn admit(
         &mut self,
         owner: &RequestOwner,
@@ -272,14 +284,15 @@ impl<T, W> RetainedSessions<T, W> {
         if state.chat_id != 0 && state.chat_id != ticket.chat_id {
             return Err(SessionError::InvalidSnapshot);
         }
-        if self.slots.iter().any(|other| {
-            other.id != owner.tab
-                && other.chat_id == ticket.chat_id
-                && scope(&other.session) == scope(&owner.session)
-        }) {
-            // Never merge/copy two private buffers to hide an admission collision.
-            return Err(SessionError::ChatAlreadyRetained);
-        }
+        let existing_tab = self
+            .slots
+            .iter()
+            .find(|other| {
+                other.id != owner.tab
+                    && other.chat_id == ticket.chat_id
+                    && scope(&other.session) == scope(&owner.session)
+            })
+            .map(|other| other.id);
         let state = self.get_mut(owner.tab).unwrap();
         let receipt = state.pending.take().unwrap();
         let unchanged = receipt.consume_editor
@@ -293,6 +306,15 @@ impl<T, W> RetainedSessions<T, W> {
         if unchanged {
             state.context.attachments.clear();
             state.clean_context = state.context.clone();
+        }
+        if existing_tab.is_some() {
+            // A verified acceptance resolves the send, but never merges two drafts.
+            state.requests.remove(&owner.request_generation);
+            return Ok(Admission {
+                receipt,
+                cleared_unchanged_draft: unchanged,
+                existing_tab,
+            });
         }
         state.chat_id = ticket.chat_id;
         state.run = Some(RunObservation {
@@ -312,6 +334,7 @@ impl<T, W> RetainedSessions<T, W> {
         Ok(Admission {
             receipt,
             cleared_unchanged_draft: unchanged,
+            existing_tab: None,
         })
     }
 }

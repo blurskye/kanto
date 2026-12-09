@@ -5,10 +5,12 @@ use crate::api::{
     PhoneMcpTool,
 };
 use crate::machines::{self, describe};
-use kanto_client::mcp_settings::McpSettingsConnection;
+use kanto_client::{connection::ClientError, mcp_settings::McpSettingsConnection};
 use kanto_contracts::mcp_settings::{
-    ConfigureMcpServer, DiscoverMcpTools, DiscoveryState, McpRef, McpServerView, SaveMcpServer,
+    ConfigureMcpServer, DiscoverMcpTools, DiscoveryState, ImportMcpServers, McpRef, McpServerView,
+    SaveMcpServer,
 };
+use kanto_contracts::secrets::SecretInput;
 use kanto_frontend_shared::presentation::mcp::discovery_label;
 
 impl From<PhoneMcpRef> for McpRef {
@@ -44,7 +46,7 @@ fn view(server: McpServerView) -> Result<PhoneMcpServer, String> {
                 input_schema: tool.input_schema.to_string(),
             })
             .collect(),
-        granted_tools: server.granted_tools,
+        granted_tools: server.allowed_tools,
         discovery: discovery_label(server.discovery).to_owned(),
     })
 }
@@ -75,23 +77,82 @@ pub(crate) async fn save(machine_id: String, request: String) -> Result<PhoneMcp
     )
 }
 
+/// Hands a standard MCP config to the machine as pasted. The machine moves each `env` value into a
+/// named secret, and the servers keep only that secret's name.
+pub(crate) async fn import(
+    machine_id: String,
+    json: String,
+) -> Result<Vec<PhoneMcpServer>, String> {
+    let connection = machines::connection(&machine_id)?;
+    let request = ImportMcpServers {
+        json: SecretInput::new(json),
+        project_id: None,
+    };
+    let servers = connection
+        .import_mcp_settings(request)
+        .await
+        .map_err(describe)?;
+    servers.into_iter().map(view).collect()
+}
+
 pub(crate) async fn configure(
     machine_id: String,
     reference: PhoneMcpRef,
     enabled: bool,
-    granted_tools: Vec<String>,
+    mut granted_tools: Vec<String>,
 ) -> Result<PhoneMcpServer, String> {
     let connection = machines::connection(&machine_id)?;
+    let reference = McpRef::from(reference);
+    let current = current_server(&connection, &reference.id)
+        .await
+        .map_err(configure_error)?;
+    if current.reference != reference {
+        return Err(configure_error(ClientError::Conflict));
+    }
+    if !enabled && current.discovery != DiscoveryState::Confirmed {
+        granted_tools.clone_from(&current.allowed_tools);
+    }
+    let expected_discovery = Some(current.discovery);
     view(
         connection
             .configure_mcp_settings(ConfigureMcpServer {
-                reference: reference.into(),
+                reference,
+                expected_discovery,
                 enabled,
-                granted_tools,
+                policy_revision: current.policy_revision,
+                allowed_tools: granted_tools,
             })
             .await
-            .map_err(describe)?,
+            .map_err(configure_error)?,
     )
+}
+
+async fn current_server(
+    connection: &impl McpSettingsConnection,
+    id: &str,
+) -> Result<McpServerView, ClientError> {
+    let mut after = None;
+    loop {
+        let page = connection.list_mcp_settings(after).await?;
+        if let Some(server) = page
+            .items
+            .into_iter()
+            .find(|server| server.reference.id == id)
+        {
+            return Ok(server);
+        }
+        after = page.next_after;
+        if after.is_none() {
+            return Err(ClientError::Conflict);
+        }
+    }
+}
+
+fn configure_error(error: ClientError) -> String {
+    match error {
+        ClientError::Conflict => "mcp_conflict".into(),
+        other => describe(other),
+    }
 }
 
 pub(crate) async fn discover(
@@ -121,7 +182,8 @@ pub(crate) async fn inspect(
     let discovered = connection
         .inspect_mcp_discovery(operation_id)
         .await
-        .map_err(describe)?;
+        .map_err(describe)?
+        .ok_or_else(|| "No discovery found.".to_owned())?;
     let state = match discovered.state {
         DiscoveryState::Pending => PhoneMcpDiscoveryState::Pending,
         DiscoveryState::Confirmed => PhoneMcpDiscoveryState::Confirmed,
@@ -164,7 +226,7 @@ mod tests {
                 "kind": "stdio", "executable": "server", "arguments": ["--check"],
                 "project_id": "dir", "environment": [{"name": "KEY", "secret": {"id": "key", "revision": 3}}]
             }},
-            "enabled": true, "discovery": "confirmed", "granted_tools": [],
+            "enabled": true, "discovery": "confirmed", "policy_revision": 0, "allowed_tools": [],
             "tools": [{"server_id": "server", "name": "read", "description": "Read"}]
         })).unwrap();
         let phone = view(server).unwrap();

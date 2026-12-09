@@ -237,7 +237,10 @@ pub(super) fn daemon(fault: Fault) -> Loopback {
                 Fault::Operation => reply.result = LanguageResult::Symbols(vec![]),
                 Fault::Unavailable => {
                     reply.result = LanguageResult::Unavailable {
-                        reason: "No trusted Rust server is registered.".into(),
+                        reason:
+                            "No compatible trusted LSP server is registered for this document; \
+                                 configure an installed server on the backend."
+                                .into(),
                     }
                 }
                 _ => {}

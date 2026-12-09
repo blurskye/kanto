@@ -9,11 +9,12 @@ pub trait MediaSettingsConnection {
         &self,
         request: SaveMediaSettings,
     ) -> impl Future<Output = Result<MediaSettingsView, ClientError>>;
+    /// Reads an operation, returning None only for a missing foreground operation.
     fn inspect_media_operation(
         &self,
         request: MediaOperationRequest,
-    ) -> impl Future<Output = Result<MediaOperationView, ClientError>>;
-    /// Runs one foreground operation to its settled state. Its id is never resent.
+    ) -> impl Future<Output = Result<Option<MediaOperationView>, ClientError>>;
+    /// Runs one foreground operation to its settled state. An ID can be accepted only once.
     fn start_media_operation(
         &self,
         request: MediaIntent,
@@ -26,6 +27,12 @@ pub trait MediaSettingsConnection {
         &self,
         request: MediaOperationRequest,
     ) -> impl Future<Output = Result<TranscriptionResult, ClientError>>;
+    /// Transcribes a short recording for the composer with the saved transcription
+    /// model; no chat is needed. `text` is there once the operation completed.
+    fn dictate(
+        &self,
+        request: Dictation,
+    ) -> impl Future<Output = Result<DictationResult, ClientError>>;
 }
 #[cfg(any(
     feature = "native-client",
@@ -82,11 +89,13 @@ impl<T: crate::service::Transport> MediaSettingsConnection
     async fn inspect_media_operation(
         &self,
         request: MediaOperationRequest,
-    ) -> Result<MediaOperationView, ClientError> {
-        let view: MediaOperationView = self
+    ) -> Result<Option<MediaOperationView>, ClientError> {
+        let view: Option<MediaOperationView> = self
             .json("/api/media/inspect", serde_json::json!({"request":request}))
             .await?;
-        validate_operation(&view, &request.operation_id)?;
+        if let Some(view) = &view {
+            validate_operation(view, &request.operation_id)?;
+        }
         Ok(view)
     }
     async fn start_media_operation(
@@ -120,6 +129,35 @@ impl<T: crate::service::Transport> MediaSettingsConnection
             validate_operation(view, &request.operation_id)?;
         }
         Ok(receipt)
+    }
+    async fn dictate(&self, request: Dictation) -> Result<DictationResult, ClientError> {
+        if !request.operation_id.starts_with("media-")
+            || request.audio_base64.is_empty()
+            || request.audio_base64.len() > DICTATION_MAX_BYTES.div_ceil(3) * 4
+        {
+            return Err(ClientError::InvalidRequest);
+        }
+        let operation_id = request.operation_id.clone();
+        let result: DictationResult = self
+            .json_with(
+                "/api/media/dictate",
+                serde_json::json!({"request":request}),
+                crate::service::Deadline::Unary(std::time::Duration::from_secs(5 * 60)),
+                crate::service::MAX_RESPONSE,
+            )
+            .await?;
+        validate_operation(&result.operation, &operation_id)?;
+        if result.operation.kind != MediaKind::Transcription
+            || result.operation.chat_id.is_some()
+            || result.text.is_some() != (result.operation.state == MediaState::Completed)
+            || result
+                .text
+                .as_ref()
+                .is_some_and(|text| text.len() > 512 * 1024)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(result)
     }
     async fn media_transcript(
         &self,
@@ -235,6 +273,72 @@ mod tests {
             .text,
             "日本語🦀\r\nfinal\n"
         );
+    }
+    fn dictation_reply(state: MediaState, text: Option<&'static str>) -> InProcessConnection {
+        InProcessConnection::from_dispatch(move |path, body, _| {
+            assert_eq!(path, "/api/media/dictate");
+            assert_eq!(body["request"]["audio_base64"], "UklGRg==");
+            let bytes = serde_json::to_vec(&DictationResult {
+                operation: MediaOperationView {
+                    operation_id: "media-dictation".into(),
+                    revision: 3,
+                    kind: MediaKind::Transcription,
+                    state,
+                    attachments: vec![],
+                    explanation: None,
+                    usage: Default::default(),
+                    selection: kanto_contracts::providers::pools::ModelSelection::PoolAlias {
+                        pool_id: "p".into(),
+                        alias_id: "a".into(),
+                        revision: 1,
+                    },
+                    provider_id: "openai".into(),
+                    account_id: "a".into(),
+                    model_id: "gpt-4o-transcribe".into(),
+                    project_id: "dictation".into(),
+                    chat_id: None,
+                },
+                text: text.map(str::to_owned),
+            })
+            .unwrap();
+            Box::pin(async move { Ok(InProcessBody::from_bytes(bytes)) })
+        })
+    }
+    #[tokio::test]
+    async fn dictation_text_comes_only_with_a_completed_operation() {
+        let clip = || Dictation {
+            operation_id: "media-dictation".into(),
+            settings_revision: 2,
+            content_type: "audio/wav".into(),
+            audio_base64: "UklGRg==".into(),
+            language: None,
+        };
+        let done = dictation_reply(MediaState::Completed, Some("hello there"));
+        assert_eq!(
+            done.dictate(clip())
+                .await
+                .ok()
+                .and_then(|result| result.text),
+            Some("hello there".into())
+        );
+        let refused = dictation_reply(MediaState::FailedBeforeDispatch, None);
+        assert!(refused
+            .dictate(clip())
+            .await
+            .is_ok_and(|result| result.text.is_none()));
+        let missing = dictation_reply(MediaState::Completed, None);
+        assert!(matches!(
+            missing.dictate(clip()).await,
+            Err(ClientError::InvalidResponse)
+        ));
+        let empty = Dictation {
+            audio_base64: String::new(),
+            ..clip()
+        };
+        assert!(matches!(
+            done.dictate(empty).await,
+            Err(ClientError::InvalidRequest)
+        ));
     }
     #[tokio::test]
     async fn start_rejects_a_reply_for_another_operation() {

@@ -46,7 +46,7 @@ Future<void> _phoneSurface(
 
 /// The chat of the web's tool-group reference: a request, one folded group
 /// with a failed call, and the reply under it.
-api.ChatHistory _toolGroupHistory() => api.ChatHistory(
+api.ChatHistory _toolGroupHistory() => api.ChatHistory(writers: [], times: [],
   rows: [
     api.ChatRow.user(
       steered: false,
@@ -94,6 +94,7 @@ api.ChatHistory _toolGroupHistory() => api.ChatHistory(
       durationMs: BigInt.from(70),
       state: api.ToolState.succeeded,
       details: 'Raw presentation:\n{"kind":"edit","target":"src/lib.rs"}',
+      presentation: const api.PhoneToolPresentation(kind: 'edit', askHasCall: false, sources: []),
       inGroup: true,
       scriptCall: false,
       script: null,
@@ -107,6 +108,7 @@ api.ChatHistory _toolGroupHistory() => api.ChatHistory(
       state: api.ToolState.failed,
       details:
           '{"scope":"kanto-command-9ea3d718f252dc7561e1ce9302000b27.scope","status":"exited","exit_code":1,"signal":null,"stdout_bytes":0,"stderr_bytes":247,"output_lossy":false,"output_truncated":false,"cleanup_confirmed":true}\nProcess tree settled. Project writes, if any, remain applied.\n\nRaw presentation:\n{"kind":"command"}',
+      presentation: const api.PhoneToolPresentation(kind: 'command', askHasCall: false, sources: []),
       inGroup: true,
       scriptCall: false,
       script: null,
@@ -124,7 +126,7 @@ api.ChatHistory _toolGroupHistory() => api.ChatHistory(
 );
 
 /// The web's Sol reply: the prompt, its reasoning, and the answer.
-api.ChatHistory _reasoningHistory() => api.ChatHistory(
+api.ChatHistory _reasoningHistory() => api.ChatHistory(writers: [], times: [],
   rows: [
     api.ChatRow.user(
       steered: false,
@@ -142,7 +144,7 @@ api.ChatHistory _reasoningHistory() => api.ChatHistory(
     api.ChatRow.assistant(
       id: 'm:2',
       text:
-          'The first train’s 30-minute head start puts it (84 \\times 0.5 = 42) km ahead.\n\nThe second train gains at (112 - 84 = 28) km/h, so it catches up in (42 \\div 28 = 1.5) hours.\n\n**4:10 pm + 1 hour 30 minutes = 5:40 pm.**',
+          'The first train’s 30-minute head start puts it 84 × 0.5 = 42 km ahead.\n\nThe second train gains 112 − 84 = 28 km/h, so it catches up in 42 ÷ 28 = 1.5 hours.\n\n**4:10 pm + 1 hour 30 minutes = 5:40 pm.**',
       streaming: false,
       finalAnswer: false,
     ),
@@ -244,7 +246,6 @@ void main() {
             machineId: 'm1',
             chatId: 3,
             title: 'Train Catch Up Time Calculation',
-            onNewChat: () {},
             pendingSends: PendingSends(),
           ),
         ),
@@ -269,7 +270,6 @@ void main() {
           machineId: 'm1',
           chatId: 3,
           title: _title,
-          onNewChat: () {},
           pendingSends: PendingSends(),
         ),
       );
@@ -292,7 +292,6 @@ void main() {
           machineId: 'm1',
           chatId: 3,
           title: _title,
-          onNewChat: () {},
           pendingSends: PendingSends(),
         ),
       );

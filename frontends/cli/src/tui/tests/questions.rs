@@ -60,6 +60,7 @@ fn question_keys_answer_or_dismiss_without_touching_the_draft_or_stopping_the_ru
             } else {
                 assert_eq!(body["answers"], serde_json::json!([["Drop them"]]));
                 question.answers = Some(vec![vec!["Drop them".into()]]);
+                question.answered_at = Some(2);
             }
             json(serde_json::to_value(question).unwrap())
         });
@@ -79,14 +80,18 @@ fn question_keys_answer_or_dismiss_without_touching_the_draft_or_stopping_the_ru
         assert_eq!(daemon.count("/api/agent/run/cancel"), 0);
         assert_eq!(app.selected().editor.text(), "keep this draft");
         let transcript = &app.selected().transcript.transcript;
-        let now = std::time::Instant::now();
-        assert_eq!(
-            transcript.question_band(now).is_some(),
-            status == QuestionStatus::Answered
-        );
-        assert!(transcript
-            .question_band(now + std::time::Duration::from_secs(2))
-            .is_none());
+        if status == QuestionStatus::Answered {
+            let deadline = transcript.question_hold_until().expect("answer hold");
+            assert!(transcript
+                .question_band(deadline - std::time::Duration::from_millis(1))
+                .is_some_and(|band| band.held));
+            assert!(transcript.question_band(deadline).is_none());
+        } else {
+            assert!(transcript.question_hold_until().is_none());
+            assert!(transcript
+                .question_band(std::time::Instant::now())
+                .is_none());
+        }
     }
 }
 
@@ -97,7 +102,7 @@ fn a_question_that_cannot_be_dismissed_stays_open_with_a_retry_message() {
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     let transcript = &app.selected().transcript.transcript;
     assert!(transcript.pending_question().is_some());
-    assert!(screen(&mut app, 80, 24).contains("Couldn't dismiss the question. Try again."));
+    assert!(screen(&mut app, 80, 24).contains("Couldn't dismiss the question."));
 }
 
 #[test]

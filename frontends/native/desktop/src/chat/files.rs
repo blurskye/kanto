@@ -4,20 +4,18 @@
 
 use super::{rows::Row, ChatView};
 use crate::{
-    composer::attachments::{self, Chip, ChipState, PickedFile},
+    composer::attachments::{self, Chip, ChipState, PickedFile, UploadControl},
     net,
 };
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use gpui::{Context, PathPromptOptions};
-use kanto_client::connection::ClientError;
+use kanto_client::{attachments::UploadUpdate, connection::ClientError};
 use kanto_contracts::attachments::{Attachment, StoredAttachment};
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::{ops::Range, path::PathBuf, sync::Arc};
+
+pub(super) const THUMBNAIL_READS: usize = 4;
+
+type FileTarget = (u64, Option<i64>, Option<i64>);
 
 impl ChatView {
     /// Save through the authenticated attachment reader, never a blob path or URL.
@@ -48,7 +46,6 @@ impl ChatView {
             };
             let Ok(request) = this.update(cx, |_, cx| {
                 net::spawn(cx, async move {
-                    use base64::{engine::general_purpose::STANDARD, Engine};
                     use kanto_client::attachments::AttachmentConnection;
                     use tokio::io::AsyncWriteExt;
                     let directory = attachments::folder(&connection, chat_id, project_id)
@@ -64,17 +61,14 @@ impl ChatView {
                             .attachment_chunk(directory.clone(), file.id.clone(), offset)
                             .await
                             .map_err(|e| e.to_string())?;
-                        let bytes = STANDARD
-                            .decode(chunk.data_base64)
-                            .map_err(|e| e.to_string())?;
-                        if chunk.total != file.size
-                            || bytes.is_empty()
-                            || bytes.len() as u64 > file.size - offset
-                        {
+                        if chunk.total != file.size {
                             return Err("Incomplete attachment".to_owned());
                         }
-                        output.write_all(&bytes).await.map_err(|e| e.to_string())?;
-                        offset += bytes.len() as u64;
+                        output
+                            .write_all(&chunk.bytes)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        offset += chunk.bytes.len() as u64;
                     }
                     output.flush().await.map_err(|e| e.to_string())
                 })
@@ -90,7 +84,7 @@ impl ChatView {
 
     fn finish_download(&mut self, epoch: u64, result: Result<(), String>, cx: &mut Context<Self>) {
         if self.epoch == epoch && result.is_err() {
-            self.show_notice("Couldn't save the file. Try again.".into(), cx);
+            crate::toast::show("Couldn't save the file.", cx);
         }
     }
 
@@ -102,23 +96,38 @@ impl ChatView {
             .unwrap_or(&[])
     }
 
-    /// Whether files can be attached now. While the chat loads, the web asks the user
-    /// to choose again once it opens, and this says the same.
-    pub(super) fn may_attach(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.loading {
-            self.show_notice(
-                "Chat is still loading. Choose the file again once it opens.".to_owned(),
-                cx,
-            );
+    pub(super) fn may_attach(&self, cx: &mut Context<Self>) -> bool {
+        if self.loading
+            || self.load_failed
+            || self.sending()
+            || self.project_changing()
+            || self.creating
+        {
+            crate::toast::show("Try adding files again.", cx);
+            return false;
         }
-        !self.loading
+        true
     }
 
-    /// "Upload files…" was chosen: pick files and upload them to the chat.
+    fn file_target(&self) -> FileTarget {
+        (self.epoch, self.chat_id, self.project_id)
+    }
+
+    fn check_file_target(&self, target: FileTarget, cx: &mut Context<Self>) -> bool {
+        if self.file_target() != target {
+            crate::toast::show("Try adding files again.", cx);
+            return false;
+        }
+        self.may_attach(cx)
+    }
+
+    /// The "+" button was clicked: pick files and upload them to the chat.
     pub(super) fn choose_files(&mut self, cx: &mut Context<Self>) {
         if !self.may_attach(cx) {
             return;
         }
+        let target = self.file_target();
+        let new_draft = self.chat_id.is_none();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -127,17 +136,48 @@ impl ChatView {
         });
         cx.spawn(async move |this, cx| {
             let paths: Vec<PathBuf> = match picked.await {
-                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths,
+                Ok(Ok(_)) => return,
                 Ok(Err(_)) | Err(_) => {
                     this.update(cx, |chat, cx| {
-                        chat.show_notice("Couldn't open the file. Choose it again.".into(), cx)
+                        if chat.check_file_target(target, cx) {
+                            crate::toast::show("Couldn't open files.", cx);
+                        }
                     })
                     .ok();
                     return;
                 }
-                Ok(Ok(None)) => return,
             };
-            this.update(cx, |chat, cx| chat.add_files(paths, cx)).ok();
+            let Ok(Some(request)) = this.update(cx, |chat, cx| {
+                chat.check_file_target(target, cx).then(|| {
+                    if new_draft {
+                        // Hold the draft for the confirmed batch while its files open.
+                        chat.creating = true;
+                        chat.sync_composer(cx);
+                    }
+                    net::spawn(cx, attachments::acquire_files(paths, None))
+                })
+            }) else {
+                return;
+            };
+            let result = request.await;
+            this.update(cx, |chat, cx| {
+                if new_draft {
+                    // Recheck the target and hand off to chat creation in this same update.
+                    chat.creating = false;
+                }
+                if chat.check_file_target(target, cx) {
+                    if let Ok(files) = result {
+                        chat.add_files(files, cx);
+                        return;
+                    }
+                    crate::toast::show("Couldn't open files.", cx);
+                }
+                if new_draft {
+                    chat.sync_composer(cx);
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -148,62 +188,48 @@ impl ChatView {
         saved: crate::composer::input::PasteText,
         cx: &mut Context<Self>,
     ) {
-        let target = (self.epoch, self.chat_id, self.project_id);
+        let target = self.file_target();
         let request = net::spawn(cx, crate::composer::clipboard_files::acquire());
         cx.spawn(async move |this, cx| {
-            let files = request.await;
-            let _ = this.update(cx, |chat, cx| {
-                if (chat.epoch, chat.chat_id, chat.project_id) != target {
-                    return;
+            let result = request.await;
+            let _ = this.update(cx, |chat, cx| match result {
+                Ok(None) if chat.file_target() == target => chat
+                    .composer
+                    .update(cx, |composer, cx| composer.finish_file_paste(saved, cx)),
+                Ok(Some(files))
+                    if crate::settings::prefs::current().paste_files
+                        && chat.check_file_target(target, cx) =>
+                {
+                    chat.add_files(files, cx);
                 }
-                match files {
-                    Some(files)
-                        if !files.is_empty()
-                            && !chat.loading
-                            && crate::settings::prefs::current().paste_files =>
-                    {
-                        match chat.chat_id {
-                            Some(id) => chat.start_uploads(id, files, cx),
-                            None => chat.create_chat_for_files(files, cx),
-                        }
-                    }
-                    None => chat
-                        .composer
-                        .update(cx, |composer, cx| composer.finish_file_paste(saved, cx)),
-                    Some(_) => {}
+                Err(_) if saved.has_text() && chat.file_target() == target => chat
+                    .composer
+                    .update(cx, |composer, cx| composer.finish_file_paste(saved, cx)),
+                Err(refused) if chat.check_file_target(target, cx) => {
+                    crate::toast::show(refused.notice(), cx);
                 }
+                _ => {}
             });
         })
         .detach();
     }
 
-    /// Attach the picked files to the open chat. A new chat is created first.
-    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let files = match paths
-            .iter()
-            .map(|path| PickedFile::open(path))
-            .collect::<Result<Vec<_>, _>>()
-        {
-            Ok(files) => files,
-            Err(_) => {
-                self.show_notice("Couldn't open the file. Choose it again.".into(), cx);
-                return;
-            }
-        };
+    /// Attach files after checking that the captured draft can still accept them.
+    fn add_files(&mut self, files: Vec<PickedFile>, cx: &mut Context<Self>) {
         match self.chat_id {
-            Some(chat_id) => self.start_uploads(chat_id, files, cx),
+            Some(chat_id) => self.start_uploads(chat_id, files, self.folder.clone(), cx),
             None => self.create_chat_for_files(files, cx),
         }
     }
 
-    /// The first file of a new chat admits the chat: the daemon creates it, titled "Files",
-    /// with its scratch folder, and the files go into that folder, as the web's first
+    /// The first file creates the chat with its scratch folder, as the web's first
     /// upload does. The chat is shown only if this view still shows the new chat.
     fn create_chat_for_files(&mut self, files: Vec<PickedFile>, cx: &mut Context<Self>) {
-        if self.creating {
+        if !self.may_attach(cx) {
             return;
         }
         self.creating = true;
+        self.sync_composer(cx);
         let epoch = self.epoch;
         let connection = self.session.connection.clone();
         let request = net::spawn(cx, async move {
@@ -227,46 +253,56 @@ impl ChatView {
         self.creating = false;
         match result {
             Ok(folder) => {
-                self.adopt_created_chat(folder.chat_id, epoch, cx);
-                self.folder = Some(folder.directory_id);
-                self.start_uploads(folder.chat_id, files, cx);
+                if self.adopt_created_chat(folder.chat_id, "Files".into(), epoch, true, cx) {
+                    self.folder = Some(folder.directory_id.clone());
+                    self.sync_sidebar(cx);
+                }
+                self.start_uploads(folder.chat_id, files, Some(folder.directory_id), cx);
+                return;
             }
             Err(_) if self.epoch == epoch => {
-                self.show_notice("Couldn't attach the file. Try again.".into(), cx)
+                crate::toast::show("Couldn't attach files.", cx);
             }
             Err(_) => {}
         }
+        self.sync_composer(cx);
     }
 
     /// One chip and one upload per file. The uploads run side by side.
-    fn start_uploads(&mut self, chat_id: i64, files: Vec<PickedFile>, cx: &mut Context<Self>) {
+    fn start_uploads(
+        &mut self,
+        chat_id: i64,
+        files: Vec<PickedFile>,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         for file in files {
             self.chip_keys += 1;
             let chip = Chip::uploading(self.chip_keys, &file);
-            let (key, cancel) = (chip.key, chip.cancel_flag());
+            let (key, control) = (chip.key, chip.upload_control());
             self.drafts
                 .entry(chat_id)
                 .or_default()
                 .attachments
                 .push(chip);
-            self.start_upload(chat_id, key, file, cancel, cx);
+            self.start_upload(chat_id, key, file, control, folder.clone(), cx);
         }
         self.sync_composer(cx);
     }
 
     /// Run one upload. Progress comes back over a channel, and the upload's result
-    /// settles the chip. Removing the chip sets `cancel`, which stops the transfer.
+    /// settles the chip. Removing it stops the transfer before publication.
     fn start_upload(
         &mut self,
         chat_id: i64,
         key: u64,
         file: PickedFile,
-        cancel: Arc<AtomicBool>,
+        control: Arc<UploadControl>,
+        folder: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let (progress_tx, mut progress_rx) = futures_channel::mpsc::unbounded();
         let connection = self.session.connection.clone();
-        let folder = self.folder.clone();
         let project_id = self.project_id;
         let request = net::spawn(cx, async move {
             let (directory, chat_id) = match folder {
@@ -276,16 +312,19 @@ impl ChatView {
                     (found.directory_id, found.chat_id)
                 }
             };
-            attachments::upload(connection, chat_id, directory, file, move |done, total| {
-                !cancel.load(Ordering::Relaxed) && progress_tx.unbounded_send((done, total)).is_ok()
+            attachments::upload(connection, chat_id, directory, file, move |update| {
+                control.accept(update) && progress_tx.unbounded_send(update).is_ok()
             })
             .await
         });
         cx.spawn(async move |this, cx| {
             // The transfer drops its sender when it ends, which ends this loop.
-            while let Some((done, total)) = progress_rx.next().await {
-                let shown = this.update(cx, |chat, cx| {
-                    chat.set_upload_progress(chat_id, key, done, total, cx)
+            while let Some(update) = progress_rx.next().await {
+                let shown = this.update(cx, |chat, cx| match update {
+                    UploadUpdate::Uploading { done, total } => {
+                        chat.set_upload_progress(chat_id, key, done, total, cx);
+                    }
+                    UploadUpdate::Publishing { .. } => chat.sync_composer(cx),
                 });
                 if shown.is_err() {
                     return;
@@ -327,6 +366,9 @@ impl ChatView {
         self.update_chip(chat_id, key, |chip| {
             chip.state = match result {
                 Ok(attachment) => ChipState::Stored(attachment.file.id),
+                Err(error) if chip.publishing() && !error.definitely_rejected() => {
+                    ChipState::Unconfirmed
+                }
                 Err(_) => ChipState::Failed,
             };
         });
@@ -350,7 +392,9 @@ impl ChatView {
         let Some(chat_id) = self.chat_id else { return };
         if let Some(draft) = self.drafts.get_mut(&chat_id) {
             if let Some(index) = draft.attachments.iter().position(|chip| chip.key == key) {
-                draft.attachments.remove(index).cancel();
+                if draft.attachments[index].can_remove() {
+                    draft.attachments.remove(index);
+                }
             }
         }
         self.sync_composer(cx);
@@ -415,12 +459,14 @@ impl ChatView {
         .detach();
     }
 
-    /// Thumbnails for the stored images that the loaded messages sent. A thumbnail the view
-    /// already has is not fetched again.
-    pub(super) fn load_thumbnails(&mut self, cx: &mut Context<Self>) {
+    /// Thumbnails for transcript images. Within a chat and project, a file is requested
+    /// only once at a time, even when it appears in several rows or pages.
+    pub(super) fn load_thumbnails(&mut self, rows: Range<usize>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.chat_id else { return };
-        let images: Vec<String> = self
-            .rows
+        let project_id = self.project_id;
+        let pending = &mut self.thumbnails_pending;
+        let thumbnails = &self.thumbnails;
+        let images: Vec<String> = self.rows[rows]
             .iter()
             .filter_map(|row| match row {
                 Row::User { files, .. } => Some(files),
@@ -428,41 +474,74 @@ impl ChatView {
             })
             .flatten()
             .filter(|file| {
-                file.content_type.starts_with("image/") && !self.thumbnails.contains_key(&file.id)
+                file.content_type.starts_with("image/")
+                    && !thumbnails.contains_key(&file.id)
+                    && pending.insert((chat_id, project_id, file.id.clone()))
             })
             .map(|file| file.id.clone())
             .collect();
         if images.is_empty() {
             return;
         }
+
+        let (send, mut receive) = futures_channel::mpsc::unbounded();
         let connection = self.session.connection.clone();
         let folder = self.folder.clone();
-        let project_id = self.project_id;
+        let slots = self.thumbnail_slots.clone();
         let request = net::spawn(cx, async move {
             let directory = match folder {
-                Some(directory) => directory,
-                None => match attachments::folder(&connection, chat_id, project_id).await {
-                    Ok(found) => found.directory_id,
-                    Err(_) => return Vec::new(),
-                },
+                Some(directory) => Some(directory),
+                None => attachments::folder(&connection, chat_id, project_id)
+                    .await
+                    .ok()
+                    .map(|found| found.directory_id),
             };
-            let mut found = Vec::new();
-            for id in images {
-                if let Some(image) =
-                    attachments::thumbnail(connection.clone(), directory.clone(), id.clone()).await
-                {
-                    found.push((id, image));
+            let mut reads = stream::iter(images)
+                .map(|id| {
+                    let (connection, directory, slots) = (&connection, &directory, &slots);
+                    async move {
+                        let image = match directory {
+                            Some(directory) => {
+                                let _slot =
+                                    slots.acquire().await.expect("thumbnail slots stay open");
+                                attachments::thumbnail(
+                                    connection.clone(),
+                                    directory.clone(),
+                                    id.clone(),
+                                )
+                                .await
+                            }
+                            None => None,
+                        };
+                        (id, image)
+                    }
+                })
+                .buffer_unordered(THUMBNAIL_READS);
+            while let Some(result) = reads.next().await {
+                if send.unbounded_send(result).is_err() {
+                    break;
                 }
             }
-            found
         });
         cx.spawn(async move |this, cx| {
-            let found = request.await;
-            this.update(cx, |chat, cx| {
-                chat.thumbnails.extend(found);
-                cx.notify();
-            })
-            .ok();
+            while let Some((id, image)) = receive.next().await {
+                if this
+                    .update(cx, |chat, cx| {
+                        let key = (chat_id, project_id, id);
+                        chat.thumbnails_pending.remove(&key);
+                        if chat.chat_id == Some(chat_id) && chat.project_id == project_id {
+                            if let Some(image) = image {
+                                chat.thumbnails.insert(key.2, image);
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            request.await;
         })
         .detach();
     }
@@ -475,13 +554,14 @@ mod tests {
 
     #[gpui::test]
     fn failed_download_hides_io_and_chunk_details(cx: &mut TestAppContext) {
+        super::super::tests::toasts(cx);
         let chat = cx.new(|cx| ChatView::new(super::super::tests::session(), cx));
         for details in ["write: permission denied", "chunk stopped at byte 512"] {
             chat.update(cx, |chat, cx| {
                 chat.finish_download(chat.epoch, Err(details.into()), cx);
                 assert_eq!(
-                    chat.notice.as_deref(),
-                    Some("Couldn't save the file. Try again.")
+                    crate::toast::shown(cx).as_deref(),
+                    Some("Couldn't save the file.")
                 );
             });
         }
@@ -489,6 +569,7 @@ mod tests {
 
     #[gpui::test]
     fn failed_attachment_setup_keeps_existing_chips(cx: &mut TestAppContext) {
+        super::super::tests::toasts(cx);
         let chat = cx.new(|cx| ChatView::new(super::super::tests::session(), cx));
         chat.update(cx, |chat, cx| {
             chat.chat_id = Some(7);
@@ -504,8 +585,8 @@ mod tests {
             chat.on_file_folder(chat.epoch, vec![], Err(ClientError::InvalidResponse), cx);
             assert!(matches!(&chat.chips()[0].state, ChipState::Stored(id) if id == "stored"));
             assert_eq!(
-                chat.notice.as_deref(),
-                Some("Couldn't attach the file. Try again.")
+                crate::toast::shown(cx).as_deref(),
+                Some("Couldn't attach files.")
             );
         });
     }

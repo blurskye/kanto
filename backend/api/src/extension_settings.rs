@@ -21,13 +21,13 @@ pub async fn list_extensions(after: Option<String>) -> Result<ExtensionPage, Ser
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/extensions/install", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/extensions/install", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn install_extension(request: InstallExtension) -> Result<ExtensionView, ServerFnError> {
     #[cfg(feature = "server")]
     {
         owner()
             .await?
-            .install(&principal, request)
+            .install(&caller, request)
             .await
             .map_err(error)
     }
@@ -37,7 +37,7 @@ pub async fn install_extension(request: InstallExtension) -> Result<ExtensionVie
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/extensions/configure", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/extensions/configure", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn configure_extension(
     request: ConfigureExtension,
 ) -> Result<ExtensionView, ServerFnError> {
@@ -45,7 +45,7 @@ pub async fn configure_extension(
     {
         owner()
             .await?
-            .configure(&principal, request)
+            .configure(&caller, request)
             .await
             .map_err(error)
     }
@@ -74,7 +74,7 @@ pub async fn extension_versions(
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/extensions/rollback", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/extensions/rollback", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn rollback_extension(
     request: RollbackExtension,
 ) -> Result<ExtensionView, ServerFnError> {
@@ -82,7 +82,7 @@ pub async fn rollback_extension(
     {
         owner()
             .await?
-            .rollback(&principal, request)
+            .rollback(&caller, request)
             .await
             .map_err(error)
     }
@@ -92,13 +92,13 @@ pub async fn rollback_extension(
         unreachable!("generated transport")
     }
 }
-#[post("/api/settings/extensions/uninstall", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/extensions/uninstall", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn uninstall_extension(reference: ExtensionRef) -> Result<(), ServerFnError> {
     #[cfg(feature = "server")]
     {
         owner()
             .await?
-            .uninstall(&principal, reference)
+            .uninstall(&caller, reference)
             .await
             .map_err(error)
     }
@@ -136,10 +136,14 @@ async fn owner() -> Result<kanto_runtime::extensions::settings::ExtensionSetting
 #[cfg(feature = "server")]
 fn error(error: anyhow::Error) -> ServerFnError {
     use kanto_runtime::extensions::settings::Failure;
-    let (code, message) = if let Some(failure) = error.downcast_ref::<Failure>() {
+    use kanto_runtime::identity::caller::CallerRevoked;
+    let (code, message) = if error.is::<CallerRevoked>() {
+        (403, error.to_string())
+    } else if let Some(failure) = error.downcast_ref::<Failure>() {
         (
             match failure {
-                Failure::Invalid => 400,
+                Failure::Invalid | Failure::InvalidGrant | Failure::InvalidVersion => 400,
+                Failure::NotFound => 404,
                 Failure::Conflict => 409,
                 Failure::Forbidden => 403,
             },

@@ -28,51 +28,60 @@ pub fn csv(report: &UsageReport) -> String {
     out.push_str("bucket_unix,utc_offset_minutes,logical_requests,physical_attempts,input,input_coverage,output,output_coverage,cached_input,cached_input_coverage,cache_write,cache_write_coverage,reasoning,reasoning_coverage,total_tokens,total_coverage,succeeded,rejected,failed,cancelled,unknown,pending,failovers,duration_p50_ms,duration_p95_ms,duration_reported,first_token_p50_ms,first_token_p95_ms,first_token_reported,cost_basis,currency,cost_millionths,cost_coverage\r\n");
     for b in &report.buckets {
         let s = &b.statistics;
-        let costs: Vec<Option<&CostTotal>> = if s.costs.is_empty() {
-            vec![None]
-        } else {
-            s.costs.iter().map(Some).collect()
-        };
-        for c in costs {
+        let mut metrics = vec![
+            s.logical_requests.to_string(),
+            s.physical_attempts.to_string(),
+        ];
+        for m in [
+            &s.input,
+            &s.output,
+            &s.cached_input,
+            &s.cache_write,
+            &s.reasoning,
+            &s.total_tokens,
+        ] {
+            metrics.push(m.value.map(|v| v.to_string()).unwrap_or_default());
+            metrics.push(format!("{}/{}", m.reported, m.attempts));
+        }
+        metrics.extend([
+            s.succeeded.to_string(),
+            s.rejected.to_string(),
+            s.failed.to_string(),
+            s.cancelled.to_string(),
+            s.unknown.to_string(),
+            s.pending.to_string(),
+            s.failovers.to_string(),
+            s.duration_p50_ms.map(|v| v.to_string()).unwrap_or_default(),
+            s.duration_p95_ms.map(|v| v.to_string()).unwrap_or_default(),
+            s.duration_reported.to_string(),
+            s.first_token_p50_ms
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            s.first_token_p95_ms
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            s.first_token_reported.to_string(),
+        ]);
+        let costs = s
+            .costs
+            .iter()
+            .map(Some)
+            .chain(s.costs.is_empty().then_some(None));
+        for (index, cost) in costs.enumerate() {
             let mut fields = vec![
                 b.starts_at.to_string(),
                 report.query.utc_offset_minutes.to_string(),
-                s.logical_requests.to_string(),
-                s.physical_attempts.to_string(),
             ];
-            for m in [
-                &s.input,
-                &s.output,
-                &s.cached_input,
-                &s.cache_write,
-                &s.reasoning,
-                &s.total_tokens,
-            ] {
-                fields.push(m.value.map(|v| v.to_string()).unwrap_or_default());
-                fields.push(format!("{}/{}", m.reported, m.attempts));
+            if index == 0 {
+                fields.extend(metrics.iter().cloned());
+            } else {
+                fields.resize(fields.len() + metrics.len(), String::new());
             }
             fields.extend([
-                s.succeeded.to_string(),
-                s.rejected.to_string(),
-                s.failed.to_string(),
-                s.cancelled.to_string(),
-                s.unknown.to_string(),
-                s.pending.to_string(),
-                s.failovers.to_string(),
-                s.duration_p50_ms.map(|v| v.to_string()).unwrap_or_default(),
-                s.duration_p95_ms.map(|v| v.to_string()).unwrap_or_default(),
-                s.duration_reported.to_string(),
-                s.first_token_p50_ms
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                s.first_token_p95_ms
-                    .map(|v| v.to_string())
-                    .unwrap_or_default(),
-                s.first_token_reported.to_string(),
-                c.map(|c| format!("{:?}", c.basis)).unwrap_or_default(),
-                c.map(|c| c.currency.clone()).unwrap_or_default(),
-                c.map(|c| c.millionths.to_string()).unwrap_or_default(),
-                c.map(|c| format!("{}/{}", c.reported, c.attempts))
+                cost.map(|c| format!("{:?}", c.basis)).unwrap_or_default(),
+                cost.map(|c| c.currency.clone()).unwrap_or_default(),
+                cost.map(|c| c.millionths.to_string()).unwrap_or_default(),
+                cost.map(|c| format!("{}/{}", c.reported, c.attempts))
                     .unwrap_or_default(),
             ]);
             out.push_str(

@@ -31,6 +31,11 @@ pub async fn agent_run_status(database: &Database, run_id: &str) -> anyhow::Resu
     })
 }
 
+pub(crate) async fn running_in(tx: &mut Transaction<'_>, run: &str) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("select exists(select 1 from agent_runs where id=$1 and lifecycle_status='running' and cancel_requested_at is null)")
+        .bind(run).fetch_one(&mut **tx.transaction_mut()).await?)
+}
+
 /// The same stored status, read inside the caller's write transaction.
 pub async fn agent_run_status_in(
     tx: &mut Transaction<'_>,
@@ -76,8 +81,21 @@ pub async fn update_agent_run_status(
 }
 
 pub(crate) async fn update_mcp_phase_in(tx: &mut Transaction<'_>, run: &str) -> anyhow::Result<()> {
-    sqlx::query("update agent_runs set phase=case when exists(select 1 from engine_mcp_calls where run_id=$1 and state='accepted') then 'tool' else 'provider' end where id=$1 and lifecycle_status='running' and cancel_requested_at is null")
-        .bind(run).execute(&mut **tx.transaction_mut()).await?;
+    let child: Option<bool> = sqlx::query_scalar(
+        "with wanted(phase) as (
+            select case when exists(select 1 from engine_mcp_calls where run_id=$1 and state='accepted')
+                        then 'tool' else 'provider' end
+        )
+        update agent_runs set phase=(select phase from wanted)
+        where id=$1 and lifecycle_status='running' and cancel_requested_at is null
+        and phase<>(select phase from wanted) returning parent_run_id is not null",
+    )
+    .bind(run)
+    .fetch_optional(&mut **tx.transaction_mut())
+    .await?;
+    if child == Some(true) {
+        super::super::live::announce_run_change_in(tx, run).await?;
+    }
     Ok(())
 }
 
@@ -97,20 +115,31 @@ pub async fn update_agent_run_phase(
     attempt: i64,
 ) -> anyhow::Result<()> {
     let now = unix_timestamp()?.to_string();
+    let mut tx = database.write_transaction().await?;
+    let phase_changed: bool = sqlx::query_scalar(
+        "select exists(select 1 from agent_runs where id=$1 and parent_run_id is not null and phase<>$2)",
+    )
+    .bind(run_id)
+    .bind(phase.as_str())
+    .fetch_one(&mut **tx.transaction_mut())
+    .await?;
     let q = "update agent_runs set phase=$2,attempt=$3,updated_at=$4 where id=$1 and lifecycle_status in ($5,$6)";
-    {
-        let p = database.pool();
-        let mut query = sqlx::query(q)
-            .bind(run_id)
-            .bind(phase.as_str())
-            .bind(attempt)
-            .bind(&now);
-        for source in PROGRESS_STATES {
-            query = query.bind(source.as_str());
-        }
-        query.execute(p).await?;
+    let mut query = sqlx::query(q)
+        .bind(run_id)
+        .bind(phase.as_str())
+        .bind(attempt)
+        .bind(&now);
+    for source in PROGRESS_STATES {
+        query = query.bind(source.as_str());
     }
-    Ok(())
+    let changed = query
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
+    if changed > 0 && phase_changed {
+        super::super::live::announce_run_change_in(&mut tx, run_id).await?;
+    }
+    tx.commit().await
 }
 
 /// Bare terminal write for test fixtures. Production settles a root run through
@@ -125,7 +154,8 @@ pub async fn finish_agent_run(
 ) -> anyhow::Result<bool> {
     let mut tx = database.write_transaction().await?;
     let changed =
-        finish_agent_run_in_transaction(&mut tx, run_id, status, error, event_json, None).await?;
+        finish_agent_run_in_transaction(&mut tx, run_id, status, error, event_json, None, None)
+            .await?;
     if !changed {
         tx.rollback().await?;
         return Ok(false);
@@ -139,14 +169,14 @@ pub async fn finish_agent_run(
 /// row and background-worker report, all in the caller's transaction. Returns false
 /// without writing when another owner already won the transition.
 pub(crate) async fn finish_agent_run_in_transaction(
-    outer: &mut Transaction<'_>,
+    tx: &mut Transaction<'_>,
     run_id: &str,
     status: TerminalStatus,
     error: Option<&str>,
     event_json: &[String],
     goal: Option<&kanto_contracts::conversations::ChatGoal>,
+    transcript_error: Option<&str>,
 ) -> anyhow::Result<bool> {
-    let tx = outer.transaction_mut();
     let now = unix_timestamp()?.to_string();
     let sources = state_slots(status.sources())?;
     let update = "update agent_runs set status=$2,lifecycle_status=$3,phase=$4,error=$5,updated_at=$6 where id=$1 and lifecycle_status in ($7,$8,$9)";
@@ -160,38 +190,53 @@ pub(crate) async fn finish_agent_run_in_transaction(
     for source in sources {
         query = query.bind(source.as_str());
     }
-    let changed = query.execute(&mut **tx).await?.rows_affected();
+    let changed = query
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
     if changed == 0 {
         return Ok(false);
     }
     if status == TerminalStatus::Interrupted {
         sqlx::query("insert into messages(chat_id,role,content) select chat_id,'error',$2 from agent_runs where id=$1 and parent_run_id is null")
-            .bind(run_id).bind(error.unwrap_or("Run interrupted.")).execute(&mut **tx).await?;
+            .bind(run_id).bind(error.unwrap_or("Run interrupted.")).execute(&mut **tx.transaction_mut()).await?;
     }
     if status == TerminalStatus::Completed {
         if let Some(goal) = goal {
             complete_goal_in(tx, run_id, goal).await?;
         }
     }
-    for event in event_json {
-        super::events::append_agent_event_in_transaction(tx, run_id, event).await?;
-    }
-    crate::storage::db::queries::tasks::delivery::settle(tx, run_id, unix_timestamp()? as i64)
+    // Capture this run's boundary before another turn can add messages.
+    sqlx::query("update agent_runs set settled_through=(select max(m.id) from messages m where m.chat_id=agent_runs.chat_id) where id=$1")
+        .bind(run_id)
+        .execute(&mut **tx.transaction_mut())
         .await?;
+    for event in event_json {
+        super::events::append_serialized_in(tx, run_id, event).await?;
+    }
+    if let Some(message) = transcript_error {
+        persist_terminal_error_in(tx, run_id, message).await?;
+    }
+    crate::storage::db::queries::tasks::delivery::settle(
+        tx.transaction_mut(),
+        run_id,
+        unix_timestamp()? as i64,
+    )
+    .await?;
     // The same winning terminal owes a background worker's report to the
     // agent that can still read it.
     super::root_reports::publish_in(tx, run_id, unix_timestamp()? as i64).await?;
+    crate::runs::lifecycle::settle_schedule_in(tx, run_id, status).await?;
     // Only the winning durable terminal creates attention, in this SAME writer.
     // Legacy missing recipients and cancellation never fabricate failure.
-    crate::storage::db::queries::device_notifications::publish_run_settlement(outer, run_id)
-        .await?;
+    crate::storage::db::queries::device_notifications::publish_run_settlement(tx, run_id).await?;
     // Devices hear of the end only if this same transaction commits.
-    crate::storage::db::queries::live::announce_run_in(outer, run_id).await?;
+    crate::storage::db::queries::live::announce_run_in(tx, run_id).await?;
     Ok(true)
 }
 
 /// Link the root's terminal error row in the same transaction as settlement.
-pub(crate) async fn persist_terminal_error_in(
+async fn persist_terminal_error_in(
     tx: &mut Transaction<'_>,
     run_id: &str,
     message: &str,
@@ -209,7 +254,7 @@ pub(crate) async fn persist_terminal_error_in(
         .bind(message)
         .fetch_one(&mut **tx.transaction_mut())
         .await?;
-        sqlx::query("update agent_runs set terminal_message_id=$2 where id=$1")
+        sqlx::query("update agent_runs set terminal_message_id=$2,settled_through=$2 where id=$1")
             .bind(run_id)
             .bind(message_id)
             .execute(&mut **tx.transaction_mut())
@@ -225,13 +270,13 @@ pub(crate) async fn persist_terminal_error_in(
 
 /// Clear only the goal this successful answer completed, with its visible note.
 pub(crate) async fn complete_goal_in(
-    conn: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut Transaction<'_>,
     run_id: &str,
     goal: &kanto_contracts::conversations::ChatGoal,
 ) -> anyhow::Result<()> {
     let changed = sqlx::query("update chat_goals set value=null,revision=revision+1 where chat_id=$1 and revision=$2 and value=$3 and exists(select 1 from agent_runs where id=$4 and chat_id=$1 and depth=0 and lifecycle_status='completed')")
         .bind(goal.chat_id).bind(i64::try_from(goal.revision)?).bind(&goal.value).bind(run_id)
-        .execute(&mut **conn).await?.rows_affected();
+        .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed == 0 {
         return Ok(());
     }
@@ -242,18 +287,13 @@ pub(crate) async fn complete_goal_in(
     sqlx::query("insert into messages(chat_id,role,content) values($1,'assistant',$2)")
         .bind(goal.chat_id)
         .bind(&text)
-        .execute(&mut **conn)
+        .execute(&mut **tx.transaction_mut())
         .await?;
     for event in [
         kanto_contracts::runs::AgentEvent::AssistantDelta { text },
         kanto_contracts::runs::AgentEvent::AssistantMessageCompleted,
     ] {
-        super::events::append_agent_event_in_transaction(
-            conn,
-            run_id,
-            &serde_json::to_string(&event)?,
-        )
-        .await?;
+        super::events::append_in(tx, run_id, event).await?;
     }
     Ok(())
 }

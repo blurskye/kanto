@@ -8,7 +8,7 @@ use kanto_contracts::{
     bots::Bot,
     configuration::StoredAgent,
     conversations::{
-        browse::{ChatGroup, ChatPage},
+        browse::{ChatCursor, ChatGroup, ChatPage},
         sessions::StoredProject,
     },
     projects::{ProjectDirectory, ProjectTarget},
@@ -37,7 +37,6 @@ pub(crate) struct ModelPin {
 pub(crate) enum PaletteAction {
     Intent(UiIntent),
     Shortcut(ShortcutAction),
-    ModelSettings,
     OpenBot(String),
     BrowseChats(ChatGroup),
     SelectProject(ProjectTarget),
@@ -78,11 +77,7 @@ impl ModelData {
     pub(super) fn display_labels(&self) -> Vec<ModelLabel> {
         self.accounts
             .iter()
-            .filter_map(|row| {
-                let catalog = row.catalog.as_ref().ok()?;
-                validate_catalog(&row.account, catalog).ok()?;
-                Some(catalog)
-            })
+            .filter_map(|row| row.catalog.as_ref().ok())
             .flat_map(|catalog| {
                 catalog
                     .models
@@ -104,11 +99,6 @@ pub(crate) enum PickerData {
     SidebarChats(ChatPage, kanto_contracts::runs::history::RunPage),
     Projects(Vec<ProjectDirectory>),
     ProjectRecords(Vec<StoredProject>),
-    SidebarProjects(
-        Vec<(StoredProject, ChatPage)>,
-        ChatPage,
-        kanto_contracts::runs::history::RunPage,
-    ),
     Models(ModelData),
     Agents(Vec<StoredAgent>),
     Effort {
@@ -117,8 +107,14 @@ pub(crate) enum PickerData {
     },
     Attachments(Vec<Attachment>),
     Bots(Vec<Bot>),
-    SidebarBots(Vec<Bot>, Vec<crate::tui::sidebar::BotChat>),
+    SidebarBots(
+        Vec<Bot>,
+        Vec<crate::tui::sidebar::BotChat>,
+        Option<ChatCursor>,
+    ),
 }
+
+const CHAT_PAGE_CHANGED: &str = "Chats changed. Press F5 to start over.";
 
 impl super::Palette {
     pub(crate) fn machine_feedback(&mut self, message: Option<String>) -> bool {
@@ -155,6 +151,9 @@ impl super::Palette {
     }
 
     pub(crate) fn sidebar_reload(&mut self) -> Option<super::PickerRequest> {
+        if self.active.as_ref()?.error.as_deref() == Some(CHAT_PAGE_CHANGED) {
+            return None;
+        }
         let query = self.state()?.query.clone();
         self.next_query_generation();
         let active = self.active.as_mut()?;
@@ -164,11 +163,11 @@ impl super::Palette {
                 super::PickerQuery::Chats(kanto_contracts::conversations::browse::ChatPageRequest {
                     group: active.context.chat_group.clone(),
                     query,
-                    after: None,
+                    after: active.chat_after.clone(),
                     limit: 10,
                 })
             }
-            PickerScope::Bots => super::PickerQuery::Bots,
+            PickerScope::Bots => super::PickerQuery::SidebarBots(active.chat_after.clone()),
             PickerScope::Picker(PickerKind::Projects) => super::PickerQuery::ProjectRecords,
             _ => return None,
         };
@@ -181,15 +180,20 @@ impl super::Palette {
     }
 
     pub(crate) fn sidebar_status(&self) -> &str {
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|active| active.loading || active.error.is_some())
-        {
-            ""
-        } else {
-            self.status()
+        let Some(active) = &self.active else {
+            return "";
+        };
+        if active.loading {
+            return "";
         }
+        if let Some(error) = &active.error {
+            return if active.filtered.is_empty() || error == CHAT_PAGE_CHANGED {
+                error
+            } else {
+                ""
+            };
+        }
+        self.status()
     }
 
     pub(crate) fn sidebar_read_failed(
@@ -205,6 +209,11 @@ impl super::Palette {
         }
         active.loading = false;
         log::debug!("{error} (reading the sidebar)");
+        if *error == ClientError::Conflict && active.chat_after.is_some() {
+            active.error = Some(CHAT_PAGE_CHANGED.into());
+            active.next = None;
+            return true;
+        }
         active.error = Some(active.ticket.scope.load_failure(false).into());
         if error.definitely_rejected() {
             active.choices.clear();
@@ -216,6 +225,18 @@ impl super::Palette {
 
     pub(crate) fn sidebar_loading(&self) -> bool {
         self.active.as_ref().is_some_and(|active| active.loading)
+    }
+}
+
+fn bot_chat_detail(chat: &crate::tui::sidebar::BotChat) -> String {
+    if matches!(
+        chat.status,
+        kanto_frontend_shared::presentation::row_status::RowStatus::Idle
+            | kanto_frontend_shared::presentation::row_status::RowStatus::Done
+    ) {
+        chat.chat.title.clone()
+    } else {
+        format!("{} · {}", chat.chat.title, chat.status.label())
     }
 }
 
@@ -318,73 +339,10 @@ pub(super) fn choices(
                 })
                 .collect()
         }
-        (
-            PickerScope::Picker(PickerKind::Projects),
-            PickerData::SidebarProjects(projects, recent, _),
-        ) if context.navigation => {
-            let mut rows = Vec::new();
-            for (project, page) in projects {
-                if project.id <= 0
-                    || page
-                        .chats
-                        .iter()
-                        .any(|chat| chat.id <= 0 || chat.project_id != Some(project.id))
-                {
-                    return Err(ClientError::InvalidResponse);
-                }
-                rows.push(Choice::new(
-                    project.title,
-                    "",
-                    Some(PaletteAction::BrowseChats(ChatGroup::Project(project.id))),
-                ));
-                rows.extend(page.chats.into_iter().take(2).map(|chat| {
-                    Choice::new(
-                        chat.title,
-                        "",
-                        Some(PaletteAction::Intent(UiIntent::OpenChat(chat.id))),
-                    )
-                }));
-            }
-            if recent
-                .chats
-                .iter()
-                .any(|chat| chat.id <= 0 || chat.project_id.is_some())
-            {
-                return Err(ClientError::InvalidResponse);
-            }
-            if !recent.chats.is_empty() {
-                rows.push(Choice::new(
-                    "Recent chats",
-                    "",
-                    Some(PaletteAction::BrowseChats(ChatGroup::Unassigned)),
-                ));
-                rows.extend(recent.chats.into_iter().map(|chat| {
-                    Choice::new(
-                        chat.title,
-                        "",
-                        Some(PaletteAction::Intent(UiIntent::OpenChat(chat.id))),
-                    )
-                }));
-            }
-            let (extras, _) = choices(PickerData::ProjectRecords(Vec::new()), scope, context)?;
-            rows.extend(extras);
-            rows
-        }
         (PickerScope::Picker(PickerKind::Projects), PickerData::ProjectRecords(projects))
             if context.navigation =>
         {
-            let mut rows = vec![
-                Choice::new(
-                    "All chats",
-                    "Search chats",
-                    Some(PaletteAction::BrowseChats(ChatGroup::All)),
-                ),
-                Choice::new(
-                    "Unassigned",
-                    "Chats without a project",
-                    Some(PaletteAction::BrowseChats(ChatGroup::Unassigned)),
-                ),
-            ];
+            let mut rows = Vec::with_capacity(projects.len() + 2);
             for project in projects {
                 if project.id <= 0 {
                     return Err(ClientError::InvalidResponse);
@@ -397,6 +355,18 @@ pub(super) fn choices(
                     Some(PaletteAction::BrowseChats(ChatGroup::Project(project.id))),
                 ));
             }
+            rows.extend([
+                Choice::new(
+                    "All chats",
+                    "Search chats",
+                    Some(PaletteAction::BrowseChats(ChatGroup::All)),
+                ),
+                Choice::new(
+                    "Unassigned",
+                    "Chats without a project",
+                    Some(PaletteAction::BrowseChats(ChatGroup::Unassigned)),
+                ),
+            ]);
             rows
         }
         (PickerScope::Picker(PickerKind::Projects), PickerData::Projects(projects))
@@ -459,7 +429,7 @@ pub(super) fn choices(
             {
                 return Err(ClientError::InvalidResponse);
             }
-            model_choices(data)?
+            model_choices(data)
         }
         (PickerScope::Picker(PickerKind::Effort), PickerData::Effort { pin, data }) => {
             if context.model.as_ref() != Some(&pin) {
@@ -511,24 +481,21 @@ pub(super) fn choices(
             }
             rows
         }
-        (PickerScope::Bots, PickerData::SidebarBots(bots, chats)) if context.navigation => {
+        (PickerScope::Bots, PickerData::SidebarBots(bots, chats, cursor)) if context.navigation => {
+            next = cursor.map(PickerCursor::Chats);
             use kanto_frontend_shared::presentation::row_status::{waiting_first, RowStatus};
+            let solo_chats: std::collections::HashMap<_, _> = chats
+                .iter()
+                .filter_map(|chat| chat.solo_bot.as_deref().map(|bot| (bot, chat)))
+                .collect();
             let mut rows = Vec::new();
             for bot in bots {
-                let latest = chats
-                    .iter()
-                    .find(|chat| chat.chat.bot_ids.contains(&bot.id));
+                let latest = solo_chats.get(bot.id.as_str()).copied();
                 rows.push((
                     latest.map_or(RowStatus::Idle, |chat| chat.status),
                     Choice::new(
                         bot.name,
-                        latest.map_or("No chats yet", |chat| {
-                            if chat.active {
-                                "Working…"
-                            } else {
-                                chat.preview.as_str()
-                            }
-                        }),
+                        latest.map_or(String::new(), bot_chat_detail),
                         (!bot.id.is_empty()).then_some(PaletteAction::OpenBot(bot.id)),
                     ),
                 ));
@@ -536,13 +503,14 @@ pub(super) fn choices(
             rows.extend(
                 chats
                     .into_iter()
-                    .filter(|chat| chat.chat.bot_ids.len() > 1)
+                    .filter(|chat| chat.solo_bot.is_none())
                     .map(|chat| {
+                        let detail = bot_chat_detail(&chat);
                         (
                             chat.status,
                             Choice::new(
                                 chat.chat.title,
-                                chat.preview,
+                                detail,
                                 Some(PaletteAction::Intent(UiIntent::OpenChat(chat.chat.id))),
                             ),
                         )
@@ -576,7 +544,7 @@ pub(super) fn choices(
     Ok((choices, next))
 }
 
-pub(super) fn account_reason(account: &ProviderAccountView) -> Option<&'static str> {
+pub(super) fn account_reason(account: &ProviderAccountView) -> Option<&str> {
     if account.claim_required {
         Some("Claim account")
     } else if !account.enabled {
@@ -584,24 +552,10 @@ pub(super) fn account_reason(account: &ProviderAccountView) -> Option<&'static s
     } else if !account.credential_present {
         Some("Connect this account before selecting a model")
     } else {
-        None
+        account.connection_message.as_deref()
     }
 }
-fn validate_catalog(
-    account: &ProviderAccountView,
-    catalog: &AccountCatalog,
-) -> Result<(), ClientError> {
-    if account.id.is_empty()
-        || account.provider_id.is_empty()
-        || catalog.revision < 1
-        || catalog.provider_id != account.provider_id
-        || catalog.account_id != account.id
-    {
-        return Err(ClientError::InvalidResponse);
-    }
-    Ok(())
-}
-fn model_choices(mut data: ModelData) -> Result<Vec<Choice>, ClientError> {
+fn model_choices(mut data: ModelData) -> Vec<Choice> {
     data.accounts.sort_by(|a, b| {
         (&a.account.provider_id, &a.account.label, &a.account.id).cmp(&(
             &b.account.provider_id,
@@ -632,7 +586,6 @@ fn model_choices(mut data: ModelData) -> Result<Vec<Choice>, ClientError> {
                 continue;
             }
         };
-        validate_catalog(&account, &catalog)?;
         for model in catalog
             .models
             .into_iter()
@@ -673,12 +626,8 @@ fn model_choices(mut data: ModelData) -> Result<Vec<Choice>, ClientError> {
                 .map(|r| {
                     r.variants
                         .iter()
-                        .enumerate()
-                        .filter(|(index, effort)| {
-                            **effort != ThinkingVariant::Default
-                                && !r.variants[..*index].contains(effort)
-                        })
-                        .map(|(_, effort)| effort.label())
+                        .filter(|effort| **effort != ThinkingVariant::Default)
+                        .map(|effort| effort.label())
                         .collect::<Vec<_>>()
                         .join("/")
                 });
@@ -702,8 +651,7 @@ fn model_choices(mut data: ModelData) -> Result<Vec<Choice>, ClientError> {
             let mut row = Choice::new(
                 label,
                 detail,
-                (reason.is_none() && !pin.model_id.is_empty())
-                    .then_some(PaletteAction::SelectModel(pin)),
+                reason.is_none().then_some(PaletteAction::SelectModel(pin)),
             );
             row.group = if provider_name.is_empty() {
                 account.label.clone()
@@ -720,8 +668,24 @@ fn model_choices(mut data: ModelData) -> Result<Vec<Choice>, ClientError> {
             row.provider = Some(provider.clone());
         }
     }
-    Ok(rows)
+    rows
 }
+
+#[derive(Clone)]
+pub(super) enum EffortUnavailable {
+    NoModel,
+    Account(String),
+}
+
+impl EffortUnavailable {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::NoModel => "Choose a model before choosing effort.",
+            Self::Account(reason) => reason,
+        }
+    }
+}
+
 fn effort_choices(pin: ModelPin, data: AccountModels) -> Result<Vec<Choice>, ClientError> {
     if data.account.provider_id != pin.provider_id || data.account.id != pin.account_id {
         return Err(ClientError::InvalidResponse);
@@ -730,11 +694,7 @@ fn effort_choices(pin: ModelPin, data: AccountModels) -> Result<Vec<Choice>, Cli
         return Ok(Vec::new());
     }
     let catalog = data.catalog?;
-    validate_catalog(&data.account, &catalog)?;
-    if pin.provider_id != catalog.provider_id
-        || pin.account_id != catalog.account_id
-        || pin.catalog_revision != catalog.revision
-    {
+    if pin.catalog_revision != catalog.revision {
         return Err(ClientError::Conflict);
     }
     let model = catalog
@@ -763,17 +723,15 @@ fn effort_choices(pin: ModelPin, data: AccountModels) -> Result<Vec<Choice>, Cli
     else {
         return Ok(Vec::new());
     };
-    let mut seen = Vec::new();
     Ok(reasoning
         .variants
         .iter()
         .filter_map(|effort| {
             // Default means inheritance, not a known numeric/provider default. Never
             // turn it into a saved override when the user is choosing explicit effort.
-            if *effort == ThinkingVariant::Default || seen.contains(effort) {
+            if *effort == ThinkingVariant::Default {
                 return None;
             }
-            seen.push(*effort);
             Some(Choice::new(
                 effort.label(),
                 &model.label,

@@ -7,7 +7,10 @@ use kanto_contracts::{
     tasks::TaskLimits,
 };
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::Notify;
 #[path = "../runs/admission/delegated_connectors/tests/positive_fixture.rs"]
 mod original_fixture;
 
@@ -73,9 +76,7 @@ impl original_fixture::Fixture {
     }
 
     async fn pause(&self, run: &str, paused: bool) -> WorkflowRunView {
-        set_paused(self.db(), self.caller.principal(), run, paused)
-            .await
-            .unwrap()
+        set_paused(&self.caller, run, paused).await.unwrap()
     }
 
     async fn start_run(&self, run: &str) {
@@ -87,8 +88,7 @@ impl original_fixture::Fixture {
 
 async fn save_script(f: &original_fixture::Fixture, id: &str, code: &str) -> Reference {
     save(
-        f.db(),
-        f.caller.principal(),
+        &f.caller,
         SaveWorkflow {
             id: id.into(),
             expected_revision: 0,
@@ -133,7 +133,7 @@ async fn worker(f: &original_fixture::Fixture) {
         .agents
         .push(kanto_contracts::configuration::StoredAgent {
             id: "workflow-reviewer".into(),
-            name: "Reviewer".into(),
+            name: "Workflow reviewer".into(),
             description: String::new(),
             icon: String::new(),
             tools: None,
@@ -182,6 +182,7 @@ async fn scoped_worker(
             isolated,
             None,
             None,
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     )
     .await
@@ -212,9 +213,7 @@ async fn model_free_admission_reconciles_exact_args_after_retirement_and_rejects
             .unwrap()
             .is_none()
     );
-    retire(f.db(), f.caller.principal(), reference)
-        .await
-        .unwrap();
+    retire(&f.caller, reference).await.unwrap();
     assert_eq!(
         start(&f.context(), f.caller.principal(), request.clone())
             .await
@@ -272,6 +271,7 @@ async fn restart_keeps_confirmed_child_result_and_interrupts_script_without_repl
             false,
             Some("confirmed"),
             Some("review"),
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     )
     .await
@@ -301,7 +301,7 @@ async fn real_script_runs_parallel_then_conditional_workers_and_reports_only_fin
     let f = original_fixture::fixture().await;
     worker(&f).await;
     let caller = f.queue("workflow-caller").await;
-    let reference = save_script(&f, "real-script", "await phase({title:'Review'}); let reviews = await parallel({jobs:args.topics.map(topic => ({agent_id:'workflow-reviewer',prompt:topic,label:topic}))}); await log({message:'Reviewed'}); let final = null; if(reviews.every(r => r.ok)) final = await agent({agent_id:'workflow-reviewer',prompt:'Synthesize'}); ({labels:reviews.map(r => r.label), final:final.result})").await;
+    let reference = save_script(&f, "real-script", "await phase({title:'Review'}); let reviews = await agents({specs:args.topics.map(topic => ({agent_id:'workflow-reviewer',prompt:topic,label:topic}))}); await log({message:'Reviewed'}); let final = null; if(reviews.every(r => r.ok)) final = await agent({agent_id:'workflow-reviewer',prompt:'Synthesize'}); ({labels:reviews.map(r => r.label), final:final.result})").await;
     let mut request = input(reference, "workflow-real");
     request.task.request.chat_id = caller.chat_id;
     let handle = start(&f.context(), f.caller.principal(), request.clone())
@@ -341,12 +341,12 @@ async fn real_script_runs_parallel_then_conditional_workers_and_reports_only_fin
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].1.as_deref(), Some(handle.run_id.as_str()));
     tx.rollback().await.unwrap();
-    let delivered = crate::runs::root_reports::apply(f.db(), None, caller.chat_id)
+    let delivered = crate::runs::root_reports::apply_for_run(f.db(), None, caller.chat_id, None)
         .await
         .unwrap();
     assert_eq!(delivered.len(), 1);
     assert!(
-        crate::runs::root_reports::apply(f.db(), None, caller.chat_id)
+        crate::runs::root_reports::apply_for_run(f.db(), None, caller.chat_id, None)
             .await
             .unwrap()
             .is_empty()
@@ -390,9 +390,7 @@ async fn stop_waits_for_interpreter_cleanup_and_retains_completed_child() {
     })
     .await
     .unwrap();
-    let stopped = stop(&f.context(), f.caller.principal(), &handle.run_id)
-        .await
-        .unwrap();
+    let stopped = stop(&f.caller, &handle.run_id).await.unwrap();
     assert_eq!(stopped.status, RunLifecycleState::Cancelled);
     assert!(
         coordinator::try_acquire_run_owner(&f.context().data_dir, &handle.run_id)
@@ -413,18 +411,57 @@ async fn stop_waits_for_interpreter_cleanup_and_retains_completed_child() {
     f.close().await;
 }
 
+fn pause_observers() -> &'static Mutex<HashMap<String, Arc<Notify>>> {
+    static OBSERVERS: OnceLock<Mutex<HashMap<String, Arc<Notify>>>> = OnceLock::new();
+    OBSERVERS.get_or_init(Default::default)
+}
+
+struct PausedDispatch<'a>(&'a str);
+
+impl<'a> PausedDispatch<'a> {
+    fn observe(run: &'a str, notice: Arc<Notify>) -> Self {
+        assert!(
+            pause_observers()
+                .lock()
+                .unwrap()
+                .insert(run.into(), notice)
+                .is_none(),
+            "paused dispatch already observed for {run}"
+        );
+        Self(run)
+    }
+}
+
+impl Drop for PausedDispatch<'_> {
+    fn drop(&mut self) {
+        pause_observers().lock().unwrap().remove(self.0);
+    }
+}
+
+pub(super) fn paused_dispatch(run: &str) {
+    if let Some(notice) = pause_observers().lock().unwrap().get(run) {
+        notice.notify_one();
+    }
+}
+
 async fn wait_terminal(f: &original_fixture::Fixture, run: &str) -> RunLifecycleState {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
-            let view = f.view(run).await;
-            if lifecycle::is_terminal(view.status) {
-                return view.status;
+            let status = f.view(run).await.status;
+            if lifecycle::is_terminal(status) {
+                return status;
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap()
+    .expect("The production owner did not settle the workflow.")
+}
+
+async fn wait_for_paused_dispatch(notice: &Notify) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), notice.notified())
+        .await
+        .expect("The interpreter did not reach paused dispatch.");
 }
 
 #[tokio::test]
@@ -437,21 +474,21 @@ async fn paused_script_admits_no_worker_until_resumed() {
             "await agent({agent_id:'workflow-reviewer',prompt:'first'})",
         )
         .await;
-    let paused = f.pause(&handle.run_id, true).await;
-    assert!(paused.paused);
-    f.start_run(&handle.run_id).await;
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let run = &handle.run_id;
+    assert!(f.pause(run, true).await.paused);
+    let paused = Arc::new(Notify::new());
+    let _observer = PausedDispatch::observe(run, paused.clone());
+    f.start_run(run).await;
+    wait_for_paused_dispatch(&paused).await;
+    assert!(f.children(run).await.is_empty());
     assert_eq!(
         f.calls.load(Ordering::SeqCst),
         0,
         "a paused script must not dispatch its worker"
     );
-    let resumed = f.pause(&handle.run_id, false).await;
-    assert!(!resumed.paused);
-    assert_eq!(
-        wait_terminal(&f, &handle.run_id).await,
-        RunLifecycleState::Completed
-    );
+    assert!(!f.pause(run, false).await.paused);
+    assert_eq!(wait_terminal(&f, run).await, RunLifecycleState::Completed);
+    assert!(f.view(run).await.result.is_some());
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
     f.close().await;
 }
@@ -466,13 +503,15 @@ async fn stop_ends_a_paused_script_without_admitting_its_worker() {
             "await agent({agent_id:'workflow-reviewer',prompt:'first'})",
         )
         .await;
-    f.pause(&handle.run_id, true).await;
-    f.start_run(&handle.run_id).await;
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let stopped = stop(&f.context(), f.caller.principal(), &handle.run_id)
-        .await
-        .unwrap();
+    let run = &handle.run_id;
+    assert!(f.pause(run, true).await.paused);
+    let paused = Arc::new(Notify::new());
+    let _observer = PausedDispatch::observe(run, paused.clone());
+    f.start_run(run).await;
+    wait_for_paused_dispatch(&paused).await;
+    let stopped = stop(&f.caller, run).await.unwrap();
     assert_eq!(stopped.status, RunLifecycleState::Cancelled);
+    assert!(f.children(run).await.is_empty());
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
     f.close().await;
 }
@@ -488,17 +527,36 @@ async fn paused_script_keeps_its_deadline_running() {
     )
     .await;
     let mut request = input(reference, "workflow-paused-deadline");
-    request.task.limits.elapsed_seconds = 1;
+    request.task.limits.elapsed_seconds = 6;
     let handle = start(&f.context(), f.caller.principal(), request)
         .await
         .unwrap();
-    f.pause(&handle.run_id, true).await;
-    f.start_run(&handle.run_id).await;
-    assert_ne!(
-        wait_terminal(&f, &handle.run_id).await,
-        RunLifecycleState::Completed
+    let run = &handle.run_id;
+    assert!(f.pause(run, true).await.paused);
+    let (context, _) = f.own(&handle).await;
+    let paused = Arc::new(Notify::new());
+    let _observer = PausedDispatch::observe(run, paused.clone());
+    let dispatch = coordinator::run(&context, f.captured(run).await, run, 0);
+    let deadline = crate::storage::db::queries::tasks::accepted_deadline(f.db(), run)
+        .await
+        .unwrap()
+        .unwrap();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        tokio::join!(dispatch, wait_for_paused_dispatch(&paused))
+    })
+    .await
+    .expect("paused dispatch did not stop at its deadline");
+    let error = result.err().expect("the paused script must not complete");
+    let message = error.to_string();
+    assert!(
+        message == "JavaScript deadline expired."
+            || message.starts_with("Accepted shared tool/deadline limits expired"),
+        "{message}"
     );
+    assert!(crate::storage::unix_timestamp().unwrap() as i64 >= deadline);
+    assert!(f.children(run).await.is_empty());
     assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+    drop(context);
     f.close().await;
 }
 
@@ -580,12 +638,12 @@ async fn normal_tool_launch_shares_one_task_ledger_and_outlives_the_parent_turn(
         1
     );
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
-    let delivered = crate::runs::root_reports::apply(f.db(), None, parent.chat_id)
+    let delivered = crate::runs::root_reports::apply_for_run(f.db(), None, parent.chat_id, None)
         .await
         .unwrap();
     assert_eq!(delivered.len(), 1);
     assert!(
-        crate::runs::root_reports::apply(f.db(), None, parent.chat_id)
+        crate::runs::root_reports::apply_for_run(f.db(), None, parent.chat_id, None)
             .await
             .unwrap()
             .is_empty()
@@ -595,22 +653,21 @@ async fn normal_tool_launch_shares_one_task_ledger_and_outlives_the_parent_turn(
 
 #[tokio::test]
 async fn scripted_delegation_obeys_a_block_rule_before_admission_or_checkout() {
-    use kanto_contracts::tools::policy::{RuleChoice, SaveToolPolicy, ToolPolicy, ToolRule};
+    use kanto_contracts::tools::policy::{SaveToolPolicy, ToolApproval, ToolPolicy, ToolRule};
     let f = original_fixture::fixture().await;
     worker(&f).await;
     let database = f.db();
     crate::policy::settings::ToolPolicies::new(database.clone())
         .save(
-            f.caller.principal(),
+            &f.caller,
             SaveToolPolicy {
                 expected_revision: 0,
                 policy: ToolPolicy {
                     internet: true,
                     rules: vec![ToolRule {
                         tool: "subagent_start".into(),
-                        enabled: true,
-                        granted: true,
-                        rule: RuleChoice::Block,
+                        approval: ToolApproval::Off,
+                        previous_approval: None,
                         projects: None,
                         paths: None,
                         programs: None,
@@ -652,6 +709,8 @@ async fn api_workflow_child_retains_the_bots_ask_scopes() {
             name: "Bot fixture".into(),
             agent_id: config.agents[0].id.clone(),
             ask_first: vec![kanto_contracts::bots::BotScope::Commands],
+            tag: None,
+            browser: false,
             ..Default::default()
         },
     )
@@ -673,17 +732,17 @@ async fn api_workflow_child_retains_the_bots_ask_scopes() {
     assert_eq!(children.len(), 1);
     let child = f.captured(&children[0]).await;
     assert_eq!(child.bot_id(), Some(bot.id.as_str()));
-    let scopes = crate::policy::settings::ToolPolicies::new(database.clone())
-        .bot_tool_scopes(
-            &child,
-            &kanto_contracts::providers::wire::ToolCall {
-                id: "command".into(),
-                name: "command_run".into(),
-                arguments: serde_json::json!({"command": "git status"}),
-            },
-        )
-        .await
-        .unwrap();
+    let scopes = crate::runs::bot_asks::bot_tool_scopes(
+        database,
+        &child,
+        &kanto_contracts::providers::wire::ToolCall {
+            id: "command".into(),
+            name: "command_run".into(),
+            arguments: serde_json::json!({"command": "git status"}),
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(scopes, [kanto_contracts::bots::BotScope::Commands]);
     f.close().await;
 }
@@ -765,6 +824,7 @@ async fn ordinary_chat_launch_denies_second_worker_when_original_tool_budget_is_
                 name: "start_workflow".into(),
                 arguments: json!({"reference":reference,"args":{}}),
             },
+            &[],
             |_| false,
         ),
     )
@@ -833,20 +893,19 @@ async fn scripted_worker_runs_required_before_tool_hook_before_admission() {
         },
     };
     let saved = crate::hooks::save(
-        database,
-        f.caller.principal(),
+        &f.caller,
         HookSaveRequest {
             id: "workflow-before-worker".into(),
             expected_revision: 0,
             mutation_id: "save-workflow-before-worker".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     crate::hooks::enable(
-        database,
-        f.caller.principal(),
+        &f.caller,
         HookEnableRequest {
             id: saved.id,
             expected_revision: saved.revision,
@@ -876,6 +935,7 @@ async fn scripted_worker_runs_required_before_tool_hook_before_admission() {
             false,
             None,
             None,
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     )
     .await;
@@ -942,30 +1002,31 @@ async fn held_worker_gate(
     // 30-second hook timeout is correctly refused before the adapter starts.
     draft.timeout_seconds = 5;
     draft.filter.tool_kinds = vec!["subagent_start".into()];
+    draft.scope = kanto_contracts::hooks::HookScope::Project {
+        directory_id: directory.clone(),
+    };
     draft.action = HookAction::Command {
         command: HookCommand {
             executable: "/bin/sh".into(),
             arguments: Vec::new(),
-            directory_id: directory.clone(),
             cwd: ".".into(),
             secrets: Vec::new(),
         },
     };
     let saved = crate::hooks::save(
-        database,
-        f.caller.principal(),
+        &f.caller,
         HookSaveRequest {
             id: "held-worker-gate".into(),
             expected_revision: 0,
             mutation_id: "save-held-worker-gate".into(),
             draft,
         },
+        &Default::default(),
     )
     .await
     .unwrap();
     crate::hooks::enable(
-        database,
-        f.caller.principal(),
+        &f.caller,
         HookEnableRequest {
             id: saved.id,
             expected_revision: saved.revision,
@@ -1030,21 +1091,20 @@ async fn pause_acknowledged_during_worker_gate_admits_no_worker_until_resume() {
     let (directory, gate) = held_worker_gate(&mut f).await;
     let database = &f.resources.store.database;
     let (context, handle, hooks) = held_script(&f, "held-resume", &directory, 60).await;
-    let dispatch = super::execution::PAUSED_DISPATCH.scope(
-        gate.paused.clone(),
-        crate::hooks::native::scope(
-            hooks,
-            super::workers::workflow_worker(
-                &context,
-                &handle.run_id,
-                handle.chat_id,
-                0,
-                "workflow-reviewer",
-                "Admitted only after resume",
-                false,
-                None,
-                None,
-            ),
+    let _observer = PausedDispatch::observe(&handle.run_id, gate.paused.clone());
+    let dispatch = crate::hooks::native::scope(
+        hooks,
+        super::workers::workflow_worker(
+            &context,
+            &handle.run_id,
+            handle.chat_id,
+            0,
+            "workflow-reviewer",
+            "Admitted only after resume",
+            false,
+            None,
+            None,
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     );
     let control = async {
@@ -1052,7 +1112,7 @@ async fn pause_acknowledged_during_worker_gate_admits_no_worker_until_resume() {
         // The pause must be acknowledged while the gate still holds the worker call.
         let paused = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            set_paused(database, f.caller.principal(), &handle.run_id, true),
+            set_paused(&f.caller, &handle.run_id, true),
         )
         .await
         .expect("pause waited behind the worker gate")
@@ -1068,9 +1128,7 @@ async fn pause_acknowledged_during_worker_gate_admits_no_worker_until_resume() {
             "a paused script must admit no worker"
         );
         assert_eq!(f.calls.load(Ordering::SeqCst), 0);
-        let resumed = set_paused(database, f.caller.principal(), &handle.run_id, false)
-            .await
-            .unwrap();
+        let resumed = set_paused(&f.caller, &handle.run_id, false).await.unwrap();
         assert!(!resumed.paused);
     };
     let (result, ()) = tokio::join!(dispatch, control);
@@ -1096,28 +1154,27 @@ async fn stop_during_paused_admission_wait_admits_no_worker() {
     let (directory, gate) = held_worker_gate(&mut f).await;
     let database = &f.resources.store.database;
     let (context, handle, hooks) = held_script(&f, "held-stop-wait", &directory, 60).await;
-    let dispatch = super::execution::PAUSED_DISPATCH.scope(
-        gate.paused.clone(),
-        crate::hooks::native::scope(
-            hooks,
-            super::workers::workflow_worker(
-                &context,
-                &handle.run_id,
-                handle.chat_id,
-                0,
-                "workflow-reviewer",
-                "Stopped while paused",
-                false,
-                None,
-                None,
-            ),
+    let _observer = PausedDispatch::observe(&handle.run_id, gate.paused.clone());
+    let dispatch = crate::hooks::native::scope(
+        hooks,
+        super::workers::workflow_worker(
+            &context,
+            &handle.run_id,
+            handle.chat_id,
+            0,
+            "workflow-reviewer",
+            "Stopped while paused",
+            false,
+            None,
+            None,
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     );
     let control = async {
         wait_for_gate(&gate.entered).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            set_paused(database, f.caller.principal(), &handle.run_id, true),
+            set_paused(&f.caller, &handle.run_id, true),
         )
         .await
         .expect("pause waited behind the worker gate")
@@ -1163,28 +1220,27 @@ async fn paused_admission_wait_ends_at_the_accepted_deadline() {
     let database = &f.resources.store.database;
     // Keep the accepted deadline finite and unchanged throughout the paused wait.
     let (context, handle, hooks) = held_script(&f, "held-deadline-wait", &directory, 10).await;
-    let dispatch = super::execution::PAUSED_DISPATCH.scope(
-        gate.paused.clone(),
-        crate::hooks::native::scope(
-            hooks,
-            super::workers::workflow_worker(
-                &context,
-                &handle.run_id,
-                handle.chat_id,
-                0,
-                "workflow-reviewer",
-                "The deadline ends a paused wait",
-                false,
-                None,
-                None,
-            ),
+    let _observer = PausedDispatch::observe(&handle.run_id, gate.paused.clone());
+    let dispatch = crate::hooks::native::scope(
+        hooks,
+        super::workers::workflow_worker(
+            &context,
+            &handle.run_id,
+            handle.chat_id,
+            0,
+            "workflow-reviewer",
+            "The deadline ends a paused wait",
+            false,
+            None,
+            None,
+            super::execution::CALLBACK_RESULT_LIMIT,
         ),
     );
     let control = async {
         wait_for_gate(&gate.entered).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            set_paused(database, f.caller.principal(), &handle.run_id, true),
+            set_paused(&f.caller, &handle.run_id, true),
         )
         .await
         .expect("pause waited behind the worker gate")

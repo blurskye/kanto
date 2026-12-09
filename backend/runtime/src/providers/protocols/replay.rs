@@ -8,9 +8,56 @@ use kanto_contracts::providers::metadata::Model;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::providers::adapters::openrouter::reasoning as openrouter;
+use crate::providers::adapters::{google, openrouter::reasoning as openrouter};
 
 const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// An interrupted exchange can lack a result even though the assistant call
+/// was committed. Keep the readable transcript, but replay only paired calls.
+pub(crate) fn omit_unpaired_calls(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut replay = Vec::with_capacity(messages.len());
+    let mut history = messages.into_iter();
+    while let Some(mut message) = history.next() {
+        if message.role == ChatRole::Assistant && !message.tool_calls.is_empty() {
+            let results = history
+                .as_slice()
+                .iter()
+                .take_while(|next| next.role == ChatRole::Tool);
+            let mut paired = Vec::with_capacity(message.tool_calls.len());
+            message.tool_calls.retain(|call| {
+                let has_result = results
+                    .clone()
+                    .any(|result| result.tool_call_id.as_deref() == Some(call.id.as_str()));
+                paired.push(has_result);
+                has_result
+            });
+            if message.tool_calls.len() != paired.len() {
+                if message.tool_calls.is_empty()
+                    && message.content.is_empty()
+                    && message.content_parts.is_empty()
+                {
+                    continue;
+                }
+                if let Some(native) = &mut message.native {
+                    let calls = &message.tool_calls;
+                    native.items.retain(|item| match item["type"].as_str() {
+                        Some("function_call") => {
+                            let id = responses_call_id(item);
+                            calls.iter().any(|call| call.id == id)
+                        }
+                        Some("tool_use") => calls
+                            .iter()
+                            .any(|call| item["id"].as_str() == Some(call.id.as_str())),
+                        _ => true,
+                    });
+                    google::retain_paired_calls(&mut native.items, &paired);
+                }
+            }
+        }
+        replay.push(message);
+    }
+    replay
+}
 
 /// Only response bookkeeping may differ when reusing the model's prior input.
 /// Unknown fields, tool identity/namespace, phase and encrypted reasoning remain
@@ -136,6 +183,13 @@ pub(super) fn public_reasoning(value: &Value) -> String {
         .unwrap_or_else(|| openrouter::public_text(&value["reasoning_details"]))
 }
 
+fn anthropic_block_index(event: &Value) -> anyhow::Result<usize> {
+    event["index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or_else(|| anyhow::anyhow!("Anthropic content block is missing a valid index."))
+}
+
 #[derive(Default)]
 pub(super) struct Capture {
     blocks: BTreeMap<usize, Value>,
@@ -166,26 +220,12 @@ impl Capture {
             }
         }
         let kind = event.get("type").and_then(Value::as_str);
-        let delta = match (protocol, kind) {
-            (ModelProtocol::OpenAiResponses, Some("response.output_text.delta")) => {
-                event.get("delta").and_then(Value::as_str)
-            }
-            (ModelProtocol::AnthropicMessages, Some("content_block_delta")) => {
-                event.pointer("/delta/text").and_then(Value::as_str)
-            }
-            (ModelProtocol::AnthropicMessages, Some("content_block_start")) => {
-                event.pointer("/content_block/text").and_then(Value::as_str)
-            }
-            _ => None,
-        };
-        if let Some(delta) = delta {
-            anyhow::ensure!(
-                self.text.len().saturating_add(delta.len()) <= MAX_BYTES,
-                "Native replay text exceeds 4 MiB."
-            );
-            self.text.push_str(delta);
-        }
         match (protocol, kind) {
+            (ModelProtocol::OpenAiResponses, Some("response.output_text.delta")) => {
+                if let Some(text) = event.get("delta").and_then(Value::as_str) {
+                    self.append_text(text)?;
+                }
+            }
             (ModelProtocol::OpenAiResponses, Some("response.output_item.done")) => {
                 if let (Some(index), Some(item)) = (
                     event.get("output_index").and_then(Value::as_u64),
@@ -213,37 +253,88 @@ impl Capture {
                 }
             }
             (ModelProtocol::AnthropicMessages, Some("content_block_start")) => {
-                if let (Some(index), Some(block)) = (
-                    event.get("index").and_then(Value::as_u64),
-                    event.get("content_block"),
-                ) {
-                    self.insert(index as usize, block.clone())?;
+                let index = anthropic_block_index(event)?;
+                let block = event
+                    .get("content_block")
+                    .and_then(Value::as_object)
+                    .filter(|block| block.get("type").and_then(Value::as_str).is_some())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid Anthropic content block."))?;
+                anyhow::ensure!(
+                    !self.blocks.contains_key(&index),
+                    "Anthropic content block index was reused."
+                );
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                        self.append_text(text)?;
+                    }
                 }
+                self.insert(index, Value::Object(block.clone()))?;
             }
             (ModelProtocol::AnthropicMessages, Some("content_block_delta")) => {
-                let index = event.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some(delta) = event.get("delta") {
-                    for field in ["text", "thinking", "signature"] {
-                        if let Some(text) = delta.get(field).and_then(Value::as_str) {
-                            self.bytes = self.bytes.saturating_add(text.len());
-                            anyhow::ensure!(
-                                self.bytes <= MAX_BYTES,
-                                "Native replay exceeds 4 MiB."
-                            );
-                            if let Some(block) = self.blocks.get_mut(&index) {
-                                if !block.get(field).is_some_and(Value::is_string) {
-                                    block[field] = Value::String(String::new());
-                                }
-                                if let Some(Value::String(value)) = block.get_mut(field) {
-                                    value.push_str(text);
-                                }
-                            }
-                        }
+                let index = anthropic_block_index(event)?;
+                let block = self
+                    .blocks
+                    .get_mut(&index)
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| anyhow::anyhow!("Anthropic delta arrived without a block."))?;
+                let delta = event
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid Anthropic content block delta."))?;
+                let (expected_block, field) = match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => ("text", "text"),
+                    Some("thinking_delta") => ("thinking", "thinking"),
+                    Some("signature_delta") => ("thinking", "signature"),
+                    Some("input_json_delta") => ("tool_use", "partial_json"),
+                    Some("citations_delta") => {
+                        anyhow::ensure!(
+                            block.get("type").and_then(Value::as_str) == Some("text")
+                                && delta.get("citation").is_some_and(Value::is_object),
+                            "Invalid Anthropic citation delta."
+                        );
+                        return Ok(());
                     }
+                    // Ignore new delta types until their payloads are understood.
+                    _ => return Ok(()),
+                };
+                let block_kind = block.get("type").and_then(Value::as_str);
+                anyhow::ensure!(
+                    block_kind == Some(expected_block)
+                        || (field == "partial_json" && block_kind == Some("server_tool_use")),
+                    "Anthropic delta does not match its content block."
+                );
+                let text = delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid Anthropic delta field."))?;
+                if field == "partial_json" {
+                    // Tool inputs are assembled in the stream's pending calls.
+                    return Ok(());
+                }
+                self.bytes = self.bytes.saturating_add(text.len());
+                anyhow::ensure!(self.bytes <= MAX_BYTES, "Native replay exceeds 4 MiB.");
+                let value = block
+                    .entry(field.to_owned())
+                    .or_insert_with(|| Value::String(String::new()));
+                let Value::String(value) = value else {
+                    anyhow::bail!("Invalid Anthropic content block field.");
+                };
+                value.push_str(text);
+                if field == "text" {
+                    self.append_text(text)?;
                 }
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn append_text(&mut self, text: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.text.len().saturating_add(text.len()) <= MAX_BYTES,
+            "Native replay text exceeds 4 MiB."
+        );
+        self.text.push_str(text);
         Ok(())
     }
 

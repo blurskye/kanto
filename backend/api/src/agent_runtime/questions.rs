@@ -25,7 +25,22 @@ pub async fn answer_question(
             },
         )
         .await
-        .map_err(super::server_error)
+        .map_err(|error| {
+            if error.is::<kanto_runtime::runs::questions::AnswerConflict>() {
+                let message = error.to_string();
+                dioxus::fullstack::FullstackContext::commit_http_status(
+                    dioxus::fullstack::StatusCode::CONFLICT,
+                    Some(message.clone()),
+                );
+                ServerFnError::ServerError {
+                    code: 409,
+                    message,
+                    details: None,
+                }
+            } else {
+                super::server_error(error)
+            }
+        })
     }
     #[cfg(not(feature = "server"))]
     {

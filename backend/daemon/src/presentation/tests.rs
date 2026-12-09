@@ -3,7 +3,7 @@ use axum::extract::{Request as AxumRequest, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use dioxus::server::axum::http::{request::Parts, StatusCode};
-use kanto_api::resources::RuntimeResources;
+use kanto_api::{auth::http::SESSION_COOKIE, resources::RuntimeResources};
 use kanto_client::connection::GoalConnection;
 use kanto_client::identity::{CookieIdentityConnection, IdentityConnection};
 use kanto_client::projects::language::LanguageConnection;
@@ -26,13 +26,14 @@ struct Fixture {
     principal: Principal,
     router: InProcessRouter,
     language: Option<kanto_api::host::LanguageRuntime>,
+    _root: TestRoot,
 }
 
-impl Drop for Fixture {
+struct TestRoot(std::path::PathBuf);
+
+impl Drop for TestRoot {
     fn drop(&mut self) {
-        // No provider/server/maintenance task is started by presentation
-        // fixtures; every filesystem effect is in this disposable root.
-        let _ = std::fs::remove_dir_all(&self.state.data_dir);
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -73,6 +74,7 @@ async fn fixture_with_language(installed: bool) -> Fixture {
         .mode(0o700)
         .create(&data_dir)
         .unwrap();
+    let root = TestRoot(data_dir.clone());
     let store = DurableStore::connect_at("sqlite::memory:", &data_dir)
         .await
         .unwrap();
@@ -148,6 +150,7 @@ async fn fixture_with_language(installed: bool) -> Fixture {
         principal,
         router,
         language,
+        _root: root,
     }
 }
 
@@ -349,6 +352,7 @@ async fn expired_browser_session_loses_private_calls_from_the_same_connection() 
     FullstackContext::new(render_parts(&fixture, "kanto.test", true))
         .scope(async {
             let connection = in_process_connection().expect("in-process client");
+            assert!(connection.projects().await.unwrap().is_empty());
             sqlx::query("update auth_sessions set expires_at=0")
                 .execute(sqlite_pool(&fixture))
                 .await
@@ -461,9 +465,24 @@ async fn login_commits_the_session_cookie_to_the_ssr_response() {
         })
         .await;
     assert!(binding.is_valid());
-    // The login response's Set-Cookie is forwarded to the render response.
     let headers = context.take_response_headers().expect("response headers");
-    assert!(headers.get("set-cookie").is_some());
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    let cookie = set_cookie.split(';').next().unwrap();
+    let mut parts = render_parts(&fixture, "kanto.test", false);
+    parts
+        .headers
+        .insert(header::COOKIE, HeaderValue::from_str(cookie).unwrap());
+    let status = FullstackContext::new(parts)
+        .scope(async {
+            in_process_connection()
+                .unwrap()
+                .auth_status()
+                .await
+                .unwrap()
+        })
+        .await;
+    assert!(status.authenticated);
+    assert_eq!(status.binding, Some(binding));
 }
 
 #[tokio::test]
@@ -475,7 +494,7 @@ async fn configuration_ssr_bridge_reenters_registered_cookie_auth_and_cannot_reu
         let connection = crate::presentation::in_process_connection().unwrap();
         let initial = connection.load_configuration().await.unwrap();
         let mut proposed = initial.clone();
-        proposed.preferences.custom_instructions = " SSR retained 日本 e\u{301}\r\n\r\nlast\n".into();
+        proposed.set_primary_agent_prompt_text(" SSR retained 日本 e\u{301}\r\n\r\nlast\n".into());
         let saved = connection.save_configuration(proposed.clone()).await.unwrap();
         proposed.revision += 1; assert_eq!(saved, proposed);
         assert_eq!(saved.preferences.chat_budget, initial.preferences.chat_budget);

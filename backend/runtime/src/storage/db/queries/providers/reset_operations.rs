@@ -1,6 +1,6 @@
 //! Durable subject-wide reset claims. Unknown effects remain locked; no lease-expiry replay.
-use super::usage_reporting::publish_change_in;
-use crate::storage::db::Database;
+use super::usage_reporting::publish_account_change_in;
+use crate::storage::db::{Database, Transaction};
 use kanto_contracts::providers::usage::reporting::*;
 
 pub(crate) struct Policy {
@@ -72,7 +72,7 @@ pub(crate) async fn save_policy(
             .bind(account).bind(principal).bind(expected as i64).bind(mode).bind(reserve as i64).bind(daily.map(|v| v as i64)).bind(work.map(|v| v as i64))
             .execute(&mut **tx.transaction_mut()).await?.rows_affected();
         if changed == 1 {
-            publish_change_in(&mut tx, principal);
+            publish_account_change_in(&mut tx, principal);
         }
         tx.commit().await?;
         return Ok(changed == 1);
@@ -81,7 +81,7 @@ pub(crate) async fn save_policy(
         .bind(account).bind(principal).bind(expected as i64).bind(mode).bind(reserve as i64).bind(daily.map(|v| v as i64)).bind(work.map(|v| v as i64))
         .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed == 1 {
-        publish_change_in(&mut tx, principal);
+        publish_account_change_in(&mut tx, principal);
     }
     tx.commit().await?;
     Ok(changed == 1)
@@ -118,6 +118,98 @@ pub(crate) async fn latest_per_account(
         .bind(principal).fetch_all(database.pool()).await?;
     rows.into_iter().map(decode).collect()
 }
+/// Read confirmed spends (including those whose quota recovery is still pending).
+pub(crate) async fn history_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    request: &ResetHistoryRequest,
+) -> anyhow::Result<ResetHistoryPage> {
+    let before = request.before.as_ref();
+    let rows: Vec<(String, i64, Option<String>)> = sqlx::query_as(
+        "select operation_id,coalesce(effect_at,updated_at) as used_at,affected_windows
+         from provider_reset_operations
+         where principal_id=$1 and provider_id=$2 and account_id=$3
+           and state in ('confirmed','recovery_verified')
+           and ($4 is null or (coalesce(effect_at,updated_at),operation_id)<($4,$5))
+         order by used_at desc,operation_id desc limit $6",
+    )
+    .bind(principal)
+    .bind(&request.provider_id)
+    .bind(&request.account_id)
+    .bind(before.map(|cursor| cursor.used_at))
+    .bind(before.map(|cursor| cursor.operation_id.as_str()))
+    .bind((RESET_HISTORY_PAGE_SIZE + 1) as i64)
+    .fetch_all(&mut **tx.transaction_mut())
+    .await?;
+    let more = rows.len() > RESET_HISTORY_PAGE_SIZE;
+    let resets = rows
+        .into_iter()
+        .take(RESET_HISTORY_PAGE_SIZE)
+        .map(|(id, used_at, windows)| decode_used_reset(id, used_at, windows))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let next_before = resets
+        .last()
+        .filter(|_| more)
+        .map(|row| ResetHistoryCursor {
+            used_at: row.used_at,
+            operation_id: row.operation_id.clone(),
+        });
+    Ok(ResetHistoryPage {
+        resets,
+        next_before,
+    })
+}
+
+fn decode_used_reset(
+    operation_id: String,
+    used_at: i64,
+    windows: Option<String>,
+) -> anyhow::Result<UsedReset> {
+    let windows: Option<Vec<String>> = windows.as_deref().map(serde_json::from_str).transpose()?;
+    let kind = match windows.as_deref() {
+        Some([one]) if one == "primary" => Some(SavedResetKind::Session),
+        Some([one, two])
+            if (one == "primary" && two == "secondary")
+                || (one == "secondary" && two == "primary") =>
+        {
+            Some(SavedResetKind::Full)
+        }
+        _ => None,
+    };
+    Ok(UsedReset {
+        operation_id,
+        used_at,
+        kind,
+    })
+}
+
+/// Confirmed redemptions retain their dispatch instant even after reconciliation.
+pub(crate) async fn used_per_account(
+    database: &Database,
+    principal: &str,
+) -> anyhow::Result<std::collections::BTreeMap<String, Vec<UsedReset>>> {
+    let rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+        "select account_id,operation_id,used_at,affected_windows from (
+             select o.account_id,o.operation_id,coalesce(o.effect_at,o.updated_at) as used_at,o.affected_windows,
+                    row_number() over (partition by o.account_id order by coalesce(o.effect_at,o.updated_at) desc,o.operation_id desc) as n
+             from provider_reset_operations o join provider_accounts a
+                 on a.id=o.account_id and a.provider_id=o.provider_id
+             where o.principal_id=$1
+                 and o.state in ('confirmed','recovery_verified')
+         ) where n<=32 order by account_id,n",
+    )
+    .bind(principal)
+    .fetch_all(database.pool()).await?;
+    let mut history = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (account, id, used_at, windows) in rows {
+        history
+            .entry(account)
+            .or_default()
+            .push(decode_used_reset(id, used_at, windows)?);
+    }
+    Ok(history)
+}
+
 /// Startup settlement under the exclusive installation lease. A claim that never dispatched, and a
 /// dispatch whose physical guard never passed (`effect_at` null), cannot have reached the provider,
 /// so it is released. A passed guard may have sent the POST, so it waits for reconciliation.
@@ -126,7 +218,7 @@ pub(crate) async fn recover_interrupted(database: &Database, now: i64) -> anyhow
     let principals: Vec<String> = sqlx::query_scalar("update provider_reset_operations set state=case when state='dispatching' and effect_at is not null then 'checking_outcome' else 'not_consumed' end,revision=revision+1,updated_at=$1 where state in ('claimed','dispatching') returning principal_id")
         .bind(now).fetch_all(&mut **tx.transaction_mut()).await?;
     for principal in &principals {
-        publish_change_in(&mut tx, principal);
+        publish_account_change_in(&mut tx, principal);
     }
     tx.commit().await?;
     Ok(principals.len() as u64)
@@ -146,12 +238,12 @@ pub(crate) async fn claim(
     automatic: bool,
 ) -> anyhow::Result<bool> {
     let mut tx = database.write_transaction().await?;
-    let changed = sqlx::query("insert into provider_reset_operations(operation_id,principal_id,provider_id,account_id,subject_key,quota_revision,benefit_id,work_id,state,revision,updated_at) select $1,$2,$3,$4,$5,$6,$7,$8,'claimed',0,$9 where exists(select 1 from provider_quota_samples q join provider_accounts a on a.id=q.account_id join provider_account_scopes s on s.account_id=a.id join users u on u.id=s.principal_id where q.account_id=$4 and q.principal_id=$2 and q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id) and q.revision=$6 and q.observed_at<=$9 and q.fresh_until>$9 and a.enabled=true and s.principal_id=$2 and s.valid=true and s.revision=q.revision and u.enabled=true and u.role='admin') and coalesce((select revision from provider_reset_policies where account_id=$4 and principal_id=$2),0)=$10 and ($11=false or (select policy from provider_reset_policies where account_id=$4 and principal_id=$2) in ('on_account_exhaustion','on_pool_exhaustion')) and coalesce(json_extract((select payload from provider_quota_samples where account_id=$4),'$.available_reset_count'),0)>coalesce((select max(p.reserve_count) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)),0) and ($11=false or not exists(select 1 from provider_quota_samples q left join provider_reset_policies p on p.account_id=q.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id) and coalesce(p.policy,'manual_only')='manual_only')) and ((select min(p.daily_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)) is null or (select count(*) from provider_reset_operations r where r.provider_id=$3 and r.subject_key=$5 and coalesce(r.effect_at,r.claimed_at,r.updated_at)>=$12 and r.state<>'not_consumed') < (select min(p.daily_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id))) and ($8 is null or (select min(p.work_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)) is null or (select count(*) from provider_reset_operations r where r.provider_id=$3 and r.subject_key=$5 and r.work_id=$8 and r.state<>'not_consumed') < (select min(p.work_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id))) on conflict do nothing")
+    let changed = sqlx::query("insert into provider_reset_operations(operation_id,principal_id,provider_id,account_id,subject_key,quota_revision,benefit_id,work_id,state,revision,updated_at,affected_windows) select $1,$2,$3,$4,$5,$6,$7,$8,'claimed',0,$9,(select json_extract(b.value,'$.affected_windows') from provider_quota_samples q, json_each(q.payload,'$.benefits') b where q.account_id=$4 and json_extract(b.value,'$.id')=$7 limit 1) where exists(select 1 from provider_quota_samples q join provider_accounts a on a.id=q.account_id join provider_account_scopes s on s.account_id=a.id join users u on u.id=s.principal_id where q.account_id=$4 and q.principal_id=$2 and q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id) and q.revision=$6 and q.observed_at<=$9 and q.fresh_until>$9 and a.enabled=true and s.principal_id=$2 and s.valid=true and s.revision=q.revision and u.enabled=true and u.role='admin') and coalesce((select revision from provider_reset_policies where account_id=$4 and principal_id=$2),0)=$10 and ($11=false or (select policy from provider_reset_policies where account_id=$4 and principal_id=$2) in ('on_account_exhaustion','on_pool_exhaustion')) and coalesce(json_extract((select payload from provider_quota_samples where account_id=$4),'$.available_reset_count'),0)>coalesce((select max(p.reserve_count) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)),0) and ($11=false or not exists(select 1 from provider_quota_samples q left join provider_reset_policies p on p.account_id=q.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id) and coalesce(p.policy,'manual_only')='manual_only')) and ((select min(p.daily_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)) is null or (select count(*) from provider_reset_operations r where r.provider_id=$3 and r.subject_key=$5 and coalesce(r.effect_at,r.claimed_at,r.updated_at)>=$12 and r.state<>'not_consumed') < (select min(p.daily_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id))) and ($8 is null or (select min(p.work_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id)) is null or (select count(*) from provider_reset_operations r where r.provider_id=$3 and r.subject_key=$5 and r.work_id=$8 and r.state<>'not_consumed') < (select min(p.work_limit) from provider_reset_policies p join provider_quota_samples q on q.account_id=p.account_id where q.provider_id=$3 and q.subject_key=$5 and exists(select 1 from provider_accounts live where live.id=q.account_id))) on conflict do nothing")
         .bind(&request.operation_id).bind(principal).bind(&request.provider_id).bind(&request.account_id).bind(subject)
         .bind(request.expected_quota_revision as i64).bind(benefit).bind(work).bind(now).bind(policy_revision as i64).bind(automatic).bind(now.div_euclid(86400)*86400)
         .execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed == 1 {
-        publish_change_in(&mut tx, principal);
+        publish_account_change_in(&mut tx, principal);
     }
     tx.commit().await?;
     Ok(changed == 1)
@@ -168,7 +260,7 @@ pub(crate) async fn dispatch(
     let changed = sqlx::query("update provider_reset_operations set state='dispatching',revision=revision+1,updated_at=$3 where operation_id=$1 and principal_id=$2 and state='claimed' and exists(select 1 from provider_accounts a join provider_account_scopes s on s.account_id=a.id join users u on u.id=s.principal_id where a.id=provider_reset_operations.account_id and a.enabled=true and s.principal_id=$2 and s.valid=true and s.revision=provider_reset_operations.quota_revision and u.enabled=true and u.role='admin') and exists(select 1 from provider_quota_samples q where q.account_id=provider_reset_operations.account_id and q.revision=provider_reset_operations.quota_revision and q.fresh_until>$3) and coalesce((select revision from provider_reset_policies p where p.account_id=provider_reset_operations.account_id and p.principal_id=$2),0)=$4")
         .bind(id).bind(principal).bind(now).bind(policy_revision as i64).execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed == 1 {
-        publish_change_in(&mut tx, principal);
+        publish_account_change_in(&mut tx, principal);
     }
     tx.commit().await?;
     Ok(changed == 1)
@@ -233,23 +325,88 @@ pub(crate) async fn benefit_for_operation(
         .bind(id).bind(principal).fetch_optional(database.pool()).await?)
 }
 
-/// Compare the original subject and current allowance in the recovery writer.
+// Revisions are account-local. A different account must have observed the
+// same subject after the effect, not just have a larger revision number.
+const RECOVERED_ALLOWANCE: &str = "exists(
+    select 1 from provider_quota_samples q
+    join provider_accounts a on a.id=q.account_id and a.provider_id=q.provider_id
+    join provider_account_scopes s on s.account_id=a.id and s.principal_id=q.principal_id
+    join users u on u.id=s.principal_id
+    where q.principal_id=r.principal_id and q.provider_id=r.provider_id and q.subject_key=r.subject_key
+      and ($3 is null or q.account_id=$3)
+      and ((q.account_id=r.account_id and q.revision>r.quota_revision)
+        or (q.account_id<>r.account_id and q.observed_at>coalesce(r.effect_at,r.updated_at)))
+      and q.observed_at<=$2 and q.fresh_until>$2
+      and json_extract(q.payload,'$.ordinary_usage_allowed')=true
+      and a.enabled=true and s.valid=true and s.revision=q.revision and u.enabled=true and u.role='admin')";
+
+pub(super) async fn verify_published_quota_in(
+    tx: &mut Transaction<'_>,
+    principal: &str,
+    provider: &str,
+    account: &str,
+    subject: &str,
+) -> anyhow::Result<()> {
+    let mut sql = sqlx::QueryBuilder::new(format!(
+        "update provider_reset_operations as r set state='recovery_verified',revision=revision+1,updated_at=$2
+         where r.principal_id=$1 and r.provider_id=$4 and r.subject_key=$5
+           and r.state='confirmed' and {RECOVERED_ALLOWANCE}"
+    ));
+    sql.build()
+        .bind(principal)
+        .bind(crate::providers::usage_reporting::now())
+        .bind(account)
+        .bind(provider)
+        .bind(subject)
+        .execute(&mut **tx.transaction_mut())
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn verify_recovery(
     database: &Database,
     principal: &str,
-    request: &kanto_contracts::providers::usage::reporting::RedeemReset,
+    request: &RedeemReset,
     now: i64,
 ) -> anyhow::Result<bool> {
     let mut tx = database.write_transaction().await?;
-    let changed = sqlx::query("update provider_reset_operations as r set state='recovery_verified',revision=revision+1,updated_at=$6 where r.operation_id=$1 and r.principal_id=$2 and r.provider_id=$3 and r.account_id=$4 and r.quota_revision=$5 and r.state='confirmed' and exists(select 1 from provider_quota_samples q join provider_accounts a on a.id=q.account_id join provider_account_scopes s on s.account_id=a.id and s.principal_id=q.principal_id join users u on u.id=s.principal_id where q.account_id=r.account_id and q.principal_id=r.principal_id and q.provider_id=r.provider_id and q.subject_key=r.subject_key and q.revision>r.quota_revision and q.observed_at<=$6 and q.fresh_until>$6 and json_extract(q.payload,'$.ordinary_usage_allowed')=true and a.enabled=true and s.valid=true and s.revision=q.revision and u.enabled=true and u.role='admin')")
-        .bind(&request.operation_id).bind(principal).bind(&request.provider_id)
-        .bind(&request.account_id).bind(request.expected_quota_revision as i64).bind(now)
-        .execute(&mut **tx.transaction_mut()).await?.rows_affected();
-    if changed == 1 {
-        publish_change_in(&mut tx, principal);
-    }
+    let quota_revision = i64::try_from(request.expected_quota_revision)?;
+    let mut sql = sqlx::QueryBuilder::new(format!(
+        "update provider_reset_operations as r set state='recovery_verified',revision=revision+1,updated_at=$2
+         where r.principal_id=$1 and r.operation_id=$4 and r.provider_id=$5
+           and r.account_id=$6 and r.quota_revision=$7 and r.state='confirmed' and {RECOVERED_ALLOWANCE}"
+    ));
+    let changed = sql
+        .build()
+        .bind(principal)
+        .bind(now)
+        .bind(None::<&str>)
+        .bind(&request.operation_id)
+        .bind(&request.provider_id)
+        .bind(&request.account_id)
+        .bind(quota_revision)
+        .execute(&mut **tx.transaction_mut())
+        .await?
+        .rows_affected();
+    let verified = if changed == 1 {
+        publish_account_change_in(&mut tx, principal);
+        true
+    } else {
+        sqlx::query_scalar(
+            "select exists(select 1 from provider_reset_operations
+             where operation_id=$1 and principal_id=$2 and provider_id=$3 and account_id=$4
+               and quota_revision=$5 and state='recovery_verified')",
+        )
+        .bind(&request.operation_id)
+        .bind(principal)
+        .bind(&request.provider_id)
+        .bind(&request.account_id)
+        .bind(quota_revision)
+        .fetch_one(&mut **tx.transaction_mut())
+        .await?
+    };
     tx.commit().await?;
-    Ok(changed == 1)
+    Ok(verified)
 }
 
 pub(crate) async fn transition(
@@ -264,7 +421,7 @@ pub(crate) async fn transition(
     let changed = sqlx::query("update provider_reset_operations set state=$4,revision=revision+1,updated_at=$5 where operation_id=$1 and principal_id=$2 and state=$3")
         .bind(id).bind(principal).bind(state(expected)).bind(state(next)).bind(now).execute(&mut **tx.transaction_mut()).await?.rows_affected();
     if changed == 1 {
-        publish_change_in(&mut tx, principal);
+        publish_account_change_in(&mut tx, principal);
     }
     tx.commit().await?;
     Ok(changed == 1)

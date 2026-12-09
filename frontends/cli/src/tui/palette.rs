@@ -16,13 +16,13 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use kanto_contracts::conversations::browse::ChatGroup;
 use kanto_frontend_shared::commands::shortcuts::ShortcutAction;
 pub(crate) use query::{PickerQuery, PickerReply, PickerRequest};
+use std::{cell::RefCell, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation;
 
 const QUERY_BYTES: usize = 512;
 const MAX_VISIBLE: usize = 17;
-const PROJECT_CHANGE_FAILED: &str = "Couldn't switch the project. Try again.";
-const PROJECT_LOAD_FAILED: &str = "Couldn't load the projects. Try again.";
-const MACHINE_LOAD_FAILED: &str = "Couldn't load the machines. Try again.";
+const PROJECT_LOAD_FAILED: &str = "Couldn't load the projects.";
+const MACHINE_LOAD_FAILED: &str = "Couldn't load the machines.";
 const SEARCH_SCOPES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,18 +39,18 @@ impl From<PickerKind> for PickerScope {
 impl PickerScope {
     fn load_failure(self, searching: bool) -> &'static str {
         match self {
-            Self::Picker(PickerKind::Chats) if searching => "Couldn't load the results. Try again.",
-            Self::Picker(PickerKind::Chats) => "Couldn't load the chats. Try again.",
+            Self::Picker(PickerKind::Chats) if searching => "Couldn't load the results.",
+            Self::Picker(PickerKind::Chats) => "Couldn't load the chats.",
             Self::Picker(PickerKind::Projects) => PROJECT_LOAD_FAILED,
-            Self::Picker(PickerKind::Models) => "Couldn't load the models. Try again.",
-            Self::Picker(PickerKind::Agents) => "Couldn't load the agents. Try again.",
-            Self::Picker(PickerKind::Effort) => "Couldn't load the effort options. Try again.",
-            Self::Picker(PickerKind::Attachments) => "Couldn't load the files. Try again.",
+            Self::Picker(PickerKind::Models) => "Couldn't load the models.",
+            Self::Picker(PickerKind::Agents) => "Couldn't load the agents.",
+            Self::Picker(PickerKind::Effort) => "Couldn't load the effort options.",
+            Self::Picker(PickerKind::Attachments) => "Couldn't load the files.",
             Self::Picker(PickerKind::Machines) => MACHINE_LOAD_FAILED,
-            Self::Bots => "Couldn't load the bots. Try again.",
-            Self::Picker(PickerKind::Commands) => "Couldn't load the commands. Try again.",
-            Self::Picker(PickerKind::Access) => "Couldn't load the access levels. Try again.",
-            Self::Shortcuts => "Couldn't load the shortcuts. Try again.",
+            Self::Bots => "Couldn't load the bots.",
+            Self::Picker(PickerKind::Commands) => "Couldn't load the commands.",
+            Self::Picker(PickerKind::Access) => "Couldn't load the access levels.",
+            Self::Shortcuts => "Couldn't load the shortcuts.",
         }
     }
 
@@ -262,16 +262,29 @@ struct Active {
     loading: bool,
     error: Option<String>,
     next: Option<PickerCursor>,
+    chat_after: Option<kanto_contracts::conversations::browse::ChatCursor>,
     page: usize,
     /// Slash suggestions observe a captured draft, never own its editing history.
     slash_revision: Option<u64>,
     project_change: Option<u64>,
     action_error: Option<String>,
+    effort_unavailable: Option<catalog::EffortUnavailable>,
     retry_pending: bool,
     retried: bool,
 }
 
 impl Active {
+    fn visible_error(&self) -> Option<&str> {
+        self.action_error
+            .as_deref()
+            .or_else(|| {
+                self.effort_unavailable
+                    .as_ref()
+                    .map(catalog::EffortUnavailable::message)
+            })
+            .or_else(|| self.load_error())
+    }
+
     fn load_error(&self) -> Option<&str> {
         self.error.as_deref().filter(|message| {
             *message == self.ticket.scope.load_failure(false)
@@ -292,7 +305,7 @@ pub(crate) struct Palette {
     hint: String,
     folder_selected: bool,
     numbered_labels: Vec<(String, String)>,
-    favorites: ModelFavorites,
+    favorites: Rc<RefCell<ModelFavorites>>,
 }
 impl Default for Palette {
     fn default() -> Self {
@@ -308,11 +321,18 @@ impl Default for Palette {
             hint: String::new(),
             folder_selected: false,
             numbered_labels: Vec::new(),
-            favorites: ModelFavorites::default(),
+            favorites: Default::default(),
         }
     }
 }
 impl Palette {
+    pub(super) fn with_favorites(favorites: Rc<RefCell<ModelFavorites>>) -> Self {
+        Self {
+            favorites,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn model_label<'a>(
         &'a self,
         current: &Session,
@@ -419,10 +439,7 @@ impl Palette {
     }
     pub(crate) fn status(&self) -> &str {
         if let Some(active) = &self.active {
-            if let Some(error) = &active.action_error {
-                return error;
-            }
-            if let Some(error) = active.load_error() {
+            if let Some(error) = active.visible_error() {
                 return error;
             }
             if matches!(
@@ -509,10 +526,12 @@ impl Palette {
             loading: false,
             error: None,
             next: None,
+            chat_after: None,
             page: 1,
             slash_revision: None,
             project_change: None,
             action_error: None,
+            effort_unavailable: None,
             retry_pending: false,
             retried: false,
         });
@@ -589,19 +608,23 @@ impl Palette {
         self.update_hint();
     }
 
-    pub(crate) fn finish_project_change(&mut self, generation: u64, success: bool) -> bool {
+    pub(crate) fn finish_project_change(
+        &mut self,
+        generation: u64,
+        error: Option<&'static str>,
+    ) -> bool {
         let Some(active) = &mut self.active else {
             return false;
         };
         if active.project_change != Some(generation) {
             return false;
         }
-        if success {
-            self.close();
-        } else {
+        if let Some(error) = error {
             active.project_change = None;
-            active.action_error = Some(PROJECT_CHANGE_FAILED.into());
+            active.action_error = Some(error.into());
             self.update_hint();
+        } else {
+            self.close();
         }
         true
     }
@@ -619,6 +642,7 @@ impl Palette {
         let query_text = self.state()?.query.clone();
         let active = self.active.as_mut()?;
         active.error = None;
+        active.effort_unavailable = None;
         active.next = None;
         let query = match active.ticket.scope {
             PickerScope::Picker(PickerKind::Commands) => {
@@ -650,13 +674,14 @@ impl Palette {
                 return None;
             }
             PickerScope::Picker(PickerKind::Chats) => {
+                active.chat_after = match after {
+                    Some(PickerCursor::Chats(cursor)) => Some(cursor),
+                    _ => None,
+                };
                 PickerQuery::Chats(kanto_contracts::conversations::browse::ChatPageRequest {
                     group: active.context.chat_group.clone(),
                     query: query_text,
-                    after: match after {
-                        Some(PickerCursor::Chats(cursor)) => Some(cursor),
-                        _ => None,
-                    },
+                    after: active.chat_after.clone(),
                     limit: 10,
                 })
             }
@@ -674,8 +699,7 @@ impl Palette {
             PickerScope::Picker(PickerKind::Effort) => match &active.context.model {
                 Some(pin) => PickerQuery::Effort(pin.clone()),
                 None => {
-                    active.error = Some("Choose a model before choosing effort.".into());
-                    self.update_hint();
+                    active.effort_unavailable = Some(catalog::EffortUnavailable::NoModel);
                     return None;
                 }
             },
@@ -693,6 +717,13 @@ impl Palette {
                     return None;
                 }
             },
+            PickerScope::Bots if active.context.navigation => {
+                active.chat_after = match after {
+                    Some(PickerCursor::Chats(cursor)) => Some(cursor),
+                    _ => None,
+                };
+                PickerQuery::SidebarBots(active.chat_after.clone())
+            }
             PickerScope::Bots => PickerQuery::Bots,
         };
         if matches!(
@@ -769,7 +800,13 @@ impl Palette {
                 PickerData::Models(data) => Some(data.display_labels()),
                 _ => None,
             };
+            let unavailable = match &data {
+                PickerData::Effort { data, .. } => catalog::account_reason(&data.account)
+                    .map(|reason| catalog::EffortUnavailable::Account(reason.to_owned())),
+                _ => None,
+            };
             let choices = catalog::choices(data, active.ticket.scope, &active.context)?;
+            active.effort_unavailable = unavailable;
             if let Some(mut loaded) = loaded {
                 // A partial read keeps names from the accounts it couldn't refresh.
                 loaded.extend(self.model_labels.drain(..).filter(|model| {
@@ -872,7 +909,8 @@ impl Palette {
         state.query.clear();
         state.selected = 0;
         state.first = 0;
-        self.next_query_generation();
+        // Only the local view changed; the pending catalog read is still current.
+        self.issued_pick = None;
         self.filter();
     }
 
@@ -892,11 +930,12 @@ impl Palette {
         else {
             return;
         };
-        if self.favorites.toggle(favorite).is_err() {
-            self.active.as_mut().expect("open models").error = Some("Couldn't save".into());
+        if self.favorites.borrow_mut().toggle(favorite).is_err() {
+            self.active.as_mut().expect("open models").action_error =
+                Some("Couldn't save the favorite.".into());
             return;
         }
-        self.active.as_mut().expect("open models").error = None;
+        self.active.as_mut().expect("open models").action_error = None;
         self.next_query_generation();
         self.filter();
     }
@@ -924,7 +963,7 @@ impl Palette {
                     } else {
                         choice
                             .favorite(&active.ticket.owner.session.context().runtime_id)
-                            .is_some_and(|favorite| self.favorites.contains(&favorite))
+                            .is_some_and(|favorite| self.favorites.borrow().contains(&favorite))
                     })
                     && (if active.slash_revision.is_some() {
                         choice.label.to_lowercase().starts_with(&query)
@@ -1054,6 +1093,7 @@ impl Palette {
                 ("Enter choose", 0),
                 ("Esc close", 0),
             ],
+            _ if active.effort_unavailable.is_some() => &[("Esc close", 0)],
             PickerScope::Shortcuts => &[("↑↓ move", 1), ("Esc close", 0)],
             _ if self.has_folder_action() => &[
                 ("↑↓ move", 1),
@@ -1087,10 +1127,7 @@ impl Palette {
             },
             count: Some((active.filtered.len(), active.choices.len())),
             hints,
-            action_error: active
-                .action_error
-                .as_deref()
-                .or_else(|| active.load_error()),
+            action_error: active.visible_error(),
             empty: if active.ticket.scope == PickerKind::Models.into()
                 && active.filtered.is_empty()
                 && !active.choices.is_empty()
@@ -1363,7 +1400,7 @@ impl Palette {
                     };
                     let star = if choice
                         .favorite(&active.ticket.owner.session.context().runtime_id)
-                        .is_some_and(|identity| self.favorites.contains(&identity))
+                        .is_some_and(|identity| self.favorites.borrow().contains(&identity))
                     {
                         "★ "
                     } else {
@@ -1391,7 +1428,7 @@ impl Palette {
             return;
         };
         let state = self.state().expect("open search state");
-        if let Some(error) = active.load_error() {
+        if let Some(error) = active.visible_error() {
             self.hint = error.to_owned();
             return;
         }

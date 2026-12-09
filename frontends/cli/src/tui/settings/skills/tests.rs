@@ -61,7 +61,13 @@ fn loaded(project: Option<&str>, skills: Vec<SkillView>) -> Owner {
         .unwrap();
     owner.accept(Outcome {
         owner: job.owner,
-        result: Ok(Data::List(projects(project), skills)),
+        result: Ok(Data::List(
+            projects(project),
+            skills,
+            vec![],
+            None,
+            HashSet::new(),
+        )),
     });
     owner
 }
@@ -84,6 +90,9 @@ fn project_targets_follow_the_panel_capture_not_the_startup_project() {
             result: Ok(Data::List(
                 projects(Some("chat-project")),
                 vec![skill("a", vec![copy(SkillScope::Project, true)])],
+                vec![],
+                None,
+                HashSet::new(),
             )),
         });
         let Some(Action::Request(Operation::Update(target))) =
@@ -104,6 +113,7 @@ fn project_targets_follow_the_panel_capture_not_the_startup_project() {
             index: 0,
             destination: None,
             found: vec![SkillPreview {
+                git_commit: None,
                 name: "b".into(),
                 total_files: 0,
                 description: String::new(),
@@ -123,7 +133,7 @@ fn project_targets_follow_the_panel_capture_not_the_startup_project() {
 }
 
 #[test]
-fn the_winning_copy_is_the_one_acted_on_and_remove_asks_first() {
+fn the_selected_copy_is_the_one_acted_on_and_remove_asks_first() {
     let mut owner = loaded(
         Some("p1"),
         vec![skill(
@@ -135,7 +145,7 @@ fn the_winning_copy_is_the_one_acted_on_and_remove_asks_first() {
         )],
     );
     assert!(press(&mut owner, KeyCode::Char('d')).is_none());
-    assert!(owner.status.contains("p1"));
+    assert!(owner.status.contains("Global"));
     assert!(press(&mut owner, KeyCode::Char('n')).is_none());
     assert!(matches!(owner.mode, Mode::List));
     press(&mut owner, KeyCode::Char('d'));
@@ -143,7 +153,7 @@ fn the_winning_copy_is_the_one_acted_on_and_remove_asks_first() {
     else {
         panic!("remove was not requested");
     };
-    assert_eq!(target.scope, SkillScope::Project);
+    assert_eq!(target.scope, SkillScope::Personal);
     assert_eq!(target.project_directory_id.as_deref(), Some("p1"));
 }
 
@@ -223,6 +233,7 @@ fn install_previews_first_then_asks_where_to_put_it() {
         result: Ok(Data::Previews(
             source,
             vec![SkillPreview {
+                git_commit: None,
                 name: "alpha".into(),
                 total_files: 0,
                 description: "d".into(),
@@ -272,7 +283,7 @@ fn a_change_blocks_closing_and_a_finished_change_reloads_the_list() {
         .is_err());
     assert!(owner.accept(Outcome {
         owner: job.owner,
-        result: Ok(Data::Changed("Removed.")),
+        result: Ok(Data::Changed),
     }));
     assert!(!owner.blockers().pending_effect);
 }
@@ -295,7 +306,7 @@ fn hub_skills_filter_open_and_copy_action_use_matching_typed_requests() {
                 let request: SkillListingRequest =
                     serde_json::from_value(body["request"].clone()).unwrap();
                 let entries = match request.scope {
-                    SkillListingScope::Personal => Vec::new(),
+                    SkillListingScope::Personal | SkillListingScope::AllProjects => Vec::new(),
                     SkillListingScope::Project(project) => {
                         assert!(matches!(project.as_str(), "project" | "other"));
                         [SkillScope::Project, SkillScope::Personal]
@@ -313,10 +324,10 @@ fn hub_skills_filter_open_and_copy_action_use_matching_typed_requests() {
                                 description: String::new(),
                                 enabled: true,
                                 updatable: true,
+                                personal_copy: None,
                             })
                             .collect()
                     }
-                    SkillListingScope::AllProjects => unreachable!(),
                 };
                 serde_json::to_value(SkillListingPage {
                     entries,
@@ -355,6 +366,7 @@ fn hub_skills_filter_open_and_copy_action_use_matching_typed_requests() {
         KeyCode::Char('f'),
         KeyCode::Down,
         KeyCode::Enter,
+        KeyCode::Down,
         KeyCode::Enter,
         KeyCode::Up,
         KeyCode::Char('u'),
@@ -385,6 +397,24 @@ fn hub_skills_filter_open_and_copy_action_use_matching_typed_requests() {
             .count(),
         1
     );
+}
+
+#[test]
+fn filter_refresh_reconciles_the_highlight_by_project_id() {
+    let mut owner = loaded(None, vec![]);
+    owner.projects.extend(projects(Some("first")));
+    owner.projects.extend(projects(Some("removed")));
+    owner.projects.extend(projects(Some("kept")));
+    press(&mut owner, KeyCode::Char('f'));
+    for _ in 0..3 {
+        press(&mut owner, KeyCode::Down);
+    }
+
+    owner.install_list(None, projects(Some("kept")), vec![], vec![]);
+    assert!(matches!(
+        press(&mut owner, KeyCode::Enter),
+        Some(Action::Request(Operation::Load(Some(project)))) if project == "kept"
+    ));
 }
 
 #[test]
@@ -544,6 +574,7 @@ pub(in crate::tui::settings) fn dump_scene(dir: &std::path::Path, app: &mut crat
         ]
         .into_iter()
         .map(|(name, description)| SkillPreview {
+            git_commit: None,
             name: name.into(),
             description: description.into(),
             files: vec![SkillFilePreview {
@@ -587,7 +618,12 @@ fn failed_reload_keeps_the_installed_list_and_preview() {
         owner: job.owner,
         result: Err(ClientError::Offline)
     }));
-    assert!(owner.status.is_empty() && owner.project().is_none());
+    assert!(owner.project.is_none());
+    assert_eq!(owner.project().as_deref(), Some("next"));
+    assert!(matches!(
+        press(&mut owner, KeyCode::F(5)),
+        Some(Action::Request(Operation::Load(Some(project)))) if project == "next"
+    ));
     assert_eq!(owner.skills[0].name, "review");
     assert!(matches!(&owner.mode, Mode::Source(editor) if editor.text() == "/draft"));
     let job = owner
@@ -595,7 +631,7 @@ fn failed_reload_keeps_the_installed_list_and_preview() {
         .unwrap();
     owner.accept(Outcome {
         owner: job.owner,
-        result: Ok(Data::List(vec![], vec![])),
+        result: Ok(Data::List(vec![], vec![], vec![], None, HashSet::new())),
     });
     assert!(owner.skills.is_empty());
 }
@@ -604,6 +640,7 @@ fn failed_reload_keeps_the_installed_list_and_preview() {
 fn uncertain_install_keeps_preview_and_does_not_install_again() {
     let mut owner = loaded(None, vec![]);
     let found = SkillPreview {
+        git_commit: None,
         name: "review".into(),
         description: String::new(),
         total_files: 0,
@@ -634,13 +671,13 @@ fn uncertain_install_keeps_preview_and_does_not_install_again() {
         .unwrap();
     assert!(!owner.accept(Outcome {
         owner: read.owner,
-        result: Ok(Data::List(vec![], vec![]))
+        result: Ok(Data::List(vec![], vec![], vec![], None, HashSet::new()))
     }));
     let change = owner.begin(request(None, 5), install).unwrap();
     assert!(!owner.accept(Outcome {
         owner: change.owner,
         result: Err(ClientError::Forbidden)
     }));
-    assert_eq!(owner.status, "Couldn't change the skill. Try again.");
+    assert_eq!(owner.status, "Couldn't change the skill.");
     assert!(matches!(&owner.mode, Mode::Choose { source, .. } if source == "/draft"));
 }

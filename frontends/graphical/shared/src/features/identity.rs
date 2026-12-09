@@ -5,27 +5,13 @@ use crate::{
 };
 use dioxus::prelude::*;
 
-#[cfg(any(
-    target_arch = "wasm32",
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) enum IdentityFailure {
     Request(kanto_client::connection::ClientError),
     Blocked(String),
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
+#[cfg(target_arch = "wasm32")]
 impl IdentityFailure {
     pub(crate) fn setup(self) -> kanto_client::connection::ClientError {
         match self {
@@ -50,112 +36,64 @@ pub(crate) enum Target {
     Device,
     Machine,
 }
+/// This browser's profile, saved on the machine for the signed-in owner.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Device {
     name: Option<String>,
     avatar: Option<String>,
-    #[cfg(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    ))]
-    profile: Option<kanto_client::machines_client::profile::DeviceProfile>,
+    // A successful read may mean no profile exists yet.
+    loaded: bool,
     pending: bool,
     error: Option<String>,
+    /// The revision a save must name; 0 before the first save.
+    revision: i64,
+    /// This browser's key, from browser storage.
+    key: Option<String>,
+}
+
+impl Device {
+    fn from_view(view: kanto_contracts::device_profile::BrowserDeviceProfile, key: String) -> Self {
+        Self {
+            name: Some(view.name).filter(|name| !name.trim().is_empty()),
+            avatar: view.picture,
+            loaded: true,
+            pending: false,
+            error: None,
+            revision: view.revision,
+            key: Some(key),
+        }
+    }
 }
 #[derive(Clone, Copy)]
 struct Editors {
+    owner: ScopeId,
     target: Signal<Option<Target>>,
     device: Signal<Device>,
 }
-
-// Lives outside machine sessions and onboarding: closing Settings or switching
-// machines cannot cancel identity delivery or make a PC the profile owner.
-pub(crate) fn maintain() {
-    #[cfg(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    ))]
-    {
-        let mut device = use_signal(local_device);
-        use_context_provider(|| device);
-        use_future(move || async move {
-            loop {
-                let ready = matches!(
-                    kanto_client::machines_client::profile::initialize().await,
-                    Ok(Some(_))
-                );
-                let current = local_device();
-                if !device.peek().pending && *device.peek() != current {
-                    device.set(current);
-                }
-                if ready {
-                    let _ = kanto_client::machines_client::profile::reconcile().await;
-                }
-                let current = local_device();
-                if !device.peek().pending && *device.peek() != current {
-                    device.set(current);
-                }
-                kanto_client::machines_client::profile::wait_for_retry().await;
-            }
-        });
-    }
-}
-#[cfg(any(
-    all(target_os = "android", feature = "remote-client"),
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
-fn local_device() -> Device {
-    match kanto_client::machines_client::profile::load_for_edit() {
-        Ok(Some(profile)) => Device::saved(profile),
-        Ok(None) => Device {
-            error: Some(
-                "Connect your previous machine to restore the name, or choose one here.".into(),
-            ),
-            ..Default::default()
-        },
-        Err(_) => Device {
-            name: kanto_client::machines_client::profile::saved_name()
-                .ok()
-                .flatten(),
-            error: Some("Couldn't read this device's profile.".into()),
-            ..Default::default()
-        },
-    }
-}
-pub(crate) fn provide(_app: Signal<AppState>) {
-    #[cfg(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    ))]
-    let device = use_context::<Signal<Device>>();
-    #[cfg(not(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    )))]
+pub(crate) fn provide(app: Signal<AppState>) {
     let device = use_signal(Device::default);
+    let owner = dioxus::core::current_scope_id();
     use_context_provider(|| Editors {
+        owner,
         target: Signal::new(None),
         device,
+    });
+    // Read this browser's profile after hydration, again for each sign-in.
+    let signed_in = use_memo(move || {
+        let state = app.read();
+        (
+            state.auth.owner_identity(),
+            state.chat_sessions.authority.clone(),
+        )
+    });
+    use_effect(move || {
+        let (identity, _) = signed_in();
+        let mut device = device;
+        if identity.is_some() {
+            read_device(app, device, owner);
+        } else if *device.peek() != Device::default() {
+            device.set(Device::default());
+        }
     });
     // Companion presentation owner shares this existing root lifetime, not the
     // selected machine or a clipped/sidebar-transformed component lifetime.
@@ -163,21 +101,16 @@ pub(crate) fn provide(_app: Signal<AppState>) {
 }
 
 pub(crate) fn device_name() -> Option<String> {
-    try_consume_context::<Editors>()
-        .map(|editors| editors.device)
-        .or_else(try_consume_context::<Signal<Device>>)
-        .and_then(|device| device.read().name.clone())
+    try_consume_context::<Editors>().and_then(|editors| editors.device.read().name.clone())
 }
 
 pub(crate) fn device_avatar() -> Option<String> {
-    try_consume_context::<Editors>()
-        .map(|editors| editors.device)
-        .or_else(try_consume_context::<Signal<Device>>)
-        .and_then(|device| device.read().avatar.clone())
+    try_consume_context::<Editors>().and_then(|editors| editors.device.read().avatar.clone())
 }
 
+/// This device's picture, else a plain laptop: never initials.
 #[component]
-pub(crate) fn DeviceImage(name: String, avatar: Option<String>) -> Element {
+pub(crate) fn DeviceImage(avatar: Option<String>) -> Element {
     let mut broken = use_signal(|| false);
     use_effect(use_reactive!(|avatar| {
         let _ = avatar;
@@ -186,26 +119,7 @@ pub(crate) fn DeviceImage(name: String, avatar: Option<String>) -> Element {
     rsx! {
         if let Some(value) = avatar.filter(|value| kanto_contracts::avatars::raster(value) && !broken()) {
             img { class: "size-full rounded-[inherit] object-cover", src: value, alt: "", draggable: "false", onerror: move |_| broken.set(true) }
-        } else { "{initials(&name)}" }
-    }
-}
-
-pub(crate) fn device_profile_available() -> bool {
-    cfg!(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    )) && try_consume_context::<Editors>().is_some()
-}
-
-pub(crate) fn edit_device_profile() {
-    if device_profile_available() {
-        if let Some(mut editors) = try_consume_context::<Editors>() {
-            editors.target.set(Some(Target::Device));
-        }
+        } else { crate::components::shared::icons::MatchIcon { name: "laptop" } }
     }
 }
 
@@ -232,16 +146,15 @@ pub(crate) fn Profile(
             }
         }
     }));
+    // The phone's Machines page opens as the mock's: Name is a value row
+    // whose sheet holds the field.
     if compact {
-        return rsx! { Section { class: "settings-release-section", aria_label: "Connected machines",
-            h2 { "Connected machines" }
-            div { class: "settings-card",
-                Button { class: "settings-row-button", aria_label: label, aria_haspopup: "dialog", disabled: !active || editors.is_none(),
-                    onclick: move |_| if let Some(ref mut sheet) = sheets { sheet.set(Some(target)); },
-                    span { class: "settings-row-icon", crate::features::settings_controls::SettingsMenuIcon { name: "monitor" } }
-                    span { class: "settings-row-copy", strong { "Machine name" } small { "{name}" } }
-                    span { class: "settings-row-chevron", "›" }
-                }
+        use crate::features::settings::kit::{SkCard, SkRow};
+        return rsx! { section { aria_label: "Machines",
+            div { class: "sk-section-head", h2 { "Machines" } }
+            SkCard {
+                SkRow { title: "Name", icon: "monitor", value: name, disabled: !active || editors.is_none(),
+                    onclick: move |_| if let Some(ref mut sheet) = sheets { sheet.set(Some(target)); } }
             }
         } };
     }
@@ -250,7 +163,7 @@ pub(crate) fn Profile(
             onclick: move |_| if let Some(ref mut sheet) = sheets { sheet.set(Some(target)); },
             span { class: "settings-machine-avatar", aria_hidden: "true",
                 if target == Target::Machine { crate::features::settings_controls::SettingsMenuIcon { name: "server" } }
-                else { DeviceImage { name: name.clone(), avatar: device_avatar() } }
+                else { DeviceImage { avatar: device_avatar() } }
                 span { class: "settings-machine-edit",
                     svg { view_box: "0 0 24 24", style: crate::components::shared::icons::OUTLINE_ICON_STYLE,
                         path { d: "m16 3 5 5-12 12-6 1 1-6L16 3Zm-2 2 5 5" }
@@ -261,24 +174,44 @@ pub(crate) fn Profile(
         }
     } }
 }
-#[component]
-pub(crate) fn DeviceProfile(active: bool) -> Element {
-    let editors = try_consume_context::<Editors>();
-    let device = editors.map(|e| e.device.read().clone()).unwrap_or_default();
-    rsx! {
-        Profile { target: Target::Device, name: device.name.clone().unwrap_or_else(|| "Name this device".into()), active }
-        if let Some(error) = device.error { p { class: "identity-notice", role: "status", "{error}" } }
+/// Opens this device's profile sheet.
+fn open_device() {
+    if let Some(mut editors) = try_consume_context::<Editors>() {
+        editors.target.set(Some(Target::Device));
     }
 }
-pub(crate) fn initials(name: &str) -> String {
-    name.split_whitespace()
-        .take(2)
-        .filter_map(|word| word.chars().next())
-        .flat_map(char::to_uppercase)
-        .take(2)
-        .collect()
+
+/// Settings › General: This device, with its picture and name. It opens the
+/// profile sheet.
+#[component]
+pub(crate) fn ThisDeviceRow() -> Element {
+    use crate::features::settings::kit::{SkCard, SkRow};
+    let missing = try_consume_context::<Editors>().is_none();
+    rsx! {
+        SkCard {
+            SkRow { title: "This device", meta: device_name().unwrap_or_default(), disabled: missing,
+                leading: rsx! { span { class: "sk-avatar", aria_hidden: "true", DeviceImage { avatar: device_avatar() } } },
+                onclick: move |_| open_device() }
+        }
+    }
 }
 
+/// The phone's settings index leads with this device.
+#[component]
+pub(crate) fn PhoneDeviceCard() -> Element {
+    let missing = try_consume_context::<Editors>().is_none();
+    let name = device_name().unwrap_or_else(|| "Name this device".into());
+    rsx! {
+        Div { class: "phone-settings-card phone-settings-profile",
+            Button { class: "phone-settings-link", aria_label: "Edit device profile", aria_haspopup: "dialog", disabled: missing,
+                onclick: move |_| open_device(),
+                span { class: "sk-avatar", aria_hidden: "true", DeviceImage { avatar: device_avatar() } }
+                span { "{name}" }
+                crate::features::settings::kit::SkIcon { name: "right", size: 16 }
+            }
+        }
+    }
+}
 #[component]
 pub(crate) fn Host(app: Signal<AppState>) -> Element {
     let editors = use_context::<Editors>();
@@ -308,14 +241,6 @@ pub(crate) fn Host(app: Signal<AppState>) -> Element {
     }
 }
 
-fn profile_uses_sheet(platform: crate::models::AppPlatform, compact: bool) -> bool {
-    match platform {
-        crate::models::AppPlatform::Mobile => true,
-        crate::models::AppPlatform::Desktop => false,
-        crate::models::AppPlatform::Web => compact,
-    }
-}
-
 #[derive(Clone)]
 struct DeviceDraft {
     saved: Device,
@@ -336,22 +261,11 @@ impl DeviceDraft {
         self.name.trim() != self.saved.name.as_deref().unwrap_or_default().trim()
     }
     fn changed_avatar(&self) -> bool {
-        #[cfg(any(
-            all(target_os = "android", feature = "remote-client"),
-            all(
-                target_os = "linux",
-                feature = "desktop-client",
-                not(feature = "server")
-            )
-        ))]
-        if let Some(profile) = &self.saved.profile {
-            return self.avatar != profile.avatar;
-        }
         self.avatar != self.saved.avatar
     }
     fn valid_edit(&self, target: Target) -> bool {
         match target {
-            Target::Device => kanto_contracts::machines::valid_device_name(&self.name),
+            Target::Device => kanto_contracts::machines::parse_device_name(&self.name).is_some(),
             Target::Machine => {
                 self.changed_name()
                     && kanto_contracts::configuration::valid_machine_name(&self.name)
@@ -372,34 +286,12 @@ impl DeviceDraft {
         true
     }
 }
-#[cfg(any(
-    all(target_os = "android", feature = "remote-client"),
-    all(
-        target_os = "linux",
-        feature = "desktop-client",
-        not(feature = "server")
-    )
-))]
-impl Device {
-    fn saved(profile: kanto_client::machines_client::profile::DeviceProfile) -> Self {
-        Self {
-            name: Some(profile.name.clone()),
-            avatar: profile.display_avatar().map(str::to_owned),
-            error: (profile.avatar.is_some() && profile.display_avatar().is_none())
-                .then(|| "Couldn't load this device's picture. Choose a new picture or save to remove it.".into()),
-            profile: Some(profile),
-            ..Default::default()
-        }
-    }
-}
 
 #[component]
 fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool) -> Element {
     let mut editors = use_context::<Editors>();
-    let platform = try_consume_context::<crate::models::AppPlatform>()
-        .unwrap_or(crate::models::AppPlatform::Web);
     let layout = crate::routes::use_adaptive_layout();
-    let mobile = profile_uses_sheet(platform, layout() == crate::routes::AdaptiveLayout::Mobile);
+    let mobile = layout() == crate::routes::AdaptiveLayout::Mobile;
     let fresh = move || {
         if target == Target::Device {
             DeviceDraft::new(editors.device.peek().clone())
@@ -421,18 +313,24 @@ fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool
     let mut edited = use_signal(|| false);
     let mut avatar_busy = use_signal(|| false);
     let mut avatar_epoch = use_signal(|| 0u64);
-    use_effect(move || {
-        let saved = editors.device.read().clone();
-        if target == Target::Device && !edited() && !avatar_busy() && draft.peek().saved != saved {
-            draft.set(DeviceDraft::new(saved));
-        }
-    });
     let mut composing = use_signal(|| false);
     let mut error = use_signal(|| {
         if target == Target::Device {
             editors.device.peek().error.clone()
         } else {
             None
+        }
+    });
+    use_effect(move || {
+        let saved = editors.device.read().clone();
+        if target == Target::Device
+            && !edited()
+            && !avatar_busy()
+            && !saved.pending
+            && draft.peek().saved != saved
+        {
+            error.set(saved.error.clone());
+            draft.set(DeviceDraft::new(saved));
         }
     });
     let mut drag = use_signal(|| None::<f64>);
@@ -460,6 +358,7 @@ fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool
     } else {
         app.read().configuration_pending
     };
+    let device_ready = move || target != Target::Device || draft.read().saved.loaded;
     let machine_blocked = target == Target::Machine
         && (app.read().configuration.is_none() || app.read().configuration_edit.composing);
     let label = if target == Target::Device {
@@ -518,36 +417,36 @@ fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool
                 if target == Target::Device {
                     Div { class: "identity-device-image", role: "group", aria_label: "Device picture",
                         super::avatars::AvatarEditor { key: "{avatar_epoch}", app, value: draft.read().avatar.clone().unwrap_or_else(|| "agent".into()),
-                            fallback: initials(&draft.read().name),
+                            icon: "laptop",
                             preview_class: if mobile { "h-[120px]! w-[120px]! text-[42px]" } else { "h-[76px]! w-[76px]! text-[28px]" },
-                            disabled: busy || !active,
+                            disabled: busy || !active || !device_ready(),
                             on_busy: move |pending| {
                                 if draft.try_peek().is_ok_and(|draft| draft.ticket == busy_ticket) { avatar_busy.set(pending); }
                             },
                             on_change: move |value| {
                                 let active = *editors.target.peek() == Some(Target::Device);
-                                if draft.write().select(&selected_ticket, value, active) { edited.set(true); }
+                                if device_ready() && draft.write().select(&selected_ticket, value, active) { edited.set(true); }
                             }
                         }
-                        p { class: "identity-image-hint", "Choose a photo or SVG with the camera button. Saved only on this device." }
+                        p { class: "identity-image-hint", "Choose a picture with the camera button." }
                     }
                 }
                 label { class: "identity-name-field", span { "{label}" }
-                    Input { value: draft.read().name.clone(), maxlength: 64, disabled: busy || !active, aria_label: label, autocomplete: "off",
-                        oninput: move |event: FormEvent| { edited.set(true); draft.write().name = event.value(); },
-                        oncompositionstart: move |_| { edited.set(true); composing.set(true); }, oncompositionend: move |_| composing.set(false) }
+                    Input { value: draft.read().name.clone(), maxlength: 64, disabled: busy || !active || !device_ready(), aria_label: label, autocomplete: "off",
+                        oninput: move |event: FormEvent| if device_ready() { edited.set(true); draft.write().name = event.value(); },
+                        oncompositionstart: move |_| if device_ready() { edited.set(true); composing.set(true); },
+                        oncompositionend: move |_| composing.set(false) }
                 }
-                if let Some(message) = error() { p { class: "identity-notice", role: "alert", "{message}" } }
+                if let Some(message) = error() { p { class: "identity-notice", role: "status", "{message}" } }
                 Div { class: "identity-actions", role: "group", aria_label: if target == Target::Device { "Profile actions" } else { "Rename actions" },
                     Button { r#type: "button", class: "identity-cancel", disabled: busy || !active, autofocus: true,
                         onmounted: move |event| crate::primitives::focus::current().restore_element(event),
                         onclick: move |_| close(), "Cancel" }
-                    Button { r#type: "button", class: "identity-save", aria_busy: busy, disabled: busy || avatar_busy() || composing() || machine_blocked || !active || !draft.read().valid_edit(target),
+                    Button { r#type: "button", class: "identity-save", aria_busy: busy, disabled: busy || avatar_busy() || composing() || machine_blocked || !active || !device_ready() || !draft.read().valid_edit(target),
                         onclick: move |_| {
                             let pending = if target == Target::Device { editors.device.peek().pending } else { app.peek().configuration_pending };
                             let machine_blocked = target == Target::Machine && (app.peek().configuration.is_none() || app.peek().configuration_edit.composing);
-                            if pending || avatar_busy() || composing() || machine_blocked || !active || !draft.peek().valid_edit(target) { return; }
-                            error.set(None);
+                            if pending || avatar_busy() || composing() || machine_blocked || !active || !device_ready() || !draft.peek().valid_edit(target) { return; }
                             if target == Target::Machine {
                                 let submitted = draft.peek().name.clone();
                                 app.write().machine_name = submitted.clone();
@@ -556,22 +455,34 @@ fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool
                                 spawn(async move {
                                     if receipt.await.is_ok() {
                                         if draft.peek().name.trim() == submitted.trim() { editors.target.set(None); }
-                                    } else { error.set(Some(app.peek().configuration_status.clone())); }
+                                    } else {
+                                        let status = app.peek().configuration_status.clone();
+                                        crate::features::notice::show(app, status);
+                                    }
                                 });
                             } else {
+                                let submitted = draft.peek().clone();
+                                let ticket = submitted.ticket.clone();
+                                let source = crate::features::run_view::capture(app);
+                                edited.set(true);
                                 editors.device.write().pending = true;
-                                // The private profile lock/file owns this local save.
-                                // No selected-machine request or avatar upload occurs.
-                                let result = save_device(&draft.peek());
-                                editors.device.write().pending = false;
-                                match result {
-                                    Ok(saved) => { editors.device.set(saved);close(); }
-                                    Err(message) => {
-                                        #[cfg(any(all(target_os="android", feature="remote-client"), all(target_os="linux", feature="desktop-client", not(feature="server"))))]
-                                        if let Ok(Some(saved)) = kanto_client::machines_client::profile::load_for_edit() { editors.device.set(Device::saved(saved)); }
-                                        error.set(Some(message));
-                                    },
-                                }
+                                dioxus::core::Runtime::current().spawn(editors.owner, async move {
+                                    let (result, refreshed) = save_device(&source, &submitted).await;
+                                    if let Some(saved) = refreshed {
+                                        editors.device.set(saved);
+                                    } else {
+                                        editors.device.write().pending = false;
+                                    }
+                                    if *editors.target.peek() != Some(Target::Device)
+                                        || !draft.try_peek().is_ok_and(|draft| draft.ticket == ticket)
+                                    {
+                                        return;
+                                    }
+                                    match result {
+                                        Ok(()) => close(),
+                                        Err(message) => crate::features::notice::show(app, message),
+                                    }
+                                });
                             }
                         },
                         if target == Target::Machine { if busy { "Renaming…" } else { "Rename" } }
@@ -582,35 +493,76 @@ fn Editor(mut app: Signal<AppState>, target: Target, active: bool, reduced: bool
         }
     }
 }
-fn save_device(draft: &DeviceDraft) -> Result<Device, String> {
-    #[cfg(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    ))]
+/// This browser's key. Only the web app has one; the server render has none.
+fn browser_key() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
     {
-        kanto_client::machines_client::profile::save_edits(
-            draft.saved.profile.as_ref(),
-            (draft.changed_name() || draft.saved.profile.is_none()).then(|| draft.name.clone()),
-            draft.changed_avatar().then(|| draft.avatar.clone()),
-        )
-        .map(Device::saved)
-        .map_err(|error| format!("Could not save this device’s profile: {error}"))
+        kanto_client::device_profile::browser_device_key().ok()
     }
-    #[cfg(not(any(
-        all(target_os = "android", feature = "remote-client"),
-        all(
-            target_os = "linux",
-            feature = "desktop-client",
-            not(feature = "server")
-        )
-    )))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = draft;
-        Err("Device name and picture are set in the desktop and mobile apps.".into())
+        None
+    }
+}
+
+/// Reads this browser's profile for the signed-in owner. A failed read keeps
+/// the sheet closed to edits and says so there.
+fn read_device(app: Signal<AppState>, mut device: Signal<Device>, owner: ScopeId) {
+    use kanto_client::device_profile::DeviceProfileConnection;
+    let Some(key) = browser_key() else {
+        return;
+    };
+    let source = crate::features::run_view::capture(app);
+    dioxus::core::Runtime::current().spawn(owner, async move {
+        let result = match source.owner_endpoint() {
+            Ok(endpoint) => endpoint.read_browser_device_profile(&key).await,
+            Err(error) => Err(error),
+        };
+        if !source.authority_current() || device.try_peek().is_err() || device.peek().pending {
+            return;
+        }
+        match result {
+            Ok(view) => device.set(Device::from_view(view, key)),
+            Err(_) => device.set(Device {
+                error: Some("Couldn't load this device's profile.".into()),
+                key: Some(key),
+                ..Default::default()
+            }),
+        }
+    });
+}
+
+async fn save_device(
+    source: &crate::features::run_view::Source,
+    draft: &DeviceDraft,
+) -> (Result<(), String>, Option<Device>) {
+    use kanto_client::{connection::ClientError, device_profile::DeviceProfileConnection};
+    use kanto_contracts::device_profile::SaveBrowserDeviceProfile;
+    const FAILED: &str = "Couldn't save the profile.";
+    let Some(key) = draft.saved.key.clone() else {
+        return (Err(FAILED.into()), None);
+    };
+    let Ok(endpoint) = source.owner_endpoint() else {
+        return (Err(FAILED.into()), None);
+    };
+    let request = SaveBrowserDeviceProfile {
+        device_key: key.clone(),
+        expected_revision: draft.saved.revision,
+        name: draft.name.trim().to_owned(),
+        picture: draft.avatar.clone(),
+    };
+    match endpoint.save_browser_device_profile(request).await {
+        Ok(view) if source.authority_current() => (Ok(()), Some(Device::from_view(view, key))),
+        Ok(_) => (Err(FAILED.into()), None),
+        // Saved from another tab: show what is saved now and keep this sheet's edits.
+        Err(ClientError::Conflict) => match endpoint.read_browser_device_profile(&key).await {
+            Ok(view) if source.authority_current() => (
+                Err("This profile changed in another tab. Check it and save again.".into()),
+                Some(Device::from_view(view, key)),
+            ),
+            _ => (Err(FAILED.into()), None),
+        },
+        Err(_) => (Err(FAILED.into()), None),
     }
 }
 
@@ -623,6 +575,7 @@ pub(crate) fn fixture_device(app: Signal<AppState>, name: String, avatar: Option
         editors.device.set(Device {
             name: Some(name),
             avatar,
+            loaded: true,
             ..Default::default()
         })
     });

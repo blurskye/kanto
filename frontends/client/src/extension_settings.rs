@@ -44,9 +44,11 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
 {
     async fn list_extensions(&self, after: Option<String>) -> Result<ExtensionPage, ClientError> {
         let page: ExtensionPage = self
-            .json(
+            .json_with(
                 "/api/settings/extensions/list",
                 serde_json::json!({"after":after}),
+                crate::service::Deadline::Unary(crate::service::UNARY_DEADLINE),
+                MAX_EXTENSION_PAGE_BYTES,
             )
             .await?;
         let mut last = after.as_deref().unwrap_or("");
@@ -63,7 +65,7 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
         if page
             .next_after
             .as_deref()
-            .is_some_and(|n| n != last || page.items.len() != 100)
+            .is_some_and(|n| n != last || page.items.is_empty())
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -107,9 +109,8 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
             || view.version != version
             || view.kind != kind
             || view.digest != digest
-            || view.enabled
-            || !view.granted_tools.is_empty()
-            || view.instructions_granted
+            || (request.expected_revision.is_none()
+                && (view.enabled || !view.allowed_tools.is_empty() || view.instructions_granted))
         {
             return Err(ClientError::InvalidResponse);
         }
@@ -135,7 +136,8 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
                 .ok_or(ClientError::InvalidRequest)?,
         )?;
         if view.enabled != request.enabled
-            || view.granted_tools != request.granted_tools
+            || !crate::mcp_settings::same_tools(&view.allowed_tools, &request.allowed_tools)
+            || !crate::mcp_settings::policy_ack(view.policy_revision, request.policy_revision)
             || view.instructions_granted != request.instructions_granted
         {
             return Err(ClientError::InvalidResponse);
@@ -190,9 +192,6 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
                 .checked_add(1)
                 .ok_or(ClientError::InvalidRequest)?,
         )?;
-        if view.enabled || !view.granted_tools.is_empty() || view.instructions_granted {
-            return Err(ClientError::InvalidResponse);
-        }
         Ok(view)
     }
     async fn uninstall_extension(&self, reference: ExtensionRef) -> Result<(), ClientError> {
@@ -221,8 +220,9 @@ impl<T: crate::service::Transport> ExtensionSettingsConnection
 fn validate(v: &ExtensionView) -> Result<(), ClientError> {
     if v.reference.id.is_empty()
         || v.reference.revision <= 0
+        || v.policy_revision < 0
         || v.available_tools.len() > 128
-        || v.granted_tools
+        || v.allowed_tools
             .iter()
             .any(|t| !v.available_tools.contains(t))
     {
@@ -256,7 +256,8 @@ mod tests {
                 version: "1".into(),
                 kind: ExtensionKind::Instructions,
                 enabled: false,
-                granted_tools: vec![],
+                policy_revision: 0,
+                allowed_tools: vec![],
                 instructions_granted: false,
                 available_tools: vec![],
                 digest: "hash".into(),

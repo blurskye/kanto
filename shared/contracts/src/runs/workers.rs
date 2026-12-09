@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerTree {
     pub root_run_id: Option<String>,
+    /// The conversation named in worker updates, even when inspecting a child chat.
+    pub root_chat_id: Option<i64>,
     pub workers: Vec<Worker>,
     pub more: bool,
 }

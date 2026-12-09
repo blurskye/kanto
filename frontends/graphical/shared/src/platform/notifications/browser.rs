@@ -3,7 +3,12 @@ use dioxus::prelude::*;
 use futures_util::future::{select, Either};
 use js_sys::{Promise, Reflect};
 use kanto_contracts::device_preferences::QuietHours;
-use std::{cell::RefCell, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::{Rc, Weak},
+    time::Duration,
+};
 use wasm_bindgen::{closure::Closure, JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
@@ -69,21 +74,118 @@ pub(super) async fn deliver(
     quiet: Option<kanto_contracts::device_preferences::QuietHours>,
     permit: Permit,
 ) -> Delivery {
+    show(body, quiet, permit)
+        .await
+        .map_or(Delivery::Suppressed, |_| Delivery::Accepted)
+}
+
+#[derive(Default)]
+pub(crate) struct RequestNotices(Rc<RefCell<HashMap<String, Notice>>>);
+
+struct Notice {
+    notification: Notification,
+    _on_close: Closure<dyn FnMut(Event)>,
+}
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        self.notification.set_onclose(None);
+    }
+}
+
+impl RequestNotices {
+    pub(crate) fn handle(&self) -> RequestNoticeHandle {
+        RequestNoticeHandle(Rc::downgrade(&self.0))
+    }
+
+    pub(crate) fn reconcile(&self, open: &[String]) {
+        self.0.borrow_mut().retain(|id, notice| {
+            if open.contains(id) {
+                return true;
+            }
+            notice.notification.set_onclose(None);
+            notice.notification.close();
+            false
+        });
+    }
+}
+
+impl Drop for RequestNotices {
+    fn drop(&mut self) {
+        self.reconcile(&[]);
+    }
+}
+
+pub(crate) struct RequestNoticeHandle(Weak<RefCell<HashMap<String, Notice>>>);
+
+impl RequestNoticeHandle {
+    pub(crate) async fn deliver(
+        self,
+        event: String,
+        body: &'static str,
+        quiet: Option<QuietHours>,
+        permit: Permit,
+    ) -> Delivery {
+        let Some(notification) = show(body, quiet, permit).await else {
+            return Delivery::Suppressed;
+        };
+        let Some(rows) = self.0.upgrade() else {
+            notification.close();
+            return Delivery::Suppressed;
+        };
+        let on_close = Closure::<dyn FnMut(Event)>::new({
+            let (rows, event) = (self.0, event.clone());
+            move |closed: Event| {
+                let (rows, event) = (rows.clone(), event.clone());
+                let target = closed.target();
+                // Remove the handler after its invocation has returned.
+                spawn_local(async move {
+                    if let (Some(rows), Some(target)) = (rows.upgrade(), target) {
+                        let mut rows = rows.borrow_mut();
+                        if rows.get(&event).is_some_and(|notice| {
+                            let notification: &JsValue = notice.notification.as_ref();
+                            let target: &JsValue = target.as_ref();
+                            notification == target
+                        }) {
+                            rows.remove(&event);
+                        }
+                    }
+                });
+            }
+        });
+        notification.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+        let previous = rows.borrow_mut().insert(
+            event,
+            Notice {
+                notification,
+                _on_close: on_close,
+            },
+        );
+        if let Some(previous) = previous {
+            previous.notification.set_onclose(None);
+            previous.notification.close();
+        }
+        Delivery::Accepted
+    }
+}
+
+async fn show(
+    body: &'static str,
+    quiet: Option<kanto_contracts::device_preferences::QuietHours>,
+    permit: Permit,
+) -> Option<Notification> {
     let minute = local_minute().await;
     if !permit.current()
         || permission() != BrowserPermission::Granted
         || !quiet_hours_allow(quiet, minute)
     {
-        return Delivery::Suppressed;
+        return None;
     }
 
     let options = NotificationOptions::new();
     options.set_body(body);
     options.set_silent(Some(true));
-    match Notification::new_with_options("Kanto Bot", &options) {
-        Ok(_) => Delivery::Accepted,
-        Err(_) => Delivery::Suppressed,
-    }
+    Notification::new_with_options("Kanto Bot", &options).ok()
 }
 
 thread_local! {

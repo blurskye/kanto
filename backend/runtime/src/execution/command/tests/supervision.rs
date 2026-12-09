@@ -147,7 +147,7 @@ async fn dropping_command_caller_retains_owned_cleanup_and_lease() {
             assert!(stopped.await.is_err(), "caller drop must close stop sender");
             observed_stop.send(()).unwrap();
             cleanup.await.unwrap();
-            Ok(before_spawn("state-machine-only".into()))
+            Ok(before_spawn("state-machine-only".into(), None))
         })
         .unwrap();
     let mut caller = Box::pin(await_settlement(task, stop, std::future::pending()));
@@ -169,6 +169,60 @@ async fn dropping_command_caller_retains_owned_cleanup_and_lease() {
     assert_eq!(lifecycle.outstanding(), 0);
 }
 
+fn normal_exit(scope: &str, code: i32, stdout: String) -> CommandResult {
+    let mut result = before_spawn(scope.into(), None);
+    result.outcome.status = CommandStatus::Exited;
+    result.outcome.exit_code = Some(code);
+    result.outcome.stdout_bytes = stdout.len() as u64;
+    result.stdout = stdout;
+    result.detail = None;
+    result
+}
+
+/// This is the join used by both the host and Podman command paths. Reap
+/// an actual local process first, then make the join and cancellation both
+/// ready before polling the caller. No dependency on a user-systemd manager.
+#[tokio::test]
+async fn ready_stop_wins_over_completed_local_process() {
+    for stop_requested in [true, false] {
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let output = Command::new("/bin/sh")
+                .args(["-c", "printf local; exit 7"])
+                .output()
+                .await?;
+            drop(stopped);
+            Ok(normal_exit(
+                "local-exit",
+                output.status.code().unwrap(),
+                String::from_utf8(output.stdout)?,
+            ))
+        });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let cancelled = std::future::poll_fn(|_| {
+            if stop_requested {
+                std::task::Poll::Ready(Ok(()))
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        let report = await_settlement(task, stop, cancelled).await.unwrap();
+        assert_eq!(
+            report.outcome.status,
+            if stop_requested {
+                CommandStatus::Cancelled
+            } else {
+                CommandStatus::Exited
+            }
+        );
+        assert_eq!(report.outcome.exit_code, Some(7));
+        assert_eq!(report.stdout, "local");
+        assert!(report.outcome.cleanup_confirmed);
+    }
+}
+
 #[tokio::test]
 async fn explicit_stop_is_forwarded_once_and_waits_for_owned_cleanup() {
     let lifecycle = RuntimeLifecycle::new_shared();
@@ -187,7 +241,11 @@ async fn explicit_stop_is_forwarded_once_and_waits_for_owned_cleanup() {
             );
             observed_stop.send(()).unwrap();
             cleanup.await.unwrap();
-            Ok(before_spawn("state-machine-only".into()))
+            Ok(normal_exit(
+                "state-machine-only",
+                0,
+                "partial output".into(),
+            ))
         })
         .unwrap();
     let cancelled = std::future::poll_fn(|_| {
@@ -213,6 +271,9 @@ async fn explicit_stop_is_forwarded_once_and_waits_for_owned_cleanup() {
         .unwrap()
         .unwrap();
     assert_eq!(result.outcome.status, CommandStatus::Cancelled);
+    assert_eq!(result.outcome.exit_code, Some(0));
+    assert_eq!(result.stdout, "partial output");
+    assert!(result.outcome.cleanup_confirmed);
     assert!(released.load(Ordering::SeqCst));
     assert_eq!(lifecycle.outstanding(), 0);
     assert_eq!(polls.load(Ordering::SeqCst), 1);
@@ -251,6 +312,17 @@ fn fixture(name: &str) -> (PathBuf, File) {
     let lease = File::open(&root).unwrap();
     lease.try_lock().unwrap();
     (root, lease)
+}
+
+#[test]
+fn captured_lossy_streams_render_with_their_displayed_byte_lengths() {
+    let mut result = before_spawn("fixture".into(), None);
+    result.set_streams(b"before\xff\nstderr:\nafter", b"error \xfe");
+    assert!(result.outcome.output_lossy);
+    let rendered = result.render();
+    let (_, stdout, stderr) = result.outcome.rendered_streams(&rendered).unwrap();
+    assert_eq!(stdout, "before�\nstderr:\nafter");
+    assert_eq!(stderr, "error �");
 }
 
 #[tokio::test]

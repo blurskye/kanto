@@ -1,6 +1,6 @@
 //! Draft chips and their readable Markdown form. Only the draft contains pill tokens.
 
-use std::{fmt::Write, ops::Range};
+use std::{collections::HashMap, fmt::Write, ops::Range};
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -99,56 +99,112 @@ impl ChipKind {
             }
             Self::Browser { source, text, .. } => {
                 format!(
-                    "{} · \"{}\"",
+                    "{} · “{}”",
                     source.as_deref().unwrap_or("Page"),
                     excerpt(text, 18)
                 )
             }
-            Self::Quote { text, .. } => format!("\"{}\"", excerpt(text, 24)),
+            Self::Quote { text, .. } => format!("“{}”", excerpt(text, 24)),
         }
     }
 }
 
-const LEAD: &str = "\u{2003}\u{2009}";
-const TAIL: char = '\u{2009}';
+/// Every token starts with a thin space and ends with one. A chip with an icon
+/// also leads with an em space, which renderers paint the icon into; an agent is
+/// its name only, so its pill is padded evenly.
+const THIN: char = '\u{2009}';
+const ICON_LEAD: &str = "\u{2003}\u{2009}";
+const NAME_LEAD: &str = "\u{2009}";
+const ID_BYTES: usize = 8 * '\u{fe00}'.len_utf8();
+
+fn lead(kind: &ChipKind) -> &'static str {
+    match kind {
+        ChipKind::Agent { .. } => NAME_LEAD,
+        _ => ICON_LEAD,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chip {
     pub kind: ChipKind,
+    id: u32,
     token: String,
 }
 
 impl Chip {
-    /// The token also serves as the chip's identity within a draft.
+    /// The token also serves as the chip's identity within a draft: the hidden id
+    /// keeps two chips with the same label apart, and every token for the same
+    /// label has the same size.
     pub fn new(kind: ChipKind, existing: &[Self]) -> Self {
-        let label = kind.label().replace(' ', "\u{a0}");
-        let mut token = format!("{LEAD}{label}{TAIL}");
-        // Distinguish equal-looking chips without changing their width or label.
-        while existing.iter().any(|chip| chip.token == token) {
-            token.insert(token.len() - TAIL.len_utf8(), '\u{2060}');
+        let id = existing.last().map_or(0, |chip| chip.id + 1);
+        // No thin space in the label, so it can never hold another chip's id.
+        let label = kind.label().replace([THIN, ' '], "\u{a0}");
+        let lead = lead(&kind);
+        let mut token =
+            String::with_capacity(lead.len() + ID_BYTES + label.len() + THIN.len_utf8());
+        token.push_str(lead);
+        // The fixed-width identity is invisible; the label supplies the pill's width.
+        for shift in (0..8).rev() {
+            token.push(char::from_u32(0xfe00 + ((id >> (shift * 4)) & 0xf)).unwrap());
         }
-        Self { kind, token }
+        token.push_str(&label);
+        token.push(THIN);
+        Self { kind, id, token }
     }
 
     pub fn token(&self) -> &str {
         &self.token
     }
 
+    /// What the pill says, without the icon.
     pub fn label(&self) -> String {
-        self.kind.label()
+        self.shown().replace('\u{a0}', " ")
+    }
+
+    /// The token's label part, with its no-break spaces.
+    fn shown(&self) -> &str {
+        let start = lead(&self.kind).len() + ID_BYTES;
+        &self.token[start..self.token.len() - THIN.len_utf8()]
+    }
+
+    fn id(&self) -> &str {
+        let lead = lead(&self.kind).len();
+        &self.token[lead..lead + ID_BYTES]
     }
 }
 
 /// The surviving tokens in draft order, using UTF-8 byte ranges.
 pub fn spans<'a>(draft: &str, chips: &'a [Chip]) -> Vec<(Range<usize>, &'a Chip)> {
-    let mut found: Vec<_> = chips
-        .iter()
-        .filter_map(|chip| {
-            let start = draft.find(chip.token())?;
-            Some((start..start + chip.token().len(), chip))
-        })
-        .collect();
-    found.sort_by_key(|(range, _)| range.start);
+    let mut tokens: HashMap<_, _> = chips.iter().map(|chip| (chip.id(), chip)).collect();
+    let mut found = Vec::new();
+    let mut end = 0;
+    // Each token's id follows the thin space that ends its lead.
+    for (thin, _) in draft.match_indices(THIN) {
+        if tokens.is_empty() {
+            break;
+        }
+        let id_start = thin + THIN.len_utf8();
+        let Some(id) = draft.get(id_start..id_start + ID_BYTES) else {
+            continue;
+        };
+        let Some(chip) = tokens.get(id).copied() else {
+            continue;
+        };
+        let Some(start) = id_start.checked_sub(lead(&chip.kind).len()) else {
+            continue;
+        };
+        if start < end {
+            continue;
+        }
+        if draft
+            .get(start..)
+            .is_some_and(|rest| rest.starts_with(chip.token()))
+        {
+            end = start + chip.token().len();
+            found.push((start..end, chip));
+            tokens.remove(id);
+        }
+    }
     found
 }
 
@@ -426,6 +482,17 @@ pub struct ChipDraft {
 /// Restore inline tokens from Markdown. Literal Markdown in the same reference
 /// or labeled block form is indistinguishable from a chip and is read as one.
 pub fn parse(markdown: &str) -> ChipDraft {
+    parse_chips(markdown, |_| {})
+}
+
+/// The byte ranges in the rebuilt draft, in the same order as its chips.
+pub fn parse_with_spans(markdown: &str) -> (ChipDraft, Vec<Range<usize>>) {
+    let mut spans = Vec::new();
+    let draft = parse_chips(markdown, |range| spans.push(range));
+    (draft, spans)
+}
+
+fn parse_chips(markdown: &str, mut emit: impl FnMut(Range<usize>)) -> ChipDraft {
     let mut draft = ChipDraft::default();
     let mut from = 0;
     let mut quote_depth = 0;
@@ -482,7 +549,9 @@ pub fn parse(markdown: &str) -> ChipDraft {
         if let Some((range, kind)) = candidate {
             let chip = Chip::new(kind, &draft.chips);
             draft.text.push_str(&markdown[from..range.start]);
+            let start = draft.text.len();
             draft.text.push_str(chip.token());
+            emit(start..draft.text.len());
             draft.chips.push(chip);
             from = range.end;
         }
@@ -494,6 +563,30 @@ pub fn parse(markdown: &str) -> ChipDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chip_labels_cannot_contain_another_chips_display_token() {
+        let short = Chip::new(
+            ChipKind::Agent {
+                name: "worker".into(),
+            },
+            &[],
+        );
+        let long_path = format!("before{}after", short.token());
+        let long = Chip::new(
+            ChipKind::File {
+                path: long_path.clone(),
+                lines: None,
+            },
+            std::slice::from_ref(&short),
+        );
+        let draft = format!("{} {}", long.token(), short.token());
+        let chips = [short, long];
+        assert_eq!(
+            expand(&draft, &chips),
+            format!("[{}] **{}**", code_span(&long_path), code_span("@worker"))
+        );
+    }
 
     #[test]
     fn selected_context_labels_identify_the_source() {
@@ -512,7 +605,13 @@ mod tests {
             text: "one\ntwo\nthree".into(),
             note: String::new(),
         };
-        assert_eq!(quote.label(), "\"Keep this\"");
+        let page = ChipKind::Browser {
+            source: None,
+            text: "A long sentence from the page".into(),
+            note: String::new(),
+        };
+        assert_eq!(quote.label(), "“Keep this”");
+        assert_eq!(page.label(), "Page · “A long sentence f…”");
         assert_eq!(editor.label(), "main.rs · L2–4");
         assert_eq!(terminal.label(), "Terminal · 3 lines");
     }
@@ -531,6 +630,7 @@ mod tests {
         let second = Chip::new(paste, std::slice::from_ref(&first));
         assert_eq!(first.label(), "Pasted · 2 lines");
         assert_eq!(second.label(), "Pasted · 2 lines");
+        assert_ne!(first.token(), second.token());
 
         let mut draft = "See @p now".to_owned();
         let end = insert_token(&mut draft, 4..6, &second).unwrap();
@@ -545,6 +645,16 @@ mod tests {
             );
             assert_eq!(edited, "See now");
         }
+    }
+
+    #[test]
+    fn repeated_references_have_distinct_fixed_size_tokens() {
+        let markdown = "[`same`] ".repeat(4096);
+        let draft = parse(&markdown);
+        assert_eq!(draft.chips.len(), 4096);
+        let size = draft.chips[0].token().len();
+        assert!(draft.chips.iter().all(|chip| chip.token().len() == size));
+        assert_eq!(expand(&draft.text, &draft.chips), markdown);
     }
 
     #[test]
@@ -588,14 +698,10 @@ mod tests {
         for kind in kinds {
             let chip = Chip::new(kind, &draft.chips);
             let markdown = expand(chip.token(), std::slice::from_ref(&chip));
-            assert_eq!(
-                parse(&markdown),
-                ChipDraft {
-                    text: chip.token().into(),
-                    chips: vec![chip.clone()]
-                },
-                "{markdown}"
-            );
+            let parsed = parse(&markdown);
+            assert_eq!(parsed.chips.len(), 1, "{markdown}");
+            assert_eq!(parsed.chips[0].kind, chip.kind, "{markdown}");
+            assert_eq!(expand(&parsed.text, &parsed.chips), markdown);
             let caret = draft.text.len();
             insert_token(&mut draft.text, caret..caret, &chip).unwrap();
             draft.chips.push(chip);

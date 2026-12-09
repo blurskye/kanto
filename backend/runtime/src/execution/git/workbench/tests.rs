@@ -16,23 +16,37 @@ fn parsers_preserve_empty_paths_stages_and_actual_parent_edges() {
 }
 #[test]
 fn worktree_list_puts_the_main_worktree_first_and_keeps_detached_entries_branchless() {
-    let output = "worktree /repo\0HEAD 1111111\0branch refs/heads/main\0\0worktree /repo/.worktree/topic\0HEAD 2222222\0detached\0\0worktree /repo/.worktree/feature\0HEAD 3333333\0branch refs/heads/feature/x\0\0";
+    let output = concat!(
+        "worktree /repo\0HEAD 1111111\0branch refs/heads/main\0\0",
+        "worktree /repo/.worktree/topic\0HEAD 2222222\0detached\0\0",
+        "worktree /repo/.worktree/feature\0HEAD 3333333\0branch refs/heads/refs/heads/feature/x\0\0",
+        "worktree /repo/.worktree/tag\0HEAD 4444444\0branch refs/tags/topic\0\0",
+    );
     assert_eq!(
         parse_worktrees(output).unwrap(),
         vec![
             GitWorktree {
+                changed_files: None,
                 path: "/repo".into(),
                 branch: Some("main".into()),
                 main: true,
             },
             GitWorktree {
+                changed_files: None,
                 path: "/repo/.worktree/topic".into(),
                 branch: None,
                 main: false,
             },
             GitWorktree {
+                changed_files: None,
                 path: "/repo/.worktree/feature".into(),
-                branch: Some("feature/x".into()),
+                branch: Some("refs/heads/feature/x".into()),
+                main: false,
+            },
+            GitWorktree {
+                changed_files: None,
+                path: "/repo/.worktree/tag".into(),
+                branch: None,
                 main: false,
             },
         ]
@@ -91,11 +105,12 @@ fn arguments_config_and_metadata_never_become_commands_or_revisions() {
     ] {
         assert!(valid_ref(reference).is_err());
     }
+    assert!(branch_ref("HEAD").is_err());
     for id in ["HEAD", "HEAD~1", "--all", "abc:path"] {
         assert!(valid_oid(id).is_err());
     }
     assert_eq!(quote("a'; touch BAD; '"), "'a'\\''; touch BAD; '\\'''");
-    assert!(validate_config("[core]\nrepositoryformatversion = 0\nbare = false\nfilemode = true\n[user]\nname = You\nemail = you@example.test\n").is_ok());
+    assert!(context::validate_standalone_config("[core]\nrepositoryformatversion = 0\nbare = false\nfilemode = true\n[user]\nname = You\nemail = you@example.test\n").is_ok());
     for config in [
         "[include]\npath=/outside",
         "[core]\nworktree=/outside",
@@ -104,12 +119,12 @@ fn arguments_config_and_metadata_never_become_commands_or_revisions() {
         "[extensions]\npartialclone=origin",
         "[core]\nautocrlf=true",
     ] {
-        assert!(validate_config(config).is_err());
+        assert!(context::validate_standalone_config(config).is_err());
     }
 }
 
 #[test]
-fn every_apply_binds_full_evidence_independently_of_consequential_confirmation() {
+fn every_apply_binds_full_preview_evidence() {
     let state = "unchanged-broad-repository-state";
     let mut preview = GitPreview {
         request_id: "captured-preview-0001".into(),
@@ -124,8 +139,6 @@ fn every_apply_binds_full_evidence_independently_of_consequential_confirmation()
         },
         expected_state: state.into(),
         summary: "Switch the checked-out branch from refs/heads/main to topic".into(),
-        requires_confirmation: false,
-        confirmation: String::new(),
         notices: vec!["Saved only".into()],
     };
     preview.expected_state = preview_binding(state, &preview).unwrap();
@@ -134,7 +147,6 @@ fn every_apply_binds_full_evidence_independently_of_consequential_confirmation()
         scope: preview.scope.clone(),
         operation: preview.operation.clone(),
         expected_state: preview.expected_state.clone(),
-        confirmation: None,
     };
     require_preview(&request, &preview).unwrap();
     assert!(require_preview(
@@ -166,22 +178,6 @@ fn every_apply_binds_full_evidence_independently_of_consequential_confirmation()
     assert_ne!(
         preview_binding(state, &changed).unwrap(),
         preview.expected_state
-    );
-    let mut consequential = preview;
-    consequential.requires_confirmation = true;
-    consequential.expected_state = preview_binding(state, &consequential).unwrap();
-    consequential.confirmation = "exact-explicit-confirmation".into();
-    let mut request = GitApplyRequest {
-        expected_state: consequential.expected_state.clone(),
-        ..request
-    };
-    assert!(require_preview(&request, &consequential).is_err());
-    request.confirmation = Some(consequential.confirmation.clone());
-    require_preview(&request, &consequential).unwrap();
-    request.expected_state = state.into();
-    assert!(
-        require_preview(&request, &consequential).is_err(),
-        "confirmation cannot replace exact evidence binding"
     );
 }
 
@@ -306,7 +302,6 @@ async fn apply_preview(
     resources: &RuntimeResources,
     owner: &Principal,
     preview: GitPreview,
-    confirmation: bool,
 ) -> Result<GitApplyResult> {
     apply(
         resources,
@@ -317,11 +312,77 @@ async fn apply_preview(
             scope: preview.scope,
             operation: preview.operation,
             expected_state: preview.expected_state,
-            confirmation: confirmation.then_some(preview.confirmation),
         },
         || async { Ok(()) },
     )
     .await
+}
+
+#[tokio::test]
+async fn checkout_picker_reads_real_refs_without_a_command_runner() {
+    let repo = Repo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "Seed the checkout"]);
+    repo.git(&["worktree", "add", "-b", "review/notes", "linked"]);
+    let (resources, owner, scope) = resources(&repo).await;
+    let request = GitQueryRequest {
+        scope: scope.clone(),
+        query: GitQuery::Checkout,
+        expected_state: None,
+    };
+
+    let names = query(
+        &resources,
+        "test-machine",
+        &owner,
+        request.clone(),
+        || async { Ok(()) },
+    )
+    .await
+    .unwrap();
+    let GitQueryResult::Checkout {
+        scope: returned,
+        checkouts,
+    } = names
+    else {
+        panic!("Expected real checkout names, got {names:?}");
+    };
+    assert_eq!(returned, scope);
+    assert_eq!(checkouts.len(), 2);
+    assert!(checkouts[0].main);
+    assert_eq!(checkouts[0].branch.as_deref(), Some("main"));
+    assert_eq!(checkouts[1].path, repo.0.join("linked").to_str().unwrap());
+    assert!(!checkouts[1].main);
+    assert_eq!(checkouts[1].branch.as_deref(), Some("review/notes"));
+
+    let denied = query(
+        &resources,
+        "test-machine",
+        &owner,
+        request.clone(),
+        || async { anyhow::bail!("Session no longer owns this project.") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.to_string(), "Session no longer owns this project.");
+
+    // This reproduces the old picker's dependency on supervised Git. On a
+    // runner with a user manager the old Context request can still succeed.
+    let context = query(
+        &resources,
+        "test-machine",
+        &owner,
+        GitQueryRequest {
+            query: GitQuery::Context,
+            ..request
+        },
+        || async { Ok(()) },
+    )
+    .await;
+    match context {
+        Ok(GitQueryResult::Context(_)) => {}
+        Err(error) => eprintln!("Old Context query before checkout names: {error:#}"),
+        other => panic!("Unexpected old Context result: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -433,22 +494,22 @@ async fn switch_branch_moves_head_and_git_refusal_is_recorded() {
     .await
     .unwrap();
     assert!(matches!(
-        apply_preview(&resources, &owner, p, false).await.unwrap(),
+        apply_preview(&resources, &owner, p).await.unwrap(),
         GitApplyResult::Applied { .. }
     ));
     assert_eq!(repo.git(&["branch", "--show-current"]).trim(), "topic");
 
-    // Git refuses to overwrite the local edit, and the record keeps Git's own message.
+    // Keep the diagnostic without claiming a nonzero exit proves no writes.
     std::fs::write(repo.0.join("x"), "local\n").unwrap();
     let p = preview(
         &resources,
         "test-machine",
         &owner,
         GitPreviewRequest {
-            scope,
+            scope: scope.clone(),
             operation: GitOperation::SwitchBranch {
-                branch: base_branch,
-                object_id: base_tip,
+                branch: base_branch.clone(),
+                object_id: base_tip.clone(),
             },
         },
         || async { Ok(()) },
@@ -456,11 +517,11 @@ async fn switch_branch_moves_head_and_git_refusal_is_recorded() {
     .await
     .unwrap();
     let GitApplyResult::Recorded { operation } =
-        apply_preview(&resources, &owner, p, false).await.unwrap()
+        apply_preview(&resources, &owner, p).await.unwrap()
     else {
         panic!("Git's refusal should be recorded");
     };
-    assert!(matches!(operation.state, GitOperationState::Failed));
+    assert_eq!(operation.state, GitOperationState::Unknown);
     assert!(
         operation.message.contains("would be overwritten"),
         "{}",
@@ -471,6 +532,30 @@ async fn switch_branch_moves_head_and_git_refusal_is_recorded() {
         std::fs::read_to_string(repo.0.join("x")).unwrap(),
         "local\n"
     );
+    std::fs::write(repo.0.join("new"), "untracked work").unwrap();
+    let p = preview(
+        &resources,
+        "test-machine",
+        &owner,
+        GitPreviewRequest {
+            scope,
+            operation: GitOperation::SwitchBranchWithStash {
+                branch: base_branch.clone(),
+                object_id: base_tip,
+            },
+        },
+        || async { Ok(()) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        apply_preview(&resources, &owner, p).await.unwrap(),
+        GitApplyResult::Applied { .. }
+    ));
+    assert_eq!(repo.git(&["branch", "--show-current"]).trim(), base_branch);
+    assert!(!repo.0.join("new").exists());
+    assert_eq!(repo.git(&["show", "stash@{0}:x"]), "local\n");
+    assert_eq!(repo.git(&["show", "stash@{0}^3:new"]), "untracked work");
 }
 
 #[tokio::test]
@@ -518,14 +603,11 @@ async fn switch_branch_rejects_forged_evidence_and_a_moved_branch() {
     )
     .await
     .unwrap();
-    assert!(!p.requires_confirmation);
     // Caller-edited evidence is rebound to the same snapshot, but must still be refused.
     let mut forged = p.clone();
     forged.summary = "Switch nothing".into();
     forged.expected_state = preview_binding(&snapshot.state, &forged).unwrap();
-    assert!(apply_preview(&resources, &owner, forged, false)
-        .await
-        .is_err());
+    assert!(apply_preview(&resources, &owner, forged).await.is_err());
     assert_eq!(
         repo.git(&["branch", "--show-current"]).trim(),
         base_branch.as_str()
@@ -536,7 +618,7 @@ async fn switch_branch_rejects_forged_evidence_and_a_moved_branch() {
     repo.git(&["commit", "-am", "Moved"]);
     let moved_tip = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
     repo.git(&["switch", base_branch.as_str()]);
-    assert!(apply_preview(&resources, &owner, p, false).await.is_err());
+    assert!(apply_preview(&resources, &owner, p).await.is_err());
     assert_eq!(
         repo.git(&["branch", "--show-current"]).trim(),
         base_branch.as_str()
@@ -551,7 +633,7 @@ async fn switch_branch_rejects_forged_evidence_and_a_moved_branch() {
     .await
     .unwrap();
     assert!(matches!(
-        apply_preview(&resources, &owner, p, false).await.unwrap(),
+        apply_preview(&resources, &owner, p).await.unwrap(),
         GitApplyResult::Applied { .. }
     ));
     assert_eq!(repo.git(&["rev-parse", "HEAD"]).trim(), moved_tip);
@@ -586,8 +668,8 @@ async fn root_lease_symlink_and_external_git_directory_are_rejected() {
     let outside = Repo::new();
     std::fs::write(outside.0.join("secret"), "private").unwrap();
     std::os::unix::fs::symlink(outside.0.join("secret"), repo.0.join("escape")).unwrap();
-    assert!(bench.saved_bytes("escape").is_err());
-    assert!(bench.saved_bytes("../secret").is_err());
+    assert!(files::saved_bytes(&bench.lease, "escape").is_err());
+    assert!(files::saved_bytes(&bench.lease, "../secret").is_err());
     drop(bench);
     std::fs::rename(repo.0.join(".git"), repo.0.join("retained-git")).unwrap();
     std::fs::write(
@@ -696,7 +778,7 @@ async fn switch_branch_refuses_when_saved_bytes_change_after_review() {
     .await
     .unwrap();
     std::fs::write(repo.0.join("notes.txt"), "different saved bytes").unwrap();
-    assert!(apply_preview(&resources, &owner, p, false).await.is_err());
+    assert!(apply_preview(&resources, &owner, p).await.is_err());
     assert_eq!(
         repo.git(&["branch", "--show-current"]).trim(),
         base_branch.as_str()

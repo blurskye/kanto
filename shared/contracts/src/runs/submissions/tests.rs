@@ -1,5 +1,7 @@
 use super::*;
 
+const PROMPT: &str = " 雪 e\u{301}\r\n👩‍💻│\r\n\n";
+
 fn request() -> SubmitComposerRun {
     SubmitComposerRun {
         reference: ComposerSubmissionReference {
@@ -7,13 +9,13 @@ fn request() -> SubmitComposerRun {
             nonce: "original-submission-106".into(),
         },
         intent: serde_json::from_value(
-            serde_json::json!({"prompt":" 雪 e\u{301}\r\n👩‍💻│\r\n\n", "access_scope":"read_only"}),
+            serde_json::json!({"prompt": PROMPT, "access_scope":"read_only"}),
         )
         .unwrap(),
         composer_draft: Some(ComposerDraft {
             chat_id: 0,
             revision: 7,
-            text: " 雪 e\u{301}\r\n👩‍💻│\r\n\n".into(),
+            text: PROMPT.into(),
         }),
     }
 }
@@ -24,9 +26,10 @@ fn original_submission_roundtrip_keeps_exact_text_and_rejects_authority() {
     let wire = serde_json::to_string(&original).unwrap();
     let decoded: SubmitComposerRun = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded, original);
+    assert_eq!(decoded.intent.prompt.as_bytes(), PROMPT.as_bytes());
     assert_eq!(
-        decoded.intent.prompt.as_bytes(),
-        original.intent.prompt.as_bytes()
+        decoded.composer_draft.as_ref().unwrap().text.as_bytes(),
+        PROMPT.as_bytes()
     );
     assert!(!format!("{original:?}").contains('雪'));
     let base = serde_json::to_value(&original).unwrap();
@@ -97,12 +100,19 @@ fn not_observed_is_not_a_rejection_or_an_execution_success() {
         serde_json::json!({"status":"rejected"})
     )
     .is_err());
-    assert_ne!(
-        ComposerStartup::BoundaryReturned,
-        ComposerStartup::BoundaryFailed
-    );
-    assert_ne!(
-        ComposerStartup::BoundaryReturned,
-        ComposerStartup::NotAttemptedForObservedAcceptance
-    );
+    for (startup, name) in [
+        (ComposerStartup::BoundaryReturned, "boundary_returned"),
+        (ComposerStartup::BoundaryFailed, "boundary_failed"),
+        (
+            ComposerStartup::NotAttemptedForObservedAcceptance,
+            "not_attempted_for_observed_acceptance",
+        ),
+    ] {
+        let wire = serde_json::json!(name);
+        assert_eq!(serde_json::to_value(startup).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<ComposerStartup>(wire).unwrap(),
+            startup
+        );
+    }
 }

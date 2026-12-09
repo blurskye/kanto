@@ -1,10 +1,10 @@
 //! A bot's options as a bottom sheet, opened by holding its row: Edit and
 //! Remove under its name. It is the shared phone sheet (`mobile::sheet`) and
 //! wears the chat sheet's classes so both sheets look the same.
-use super::hold::HoldPoint;
 use crate::components::desktop::sidebar::icons::Icon;
 use crate::components::mobile::sheet::{use_sheet_gate, Sheet};
 use crate::primitives::controls::Button;
+use crate::primitives::hold::HoldPoint;
 use dioxus::prelude::*;
 use kanto_contracts::bots::Bot;
 

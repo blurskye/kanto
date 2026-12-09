@@ -10,7 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, Ke
 use kanto_client::connection::ClientError;
 use kanto_contracts::projects::terminal::*;
 use kanto_frontend_shared::terminal::{
-    check_snapshot, encode_key, fit_size, valid_paste, Call, Key, KeyName, NotSent, Outcome,
+    encode_key, fit_size, snapshot_answers, valid_paste, Call, Key, KeyName, NotSent, Outcome,
     TerminalSession,
 };
 pub(super) use kanto_frontend_shared::terminal::{TerminalReply, TerminalRequest};
@@ -29,6 +29,7 @@ pub(super) struct Terminals {
     tabs: Vec<TerminalTab>,
     selected: usize,
     acknowledgement: bool,
+    forget_confirmation: bool,
     size: TerminalSize,
     viewport: Option<Rect>,
 }
@@ -55,6 +56,7 @@ struct StopCheck {
     close: TerminalRequest,
     read: TerminalRequest,
     due: Option<Instant>,
+    delay: Duration,
 }
 impl StopCheck {
     fn new(close: TerminalRequest, command: &TerminalCommand, scrollback: usize) -> Self {
@@ -69,7 +71,13 @@ impl StopCheck {
             close,
             read,
             due: Some(Instant::now() + Duration::from_millis(250)),
+            delay: Duration::from_millis(250),
         }
+    }
+
+    fn reschedule(&mut self) {
+        self.delay = (self.delay * 2).min(Duration::from_secs(4));
+        self.due = Some(Instant::now() + self.delay);
     }
 }
 impl Terminals {
@@ -79,6 +87,7 @@ impl Terminals {
             scope,
             selected: 0,
             acknowledgement: false,
+            forget_confirmation: false,
             size: TerminalSize::default(),
             viewport: None,
         }
@@ -91,7 +100,7 @@ impl Terminals {
                 Some(request)
             }
             Err(NotSent::InvalidOwner) => {
-                tab.message = "Couldn't start the terminal. Try again.".into();
+                tab.message = "Couldn't start the terminal.".into();
                 None
             }
             Err(_) => None,
@@ -127,14 +136,8 @@ impl Terminals {
         }
     }
     fn stop(&mut self) -> Option<TerminalRequest> {
-        if self.tabs[self.selected].session.unavailable()
-            && self.tabs[self.selected].session.pending().is_none()
-        {
-            self.tabs.remove(self.selected);
-            if self.tabs.is_empty() {
-                self.tabs.push(TerminalTab::new(self.scope.clone()));
-            }
-            self.selected = self.selected.min(self.tabs.len() - 1);
+        if self.tabs[self.selected].can_forget() {
+            self.forget_confirmation = true;
             return None;
         }
         let tab = &mut self.tabs[self.selected];
@@ -152,7 +155,18 @@ impl Terminals {
     }
     fn retry(&mut self) -> Option<TerminalRequest> {
         let tab = &mut self.tabs[self.selected];
+        if tab.session.unavailable() && tab.session.stopping() {
+            // Don't resend Close to a missing session. The user can ask for
+            // its last check now, or explicitly forget it.
+            return tab.stop_check.as_mut().and_then(|check| {
+                check.due.take()?;
+                Some(check.read.clone())
+            });
+        }
         tab.stop_check = None;
+        if tab.resize_retry.take().is_some() {
+            tab.resize_retried = true;
+        }
         tab.session.retry()
     }
     fn navigate(&mut self, key: KeyEvent) {
@@ -219,15 +233,12 @@ impl Terminals {
         self.viewport = Some(viewport);
         self.size = size;
         // Navigation and details only read the view: no resize and no queued input.
+        if let Some(request) = self.poll_stop_check() {
+            return Some(request);
+        }
         let tab = &mut self.tabs[self.selected];
         let paused = tab.mode == ViewMode::Navigation || tab.details;
         let now = Instant::now();
-        if let Some(check) = &mut tab.stop_check {
-            if check.due.is_some_and(|at| now >= at) {
-                check.due = None;
-                return Some(check.read.clone());
-            }
-        }
         if let Some(at) = tab.resize_retry {
             if !paused && now >= at {
                 tab.resize_retry = None;
@@ -238,9 +249,22 @@ impl Terminals {
         if tab.read_retry.is_some_and(|at| now < at) {
             return None;
         }
-        tab.read_retry = None;
+        // Keep the stale read visible until a reply actually arrives.
         tab.session.poll(size, paused)
     }
+    pub fn poll_stop_check(&mut self) -> Option<TerminalRequest> {
+        let now = Instant::now();
+        for tab in &mut self.tabs {
+            if let Some(check) = &mut tab.stop_check {
+                if check.due.is_some_and(|at| now >= at) {
+                    check.due = None;
+                    return Some(check.read.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Cancel the chord, not its byte. Keep it with the originating session on focus changes. Poll
     /// can deliver it only when that session is in INPUT.
     pub fn release_prefix(&mut self) {
@@ -253,6 +277,7 @@ impl Terminals {
     pub fn owns_control_keys(&self) -> bool {
         let tab = &self.tabs[self.selected];
         self.acknowledgement
+            || self.forget_confirmation
             || tab.details
             || tab.mode == ViewMode::Input
                 && (tab.session.pending().is_some() || tab.session.snapshot().is_some())
@@ -260,6 +285,7 @@ impl Terminals {
     pub fn input_cursor_visible(&self) -> bool {
         let tab = &self.tabs[self.selected];
         !self.acknowledgement
+            && !self.forget_confirmation
             && !tab.details
             && !tab.session.unavailable()
             && tab.mode == ViewMode::Input
@@ -289,6 +315,27 @@ impl Terminals {
         }
         if matches!(event, Event::Resize(_, _)) {
             self.release_prefix();
+            return None;
+        }
+        if self.forget_confirmation {
+            if let Event::Key(key) = event {
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    match key.code {
+                        KeyCode::Esc => self.forget_confirmation = false,
+                        KeyCode::Char('y') => {
+                            self.forget_confirmation = false;
+                            if self.tabs[self.selected].can_forget() {
+                                self.tabs.remove(self.selected);
+                                if self.tabs.is_empty() {
+                                    self.tabs.push(TerminalTab::new(self.scope.clone()));
+                                }
+                                self.selected = self.selected.min(self.tabs.len() - 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             return None;
         }
         if self.tabs[self.selected].details {
@@ -405,7 +452,13 @@ impl Terminals {
                     return None;
                 }
                 KeyCode::F(3) => return self.retry(),
-                KeyCode::F(4) => return self.stop(),
+                KeyCode::F(4) => {
+                    return if key.kind == KeyEventKind::Press {
+                        self.stop()
+                    } else {
+                        None
+                    };
+                }
                 KeyCode::F(5) => {
                     self.tabs.push(TerminalTab::new(self.scope.clone()));
                     self.selected = self.tabs.len() - 1;
@@ -446,75 +499,80 @@ impl Terminals {
         }
     }
     pub fn apply(&mut self, mut reply: TerminalReply) -> Result<(), ClientError> {
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| {
+        let mut confirming_close = None;
+        if let Some(index) = self.tabs.iter().position(|tab| {
             tab.stop_check
                 .as_ref()
                 .is_some_and(|check| check.due.is_none() && check.read == reply.request)
         }) {
-            let check = tab.stop_check.take().unwrap();
-            // A read cannot attest to key delivery or a start. It can prove this
-            // terminal is gone only by reporting its confirmed cleanup.
-            if !reply.result.as_ref().is_ok_and(|snapshot| {
+            let tab = &mut self.tabs[index];
+            let mut check = tab.stop_check.take().unwrap();
+            let missing = reply.result.as_ref().is_err_and(|failure| failure.missing);
+            let cleaned = reply.result.as_ref().is_ok_and(|snapshot| {
                 snapshot.status.cleanup_confirmed
                     && tab
                         .session
                         .snapshot()
                         .is_none_or(|old| snapshot.revision >= old.revision)
-                    && check_snapshot(tab.session.scope(), &check.read.call, snapshot)
-            }) {
+                    && snapshot_answers(tab.session.scope(), &check.read.call, snapshot)
+            });
+            if !cleaned && !missing {
+                if !tab.session.unavailable() {
+                    check.reschedule();
+                    tab.stop_check = Some(check);
+                }
                 return Ok(());
             }
+            // Only a cleanup snapshot acknowledges Close. Missing leaves the
+            // command uncertain until the user explicitly forgets the tab.
             reply.request = check.close;
+            confirming_close = Some(index);
         }
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.session.accepts(&reply.request))
-        else {
-            return Err(ClientError::StaleContext);
+        let tab = if let Some(index) = confirming_close {
+            &mut self.tabs[index]
+        } else {
+            self.tabs
+                .iter_mut()
+                .find(|tab| tab.session.accepts(&reply.request))
+                .ok_or(ClientError::StaleContext)?
         };
         let (action, starting, reading, resizing) = match &reply.request.call {
-            Call::Start(_) => (
-                Some("Couldn't start the terminal. Try again."),
-                true,
-                false,
-                false,
-            ),
+            Call::Start(_) => (Some("Couldn't start the terminal."), true, false, false),
             Call::Read(_) => (None, false, true, false),
             Call::Command(command) => match command.action {
                 TerminalAction::Resize { .. } => (None, false, false, true),
-                TerminalAction::Input { .. } => (
-                    Some("Couldn't send the keys. Try again."),
-                    false,
-                    false,
-                    false,
-                ),
-                TerminalAction::Close => (
-                    Some("Couldn't stop the terminal. Try again."),
-                    false,
-                    false,
-                    false,
-                ),
+                TerminalAction::Input { .. } => {
+                    (Some("Couldn't send the keys."), false, false, false)
+                }
+                TerminalAction::Close => (Some("Couldn't stop the terminal."), false, false, false),
             },
         };
         let close = match &reply.request.call {
             Call::Command(command) if command.action == TerminalAction::Close => {
                 tab.stop_check = None;
-                Some(StopCheck::new(
-                    reply.request.clone(),
-                    command,
-                    tab.session.scrollback(),
-                ))
+                confirming_close.is_none().then(|| {
+                    StopCheck::new(reply.request.clone(), command, tab.session.scrollback())
+                })
             }
             _ => None,
         };
-        let Some(outcome) = tab.session.apply(reply) else {
+        if let Ok(snapshot) = &mut reply.result {
+            if snapshot_answers(tab.session.scope(), &reply.request.call, snapshot) {
+                prepare_screen(snapshot);
+            }
+        }
+        let outcome = if confirming_close.is_some() {
+            tab.session.apply_close_probe(reply)
+        } else {
+            tab.session.apply(reply)
+        };
+        let Some(outcome) = outcome else {
             return Err(ClientError::StaleContext);
         };
         match outcome {
             Outcome::Failed { kept, .. } => {
                 if let Some(action) = action {
-                    if kept {
+                    if kept && !tab.session.checking_cleanup() {
                         tab.stop_check = close;
                     }
                     tab.message = if kept {
@@ -525,8 +583,16 @@ impl Terminals {
                     .into();
                 } else if reading {
                     tab.read_retry = Some(Instant::now() + Duration::from_millis(500));
-                } else if resizing && kept && !tab.resize_retried {
-                    tab.resize_retry = Some(Instant::now() + Duration::from_millis(250));
+                } else if resizing {
+                    if kept {
+                        tab.message = "Couldn't confirm the terminal resize.".into();
+                        if !tab.resize_retried {
+                            tab.resize_retry = Some(Instant::now() + Duration::from_millis(250));
+                        }
+                    } else {
+                        tab.resize_retry = None;
+                        tab.resize_retried = false;
+                    }
                 }
             }
             Outcome::Snapshot {
@@ -534,6 +600,10 @@ impl Terminals {
             } => {
                 if reading {
                     tab.read_retry = None;
+                    if tab.session.pending().is_none() {
+                        tab.resize_retry = None;
+                        tab.resize_retried = false;
+                    }
                 }
                 if starting {
                     tab.mode = ViewMode::Input;
@@ -544,20 +614,30 @@ impl Terminals {
                 if resizing {
                     tab.resize_retry = None;
                     tab.resize_retried = false;
+                    tab.message.clear();
                 }
                 if cleanup_confirmed {
+                    tab.stop_check = None;
                     tab.prefix = false;
                 }
             }
             Outcome::Superseded => {
+                if reading {
+                    tab.read_retry = None;
+                }
                 if starting {
                     tab.mode = ViewMode::Input;
                 }
-                if action.is_some() {
+                if action.is_some() || resizing {
                     tab.message.clear();
+                }
+                if resizing {
+                    tab.resize_retry = None;
+                    tab.resize_retried = false;
                 }
             }
         }
+        self.forget_confirmation &= self.tabs[self.selected].can_forget();
         Ok(())
     }
 }
@@ -578,6 +658,12 @@ impl TerminalTab {
             detail_scroll: 0,
         }
     }
+    fn can_forget(&self) -> bool {
+        self.session.unavailable()
+            && (self.session.pending().is_none()
+                || (self.session.stopping() && self.session.uncertain()))
+    }
+
     fn mode_label(&self) -> &'static str {
         match self.mode {
             ViewMode::Input => "INPUT",
@@ -585,6 +671,12 @@ impl TerminalTab {
         }
     }
     fn state_label(&self) -> &'static str {
+        if self.session.unavailable() {
+            return "missing · last known screen";
+        }
+        if self.session.observation_failed() && self.session.snapshot().is_some() {
+            return "not current · last known screen";
+        }
         let Some(snapshot) = self.session.snapshot() else {
             return "not started";
         };
@@ -678,6 +770,27 @@ fn cell_style(cell: &TerminalCell, no_color: bool) -> Style {
     }
     style
 }
+/// Normalize the cell text once, before keeping the snapshot for redraws.
+fn prepare_screen(snapshot: &mut TerminalSnapshot) {
+    let Some(screen) = &mut snapshot.screen else {
+        return;
+    };
+    for cell in screen.rows.iter_mut().flat_map(|row| &mut row.cells) {
+        if cell.continuation {
+            continue;
+        }
+        let width = if cell.wide { 2 } else { 1 };
+        if cell.text.chars().any(char::is_control) {
+            cell.text = crate::render::display_text(&cell.text);
+        }
+        if cell.text.is_empty() {
+            cell.text = " ".repeat(width);
+        } else if cell.text.len() > MAX_CELL_BYTES || cell.text.width() != width {
+            cell.text = "�".repeat(width);
+        }
+    }
+}
+
 pub(super) fn draw(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -742,7 +855,7 @@ pub(super) fn draw(
                 if column + width > usize::from(body.width) {
                     continue;
                 }
-                let text = super::safe_text(&cell.text);
+                let text = crate::render::display_text(&cell.text);
                 // Never allow a remote cell/ANSI string to spill into another
                 // widget. Source cells and wide-character continuation stay exact.
                 let text = if text.is_empty() {
@@ -752,9 +865,12 @@ pub(super) fn draw(
                 } else {
                     text
                 };
-                frame.render_widget(
-                    Paragraph::new(text).style(cell_style(cell, no_color)),
-                    Rect::new(body.x + column as u16, body.y + row as u16, width as u16, 1),
+                frame.buffer_mut().set_stringn(
+                    body.x + column as u16,
+                    body.y + row as u16,
+                    &text,
+                    width,
+                    cell_style(cell, no_color),
                 );
             }
         }
@@ -797,7 +913,10 @@ fn details(tab: &TerminalTab) -> Vec<Line<'static>> {
             lines.push(Line::raw(format!("Exit code: {code}")));
         }
         if let Some(signal) = &snapshot.status.signal {
-            lines.push(Line::raw(format!("Signal: {}", super::safe_text(signal))));
+            lines.push(Line::raw(format!(
+                "Signal: {}",
+                crate::render::display_text(signal)
+            )));
         }
     }
     lines

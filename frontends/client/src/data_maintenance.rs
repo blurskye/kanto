@@ -8,8 +8,18 @@ use crate::connection::ClientError;
 ))]
 use crate::service::{Deadline, ServiceConnection, Transport, UNARY_DEADLINE};
 use kanto_contracts::data_maintenance::*;
+
+/// Whether the service refused a first apply without making changes.
+pub fn import_apply_refused(error: &ClientError) -> bool {
+    error.definitely_rejected()
+        || matches!(
+            error,
+            ClientError::Conflict | ClientError::Rejected(410 | 429)
+        )
+}
+
 macro_rules! operation {
-    ($name:ident($($arg:ident:$ty:ty),*)->$result:ty,$path:literal)=>{
+    ($name:ident($($arg:ident:$ty:ty),* $(,)?)->$result:ty,$path:literal $(,)?)=>{
         #[cfg(any(feature="native-client",feature="browser-client",feature="iroh-client",feature="in-process-client"))]
         impl<T:Transport> ServiceConnection<T> {
             pub async fn $name(&self,$($arg:$ty),*)->Result<$result,ClientError> {
@@ -19,7 +29,6 @@ macro_rules! operation {
     };
 }
 operation!(storage_usage()->StorageUsageView,"/api/data-maintenance/usage");
-operation!(load_retention()->RetentionPolicy,"/api/data-maintenance/retention");
 operation!(
     save_retention(request: SaveRetentionRequest) -> RetentionPolicy,
     "/api/data-maintenance/retention/save"
@@ -98,42 +107,122 @@ impl<T: Transport> ServiceConnection<T> {
 
     pub async fn apply_import(
         &self,
-        mut request: ApplyImportRequest,
+        request: ApplyImportRequest,
     ) -> Result<ImportResult, ClientError> {
+        self.apply_import_with_check(request, false)
+            .await?
+            .filter(|result| result.outcome == MaintenanceOutcome::Applied)
+            .ok_or(ClientError::Conflict)
+    }
+
+    /// Applies the preview, checking once if the reply is unclear.
+    /// None means the check found no saved result yet, not that the write stopped.
+    pub async fn apply_import_outcome(
+        &self,
+        request: ApplyImportRequest,
+    ) -> Result<Option<ImportResult>, ClientError> {
+        self.apply_import_with_check(request, true).await
+    }
+
+    async fn apply_import_with_check(
+        &self,
+        mut request: ApplyImportRequest,
+        report_no_result: bool,
+    ) -> Result<Option<ImportResult>, ClientError> {
         request.decisions = request
             .normalized_decisions()
             .ok_or(ClientError::InvalidRequest)?;
         match self.import_call(&request).await {
-            Err(error)
-                if !request.observe_only
-                    && !error.definitely_rejected()
-                    && error != ClientError::Conflict =>
-            {
+            Err(error) if !request.observe_only && !import_apply_refused(&error) => {
                 request.observe_only = true;
-                self.import_call(&request).await.or(Err(error))
+                match self.import_call(&request).await {
+                    Ok(result) if report_no_result || result.is_some() => Ok(result),
+                    _ => Err(error),
+                }
             }
-            other => other,
+            result => result,
         }
     }
 
-    async fn import_call(&self, request: &ApplyImportRequest) -> Result<ImportResult, ClientError> {
-        let result: ImportResult = self
+    /// Cancels the preview or returns its result if the apply got there first.
+    pub async fn cancel_import(
+        &self,
+        mut request: ApplyImportRequest,
+    ) -> Result<ImportResult, ClientError> {
+        request.observe_only = false;
+        request.decisions = request
+            .normalized_decisions()
+            .ok_or(ClientError::InvalidRequest)?;
+        let result = self
+            .json(
+                "/api/data-maintenance/import/cancel",
+                serde_json::json!({"request":request}),
+            )
+            .await?;
+        validate_result(&request, result)
+    }
+
+    /// Checks the existing plan without applying it. None means it has no saved result yet.
+    pub async fn observe_import(
+        &self,
+        mut request: ApplyImportRequest,
+    ) -> Result<Option<ImportResult>, ClientError> {
+        request.observe_only = true;
+        request.decisions = request
+            .normalized_decisions()
+            .ok_or(ClientError::InvalidRequest)?;
+        self.import_call(&request).await
+    }
+
+    async fn import_call(
+        &self,
+        request: &ApplyImportRequest,
+    ) -> Result<Option<ImportResult>, ClientError> {
+        let result: Option<ImportResult> = self
             .json(
                 "/api/data-maintenance/import/apply",
                 serde_json::json!({"request":request}),
             )
             .await?;
-        if result.preview_id != request.preview_id
-            || result.expected_revision != request.expected_revision
-            || result.decisions != request.decisions
-            || result.outcome != MaintenanceOutcome::Applied
-            || !result.verified
-        {
-            return Err(ClientError::InvalidResponse);
-        }
-        Ok(result)
+        let Some(result) = result else {
+            return if request.observe_only {
+                Ok(None)
+            } else {
+                Err(ClientError::InvalidResponse)
+            };
+        };
+        validate_result(request, result).map(Some)
     }
 }
+
+#[cfg(any(
+    feature = "native-client",
+    feature = "browser-client",
+    feature = "iroh-client",
+    feature = "in-process-client"
+))]
+fn validate_result(
+    request: &ApplyImportRequest,
+    result: ImportResult,
+) -> Result<ImportResult, ClientError> {
+    let outcome_valid = match &result.outcome {
+        MaintenanceOutcome::Applied => true,
+        MaintenanceOutcome::Cancelled => {
+            result.new_chat_ids.is_empty() && result.imported_agent_ids.is_empty()
+        }
+        MaintenanceOutcome::Unknown => false,
+    };
+    if result.preview_id != request.preview_id
+        || result.expected_revision != request.expected_revision
+        || result.decisions != request.decisions
+        || !outcome_valid
+        || !result.verified
+    {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(result)
+}
+
 operation!(diagnostics_bundle()->DiagnosticsView,"/api/data-maintenance/diagnostics");
 
 #[cfg(all(test, feature = "in-process-client"))]

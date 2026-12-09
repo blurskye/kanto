@@ -4,15 +4,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use kanto_client::connection::{
     ClientError, ClientSession, Reply, RunEvents, RuntimeConnection, Subscription,
 };
-use kanto_client::runs::RunHistoryConnection;
 use kanto_contracts::runs::{
-    history::{RunListRequest, RunRecord, MAX_PAGE},
     workers::{Worker, WorkerTree},
-    AgentEvent, AgentRunInspection, SequencedAgentEvent,
+    AgentEvent, AgentRunInspection, RunLifecycleState, SequencedAgentEvent,
 };
 use kanto_frontend_shared::conversations::{
     ending::{ending_from_event, RunEnding},
-    run_projection::{MessageRole, RunProjection},
+    run_projection::{child_display_name, MessageRole, RunProjection},
 };
 use ratatui::{layout::Rect, text::Line, widgets::Paragraph, Frame};
 
@@ -27,21 +25,45 @@ pub(crate) use view::render;
 pub(crate) struct RunNode {
     pub run_id: String,
     pub parent_run_id: Option<String>,
+    root_run_id: String,
     /// None means discovered in an event, awaiting authorized snapshot/inspection.
     pub worker: Option<Worker>,
     child_label: Option<(String, String)>,
     pub inspection: Option<AgentRunInspection>,
-    pub created_at: Option<i64>,
-    pub settled_at: Option<i64>,
+    started_at: Option<i64>,
+    ended_at: Option<i64>,
     pub cursor: i64,
     pub snapshot_floor: i64,
     pub ending: Option<RunEnding>,
+    failure: Option<String>,
+    follow_error: Option<&'static str>,
+    watching: bool,
     pub reports: BTreeMap<i64, String>,
     /// Only public text actually received through this run's authorized feed.
     pub projection: RunProjection,
     pub stop: Option<StopState>,
 }
 impl RunNode {
+    fn status(&self) -> Option<RunLifecycleState> {
+        let roster = self.worker.as_ref().map(|worker| worker.status);
+        let inspected = self.inspection.as_ref().map(|inspection| inspection.status);
+        roster
+            .filter(|status| !status.is_active())
+            .or_else(|| inspected.filter(|status| !status.is_active()))
+            .or_else(|| roster.filter(|status| *status == RunLifecycleState::Cancelling))
+            .or(inspected)
+            .or(roster)
+    }
+
+    fn settled(&self) -> bool {
+        self.ending.is_some_and(RunEnding::is_durable)
+            || self.status().is_some_and(|status| !status.is_active())
+    }
+
+    pub(in crate::tui) fn status_label(&self) -> &'static str {
+        view::status(self)
+    }
+
     fn public_source(&self, tools: bool) -> String {
         let mut source = String::new();
         for message in &self.projection.messages {
@@ -86,7 +108,6 @@ pub(crate) struct SubagentsPane<C> {
     expected_root: Option<String>,
     serial: u64,
     latest_refresh: u64,
-    inspections: BTreeMap<String, u64>,
     feeds: BTreeMap<String, u64>,
     readers: BTreeMap<String, tokio::sync::watch::Sender<()>>,
     pub detail_run: Option<String>,
@@ -98,7 +119,8 @@ pub(crate) struct SubagentsPane<C> {
     pub top: usize,
     pub more: bool,
     pub error: Option<String>,
-    inspect_refused: bool,
+    roster_loaded: bool,
+    refresh_failed: bool,
     pub diagnostics: bool,
     stop_confirmation: Option<Identity>,
     pub composer_prefix: Option<crate::tui::prompt::AgentPick>,
@@ -111,10 +133,14 @@ struct Identity {
     root_run_id: String,
 }
 enum RequestKind {
-    Refresh { history: bool },
-    Inspect(Identity),
-    Updates(Identity, i64),
-    Stop(Identity),
+    Refresh,
+    Updates {
+        identity: Identity,
+        cursor: i64,
+        opening: bool,
+        closed: tokio::sync::watch::Receiver<()>,
+    },
+    Stop(Identity, bool),
 }
 pub(crate) struct SubagentRequest<C> {
     id: u64,
@@ -124,13 +150,19 @@ pub(crate) struct SubagentRequest<C> {
     kind: RequestKind,
 }
 enum CompletionKind<E> {
-    Refresh(Reply<(WorkerTree, Vec<RunRecord>)>),
-    Inspect(Identity, Reply<Option<AgentRunInspection>>),
-    Updates(
-        Identity,
-        Reply<(AgentRunInspection, Subscription<E>, Vec<RunRecord>)>,
-    ),
-    Stop(Identity, bool, Reply<()>, Option<AgentRunInspection>),
+    Refresh(Reply<WorkerTree>),
+    Updates {
+        identity: Identity,
+        opening: bool,
+        closed: tokio::sync::watch::Receiver<()>,
+        reply: Reply<(AgentRunInspection, Result<Subscription<E>, ClientError>)>,
+    },
+    Stop {
+        identity: Identity,
+        uncertain: bool,
+        reply: Reply<()>,
+        inspection: Option<AgentRunInspection>,
+    },
 }
 pub(crate) struct SubagentCompletion<E> {
     id: u64,
@@ -145,7 +177,6 @@ pub(crate) struct RunFeed<E, C> {
     run_id: String,
     subscription: Subscription<E>,
     closed: tokio::sync::watch::Receiver<()>,
-    cancelled: Option<Reply<Option<SequencedAgentEvent>>>,
     retried: bool,
 }
 pub(crate) struct RunUpdate {
@@ -153,45 +184,28 @@ pub(crate) struct RunUpdate {
     generation: u64,
     run_id: String,
     reply: Reply<Option<SequencedAgentEvent>>,
-    history: Vec<RunRecord>,
 }
-impl<E: RunEvents, C: RunHistoryConnection> RunFeed<E, C> {
+impl<E: RunEvents, C> RunFeed<E, C> {
     pub fn run_id(&self) -> &str {
         &self.run_id
     }
+
     pub async fn next(&mut self) -> RunUpdate {
         let reply = tokio::select! {
             biased;
-            _ = self.closed.changed() => return RunUpdate {
-                epoch: self.epoch.clone(), generation: self.generation,
-                run_id: self.run_id.clone(), reply: self.cancelled.take().expect("reader stopped once"),
-                history: Vec::new(),
-            },
+            _ = self.closed.changed() => self.session.reply(Err(ClientError::StaleContext)),
             reply = self.subscription.next() => reply,
         };
-        // Fetch durable times only on lifecycle pushes, never on clock ticks.
-        let event = reply.into_current(&self.session);
-        let ids = match &event {
-            Ok(Some(event))
-                if ending_from_event(&event.event).is_some_and(RunEnding::is_durable)
-                    || matches!(event.event, AgentEvent::RunStarted { .. }) =>
-            {
-                BTreeSet::from([self.run_id.clone()])
-            }
-            _ => BTreeSet::new(),
-        };
-        let history = load_history(&self.session, ids).await.unwrap_or_default();
         RunUpdate {
             epoch: self.epoch.clone(),
             generation: self.generation,
             run_id: self.run_id.clone(),
-            reply: self.session.reply(event),
-            history,
+            reply,
         }
     }
 }
 
-impl<C: RuntimeConnection + RunHistoryConnection> RunFeed<C::Events, C> {
+impl<C: RuntimeConnection> RunFeed<C::Events, C> {
     pub fn recovered(&mut self) {
         self.retried = false;
     }
@@ -216,87 +230,23 @@ impl<C: RuntimeConnection + RunHistoryConnection> RunFeed<C::Events, C> {
     }
 }
 
-async fn load_history<C: RunHistoryConnection>(
-    session: &ClientSession<C>,
-    mut ids: BTreeSet<String>,
-) -> Result<Vec<RunRecord>, ClientError> {
-    let mut records = Vec::new();
-    let mut before = None;
-    while !ids.is_empty() {
-        let page = session
-            .connection()
-            .list_runs(RunListRequest {
-                from: 0,
-                to: i64::MAX,
-                before,
-                limit: MAX_PAGE,
-            })
-            .await?;
-        for record in page.runs {
-            if ids.remove(&record.run_id) {
-                records.push(record);
-            }
-        }
-        match page.next_before {
-            Some(next) if next > 0 && before.is_none_or(|previous| next < previous) => {
-                before = Some(next)
-            }
-            None => break,
-            _ => return Err(ClientError::InvalidResponse),
-        }
-    }
-    Ok(records)
-}
-
-pub(crate) async fn execute<C: RuntimeConnection + RunHistoryConnection>(
+pub(crate) async fn execute<C: RuntimeConnection>(
     request: SubagentRequest<C>,
 ) -> SubagentCompletion<C::Events> {
     let kind = match request.kind {
-        RequestKind::Refresh { history } => {
-            let result = async {
-                let read = || request.session.connection().workers(request.chat_id);
-                let tree = match read().await {
-                    Err(error) if !error.definitely_rejected() => {
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        read().await?
-                    }
-                    result => result?,
-                };
-                let history = if history {
-                    let ids = tree
-                        .workers
-                        .iter()
-                        .map(|worker| worker.run_id.clone())
-                        .collect();
-                    load_history(&request.session, ids)
-                        .await
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                Ok((tree, history))
-            }
-            .await;
-            CompletionKind::Refresh(request.session.reply(result))
-        }
-        RequestKind::Inspect(identity) => {
-            let result = request
-                .session
-                .inspect_run(&identity.run_id)
-                .await
-                .into_current(&request.session);
-            let reply = match result {
+        RequestKind::Refresh => {
+            let read = || request.session.connection().workers(request.chat_id);
+            let result = match read().await {
                 Err(error) if !error.definitely_rejected() => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    request.session.inspect_run(&identity.run_id).await
+                    read().await
                 }
-                result => request.session.reply(result),
+                result => result,
             };
-            CompletionKind::Inspect(identity, reply)
+            CompletionKind::Refresh(request.session.reply(result))
         }
-        RequestKind::Stop(identity) => {
-            let mut dispatched = false;
-            let result = async {
+        RequestKind::Stop(identity, was_uncertain) => {
+            let read = || async {
                 let inspection = request
                     .session
                     .inspect_run(&identity.run_id)
@@ -304,54 +254,57 @@ pub(crate) async fn execute<C: RuntimeConnection + RunHistoryConnection>(
                     .into_current(&request.session)?
                     .ok_or(ClientError::InvalidResponse)?;
                 validate_inspection(&identity, &inspection)?;
-                if !inspection.status.is_active() {
-                    return Err(ClientError::Conflict);
+                Ok::<_, ClientError>(inspection)
+            };
+            let mut inspection = None;
+            let mut uncertain = was_uncertain;
+            let result = async {
+                let preflight = read().await?;
+                let active = preflight.status.is_active();
+                inspection = Some(preflight);
+                if !active {
+                    return Ok(());
                 }
-                dispatched = true;
-                request
+                let result = request
                     .session
                     .cancel_run(&identity.run_id)
                     .await
-                    .into_current(&request.session)
-            }
-            .await;
-            let confirmation = if dispatched
-                && result
+                    .into_current(&request.session);
+                if result
                     .as_ref()
                     .err()
                     .is_some_and(|error| !stop_refused(error))
-            {
-                let read = || async {
-                    request
-                        .session
-                        .inspect_run(&identity.run_id)
-                        .await
-                        .into_current(&request.session)
-                };
-                let mut observed = read().await;
-                if observed
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| !error.definitely_rejected())
                 {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    observed = read().await;
+                    uncertain = true;
+                    let mut observed = read().await;
+                    if observed
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| !error.definitely_rejected())
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        observed = read().await;
+                    }
+                    if let Ok(observed) = observed {
+                        inspection = Some(observed);
+                    }
                 }
-                observed
-                    .ok()
-                    .flatten()
-                    .filter(|inspection| validate_inspection(&identity, inspection).is_ok())
-            } else {
-                None
-            };
-            CompletionKind::Stop(
+                result
+            }
+            .await;
+            CompletionKind::Stop {
                 identity,
-                dispatched,
-                request.session.reply(result),
-                confirmation,
-            )
+                uncertain,
+                reply: request.session.reply(result),
+                inspection,
+            }
         }
-        RequestKind::Updates(identity, cursor) => {
+        RequestKind::Updates {
+            identity,
+            cursor,
+            opening,
+            mut closed,
+        } => {
             let read = || async {
                 let inspection = request
                     .session
@@ -363,27 +316,44 @@ pub(crate) async fn execute<C: RuntimeConnection + RunHistoryConnection>(
                 if cursor > inspection.last_sequence {
                     return Err(ClientError::InvalidResponse);
                 }
-                // Inspect snapshot first. Replay reports from our actual applied cursor, not
-                // today's snapshot floor (which does not contain historical reports).
-                let subscription = request
+                Ok::<_, ClientError>(inspection)
+            };
+            // Replay from our actual applied cursor, not the snapshot's sequence:
+            // the snapshot does not contain the answer or reports.
+            let subscribe = || async {
+                request
                     .session
                     .subscribe_run(&identity.run_id, cursor)
                     .await
-                    .into_current(&request.session)?;
-                let history =
-                    load_history(&request.session, BTreeSet::from([identity.run_id.clone()]))
-                        .await
-                        .unwrap_or_default();
-                Ok::<_, ClientError>((inspection, subscription, history))
+                    .into_current(&request.session)
             };
-            let result = match read().await {
-                Err(error) if !error.definitely_rejected() => {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    read().await
-                }
-                result => result,
+            let result = tokio::select! {
+                biased;
+                _ = closed.changed() => Err(ClientError::StaleContext),
+                result = async {
+                    let inspection = match read().await {
+                        Err(error) if !error.definitely_rejected() => {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            read().await
+                        }
+                        result => result,
+                    }?;
+                    let replay = match subscribe().await {
+                        Err(error) if !error.definitely_rejected() => {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            subscribe().await
+                        }
+                        result => result,
+                    };
+                    Ok((inspection, replay))
+                } => result,
             };
-            CompletionKind::Updates(identity, request.session.reply(result))
+            CompletionKind::Updates {
+                identity,
+                opening,
+                closed,
+                reply: request.session.reply(result),
+            }
         }
     };
     SubagentCompletion {
@@ -416,18 +386,22 @@ fn validate_inspection(
     }
     Ok(())
 }
-fn node(run_id: String, parent_run_id: Option<String>) -> RunNode {
+fn node(run_id: String, parent_run_id: Option<String>, root_run_id: String) -> RunNode {
     RunNode {
         run_id,
         parent_run_id,
+        root_run_id,
         worker: None,
         child_label: None,
         inspection: None,
-        created_at: None,
-        settled_at: None,
+        started_at: None,
+        ended_at: None,
         cursor: 0,
         snapshot_floor: 0,
         ending: None,
+        failure: None,
+        follow_error: None,
+        watching: false,
         reports: BTreeMap::new(),
         projection: RunProjection::new(0),
         stop: None,
@@ -453,7 +427,6 @@ impl<C: Clone> SubagentsPane<C> {
             expected_root,
             serial: 0,
             latest_refresh: 0,
-            inspections: BTreeMap::new(),
             feeds: BTreeMap::new(),
             readers: BTreeMap::new(),
             detail_run: None,
@@ -465,82 +438,90 @@ impl<C: Clone> SubagentsPane<C> {
             top: 0,
             more: false,
             error: None,
-            inspect_refused: false,
+            roster_loaded: false,
+            refresh_failed: false,
             diagnostics: false,
             stop_confirmation: None,
             composer_prefix: None,
         })
     }
-    /// Only authorized snapshots/inspections supply navigable chat IDs. Event
-    /// placeholders and orphan rows cannot become conversation targets.
+    /// Only backend-observed workers can become conversation targets. Their
+    /// own root may be an earlier turn in the same chat.
     pub fn chat_targets(&self) -> Option<(i64, Vec<i64>)> {
         let root = self.nodes.get(self.root_run_id.as_ref()?)?;
         if root.parent_run_id.is_some() {
             return None;
         }
-        let chat_id = |node: &RunNode| {
-            node.worker
-                .as_ref()
-                .map(|worker| worker.chat_id)
-                .or_else(|| {
-                    node.inspection
-                        .as_ref()
-                        .map(|inspection| inspection.chat_id)
-                })
-                .filter(|chat| *chat > 0)
-        };
-        let main = chat_id(root)?;
+        let main = root
+            .worker
+            .as_ref()
+            .map(|worker| worker.chat_id)
+            .or_else(|| root.inspection.as_ref().map(|run| run.chat_id))
+            .filter(|&chat| chat > 0)?;
         let mut children = Vec::new();
-        for (id, depth, orphan) in self.rows() {
-            if orphan || depth == 0 {
+        for (id, _, _) in self.rows() {
+            let Some(worker) = self.nodes[&id].worker.as_ref() else {
                 continue;
-            }
-            // rows() also includes detached roots; require this actual root.
-            let mut ancestor = self.nodes.get(&id)?;
-            let mut connected = false;
-            for _ in 0..self.nodes.len() {
-                let Some(parent) = ancestor.parent_run_id.as_ref() else {
-                    break;
-                };
-                if Some(parent) == self.root_run_id.as_ref() {
-                    connected = true;
-                    break;
-                }
-                let Some(parent) = self.nodes.get(parent) else {
-                    break;
-                };
-                ancestor = parent;
-            }
-            if connected {
-                if let Some(chat) = chat_id(&self.nodes[&id]) {
-                    if chat != main && !children.contains(&chat) {
-                        children.push(chat);
-                    }
-                }
+            };
+            let worker_root = self
+                .nodes
+                .get(&worker.root_run_id)
+                .and_then(|node| node.worker.as_ref());
+            if worker.depth > 0
+                && worker.parent_run_id.is_some()
+                && worker_root.is_none_or(|root| root.chat_id == main)
+                && worker.chat_id != main
+                && !children.contains(&worker.chat_id)
+            {
+                children.push(worker.chat_id);
             }
         }
         Some((main, children))
     }
+    pub fn observes_chat(&self, chat_id: i64) -> bool {
+        self.chat_id == chat_id
+            || self.nodes.values().any(|run| {
+                run.worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.chat_id == chat_id)
+                    || run
+                        .inspection
+                        .as_ref()
+                        .is_some_and(|run| run.chat_id == chat_id)
+            })
+    }
+
     pub fn retry_cursor(&self, id: &str) -> Option<i64> {
         let run = self.nodes.get(id)?;
-        (!run.ending.is_some_and(RunEnding::is_durable)
-            && run
-                .inspection
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.status.is_active()))
-        .then_some(run.cursor)
+        // A terminal roster row does not prove the last replay frames arrived.
+        let drained = run.ending.is_some_and(RunEnding::is_durable)
+            || run.inspection.as_ref().is_some_and(|inspection| {
+                !inspection.status.is_active() && run.cursor >= inspection.last_sequence
+            });
+        (!drained).then_some(run.cursor)
+    }
+
+    pub fn end_feed<E>(&mut self, feed: &RunFeed<E, C>, failed: bool) {
+        if !Arc::ptr_eq(&self.epoch, &feed.epoch)
+            || self.feeds.get(&feed.run_id) != Some(&feed.generation)
+        {
+            return;
+        }
+        self.feeds.remove(&feed.run_id);
+        self.readers.remove(&feed.run_id);
+        if let Some(run) = self.nodes.get_mut(&feed.run_id) {
+            run.watching = false;
+            if failed {
+                run.follow_error = Some("Updates stopped. Press u to retry.");
+            }
+        }
     }
 
     pub fn can_retire(&self) -> bool {
         self.nodes.values().all(|run| {
-            let terminal = run.ending.is_some_and(RunEnding::is_durable)
-                || run
-                    .inspection
-                    .as_ref()
-                    .map(|i| i.status)
-                    .or_else(|| run.worker.as_ref().map(|w| w.status))
-                    .is_some_and(|s| !s.is_active());
-            terminal
+            // Child events can replay old workers omitted from the roster.
+            // Only a roster or inspection can establish a live worker.
+            (run.status().is_none() || run.settled())
                 && !matches!(
                     run.stop,
                     Some(StopState::Pending(_) | StopState::Unknown(_))
@@ -561,20 +542,11 @@ impl<C: Clone> SubagentsPane<C> {
         }
     }
     pub fn begin_refresh(&mut self) -> SubagentRequest<C> {
-        self.refresh_request(true)
-    }
-
-    pub fn begin_bar_refresh(&mut self) -> SubagentRequest<C> {
-        self.refresh_request(false)
-    }
-
-    fn refresh_request(&mut self, history: bool) -> SubagentRequest<C> {
-        let request = self.request(RequestKind::Refresh { history });
+        let request = self.request(RequestKind::Refresh);
         self.latest_refresh = request.id;
         request
     }
     fn identity(&self, id: &str) -> Result<Identity, ClientError> {
-        let root = self.root_run_id.as_ref().ok_or(ClientError::StaleContext)?;
         let node = self.nodes.get(id).ok_or(ClientError::InvalidRequest)?;
         let chat_id = node
             .worker
@@ -585,60 +557,61 @@ impl<C: Clone> SubagentsPane<C> {
             run_id: id.into(),
             chat_id,
             parent_run_id: node.parent_run_id.clone(),
-            root_run_id: root.clone(),
+            root_run_id: node.root_run_id.clone(),
         })
     }
-    pub fn begin_inspect(&mut self, id: &str) -> Result<SubagentRequest<C>, ClientError> {
+    pub fn begin_inspect(&mut self, id: &str) -> Result<Option<SubagentRequest<C>>, ClientError> {
         let identity = self.identity(id)?;
-        let request = self.request(RequestKind::Inspect(identity));
-        if self.detail_run.as_deref() == Some(id) {
-            self.inspect_refused = false;
+        if self.detail_run.as_deref() != Some(id) {
+            self.detail_top = 0;
+            self.left = 0;
         }
-        self.inspections.insert(id.into(), request.id);
-        Ok(request)
+        self.detail_run = Some(id.into());
+        if self.feeds.contains_key(id) {
+            self.error = None;
+            return Ok(None);
+        }
+        Ok(Some(self.follow(identity, true)))
     }
     pub fn begin_updates(&mut self, id: &str) -> Result<SubagentRequest<C>, ClientError> {
         let identity = self.identity(id)?;
-        let cursor = self
+        Ok(self.follow(identity, false))
+    }
+    fn follow(&mut self, identity: Identity, opening: bool) -> SubagentRequest<C> {
+        let id = identity.run_id.clone();
+        let run = self
             .nodes
-            .get(id)
-            .ok_or(ClientError::InvalidRequest)?
-            .cursor;
-        let request = self.request(RequestKind::Updates(identity, cursor));
-        self.inspections.insert(id.into(), request.id);
-        self.feeds.insert(id.into(), request.id);
-        // Dropping the previous sender wakes even a quiet network reader.
-        self.readers
-            .insert(id.into(), tokio::sync::watch::channel(()).0);
-        Ok(request)
+            .get_mut(&id)
+            .expect("follow captures an existing node");
+        let cursor = run.cursor;
+        run.watching = false;
+        let (sender, closed) = tokio::sync::watch::channel(());
+        let request = self.request(RequestKind::Updates {
+            identity,
+            cursor,
+            opening,
+            closed,
+        });
+        self.feeds.insert(id.clone(), request.id);
+        // Dropping the previous sender cancels both setup and reads.
+        self.readers.insert(id, sender);
+        request
     }
     pub fn begin_stop(&mut self, id: &str) -> Result<SubagentRequest<C>, ClientError> {
         let identity = self.identity(id)?;
-        let run = self.nodes.get(id).ok_or(ClientError::InvalidRequest)?;
+        let run = &self.nodes[id];
         if identity.chat_id.is_none() {
             return Err(ClientError::StaleContext);
         }
-        if matches!(
-            run.stop,
-            Some(StopState::Pending(_) | StopState::Received | StopState::Unknown(_))
-        ) {
+        if matches!(run.stop, Some(StopState::Pending(_) | StopState::Received)) {
             return Err(ClientError::Conflict);
         }
-        if run
-            .inspection
-            .as_ref()
-            .map(|i| i.status)
-            .or_else(|| run.worker.as_ref().map(|w| w.status))
-            .is_some_and(|s| !s.is_active())
-            || run.ending.is_some_and(RunEnding::is_durable)
-        {
+        if run.settled() {
             return Err(ClientError::InvalidRequest);
         }
-        let request = self.request(RequestKind::Stop(identity));
-        self.nodes
-            .get_mut(id)
-            .ok_or(ClientError::InvalidRequest)?
-            .stop = Some(StopState::Pending(request.id));
+        let was_uncertain = matches!(run.stop, Some(StopState::Unknown(_)));
+        let request = self.request(RequestKind::Stop(identity, was_uncertain));
+        self.nodes.get_mut(id).unwrap().stop = Some(StopState::Pending(request.id));
         Ok(request)
     }
     pub fn redirect_unavailable(&self) -> &'static str {
@@ -663,63 +636,70 @@ impl<C: Clone> SubagentsPane<C> {
                 if completion.id != self.latest_refresh {
                     return Err(ClientError::StaleContext);
                 }
-                let (tree, history) = reply.into_current(current)?;
-                self.install_tree(tree)?;
-                self.install_history(history);
+                let result = reply
+                    .into_current(current)
+                    .and_then(|tree| self.install_tree(tree));
+                if result.is_err() {
+                    self.refresh_failed = true;
+                }
+                result?;
             }
-            CompletionKind::Inspect(identity, reply) => {
-                if self.inspections.get(&identity.run_id) != Some(&completion.id) {
+            CompletionKind::Updates {
+                identity,
+                opening,
+                closed,
+                reply,
+            } => {
+                if self.feeds.get(&identity.run_id) != Some(&completion.id) {
                     return Err(ClientError::StaleContext);
                 }
-                let reply = reply.into_current(current);
-                let refused = matches!(&reply, Ok(None))
-                    || reply.as_ref().err().is_some_and(|error| {
-                        *error != ClientError::StaleContext && error.definitely_rejected()
+                let mut inspected = false;
+                let result = reply
+                    .into_current(current)
+                    .and_then(|(inspection, replay)| {
+                        self.install_inspection(inspection)?;
+                        inspected = true;
+                        self.error = None;
+                        replay
                     });
-                let inspection = reply.and_then(|value| {
-                    let inspection = value.ok_or(ClientError::InvalidResponse)?;
-                    validate_inspection(&identity, &inspection)?;
-                    self.install_inspection(inspection)
-                });
-                let cached = self.nodes.get(&identity.run_id).is_some_and(|run| {
-                    run.worker.is_some()
-                        || run.inspection.is_some()
-                        || !run.projection.messages.is_empty()
-                        || !run.reports.is_empty()
-                });
-                if inspection.is_ok()
-                    || refused
-                    || (cached && inspection != Err(ClientError::StaleContext))
-                {
-                    if self.detail_run.as_deref() != Some(identity.run_id.as_str()) {
-                        self.detail_top = 0;
-                        self.left = 0;
+                let subscription = match result {
+                    Ok(subscription) => subscription,
+                    Err(error) => {
+                        self.feeds.remove(&identity.run_id);
+                        self.readers.remove(&identity.run_id);
+                        let message = if opening && !inspected {
+                            "Couldn't open the worker. Press u to retry."
+                        } else {
+                            "Couldn't follow the worker. Press u to retry."
+                        };
+                        if let Some(run) = self.nodes.get_mut(&identity.run_id) {
+                            run.follow_error = Some(message);
+                        }
+                        return Err(error);
                     }
-                    self.detail_run = Some(identity.run_id);
-                    self.inspect_refused = refused && !cached;
-                }
-                inspection?;
-            }
-            CompletionKind::Updates(identity, reply) => {
-                if self.inspections.get(&identity.run_id) != Some(&completion.id) {
-                    return Err(ClientError::StaleContext);
-                }
-                let (inspection, subscription, history) = reply.into_current(current)?;
-                validate_inspection(&identity, &inspection)?;
-                self.install_inspection(inspection)?;
-                self.install_history(history);
+                };
+                let run = self
+                    .nodes
+                    .get_mut(&identity.run_id)
+                    .ok_or(ClientError::StaleContext)?;
+                run.follow_error = None;
+                run.watching = true;
                 return Ok(Some(RunFeed {
                     session: self.session.clone(),
                     epoch: self.epoch.clone(),
                     generation: completion.id,
-                    closed: self.readers[&identity.run_id].subscribe(),
-                    cancelled: Some(current.reply(Err(ClientError::StaleContext))),
+                    closed,
                     run_id: identity.run_id,
                     subscription,
                     retried: false,
                 }));
             }
-            CompletionKind::Stop(identity, dispatched, reply, confirmation) => {
+            CompletionKind::Stop {
+                identity,
+                uncertain,
+                reply,
+                inspection,
+            } => {
                 let run = self
                     .nodes
                     .get_mut(&identity.run_id)
@@ -729,41 +709,15 @@ impl<C: Clone> SubagentsPane<C> {
                 }
                 run.stop = Some(match reply.into_current(current) {
                     Ok(()) => StopState::Received, // cancellation request, NOT physical settlement
-                    Err(error) if !dispatched || stop_refused(&error) => {
-                        StopState::Failed(error.to_string())
-                    }
-                    Err(error) => StopState::Unknown(error.to_string()),
+                    Err(error) if uncertain => StopState::Unknown(error.to_string()),
+                    Err(error) => StopState::Failed(error.to_string()),
                 });
-                if let Some(inspection) = confirmation {
-                    let _ = self.install_inspection(inspection);
+                if let Some(inspection) = inspection {
+                    self.install_inspection(inspection)?;
                 }
             }
         }
         Ok(None)
-    }
-    fn install_history(&mut self, records: Vec<RunRecord>) {
-        for record in records {
-            let Some(run) = self.nodes.get_mut(&record.run_id) else {
-                continue;
-            };
-            if record.created_at < 0
-                || record.settled_at.is_some_and(|end| end < record.created_at)
-                || run.parent_run_id != record.parent_run_id
-                || run
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.chat_id != record.chat_id)
-                || run
-                    .inspection
-                    .as_ref()
-                    .is_some_and(|inspection| inspection.chat_id != record.chat_id)
-            {
-                continue;
-            }
-            run.created_at = Some(record.created_at);
-            // A later in-flight snapshot cannot un-settle the same run.
-            run.settled_at = run.settled_at.or(record.settled_at);
-        }
     }
     fn install_tree(&mut self, tree: WorkerTree) -> Result<(), ClientError> {
         if tree.workers.len() > 256
@@ -777,6 +731,7 @@ impl<C: Clone> SubagentsPane<C> {
         let mut seen = BTreeSet::new();
         for worker in &tree.workers {
             if worker.run_id.is_empty()
+                || worker.root_run_id.is_empty()
                 || worker.chat_id <= 0
                 || worker.depth < 0
                 || !seen.insert(&worker.run_id)
@@ -791,7 +746,9 @@ impl<C: Clone> SubagentsPane<C> {
                 return Err(ClientError::InvalidResponse);
             }
             if let Some(existing) = self.nodes.get(&worker.run_id) {
-                if existing.parent_run_id != worker.parent_run_id {
+                if existing.parent_run_id != worker.parent_run_id
+                    || existing.root_run_id != worker.root_run_id
+                {
                     return Err(ClientError::InvalidResponse);
                 }
             }
@@ -812,11 +769,13 @@ impl<C: Clone> SubagentsPane<C> {
                     Some(StopState::Pending(_) | StopState::Unknown(_))
                 )
             });
-            self.inspections.clear();
             self.feeds.clear();
             self.readers.clear();
             self.detail_run = None;
-            self.inspect_refused = false;
+            for run in self.nodes.values_mut() {
+                run.follow_error = None;
+                run.watching = false;
+            }
             self.stop_confirmation = None;
             self.selected = 0;
             self.top = 0;
@@ -826,13 +785,20 @@ impl<C: Clone> SubagentsPane<C> {
         self.root_run_id = tree.root_run_id;
         self.more = tree.more;
         for worker in tree.workers {
-            let entry = self
-                .nodes
-                .entry(worker.run_id.clone())
-                .or_insert_with(|| node(worker.run_id.clone(), worker.parent_run_id.clone()));
+            let entry = self.nodes.entry(worker.run_id.clone()).or_insert_with(|| {
+                node(
+                    worker.run_id.clone(),
+                    worker.parent_run_id.clone(),
+                    worker.root_run_id.clone(),
+                )
+            });
             if !worker.status.is_active() {
                 entry.stop = None;
             }
+            // Lifecycle invalidations refresh this roster. Replay carries no
+            // timestamps and must not wait on unrelated history.
+            entry.started_at = entry.started_at.or(worker.started_at);
+            entry.ended_at = entry.ended_at.or(worker.ended_at);
             entry.worker = Some(worker);
         }
         if let Some(id) = selected_id {
@@ -840,25 +806,30 @@ impl<C: Clone> SubagentsPane<C> {
                 self.selected = index;
             }
         }
+        self.roster_loaded = true;
+        self.refresh_failed = false;
         self.error = None;
         Ok(())
     }
     fn install_inspection(&mut self, inspection: AgentRunInspection) -> Result<(), ClientError> {
-        if self.root_run_id.as_ref() != Some(&inspection.root_run_id) {
-            return Err(ClientError::InvalidResponse);
-        }
         let run = self
             .nodes
             .get_mut(&inspection.run_id)
             .ok_or(ClientError::InvalidResponse)?;
+        if run.root_run_id != inspection.root_run_id
+            || run.parent_run_id != inspection.parent_run_id
+            || run
+                .worker
+                .as_ref()
+                .is_some_and(|w| w.chat_id != inspection.chat_id)
+        {
+            return Err(ClientError::InvalidResponse);
+        }
         if inspection.last_sequence < run.snapshot_floor || inspection.last_sequence < run.cursor {
-            return Err(ClientError::StaleContext);
+            return Ok(()); // Newer metadata does not invalidate the read or opening intent.
         }
         if !inspection.status.is_active() {
             run.stop = None;
-        }
-        if self.detail_run.as_deref() == Some(inspection.run_id.as_str()) {
-            self.inspect_refused = false;
         }
         run.snapshot_floor = inspection.last_sequence;
         run.inspection = Some(inspection);
@@ -917,6 +888,9 @@ impl<C: Clone> SubagentsPane<C> {
         if event.sequence != run.cursor + 1 {
             return Err(ClientError::InvalidResponse);
         }
+        if let AgentEvent::RunFailed { message, .. } = &event.event {
+            run.failure = Some(message.clone());
+        }
         if event.sequence > run.snapshot_floor && run.ending.is_none() {
             run.ending = ending_from_event(&event.event); // shared terminal truth; Done never settles
             if run.ending.is_some_and(RunEnding::is_durable) {
@@ -930,18 +904,19 @@ impl<C: Clone> SubagentsPane<C> {
         run.cursor = event.sequence;
         // The SOURCE stream is the actual parent. Never attach a child to whichever root is selected.
         if let Some(child) = child {
+            let root = run.root_run_id.clone();
             let selected_id = self.rows().get(self.selected).map(|(id, _, _)| id.clone());
             let node = self
                 .nodes
                 .entry(child.clone())
-                .or_insert_with(|| node(child, Some(update.run_id)));
+                .or_insert_with(|| node(child, Some(update.run_id), root));
             if let AgentEvent::ChildRunStarted {
-                agent_name: Some(name),
+                agent_name: name,
                 task,
                 ..
             } = &event.event
             {
-                node.child_label = Some((name.clone(), task.clone().unwrap_or_default()));
+                node.child_label = Some((child_display_name(name).to_owned(), task.clone()));
             }
             if let Some(id) = selected_id {
                 if let Some(index) = self.rows().iter().position(|(row, _, _)| row == &id) {
@@ -949,33 +924,32 @@ impl<C: Clone> SubagentsPane<C> {
                 }
             }
         }
-        self.install_history(update.history);
         Ok(true)
     }
     pub fn rows(&self) -> Vec<(String, usize, bool)> {
-        let mut output = Vec::new();
+        let mut children: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
+        for node in self.nodes.values() {
+            children
+                .entry(node.parent_run_id.as_deref())
+                .or_default()
+                .push(&node.run_id);
+        }
+        let mut output = Vec::with_capacity(self.nodes.len());
         let mut seen = BTreeSet::new();
-        let mut stack: Vec<_> = self
-            .nodes
-            .values()
-            .rev()
-            .filter(|n| n.parent_run_id.is_none())
-            .map(|n| (n.run_id.clone(), 0usize, false))
-            .collect();
-        while let Some((id, depth, orphan)) = stack.pop() {
-            if !seen.insert(id.clone()) {
+        let mut stack = Vec::new();
+        if let Some(roots) = children.get(&None) {
+            stack.extend(roots.iter().rev().map(|&id| (id, 0usize)));
+        }
+        while let Some((id, depth)) = stack.pop() {
+            if !seen.insert(id) {
                 continue;
             }
-            output.push((id.clone(), depth.min(16), orphan));
-            stack.extend(
-                self.nodes
-                    .values()
-                    .rev()
-                    .filter(|n| n.parent_run_id.as_ref() == Some(&id))
-                    .map(|n| (n.run_id.clone(), depth.saturating_add(1), false)),
-            );
+            output.push((id.to_owned(), depth.min(16), false));
+            if let Some(branch) = children.get(&Some(id)) {
+                stack.extend(branch.iter().rev().map(|&id| (id, depth + 1)));
+            }
         }
-        for id in self.nodes.keys().filter(|id| !seen.contains(*id)) {
+        for id in self.nodes.keys().filter(|id| !seen.contains(id.as_str())) {
             output.push((id.clone(), 0, true));
         }
         output
@@ -985,16 +959,7 @@ impl<C: Clone> SubagentsPane<C> {
     }
     fn arm_stop(&mut self, id: &str) {
         if self.nodes.get(id).is_some_and(|run| {
-            matches!(
-                run.stop,
-                Some(StopState::Pending(_) | StopState::Received | StopState::Unknown(_))
-            ) || run.ending.is_some_and(RunEnding::is_durable)
-                || run
-                    .inspection
-                    .as_ref()
-                    .map(|i| i.status)
-                    .or_else(|| run.worker.as_ref().map(|w| w.status))
-                    .is_some_and(|status| !status.is_active())
+            matches!(run.stop, Some(StopState::Pending(_) | StopState::Received)) || run.settled()
         }) {
             return;
         }
@@ -1041,7 +1006,6 @@ impl<C: Clone> SubagentsPane<C> {
             match key.code {
                 KeyCode::Esc => {
                     self.detail_run = None;
-                    self.inspect_refused = false;
                     self.diagnostics = false;
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
@@ -1066,6 +1030,7 @@ impl<C: Clone> SubagentsPane<C> {
                 KeyCode::Right | KeyCode::Char('l') => self.left = self.left.saturating_add(8),
                 KeyCode::Char('y') => return self.detail_source(&id).map(SubagentIntent::Copy),
                 KeyCode::Char('u') => return Some(SubagentIntent::Updates(id)),
+                KeyCode::Char('r') => return Some(SubagentIntent::Refresh),
                 KeyCode::Char('s') => self.arm_stop(&id),
                 KeyCode::Char('o') => {
                     if let Ok(identity) = self.identity(&id) {
@@ -1146,9 +1111,22 @@ impl<C: Clone> SubagentsPane<C> {
         } else {
             format!("{status}\n")
         };
+        if !for_copy && run.watching && !run.settled() {
+            source.push_str("Watching\n");
+        }
         if let Some(worker) = &run.worker {
             source.push('\n');
             source.push_str(&worker.assignment);
+            source.push('\n');
+        }
+        if let Some(error) = run
+            .worker
+            .as_ref()
+            .and_then(|worker| worker.error.as_deref())
+            .or(run.failure.as_deref())
+        {
+            source.push('\n');
+            source.push_str(error);
             source.push('\n');
         }
         source.push_str(&run.public_source(tools));

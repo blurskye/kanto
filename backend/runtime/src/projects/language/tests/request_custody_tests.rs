@@ -3,8 +3,7 @@ use super::*;
 use fixture_server::{assert_stopped as stopped, control, join_stopped as joined, next, receipt};
 
 fn pids(f: &Fixture) -> Vec<i32> {
-    serde_json::from_str(&std::fs::read_to_string(f.root.join("project/processes.json")).unwrap())
-        .unwrap()
+    fixture_server::single_processes(&f.root.join("project"))
 }
 fn request(version: &DocumentVersion, server: &str) -> LanguageRequest {
     LanguageRequest {
@@ -15,7 +14,7 @@ fn request(version: &DocumentVersion, server: &str) -> LanguageRequest {
     }
 }
 async fn config(f: &Fixture, id: &str, option: Option<&str>) {
-    let mut config = lsp::find_server(&f.root, "fixture").unwrap();
+    let mut config = f.fixture_config();
     config.id = id.into();
     if let Some(option) = option {
         config.args.push(option.into());
@@ -25,11 +24,12 @@ async fn config(f: &Fixture, id: &str, option: Option<&str>) {
     // outcome; actual registration errors and expired waits still fail.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            match lsp::register_server(&f.root, &f.principal, config.clone()) {
+            match lsp::register_server(&f.configuration_caller, config.clone()).await {
                 Ok(_) => break,
                 Err(error)
-                    if error.downcast_ref::<rustix::io::Errno>()
-                        == Some(&rustix::io::Errno::WOULDBLOCK) =>
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
                 {
                     tokio::task::yield_now().await
                 }
@@ -47,7 +47,8 @@ async fn cancelled_close_retains_actual_server_until_it_is_joined() {
     let version = f.open("main.rs", "close unsaved", "rust").await.document;
     let (document, pids) = f.cached_fake(&version).await;
     let mut attempts = control(&document).await;
-    let mut close = Box::pin(f.service.close(&f.principal, version));
+    let caller = f.caller().await;
+    let mut close = Box::pin(f.service.close(&caller, version));
     let stop = tokio::select! {
         result = &mut close => panic!("close reported before stop: {result:?}"),
         stop = next(&mut attempts) => stop,
@@ -145,7 +146,11 @@ async fn dropped_request_during_initialize_or_operation_keeps_capacity_and_exact
             config(&f, "fixture", Some("--stall-initialize")).await;
         }
         let version = f.open("main.rs", "STALL", "rust").await.document;
-        let document = f.service.document(&f.principal, &version).await.unwrap();
+        let document = f
+            .service
+            .document(&f.caller().await, &version)
+            .await
+            .unwrap();
         let mut attempts = control(&document).await;
         let permits = f.service.servers.clone();
         let weak = Arc::downgrade(&f.service.lifecycle);
@@ -219,6 +224,8 @@ async fn aborted_initialization_retains_real_installation_database_and_custody_l
         resources.store.sqlite_file().unwrap().display()
     );
     let custody_path = resources.credentials.path().to_owned();
+    // Installed credential custody shares the canonical database's physical lease.
+    assert_eq!(resources.store.sqlite_file(), Some(custody_path.as_path()));
     let database = resources.store.database.clone();
     let identity = resources.store.identity().clone();
     identity
@@ -250,7 +257,7 @@ async fn aborted_initialization_retains_real_installation_database_and_custody_l
     let service = LanguageService::new(
         scope.runtime_id.clone(),
         database,
-        root.clone(),
+        installation.clone(),
         resources.handles.lifecycle.clone(),
     );
     let configuration_caller = crate::identity::caller::AuthenticatedCaller::from_session(
@@ -269,10 +276,13 @@ async fn aborted_initialization_retains_real_installation_database_and_custody_l
         configuration_caller,
         scope,
     };
-    f.install_fake();
-    config(&f, "fixture", Some("--stall-initialize")).await;
+    fixture_server::register(&installation, &["--stall-initialize"]);
     let version = f.open("main.rs", "unsaved", "rust").await.document;
-    let document = f.service.document(&f.principal, &version).await.unwrap();
+    let document = f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .unwrap();
     let mut attempts = control(&document).await;
     let caller = f.caller().await;
     let mut running = Box::pin(f.service.lsp(&caller, request(&version, "fixture")));
@@ -304,6 +314,7 @@ async fn aborted_initialization_retains_real_installation_database_and_custody_l
                 InstallationLease::try_lock(open_lock()),
                 StoreLease::try_acquire(&url).await,
             ) {
+                assert!(store.covers_sqlite_file(&custody_path));
                 break (installation, store);
             }
             tokio::task::yield_now().await;
@@ -326,7 +337,11 @@ async fn malformed_initialize_retains_physical_server_until_explicit_stop_confir
     f.install_fake();
     config(&f, "fixture", Some("--bad-initialize")).await;
     let version = f.open("main.rs", "not sent", "rust").await.document;
-    let document = f.service.document(&f.principal, &version).await.unwrap();
+    let document = f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .unwrap();
     let mut attempts = control(&document).await;
     let result = f
         .service
@@ -349,7 +364,11 @@ async fn shutdown_observes_the_actual_stream_transferred_by_its_cancelled_active
     let f = Fixture::new().await;
     f.install_fake();
     let version = f.open("main.rs", "STALL", "rust").await.document;
-    let document = f.service.document(&f.principal, &version).await.unwrap();
+    let document = f
+        .service
+        .document(&f.caller().await, &version)
+        .await
+        .unwrap();
     let mut attempts = control(&document).await;
     let caller = f.caller().await;
     let mut running = Box::pin(f.service.lsp(&caller, request(&version, "fixture")));

@@ -38,9 +38,7 @@ async fn real_diagnostic_observation_freshly_validates_original_pair_on_success_
         if failure {
             assert_eq!(response, Err(ClientError::Offline));
         } else {
-            let json = serde_json::to_string(&response.unwrap()).unwrap();
-            assert!(!json.contains(EXACT));
-            assert!(!json.contains("alice"));
+            assert_eq!(response.unwrap().observed_at, 7);
         }
         let calls = transport.calls.borrow();
         let at = calls
@@ -51,6 +49,22 @@ async fn real_diagnostic_observation_freshly_validates_original_pair_on_success_
         assert_eq!(calls[at + 1], "/api/auth/status");
         assert_eq!(app.peek().chat.input.as_bytes(), EXACT.as_bytes());
     }
+}
+#[tokio::test]
+async fn a_changed_sign_in_never_asks_the_machine_for_diagnostics() {
+    let transport = transport(false);
+    let (dom, probe) = mount(transport.owner().await);
+    let app = probe.borrow().app.unwrap();
+    let (stamp, generation) = dom.in_scope(ScopeId::APP, || {
+        (RequestStamp::capture(app, 1), Signal::new(1u64))
+    });
+    transport.status.borrow_mut().principal_id = Some("bob".into());
+    assert!(observe(&stamp, generation).await.is_err());
+    assert!(!transport
+        .calls
+        .borrow()
+        .iter()
+        .any(|p| p == "/api/data-maintenance/diagnostics"));
 }
 #[tokio::test]
 async fn delayed_diagnostic_reply_never_recaptures_runtime_or_export_generation() {

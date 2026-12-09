@@ -1,5 +1,5 @@
 //! SAME registered RootAuthority/issued paired transport and exact native drafts.
-//! Fixture evidence only; physical Linux/Android IME/Undo stays parent acceptance.
+//! Fixture evidence only; physical browser IME/Undo stays parent acceptance.
 use super::records::mutate_record;
 use super::*;
 use crate::features::settings_services::paired_tests::{mount, pump, Transport, EXACT};
@@ -10,7 +10,7 @@ fn settings() -> MemorySettingsSnapshot {
     MemorySettingsSnapshot {
         revision: 4,
         settings: MemorySettings {
-            mode: MemoryMode::Direct,
+            layers: MemoryLayers::LEARNER,
             ..MemorySettings::default()
         },
     }
@@ -52,6 +52,12 @@ fn outcome(submitted: &SubmitMemoryOperation) -> MemoryOperationStatus {
             m.when = r.when.clone();
             m.content = r.content.clone();
             m.pinned = r.pinned;
+            m.sources = vec![kanto_contracts::memory::MemorySource {
+                source_type: "user".into(),
+                chat_id: r.chat_id,
+                call_id: None,
+                note: "Explicit durable memory correction".into(),
+            }];
             m.desired_embedding_space = Some("new-embedding-space".into());
             MemoryOperationOutcome::ConfirmedMemory(m)
         }
@@ -130,14 +136,14 @@ async fn same_root_memory_retirement_custody_includes_dirty_composing_and_origin
         assert!(!retained.blocks_retirement());
         draft.with_mut(|d| {
             let d = d.as_mut().unwrap();
-            d.budget = EXACT.into();
+            d.value.layers = MemoryLayers::OFF;
             d.edited();
         });
         assert!(retained.blocks_retirement());
         assert!(crate::features::workspace::retirement_blocked(guard));
         draft.with_mut(|d| {
             let d = d.as_mut().unwrap();
-            d.budget = d.base.settings.context_budget_tokens.to_string();
+            d.value.layers = d.base.settings.layers;
             d.composing = true;
         });
         assert!(retained.blocks_retirement());
@@ -172,14 +178,6 @@ async fn same_root_memory_retirement_custody_includes_dirty_composing_and_origin
         assert!(retained.blocks_retirement());
         editor.write().composing = false;
         assert!(!retained.blocks_retirement());
-        let mut file = retained.file;
-        file.set(Some(FileDraft::new("saved".into())));
-        assert!(!retained.blocks_retirement());
-        file.with_mut(|f| f.as_mut().unwrap().text = "unsaved".into());
-        assert!(retained.blocks_retirement());
-        assert!(crate::features::workspace::retirement_blocked(guard));
-        file.with_mut(|f| f.as_mut().unwrap().saved("unsaved".into()));
-        assert!(!retained.blocks_retirement());
     });
 }
 
@@ -200,7 +198,7 @@ async fn real_registered_root_lost_ack_409_then_status_settles_exact_custody_and
                 Signal::new(None::<String>),
             )
         });
-        draft.write().as_mut().unwrap().budget = "1024".into();
+        draft.write().as_mut().unwrap().value.layers.file = true;
         draft.write().as_mut().unwrap().edited();
         dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner));
         pump(&mut dom);
@@ -208,7 +206,7 @@ async fn real_registered_root_lost_ack_409_then_status_settles_exact_custody_and
         assert!(draft.peek().as_ref().unwrap().pending);
         draft.with_mut(|d| {
             let d = d.as_mut().unwrap();
-            d.budget = EXACT.into();
+            d.value.layers = MemoryLayers::OFF;
             d.edited();
             d.composing = true;
         });
@@ -218,43 +216,12 @@ async fn real_registered_root_lost_ack_409_then_status_settles_exact_custody_and
         let d = d.as_ref().unwrap();
         assert!(!d.pending && d.flight.is_none());
         assert!(d.receipt.as_ref().unwrap().matches(&original.submitted));
-        assert_eq!(d.budget.as_bytes(), EXACT.as_bytes());
+        assert_eq!(d.value.layers, MemoryLayers::OFF);
         assert!(d.composing);
         assert_eq!(d.base.revision, 5);
         assert_eq!(calls(&t), [SUBMIT, STATUS]);
     }
 }
-#[tokio::test]
-async fn exact_current_budget_receipt_clears_only_metadata_dirty_state_without_assigning_native_text(
-) {
-    let t = transport(ClientError::Offline, false);
-    let (mut dom, probe) = mount(t.owner().await);
-    let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
-    let (mut draft, error) = dom.in_scope(ScopeId::APP, || {
-        (
-            Signal::new(Some(SettingsDraft::new(settings()))),
-            Signal::new(None::<String>),
-        )
-    });
-    draft.with_mut(|d| {
-        let d = d.as_mut().unwrap();
-        d.budget = "1024".into();
-        d.edited();
-    });
-    dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner));
-    pump(&mut dom);
-    let edit = draft.peek().as_ref().unwrap().edit;
-    dom.in_scope(ScopeId::APP, || original::check_settings(draft, error));
-    pump(&mut dom);
-    let d = draft.peek();
-    let d = d.as_ref().unwrap();
-    assert!(!d.pending && !d.dirty());
-    assert_eq!(d.edit, edit);
-    assert_eq!(d.budget, "1024");
-    assert_eq!(d.value.context_budget_tokens, 1024);
-    assert_eq!(calls(&t), [SUBMIT, STATUS]);
-}
-
 #[tokio::test]
 async fn confirmed_delete_keeps_native_bytes_and_preexisting_or_newer_correction_custody() {
     for preexisting in [false, true] {
@@ -315,7 +282,7 @@ async fn confirmed_delete_keeps_native_bytes_and_preexisting_or_newer_correction
 }
 
 #[tokio::test]
-async fn missing_original_status_retries_exact_request_and_releases_pending_state() {
+async fn missing_original_status_retries_exact_request_after_changing_models() {
     let t = transport(ClientError::Offline, true);
     let (mut dom, probe) = mount(t.owner().await);
     let owner = RequestOwner::runtime(probe.borrow().source.clone().unwrap());
@@ -325,17 +292,20 @@ async fn missing_original_status_retries_exact_request_and_releases_pending_stat
             Signal::new(None::<String>),
         )
     });
-    draft.write().as_mut().unwrap().budget = "1024".into();
+    draft.write().as_mut().unwrap().value.layers.file = true;
     draft.write().as_mut().unwrap().edited();
     dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner.clone()));
     pump(&mut dom);
+    let mut app = probe.borrow().app.unwrap();
+    app.write().runtime.selection_epoch = Default::default();
+    assert!(!owner.current());
     let flight = draft.peek().as_ref().unwrap().flight.clone().unwrap();
     dom.in_scope(ScopeId::APP, || original::check_settings(draft, error));
     pump(&mut dom);
     assert!(!draft.peek().as_ref().unwrap().owns(&flight));
     assert!(!draft.peek().as_ref().unwrap().pending);
     assert_eq!(draft.peek().as_ref().unwrap().base.revision, 5);
-    assert_eq!(draft.peek().as_ref().unwrap().budget, "1024");
+    assert_eq!(draft.peek().as_ref().unwrap().value.layers.file, true);
     assert!(!draft.peek().as_ref().unwrap().dirty());
     assert_eq!(calls(&t), [SUBMIT, STATUS, SUBMIT]);
 }
@@ -352,7 +322,7 @@ async fn delayed_status_runtime_auth_project_aba_cannot_settle_or_publish_to_a_n
                 Signal::new(None::<String>),
             )
         });
-        draft.write().as_mut().unwrap().budget = "1024".into();
+        draft.write().as_mut().unwrap().value.layers.file = true;
         draft.write().as_mut().unwrap().edited();
         dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner));
         pump(&mut dom);
@@ -386,7 +356,7 @@ async fn original_read_after_actual_root_retirement_releases_only_custody_never_
             Signal::new(None::<String>),
         )
     });
-    draft.write().as_mut().unwrap().budget = "1024".into();
+    draft.write().as_mut().unwrap().value.layers.file = true;
     draft.write().as_mut().unwrap().edited();
     dom.in_scope(ScopeId::APP, || save_settings(draft, error, owner.clone()));
     pump(&mut dom);

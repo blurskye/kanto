@@ -4,29 +4,23 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../bridge.dart';
+import '../phone_banner.dart';
+import '../phone_motion.dart';
 import '../color_tokens.dart';
-import '../composer/choice_page.dart' show ComposerActionToast;
-import '../icons.dart';
+import '../grabber_sheet.dart';
+import '../mock_icons.dart';
 import 'focus_settings_dialog.dart';
 import 'hook_editor_page.dart';
-import 'hook_activity_page.dart';
 import 'phone_settings_detail.dart';
 import 'phone_settings_shell.dart'
-    show PhoneSettingsRoute, phoneSettingsReducedMotion;
+    show PhoneSettingsRoute;
 import 'settings_widgets.dart';
 
+/// Name, detail and icon of each [newHookDraft] template.
 const hookTemplates = [
-  ('Lint after edits', 'Check changed files', WebIcon.toolEdit(size: 16)),
-  (
-    'Run tests before finishing',
-    'Stop if tests fail',
-    Icon(Icons.check, size: 16),
-  ),
-  (
-    'Message me when a run ends',
-    'To a connected chat',
-    WebIcon.paperPlane(size: 16),
-  ),
+  ('Lint after edits', 'Check changed files', 'edit'),
+  ('Run tests before finishing', 'Stop if tests fail', 'check'),
+  ('Message me when a run ends', 'To a connected chat', 'send'),
 ];
 
 class HooksPage extends StatefulWidget {
@@ -42,7 +36,6 @@ class _HooksPageState extends State<HooksPage> {
   List<Map<String, dynamic>>? _rows;
   String _query = '';
   bool _busy = false;
-  final _toast = ComposerActionToast();
   Timer? _readRetry;
   int _readGeneration = 0;
   final _importText = <String, String>{};
@@ -65,13 +58,11 @@ class _HooksPageState extends State<HooksPage> {
 
   @override
   void dispose() {
-    _toast.clear();
     _readRetry?.cancel();
     super.dispose();
   }
 
   void _selectMachine(String? machine) {
-    _toast.clear();
     setState(() {
       _machine = machine;
       _rows = null;
@@ -116,12 +107,11 @@ class _HooksPageState extends State<HooksPage> {
     final machine = _machine!;
     final bridge = widget.bridge;
     bool current() => mounted && _machine == machine && widget.bridge == bridge;
-    _toast.clear();
     setState(() => _busy = true);
     try {
       await action(machine);
     } catch (_) {
-      if (mounted && current()) _toast.show(context, failure);
+      if (mounted && current()) showPhoneBanner(context, failure);
     } finally {
       if (current()) {
         setState(() => _busy = false);
@@ -130,32 +120,37 @@ class _HooksPageState extends State<HooksPage> {
     }
   }
 
-  Future<void> _edit({Map<String, dynamic>? row, int? template}) async {
+  Future<void> _edit({
+    Map<String, dynamic>? row,
+    int? index,
+    int? template,
+  }) async {
     if (_machine == null || _busy) return;
     final machine = _machine!;
     final bridge = widget.bridge;
     bool current() => mounted && _machine == machine && widget.bridge == bridge;
-    _toast.clear();
     setState(() => _busy = true);
     try {
       final id = row?['id'] as String? ?? await bridge.hookIdentity(machine);
       if (!mounted || _machine != machine || widget.bridge != bridge) return;
       await Navigator.of(context).push<void>(
         PhoneSettingsRoute(
-          reducedMotion: phoneSettingsReducedMotion(context),
+          reducedMotion: phoneReducedMotion(context),
           builder: (_) => HookEditorPage(
             bridge: widget.bridge,
             machineId: machine,
             id: id,
             row: row,
             template: template,
+            index: index,
+            count: _rows?.length ?? 0,
           ),
         ),
       );
       if (current()) await _load();
     } catch (_) {
       if (mounted && current()) {
-        _toast.show(context, "Couldn't open the hook. Try again.");
+        showPhoneBanner(context, "Couldn't open the hook.");
       }
     } finally {
       if (current()) setState(() => _busy = false);
@@ -173,76 +168,9 @@ class _HooksPageState extends State<HooksPage> {
       }),
     ),
     failure: row['enabled'] == true
-        ? "Couldn't turn the hook off. Try again."
-        : "Couldn't turn the hook on. Try again.",
+        ? "Couldn't turn the hook off."
+        : "Couldn't turn the hook on.",
   );
-
-  Future<void> _move(Map<String, dynamic> row, int order) => _change(
-    (machine) async => widget.bridge.saveHook(
-      machine,
-      jsonEncode({
-        'id': row['id'],
-        'expected_revision': row['revision'],
-        'mutation_id': await widget.bridge.hookIdentity(machine),
-        'draft': {...row['draft'] as Map, 'order': order},
-      }),
-    ),
-    failure: "Couldn't move the hook. Try again.",
-  );
-
-  Future<void> _remove(Map<String, dynamic> row) async {
-    final confirmed = await showFocusSettingsDialog<bool>(
-      context,
-      builder: (context) => AlertDialog(
-        title: const Text('Remove hook?'),
-        content: Text(
-          'Remove ${row['draft']['name']}? It stops running; its history is kept.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Remove hook'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed != true || !mounted) return;
-    await _change(
-      (machine) async => widget.bridge.deleteHook(
-        machine,
-        jsonEncode({
-          'id': row['id'],
-          'expected_revision': row['revision'],
-          'mutation_id': await widget.bridge.hookIdentity(machine),
-          'confirmed': true,
-        }),
-      ),
-      failure: "Couldn't delete the hook. Try again.",
-    );
-  }
-
-  Future<void> _duplicate(Map<String, dynamic> row) async {
-    Map<String, dynamic>? duplicate;
-    await _change((machine) async {
-      final id = await widget.bridge.hookIdentity(machine);
-      final response = await widget.bridge.duplicateHook(
-        machine,
-        jsonEncode({
-          'source_id': row['id'],
-          'expected_revision': row['revision'],
-          'new_id': id,
-          'mutation_id': id,
-        }),
-      );
-      duplicate = jsonDecode(response) as Map<String, dynamic>;
-      return response;
-    }, failure: "Couldn't copy the hook. Try again.");
-    if (mounted && duplicate != null) await _edit(row: duplicate);
-  }
 
   Future<void> _import() async {
     final machine = _machine;
@@ -256,161 +184,171 @@ class _HooksPageState extends State<HooksPage> {
     bool busy = false;
     await showFocusSettingsDialog<void>(
       context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => PopScope(
-          canPop: !busy,
-          child: AlertDialog(
-            title: const Text('Review import'),
-            content: SizedBox(
-              width: 360,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Text(
-                      'Paste a JSON list of hooks. Imported hooks start off.',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: text,
-                      enabled: !busy && !uncertain,
-                      minLines: 5,
-                      maxLines: 10,
-                      style: const TextStyle(
-                        fontFamily: 'Phone Mono',
-                        fontSize: 12,
+      builder: (context) => DisposeWhenGone(
+        notifiers: [text],
+        child: StatefulBuilder(
+          builder: (context, update) => PopScope(
+            canPop: !busy,
+            child: AlertDialog(
+              title: const Text('Import hooks'),
+              content: SizedBox(
+                width: 360,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'Imported hooks start off',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: KantoColors.of(context).textMuted,
+                        ),
                       ),
-                      onChanged: (_) => update(() {
-                        preview = null;
-                        error = null;
-                      }),
-                    ),
-                    TextButton(
-                      onPressed: busy || uncertain
-                          ? null
-                          : () {
-                              try {
-                                final value = jsonDecode(text.text);
-                                if (value is! List ||
-                                    value.isEmpty ||
-                                    value.length > 32 ||
-                                    value.any(
-                                      (e) => e is! Map || e['action'] is! Map,
-                                    )) {
-                                  throw const FormatException();
-                                }
-                                update(() {
-                                  preview = value;
-                                  error = null;
-                                });
-                              } on FormatException {
-                                update(() {
-                                  preview = null;
-                                  error = 'That JSON is not valid.';
-                                });
-                              }
-                            },
-                      child: const Text('Preview definitions'),
-                    ),
-                    if (preview != null)
-                      for (final draft in preview!)
-                        ExpansionTile(
-                          title: Text(
-                            [
-                                  draft['name'],
-                                  hookEventLabel(draft['event']),
-                                  hookActionLabel(draft['action']),
-                                  'disabled after import',
-                                ]
-                                .where(
-                                  (part) => part is String && part.isNotEmpty,
-                                )
-                                .join(' · '),
-                            style: const TextStyle(fontSize: 12),
+                      const SizedBox(height: 12),
+                      PhoneField(
+                        label: 'Hooks as JSON',
+                        child: TextField(
+                          controller: text,
+                          enabled: !busy && !uncertain,
+                          minLines: 5,
+                          maxLines: 10,
+                          style: const TextStyle(
+                            fontFamily: 'Phone Mono',
+                            fontSize: 12,
                           ),
-                          children: [
-                            SelectableText(
-                              const JsonEncoder.withIndent('  ').convert(draft),
-                              style: const TextStyle(
-                                fontFamily: 'Phone Mono',
-                                fontSize: 11,
-                              ),
+                          onChanged: (_) => update(() {
+                            preview = null;
+                            error = null;
+                          }),
+                        ),
+                      ),
+                      if (error != null || uncertain)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            uncertain ? "Couldn't confirm the import." : error!,
+                            style: TextStyle(
+                              color: KantoColors.of(context).danger,
                             ),
+                          ),
+                        ),
+                      if (preview != null) ...[
+                        const SizedBox(height: 12),
+                        PhoneSettingsCard(
+                          children: [
+                            for (final draft in preview!)
+                              PhoneSettingsTile(
+                                title: '${draft['name'] ?? ''}',
+                                subtitle: [
+                                  hookEventLabel(draft['event']),
+                                  if (draft['action'] is Map)
+                                    hookActionLabel(draft['action'] as Map),
+                                  'disabled after import',
+                                ].where((part) => part.isNotEmpty).join(' · '),
+                              ),
                           ],
                         ),
-                    if (error != null || uncertain)
-                      Text(
-                        uncertain ? "Couldn't confirm the import." : error!,
-                        style: TextStyle(color: KantoColors.of(context).danger),
-                      ),
-                  ],
+                      ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: busy ? null : () => Navigator.pop(context),
-                child: const Text('Back — keep import text'),
-              ),
-              if (preview != null)
-                FilledButton(
-                  onPressed: busy || uncertain
-                      ? null
-                      : () async {
-                          update(() {
-                            busy = true;
-                            error = null;
-                          });
-                          try {
-                            final requests = <Map<String, dynamic>>[];
-                            for (final draft in preview!) {
-                              final id = await bridge.hookIdentity(machine);
-                              requests.add({
-                                'id': id,
-                                'expected_revision': 0,
-                                'mutation_id': id,
-                                'draft': draft,
-                              });
-                            }
-                            if (!context.mounted ||
-                                !mounted ||
-                                _machine != machine ||
-                                widget.bridge != bridge) {
-                              if (context.mounted) Navigator.pop(context);
-                              return;
-                            }
-                            _importRequests[machine] = requests;
-                            await bridge.importHooks(
-                              machine,
-                              jsonEncode({'definitions': requests}),
-                            );
-                            _importRequests.remove(machine);
-                            if (context.mounted) Navigator.pop(context);
-                          } catch (_) {
-                            if (context.mounted) {
-                              update(() {
-                                uncertain = _importRequests.containsKey(
-                                  machine,
+              actions: [
+                TextButton(
+                  onPressed: busy ? null : () => Navigator.pop(context),
+                  child: const Text('Cancel'),
+                ),
+                if (preview == null)
+                  FilledButton(
+                    onPressed: busy || uncertain || text.text.trim().isEmpty
+                        ? null
+                        : () async {
+                            update(() {
+                              busy = true;
+                              error = null;
+                            });
+                            try {
+                              final parsed = await bridge.previewHookImport(
+                                text.text,
+                              );
+                              if (context.mounted) {
+                                update(
+                                  () => preview = jsonDecode(parsed) as List,
                                 );
-                                if (!uncertain) {
-                                  error = "Couldn't import. Try again.";
-                                }
-                                busy = false;
-                              });
+                              }
+                            } catch (_) {
+                              if (context.mounted) {
+                                update(() => error = 'That JSON is not valid.');
+                              }
+                            } finally {
+                              if (context.mounted) update(() => busy = false);
                             }
-                          }
-                        },
-                  child: Text(busy ? 'Importing…' : 'Import disabled hooks'),
-                ),
-            ],
+                          },
+                    child: const Text('Preview'),
+                  ),
+                if (preview != null)
+                  FilledButton(
+                    onPressed: busy || uncertain
+                        ? null
+                        : () async {
+                            update(() {
+                              busy = true;
+                              error = null;
+                            });
+                            try {
+                              final requests = <Map<String, dynamic>>[];
+                              for (final draft in preview!) {
+                                final id = await bridge.hookIdentity(machine);
+                                requests.add({
+                                  'id': id,
+                                  'expected_revision': 0,
+                                  'mutation_id': id,
+                                  'draft': draft,
+                                });
+                              }
+                              if (!context.mounted ||
+                                  !mounted ||
+                                  _machine != machine ||
+                                  widget.bridge != bridge) {
+                                if (context.mounted) Navigator.pop(context);
+                                return;
+                              }
+                              _importRequests[machine] = requests;
+                              await bridge.importHooks(
+                                machine,
+                                jsonEncode({'definitions': requests}),
+                              );
+                              _importRequests.remove(machine);
+                              if (context.mounted) Navigator.pop(context);
+                            } catch (failure) {
+                              if (failure == SettingsSaveRefusal.hookRefused) {
+                                _importRequests.remove(machine);
+                              }
+                              if (context.mounted) {
+                                update(() {
+                                  uncertain = _importRequests.containsKey(
+                                    machine,
+                                  );
+                                  busy = false;
+                                });
+                                if (!uncertain) {
+                                  showPhoneBanner(context, "Couldn't import.");
+                                }
+                              }
+                            }
+                          },
+                    child: Text(
+                      busy ? 'Importing…' : 'Import ${preview!.length}',
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
     );
     _importText[machine] = text.text;
-    text.dispose();
     if (mounted && _machine == machine) await _load();
   }
 
@@ -422,92 +360,76 @@ class _HooksPageState extends State<HooksPage> {
     return text.isEmpty ? null : text;
   }
 
+  // A template counts as added once a hook has its event and action kind.
+  bool _templateAdded(int template, List<Map<String, dynamic>> rows) {
+    final draft = newHookDraft(template);
+    return rows.any(
+      (row) =>
+          row['draft']['event'] == draft['event'] &&
+          row['draft']['action']['kind'] == draft['action']['kind'],
+    );
+  }
+
+  // Add hook: the templates not added yet, then a blank hook and Import JSON.
+  Future<void> _add() async {
+    final rows = _rows ?? const <Map<String, dynamic>>[];
+    final picked = await showPhoneChoiceSheet<String>(
+      context,
+      title: 'Add hook',
+      choices: [
+        for (var i = 0; i < hookTemplates.length; i++)
+          if (!_templateAdded(i, rows))
+            PhoneChoice(
+              'template:$i',
+              hookTemplates[i].$1,
+              description: hookTemplates[i].$2,
+              icon: hookTemplates[i].$3,
+            ),
+        const PhoneChoice('blank', 'Blank hook', icon: 'bolt'),
+        const PhoneChoice('import', 'Import JSON…', icon: 'download'),
+      ],
+    );
+    if (!mounted || picked == null) return;
+    if (picked == 'import') return _import();
+    await _edit(
+      template: picked == 'blank' ? null : int.parse(picked.substring(9)),
+    );
+  }
+
+  // Order is changed from the hook's own page (⋯ › Move up / Move down), so
+  // a row keeps only its switch.
   Widget _row(Map<String, dynamic> row, int index) {
     final draft = row['draft'] as Map;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: PhoneSettingsCard(
-        children: [
-          PhoneSettingsTile(
-            title: draft['name'] as String,
-            subtitle: _hookDetails(draft),
-            icon: Icons.hub_outlined,
-            onTap: _busy ? null : () => _edit(row: row),
-            trailing: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: 'Move hook up',
-                  onPressed: _busy || index == 0
-                      ? null
-                      : () => _move(
-                          row,
-                          (_rows![index - 1]['draft']['order'] as int) - 1,
-                        ),
-                  icon: const Icon(Icons.arrow_upward, size: 16),
-                ),
-                IconButton(
-                  tooltip: 'Move hook down',
-                  onPressed: _busy || index == _rows!.length - 1
-                      ? null
-                      : () => _move(
-                          row,
-                          (_rows![index + 1]['draft']['order'] as int) + 1,
-                        ),
-                  icon: const Icon(Icons.arrow_downward, size: 16),
-                ),
-                PhoneSettingsSwitch(
-                  value: row['enabled'] == true,
-                  onChanged: _busy ? null : (_) => _enable(row),
-                ),
-              ],
-            ),
-          ),
-          ExpansionTile(
-            expansionAnimationStyle: AnimationStyle.noAnimation,
-            title: const Text('More actions', style: TextStyle(fontSize: 11)),
-            children: [
-              Wrap(
-                spacing: 8,
-                children: [
-                  TextButton(
-                    onPressed: _busy
-                        ? null
-                        : () => Navigator.of(context).push<void>(
-                            PhoneSettingsRoute(
-                              reducedMotion: phoneSettingsReducedMotion(
-                                context,
-                              ),
-                              builder: (_) => HookActivityPage(
-                                bridge: widget.bridge,
-                                machineId: _machine!,
-                                row: row,
-                              ),
-                            ),
-                          ),
-                    child: const Text('Activity & test'),
-                  ),
-                  TextButton(
-                    onPressed: _busy ? null : () => _duplicate(row),
-                    child: const Text('Duplicate disabled'),
-                  ),
-                  TextButton(
-                    onPressed: _busy ? null : () => _remove(row),
-                    child: const Text('Remove…'),
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ],
+    final name = draft['name'] as String;
+    final colors = KantoColors.of(context);
+    return PhoneSettingsTile(
+      key: ValueKey('hook-${row['id']}'),
+      title: name,
+      subtitle: _hookDetails(draft),
+      iconWidget: MockIcon('bolt', size: 16, color: colors.textPrimary),
+      onTap: _busy ? null : () => _edit(row: row, index: index),
+      chevron: true,
+      trailing: Semantics(
+        label: 'Turn $name on or off',
+        child: PhoneSettingsSwitch(
+          value: row['enabled'] == true,
+          onChanged: _busy ? null : (_) => _enable(row),
+        ),
       ),
     );
   }
 
+  bool _matches(Map<String, dynamic> row) {
+    final draft = row['draft'] as Map;
+    return '${draft['name']} ${hookEventLabel(draft['event'])} ${hookActionLabel(draft['action'] as Map)}'
+        .toLowerCase()
+        .contains(_query.toLowerCase());
+  }
+
   @override
   Widget build(BuildContext context) {
-    final colors = KantoColors.of(context);
-    final enabled = !_busy && _machine != null;
+    final rows = _rows;
+    final searching = rows != null && rows.length > 5;
     return PhoneSettingsDetail(
       title: 'Hooks',
       surfaceColor: focusSettingsBackground(context),
@@ -519,109 +441,29 @@ class _HooksPageState extends State<HooksPage> {
         onChanged: _busy ? null : _selectMachine,
       ),
       children: [
-        TextField(
-          onChanged: (value) => setState(() => _query = value),
-          style: const TextStyle(fontSize: 13),
-          decoration: InputDecoration(
-            hintStyle: TextStyle(color: colors.textMuted),
-            hintText: 'Search hooks',
-            constraints: const BoxConstraints.tightFor(height: 39),
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 10,
-              vertical: 8,
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            OutlinedButton(
-              style: OutlinedButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-              ),
-              onPressed: enabled ? _import : null,
-              child: const Text('Import'),
-            ),
-            const SizedBox(width: 8),
-            FilledButton(
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                side: BorderSide(color: colors.border),
-              ),
-              onPressed: enabled ? _edit : null,
-              child: const Text('+ New hook'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 20),
         if (_machine == null)
           const SettingsNote('No machine is chosen.')
-        else if (_rows?.isEmpty == true)
-          const PhoneSettingsCard(
-            children: [
-              SizedBox(
-                height: 76,
-                child: Center(
-                  child: Text(
-                    'No hooks yet',
-                    style: TextStyle(fontSize: 13, color: Color(0xff989898)),
-                  ),
-                ),
-              ),
-            ],
-          )
-        else if (_rows != null)
-          for (var i = 0; i < _rows!.length; i++)
-            if ('${_rows![i]['draft']['name']} ${hookEventLabel(_rows![i]['draft']['event'] as String)} ${hookActionLabel(_rows![i]['draft']['action'] as Map)}'
-                .toLowerCase()
-                .contains(_query.toLowerCase()))
-              _row(_rows![i], i),
-        const SizedBox(height: 26),
-        Padding(
-          padding: const EdgeInsets.only(left: 9, bottom: 12),
-          child: Text(
-            'Add from a template',
-            style: TextStyle(fontSize: 11, color: colors.textMuted),
-          ),
-        ),
-        for (var i = 0; i < hookTemplates.length; i++)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 10),
-            child: PhoneSettingsCard(
-              children: [
-                InkWell(
-                  onTap: enabled ? () => _edit(template: i) : null,
-                  child: SizedBox(
-                    height: 90,
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          hookTemplates[i].$3,
-                          Text(
-                            hookTemplates[i].$1,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w400,
-                            ),
-                          ),
-                          Text(
-                            hookTemplates[i].$2,
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: colors.textMuted,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ],
+        else if (rows != null) ...[
+          if (searching) ...[
+            PhoneSearchField(
+              hint: 'Search hooks',
+              onChanged: (value) => setState(() => _query = value),
             ),
+            const SizedBox(height: 10.8),
+          ],
+          PhoneSettingsCard(
+            iconRows: true,
+            children: [
+              for (var i = 0; i < rows.length; i++)
+                if (!searching || _matches(rows[i])) _row(rows[i], i),
+              if (rows.isEmpty)
+                const PhoneEmptyLine('No hooks yet')
+              else if (searching && !rows.any(_matches))
+                const PhoneEmptyLine('No hooks match'),
+              PhoneAddRow(label: 'Add hook', onTap: _busy ? null : _add),
+            ],
           ),
+        ],
       ],
     );
   }

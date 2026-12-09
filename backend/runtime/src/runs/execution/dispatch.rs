@@ -98,14 +98,47 @@ pub(crate) async fn reserve_model(context: &RunContext<'_>, run: &str) -> anyhow
     {
         return crate::tasks::limits::reserve_model(context.database, run).await;
     }
-    match crate::storage::db::queries::tasks::reserve_shared_effect(
+    let reserved = crate::storage::db::queries::tasks::reserve_shared_effect(
         context.database,
         run,
         true,
         false,
     )
-    .await?
-    {
+    .await?;
+    require_chat_model_reservation(reserved)
+}
+
+/// Debit in the same writer as the realtime transcription's first dispatch.
+pub(crate) async fn reserve_model_in(
+    tx: &mut crate::storage::db::Transaction<'_>,
+    run: &str,
+    task: bool,
+) -> anyhow::Result<Option<bool>> {
+    if task {
+        if let Some(reserved) =
+            crate::runs::admission::delegated_connectors::reserve_in(tx, run, true).await?
+        {
+            return Ok(Some(reserved));
+        }
+    }
+    crate::storage::db::queries::tasks::reserve_shared_effect_in(tx, run, true, task).await
+}
+
+pub(crate) async fn require_model_reservation(
+    database: &Database,
+    run: &str,
+    task: bool,
+    reserved: Option<bool>,
+) -> anyhow::Result<()> {
+    if task {
+        crate::tasks::limits::require_reservation(database, run, reserved).await
+    } else {
+        require_chat_model_reservation(reserved)
+    }
+}
+
+fn require_chat_model_reservation(reserved: Option<bool>) -> anyhow::Result<()> {
+    match reserved {
         Some(true) => Ok(()),
         Some(false) => anyhow::bail!(
             "Accepted shared model-attempt or elapsed limit reached; no provider request was sent."

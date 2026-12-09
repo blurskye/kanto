@@ -63,6 +63,71 @@ CREATE TABLE browser_profile_grants(
             primary key(owner_id,profile)
         );
 CREATE TABLE canonical_schema_migrations (version bigint primary key, name text not null, applied_at bigint not null);
+-- Versions recorded by the canonical migration sequence before the
+-- October 21 schema fold (4883538cc1f). Later migrations run on this fixture.
+INSERT INTO canonical_schema_migrations VALUES
+    (1,'chat_core',1),
+    (2,'app_preferences',1),
+    (3,'app_metadata',1),
+    (4,'agent_runs',1),
+    (5,'attachments',1),
+    (6,'memory',1),
+    (8,'legacy_columns',1),
+    (9,'composer_stick_to_bottom',1),
+    (10,'subagent_preferences',1),
+    (11,'provider_message_payloads',1),
+    (12,'skill_preferences',1),
+    (13,'tool_presentations',1),
+    (14,'agent_run_lifecycle',1),
+    (15,'bot_threads',1),
+    (16,'message_attachments',1),
+    (17,'executable_tasks',1),
+    (18,'task_controls_and_delivery',1),
+    (19,'reasoning_protocol',1),
+    (24,'model_settings',1),
+    (25,'chat_access_scope',1),
+    (26,'git_operation_journal',1),
+    (31,'composer_drafts',1),
+    (710041,'settings_data_maintenance_scoped_previews',1),
+    (710043,'settings_media_operation_custody',1),
+    (710044,'settings_chat_pool_selection',1),
+    (710045,'installed_wasm_instructions_mcp_and_tool_policy',1),
+    (710046,'sender_scoped_connector_admission_v1',1),
+    (710047,'accepted_settings_chat_effect_budgets',1),
+    (710048,'settings_reset_shared_authority',1),
+    (710049,'settings_provider_http_identity',1),
+    (710050,'settings_device_committed_notifications',1),
+    (710051,'settings_guarded_installation_updates',1),
+    (71009701,'connector_device_grant_origins_v1',1),
+    (71009702,'connector_terminal_reply_capture_v1',1),
+    (71009703,'schedule_effect_authority_captures_v1',1),
+    (71010111,'accepted_single_provider_operations',1),
+    (71010601,'composer_submission_receipts',1),
+    (71012001,'configuration_original_operations',1),
+    (71012002,'configuration_original_operations_owner_index',1),
+    (71012101,'run_original_authority_roots_v1',1),
+    (71012102,'run_original_authority_bindings_v1',1),
+    (71012103,'run_original_authority_worker_checkout_v1',1),
+    (71012201,'memory_original_intent_receipts_v1',1),
+    (71012202,'memory_original_scope_epochs_v1',1),
+    (71013201,'memory_original_exact_local_intent_v1',1),
+    (71013401,'memory_provider_embedding_spaces_v1',1),
+    (71014601,'engine_readable_publication_v1',1),
+    (71014901,'engine_mcp_call_receipts_v1',1),
+    (71015101,'bot_revisions',1),
+    (71015301,'root_reports_v1',1),
+    (71015421,'media_operation_cancellation',1),
+    (71015601,'browser_profile_grants',1),
+    (71015609,'conversation_calls',1),
+    (71016801,'protected_provider_sessions_v1',1),
+    (71016901,'workflow_definition_versions',1),
+    (71016902,'workflow_run_pause_v1',1),
+    (71019101,'media_pending_cancellations',1),
+    (71019201,'browser_downloads',1),
+    (71019202,'schedule_event_occurrences_v1',1),
+    (71019301,'media_remote_jobs_and_original_proof_v1',1),
+    (71019401,'media_operation_view_projection',1),
+    (71019402,'chat_workspaces',1);
 CREATE TABLE chat_context_usage (chat_id integer primary key references chats(id) on delete cascade,provider_id text not null,model_id text not null,input_tokens integer not null,output_tokens integer not null,context_window integer,input_cost real,output_cost real,cache_read_cost real,cache_write_cost real,updated_at text not null default current_timestamp);
 CREATE TABLE chat_engine_sessions (chat_id integer not null references chats(id) on delete cascade, engine text not null, session_id text not null, primary key(chat_id, engine));
 CREATE TABLE chat_goals (chat_id bigint primary key references chats(id) on delete cascade, revision bigint not null check(revision > 0), value text);
@@ -291,6 +356,10 @@ CREATE TABLE workflow_definitions(id text not null,principal_id text not null re
 CREATE TABLE workflows (id integer primary key autoincrement,title text not null,location text,created_at text not null default current_timestamp,updated_at text not null default current_timestamp);
 CREATE TABLE workspace_selections(principal_id text primary key, workspace_id text not null references workspaces(id));
 CREATE TABLE workspaces(id text primary key, principal_id text not null, label text not null, path text not null, device text not null, inode text not null);
+
+-- Default rows inserted by the historical maintenance migration.
+INSERT INTO maintenance_retention VALUES (1,1,90);
+INSERT INTO infrastructure_write_gate VALUES (1,1,NULL,NULL,'idle');
 CREATE INDEX agent_runs_chat_idx on agent_runs(chat_id);
 CREATE INDEX agent_runs_parent_idx on agent_runs(parent_run_id);
 CREATE UNIQUE INDEX agent_runs_previous_run_unique on agent_runs(previous_run_id) where previous_run_id is not null;

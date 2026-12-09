@@ -56,11 +56,28 @@ async fn write_configuration(
     granted_tools: Vec<String>,
     instructions_granted: bool,
 ) -> Result<PhoneExtensionView, String> {
+    let reference = ExtensionRef::from(reference);
+    let mut after = None;
+    let policy_revision = loop {
+        let page = connection.list_extensions(after).await.map_err(describe)?;
+        if let Some(current) = page
+            .items
+            .into_iter()
+            .find(|item| item.reference == reference)
+        {
+            break current.policy_revision;
+        }
+        after = page.next_after;
+        if after.is_none() {
+            return Err(describe(kanto_client::connection::ClientError::Conflict));
+        }
+    };
     connection
         .configure_extension(ConfigureExtension {
-            reference: reference.into(),
+            reference,
             enabled,
-            granted_tools,
+            policy_revision,
+            allowed_tools: granted_tools,
             instructions_granted,
         })
         .await
@@ -154,7 +171,7 @@ impl From<ExtensionView> for PhoneExtensionView {
             kind: extension_kind_label(value.kind).to_owned(),
             enabled: value.enabled,
             available_tools: value.available_tools,
-            granted_tools: value.granted_tools,
+            granted_tools: value.allowed_tools,
             instructions_granted: value.instructions_granted,
             digest: value.digest,
             versions: value.versions,
@@ -174,22 +191,33 @@ mod tests {
     #[tokio::test]
     async fn extension_configuration_sends_only_the_selected_grants_and_intent() {
         let connection = InProcessConnection::from_dispatch(|path, body, _| {
-            assert_eq!(path, "/api/settings/extensions/configure");
-            assert_eq!(
-                body["request"],
-                json!({
-                    "reference":{"id":"plugin","revision":7},
-                    "enabled":false,"granted_tools":["read"],"instructions_granted":false
-                })
-            );
-            let view = json!({
-                "reference":{"id":"plugin","revision":8},"name":"Plugin","version":"2",
-                "kind":"wasm","enabled":false,"granted_tools":["read"],"instructions_granted":false,
-                "available_tools":["read","write"],"digest":"hash","versions":[7,8]
-            });
+            let response = match path {
+                "/api/settings/extensions/list" => json!({
+                    "items":[{
+                        "reference":{"id":"plugin","revision":7},"name":"Plugin","version":"2",
+                        "kind":"wasm","enabled":false,"policy_revision":5,"allowed_tools":[],
+                        "instructions_granted":false,"available_tools":["read","write"],"digest":"hash","versions":[7]
+                    }],"next_after":null
+                }),
+                "/api/settings/extensions/configure" => {
+                    assert_eq!(
+                        body["request"],
+                        json!({
+                            "reference":{"id":"plugin","revision":7},
+                            "enabled":false,"policy_revision":5,"allowed_tools":["read"],"instructions_granted":false
+                        })
+                    );
+                    json!({
+                        "reference":{"id":"plugin","revision":8},"name":"Plugin","version":"2",
+                        "kind":"wasm","enabled":false,"policy_revision":6,"allowed_tools":["read"],"instructions_granted":false,
+                        "available_tools":["read","write"],"digest":"hash","versions":[7,8]
+                    })
+                }
+                _ => panic!("unexpected request: {path}"),
+            };
             Box::pin(async move {
                 Ok(InProcessBody::from_bytes(
-                    serde_json::to_vec(&view).unwrap(),
+                    serde_json::to_vec(&response).unwrap(),
                 ))
             })
         });
@@ -218,7 +246,7 @@ mod tests {
                     );
                     let stale = json!({
                         "reference":{"id":"plugin","revision":7},"name":"Plugin","version":"1",
-                        "kind":"wasm","enabled":false,"granted_tools":[],"instructions_granted":false,
+                        "kind":"wasm","enabled":false,"policy_revision":0,"allowed_tools":[],"instructions_granted":false,
                         "available_tools":[],"digest":"hash","versions":[3,7]
                     });
                     Box::pin(async move {

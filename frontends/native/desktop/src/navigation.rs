@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::{
     div, hsla, point, prelude::*, BoxShadow, ClickEvent, Context, Entity, EventEmitter, Focusable,
-    IntoElement, KeyDownEvent, MouseButton, Render, SharedString, Window,
+    IntoElement, KeyDownEvent, MouseButton, Render, ScrollHandle, SharedString, Window,
 };
 
 pub(crate) const SEARCH_ROW_RADIUS: f32 = 4.;
@@ -17,9 +17,9 @@ pub(crate) const SEARCH_ROW_RADIUS: f32 = 4.;
 pub enum Command {
     Stop,
     NewChat,
+    AddProject,
     FocusComposer,
     Search,
-    Projects,
     Shortcuts,
     Reasoning,
     Copy,
@@ -28,6 +28,7 @@ pub enum Command {
     FocusUp,
     FocusRight,
     Sidebar,
+    Dashboard,
     Model,
     Agent,
     Effort,
@@ -43,16 +44,34 @@ pub enum Command {
     AddressBar,
     NextSubagent,
     MainChat,
+    PageBack,
+    PageForward,
+    PageReload,
+    Files,
+    GoToFile,
+    PreviousFile,
+    NextFile,
+    CloseFile,
+    TerminalBelow,
+    ShowSubagents,
+}
+
+/// What the open side panel shows, for the leader's Website and Editor groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelShows {
+    Website,
+    Editor,
 }
 
 impl Command {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 39] = [
         Self::Stop,
         Self::NewChat,
+        Self::AddProject,
         Self::FocusComposer,
         Self::Search,
-        Self::Projects,
         Self::Sidebar,
+        Self::Dashboard,
         Self::Model,
         Self::Agent,
         Self::Effort,
@@ -75,26 +94,37 @@ impl Command {
         Self::AddressBar,
         Self::NextSubagent,
         Self::MainChat,
+        Self::ShowSubagents,
+        Self::PageBack,
+        Self::PageForward,
+        Self::PageReload,
+        Self::Files,
+        Self::GoToFile,
+        Self::PreviousFile,
+        Self::NextFile,
+        Self::CloseFile,
+        Self::TerminalBelow,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Stop => "Stop generating",
             Self::NewChat => "New chat",
+            Self::AddProject => "Add project",
             Self::FocusComposer => "Focus composer",
             Self::Search => "Search chats",
-            Self::Projects => "Search projects",
             Self::Shortcuts => "All shortcuts",
-            Self::Reasoning => "Toggle reasoning",
+            Self::Reasoning => "Show thinking",
             Self::Copy => "Copy last response",
             Self::FocusLeft => "Focus left",
             Self::FocusDown => "Focus down",
             Self::FocusUp => "Focus up",
             Self::FocusRight => "Focus right",
             Self::Sidebar => "Sidebar",
+            Self::Dashboard => "Dashboard",
             Self::Model => "Choose model",
             Self::Agent => "Choose main agent",
-            Self::Effort => "Choose thinking",
+            Self::Effort => "Choose effort",
             Self::Settings => "Settings",
             Self::Tools => "Cycle tool view",
             Self::CloseTab => "Close tab",
@@ -107,32 +137,62 @@ impl Command {
             Self::AddressBar => "Address bar",
             Self::NextSubagent => "Next subagent",
             Self::MainChat => "Main chat",
+            Self::PageBack => "Back",
+            Self::PageForward => "Forward",
+            Self::PageReload => "Reload",
+            Self::Files => "Files",
+            Self::GoToFile => "Go to file",
+            Self::PreviousFile => "Previous file",
+            Self::NextFile => "Next file",
+            Self::CloseFile => "Close file",
+            Self::TerminalBelow => "Terminal below",
+            Self::ShowSubagents => "Show subagents",
         }
     }
-    pub fn shortcut(self) -> &'static str {
+    pub fn shortcut(self) -> Option<String> {
+        let action = shortcut_catalog()
+            .find(|spec| Self::from_shortcut(spec.action) == Some(self))?
+            .action;
+        crate::settings::shortcut_label(action)
+    }
+
+    fn needs_chat(self) -> bool {
+        matches!(
+            self,
+            Self::Stop
+                | Self::FocusComposer
+                | Self::Reasoning
+                | Self::Copy
+                | Self::FocusDown
+                | Self::FocusUp
+                | Self::FocusRight
+                | Self::Model
+                | Self::Agent
+                | Self::Effort
+                | Self::Tools
+                | Self::SidePanel
+                | Self::AddressBar
+                | Self::NextSubagent
+                | Self::MainChat
+                | Self::ShowSubagents
+        ) || self.panel().is_some()
+    }
+
+    /// The panel tab a Website or Editor command acts on; it is offered only while the panel
+    /// shows that tab (mock leaderGroups).
+    pub fn panel(self) -> Option<PanelShows> {
         match self {
-            Self::Stop => "Esc",
-            Self::NewChat => "Ctrl+Shift+O",
-            Self::FocusComposer => "Ctrl+Shift+L",
-            Self::Search => "Ctrl+F",
-            Self::Projects => "Ctrl+Shift+F",
-            Self::Shortcuts => "Ctrl+/",
-            Self::Reasoning => "Ctrl+T",
-            Self::Copy => "Ctrl+Shift+C",
-            Self::FocusLeft => "Ctrl+H",
-            Self::FocusDown => "Ctrl+J",
-            Self::FocusUp => "Ctrl+K",
-            Self::FocusRight => "Ctrl+L",
-            Self::Sidebar => "Ctrl+B",
-            Self::Model => "Ctrl+Shift+M",
-            Self::Agent => "Ctrl+Shift+A",
-            Self::Effort => "Ctrl+Shift+T",
-            Self::Settings => "Ctrl+,",
-            Self::Tools => "Ctrl+O",
-            Self::Commands => "Ctrl+Shift+P",
-            _ => "",
+            Self::PageBack | Self::PageForward | Self::PageReload => Some(PanelShows::Website),
+            Self::Files
+            | Self::GoToFile
+            | Self::PreviousFile
+            | Self::NextFile
+            | Self::CloseFile
+            | Self::TerminalBelow => Some(PanelShows::Editor),
+            _ => None,
         }
     }
+
     pub fn category(self) -> Option<Category> {
         match self {
             Self::Model => Some(Category::Model),
@@ -147,10 +207,11 @@ impl Command {
             RunStop => Self::Stop,
             CommandPalette => Self::Commands,
             NewChat => Self::NewChat,
+            AddProject => Self::AddProject,
             FocusComposer => Self::FocusComposer,
             SearchChats => Self::Search,
-            SearchProjects => Self::Projects,
             ToggleSidebar => Self::Sidebar,
+            OpenDashboard => Self::Dashboard,
             SelectModel => Self::Model,
             SelectMainAgent => Self::Agent,
             SelectThinking => Self::Effort,
@@ -171,6 +232,16 @@ impl Command {
             FocusAddress => Self::AddressBar,
             NextSubagent => Self::NextSubagent,
             MainChat => Self::MainChat,
+            ShowSubagents => Self::ShowSubagents,
+            PageBack => Self::PageBack,
+            PageForward => Self::PageForward,
+            PageReload => Self::PageReload,
+            FocusFiles => Self::Files,
+            GoToFile => Self::GoToFile,
+            PreviousFile => Self::PreviousFile,
+            NextFile => Self::NextFile,
+            CloseFile => Self::CloseFile,
+            TerminalBelow => Self::TerminalBelow,
             _ => return None,
         })
     }
@@ -183,9 +254,11 @@ pub enum PaletteEvent {
 }
 pub struct Palette {
     chat: Option<Entity<crate::chat::ChatView>>,
+    run_active: bool,
     _run: Option<gpui::Subscription>,
     input: Entity<TextInput>,
-    highlighted: usize,
+    highlighted: Option<Command>,
+    scroll: ScrollHandle,
     opened: bool,
     closing: Option<(std::time::Instant, PaletteEvent)>,
     entered: std::time::Instant,
@@ -193,24 +266,37 @@ pub struct Palette {
 impl EventEmitter<PaletteEvent> for Palette {}
 impl Palette {
     pub fn new(chat: Option<Entity<crate::chat::ChatView>>, cx: &mut Context<Self>) -> Self {
-        let run = chat
-            .as_ref()
-            .map(|chat| cx.observe(chat, |_, _, cx| cx.notify()));
+        let run_active = chat.as_ref().is_some_and(|chat| chat.read(cx).running());
+        let run = chat.as_ref().map(|chat| {
+            cx.observe(chat, |palette, chat, cx| {
+                let running = chat.read(cx).running();
+                if running != palette.run_active {
+                    palette.run_active = running;
+                    let rows = palette.rows(cx);
+                    if let Some(index) = palette.highlighted_index(&rows) {
+                        palette.select(&rows, index);
+                    }
+                    cx.notify();
+                }
+            })
+        });
         let input = cx.new(|cx| TextInput::new(cx, "Search commands…", false, false));
         cx.subscribe(&input, |this: &mut Self, _, event: &InputEvent, cx| {
             if this.closing.is_some() {
                 return;
             }
+            let rows = this.rows(cx);
+            let index = this.highlighted_index(&rows);
             match event {
-                InputEvent::Changed => this.highlighted = 0,
-                InputEvent::Up => this.highlighted = this.highlighted.saturating_sub(1),
-                InputEvent::Down => {
-                    this.highlighted =
-                        (this.highlighted + 1).min(this.rows(cx).len().saturating_sub(1))
-                }
+                InputEvent::Changed => this.select(&rows, 0),
+                InputEvent::Up => this.select(&rows, index.unwrap_or(0).saturating_sub(1)),
+                InputEvent::Down => this.select(
+                    &rows,
+                    (index.unwrap_or(0) + 1).min(rows.len().saturating_sub(1)),
+                ),
                 InputEvent::Submit => {
-                    if let Some(command) = this.rows(cx).get(this.highlighted) {
-                        this.close(PaletteEvent::Choose(*command), cx);
+                    if let Some(command) = index.map(|index| rows[index]) {
+                        this.close(PaletteEvent::Choose(command), cx);
                     }
                 }
             }
@@ -219,19 +305,30 @@ impl Palette {
         .detach();
         Self {
             chat,
+            run_active,
             _run: run,
             input,
-            highlighted: 0,
+            highlighted: None,
+            scroll: ScrollHandle::new(),
             opened: true,
             closing: None,
             entered: std::time::Instant::now(),
         }
     }
     pub(crate) fn close(&mut self, event: PaletteEvent, cx: &mut Context<Self>) {
+        self.close_with_motion(event, crate::settings::prefs::reduces_motion(), cx);
+    }
+
+    pub(crate) fn close_with_motion(
+        &mut self,
+        event: PaletteEvent,
+        reduce_motion: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.closing.is_some() {
             return;
         }
-        if crate::settings::prefs::reduces_motion() {
+        if reduce_motion {
             cx.emit(event);
         } else {
             self.closing = Some((std::time::Instant::now(), event));
@@ -241,21 +338,45 @@ impl Palette {
     pub fn is_closing(&self) -> bool {
         self.closing.is_some()
     }
+    fn highlighted_index(&self, rows: &[Command]) -> Option<usize> {
+        self.highlighted
+            .and_then(|highlighted| rows.iter().position(|&command| command == highlighted))
+            .or_else(|| (!rows.is_empty()).then_some(0))
+    }
+
+    fn select(&mut self, rows: &[Command], index: usize) {
+        self.highlighted = rows.get(index).copied();
+        if self.highlighted.is_some() {
+            self.scroll.scroll_to_item(index + 1); // The heading is the first child.
+        }
+    }
+
     fn rows(&self, cx: &gpui::App) -> Vec<Command> {
+        let panel = self
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.read(cx).panel_shows(cx));
         matching_commands(
             self.input.read(cx).text(),
-            self.chat
-                .as_ref()
-                .is_some_and(|chat| chat.read(cx).running()),
+            self.chat.is_some(),
+            self.run_active,
+            panel,
         )
     }
 }
-fn matching_commands(query: &str, run_active: bool) -> Vec<Command> {
+fn matching_commands(
+    query: &str,
+    has_chat: bool,
+    run_active: bool,
+    panel: Option<PanelShows>,
+) -> Vec<Command> {
     let query = query.trim().to_lowercase();
     Command::ALL
         .into_iter()
         .filter(|command| {
-            (*command != Command::Stop || run_active)
+            (!command.needs_chat() || has_chat)
+                && (*command != Command::Stop || run_active)
+                && command.panel().is_none_or(|wanted| panel == Some(wanted))
                 && command.title().to_lowercase().contains(&query)
         })
         .collect()
@@ -296,6 +417,7 @@ impl Render for Palette {
             .id("command-rows")
             .max_h(px(432.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(4.))
             .pb(px(9.));
         rows = rows.child(
@@ -308,6 +430,7 @@ impl Render for Palette {
                 .child("Commands"),
         );
         let choices = self.rows(cx);
+        self.highlighted = self.highlighted_index(&choices).map(|index| choices[index]);
         if choices.is_empty() {
             rows = rows.child(
                 div()
@@ -316,7 +439,8 @@ impl Render for Palette {
                     .child("No matching commands."),
             );
         }
-        for (index, command) in choices.into_iter().enumerate() {
+        for command in choices {
+            let active = self.highlighted == Some(command);
             let focus = window
                 .use_keyed_state(
                     SharedString::from(format!("command-focus-{command:?}")),
@@ -329,7 +453,7 @@ impl Render for Palette {
             rows = rows.child(
                 crate::motion::feedback(
                     div().id(SharedString::from(format!("command-{command:?}"))),
-                    if self.highlighted == index {
+                    if active {
                         theme.hover
                     } else {
                         gpui::transparent_black()
@@ -339,11 +463,7 @@ impl Render for Palette {
                     theme.motion,
                 )
                 .foreground(
-                    if self.highlighted == index {
-                        theme.text
-                    } else {
-                        theme.secondary
-                    },
+                    if active { theme.text } else { theme.secondary },
                     theme.text,
                     theme.text,
                 )
@@ -360,25 +480,23 @@ impl Render for Palette {
                 .gap(px(8.))
                 .text_size(px(TEXT_BASE))
                 .line_height(px(19.))
-                .text_color(if self.highlighted == index {
-                    theme.text
-                } else {
-                    theme.secondary
-                })
+                .text_color(if active { theme.text } else { theme.secondary })
                 .cursor_pointer()
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    this.highlighted = index;
-                    cx.notify();
+                    if this.highlighted != Some(command) {
+                        this.highlighted = Some(command);
+                        cx.notify();
+                    }
                 }))
                 .child(div().w(px(16.)).flex_none())
                 .child(div().flex_1().child(command.title()))
-                .child(
+                .children(command.shortcut().map(|shortcut| {
                     div()
                         .text_size(px(9.9))
                         .line_height(px(15.))
                         .text_color(theme.muted)
-                        .child(command.shortcut()),
-                )
+                        .child(shortcut)
+                }))
                 .child(
                     div()
                         .absolute()
@@ -464,31 +582,54 @@ impl Render for Palette {
 
 use kanto_frontend_shared::commands::shortcuts::{shortcut_catalog, ShortcutAction};
 
+/// The leader menu's rows by group, as the mock's leaderGroups: Tabs, then Website or Editor
+/// while the panel shows that kind of tab, then General. Main chat keeps its key but has no row.
+fn leader_groups(panel: Option<PanelShows>) -> Vec<(&'static str, Vec<(&'static str, Command)>)> {
+    let group_of = |category: &'static str| match category {
+        "Tabs" | "Website" | "Editor" => category,
+        _ => "General",
+    };
+    ["Tabs", "Website", "Editor", "General"]
+        .into_iter()
+        .filter(|name| match *name {
+            "Website" => panel == Some(PanelShows::Website),
+            "Editor" => panel == Some(PanelShows::Editor),
+            _ => true,
+        })
+        .map(|name| {
+            let rows = shortcut_catalog()
+                .filter(|spec| group_of(spec.category) == name)
+                .filter_map(|spec| {
+                    Some((
+                        spec.action.leader_key()?,
+                        Command::from_shortcut(spec.action)?,
+                    ))
+                })
+                .filter(|(_, command)| *command != Command::MainChat)
+                .collect::<Vec<_>>();
+            (name, rows)
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
+}
+
 pub fn leader_menu(
     theme: Theme,
+    panel: Option<PanelShows>,
     on_choose: impl Fn(Command, &mut Window, &mut gpui::App) + Clone + 'static,
 ) -> impl IntoElement {
-    let mut groups = div().flex().gap(px(29.));
-    for name in ["Tabs", "General"] {
-        let commands = shortcut_catalog()
-            .filter(|spec| match name {
-                "Tabs" => spec.category == "Tabs",
-                _ => !matches!(spec.category, "Tabs" | "Website" | "Editor"),
-            })
-            .filter_map(|spec| {
-                Some((
-                    spec.action.leader_key()?,
-                    Command::from_shortcut(spec.action)?,
-                ))
-            })
-            .collect::<Vec<_>>();
-        if commands.is_empty() {
-            continue;
-        }
-        let mut group = div().flex().flex_col().gap(px(3.)).child(
+    // The mock's sizes at the desktop's 0.9: groups wrap 8px by 32px apart.
+    let mut groups = div()
+        .flex()
+        .flex_wrap()
+        .justify_center()
+        .gap_x(px(28.8))
+        .gap_y(px(7.2));
+    for (name, commands) in leader_groups(panel) {
+        let mut group = div().flex().flex_col().gap(px(2.7)).child(
             div()
-                .mb(px(4.))
-                .text_size(px(9.9))
+                .mb(px(3.6))
+                .text_size(px(10.8))
                 .line_height(px(14.))
                 .text_color(theme.muted)
                 .child(name),
@@ -504,21 +645,24 @@ pub fn leader_menu(
                     .on_click(move |_, window, cx| choose(command, window, cx))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .text_size(px(10.8))
+                    .gap(px(8.1))
+                    .text_size(px(11.7))
+                    .whitespace_nowrap()
                     .text_color(theme.secondary)
                     .child(
                         div()
                             .min_w(px(18.))
                             .h(px(18.))
-                            .px(px(4.))
+                            .px(px(3.6))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .border_1()
                             .border_color(theme.line)
-                            .rounded(px(5.))
-                            .text_center()
-                            .text_size(px(10.))
+                            .rounded(px(4.5))
+                            .text_size(px(10.8))
                             .text_color(theme.text)
-                            .child(key),
+                            .child(key.to_uppercase()),
                     )
                     .child(command.title()),
             );
@@ -527,20 +671,23 @@ pub fn leader_menu(
     }
     div()
         .absolute()
-        .bottom(px(14.))
+        .bottom(px(14.4))
         .left_0()
         .w_full()
+        .px(px(14.4))
         .flex()
         .justify_center()
         .child(
             div()
+                .debug_selector(|| "leader-menu".into())
+                .max_w_full()
                 .px(px(18.))
-                .py(px(11.))
+                .py(px(12.6))
                 .border_1()
                 .border_color(theme.line)
-                .rounded(px(12.))
+                .rounded(px(10.8))
                 .bg(theme.raised)
-                .shadow_lg()
+                .shadow(crate::theme::shadow(theme))
                 .child(groups),
         )
 }
@@ -554,9 +701,17 @@ mod tests {
     }
     #[test]
     fn palette_filters_real_commands_case_insensitively() {
-        assert_eq!(matching_commands("  MODEL ", false), vec![Command::Model]);
         assert_eq!(
-            matching_commands("tab", false),
+            matching_commands("  MODEL ", true, false, None),
+            vec![Command::Model]
+        );
+        assert!(matching_commands("model", false, false, None).is_empty());
+        assert_eq!(
+            matching_commands("focus composer", true, false, None),
+            vec![Command::FocusComposer]
+        );
+        assert_eq!(
+            matching_commands("tab", true, false, None),
             vec![
                 Command::CloseTab,
                 Command::PreviousTab,
@@ -564,13 +719,61 @@ mod tests {
                 Command::NewTab
             ]
         );
-        assert!(matching_commands("workflow", false).is_empty());
+        assert!(matching_commands("workflow", true, false, None).is_empty());
     }
     #[test]
-    fn palette_offers_stop_only_during_a_run() {
-        assert!(matching_commands("stop", false).is_empty());
-        assert_eq!(matching_commands("stop", true), vec![Command::Stop]);
+    fn removed_sidebar_search_has_no_native_command_or_shortcut() {
+        assert!(matching_commands("search projects", true, false, None).is_empty());
+        assert_eq!(Command::from_shortcut(ShortcutAction::SearchProjects), None);
+        assert_eq!(
+            matching_commands("search", true, false, None),
+            [Command::Search]
+        );
     }
+
+    #[test]
+    fn palette_offers_stop_only_during_a_run() {
+        assert!(matching_commands("stop", true, false, None).is_empty());
+        assert_eq!(
+            matching_commands("stop", true, true, None),
+            vec![Command::Stop]
+        );
+        assert!(matching_commands("stop", false, true, None).is_empty());
+    }
+    #[test]
+    fn panel_keys_show_only_for_the_tab_the_panel_shows() {
+        let names = |panel| {
+            leader_groups(panel)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(None), ["Tabs", "General"]);
+        assert_eq!(
+            names(Some(PanelShows::Website)),
+            ["Tabs", "Website", "General"]
+        );
+        assert_eq!(
+            names(Some(PanelShows::Editor)),
+            ["Tabs", "Editor", "General"]
+        );
+        let editor = leader_groups(Some(PanelShows::Editor));
+        let keys = editor[1].1.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(keys, ["e", "o", "[", "]", "x", "j"]);
+        let general = &editor[2].1;
+        assert!(general
+            .iter()
+            .any(|(_, command)| *command == Command::ShowSubagents));
+        assert!(general
+            .iter()
+            .all(|(_, command)| *command != Command::MainChat));
+        assert!(matching_commands("reload", true, false, None).is_empty());
+        assert_eq!(
+            matching_commands("reload", true, false, Some(PanelShows::Website)),
+            [Command::PageReload]
+        );
+    }
+
     #[test]
     fn every_leader_key_is_unique() {
         let keys: Vec<_> = shortcut_catalog()

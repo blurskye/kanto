@@ -1,11 +1,13 @@
 //! The tool registry: one frozen list of built-in tool definitions and the
 //! declaration surface (including JavaScript codemode). Dispatch
 //! lives with the execution layer.
-use crate::memory::tools::{memory_read_tool, memory_record_tool, memory_tools};
+use crate::memory::tools::{
+    memory_file_search_tool, memory_read_tool, memory_record_tool, memory_tools,
+};
 use crate::policy::access::{permits_agent_tool, PLAN_TOOLS};
 use crate::runs::workers::delegation_tool;
 use crate::tools::codemode::expose;
-use kanto_contracts::memory::MemoryMode;
+use kanto_contracts::memory::MemoryLayers;
 use kanto_contracts::providers::wire::ToolDefinition;
 
 /// Native project tool declarations.
@@ -37,6 +39,18 @@ pub fn tool(name: &str, description: &str, parameters: serde_json::Value) -> Too
     }
 }
 
+fn bot_project_selection() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 256},
+            "directory_id": {"type": "string", "minLength": 1, "maxLength": 256}
+        },
+        "oneOf": [{"required": ["name"]}, {"required": ["directory_id"]}]
+    })
+}
+
 pub fn builtin_tools() -> &'static [ToolDefinition] {
     static TOOLS: std::sync::OnceLock<Vec<ToolDefinition>> = std::sync::OnceLock::new();
     TOOLS.get_or_init(|| vec![
@@ -52,19 +66,22 @@ pub fn builtin_tools() -> &'static [ToolDefinition] {
         ),
         tool(
             "project_list",
-            "List the projects this bot can use, each with its folder and whether the bot works live or in a copy.",
+            "List the projects this bot can use, each with its directory ID, folder and whether the bot works live or in a copy.",
             json!({"type":"object","additionalProperties":false,"properties":{}}),
         ),
         tool(
             "project_open",
-            "Confirm the granted project this run works in, by its name from project_list. A run keeps the project it started with, so this cannot switch projects.",
-            json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1,"maxLength":256}},"required":["name"]}),
+            "Confirm the granted project this run works in. Pass either directory_id or a unique name from project_list. This cannot switch projects.",
+            bot_project_selection(),
         ),
         tool(
             "project_diff",
-            "Show what a granted project copy changed, as a git diff. Live projects and plain copies have no diff.",
-            json!({"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","minLength":1,"maxLength":256}},"required":["name"]}),
+            "Show what a granted project copy changed. Pass either directory_id or a unique name from project_list. Live projects and plain copies have no diff.",
+            bot_project_selection(),
         ),
+        crate::runs::project_agent::definition(),
+        #[cfg(target_os = "linux")]
+        crate::desktops::definition(),
         crate::runs::workers::list_definition(),
         crate::runs::workers::stop_definition(),
         crate::runs::workers::message_definition(),
@@ -81,7 +98,7 @@ pub fn builtin_tools() -> &'static [ToolDefinition] {
         tool(
             "glob",
             "Find files and directories by glob pattern; directories end in /. Searches recursively without following symlinks and skips common dependency/build directories. Results are sorted and project-relative. To list one directory, use pattern * with max_depth 1.",
-            json!({"type":"object","additionalProperties":false,"properties":{"pattern":{"type":"string","minLength":1,"maxLength":1024},"path":{"type":"string","default":"."},"max_results":{"type":"integer","minimum":1,"maximum":2000,"default":500},"max_depth":{"type":"integer","minimum":1,"description":"Directory levels to enter; 1 lists only what is directly under path."}},"required":["pattern"]}),
+            json!({"type":"object","additionalProperties":false,"properties":{"pattern":{"type":"string","minLength":1,"maxLength":1024},"path":{"type":"string","default":"."},"max_results":{"type":"integer","minimum":1,"maximum":2000,"default":500},"max_depth":{"type":"integer","minimum":1,"description":"Directory levels to enter; 1 lists only what is directly under path. Scans at most 64 levels."}},"required":["pattern"]}),
         ),
         tool(
             "grep",
@@ -116,7 +133,6 @@ pub fn builtin_tools() -> &'static [ToolDefinition] {
         ),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         command_definition(),
-        #[cfg(target_os = "linux")]
         crate::browser::tools::definition(),
         tool(
             "todo_write",
@@ -158,18 +174,21 @@ pub fn builtin_tools() -> &'static [ToolDefinition] {
 pub(crate) fn supported_tool_names() -> Vec<String> {
     let mut tools = builtin_tools().to_vec();
     tools.extend(crate::workflows::tools::definitions());
-    for mode in [MemoryMode::File, MemoryMode::Direct, MemoryMode::Agent] {
-        tools.extend(memory_tools(mode));
-    }
+    tools.extend(memory_tools(MemoryLayers::BOTH));
     tools.extend([
         tool_search_definition(""),
         crate::tools::generate_media::definition(),
-        crate::tools::jobs::output_definition(),
-        crate::tools::jobs::stop_definition(),
         crate::tools::ask_user::definition(),
         crate::tools::show::definition(),
     ]);
+    // Background command jobs exist only where the command supervisor runs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tools.extend([
+        crate::tools::jobs::output_definition(),
+        crate::tools::jobs::stop_definition(),
+    ]);
     let mut names: Vec<_> = tools.into_iter().map(|tool| tool.name).collect();
+    names.push(crate::tools::schedule_outcome::NAME.into());
     names.push("subagent_start".into());
     names.push("exec".into());
     names.sort();
@@ -188,7 +207,7 @@ mod inventory_tests {
             .iter()
             .cloned()
             .chain(crate::workflows::tools::definitions())
-            .chain(memory_tools(MemoryMode::Agent))
+            .chain(memory_tools(MemoryLayers::LEARNER))
             .chain([crate::tools::generate_media::definition()])
         {
             assert!(names.contains(&tool.name), "{} missing", tool.name);
@@ -225,17 +244,6 @@ pub(crate) fn provider_web_tool(name: &str) -> bool {
     is_provider_search(name) || is_provider_reader(name)
 }
 
-/// True when the selected provider's own fetch tool is among the tools offered to
-/// the model, discovered ones included. Our web_fetch steps aside then.
-pub(crate) fn provider_fetch_offered(
-    preferred_provider: Option<&str>,
-    offered: &OfferedTools,
-) -> bool {
-    offered.iter().any(|(adapter, tool)| {
-        Some(adapter.spec().id) == preferred_provider && is_provider_reader(&tool.definition.name)
-    })
-}
-
 /// The selected provider's page reader. Search is always the native web_search.
 pub(crate) fn default_web_tools(
     preferred_provider: Option<&str>,
@@ -243,9 +251,11 @@ pub(crate) fn default_web_tools(
 ) -> Vec<String> {
     offered
         .iter()
-        .filter(|(adapter, _)| Some(adapter.spec().id) == preferred_provider)
+        .filter(|(adapter, tool)| {
+            Some(adapter.spec().id) == preferred_provider
+                && is_provider_reader(&tool.definition.name)
+        })
         .map(|(_, tool)| tool.definition.name.clone())
-        .filter(|name| is_provider_reader(name))
         .collect()
 }
 
@@ -301,8 +311,16 @@ impl ToolSet {
 pub fn tool_search_definition(sources: &str) -> ToolDefinition {
     tool(
         "tool_search",
-        &format!("Find more tools. Only the common tools are loaded at first. Query with words from a tool or source name, description, or input parameters. Each match is listed with one line and is added to your tools for the rest of this chat.{sources}"),
-        json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string","maxLength":256,"description":"Words to look for (at most 256 UTF-8 bytes). Empty lists everything not yet loaded."}},"required":["query"]}),
+        &format!("Find more tools. Only the common tools are loaded at first. Query with words from a tool or source name, description, or input parameters. Use next_offset as offset when the result has another page. When matches are loaded into the chat, repeat without offset to load more.{sources}"),
+        json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "query":{"type":"string","maxLength":256,"description":"Words to look for (at most 256 UTF-8 bytes). Use an empty string to browse."},
+                "offset":{"type":"integer","minimum":0,"description":"Start at next_offset from the previous page of the same query."}
+            },
+            "required":["query"]
+        }),
     )
 }
 
@@ -350,7 +368,21 @@ pub async fn grantable_names(
         .await?
         .all();
     tools.extend(job_tools(request));
-    Ok(tools.into_iter().map(|tool| tool.name).collect())
+    let mut names: Vec<_> = tools.into_iter().map(|tool| tool.name).collect();
+    if crate::tools::codemode::available_mode(database, request).await?
+        != kanto_contracts::configuration::Codemode::Off
+    {
+        names.push("exec".into());
+    }
+    Ok(names)
+}
+
+pub(crate) fn available_at_depth(tool: &ToolDefinition, depth: i64) -> bool {
+    depth < crate::runs::children::MAX_SUBAGENT_DEPTH
+        || !matches!(
+            tool.name.as_str(),
+            "subagent_start" | "ask_memory" | "tell_memory" | crate::runs::project_agent::NAME
+        )
 }
 
 pub async fn declared_tools(
@@ -370,7 +402,13 @@ pub async fn declared_tools(
             request.tool_policy_revision.unwrap_or(0),
         )
         .await?;
-    let allowed = |name: &str| crate::policy::settings::catalog_allows(&policy, name);
+    let allowed = |name: &str| {
+        // Without Internet access, generate_media is declared for listing models only.
+        (request.internet
+            || name == "generate_media"
+            || crate::policy::access::tool_effect(name) != crate::policy::access::Effect::Network)
+            && crate::policy::settings::catalog_allows(&policy, name)
+    };
     let bot = request.bot_id.is_some();
     if request.mode == kanto_contracts::runs::AgentRunMode::Plan {
         let direct = builtin_tools()
@@ -395,10 +433,7 @@ pub async fn declared_tools(
     }
     // The memory agent's only tool is the record tool, whatever the main agent's mode.
     if request.memory_worker {
-        let enabled = request
-            .memory_settings
-            .as_ref()
-            .is_some_and(|memory| memory.settings.mode.enabled());
+        let enabled = request.memory_layers().agent;
         let direct = if enabled && allowed("memory") {
             vec![if crate::policy::access::permits(
                 scope,
@@ -431,6 +466,18 @@ pub async fn declared_tools(
             permits_agent_tool(request, &tool.name) && permits(scope, effect)
         })
         .filter(|tool| match tool.name.as_str() {
+            crate::runs::project_agent::NAME => {
+                bot && request.connector_delegation.is_none()
+                    && request.project_message_grant.is_none()
+            }
+            #[cfg(target_os = "linux")]
+            crate::desktops::TOOL => {
+                bot && request.connector_delegation.is_none()
+                    && matches!(
+                        request.engine(),
+                        Some(kanto_contracts::bots::EngineConfig::Container { desktop: true, .. })
+                    )
+            }
             "set_chat_project" => bot,
             "project_list" | "project_open" | "project_diff" => bot,
             "propose_plan" => false,
@@ -451,22 +498,29 @@ pub async fn declared_tools(
                     )
             }),
     );
-    if let Some(memory) = request.memory_settings.as_ref() {
-        if crate::policy::access::permits(scope, crate::policy::access::Effect::AppMutation) {
+    if request.connector_delegation.is_none() {
+        let layers = request.memory_layers();
+        let can_write =
+            crate::policy::access::permits(scope, crate::policy::access::Effect::AppMutation);
+        if can_write {
             tools.extend(
-                memory_tools(memory.settings.mode)
+                memory_tools(layers)
                     .into_iter()
                     .filter(|tool| permits_agent_tool(request, &tool.name)),
             );
-        } else if memory.settings.mode == MemoryMode::Direct
-            && permits_agent_tool(request, "memory")
-        {
-            // A read-only run can search and view records, but not write them.
-            tools.push(memory_read_tool());
-        } else if memory.settings.mode == MemoryMode::Agent {
-            tools.extend(memory_tools(MemoryMode::Agent).into_iter().filter(|tool| {
-                tool.name == "ask_memory" && permits_agent_tool(request, &tool.name)
-            }));
+        } else {
+            if layers.file && permits_agent_tool(request, "memory") {
+                tools.push(memory_file_search_tool());
+            }
+            if layers.agent {
+                tools.extend(
+                    memory_tools(MemoryLayers::LEARNER)
+                        .into_iter()
+                        .filter(|tool| {
+                            tool.name == "ask_memory" && permits_agent_tool(request, &tool.name)
+                        }),
+                );
+            }
         }
     }
     let configuration = request
@@ -514,13 +568,18 @@ pub async fn declared_tools(
         });
     }
     if permits_agent_tool(request, "generate_media")
+        && allowed("generate_media")
         && crate::policy::access::permits(
             scope,
             crate::policy::access::tool_effect("generate_media"),
         )
         && crate::tools::generate_media::offered(database, request).await
     {
-        tools.push(crate::tools::generate_media::definition());
+        tools.push(if request.internet {
+            crate::tools::generate_media::definition()
+        } else {
+            crate::tools::generate_media::list_definition()
+        });
     }
     // Everything past the small default set, MCP servers and provider tools wait
     // behind `tool_search`. A bot has them at once, unless it has a large MCP catalog.
@@ -545,13 +604,12 @@ pub async fn declared_tools(
             permits_agent_tool(request, &tool.definition.name) && allowed(&tool.definition.name)
         });
         let preferred = request.preferred_provider_id.as_deref();
-        let replaces_fetch = provider_fetch_offered(preferred, &offered);
-        if replaces_fetch {
+        let web = default_web_tools(preferred, &offered);
+        if !web.is_empty() {
             direct.retain(|tool| tool.name != "web_fetch");
             deferred.retain(|tool| tool.name != "web_fetch");
         }
         // Provider search tools are backends only, never chat tools.
-        let web = default_web_tools(preferred, &offered);
         for (_, tool) in offered {
             if is_provider_search(&tool.definition.name) {
                 continue;
@@ -648,6 +706,7 @@ pub async fn definitions(
 ) -> anyhow::Result<Vec<ToolDefinition>> {
     Ok(expose(
         request,
+        crate::tools::codemode::available_mode(database, request).await?,
         declared_tools(database, credentials, operation, request)
             .await?
             .direct,

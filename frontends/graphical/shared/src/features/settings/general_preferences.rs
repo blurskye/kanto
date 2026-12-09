@@ -1,4 +1,5 @@
 //! Device-local startup and new-chat choices. Existing chats keep their own access.
+use crate::features::appearance::SAVE_ERROR;
 use crate::platform::preferences::{self, Preference};
 use dioxus::{
     core::{current_scope_id, Runtime},
@@ -21,6 +22,8 @@ pub(crate) struct Choices {
     pub open_with: OpenWith,
     pub access: AccessScope,
     pub confirm_delete: bool,
+    /// Sidebar bots keep their order instead of the last one to move rising to the top.
+    pub bots_in_place: bool,
 }
 impl Default for Choices {
     fn default() -> Self {
@@ -28,15 +31,9 @@ impl Default for Choices {
             open_with: OpenWith::LastChat,
             access: AccessScope::WorkspaceWrite,
             confirm_delete: true,
+            bots_in_place: false,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Setting {
-    OpenWith,
-    Access,
-    ConfirmDelete,
 }
 
 #[derive(Clone, Copy)]
@@ -44,7 +41,9 @@ pub(crate) struct GeneralPreferences {
     pub value: Signal<Choices>,
     pub ready: Signal<bool>,
     pub saving: Signal<bool>,
-    pub(super) failed: Signal<Option<Setting>>,
+    notices: crate::features::notice::Notices,
+    pub(super) load_failed: Signal<bool>,
+    pub(super) retry: Signal<crate::features::draft::Edit>,
     owner: ScopeId,
 }
 pub(crate) fn provide() {
@@ -52,19 +51,26 @@ pub(crate) fn provide() {
         value: use_signal(Choices::default),
         ready: use_signal(|| false),
         saving: use_signal(|| false),
-        failed: use_signal(|| None),
+        notices: crate::features::notice::use_notices(),
+        load_failed: use_signal(|| false),
+        retry: use_signal(crate::features::draft::Edit::default),
         owner: current_scope_id(),
     };
     use_context_provider(|| owner);
     let app = try_consume_context::<Signal<crate::models::AppState>>();
     let selection = crate::features::device_preferences::use_read_selection(app);
+    let authority = try_consume_context::<crate::features::authority_retirement::RootAuthority>();
     use_effect(move || {
         let _ = selection();
+        let _ = authority.map(|root| root.epoch());
+        let retry = owner.retry.read().clone();
         if *owner.ready.peek() {
             return;
         }
-        let current = crate::features::device_preferences::read_is_current(app);
+        owner.load_failed.set(false);
+        let selection_current = crate::features::device_preferences::read_is_current(app);
         spawn(async move {
+            let current = || selection_current() && *owner.retry.peek() == retry;
             let result = crate::features::appearance::retry_device_read(|| async {
                 if !current() {
                     return Err(());
@@ -91,29 +97,32 @@ impl GeneralPreferences {
                 self.value.set(value);
             }
             self.ready.set(true);
+            self.load_failed.set(false);
+        } else {
+            self.load_failed.set(true);
         }
     }
 
-    pub(super) fn change(mut self, value: Choices, setting: Setting) {
+    pub(super) fn change(mut self, value: Choices) {
         if !*self.ready.peek() || *self.saving.peek() {
             return;
         }
         self.saving.set(true);
-        self.failed.set(None);
+        self.notices.withdraw(SAVE_ERROR);
         Runtime::current().spawn(self.owner, async move {
             let saved = match serde_json::to_string(&value) {
                 Ok(raw) => preferences::save(Preference::General, raw).await.is_ok(),
                 Err(_) => false,
             };
-            self.finish_save(value, setting, saved);
+            self.finish_save(value, saved);
         });
     }
 
-    fn finish_save(&mut self, value: Choices, setting: Setting, saved: bool) {
+    fn finish_save(&mut self, value: Choices, saved: bool) {
         if saved {
             self.value.set(value);
         } else {
-            self.failed.set(Some(setting));
+            self.notices.show(SAVE_ERROR);
         }
         self.saving.set(false);
     }
@@ -123,15 +132,105 @@ pub(crate) fn confirm_delete() -> bool {
         .is_none_or(|p| !*p.ready.peek() || p.value.peek().confirm_delete)
 }
 
-pub(crate) fn default_access() -> AccessScope {
+/// Whether the sidebar keeps bots in their own order (Settings › Bots).
+pub(crate) fn bots_in_place() -> bool {
     try_consume_context::<GeneralPreferences>()
-        .map(|p| p.value.read().access)
-        .unwrap_or(AccessScope::WorkspaceWrite)
+        .is_some_and(|p| *p.ready.read() && p.value.read().bots_in_place)
+}
+
+/// Saves "Keep bots in place".
+pub(super) fn set_bots_in_place(on: bool) {
+    if let Some(owner) = try_consume_context::<GeneralPreferences>() {
+        let mut next = *owner.value.peek();
+        next.bots_in_place = on;
+        owner.change(next);
+    }
+}
+
+/// Saves the access new chats start with on this device (Setup's Access step).
+pub(crate) fn set_default_access(scope: AccessScope) {
+    if let Some(owner) = try_consume_context::<GeneralPreferences>() {
+        let mut next = *owner.value.peek();
+        if next.access != scope {
+            next.access = scope;
+            owner.change(next);
+        }
+    }
+}
+
+pub(crate) fn default_access() -> Option<AccessScope> {
+    match try_consume_context::<GeneralPreferences>() {
+        Some(p) => (*p.ready.read()).then(|| p.value.read().access),
+        None => Some(Choices::default().access),
+    }
+}
+
+/// A loaded owner holding `value`, for component tests.
+#[cfg(test)]
+pub(crate) fn provide_for_test(value: Choices) -> GeneralPreferences {
+    let owner = GeneralPreferences {
+        value: use_signal(|| value),
+        ready: use_signal(|| true),
+        saving: use_signal(|| false),
+        notices: crate::features::notice::use_notices(),
+        load_failed: use_signal(|| false),
+        retry: use_signal(crate::features::draft::Edit::default),
+        owner: current_scope_id(),
+    };
+    use_context_provider(|| owner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_chat_without_saved_access_uses_the_loaded_device_default() {
+        use crate::features::{authority_retirement, conversations::composer::access, run_view};
+        use crate::models::AppState;
+
+        fn scene() -> Element {
+            let relay = authority_retirement::provide();
+            authority_retirement::provide_root_authority(&relay.capture());
+            let mut preferences = GeneralPreferences {
+                value: use_signal(Choices::default),
+                ready: use_signal(|| false),
+                saving: use_signal(|| false),
+                notices: crate::features::notice::use_notices(),
+                load_failed: use_signal(|| false),
+                retry: use_signal(crate::features::draft::Edit::default),
+                owner: current_scope_id(),
+            };
+            use_context_provider(|| preferences);
+            let app = use_signal(|| {
+                let mut state = AppState::default();
+                state.auth.binding = Some(kanto_contracts::identity::SessionBinding {
+                    runtime_id: "a".repeat(32),
+                    principal_id: "owner".into(),
+                    session_id: "b".repeat(64),
+                });
+                state.chat.selected_chat = 17;
+                crate::features::chat_sessions::state::synchronize(&mut state);
+                state
+            });
+            let store = access::provide();
+            let source = run_view::capture(app);
+            access::restore(&source, access::capture_restore(app), None);
+            assert_eq!(store.trigger_label(&app.peek()), Some("Access"));
+            assert!(
+                access::capture(app).is_err(),
+                "the seed is not a saved preference"
+            );
+            preferences.accept_read(Ok(Some(Choices {
+                access: AccessScope::ReadOnly,
+                ..Choices::default()
+            })));
+            assert_eq!(store.trigger_label(&app.peek()), Some("Read only"));
+            assert_eq!(access::capture(app).unwrap(), AccessScope::ReadOnly);
+            rsx! {}
+        }
+        VirtualDom::new(scene).rebuild_in_place();
+    }
+
     #[test]
     fn failed_startup_read_is_quiet_and_not_ready() {
         fn scene() -> Element {
@@ -145,15 +244,16 @@ mod tests {
             owner.accept_read(Err(()));
             assert_eq!(*owner.value.peek(), saved);
             assert!(!*owner.ready.peek());
-            assert!(owner.failed.peek().is_none());
+            assert!(*owner.load_failed.peek());
             rsx! {}
         }
         VirtualDom::new(scene).rebuild_in_place();
     }
 
     #[test]
-    fn failed_explicit_startup_save_marks_only_that_control_and_keeps_the_old_choice() {
+    fn failed_startup_save_shows_the_notice_and_keeps_the_old_choice() {
         fn scene() -> Element {
+            let app = use_context_provider(|| Signal::new(crate::models::AppState::default()));
             provide();
             let mut owner = use_context::<GeneralPreferences>();
             let old = *owner.value.peek();
@@ -162,11 +262,10 @@ mod tests {
                     open_with: OpenWith::Dashboard,
                     ..old
                 },
-                Setting::OpenWith,
                 false,
             );
             assert_eq!(*owner.value.peek(), old);
-            assert!(matches!(*owner.failed.peek(), Some(Setting::OpenWith)));
+            assert_eq!(app.peek().ui.notice.text(), Some(SAVE_ERROR));
             rsx! {}
         }
         VirtualDom::new(scene).rebuild_in_place();
@@ -179,6 +278,7 @@ mod tests {
                 open_with,
                 access: AccessScope::FullAccess,
                 confirm_delete: false,
+                bots_in_place: true,
             };
             assert_eq!(
                 serde_json::from_str::<Choices>(&serde_json::to_string(&chosen).unwrap()).unwrap(),
@@ -190,6 +290,21 @@ mod tests {
             Choices::default()
         );
         assert!(serde_json::from_str::<Choices>(r#"{"access":"invalid"}"#).is_err());
+    }
+
+    #[test]
+    fn unresolved_default_cannot_grant_write_access() {
+        fn scene() -> Element {
+            provide();
+            let mut owner = use_context::<GeneralPreferences>();
+            use_hook(move || {
+                assert_eq!(default_access(), None);
+                owner.ready.set(true);
+                assert_eq!(default_access(), Some(AccessScope::WorkspaceWrite));
+            });
+            rsx! {}
+        }
+        VirtualDom::new(scene).rebuild_in_place();
     }
 
     #[test]

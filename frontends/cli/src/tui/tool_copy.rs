@@ -25,7 +25,7 @@ pub(super) struct ClipboardRequest {
     pub label: String,
 }
 const COPY_LIMIT: usize = 1024 * 1024;
-const COPY_PARTIAL: &str = "Couldn't copy. Try again.";
+pub(super) const COPY_PARTIAL: &str = "Couldn't copy.";
 const COPY_LARGE: &str = "That's too much text to copy.";
 
 impl CopyMenu {
@@ -57,54 +57,50 @@ impl TuiApp {
         target: BlockTarget,
         label: &'static str,
     ) -> anyhow::Result<()> {
-        if !self.clipboard_copy
-            || self
-                .selected()
-                .transcript
-                .transcript
-                .block_target(target.block)
-                .as_ref()
-                != Some(&target)
-        {
+        self.selected_mut().transcript.block_copy = None;
+        if !self.clipboard_copy {
             return Ok(());
         }
-        if let Some(request) = self
-            .selected()
-            .transcript
-            .transcript
-            .next_content_request(target.block)
-        {
-            let Some(runtime) = self.state.runtime.clone() else {
-                return Ok(());
-            };
-            let owner = self
-                .sessions
-                .capture_request(self.selected_id(), RequestKind::View)?;
-            let sender = self.sender.clone();
-            runtime.spawn(async move {
-                let result = owner
-                    .session
-                    .connection()
-                    .content_page(request.clone())
-                    .await;
-                let _ = sender.send(Completion::CopyContent(
-                    owner, target, label, request, result,
-                ));
-            });
-        } else if let Ok(ActionResult::Copy(text)) = self
-            .selected()
-            .transcript
-            .transcript
-            .action(TranscriptAction::CopyBlock(target))
-        {
-            if text.len() <= COPY_LIMIT {
-                self.clipboard_request = Some(ClipboardRequest {
-                    text,
-                    label: label.into(),
-                });
-            }
+        let tab = self.selected_id();
+        let view = &self.selected().transcript;
+        let Some(bytes) = view.transcript.block_copy_min_bytes(&target) else {
+            self.block_copy_failed(tab, COPY_PARTIAL);
+            return Ok(());
+        };
+        if bytes > COPY_LIMIT as u64 {
+            self.block_copy_failed(tab, COPY_LARGE);
+            return Ok(());
         }
+        if let Some(request) = view.transcript.next_content_request(target.block) {
+            // A tab has one content reader. Wait for its current page rather
+            // than racing it, then read any remaining pages for this copy first.
+            if view.content_pending {
+                self.selected_mut().transcript.block_copy = Some((target, label));
+                return Ok(());
+            }
+            if self.state.runtime.is_some() {
+                let owner = self.sessions.capture_request(tab, RequestKind::View)?;
+                if self.read_message_content(owner.clone(), request, 0) {
+                    self.selected_mut().transcript.block_copy = Some((target, label));
+                    return Ok(());
+                }
+                let _ = self.sessions.finish_request(&owner);
+            }
+        } else if let Ok(ActionResult::Copy(text)) =
+            view.transcript.action(TranscriptAction::CopyBlock(target))
+        {
+            self.clipboard_request = Some(ClipboardRequest {
+                text,
+                label: label.into(),
+            });
+            return Ok(());
+        }
+        self.block_copy_failed(tab, COPY_PARTIAL);
         Ok(())
+    }
+
+    pub(super) fn block_copy_failed(&mut self, tab: TabId, message: &'static str) {
+        terminal::action_toast(self, tab, message, theme::RED, std::time::Instant::now());
     }
 
     pub(super) fn open_tool_copy(

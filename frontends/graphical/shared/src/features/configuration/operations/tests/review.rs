@@ -8,10 +8,13 @@ async fn read_only_review_and_explicit_rebase_preserve_all_drafts_then_new_name_
     let mut latest = app.peek().configuration.clone().unwrap();
     latest.revision = 6;
     latest.machine_name = Some("Remote name".into());
-    latest.preferences.custom_instructions = "保存済み e\u{301}\r\n\r▎\n".into();
+    latest.set_primary_agent_prompt_text("保存済み e\u{301}\r\n\r▎\n".into());
     *transport.loaded.borrow_mut() = Some(latest.clone());
     app.write().machine_name = "未送信 name".into();
-    app.write().preferences.custom_instructions = EXACT.into();
+    app.write().preferences.prompts.set_personal_text(
+        kanto_contracts::configuration::SISYPHUS_AGENT_ID,
+        EXACT.into(),
+    );
     app.write().chat.input = EXACT.into();
     app.write().chat.attachment_uploads = 3;
     app.write().configuration_edit.edited();
@@ -24,7 +27,11 @@ async fn read_only_review_and_explicit_rebase_preserve_all_drafts_then_new_name_
     assert_eq!(app.peek().configuration.as_ref().unwrap().revision, 4);
     assert_eq!(app.peek().machine_name, "未送信 name");
     assert_eq!(
-        app.peek().preferences.custom_instructions.as_bytes(),
+        app.peek()
+            .preferences
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
+            .as_bytes(),
         EXACT.as_bytes()
     );
     assert_eq!(app.peek().configuration_edit, activity);
@@ -36,7 +43,11 @@ async fn read_only_review_and_explicit_rebase_preserve_all_drafts_then_new_name_
     assert_eq!(app.peek().configuration.as_ref().unwrap().revision, 6);
     assert_eq!(app.peek().machine_name, "未送信 name");
     assert_eq!(
-        app.peek().preferences.custom_instructions.as_bytes(),
+        app.peek()
+            .preferences
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
+            .as_bytes(),
         EXACT.as_bytes()
     );
     assert!(app.peek().agents.items == agents);
@@ -50,7 +61,11 @@ async fn read_only_review_and_explicit_rebase_preserve_all_drafts_then_new_name_
     expected.machine_name = Some("未送信 name".into());
     assert_eq!(app.peek().configuration.as_ref(), Some(&expected));
     assert_eq!(
-        app.peek().preferences.custom_instructions.as_bytes(),
+        app.peek()
+            .preferences
+            .prompts
+            .personal_text(kanto_contracts::configuration::SISYPHUS_AGENT_ID)
+            .as_bytes(),
         EXACT.as_bytes()
     );
     assert_eq!(app.peek().chat.input.as_bytes(), EXACT.as_bytes());

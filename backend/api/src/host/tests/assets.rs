@@ -1,17 +1,18 @@
 //! Match Dioxus 0.7.7's debug directory services and release individual-file services.
 use super::*;
-use std::path::PathBuf;
+use crate::test_directory::TestDirectory;
 use tower_http::services::{ServeDir, ServeFile};
 
-struct Assets(PathBuf);
+struct Assets(TestDirectory);
 impl Assets {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("kanto-assets-{}", uuid::Uuid::new_v4()));
+        let root = TestDirectory::new("kanto-assets");
         std::fs::create_dir_all(root.join("assets")).unwrap();
         std::fs::create_dir_all(root.join("wasm")).unwrap();
         for (path, _, bytes) in FILES {
             std::fs::write(root.join(path.trim_start_matches('/')), bytes).unwrap();
         }
+        std::fs::write(root.join("private"), PRIVATE).unwrap();
         Self(root)
     }
 
@@ -30,11 +31,7 @@ impl Assets {
         }
     }
 }
-impl Drop for Assets {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
+const PRIVATE: &str = "private asset fixture";
 
 const FILES: &[(&str, &str, &[u8])] = &[
     (
@@ -101,7 +98,9 @@ async fn static_services_do_not_enter_auth_or_ssr_fallback() {
                 assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
                 assert!(!response.headers().contains_key("location"));
                 let body = to_bytes(response.into_body(), 4096).await.unwrap();
-                assert!(!String::from_utf8_lossy(&body).contains("private SSR"));
+                let body = String::from_utf8_lossy(&body);
+                assert!(!body.contains("private SSR"));
+                assert!(!body.contains(PRIVATE));
             }
         }
         store

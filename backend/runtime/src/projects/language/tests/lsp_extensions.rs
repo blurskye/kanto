@@ -2,27 +2,32 @@
 use super::*;
 
 async fn configure(f: &Fixture, options: &[&str]) {
-    let mut config = lsp::find_server(&f.root, "fixture").unwrap();
+    let mut config = f.fixture_config();
     config.args.truncate(1);
     config
         .args
         .extend(options.iter().map(|option| (*option).to_owned()));
+    register_fixture(f, config).await;
+}
+
+async fn register_fixture(f: &Fixture, config: kanto_contracts::lsp::LspServerConfig) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            match lsp::register_server(&f.root, &f.principal, config.clone()) {
+            match lsp::register_server(&f.configuration_caller, config.clone()).await {
                 Ok(_) => break,
                 Err(error)
-                    if error.downcast_ref::<rustix::io::Errno>()
-                        == Some(&rustix::io::Errno::WOULDBLOCK) =>
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
                 {
-                    tokio::task::yield_now().await
+                    tokio::time::sleep(Duration::from_millis(10)).await
                 }
                 Err(error) => panic!("fixture registration failed: {error:#}"),
             }
         }
     })
     .await
-    .unwrap();
+    .expect("fixture registry stayed locked");
 }
 async fn operation(
     f: &Fixture,
@@ -66,7 +71,7 @@ async fn change(f: &Fixture, version: DocumentVersion, length: u32, text: &str) 
     let next_revision = version.revision + 1;
     f.service
         .change(
-            &f.principal,
+            &f.caller().await,
             ChangeDocument {
                 document: version,
                 next_revision,
@@ -126,21 +131,21 @@ async fn cached_cross_file_rename_refuses_unsynchronized_target_positions() {
 }
 
 #[tokio::test]
-async fn default_selection_ambiguity_explicit_mismatch_and_jsx_wire_aliases() {
+async fn default_selection_ambiguity_explicit_mismatch_and_react_wire_ids() {
     let f = Fixture::new().await;
     f.install_fake();
-    let mut config = lsp::find_server(&f.root, "fixture").unwrap();
+    let mut config = f.fixture_config();
     config.language_id = "typescript".into();
     config.file_extensions = vec!["js".into(), "jsx".into(), "ts".into(), "tsx".into()];
-    lsp::register_server(&f.root, &f.principal, config.clone()).unwrap();
+    register_fixture(&f, config.clone()).await;
     let mut second = config;
     second.id = "second".into();
-    lsp::register_server(&f.root, &f.principal, second).unwrap();
-    let jsx = f.open("view.jsx", "é🙂", "jsx").await.document;
+    register_fixture(&f, second).await;
+    let jsx = f.open("view.jsx", "é🙂", "javascriptreact").await.document;
     assert!(
         matches!(operation(&f, &jsx, LanguageOperation::Hover { offset: 6 }).await.unwrap(), LanguageResult::Unavailable { reason } if reason.contains("Multiple compatible"))
     );
-    assert!(!f.root.join("project/processes.json").exists());
+    assert!(fixture_server::process_receipts(&f.root.join("project")).is_empty());
     let rust = f.open("main.rs", "x", "rust").await.document;
     let caller = f.caller().await;
     let request = |document, id: &str| LanguageRequest {
@@ -155,7 +160,7 @@ async fn default_selection_ambiguity_explicit_mismatch_and_jsx_wire_aliases() {
     for (document, wire) in [
         (jsx, "javascriptreact"),
         (
-            f.open("view.tsx", "x", "tsx").await.document,
+            f.open("view.tsx", "x", "typescriptreact").await.document,
             "typescriptreact",
         ),
     ] {
@@ -180,7 +185,7 @@ async fn five_trusted_families_share_the_same_backend_protocol_not_client_execut
     let f = Fixture::new().await;
     f.install_fake();
     configure(&f, &["--definitions", "--pull", "--configuration"]).await;
-    let base = lsp::find_server(&f.root, "fixture").unwrap();
+    let base = f.fixture_config();
     let families = [
         ("fixture", "rust", vec!["rs"]),
         ("typescript", "typescript", vec!["ts", "tsx", "js", "jsx"]),
@@ -193,7 +198,7 @@ async fn five_trusted_families_share_the_same_backend_protocol_not_client_execut
         config.id = id.into();
         config.language_id = language.into();
         config.file_extensions = extensions.into_iter().map(String::from).collect();
-        lsp::register_server(&f.root, &f.principal, config).unwrap();
+        register_fixture(&f, config).await;
     }
     for (language, path) in [
         ("rust", "main.rs"),
@@ -222,7 +227,7 @@ async fn five_trusted_families_share_the_same_backend_protocol_not_client_execut
             "é🙂",
             6,
         );
-        f.service.close(&f.principal, version).await.unwrap();
+        f.service.close(&f.caller().await, version).await.unwrap();
     }
     assert_disk(&f);
     f.finish().await;
@@ -242,12 +247,15 @@ async fn completion_defaults_and_literal_source_are_decoded_by_backend_not_clien
         panic!("backend completion response required")
     };
     assert!(!incomplete);
-    assert_eq!(items.len(), 3);
-    assert_eq!(items[0].insert_text.as_deref(), Some("label_default"));
-    assert_eq!(items[1].insert_text.as_deref(), Some("${name}"));
-    assert_eq!(items[2].label, "snippet_preview_only");
-    assert!(items[2].edit.is_none() && items[2].insert_text.is_none());
-    assert!(items[2].detail.as_ref().unwrap().contains("Unavailable:"));
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].label, "off_caret");
+    assert!(items[0].edit.is_none() && items[0].insert_text.is_none());
+    assert!(items[0].detail.as_ref().unwrap().contains("Unavailable:"));
+    assert_eq!(items[1].insert_text.as_deref(), Some("label_default"));
+    assert_eq!(items[2].insert_text.as_deref(), Some("${name}"));
+    assert_eq!(items[3].label, "snippet_preview_only");
+    assert!(items[3].edit.is_none() && items[3].insert_text.is_none());
+    assert!(items[3].detail.as_ref().unwrap().contains("Unavailable:"));
     assert_disk(&f);
     f.finish().await;
 }
@@ -371,7 +379,7 @@ async fn push_queue_preserves_normal_responses_and_clears_on_change_close_and_re
         matches!(operation(&f, &version, LanguageOperation::Diagnostics).await.unwrap(), LanguageResult::Unavailable { reason } if reason.contains("unversioned"))
     );
     f.service
-        .close(&f.principal, version.clone())
+        .close(&f.caller().await, version.clone())
         .await
         .unwrap();
     assert!(operation(&f, &version, LanguageOperation::Diagnostics)
@@ -413,7 +421,7 @@ async fn stale_or_unversioned_push_after_edits_is_never_current_or_empty_success
 #[tokio::test]
 async fn detected_server_keeps_toolchain_path_without_inheriting_credentials() {
     const MARKER: &str = "KANTO_LSP_TOOLCHAIN_TEST";
-    if std::env::var_os(MARKER).is_none() {
+    let Some(marker) = std::env::var_os(MARKER) else {
         let dir =
             std::env::temp_dir().join(format!("kanto-lsp-toolchain-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -433,13 +441,31 @@ async fn detected_server_keeps_toolchain_path_without_inheriting_credentials() {
             std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&path)))
                 .unwrap();
         let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "projects::language::tests::lsp_extensions::detected_server_keeps_toolchain_path_without_inheriting_credentials", "--nocapture"])
-            .env(MARKER, "1").env("PATH", path).env("KANTO_FIXTURE_CREDENTIAL", "fixture-secret")
-            .status().await.unwrap();
+            .args([
+                "--exact",
+                concat!(
+                    module_path!(),
+                    "::detected_server_keeps_toolchain_path_without_inheriting_credentials"
+                )
+                .split_once("::")
+                .unwrap()
+                .1,
+                "--nocapture",
+            ])
+            .env(MARKER, dir.join("completed"))
+            .env("PATH", path)
+            .env("KANTO_FIXTURE_CREDENTIAL", "fixture-secret")
+            .status()
+            .await
+            .unwrap();
+        let completed = dir.join("completed").is_file();
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(status.success());
+        assert!(
+            status.success() && completed,
+            "toolchain child test did not complete"
+        );
         return;
-    }
+    };
     let f = Fixture::new().await;
     f.install_fake();
     let detected = lsp::known_servers()
@@ -448,11 +474,11 @@ async fn detected_server_keeps_toolchain_path_without_inheriting_credentials() {
         .unwrap()
         .path
         .unwrap();
-    let mut server = lsp::find_server(&f.root, "fixture").unwrap();
+    let mut server = f.fixture_config();
     server.command = detected;
     server.args.clear();
     assert!(server.env.is_empty());
-    lsp::register_server(&f.root, &f.principal, server).unwrap();
+    register_fixture(&f, server).await;
     configure(&f, &[]).await;
     let document = f.open("main.rs", "é🙂", "rust").await.document;
     assert!(matches!(
@@ -462,6 +488,7 @@ async fn detected_server_keeps_toolchain_path_without_inheriting_credentials() {
         LanguageResult::Hover { .. }
     ));
     f.finish().await;
+    std::fs::write(marker, "").unwrap();
 }
 
 #[tokio::test]
@@ -480,7 +507,7 @@ async fn malformed_and_unchanged_diagnostics_reject_and_retire_the_session() {
             .is_err());
         assert!(f
             .service
-            .document(&f.principal, &version)
+            .document(&f.caller().await, &version)
             .await
             .unwrap()
             .state
@@ -507,7 +534,7 @@ async fn foreign_definitions_are_unavailable_even_when_target_is_retained() {
     );
     assert_eq!(
         f.service
-            .document(&f.principal, &target)
+            .document(&f.caller().await, &target)
             .await
             .unwrap()
             .state
@@ -533,11 +560,15 @@ async fn capability_absence_and_resolution_failures_do_not_invent_empty_results(
     assert!(
         matches!(operation(&f, &version, LanguageOperation::Definitions { offset: 0 }).await.unwrap(), LanguageResult::Unavailable { reason } if reason.contains("definitionProvider"))
     );
-    // No pull capability and no push publication: a bounded wait answers unavailable, never []. The
-    // server is healthy, so it stays cached; asking again does not restart it.
-    assert!(
-        matches!(operation(&f, &version, LanguageOperation::Diagnostics).await.unwrap(), LanguageResult::Unavailable { reason } if reason.contains("not published diagnostics"))
-    );
+    // No pull capability and no push publication: a bounded wait answers not ready, never [].
+    // The server is healthy, so it stays cached; asking again does not restart it.
+    let report = operation(&f, &version, LanguageOperation::Diagnostics)
+        .await
+        .unwrap();
+    assert!(matches!(
+        report,
+        LanguageResult::Pending { reason } if reason.contains("not published diagnostics")
+    ));
     assert_eq!(f.service.servers.available_permits(), 7);
     assert_disk(&f);
     f.finish().await;
@@ -564,7 +595,7 @@ async fn definitions_and_diagnostics_keep_runtime_epoch_chat_root_and_caller_aut
             assert!(operation(&f, &wrong, operation_kind.clone()).await.is_err());
         }
     }
-    assert!(!f.root.join("project/processes.json").exists());
+    assert!(fixture_server::process_receipts(&f.root.join("project")).is_empty());
     let caller = f.caller().await;
     f.identity.revoke_session(&f.token).await.unwrap();
     assert!(f
@@ -580,7 +611,7 @@ async fn definitions_and_diagnostics_keep_runtime_epoch_chat_root_and_caller_aut
         )
         .await
         .is_err());
-    assert!(!f.root.join("project/processes.json").exists());
+    assert!(fixture_server::process_receipts(&f.root.join("project")).is_empty());
     assert_disk(&f);
     f.finish().await;
 }

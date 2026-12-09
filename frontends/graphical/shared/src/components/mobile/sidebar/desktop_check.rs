@@ -1,7 +1,6 @@
 //! The phone drawer shares rows, the switcher, the machine row and the chat
 //! sheet with the wide sidebar. This renders the wide sidebar to check that the
-//! phone's pieces never reach it. Set `KANTO_DESKTOP_SIDEBAR_DUMP` to a path to
-//! write its markup, to diff against another revision.
+//! phone's pieces never reach it.
 use crate::components::desktop::sidebar::Sidebar;
 use crate::features::projects::state::SidebarItem;
 use crate::models::{AppState, SidebarMode};
@@ -26,26 +25,27 @@ fn render(mode: SidebarMode) -> String {
         });
         use_context_provider(|| app);
         crate::components::shared::sidebar::provide_account();
-        let open = use_signal(|| false);
         let projects = vec![
             SidebarItem {
                 directory_id: None,
                 id: 1,
                 title: "kanto".into(),
                 location: None,
+                made_by: None,
             },
             SidebarItem {
                 directory_id: Some("dir".into()),
                 id: 0,
                 title: "notes".into(),
                 location: None,
+                made_by: None,
             },
         ];
         rsx! { Sidebar {
             app, active_modal: None, projects,
             selected_chat: 0, selected_project: String::new(), on_new_chat: |_| {},
             on_load_chat: |_| {}, on_open_modal: |_| {},
-            dashboard: Some(open),
+            dashboard: true,
         } }
     }
     let mut dom = VirtualDom::new_with_props(Fixture, FixtureProps { mode });
@@ -55,7 +55,6 @@ fn render(mode: SidebarMode) -> String {
 
 #[test]
 fn the_desktop_sidebar_wears_none_of_the_phone_pieces() {
-    let mut all = String::new();
     for mode in SidebarMode::ALL {
         let html = render(mode);
         assert!(html.contains("class=\"sidebar-machine\""), "{html}");
@@ -71,10 +70,5 @@ fn the_desktop_sidebar_wears_none_of_the_phone_pieces() {
         ] {
             assert!(!html.contains(absent), "{absent}: {html}");
         }
-        all.push_str(&html);
-        all.push('\n');
-    }
-    if let Ok(path) = std::env::var("KANTO_DESKTOP_SIDEBAR_DUMP") {
-        std::fs::write(path, all).unwrap();
     }
 }

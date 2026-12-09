@@ -25,6 +25,7 @@ fn root((paired, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
         state::synchronize(&mut s);
         s
     });
+    use_context_provider(|| app);
     let owner = use_notification_state();
     use_hook(|| {
         let source = crate::features::run_view::capture(app);
@@ -39,12 +40,19 @@ fn root((paired, probe): (VerifiedPairedOwner, Rc<RefCell<Probe>>)) -> Element {
 }
 
 #[tokio::test]
-async fn typed_paired_baseline_skips_history_same_cursor_reconnect_and_pending_unknown_never_replay(
-) {
-    let endpoint = InProcessConnection::from_dispatch(|path, body, streaming| {
+async fn typed_paired_baseline_skips_history_and_reconnect_does_not_replay() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let status_reads = Arc::new(AtomicUsize::new(0));
+    let reads = status_reads.clone();
+    let endpoint = InProcessConnection::from_dispatch(move |path, body, streaming| {
         assert!(!streaming);
         let result = match path {
             "/api/auth/status" => {
+                reads.fetch_add(1, Ordering::Relaxed);
                 serde_json::to_vec(&fixtures::paired_status(&"a".repeat(32), "alice")).unwrap()
             }
             "/api/settings/notifications/page" => {
@@ -53,6 +61,7 @@ async fn typed_paired_baseline_skips_history_same_cursor_reconnect_and_pending_u
                 );
                 let after = body["request"]["after"].as_u64();
                 let page = NotificationPage {
+                    open_requests: vec![],
                     runtime_id: "a".repeat(32),
                     baseline: 11,
                     next: 11,
@@ -120,43 +129,4 @@ async fn typed_paired_baseline_skips_history_same_cursor_reconnect_and_pending_u
         .unwrap();
     assert!(current_page(&page, &"a".repeat(32), Some(10)));
     assert!(!current_page(&page, &"c".repeat(32), Some(10)));
-    let identity = source.identity().unwrap();
-    let mut journal = Journal::default();
-    receipts::claim(
-        &mut journal,
-        &identity.runtime_id,
-        &identity.principal_id,
-        11,
-    )
-    .unwrap();
-    receipts::retain(
-        &mut journal,
-        Receipt {
-            runtime: identity.runtime_id.clone(),
-            principal: identity.principal_id.clone(),
-            event_id: page.events[0].event_id.clone(),
-            state: ReceiptState::Pending,
-        },
-    );
-    let raw = serde_json::to_string(&journal).unwrap();
-    let mut restarted: Journal = serde_json::from_str(&raw).unwrap();
-    for receipt in &mut restarted.receipts {
-        if receipt.state == ReceiptState::Pending {
-            receipt.state = ReceiptState::Unknown;
-        }
-    }
-    assert_eq!(restarted.receipts[0].state, ReceiptState::Unknown);
-    assert_eq!(
-        receipts::through(&restarted, &identity.runtime_id, "alice"),
-        Some(11)
-    );
-    assert_eq!(
-        receipts::through(&restarted, &identity.runtime_id, "bob"),
-        None
-    );
-    assert_eq!(
-        receipts::through(&restarted, &"c".repeat(32), "alice"),
-        None
-    );
-    assert!(!raw.contains("session_id") && !raw.contains("paired_owner"));
 }

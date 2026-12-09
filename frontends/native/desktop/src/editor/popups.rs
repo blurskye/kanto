@@ -3,26 +3,51 @@
 
 use super::EditorTab;
 use crate::chat::markdown::{self, LinkOpener};
-use crate::dropdown::measure;
 use crate::single_line::SingleLine;
 use crate::theme::{px, Theme};
 use gpui::{
     div, hsla, point, prelude::*, AnyElement, App, BoxShadow, ClickEvent, Context, Div,
     MouseButton, SharedString, Window,
 };
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use std::ops::Range;
 use std::rc::Rc;
 
-/// How many completions the list shows at once. The window moves so the selection stays in it.
+/// How many completion rows fit in the list at its largest.
 const ROWS: usize = 8;
 
-/// The gap between a hovered line and the hover card under or over it, in pixels.
-const HOVER_GAP: f32 = 2.;
+/// The gap between the anchor line and its popup.
+const GAP: f32 = 2.;
 
-/// The hover card's height before it has been measured. The card is only re-placed when the editor
-/// draws again, so the first placement has to hold for a card of this height.
-const HOVER_ESTIMATE: f32 = 200.;
+fn fit(
+    card: Div,
+    geometry: super::text_area::Geometry,
+    x: gpui::Pixels,
+    line_top: gpui::Pixels,
+    width: gpui::Pixels,
+    wanted_height: gpui::Pixels,
+) -> Option<Div> {
+    let bounds = geometry.bounds;
+    let width = width.min(bounds.size.width);
+    let top = line_top - bounds.top();
+    let gap = px(GAP);
+    let below_top = (top + geometry.line_height + gap).max(gpui::px(0.));
+    let below = bounds.size.height - below_top;
+    let above = top - gap;
+    let use_below = below >= wanted_height || below >= above;
+    let height = wanted_height.min(if use_below { below } else { above });
+    if height <= gpui::px(0.) || width <= gpui::px(0.) {
+        return None;
+    }
+    let card = card
+        .left((x - bounds.left()).clamp(gpui::px(0.), bounds.size.width - width))
+        .w(width)
+        .max_h(height);
+    let card = if use_below {
+        card.top(below_top)
+    } else {
+        card.bottom(bounds.size.height - above)
+    };
+    Some(card)
+}
 
 impl EditorTab {
     /// The hover text, right under the line it is about, or above that line when it does not fit
@@ -38,40 +63,25 @@ impl EditorTab {
         if line < first || line >= first + geometry.rows {
             return None;
         }
-        let line_height = f32::from(geometry.line_height);
-        let fraction = buffer.view.top_fraction as f32 * line_height;
-        let line_top = line_height * (line - first) as f32 - fraction;
-        let line_bottom = line_top + line_height;
-        let area = f32::from(geometry.bounds.size.height);
-        // The card's height from its last paint. Before the first paint it is assumed generous, so a
-        // card that is not measured yet is not drawn past the bottom edge of the code area.
-        let height = self
-            .hover_size
-            .get()
-            .map_or(HOVER_ESTIMATE, |bounds| f32::from(bounds.size.height));
-        let below = line_bottom + HOVER_GAP + height <= area || line_top < height + HOVER_GAP;
-        let (module, body) = hover_parts(&hover.contents.join("\n\n"));
-        let mut card = card(theme)
-            .left(anchor.x - geometry.bounds.origin.x)
-            .max_w(px(440.));
-        card = if below {
-            card.top(px(line_bottom + HOVER_GAP))
-        } else {
-            card.bottom(px(area - line_top + HOVER_GAP))
-        };
-        card = card.child(measure(self.hover_size.clone()));
-        if let Some(module) = module {
-            card = card.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(theme.muted)
-                    .child(module),
-            );
-        }
+        let line_top = geometry.bounds.top() + geometry.line_height * (line - first) as f32
+            - geometry.line_height * buffer.view.top_fraction as f32;
+        let card = fit(
+            card(theme),
+            geometry,
+            anchor.x,
+            line_top,
+            px(440.),
+            px(280.),
+        )?;
+        let body = hover.contents.join("\n\n");
         // The popup does not follow links, so they keep their text only.
-        let no_links: LinkOpener = Rc::new(|_: &str, _: &mut Window, _: &mut App| {});
-        card = card.child(markdown::render(&body, theme, theme.text, no_links));
-        Some(card.into_any_element())
+        let no_links: LinkOpener = Rc::new(|_, _: &mut Window, _: &mut App| {});
+        Some(
+            card.id("editor-hover-popup")
+                .overflow_y_scroll()
+                .child(markdown::render(&body, theme, theme.text, no_links))
+                .into_any_element(),
+        )
     }
 
     /// The completion list, under the caret. A click on a row inserts that completion.
@@ -83,13 +93,24 @@ impl EditorTab {
         let completion = self.active_language()?.completion.as_ref()?;
         let caret = self.caret.get()?;
         let geometry = self.geometry.get()?;
-        let mut list = card(theme)
-            .left(caret.origin.x - geometry.bounds.origin.x)
-            .top(caret.origin.y - geometry.bounds.origin.y + geometry.line_height)
-            .w(px(320.))
-            .py(px(4.));
-        let first = (completion.selected + 1).saturating_sub(ROWS);
-        for (index, item) in completion.items.iter().enumerate().skip(first).take(ROWS) {
+        if caret.top() < geometry.bounds.top() || caret.top() >= geometry.bounds.bottom() {
+            return None;
+        }
+        let row_height = px(22.);
+        let wanted_height = row_height * completion.items.len().min(ROWS) as f32 + px(8.);
+        let mut list = fit(
+            card(theme),
+            geometry,
+            caret.left(),
+            caret.top(),
+            px(320.),
+            wanted_height,
+        )?
+        .id("editor-completion-popup")
+        .track_scroll(&self.completion_scroll)
+        .py(px(4.))
+        .overflow_y_scroll();
+        for (index, item) in completion.items.iter().enumerate() {
             let selected = index == completion.selected;
             let row = div()
                 .id(SharedString::from(format!("editor-completion-{index}")))
@@ -98,7 +119,7 @@ impl EditorTab {
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .h(px(22.))
+                .h(row_height)
                 .px(px(8.))
                 .cursor_pointer()
                 .when(selected, |row| row.bg(theme.selected))
@@ -121,41 +142,13 @@ impl EditorTab {
     }
 }
 
-/// Splits the module line off a hover. rust-analyzer sends the module path first, as a code
-/// block of its own, then the signature in a second block. The path is drawn muted above the
-/// signature, as VS Code draws it. Any other hover passes through unchanged.
-fn hover_parts(source: &str) -> (Option<String>, String) {
-    let mut blocks: Vec<(Range<usize>, String)> = Vec::new();
-    let mut open: Option<(Range<usize>, String)> = None;
-    for (event, range) in Parser::new(source).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => open = Some((range, String::new())),
-            Event::Text(text) => {
-                if let Some((_, code)) = open.as_mut() {
-                    code.push_str(&text);
-                }
-            }
-            Event::End(TagEnd::CodeBlock) => blocks.extend(open.take()),
-            _ => {}
-        }
-    }
-    let [(first, path), (_, _), ..] = blocks.as_slice() else {
-        return (None, source.to_owned());
-    };
-    let path = path.trim_end_matches('\n');
-    if path.is_empty() || path.contains(char::is_whitespace) {
-        return (None, source.to_owned());
-    }
-    let rest = format!("{}{}", &source[..first.start], &source[first.end..]);
-    (Some(path.to_owned()), rest)
-}
-
 /// A popup card: raised, bordered and shadowed, as the search card is.
 fn card(theme: Theme) -> Div {
     div()
         .absolute()
         // A press on the popup is not a press on the text behind it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .p(px(8.))
         .rounded(px(6.))
         .border_1()
@@ -169,30 +162,4 @@ fn card(theme: Theme) -> Div {
             blur_radius: px(24.),
             spread_radius: px(0.),
         }])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hover_parts;
-
-    #[test]
-    fn rust_analyzers_module_line_comes_off_the_signature() {
-        let (module, body) =
-            hover_parts("\n```rust\nlspcheck\n```\n\n```rust\nfn greet(name: &str) -> String\n```");
-        assert_eq!(module.as_deref(), Some("lspcheck"));
-        assert!(body.contains("fn greet(name: &str) -> String"));
-        assert!(!body.contains("lspcheck"));
-    }
-
-    #[test]
-    fn a_hover_without_a_module_line_is_unchanged() {
-        let text = "```rust\nfn greet(name: &str) -> String\n```\n\nSays hello.";
-        assert_eq!(hover_parts(text), (None, text.to_owned()));
-    }
-
-    #[test]
-    fn a_first_block_with_spaces_is_not_a_module_line() {
-        let text = "```rust\nlet x: u32\n```\n\n```rust\nlet y = 1;\n```";
-        assert_eq!(hover_parts(text).0, None);
-    }
 }

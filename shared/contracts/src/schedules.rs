@@ -1,6 +1,5 @@
 //! User intent for machine-owned timed prompts. No authority or execution snapshot.
 use crate::{
-    hooks::HookOriginalOutcome,
     runs::access::AccessScope,
     tasks::{TaskExecutionStatus, TaskHandle, TaskLimits},
     workflows::Reference,
@@ -50,11 +49,26 @@ pub enum ScheduleTiming {
         ambiguous: AmbiguousTime,
         gap: GapTime,
     },
-    /// Runs once for each settled root run in the saved project whose outcome is
-    /// listed. There is no clock time; the pinned workflow runs on each occurrence.
-    AfterProjectWork {
-        outcomes: Vec<HookOriginalOutcome>,
+    Weekly {
+        days: Vec<ScheduleWeekday>,
+        timezone: String,
+        hour: u8,
+        minute: u8,
+        ambiguous: AmbiguousTime,
+        gap: GapTime,
     },
+}
+/// Days in the schedule's own timezone.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleWeekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -65,10 +79,18 @@ pub enum OverlapPolicy {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MissedPolicy {
-    /// Only admit if observed within the explicitly selected tolerance.
-    Skip { grace_seconds: u32 },
-    /// Coalesce downtime into the most recent occurrence, never replay a backlog.
-    Latest { within_seconds: u32 },
+    /// Skip occurrences due while the scheduler was offline.
+    Skip,
+    /// Run once on return, coalescing missed occurrences without a time limit.
+    CatchUp,
+}
+/// Whether a timed occurrence may start without an owner's decision.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleApproval {
+    #[default]
+    AskEachTime,
+    RunByItself,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +98,11 @@ pub struct ScheduleDefinition {
     pub name: String,
     pub prompt: String,
     pub project_directory_id: Option<String>,
+    /// Existing local root chat; absent means a new chat for each run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_chat_id: Option<i64>,
+    #[serde(default)]
+    pub approval: ScheduleApproval,
     /// Existing durable Bot.id, distinct from agent profile.
     pub bot_id: Option<String>,
     pub agent_id: Option<String>,
@@ -126,9 +153,24 @@ pub struct RunScheduleNow {
     /// Stable across uncertain admission; never generate a new ID to retry.
     pub operation_id: String,
 }
+/// An owner's decision on one occurrence of the exact saved revision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecideScheduleOccurrence {
+    pub target: ScheduleMutation,
+    pub occurrence_id: String,
+    pub decision: ScheduleDecision,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleDecision {
+    Confirm,
+    Skip,
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OccurrenceState {
+    PendingConfirmation,
     Queued,
     Admitting,
     CheckingAdmission,
@@ -136,6 +178,51 @@ pub enum OccurrenceState {
     Skipped,
     Blocked,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleOutcome {
+    Done,
+    NothingChanged,
+    Skipped,
+    Blocked,
+    Failed,
+}
+impl ScheduleOutcome {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Done => "Done",
+            Self::NothingChanged => "Nothing changed",
+            Self::Skipped => "Skipped",
+            Self::Blocked => "Blocked",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub const fn is_quiet(self) -> bool {
+        matches!(self, Self::NothingChanged | Self::Skipped)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultDelivery {
+    /// The recipient's client acknowledged the committed result.
+    Sent,
+    /// No result was sent (for example, an intentionally quiet run).
+    NotSent,
+    /// Saved or queued does not prove the recipient got the result.
+    Unknown,
+}
+impl ResultDelivery {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "Sent",
+            Self::NotSent => "Not sent",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OccurrenceView {
     pub id: String,
@@ -151,11 +238,40 @@ pub struct OccurrenceView {
     pub reason: Option<String>,
     pub work: Option<TaskHandle>,
     pub execution_status: Option<TaskExecutionStatus>,
+    /// UTC Unix seconds of the linked attempt's recorded start, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    /// UTC Unix seconds of the linked attempt's recorded terminal event, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+    /// Absent while work is queued or running without a human blocker.
+    pub outcome: Option<ScheduleOutcome>,
+    pub delivery: ResultDelivery,
     /// Durable terminal report high-water mark, linked to normal run inspection.
     pub result_through_message_id: Option<i64>,
-    /// Root run whose settled outcome created this occurrence, for project-work triggers.
+    /// First nonblank line of the report, up to 160 characters.
+    pub summary: Option<String>,
+    /// The terminal report, up to 4096 characters.
+    pub report: Option<String>,
+    /// Source run retained for activity recorded before event triggers were removed.
     pub source_run_id: Option<String>,
 }
+impl OccurrenceView {
+    pub fn label(&self) -> &'static str {
+        if let Some(outcome) = self.outcome {
+            return outcome.label();
+        }
+        match self.state {
+            OccurrenceState::PendingConfirmation => "Waiting for approval",
+            OccurrenceState::Queued => "Queued",
+            OccurrenceState::Admitting | OccurrenceState::CheckingAdmission => "Starting",
+            OccurrenceState::Submitted => "Running",
+            OccurrenceState::Skipped => "Skipped",
+            OccurrenceState::Blocked => "Blocked",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScheduleView {
     pub id: String,
@@ -166,11 +282,40 @@ pub struct ScheduleView {
     pub last: Option<OccurrenceView>,
     pub support_reason: Option<String>,
 }
+/// A saved schedule whose definition cannot be read. Its activity is still available by ID.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnavailableSchedule {
+    pub id: String,
+    pub revision: i64,
+    pub retired: bool,
+    pub reason: String,
+    pub last: Option<OccurrenceView>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleListFilter {
+    ActivePrompts,
+    RemovedPrompts,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SchedulePage {
     pub schedules: Vec<ScheduleView>,
+    #[serde(default)]
+    pub unavailable: Vec<UnavailableSchedule>,
     pub next_after: Option<String>,
 }
+
+/// A scheduled occurrence shown on the dashboard, without its prompt or settings.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpcomingSchedule {
+    pub id: String,
+    pub name: String,
+    pub bot_id: Option<String>,
+    pub next_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OccurrencePage {
     pub occurrences: Vec<OccurrenceView>,
@@ -232,14 +377,10 @@ mod tests {
         .is_err());
     }
     #[test]
-    fn project_work_trigger_keeps_its_outcome_filter_on_the_wire() {
-        let timing = ScheduleTiming::AfterProjectWork {
-            outcomes: vec![HookOriginalOutcome::Failed, HookOriginalOutcome::Unknown],
-        };
-        let encoded = serde_json::to_string(&timing).unwrap();
-        assert_eq!(
-            serde_json::from_str::<ScheduleTiming>(&encoded).unwrap(),
-            timing
-        );
+    fn retired_event_timing_is_not_accepted_on_the_wire() {
+        assert!(serde_json::from_str::<ScheduleTiming>(
+            r#"{"kind":"after_project_work","outcomes":["failed"]}"#
+        )
+        .is_err());
     }
 }

@@ -1,4 +1,7 @@
 //! Device-local desktop preferences, loaded at startup and applied to all windows.
+use futures_channel::{mpsc, oneshot};
+use futures_util::StreamExt;
+use gpui::{App, Context, Global};
 use kanto_contracts::{
     device_preferences::{
         CodemodeCallView, NotificationPreferences, SendShortcut, StartupMachine, ThinkingView,
@@ -6,48 +9,65 @@ use kanto_contracts::{
     },
     runs::access::AccessScope,
 };
-use kanto_frontend_shared::presentation::appearance::{
-    is_scale, CODE_SIZES, DEFAULT_CODE_SIZE, DEFAULT_SCALE,
+use kanto_frontend_shared::{
+    device_preferences::move_notification_approval,
+    presentation::appearance::{is_scale, CODE_SIZES, DEFAULT_CODE_SIZE, DEFAULT_SCALE},
 };
-use serde_json::{json, Value};
+use kanto_platform::private_file::{
+    lock_private, read_private, try_lock_private, was_published, write_private,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{Map, Value};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         OnceLock, RwLock,
     },
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+const MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
-    #[default]
-    System,
     Light,
     Dark,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MotionChoice {
     #[default]
+    #[serde(other)]
     System,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionChoice {
     On,
     Off,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OpenWith {
     #[default]
-    LastChat,
+    #[serde(other)]
+    System,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum OpenWith {
     NewChat,
     Dashboard,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Palette {
     #[default]
-    Kanto,
+    #[serde(other)]
+    LastChat,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub enum Palette {
     Ocean,
     Grove,
     Ember,
     Iris,
     Rose,
+    #[default]
+    #[serde(other)]
+    Kanto,
 }
 impl Palette {
     pub const ALL: [Self; 6] = [
@@ -84,41 +104,85 @@ impl Palette {
         }
     }
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "PascalCase")]
 pub enum DiffColors {
-    #[default]
-    Default,
     Colorblind,
     HighContrast,
+    #[default]
+    #[serde(other)]
+    Default,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Prefs {
+    #[serde(deserialize_with = "default_field")]
     pub theme: ThemeChoice,
+    #[serde(deserialize_with = "default_field")]
     pub interface_scale: u16,
+    #[serde(deserialize_with = "default_field")]
     pub code_size: u16,
+    #[serde(deserialize_with = "default_field")]
     pub reduced_motion: MotionChoice,
+    #[serde(deserialize_with = "default_field")]
     pub send_shortcut: SendShortcut,
+    #[serde(deserialize_with = "default_field")]
     pub composer_bottom: bool,
-    pub composer_motion: bool,
-    pub allow_copy: bool,
+    #[serde(deserialize_with = "enabled_field")]
     pub paste_files: bool,
+    #[serde(deserialize_with = "default_field")]
     pub open_with: OpenWith,
+    #[serde(deserialize_with = "default_field")]
     pub access: AccessScope,
+    #[serde(deserialize_with = "enabled_field")]
     pub confirm_delete: bool,
+    /// The sidebar's bots keep their order instead of moving the one you last wrote to first.
+    #[serde(deserialize_with = "default_field")]
+    pub bots_in_place: bool,
+    #[serde(deserialize_with = "default_field")]
     pub tool_calls: ToolCallView,
+    #[serde(deserialize_with = "default_field")]
     pub thinking: ThinkingView,
+    #[serde(deserialize_with = "default_field")]
     pub codemode_calls: CodemodeCallView,
+    #[serde(deserialize_with = "enabled_field")]
     pub response_stats: bool,
+    #[serde(deserialize_with = "default_field")]
     pub show_context: bool,
+    #[serde(deserialize_with = "default_field")]
     pub notifications: NotificationPreferences,
+    #[serde(deserialize_with = "default_field")]
     pub notifications_allowed: bool,
+    #[serde(deserialize_with = "default_field")]
     pub theme_light: Palette,
+    #[serde(deserialize_with = "default_field")]
     pub theme_dark: Palette,
-    pub accent: Option<u32>,
+    #[serde(deserialize_with = "default_field")]
     pub diff_colors: DiffColors,
+    #[serde(deserialize_with = "default_field")]
     pub compact_density: bool,
+    #[serde(deserialize_with = "default_field")]
     pub wide_chat: bool,
+    /// Setup has shown on this machine, finished or skipped. An upgraded install starts without
+    /// it, so it sees setup once.
+    #[serde(deserialize_with = "default_field")]
+    pub setup_seen: bool,
 }
+// Decode each field independently so one bad value doesn't discard the rest of the file.
+fn default_field<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn enabled_field<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_bool()
+        .unwrap_or(true))
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -128,31 +192,31 @@ impl Default for Prefs {
             reduced_motion: MotionChoice::System,
             send_shortcut: SendShortcut::Enter,
             composer_bottom: false,
-            composer_motion: true,
-            allow_copy: true,
             paste_files: true,
             open_with: OpenWith::LastChat,
             access: AccessScope::WorkspaceWrite,
             confirm_delete: true,
+            bots_in_place: false,
             tool_calls: ToolCallView::default(),
             thinking: ThinkingView::default(),
             codemode_calls: CodemodeCallView::default(),
-            response_stats: false,
+            response_stats: true,
             show_context: false,
             notifications: NotificationPreferences::default(),
             notifications_allowed: false,
             theme_light: Palette::Kanto,
             theme_dark: Palette::Kanto,
-            accent: None,
             diff_colors: DiffColors::Default,
             compact_density: false,
             wide_chat: false,
+            setup_seen: false,
         }
     }
 }
 static PREFS: OnceLock<RwLock<Prefs>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static SYSTEM_REDUCES_MOTION: AtomicBool = AtomicBool::new(false);
+// Until Linux reports its setting, don't animate the first window.
+static SYSTEM_REDUCES_MOTION: AtomicBool = AtomicBool::new(cfg!(target_os = "linux"));
 fn store() -> &'static RwLock<Prefs> {
     PREFS.get_or_init(|| RwLock::new(Prefs::default()))
 }
@@ -160,27 +224,13 @@ pub fn current() -> Prefs {
     *store().read().unwrap()
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SaveError;
-
-#[derive(Default)]
-pub(super) struct Feedback(Option<(&'static str, &'static str)>);
-
-impl Feedback {
-    pub(super) fn record(&mut self, action: &'static str, result: Result<(), &'static str>) {
-        self.0 = result.err().map(|message| (action, message));
-    }
-
-    pub(super) fn message(&self, action: &str) -> Option<&'static str> {
-        self.0
-            .filter(|(key, _)| *key == action)
-            .map(|(_, message)| message)
-    }
+pub(crate) enum SaveError {
+    Storage,
+    QuietHours,
 }
+
 pub fn send_shortcut() -> SendShortcut {
     current().send_shortcut
-}
-pub fn copy_allowed() -> bool {
-    current().allow_copy
 }
 pub fn scale_factor() -> f32 {
     f32::from(current().interface_scale) / 100.
@@ -189,138 +239,292 @@ pub fn reduces_motion() -> bool {
     match current().reduced_motion {
         MotionChoice::On => true,
         MotionChoice::Off => false,
+        #[cfg(target_os = "linux")]
         MotionChoice::System => SYSTEM_REDUCES_MOTION.load(Ordering::Relaxed),
+        #[cfg(not(target_os = "linux"))]
+        MotionChoice::System => false,
     }
 }
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
 }
-/// Publish only after the settings file was saved successfully.
-pub fn set(prefs: Prefs) -> Result<(), SaveError> {
-    write_and_publish(store(), &file().ok_or(SaveError)?, prefs)?;
-    GENERATION.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+type Edit = Box<dyn FnOnce(&mut Prefs) + Send>;
+type Close = Box<dyn FnOnce(&mut App)>;
+
+struct Saves {
+    send: mpsc::UnboundedSender<(Edit, oneshot::Sender<Result<(), SaveError>>)>,
+    pending: usize,
+    close: Option<Close>,
+}
+impl Global for Saves {}
+
+/// Keep the window open until the queued saves finish successfully.
+pub(crate) fn defer_close(cx: &mut App, close: impl FnOnce(&mut App) + 'static) -> bool {
+    let saves = cx.global_mut::<Saves>();
+    if saves.pending == 0 {
+        return false;
+    }
+    saves.close = Some(Box::new(close));
+    true
 }
 
-fn write_and_publish(
-    store: &RwLock<Prefs>,
-    path: &std::path::Path,
-    prefs: Prefs,
-) -> Result<(), SaveError> {
-    let mut current = store.write().unwrap();
-    std::fs::create_dir_all(path.parent().ok_or(SaveError)?).map_err(|_| SaveError)?;
-    let raw = serde_json::to_vec(&document(prefs)).map_err(|_| SaveError)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, raw)
-        .and_then(|_| std::fs::rename(&temporary, path))
-        .map_err(|_| SaveError)?;
-    *current = prefs;
-    Ok(())
+/// Queue a patch in click order. File I/O never holds the in-memory preferences lock.
+pub fn set<T: 'static>(
+    cx: &mut Context<T>,
+    change: impl FnOnce(&mut Prefs) + Send + 'static,
+    done: impl FnOnce(&mut T, Result<(), SaveError>, &mut Context<T>) + 'static,
+) {
+    let (reply, result) = oneshot::channel();
+    let saves = cx.global_mut::<Saves>();
+    if saves.send.unbounded_send((Box::new(change), reply)).is_ok() {
+        saves.pending += 1;
+    }
+    cx.spawn(async move |this, cx| {
+        let result = result.await.unwrap_or(Err(SaveError::Storage));
+        this.update(cx, |view, cx| done(view, result, cx)).ok();
+    })
+    .detach();
 }
-pub fn init() {
-    let saved = file()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|raw| parse(&raw).ok())
-        .unwrap_or_default();
-    *store().write().unwrap() = saved;
-    super::appearance::background::init();
-    let reduced = std::process::Command::new("gsettings")
+/// Returns whether the system reported a setting, so the caller can redraw.
+#[cfg(target_os = "linux")]
+pub async fn load_system_motion() -> bool {
+    let mut command = tokio::process::Command::new("gsettings");
+    command
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "false");
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(2), command.output()).await;
+    let Ok(Ok(output)) = output else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let reduced = match output.stdout.trim_ascii() {
+        b"false" => true,
+        b"true" => false,
+        _ => return false,
+    };
     SYSTEM_REDUCES_MOTION.store(reduced, Ordering::Relaxed);
+    true
 }
-fn parse(raw: &str) -> Result<Prefs, serde_json::Error> {
-    let mut value: Value = serde_json::from_str(raw)?;
-    kanto_contracts::device_preferences::upgrade_saved_notifications(&mut value);
-    let mut prefs = Prefs::default();
-    prefs.theme = match value["theme"].as_str() {
-        Some("light") => ThemeChoice::Light,
-        Some("dark") => ThemeChoice::Dark,
-        _ => ThemeChoice::System,
+
+#[cfg(target_os = "linux")]
+pub(crate) fn watch_system_motion(cx: &mut gpui::App) {
+    use futures_util::StreamExt as _;
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    const KEY: [&str; 2] = ["org.gnome.desktop.interface", "enable-animations"];
+    let (sender, mut changes) = futures_channel::mpsc::unbounded();
+    let watch = crate::net::spawn(cx, async move {
+        let monitor = tokio::process::Command::new("gsettings")
+            .arg("monitor")
+            .args(KEY)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let reduced = tokio::process::Command::new("gsettings")
+            .arg("get")
+            .args(KEY)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"false");
+        let _ = sender.unbounded_send(reduced);
+        let Ok(mut monitor) = monitor else {
+            return;
+        };
+        if let Some(stdout) = monitor.stdout.take() {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reduced = match line.trim() {
+                    "enable-animations: false" => true,
+                    "enable-animations: true" => false,
+                    _ => continue,
+                };
+                if sender.unbounded_send(reduced).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        let _watch = watch;
+        while let Some(reduced) = changes.next().await {
+            if SYSTEM_REDUCES_MOTION.swap(reduced, Ordering::Relaxed) != reduced
+                && current().reduced_motion == MotionChoice::System
+            {
+                let _ = cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
+}
+
+fn start_saves(cx: &mut App) {
+    let (send, mut receive) = mpsc::unbounded();
+    cx.set_global(Saves {
+        send,
+        pending: 0,
+        close: None,
+    });
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        while let Some((change, reply)) = receive.next().await {
+            let result = executor
+                .spawn(async move { write_prefs(&file().ok_or(SaveError::Storage)?, change) })
+                .await;
+            let _ = cx.update(|cx| {
+                if let Ok(saved) = &result {
+                    *store().write().unwrap() = *saved;
+                    GENERATION.fetch_add(1, Ordering::Relaxed);
+                    cx.refresh_windows();
+                }
+                let failed = result.is_err();
+                let _ = reply.send(result.map(|_| ()));
+                let saves = cx.global_mut::<Saves>();
+                saves.pending -= 1;
+                if failed {
+                    // Stay open so the save error can be shown.
+                    saves.close = None;
+                } else if saves.pending == 0 {
+                    if let Some(close) = saves.close.take() {
+                        close(cx);
+                    }
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+fn write_prefs(path: &Path, change: impl FnOnce(&mut Prefs)) -> Result<Prefs, SaveError> {
+    std::fs::create_dir_all(path.parent().ok_or(SaveError::Storage)?)
+        .map_err(|_| SaveError::Storage)?;
+    let _lock = lock_private(&path.with_extension("lock")).map_err(|_| SaveError::Storage)?;
+    let mut saved = read_pref_document(path)?
+        .map(|mut value| {
+            move_notification_approval(&mut value);
+            decode_prefs(value)
+        })
+        .transpose()?
+        .unwrap_or_default();
+    change(&mut saved);
+    if saved
+        .notifications
+        .quiet_hours
+        .is_some_and(|hours| !hours.valid())
+    {
+        return Err(SaveError::QuietHours);
+    }
+    let raw = serde_json::to_vec(&saved).map_err(|_| SaveError::Storage)?;
+    write_setting_file(path, &raw).map_err(|_| SaveError::Storage)?;
+    Ok(saved)
+}
+
+/// A published replacement is visible now even if its durability could not be confirmed.
+pub(crate) fn write_setting_file(path: &Path, raw: &[u8]) -> Result<(), String> {
+    match write_private(path, raw) {
+        Ok(()) => Ok(()),
+        Err(error) if was_published(&error) => {
+            eprintln!("{error}");
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub fn init(cx: &mut App) {
+    let saved = file().and_then(|path| match read_prefs(&path) {
+        Ok(saved) => saved,
+        Err(_) => {
+            eprintln!("Couldn't load desktop settings.");
+            None
+        }
+    });
+    *store().write().unwrap() = saved.unwrap_or_default();
+    start_saves(cx);
+    // The chat background picture was removed; drop the one an older build saved.
+    if let Some(path) = file() {
+        let _ = std::fs::remove_file(path.with_file_name("desktop-background.json"));
+    }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, SaveError> {
+    read_private(path, MAX_BYTES)
+        .map_err(|_| SaveError::Storage)?
+        .map(|raw| serde_json::from_slice(&raw).map_err(|_| SaveError::Storage))
+        .transpose()
+}
+
+fn read_pref_document(path: &Path) -> Result<Option<Value>, SaveError> {
+    // Decode the object first so repeated keys keep their last value.
+    Ok(read_json::<Map<String, Value>>(path)?.map(Value::Object))
+}
+
+fn decode_prefs(value: Value) -> Result<Prefs, SaveError> {
+    serde_json::from_value::<Prefs>(value)
+        .map(Prefs::normalized)
+        .map_err(|_| SaveError::Storage)
+}
+
+fn read_prefs(path: &Path) -> Result<Option<Prefs>, SaveError> {
+    let Some(mut value) = read_pref_document(path)? else {
+        return Ok(None);
     };
-    prefs.reduced_motion = match value["reduced_motion"].as_str() {
-        Some("on") => MotionChoice::On,
-        Some("off") => MotionChoice::Off,
-        _ => MotionChoice::System,
+    if !move_notification_approval(&mut value) {
+        return decode_prefs(value).map(Some);
+    }
+
+    let saved = decode_prefs(value)?;
+    // Startup must not wait for a writer. Keep the validated choices even if
+    // a write-back isn't possible; the next load or settings edit can retry.
+    Ok(Some(
+        try_upgrade_prefs(path).ok().flatten().unwrap_or(saved),
+    ))
+}
+
+fn try_upgrade_prefs(path: &Path) -> Result<Option<Prefs>, SaveError> {
+    let _lock = try_lock_private(&path.with_extension("lock")).map_err(|_| SaveError::Storage)?;
+    let Some(mut current) = read_pref_document(path)? else {
+        return Ok(None);
     };
-    prefs.open_with = match value["open_with"].as_str() {
-        Some("NewChat") => OpenWith::NewChat,
-        Some("Dashboard") => OpenWith::Dashboard,
-        _ => OpenWith::LastChat,
-    };
-    prefs.theme_light = palette(&value["theme_light"]);
-    prefs.theme_dark = palette(&value["theme_dark"]);
-    prefs.diff_colors = match value["diff_colors"].as_str() {
-        Some("Colorblind") => DiffColors::Colorblind,
-        Some("HighContrast") => DiffColors::HighContrast,
-        _ => DiffColors::Default,
-    };
-    prefs.accent = value["accent"].as_u64().and_then(|v| u32::try_from(v).ok());
-    prefs.interface_scale = value["interface_scale"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(DEFAULT_SCALE);
-    prefs.code_size = value["code_size"]
-        .as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .unwrap_or(DEFAULT_CODE_SIZE);
-    prefs.send_shortcut =
-        serde_json::from_value(value["send_shortcut"].clone()).unwrap_or_default();
-    prefs.tool_calls = serde_json::from_value(value["tool_calls"].clone()).unwrap_or_default();
-    prefs.thinking = serde_json::from_value(value["thinking"].clone()).unwrap_or_default();
-    prefs.codemode_calls =
-        serde_json::from_value(value["codemode_calls"].clone()).unwrap_or_default();
-    prefs.access =
-        serde_json::from_value(value["access"].clone()).unwrap_or(AccessScope::WorkspaceWrite);
-    prefs.notifications =
-        serde_json::from_value(value["notifications"].clone()).unwrap_or_default();
-    for (field, target) in [
-        ("allow_copy", &mut prefs.allow_copy),
-        ("composer_bottom", &mut prefs.composer_bottom),
-        ("composer_motion", &mut prefs.composer_motion),
-        ("paste_files", &mut prefs.paste_files),
-        ("notifications_allowed", &mut prefs.notifications_allowed),
-        ("confirm_delete", &mut prefs.confirm_delete),
-        ("response_stats", &mut prefs.response_stats),
-        ("show_context", &mut prefs.show_context),
-        ("compact_density", &mut prefs.compact_density),
-        ("wide_chat", &mut prefs.wide_chat),
-    ] {
-        if let Some(value) = value[field].as_bool() {
-            *target = value;
+    // Re-read under the lock and persist only the rename.
+    let upgraded = move_notification_approval(&mut current);
+    let replacement = upgraded
+        .then(|| serde_json::to_vec(&current))
+        .transpose()
+        .map_err(|_| SaveError::Storage)?;
+    let saved = decode_prefs(current)?;
+    if let Some(raw) = replacement {
+        if let Err(error) = write_setting_file(path, &raw) {
+            eprintln!("Couldn't upgrade desktop settings: {error}");
         }
     }
-    if !is_scale(prefs.interface_scale) {
-        prefs.interface_scale = DEFAULT_SCALE;
-    }
-    if !CODE_SIZES.contains(&prefs.code_size) {
-        prefs.code_size = DEFAULT_CODE_SIZE;
-    }
-    if prefs.accent.is_some_and(|v| v > 0xffffff) {
-        prefs.accent = None;
-    }
-    if prefs.notifications.quiet_hours.is_some_and(|v| !v.valid()) {
-        prefs.notifications.quiet_hours = None;
-    }
-    Ok(prefs)
+    Ok(Some(saved))
 }
-fn palette(value: &Value) -> Palette {
-    Palette::ALL
-        .into_iter()
-        .find(|p| Some(p.name()) == value.as_str())
-        .unwrap_or_default()
+
+impl Prefs {
+    fn normalized(mut self) -> Self {
+        if !is_scale(self.interface_scale) {
+            self.interface_scale = DEFAULT_SCALE;
+        }
+        if !CODE_SIZES.contains(&self.code_size) {
+            self.code_size = DEFAULT_CODE_SIZE;
+        }
+        if self
+            .notifications
+            .quiet_hours
+            .is_some_and(|hours| !hours.valid())
+        {
+            self.notifications.quiet_hours = None;
+        }
+        self
+    }
 }
-fn document(p: Prefs) -> Value {
-    json!({ "theme": match p.theme { ThemeChoice::System => "system", ThemeChoice::Light => "light", ThemeChoice::Dark => "dark" },
-        "reduced_motion": match p.reduced_motion { MotionChoice::System => "system", MotionChoice::On => "on", MotionChoice::Off => "off" },
-        "interface_scale": p.interface_scale, "code_size": p.code_size, "send_shortcut": p.send_shortcut, "allow_copy": p.allow_copy, "paste_files": p.paste_files,
-        "composer_bottom": p.composer_bottom, "composer_motion": p.composer_motion,
-        "open_with": format!("{:?}", p.open_with), "access": p.access, "confirm_delete": p.confirm_delete,
-        "tool_calls": p.tool_calls, "thinking": p.thinking, "codemode_calls": p.codemode_calls, "response_stats": p.response_stats, "show_context": p.show_context,
-        "notifications": p.notifications, "notifications_allowed": p.notifications_allowed, "theme_light": p.theme_light.name(), "theme_dark": p.theme_dark.name(),
-        "accent": p.accent, "diff_colors": format!("{:?}", p.diff_colors), "compact_density": p.compact_density, "wide_chat": p.wide_chat })
-}
+
 pub(super) fn file() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -328,54 +532,139 @@ pub(super) fn file() -> Option<PathBuf> {
     Some(base.join("kanto/desktop-settings.json"))
 }
 
+/// Paired references use the profile ID; local references use a verified installation key.
+pub(crate) type LastChats = Vec<(Option<String>, i64)>;
+
+pub(crate) fn last_chats() -> LastChats {
+    file()
+        .and_then(|path| std::fs::read(path.with_file_name("last-chats.json")).ok())
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_last_chats(chats: &LastChats) -> Result<(), SaveError> {
+    let path = file()
+        .ok_or(SaveError::Storage)?
+        .with_file_name("last-chats.json");
+    std::fs::create_dir_all(path.parent().ok_or(SaveError::Storage)?)
+        .map_err(|_| SaveError::Storage)?;
+    let raw = serde_json::to_vec(chats).map_err(|_| SaveError::Storage)?;
+    write_setting_file(&path, &raw).map_err(|_| SaveError::Storage)
+}
+
 /// The desktop pin is device-local and independent of the shell's default machine.
 pub(crate) fn startup_machine() -> StartupMachine {
     file()
-        .and_then(|path| std::fs::read(path.with_file_name("startup-machine.json")).ok())
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .and_then(
+            |path| match read_json(&path.with_file_name("startup-machine.json")) {
+                Ok(machine) => machine,
+                Err(_) => {
+                    eprintln!("Couldn't load the startup machine.");
+                    None
+                }
+            },
+        )
         .unwrap_or_default()
 }
 
 pub(super) fn set_startup_machine(machine: &StartupMachine) -> Result<(), SaveError> {
     let path = file()
-        .ok_or(SaveError)?
+        .ok_or(SaveError::Storage)?
         .with_file_name("startup-machine.json");
-    let parent = path.parent().ok_or(SaveError)?;
-    std::fs::create_dir_all(parent).map_err(|_| SaveError)?;
-    let raw = serde_json::to_vec(machine).map_err(|_| SaveError)?;
-    let temporary = path.with_extension("json.tmp");
-    std::fs::write(&temporary, raw)
-        .and_then(|_| std::fs::rename(temporary, path))
-        .map_err(|_| SaveError)
+    let parent = path.parent().ok_or(SaveError::Storage)?;
+    std::fs::create_dir_all(parent).map_err(|_| SaveError::Storage)?;
+    let raw = serde_json::to_vec(machine).map_err(|_| SaveError::Storage)?;
+    write_setting_file(&path, &raw).map_err(|_| SaveError::Storage)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn failed_write_preserves_preferences() {
-        let old = Prefs::default();
-        let store = RwLock::new(old);
-        let next = Prefs {
-            theme: ThemeChoice::Dark,
-            ..old
-        };
-        let path = std::env::current_exe()
-            .unwrap()
-            .join("desktop-settings.json");
-        assert_eq!(write_and_publish(&store, &path, next), Err(SaveError));
-        assert_eq!(*store.read().unwrap(), old);
+
+    fn parse(raw: &str) -> Prefs {
+        serde_json::from_str::<Prefs>(raw).unwrap().normalized()
     }
 
     #[test]
-    fn feedback_belongs_to_the_action_that_failed() {
-        let mut page = Feedback::default();
-        let message = "Couldn't save the general settings. Try again.";
-        page.record("open-with", Err(message));
-        assert_eq!(page.message("open-with"), Some(message));
-        assert_eq!(page.message("density"), None);
-        page.record("open-with", Ok(()));
-        assert_eq!(page.message("open-with"), None);
+    fn failed_write_returns_no_preferences_to_publish() {
+        let path = std::env::current_exe()
+            .unwrap()
+            .join("desktop-settings.json");
+        assert_eq!(
+            write_prefs(&path, |prefs| prefs.theme = ThemeChoice::Dark),
+            Err(SaveError::Storage)
+        );
+    }
+
+    #[test]
+    fn invalid_and_repeated_fields_do_not_block_loading_or_saving_preferences() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanto-desktop-prefs-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("desktop-settings.json");
+        std::fs::write(
+            &path,
+            br#"{"theme":"light","interface_scale":70000,"theme":"dark","confirm_delete":"invalid","wide_chat":"invalid"}"#,
+        )
+        .unwrap();
+        let loaded = read_prefs(&path).unwrap().unwrap();
+        assert_eq!(loaded.theme, ThemeChoice::Dark);
+        assert_eq!(loaded.interface_scale, DEFAULT_SCALE);
+        assert!(loaded.confirm_delete);
+        assert!(!loaded.wide_chat);
+
+        let saved = write_prefs(&path, |prefs| prefs.wide_chat = true).unwrap();
+        assert_eq!(
+            saved,
+            Prefs {
+                wide_chat: true,
+                ..loaded
+            }
+        );
+        assert_eq!(read_prefs(&path), Ok(Some(saved)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn loading_old_notification_settings_upgrades_the_file_without_an_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "kanto-desktop-notification-upgrade-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("desktop-settings.json");
+        let old = serde_json::json!({
+            "theme": "dark",
+            "notifications": { "approval": true, "bot_ask": false },
+            "wide_chat": true,
+        });
+        write_setting_file(&path, &serde_json::to_vec(&old).unwrap()).unwrap();
+        let lock = lock_private(&path.with_extension("lock")).unwrap();
+        let while_locked = read_prefs(&path).unwrap().unwrap();
+        assert_eq!(read_pref_document(&path).unwrap().unwrap(), old);
+        drop(lock);
+        let saved = read_prefs(&path).unwrap().unwrap();
+        assert_eq!(while_locked, saved);
+        assert_eq!(saved.theme, ThemeChoice::Dark);
+        assert!(saved.wide_chat);
+        assert!(!saved.notifications.bot_ask);
+        assert_eq!(
+            read_pref_document(&path).unwrap().unwrap(),
+            serde_json::json!({
+                "theme": "dark", "notifications": { "bot_ask": false }, "wide_chat": true,
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -387,22 +676,19 @@ mod tests {
             reduced_motion: MotionChoice::Off,
             send_shortcut: SendShortcut::ControlEnter,
             composer_bottom: true,
-            composer_motion: false,
-            allow_copy: false,
             open_with: OpenWith::Dashboard,
             access: AccessScope::FullAccess,
             confirm_delete: false,
             theme_light: Palette::Ocean,
             theme_dark: Palette::Rose,
-            accent: Some(0x8b5cf6),
             diff_colors: DiffColors::Colorblind,
             compact_density: true,
             wide_chat: true,
             ..Prefs::default()
         };
-        assert_eq!(parse(&document(saved).to_string()).unwrap(), saved);
+        assert_eq!(parse(&serde_json::to_string(&saved).unwrap()), saved);
         assert_eq!(
-            parse(r#"{"theme":"neon","interface_scale":37,"code_size":99}"#).unwrap(),
+            parse(r#"{"theme":"neon","interface_scale":37,"code_size":99}"#),
             Prefs::default()
         );
     }
@@ -412,18 +698,20 @@ mod tests {
         saved.tool_calls = ToolCallView::Compressed;
         saved.thinking = ThinkingView::Compact;
         saved.codemode_calls = CodemodeCallView::Script;
-        saved.response_stats = true;
+        saved.response_stats = false;
+        saved.bots_in_place = true;
         saved.show_context = true;
         saved.notifications.completion = true;
+        saved.notifications.bot_ask = false;
         saved.notifications.sound = true;
         saved.notifications.quiet_hours = Some(kanto_contracts::device_preferences::QuietHours {
             start_minute: 1320,
             end_minute: 420,
         });
-        assert_eq!(parse(&document(saved).to_string()).unwrap(), saved);
-        let normalized = parse(r#"{"accent":16777216,"notifications":{"quiet_hours":{"start_minute":0,"end_minute":0}},"allow_copy":false}"#).unwrap();
-        assert_eq!(normalized.accent, None);
+        assert_eq!(parse(&serde_json::to_string(&saved).unwrap()), saved);
+        let normalized = parse(
+            r#"{"accent":16777216,"notifications":{"quiet_hours":{"start_minute":0,"end_minute":0}},"allow_copy":false}"#,
+        );
         assert_eq!(normalized.notifications.quiet_hours, None);
-        assert!(!normalized.allow_copy);
     }
 }

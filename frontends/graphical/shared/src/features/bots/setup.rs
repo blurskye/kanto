@@ -1,12 +1,11 @@
 //! Bot setup projects saved account capabilities; it never probes a paid model.
-use crate::components::shared::dropdown::{Dropdown, DropdownOption};
+use crate::components::shared::dropdown::DropdownOption;
 use crate::features::bots::state::BotDraft;
 use crate::features::provider_catalog::state::thinking_options_for_model;
 use crate::features::provider_catalog::state::ProviderAccountStatus;
-use crate::features::settings_controls::{parse_settings_model_value, settings_model_value};
+use crate::features::settings_controls::model_picker_value;
 use crate::models::AppState;
-use dioxus::prelude::*;
-use kanto_contracts::bots::{EngineConfig, VmImage};
+use kanto_contracts::bots::EngineConfig;
 use kanto_contracts::providers::ThinkingVariant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,11 +23,17 @@ impl ModelStatus {
     pub(crate) fn detail(self) -> &'static str {
         match self {
             Self::MissingAgent => "Choose a main agent. Save new agents first.",
-            Self::MissingModel => "Choose a model for this bot. You can save now and finish connecting later.",
+            Self::MissingModel => {
+                "Choose a model for this bot. You can save now and finish connecting later."
+            }
             Self::MissingConnection => "Connect an account for this model first.",
             Self::AmbiguousAccount => "Connect an account in Providers & accounts first.",
-            Self::UnavailableModel => "The saved model is not in this account's list. Your choice is kept; pick another model.",
-            Self::UnavailableReasoning => "This model does not support the saved reasoning level. Pick a supported level.",
+            Self::UnavailableModel => {
+                "The saved model is not in this account's list. Your choice is kept; pick another model."
+            }
+            Self::UnavailableReasoning => {
+                "This model does not support the saved reasoning level. Pick a supported level."
+            }
             Self::Configured => "",
         }
     }
@@ -123,11 +128,18 @@ pub(crate) fn select_model(app: &mut AppState, provider: &str, model: &str) {
         app.bots.draft.provider = provider.to_owned();
         app.bots.draft.model = model.to_owned();
         app.bots.draft.model_selection = None;
+        // Effort is never empty: keep the chosen one when the new model has it.
+        let effort = effort(app, &app.bots.draft);
+        app.bots.draft.thinking_variant = effort;
     }
 }
 
 pub(crate) fn validation(app: &AppState) -> Option<&'static str> {
-    let draft = &app.bots.draft;
+    validate(app, &app.bots.draft)
+}
+
+/// What stops `draft` from saving, first problem only.
+pub(crate) fn validate(app: &AppState, draft: &BotDraft) -> Option<&'static str> {
     if draft.name.trim().is_empty() {
         return Some("Give this bot a name.");
     }
@@ -142,74 +154,19 @@ pub(crate) fn validation(app: &AppState) -> Option<&'static str> {
     {
         return Some("Choose a saved, enabled main agent for this bot.");
     }
-    engine_problem(&draft.engine)
+    None
 }
 
 /// The engine picker's choices, by `EngineConfig::kind`.
-pub(crate) const ENGINE_KINDS: [&str; 5] =
-    ["host", "sandbox", "container", "virtual_machine", "remote"];
+pub(crate) const ENGINE_KINDS: [&str; 4] = ["sandbox", "host", "container", "virtual_machine"];
 
-/// A fresh engine of a kind, with the fields it needs.
+/// A fresh engine of a kind, with only the fields the owner controls.
 pub(crate) fn new_engine(kind: &str) -> EngineConfig {
     match kind {
-        "sandbox" => EngineConfig::Sandbox { network: false },
-        "container" => EngineConfig::Container {
-            image: "debian:stable".into(),
-            network: false,
-        },
-        "virtual_machine" => EngineConfig::VirtualMachine {
-            image: VmImage::Debian,
-            cpus: 2,
-            memory_mb: 4096,
-        },
-        "remote" => EngineConfig::Remote {
-            host: String::new(),
-            port: 22,
-            user: String::new(),
-            key_secret: String::new(),
-        },
-        _ => EngineConfig::Host,
-    }
-}
-
-/// What stops an engine from being saved.
-pub(crate) fn engine_problem(engine: &EngineConfig) -> Option<&'static str> {
-    match engine {
-        EngineConfig::Container { image, .. } if image.trim().is_empty() => {
-            Some("Choose a container image.")
-        }
-        EngineConfig::VirtualMachine {
-            image,
-            cpus,
-            memory_mb,
-        } => {
-            if matches!(image, VmImage::Path(path) if path.trim().is_empty()) {
-                Some("Choose a disk image.")
-            } else if !(1..=64).contains(cpus) {
-                Some("Use 1 to 64 CPUs.")
-            } else if *memory_mb < 512 {
-                Some("Give it at least 512 MB of memory.")
-            } else {
-                None
-            }
-        }
-        EngineConfig::Remote {
-            host,
-            port,
-            user,
-            key_secret,
-        } => {
-            if host.trim().is_empty() || user.trim().is_empty() {
-                Some("Add the host and user.")
-            } else if *port == 0 {
-                Some("Use a port from 1 to 65535.")
-            } else if key_secret.is_empty() {
-                Some("Choose the ssh key secret.")
-            } else {
-                None
-            }
-        }
-        _ => None,
+        "host" => EngineConfig::Host,
+        "container" => EngineConfig::container(),
+        "virtual_machine" => EngineConfig::VirtualMachine {},
+        _ => EngineConfig::default(),
     }
 }
 
@@ -219,7 +176,7 @@ pub(crate) fn model_choices(state: &AppState, draft: &BotDraft) -> (String, Vec<
     let value = if draft.model.trim().is_empty() {
         String::new()
     } else {
-        settings_model_value(&draft.provider, &draft.model)
+        model_picker_value(&draft.provider, &draft.model)
     };
     let mut options = state
         .model_catalogs()
@@ -235,7 +192,7 @@ pub(crate) fn model_choices(state: &AppState, draft: &BotDraft) -> (String, Vec<
                         .is_some_and(|status| !status.is_selectable())
                 })
                 .map(move |model| DropdownOption {
-                    value: settings_model_value(&provider, &model.id),
+                    value: model_picker_value(&provider, &model.id),
                     label: format!(
                         "{} · {}",
                         model.label,
@@ -258,76 +215,48 @@ pub(crate) fn model_choices(state: &AppState, draft: &BotDraft) -> (String, Vec<
     (value, options)
 }
 
-/// The draft's pinned reasoning level ("" for the model's default) and the
-/// levels this model offers.
-pub(crate) fn thinking_choices(
-    state: &AppState,
-    draft: &BotDraft,
-) -> (String, Vec<ThinkingVariant>) {
-    let variants = thinking_options_for_model(state, &draft.provider, &draft.model)
+/// The efforts this model offers.
+pub(crate) fn efforts(state: &AppState, draft: &BotDraft) -> Vec<ThinkingVariant> {
+    thinking_options_for_model(state, &draft.provider, &draft.model)
         .into_iter()
         .map(|option| option.variant)
         .filter(|variant| *variant != ThinkingVariant::Default)
-        .collect::<Vec<_>>();
-    let thinking = if draft.thinking_variant == "Default" {
-        String::new()
-    } else {
-        draft.thinking_variant.clone()
-    };
-    (thinking, variants)
+        .collect()
 }
 
-/// Pin a reasoning level the model offers, or "" for its default.
-pub(crate) fn select_thinking(app: &mut AppState, value: String) {
+/// The effort the bot runs at, never empty while the model has levels: the
+/// chosen one if this model offers it, else Medium, else the model's first.
+pub(crate) fn effort(state: &AppState, draft: &BotDraft) -> String {
+    let levels = efforts(state, draft);
+    let chosen = draft.thinking_variant.as_str();
+    if levels.iter().any(|level| level.label() == chosen) {
+        return chosen.to_owned();
+    }
+    levels
+        .iter()
+        .find(|level| level.label() == "Medium")
+        .or(levels.first())
+        .map(|level| level.label().to_owned())
+        .unwrap_or_else(|| {
+            // A model whose levels aren't known yet keeps what was chosen.
+            if chosen == ThinkingVariant::Default.label() {
+                String::new()
+            } else {
+                chosen.to_owned()
+            }
+        })
+}
+
+/// Choose one of the levels this model offers.
+pub(crate) fn select_effort(app: &mut AppState, value: String) {
     if app.bots.saving || app.bots.reloading {
         return;
     }
-    let draft = &app.bots.draft;
-    let valid = value.is_empty()
-        || thinking_options_for_model(app, &draft.provider, &draft.model)
-            .iter()
-            .any(|option| option.variant.label() == value);
-    if valid {
+    if efforts(app, &app.bots.draft)
+        .iter()
+        .any(|level| level.label() == value)
+    {
         app.bots.draft.thinking_variant = value;
-    }
-}
-
-#[component]
-pub(crate) fn BotModelSettings(mut app: Signal<AppState>) -> Element {
-    use crate::primitives::controls::Div;
-    let state = app.read();
-    let draft = &state.bots.draft;
-    let (value, options) = model_choices(&state, draft);
-    let (thinking, variants) = thinking_choices(&state, draft);
-    let mut levels = vec![DropdownOption {
-        value: String::new(),
-        label: "Model default".into(),
-    }];
-    levels.extend(variants.into_iter().map(|variant| DropdownOption {
-        value: variant.label().to_owned(),
-        label: variant.label().to_owned(),
-    }));
-    if !thinking.is_empty() && !levels.iter().any(|level| level.value == thinking) {
-        levels.push(DropdownOption {
-            value: thinking.clone(),
-            label: thinking.clone(),
-        });
-    }
-    rsx! {
-        Div { class: "bot-sheet-field", span { "Model" }
-            Dropdown { aria_label: "Bot model".to_owned(), value, options, searchable: true,
-                on_change: move |value: String| {
-                    if let Some((provider, model)) = parse_settings_model_value(&value) {
-                        app.with_mut(|state| select_model(state, &provider, &model));
-                    }
-                }
-            }
-        }
-        Div { class: "bot-sheet-field", span { "Reasoning" }
-            Dropdown { aria_label: "Bot reasoning".to_owned(), value: thinking, options: levels,
-                on_change: move |value: String| app.with_mut(|state| select_thinking(state, value)),
-            }
-        }
     }
 }
 

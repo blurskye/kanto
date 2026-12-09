@@ -3,14 +3,14 @@
 //! `kanto-frontend-shared`; this module only chooses each row's shape.
 
 use crate::api::{
-    ChatRow, FailedRunNotice, NoticeKind, PhoneQuestionStatus, PhoneUsageLimit, PromptKind,
-    QuestionPrompt, RowAppend, RunOutcome, ScriptCall, ToolScript, ToolState,
+    AskedProjectCall, ChatRow, FailedRunNotice, NoticeKind, PhoneQuestionStatus, PhoneUsageLimit,
+    PromptKind, QuestionPrompt, RowAppend, RunOutcome, ScriptCall, ToolScript, ToolState,
 };
 use kanto_contracts::{
-    conversations::{sessions::StoredMessage, transcript},
+    conversations::transcript::{self, TranscriptMessage},
     runs::{
         questions::{PendingQuestion, QuestionKind, QuestionStatus},
-        AgentEvent, RunStop, UsageLimitResume,
+        AgentEvent, ResumeTrigger, RunStop, UsageLimitResume,
     },
 };
 use kanto_frontend_shared::{
@@ -21,6 +21,7 @@ use kanto_frontend_shared::{
         },
         stored_tool::stored_tool_call,
     },
+    presentation::tool_views::{self, call_index, is_exec, presentation},
     tool_fold,
 };
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ pub(crate) enum Item {
         text: String,
         attachments: Vec<crate::api::AttachmentInfo>,
         steered: bool,
+        bot_id: Option<String>,
     },
     Assistant {
         id: String,
@@ -55,6 +57,8 @@ pub(crate) enum Item {
         text: String,
         kind: NoticeKind,
         failed_run: Option<FailedRunNotice>,
+        /// A sent reminder's prompt names, in stack order.
+        names: Vec<String>,
     },
     UsageLimit {
         id: String,
@@ -71,7 +75,7 @@ pub(crate) enum Item {
 }
 
 impl Item {
-    fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         match self {
             Self::User { id, .. }
             | Self::Assistant { id, .. }
@@ -97,11 +101,13 @@ impl Item {
                 text,
                 attachments,
                 steered,
+                bot_id,
             } => ChatRow::User {
                 id: id.clone(),
                 text: text.clone(),
                 attachments: attachments.clone(),
                 steered: *steered,
+                bot_id: bot_id.clone(),
             },
             Self::Assistant {
                 id,
@@ -127,37 +133,50 @@ impl Item {
                 id,
                 tool,
                 has_result,
-            } => ChatRow::Tool {
-                id: id.clone(),
-                title: tool.title.clone(),
-                target: tool.target.clone(),
-                state: tool_state(tool.status),
-                details: full_tool_details(tool),
-                output: has_result.then(|| tool.details.clone()),
-                files: tool_files(tool),
-                duration_ms: tool.duration_ms,
-                in_group,
-                activity_pinned: Some(presentation(tool).is_some_and(|p| {
-                    tool_fold::visible(&p)
-                        || (p.kind == kanto_contracts::tools::ToolPresentationKind::Delegate
-                            && !matches!(
-                                tool.name.as_str(),
-                                "subagent_message" | "subagent_stop" | "subagent_list"
-                            ))
-                })),
-                script_call,
-                script,
-            },
+            } => {
+                let presentation = presentation(tool);
+                let plan = plan_text(tool);
+                let asked = asked_call(tool);
+                let pinned = plan.is_some()
+                    || presentation.as_ref().is_some_and(|p| {
+                        tool_fold::visible(p)
+                            || (p.kind == kanto_contracts::tools::ToolPresentationKind::Delegate
+                                && !matches!(
+                                    tool.name.as_str(),
+                                    "subagent_message" | "subagent_stop" | "subagent_list"
+                                ))
+                    });
+                ChatRow::Tool {
+                    id: id.clone(),
+                    title: tool.title.clone(),
+                    target: tool.target.clone(),
+                    state: tool_state(tool.status),
+                    details: full_tool_details(tool, presentation.as_ref()),
+                    output: has_result.then(|| tool.details.clone()),
+                    files: tool_files(tool, presentation.as_ref()),
+                    duration_ms: tool.duration_ms,
+                    in_group,
+                    activity_pinned: Some(pinned),
+                    script_call,
+                    script,
+                    presentation: presentation
+                        .map(|p| phone_tool_presentation(tool, p, *has_result)),
+                    plan,
+                    asked,
+                }
+            }
             Self::Notice {
                 id,
                 text,
                 kind,
                 failed_run,
+                names,
             } => ChatRow::Notice {
                 id: id.clone(),
                 text: text.clone(),
                 kind: *kind,
                 failed_run: failed_run.clone(),
+                names: names.clone(),
             },
             Self::UsageLimit { id, limit } => ChatRow::UsageLimit {
                 id: id.clone(),
@@ -182,27 +201,37 @@ impl Item {
     }
 }
 
-fn tool_files(tool: &ToolCall) -> Vec<crate::api::DiffFile> {
-    use kanto_contracts::tools::{project::ProjectToolDetails, ToolPresentation};
+fn tool_files(
+    tool: &ToolCall,
+    presentation: Option<&kanto_contracts::tools::ToolPresentation>,
+) -> Vec<crate::api::DiffFile> {
+    use kanto_contracts::tools::{project::ProjectToolDetails, ToolPresentationKind};
     use kanto_frontend_shared::presentation::diffs::{line_diff, LineOp};
-    let Some(presentation) = tool
-        .presentation_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<ToolPresentation>(raw).ok())
-    else {
+
+    let Some(presentation) = presentation else {
         return Vec::new();
     };
     let mut files = Vec::new();
-    if let Some(ProjectToolDetails::FileEdits { files: edits, .. }) = presentation.project_details {
+    if let Some(ProjectToolDetails::FileEdits { files: edits, .. }) = &presentation.project_details
+    {
         for file in edits {
-            files.push((file.path, file.before, file.after));
+            files.push((
+                file.path.as_str(),
+                file.before.as_str(),
+                file.after.as_str(),
+            ));
         }
-    } else if let Some(after) = presentation.after {
-        files.push((
-            tool.target.clone().unwrap_or_default(),
-            presentation.before.unwrap_or_default(),
-            after,
-        ));
+    } else if matches!(
+        presentation.kind,
+        ToolPresentationKind::Edit | ToolPresentationKind::Write
+    ) {
+        if let Some(after) = presentation.after.as_deref() {
+            files.push((
+                tool.target.as_deref().unwrap_or_default(),
+                presentation.before.as_deref().unwrap_or_default(),
+                after,
+            ));
+        }
     }
     files
         .into_iter()
@@ -217,9 +246,9 @@ fn tool_files(tool: &ToolCall) -> Vec<crate::api::DiffFile> {
                     .to_owned()
                 });
             let before = before.lines().map(str::to_owned).collect::<Vec<_>>();
-            let after = after.lines().map(str::to_owned).collect::<Vec<_>>();
+            let after_lines = after.lines().map(str::to_owned).collect::<Vec<_>>();
             let (mut old, mut new) = (1, 1);
-            let lines = line_diff(&before, &after)
+            let lines = line_diff(&before, &after_lines)
                 .into_iter()
                 .map(|op| {
                     let (old_line, new_line, kind, text) = match op {
@@ -242,41 +271,45 @@ fn tool_files(tool: &ToolCall) -> Vec<crate::api::DiffFile> {
                 })
                 .collect();
             crate::api::DiffFile {
-                path,
+                path: path.to_owned(),
                 lines,
                 newline_note,
+                after: Some(after.to_owned()),
             }
         })
         .collect()
 }
 
 /// Flutter's expanded selectable text keeps the captured content as well as the acknowledgement.
-fn full_tool_details(tool: &ToolCall) -> String {
-    use kanto_contracts::tools::{project::ProjectToolDetails, ToolPresentation};
+fn full_tool_details(
+    tool: &ToolCall,
+    presentation: Option<&kanto_contracts::tools::ToolPresentation>,
+) -> String {
+    use kanto_contracts::tools::project::ProjectToolDetails;
+
     let mut sections = vec![tool.details.clone()];
-    if let Some(raw) = &tool.presentation_json {
-        if let Ok(presentation) = serde_json::from_str::<ToolPresentation>(raw) {
-            if let Some(before) = &presentation.before {
-                sections.push(format!("Before:\n{before}"));
-            }
-            if let Some(after) = &presentation.after {
-                sections.push(format!("After:\n{after}"));
-            }
-            if let Some(ProjectToolDetails::FileEdits { files, .. }) = &presentation.project_details
-            {
-                for file in files {
-                    sections.push(format!(
-                        "{}\nBefore:\n{}\nAfter:\n{}",
-                        file.path, file.before, file.after
-                    ));
-                }
+    if let Some(presentation) = presentation {
+        if let Some(before) = &presentation.before {
+            sections.push(format!("Before:\n{before}"));
+        }
+        if let Some(after) = &presentation.after {
+            sections.push(format!("After:\n{after}"));
+        }
+        if let Some(ProjectToolDetails::FileEdits { files, .. }) = &presentation.project_details {
+            for file in files {
+                sections.push(format!(
+                    "{}\nBefore:\n{}\nAfter:\n{}",
+                    file.path, file.before, file.after
+                ));
             }
         }
-        // Include all fields, including new semantic pieces and sources, without truncation.
-        let raw = serde_json::from_str::<serde_json::Value>(raw)
-            .and_then(|value| serde_json::to_string_pretty(&value))
-            .unwrap_or_else(|_| raw.clone());
-        sections.push(format!("Raw presentation:\n{raw}"));
+        if let Some(raw) = &tool.presentation_json {
+            // Preserve all fields of the validated capture for inspection.
+            let formatted = serde_json::from_str::<serde_json::Value>(raw)
+                .and_then(|value| serde_json::to_string_pretty(&value))
+                .unwrap_or_else(|_| raw.clone());
+            sections.push(format!("Raw presentation:\n{formatted}"));
+        }
     }
     if !tool.arguments_json.is_empty() {
         sections.push(format!("Arguments:\n{}", tool.arguments_json));
@@ -284,8 +317,144 @@ fn full_tool_details(tool: &ToolCall) -> String {
     sections.join("\n\n")
 }
 
-/// The server persists a plain error marker; its run inspection owns the typed state.
-pub(crate) const USAGE_LIMIT_MARKER: &str = "Usage limit reached.";
+/// A proposed plan's text, as the web reads it: the presentation's document,
+/// else the `plan` argument. Only a plan that was proposed counts.
+fn plan_text(tool: &ToolCall) -> Option<String> {
+    if tool.name != "propose_plan" || tool.status != ToolStatus::Succeeded {
+        return None;
+    }
+    let text = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let json = |raw: Option<&str>| -> serde_json::Value {
+        raw.and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default()
+    };
+    let presentation = json(tool.presentation_json.as_deref());
+    let arguments = json(Some(&tool.arguments_json));
+    text(&presentation["after"])
+        .or_else(|| text(&presentation["arguments"]["plan"]))
+        .or_else(|| text(&arguments["plan"]))
+}
+
+/// The bot-only tool that starts a project agent's conversation.
+const ASKED_TOOL: &str = "message_project_agent";
+
+/// The project a bot asked and, once the call succeeded, the chat and run it
+/// started there.
+fn asked_call(tool: &ToolCall) -> Option<AskedProjectCall> {
+    if tool.name != ASKED_TOOL {
+        return None;
+    }
+    let json = |raw: &str| -> serde_json::Value { serde_json::from_str(raw).unwrap_or_default() };
+    let arguments = json(&tool.arguments_json);
+    let details = json(&tool.details);
+    let started = tool.status == ToolStatus::Succeeded;
+    Some(AskedProjectCall {
+        project_id: arguments["project_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        chat_id: details["chat_id"].as_i64().filter(|id| started && *id > 0),
+        run_id: details["run_id"]
+            .as_str()
+            .filter(|_| started)
+            .map(str::to_owned),
+    })
+}
+
+fn phone_tool_presentation(
+    tool: &ToolCall,
+    presentation: kanto_contracts::tools::ToolPresentation,
+    has_result: bool,
+) -> crate::api::PhoneToolPresentation {
+    use crate::api::{PhoneToolPresentation, PhoneToolSource};
+    use kanto_contracts::{bots::BotAskAnswer, tools::ToolPresentationKind};
+
+    let kind = match presentation.kind {
+        ToolPresentationKind::Edit => "edit",
+        ToolPresentationKind::Write => "write",
+        ToolPresentationKind::Search => "search",
+        ToolPresentationKind::Command => "command",
+        ToolPresentationKind::Delegate => "delegate",
+        _ => "other",
+    };
+    let spawn = (presentation.kind == ToolPresentationKind::Delegate)
+        .then(|| {
+            let args = presentation.arguments.as_object()?;
+            Some((args.get("agent_id")?.as_str()?, args.get("task")?.as_str()?))
+        })
+        .flatten();
+    let failed = !tool.status.is_running() && tool.status != ToolStatus::Succeeded;
+    let worker_run_id = if spawn.is_some() && has_result && !failed {
+        serde_json::from_str::<serde_json::Value>(&tool.details)
+            .ok()
+            .and_then(|result| result.get("run_id")?.as_str().map(str::to_owned))
+    } else {
+        None
+    };
+    // A command started in the background answers with its job and "running".
+    let job_id = (presentation.kind == ToolPresentationKind::Command && has_result && !failed)
+        .then(|| serde_json::from_str::<serde_json::Value>(&tool.details).ok())
+        .flatten()
+        .filter(|result| result["status"] == "running")
+        .and_then(|result| result.get("job_id")?.as_str().map(str::to_owned))
+        .filter(|job| job.starts_with("job-"));
+    let ask = presentation.bot_asks.last();
+    PhoneToolPresentation {
+        kind: kind.to_owned(),
+        sources: presentation
+            .sources
+            .map(|sources| {
+                sources
+                    .links
+                    .into_iter()
+                    .map(|source| PhoneToolSource {
+                        title: source.title,
+                        url: source.url,
+                        excerpt: source.excerpt,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        agent: spawn.map(|(agent, _)| agent.to_owned()),
+        task: spawn.map(|(_, task)| task.to_owned()),
+        background: spawn.and_then(|_| presentation.arguments.get("background")?.as_bool()),
+        worker_run_id,
+        failure: (spawn.is_some() && failed)
+            .then(|| {
+                tool.details
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+            })
+            .flatten()
+            .map(str::to_owned),
+        reviewer_reason: presentation
+            .project_details
+            .as_ref()
+            .and_then(|details| details.reviewer_block())
+            .map(str::to_owned),
+        ask_id: ask.map(|ask| ask.id.clone()),
+        ask_answer: ask.and_then(|ask| ask.answer).map(|answer| {
+            match answer {
+                BotAskAnswer::Allowed => "allowed",
+                BotAskAnswer::DeniedByYou => "denied_by_you",
+                BotAskAnswer::Stopped => "stopped",
+            }
+            .to_owned()
+        }),
+        ask_command: ask.map(|ask| ask.command.as_ref().unwrap_or(&ask.action).clone()),
+        ask_has_call: ask.is_some_and(|ask| ask.call_id.is_some()),
+        document: (presentation.kind == ToolPresentationKind::Other)
+            .then_some(presentation.after)
+            .flatten(),
+        job_id,
+    }
+}
 
 pub(crate) fn usage_limit(
     run_id: String,
@@ -294,11 +463,15 @@ pub(crate) fn usage_limit(
 ) -> PhoneUsageLimit {
     let RunStop::UsageLimit {
         provider,
-        account_label,
         resets_at,
         ..
     } = state.stop;
-    let resumed_account = state.resumed.map(|resumed| resumed.account_label);
+    let trigger = state.resumed.as_ref().and_then(|run| run.trigger);
+    let resumed_account = state.resumed.as_ref().and_then(|run| {
+        (trigger != Some(ResumeTrigger::AtReset))
+            .then(|| run.account_label.clone())
+            .flatten()
+    });
     PhoneUsageLimit {
         run_id,
         provider: kanto_contracts::providers::inventory::find_provider(&provider)
@@ -306,9 +479,8 @@ pub(crate) fn usage_limit(
             .to_owned(),
         resets_at,
         resume_at_reset: state.resume_at_reset,
-        // Inspection stores the account label, not the continuation's trigger.
-        resumed_at_reset: resumed_account.as_ref() == Some(&account_label),
-        can_resume: resumed_account.is_none() && successor_run_id.is_none(),
+        resumed_at_reset: trigger == Some(ResumeTrigger::AtReset),
+        can_resume: state.can_resume && state.resumed.is_none() && successor_run_id.is_none(),
         resumed_account,
         successor_run_id,
     }
@@ -316,7 +488,7 @@ pub(crate) fn usage_limit(
 
 /// A persisted message as a chat item. Attachment-only user turns stay visible.
 pub(crate) fn stored_item(
-    message: &StoredMessage,
+    message: &TranscriptMessage,
     tool_call_id: Option<String>,
     failed_run: Option<transcript::FailedRunNotice>,
 ) -> Option<Item> {
@@ -355,24 +527,40 @@ pub(crate) fn stored_item(
                 .unwrap_or_else(|| "Compaction summary".to_owned()),
             kind: NoticeKind::Compaction,
             failed_run: None,
+            names: Vec::new(),
+        }),
+        transcript::PROMPT_REMINDER_ROLE => Some(Item::Notice {
+            id,
+            text,
+            kind: NoticeKind::Reminder,
+            failed_run: None,
+            names: message.reminder_prompt_names.clone(),
+        }),
+        kanto_client::conversations::UNSUPPORTED_TRANSCRIPT_ROLE => Some(Item::Notice {
+            id,
+            text,
+            kind: NoticeKind::Unsupported,
+            failed_run: None,
+            names: Vec::new(),
         }),
         "error" => (shown || failed_run.is_some()).then_some(Item::Notice {
             id,
-            text: if text == USAGE_LIMIT_MARKER {
-                text
-            } else {
-                "Couldn't finish.".into()
-            },
+            text: "Couldn't finish.".into(),
             kind: NoticeKind::Error,
             failed_run: failed_run.map(|notice| FailedRunNotice {
                 run_id: notice.run_id,
                 retry_allowed: notice.retry_allowed,
             }),
+            names: Vec::new(),
         }),
         "user" => (shown || !message.attachments.is_empty()).then(|| Item::User {
             id,
             text,
             steered: message.steered,
+            bot_id: match &message.sender {
+                Some(transcript::MessageSender::Bot { bot_id }) => Some(bot_id.clone()),
+                _ => None,
+            },
             attachments: message
                 .attachments
                 .iter()
@@ -381,6 +569,9 @@ pub(crate) fn stored_item(
                     name: file.name.clone(),
                     content_type: file.content_type.clone(),
                     size: file.size,
+                    size_label: kanto_frontend_shared::presentation::saved_files::size_label(
+                        file.size,
+                    ),
                 })
                 .collect(),
         }),
@@ -395,6 +586,19 @@ pub(crate) fn stored_item(
             streaming: false,
             final_answer: false,
         }),
+    }
+}
+
+/// The bot that wrote a stored reply, thinking or tool line, when one did. Your
+/// own lines name none: a bot's message to an agent keeps its bot on the row.
+pub(crate) fn writer(message: &TranscriptMessage) -> Option<String> {
+    if message.role == "user" {
+        return None;
+    }
+    match &message.sender {
+        Some(transcript::MessageSender::Bot { bot_id }) => Some(bot_id.clone()),
+        Some(_) => None,
+        None => message.bot_id.clone(),
     }
 }
 
@@ -422,6 +626,8 @@ fn question_item(question: &PendingQuestion) -> Item {
 
 /// What the person is asked, as the app shows it.
 pub(crate) fn prompts(question: &PendingQuestion) -> Vec<QuestionPrompt> {
+    use kanto_contracts::runs::questions::{MAX_ANSWER_BYTES, MAX_NUMBER_BYTES, MAX_TYPED_CHARS};
+
     question
         .questions
         .iter()
@@ -436,6 +642,16 @@ pub(crate) fn prompts(question: &PendingQuestion) -> Vec<QuestionPrompt> {
                 .collect(),
             multi_select: prompt.multi_select,
             allow_other: prompt.allow_other,
+            option_descriptions: prompt
+                .options
+                .iter()
+                .map(|option| option.description.clone().unwrap_or_default())
+                .collect(),
+            answer_limit: match prompt.kind {
+                QuestionKind::Text => MAX_TYPED_CHARS,
+                QuestionKind::Number => MAX_NUMBER_BYTES,
+                _ => MAX_ANSWER_BYTES,
+            } as u32,
         })
         .collect()
 }
@@ -460,148 +676,28 @@ fn tool_state(status: ToolStatus) -> ToolState {
     }
 }
 
-fn presentation(tool: &ToolCall) -> Option<kanto_contracts::tools::ToolPresentation> {
-    tool.presentation_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-}
-
-fn is_exec(tool: &ToolCall) -> bool {
-    tool.name == "exec"
-}
-
-fn tool_failed(status: ToolStatus) -> bool {
-    matches!(
-        status,
-        ToolStatus::Failed | ToolStatus::Interrupted | ToolStatus::Cancelled | ToolStatus::Unknown
-    )
-}
-
-/// Nested calls are numbered `{exec}:js:{n}` in the order the script made them.
-fn call_index(id: &str) -> u64 {
-    id.rsplit_once(":js:")
-        .and_then(|(_, n)| n.parse().ok())
-        .unwrap_or(u64::MAX)
-}
-
-fn first_line(text: &str) -> Option<String> {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_owned)
-}
-
-/// The exec result's audit record: the script, what it returned and each call it made.
-#[derive(Default, serde::Deserialize)]
-struct Audit {
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    model: serde_json::Value,
-    #[serde(default)]
-    calls: Vec<AuditCall>,
-}
-
-#[derive(serde::Deserialize)]
-struct AuditCall {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    method: Option<String>,
-    #[serde(default)]
-    target: Option<String>,
-    #[serde(default)]
-    ok: bool,
-    #[serde(default)]
-    duration_ms: Option<u64>,
-    #[serde(default)]
-    output_preview: String,
-}
-
-/// What the Script view shows for one exec call. The recorded call rows come
-/// first; the audit's own list stands in when they are not loaded.
 fn script(tool: &ToolCall, recorded: &[&ToolCall], has_result: bool) -> ToolScript {
-    let audit = serde_json::from_str::<Audit>(&tool.details).ok();
-    let argument = |arguments: &serde_json::Value| {
-        arguments
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            // Long scripts are stored as "<N bytes>" in the presentation.
-            .filter(|code| {
-                !code
-                    .strip_prefix('<')
-                    .and_then(|code| code.strip_suffix(" bytes>"))
-                    .is_some_and(|size| {
-                        !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit())
-                    })
-            })
-            .map(str::to_owned)
-    };
-    let source = audit
-        .as_ref()
-        .and_then(|audit| audit.code.clone())
-        .or_else(|| presentation(tool).and_then(|p| argument(&p.arguments)))
-        .or_else(|| {
-            serde_json::from_str::<serde_json::Value>(&tool.arguments_json)
-                .ok()
-                .and_then(|arguments| argument(&arguments))
-        });
-    let output = match &audit {
-        Some(audit) => ["text", "error"]
-            .iter()
-            .find_map(|key| audit.model.get(key).and_then(serde_json::Value::as_str))
-            .unwrap_or_default()
-            .to_owned(),
-        None => tool.details.clone(),
-    };
-    let calls = if recorded.is_empty() {
-        audit
-            .map(|audit| audit.calls)
-            .unwrap_or_default()
+    let tool_views::Script {
+        code,
+        output,
+        calls,
+    } = tool_views::script(tool, recorded.iter().copied());
+    ToolScript {
+        code: code.clone().unwrap_or_default(),
+        source: code,
+        output: output.clone(),
+        result: has_result.then_some(output),
+        calls: calls
             .into_iter()
             .map(|call| ScriptCall {
-                name: call.method.unwrap_or(call.name),
-                target: call.target.unwrap_or_default(),
-                failed: !call.ok,
-                pending: false,
+                name: call.name,
+                target: call.target,
+                failed: call.failed,
+                pending: call.pending,
                 duration_ms: call.duration_ms,
-                error: (!call.ok)
-                    .then(|| first_line(&call.output_preview))
-                    .flatten(),
+                error: call.error,
             })
-            .collect()
-    } else {
-        recorded
-            .iter()
-            .map(|call| {
-                let presentation = presentation(call);
-                let failed = tool_failed(call.status);
-                ScriptCall {
-                    name: presentation
-                        .as_ref()
-                        .and_then(|p| p.script_method.clone())
-                        .unwrap_or_else(|| call.name.clone()),
-                    target: presentation
-                        .as_ref()
-                        .and_then(|p| p.target.clone())
-                        .or_else(|| call.target.clone())
-                        .unwrap_or_default(),
-                    failed,
-                    pending: matches!(call.status, ToolStatus::Pending | ToolStatus::Running),
-                    duration_ms: call
-                        .duration_ms
-                        .or_else(|| presentation.as_ref().and_then(|p| p.duration_ms)),
-                    error: failed.then(|| first_line(&call.details)).flatten(),
-                }
-            })
-            .collect()
-    };
-    ToolScript {
-        code: source.clone().unwrap_or_default(),
-        source,
-        output: output.trim_end_matches('\n').to_owned(),
-        result: has_result.then_some(output),
-        calls,
+            .collect(),
         recorded: !recorded.is_empty(),
     }
 }
@@ -643,6 +739,7 @@ pub(crate) fn fold_rows(items: &[Item]) -> Vec<ChatRow> {
     }
     let foldable = |index: usize, tool: &ToolCall| {
         !presentation(tool).is_some_and(|p| !p.bot_asks.is_empty())
+            && plan_text(tool).is_none()
             && (script_call[index]
                 || execs.contains_key(tool.id.as_str())
                 || tool_fold::call(tool).is_some_and(|call| !call.visible))
@@ -856,6 +953,7 @@ impl LiveRun {
                             self.run_id.clone(),
                             UsageLimitResume {
                                 stop: stop.clone(),
+                                can_resume: true,
                                 resume_at_reset: false,
                                 resumed: None,
                             },
@@ -871,6 +969,7 @@ impl LiveRun {
             text,
             kind,
             failed_run: None,
+            names: Vec::new(),
         })
     }
 
@@ -1049,8 +1148,11 @@ mod tests {
         assert!(live.rows().is_empty());
     }
 
-    fn stored(id: i64, role: &str, content: &str) -> StoredMessage {
-        StoredMessage {
+    fn stored(id: i64, role: &str, content: &str) -> TranscriptMessage {
+        TranscriptMessage {
+            created_at: None,
+            reminder_prompt_names: Vec::new(),
+            sender: None,
             steered: false,
             bot_id: None,
             attachments: Vec::new(),
@@ -1063,7 +1165,6 @@ mod tests {
             tool_target: None,
             tool_success: None,
             tool_presentation_json: None,
-            provider_payload_json: None,
         }
     }
 
@@ -1079,7 +1180,6 @@ mod tests {
                 presentation_json: None,
                 arguments_json: String::new(),
                 details: "contents".to_owned(),
-                success: true,
                 status: ToolStatus::Succeeded,
                 duration_ms: None,
             },
@@ -1094,12 +1194,20 @@ mod tests {
         };
         let mut presentation = kanto_contracts::tools::ToolPresentation::default();
         presentation.before = Some("old\ncontent".into());
-        presentation.after = Some("new\ncontent".into());
+        presentation.kind = kanto_contracts::tools::ToolPresentationKind::Write;
+        presentation.after = Some("new\r\ncontent\r\n".into());
         presentation.arguments = serde_json::json!({"path":"notes.md"});
         tool.presentation_json = Some(serde_json::to_string(&presentation).unwrap());
-        let ChatRow::Tool { details, files, .. } = item.row(false, false, None) else {
+        let ChatRow::Tool {
+            details,
+            files,
+            presentation: view,
+            ..
+        } = item.row(false, false, None)
+        else {
             unreachable!()
         };
+        assert_eq!(view.unwrap().kind, "write");
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "notes.md");
         assert_eq!(
@@ -1115,18 +1223,167 @@ mod tests {
         assert_eq!(files[0].lines[1].new_line, Some(1));
         assert_eq!(files[0].lines[2].new_line, Some(2));
         assert!(details.contains("Before:\nold\ncontent"));
-        assert!(details.contains("After:\nnew\ncontent"));
+        assert!(details.contains("After:\nnew\r\ncontent\r\n"));
+        assert_eq!(files[0].after.as_deref(), Some("new\r\ncontent\r\n"));
         assert!(details.contains("Raw presentation:"));
         assert!(details.contains("notes.md"));
         let Item::Tool { tool, .. } = &mut item else {
             unreachable!()
         };
+        tool.name = "propose_plan".into();
+        presentation.kind = kanto_contracts::tools::ToolPresentationKind::Other;
+        presentation.title = "Plan".into();
         presentation.after = Some("# Plan\n\nComplete plan body".into());
         tool.presentation_json = Some(serde_json::to_string(&presentation).unwrap());
-        let ChatRow::Tool { details, .. } = item.row(false, false, None) else {
+        let ChatRow::Tool {
+            details,
+            files,
+            presentation: view,
+            ..
+        } = item.row(false, false, None)
+        else {
             unreachable!()
         };
+        assert!(files.is_empty());
         assert!(details.contains("# Plan\n\nComplete plan body"));
+        assert_eq!(view.unwrap().document, presentation.after);
+
+        let mut malformed = serde_json::to_value(presentation).unwrap();
+        malformed["sources"] = serde_json::json!({"links": false, "more": false});
+        for raw in ["[]".to_owned(), malformed.to_string()] {
+            let Item::Tool { tool, .. } = &mut item else {
+                unreachable!()
+            };
+            let output = "Plain output\n\nRaw presentation:\n{\"kind\":\"search\"}";
+            tool.details = output.into();
+            tool.presentation_json = Some(raw);
+            let ChatRow::Tool {
+                details,
+                presentation: view,
+                ..
+            } = item.row(false, false, None)
+            else {
+                unreachable!()
+            };
+            assert!(details.starts_with(output));
+            assert_eq!(details.matches("Raw presentation:").count(), 1);
+            assert!(view.is_none());
+        }
+    }
+
+    #[test]
+    fn a_bot_asking_a_project_carries_the_project_and_the_chat_it_started() {
+        let asked = |details: &str, status| {
+            let mut item = tool("ask");
+            let Item::Tool { tool, .. } = &mut item else {
+                unreachable!()
+            };
+            tool.name = "message_project_agent".into();
+            tool.arguments_json = r#"{"project_id":"site","message":"Fix it"}"#.into();
+            tool.details = details.into();
+            tool.status = status;
+            match item.row(false, false, None) {
+                ChatRow::Tool { asked, .. } => asked,
+                _ => unreachable!(),
+            }
+        };
+        let started = r#"{"chat_id":42,"run_id":"run-7"}"#;
+        assert_eq!(
+            asked(started, ToolStatus::Succeeded),
+            Some(AskedProjectCall {
+                project_id: "site".into(),
+                chat_id: Some(42),
+                run_id: Some("run-7".into()),
+            })
+        );
+        assert_eq!(
+            asked(started, ToolStatus::Running),
+            Some(AskedProjectCall {
+                project_id: "site".into(),
+                chat_id: None,
+                run_id: None,
+            })
+        );
+        let mut other = tool("read");
+        if let Item::Tool { tool, .. } = &mut other {
+            tool.name = "read_file".into();
+        }
+        assert!(matches!(
+            other.row(false, false, None),
+            ChatRow::Tool { asked: None, .. }
+        ));
+    }
+
+    #[test]
+    fn proposed_plans_carry_their_text_and_never_fold() {
+        let plan = |presentation: Option<serde_json::Value>, arguments: &str, status| {
+            let mut item = tool("plan");
+            let Item::Tool { tool, .. } = &mut item else {
+                unreachable!()
+            };
+            tool.name = "propose_plan".into();
+            tool.presentation_json = presentation.map(|p| p.to_string());
+            tool.arguments_json = arguments.into();
+            tool.status = status;
+            item
+        };
+        let text = |item: Item| match item.row(false, false, None) {
+            ChatRow::Tool { plan, .. } => plan,
+            _ => unreachable!(),
+        };
+        let shown = serde_json::json!({"after": "Shown", "arguments": {"plan": "Args"}});
+        let argued = serde_json::json!({"after": " ", "arguments": {"plan": "Args"}});
+        let raw = r#"{"plan":"Raw"}"#;
+        let done = ToolStatus::Succeeded;
+        assert_eq!(text(plan(Some(shown), "", done)), Some("Shown".into()));
+        assert_eq!(text(plan(Some(argued), "", done)), Some("Args".into()));
+        assert_eq!(text(plan(None, raw, done)), Some("Raw".into()));
+        assert_eq!(text(plan(None, "{}", done)), None);
+        assert_eq!(text(plan(None, raw, ToolStatus::Failed)), None);
+        let mut other = plan(None, raw, done);
+        if let Item::Tool { tool, .. } = &mut other {
+            tool.name = "file_read".into();
+        }
+        assert_eq!(text(other), None);
+
+        // A plan between folded reads stands on its own.
+        let rows = fold_rows(&[read("a"), plan(None, raw, done), read("c")]);
+        assert!(matches!(
+            &rows[2],
+            ChatRow::Tool {
+                plan: Some(_),
+                in_group: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_background_command_carries_its_job() {
+        let job = format!("job-{:032x}", 7);
+        let started = |details: String, status| {
+            let mut item = tool("run");
+            let Item::Tool { tool, .. } = &mut item else {
+                unreachable!()
+            };
+            let mut presentation = kanto_contracts::tools::ToolPresentation::default();
+            presentation.kind = kanto_contracts::tools::ToolPresentationKind::Command;
+            tool.name = "command_run".into();
+            tool.presentation_json = Some(serde_json::to_string(&presentation).unwrap());
+            tool.details = details;
+            tool.status = status;
+            match item.row(false, false, None) {
+                ChatRow::Tool { presentation, .. } => presentation.unwrap().job_id,
+                _ => unreachable!(),
+            }
+        };
+        let running = serde_json::json!({"job_id": job, "status": "running"}).to_string();
+        assert_eq!(started(running.clone(), ToolStatus::Succeeded), Some(job));
+        assert_eq!(started(running, ToolStatus::Failed), None);
+        assert_eq!(
+            started("exit_code: 0\nok".into(), ToolStatus::Succeeded),
+            None
+        );
     }
 
     #[test]
@@ -1267,7 +1524,7 @@ mod tests {
         };
         assert!(script.recorded);
         assert_eq!(script.code, "await file.read(\"notes.md\")");
-        assert_eq!(script.output, "4 pass");
+        assert_eq!(script.output, "4 pass\n");
         assert_eq!(
             script
                 .calls
@@ -1373,9 +1630,48 @@ mod tests {
                     name: "研究.png".into(),
                     content_type: "image/png".into(),
                     size: 42,
+                    size_label: "1 KB".into(),
                 }]
             );
         }
+    }
+
+    #[test]
+    fn a_message_a_bot_sent_keeps_the_bot() {
+        let mut message = stored(7, "user", "Check the sources.");
+        let sender = |message: &TranscriptMessage| {
+            let Some(Item::User { bot_id, .. }) = stored_item(message, None, None) else {
+                panic!("expected a user message");
+            };
+            bot_id
+        };
+        assert_eq!(sender(&message), None);
+        message.sender = Some(transcript::MessageSender::Bot {
+            bot_id: "scout".into(),
+        });
+        assert_eq!(sender(&message).as_deref(), Some("scout"));
+        message.sender = Some(transcript::MessageSender::Person);
+        assert_eq!(sender(&message), None);
+    }
+
+    #[test]
+    fn a_reply_names_the_bot_that_wrote_it() {
+        let mut reply = stored(8, "assistant", "Two sources agree.");
+        assert_eq!(writer(&reply), None);
+        reply.bot_id = Some("scout".into());
+        assert_eq!(writer(&reply).as_deref(), Some("scout"));
+        reply.sender = Some(transcript::MessageSender::Bot {
+            bot_id: "editor".into(),
+        });
+        assert_eq!(writer(&reply).as_deref(), Some("editor"));
+        reply.sender = Some(transcript::MessageSender::Agent);
+        assert_eq!(writer(&reply), None);
+        // Your own line never names a writer, even one a bot sent.
+        let mut sent = stored(9, "user", "Check the sources.");
+        sent.sender = Some(transcript::MessageSender::Bot {
+            bot_id: "scout".into(),
+        });
+        assert_eq!(writer(&sent), None);
     }
 
     #[test]
@@ -1423,6 +1719,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_reminder_is_a_quiet_line() {
+        let message = stored(5, transcript::PROMPT_REMINDER_ROLE, "Prompt reminder");
+        let row = stored_item(&message, None, None)
+            .unwrap()
+            .row(false, false, None);
+        assert!(matches!(
+            row,
+            ChatRow::Notice { id, text, kind: NoticeKind::Reminder, .. }
+            if id == "m:5" && text == "Prompt reminder"
+        ));
+    }
+
+    #[test]
+    fn a_sent_reminder_names_its_prompts() {
+        let mut message = stored(6, transcript::PROMPT_REMINDER_ROLE, "Stay in budget.");
+        message.reminder_prompt_names = vec!["Stay in budget".into(), "Cite sources".into()];
+        let row = stored_item(&message, None, None)
+            .unwrap()
+            .row(false, false, None);
+        assert!(matches!(
+            row,
+            ChatRow::Notice { kind: NoticeKind::Reminder, names, .. }
+            if names == ["Stay in budget", "Cite sources"]
+        ));
+    }
+
+    #[test]
     fn empty_text_turns_are_not_rows() {
         assert!(stored_item(&stored(3, "assistant", "  \n"), None, None).is_none());
         assert!(stored_item(&stored(4, "assistant", "Hi"), None, None).is_some());
@@ -1438,6 +1761,7 @@ mod tests {
                 Some(transcript::FailedRunNotice {
                     run_id: "failed-run".into(),
                     retry_allowed,
+                    reason: "Failed.".into(),
                 }),
             )
             .unwrap();
@@ -1451,6 +1775,7 @@ mod tests {
                         run_id: "failed-run".into(),
                         retry_allowed,
                     }),
+                    names: Vec::new(),
                 }]
             );
         }
@@ -1489,6 +1814,7 @@ mod tests {
             chat_id: 1,
             run_id: "run-1".into(),
             tool_call_id: "call-1".into(),
+            handoff: None,
             questions: Vec::new(),
             created_at: 1,
             answers: None,

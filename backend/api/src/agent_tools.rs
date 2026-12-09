@@ -21,12 +21,10 @@ pub(crate) use kanto_runtime::tools::registry::builtin_tools;
 
 #[cfg(feature = "server")]
 pub(crate) use kanto_runtime::policy::cancellation_policy;
-#[cfg(feature = "server")]
-pub(crate) use kanto_runtime::tools::codemode::expose;
 
 use kanto_contracts::tools::ProjectToolResult;
 
-#[cfg(all(test, feature = "server"))]
+#[cfg(all(test, feature = "server", unix))]
 mod codemode_tests;
 #[cfg(test)]
 mod execution_tests;
@@ -103,6 +101,17 @@ pub(crate) async fn execute_in_store(
     depth: i64,
     call: &kanto_contracts::providers::wire::ToolCall,
 ) -> ProjectToolResult {
+    let declared = match kanto_runtime::tools::registry::definitions(
+        &resources.store.database,
+        &resources.credentials,
+        &resources.store.provider_operations,
+        request,
+    )
+    .await
+    {
+        Ok(definitions) => definitions,
+        Err(error) => return failed(error.to_string()),
+    };
     kanto_runtime::tools::orchestrator::execute_in_store(
         &resources.store.database,
         &resources.data_dir,
@@ -114,6 +123,7 @@ pub(crate) async fn execute_in_store(
         run_id,
         depth,
         call,
+        &declared,
         kanto_runtime::tools::web_fetch::public_only,
     )
     .await
@@ -303,6 +313,17 @@ mod tests {
         assert_eq!(bounded["content"], "<20000 bytes>");
         assert_eq!(bounded["path"], "<10 bytes>");
         assert!(serde_json::to_vec(&bounded).unwrap().len() < 1_000);
+
+        let long_key = json!({("x".repeat(20_000)): true});
+        let many_keys = (0..2_000)
+            .map(|number| (format!("field_{number}"), json!(true)))
+            .collect::<serde_json::Map<_, _>>();
+        for arguments in [long_key, serde_json::Value::Object(many_keys)] {
+            assert_eq!(
+                presentation_arguments(&arguments),
+                json!("Arguments omitted because they exceed 16 KB.")
+            );
+        }
     }
 
     #[test]

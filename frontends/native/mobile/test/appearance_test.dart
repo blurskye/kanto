@@ -1,27 +1,24 @@
-import 'dart:typed_data';
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
 import 'package:kanto/src/settings/appearance_page.dart';
 import 'package:kanto/src/settings/phone_preferences.dart';
+import 'package:kanto/src/settings/settings_widgets.dart';
 
+import 'support/banner.dart';
 import 'support/fake_bridge.dart';
 
 Future<PhonePreferences> pumpAppearance(
   WidgetTester tester,
-  FakeBridge bridge, {
-  Future<Uint8List?> Function()? pickImage,
-}) async {
+  FakeBridge bridge,
+) async {
   final preferences = PhonePreferences(bridge);
   await preferences.load();
   await tester.pumpWidget(
     MaterialApp(
       home: PhonePreferencesScope(
         preferences: preferences,
-        child: pickImage == null
-            ? AppearancePage(bridge: bridge)
-            : AppearancePage(bridge: bridge, pickImage: pickImage),
+        child: AppearancePage(bridge: bridge),
       ),
     ),
   );
@@ -48,55 +45,21 @@ void main() {
     expect(bridge.reads, 1);
     expect(find.text('Dark'), findsOneWidget);
     expect(find.textContaining('raw-options-marker'), findsNothing);
-    expect(find.byType(PhoneSettingsToast), findsNothing);
+    expect(banner, findsNothing);
 
+    expect(find.text('Size'), findsNothing);
     await tester.pump(const Duration(seconds: 1));
-    await tester.scrollUntilVisible(
-      find.text('125%'),
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
+    await tester.pumpAndSettle();
     expect(bridge.reads, 2);
-    expect(find.text('125%'), findsOneWidget);
-  });
-
-  testWidgets('rejected images keep the current background', (tester) async {
-    const background =
-        'data:image/png;base64,'
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
-    final bridge = FakeBridge();
-    bridge.devicePreferencesValue = bridge.devicePreferencesValue.copyWith(
-      background: background,
-    );
-    var picks = 0;
-    final preferences = await pumpAppearance(
-      tester,
-      bridge,
-      pickImage: () async {
-        if (++picks == 1) throw StateError('raw-image-marker');
-        return Uint8List(4 * 1024 * 1024 + 1);
-      },
-    );
-    final replace = find.text('Replace image or GIF');
     await tester.scrollUntilVisible(
-      replace.hitTestable(),
+      find.text('Size'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    await tester.tap(replace);
     await tester.pumpAndSettle();
-
-    expect(picks, 1);
-    expect(bridge.devicePreferencesSaves, isEmpty);
-    expect(preferences.value?.background, background);
-    expect(find.text("Couldn't read that image."), findsOneWidget);
-    expect(find.textContaining('raw-image-marker'), findsNothing);
-
-    await tester.tap(replace);
+    await tester.tap(find.text('Size'));
     await tester.pumpAndSettle();
-    expect(find.text('Choose an image smaller than 4 MB.'), findsOneWidget);
-    expect(bridge.devicePreferencesSaves, isEmpty);
-    expect(preferences.value?.background, background);
+    expect(find.text('125%'), findsOneWidget);
   });
 
   testWidgets('the theme choice is saved on this phone', (tester) async {
@@ -116,10 +79,12 @@ void main() {
     await pumpAppearance(tester, bridge);
 
     await tester.scrollUntilVisible(
-      find.text('125%'),
+      find.text('Size'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Size'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('125%'));
     await tester.pumpAndSettle();
@@ -127,7 +92,7 @@ void main() {
     expect(bridge.devicePreferencesSaves.single.scale, 125);
   });
 
-  testWidgets('code size steps within its range and saves each step', (
+  testWidgets('code size offers only its range and saves the pick', (
     tester,
   ) async {
     final bridge = FakeBridge()
@@ -135,22 +100,54 @@ void main() {
     await pumpAppearance(tester, bridge);
 
     await tester.scrollUntilVisible(
-      find.byTooltip('Decrease code size'),
+      find.text('Code size'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    final decrease = tester.widget<IconButton>(
-      find.widgetWithIcon(IconButton, Icons.remove),
-    );
-    expect(decrease.onPressed, isNull);
-
-    await tester.ensureVisible(find.byTooltip('Increase code size'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Increase code size'));
+    expect(find.text('10 px'), findsOneWidget);
+    await tester.tap(find.text('Code size'));
+    await tester.pumpAndSettle();
+    expect(find.text('9 px'), findsNothing);
+    expect(find.text('18 px'), findsOneWidget);
+    expect(find.text('19 px'), findsNothing);
+    await tester.tap(find.text('11 px'));
     await tester.pumpAndSettle();
 
     expect(bridge.devicePreferencesSaves.single.codeSize, 11);
-    expect(find.text('11px'), findsOneWidget);
+    expect(find.text('11 px'), findsOneWidget);
+  });
+
+  testWidgets('chat width, code wrap and tool views save on this phone', (
+    tester,
+  ) async {
+    final bridge = FakeBridge();
+    await pumpAppearance(tester, bridge);
+
+    for (final label in ['Wide', 'Full', 'Tools']) {
+      await tester.scrollUntilVisible(
+        find.text(label).first,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label).first);
+      await tester.pumpAndSettle();
+    }
+    final toggle = find.descendant(
+      of: find.widgetWithText(SettingsSwitchRow, 'Wrap long lines'),
+      matching: find.byType(Switch),
+    );
+    await tester.ensureVisible(toggle);
+    await tester.pumpAndSettle();
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+
+    final saved = bridge.devicePreferencesSaves.last;
+    expect(saved.chatWidth, api.PhoneChatWidth.wide);
+    expect(saved.toolCalls, api.PhoneToolCallView.full);
+    expect(saved.codemodeCalls, api.PhoneCodemodeCallView.tools);
+    expect(saved.codeWrap, isTrue);
   });
 
   testWidgets('reduced motion choice is saved on this phone', (tester) async {
@@ -182,8 +179,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(preferences.value?.theme, api.PhoneTheme.system);
-    expect(find.byType(PhoneSettingsToast), findsOneWidget);
-    expect(find.text("Couldn't save. Try again."), findsOneWidget);
+    expect(banner, findsOneWidget);
+    expect(find.text("Couldn't save."), findsOneWidget);
     expect(find.textContaining("Couldn't save phone settings."), findsNothing);
   });
 }

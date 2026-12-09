@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_ROWS: u16 = 80;
 pub const MAX_COLS: u16 = 200;
 pub const MAX_INPUT_BYTES: usize = 16 * 1024;
+pub const MAX_CELL_BYTES: usize = 64;
 pub const SCROLLBACK_ROWS: usize = 2000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,6 +50,7 @@ pub struct StartTerminal {
 pub struct ReadTerminal {
     pub scope: TerminalScope,
     pub session_id: String,
+    /// Only live output can be omitted at a matching revision.
     pub after_revision: Option<u64>,
     /// Bounded history viewport, zero is live. No global parser scroll position.
     pub scrollback: usize,
@@ -143,10 +145,11 @@ pub struct TerminalSnapshot {
     pub scope: TerminalScope,
     pub session_id: String,
     pub revision: u64,
-    /// Next admissible mutation sequence; partially written input consumes its
-    /// sequence too. Never automatically replay it as a fresh command.
+    /// Sequence after the last settled command. A failed or partial write can
+    /// consume a sequence too; this number does not acknowledge delivery.
     pub next_sequence: u64,
     pub status: TerminalStatus,
+    /// Input and resize replies acknowledge the command without projecting a grid.
     pub screen: Option<TerminalScreen>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

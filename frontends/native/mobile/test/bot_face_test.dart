@@ -9,14 +9,13 @@ import 'package:kanto/src/theme.dart';
 
 import 'support/golden_fonts.dart';
 
+const _vectors = '../../shared/src/presentation/bot_face/vectors.json';
+
 void main() {
   setUpAll(loadPhoneFonts);
   test('the Dart port reproduces every vector from the mock', () {
-    // A copy of frontends/shared/src/presentation/bot_face/vectors.json,
-    // which pins the Rust port to the same faces.
     final file =
-        jsonDecode(File('test/assets/bot_face_vectors.json').readAsStringSync())
-            as Map<String, dynamic>;
+        jsonDecode(File(_vectors).readAsStringSync()) as Map<String, dynamic>;
     final vectors = (file['vectors'] as List).cast<Map<String, dynamic>>();
     expect(vectors.length, greaterThanOrEqualTo(20));
     for (final want in vectors) {
@@ -64,10 +63,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final file =
-          jsonDecode(
-                File('test/assets/bot_face_vectors.json').readAsStringSync(),
-              )
-              as Map<String, dynamic>;
+          jsonDecode(File(_vectors).readAsStringSync()) as Map<String, dynamic>;
       final seeds = [
         for (final vector in file['vectors'] as List)
           (vector as Map<String, dynamic>)['seed'] as String,

@@ -18,20 +18,15 @@ pub async fn load_media_settings() -> Result<MediaSettingsView, ServerFnError> {
     #[cfg(not(feature = "server"))]
     unreachable!("generated authenticated transport")
 }
-#[post("/api/settings/media/save", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+#[post("/api/settings/media/save", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn save_media_settings(
     request: SaveMediaSettings,
 ) -> Result<MediaSettingsView, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let resources = crate::resources::current().map_err(|_| unavailable())?;
-        kanto_runtime::configuration::media_settings::save(
-            &resources.store.database,
-            &principal,
-            request,
-        )
-        .await
-        .map_err(public_error)
+        kanto_runtime::configuration::media_settings::save(&caller, request)
+            .await
+            .map_err(public_error)
     }
     #[cfg(not(feature = "server"))]
     {
@@ -54,13 +49,14 @@ pub async fn media_choices() -> Result<MediaChoices, ServerFnError> {
 #[post("/api/media/inspect", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
 pub async fn inspect_media_operation(
     request: MediaOperationRequest,
-) -> Result<MediaOperationView, ServerFnError> {
+) -> Result<Option<MediaOperationView>, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        owner()?
-            .inspect(&principal, &request.operation_id)
-            .await
-            .map_err(public_error)
+        match owner()?.inspect(&principal, &request.operation_id).await {
+            Ok(view) => Ok(Some(view)),
+            Err(kanto_runtime::configuration::media_settings::Failure::NotAccepted) => Ok(None),
+            Err(error) => Err(public_error(error)),
+        }
     }
     #[cfg(not(feature = "server"))]
     {
@@ -106,13 +102,32 @@ pub async fn start_media_operation(
         unreachable!("generated authenticated transport")
     }
 }
-#[post("/api/media/cancel", principal: dioxus::server::axum::Extension<kanto_runtime::identity::Principal>)]
+/// Turns a short composer recording into text with the saved transcription model. No
+/// chat is needed and the clip is not kept.
+#[post("/api/media/dictate", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
+pub async fn dictate(request: Dictation) -> Result<DictationResult, ServerFnError> {
+    #[cfg(feature = "server")]
+    {
+        let resources = crate::resources::current().map_err(|_| unavailable())?;
+        kanto_runtime::providers::operations::media::dictation::dictate_owned(
+            &resources, caller.0, request,
+        )
+        .await
+        .map_err(public_error)
+    }
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = request;
+        unreachable!("generated authenticated transport")
+    }
+}
+#[post("/api/media/cancel", caller: dioxus::server::axum::Extension<kanto_runtime::identity::caller::AuthenticatedCaller>)]
 pub async fn cancel_media_operation(
     request: MediaOperationRequest,
 ) -> Result<MediaCancellation, ServerFnError> {
     #[cfg(feature = "server")]
     {
-        let operation = match owner()?.cancel(&principal, &request.operation_id).await {
+        let operation = match owner()?.cancel(&caller, &request.operation_id).await {
             Ok(view) => Some(view),
             Err(kanto_runtime::configuration::media_settings::Failure::NotAccepted) => None,
             Err(error) => return Err(public_error(error)),

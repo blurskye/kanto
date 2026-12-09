@@ -13,6 +13,7 @@ const ACTIONS: [&str; 6] = [
 ];
 pub(super) struct Panel {
     body: Body,
+    rows: Rows,
     selected: usize,
     scroll: usize,
     left: usize,
@@ -33,35 +34,45 @@ enum Body {
         validated: bool,
     },
 }
-pub(super) const SUGGESTIONS_FAILED: &str = "Couldn't get suggestions. Try again.";
-pub(super) const EDIT_FAILED: &str = "Couldn't apply the edit. Try again.";
-const JUMP_FAILED: &str = "Couldn't find that place. Try again.";
+pub(super) const SUGGESTIONS_FAILED: &str = "Couldn't get suggestions.";
+pub(super) const EDIT_FAILED: &str = "Couldn't apply the edit.";
+const JUMP_FAILED: &str = "Couldn't find that place.";
 
 impl Panel {
-    fn new(body: Body) -> Self {
-        Self {
+    fn new(body: Body, buffer: Option<&Buffer>) -> Self {
+        let mut panel = Self {
             body,
+            rows: Rows::default(),
             selected: 0,
             scroll: 0,
             left: 0,
             painted: Cell::new(false),
-        }
+        };
+        panel.rows = panel.index(buffer);
+        panel
     }
-    pub(super) fn results(reply: OperationReply, operation: &LanguageOperation) -> Self {
+    pub(super) fn results(
+        reply: OperationReply,
+        operation: &LanguageOperation,
+        buffer: &Buffer,
+    ) -> Self {
         let offset = match operation {
             LanguageOperation::Completion { offset } => *offset as usize,
             _ => 0,
         };
-        Self::new(Body::Results { reply, offset })
+        Self::new(Body::Results { reply, offset }, Some(buffer))
     }
     pub(super) fn awaiting_suggestions(&self) -> bool {
         matches!(self.body, Body::Waiting { suggestions: true })
     }
-    pub(super) fn ready(proposal: BufferEditProposal) -> Self {
-        Self::new(Body::Preview {
-            proposal,
-            validated: true,
-        })
+    pub(super) fn preview(proposal: BufferEditProposal, validated: bool, buffer: &Buffer) -> Self {
+        Self::new(
+            Body::Preview {
+                proposal,
+                validated,
+            },
+            Some(buffer),
+        )
     }
     fn count(&self) -> usize {
         match &self.body {
@@ -83,139 +94,118 @@ impl Panel {
             _ => true,
         }
     }
-    fn lines(&self, buffer: &Buffer) -> (Vec<String>, Option<usize>) {
-        let mut rows = Vec::new();
-        let mut selected_row = None;
-        let mut item = |index: usize, content: String| {
-            if index == self.selected {
-                selected_row = Some(rows.len());
-            }
-            for (line, text) in content.split('\n').enumerate() {
-                rows.push(format!(
-                    "{} {}",
-                    if index == self.selected && line == 0 {
-                        "▸"
-                    } else {
-                        " "
-                    },
-                    text
-                ));
-            }
-        };
+    fn index(&self, buffer: Option<&Buffer>) -> Rows {
+        let mut rows = Rows::default();
         match &self.body {
             Body::Menu => {
                 for (i, action) in ACTIONS.iter().enumerate() {
-                    item(i, (*action).into());
+                    rows.item(i, (*action).into());
                 }
             }
-            Body::Waiting { .. } => return (rows, selected_row),
-            Body::Notice(message) => rows.extend(message.split('\n').map(str::to_owned)),
-            Body::Results { reply, .. } => match &reply.result {
-                LanguageResult::Unavailable { .. } => {}
-                LanguageResult::Hover { contents, range } => {
-                    if let Some(range) = range {
-                        rows.push(location(buffer, *range));
-                    }
-                    for content in contents {
-                        rows.extend(content.split('\n').map(str::to_owned));
-                    }
-                }
-                LanguageResult::Completion { items, incomplete } => {
-                    for (i, value) in items.iter().enumerate() {
-                        item(
-                            i,
-                            format!(
-                                "{}{}",
-                                value.label,
-                                value
-                                    .detail
-                                    .as_ref()
-                                    .map(|d| format!(" — {d}"))
-                                    .unwrap_or_default()
-                            ),
-                        );
-                    }
-                    rows.push(
-                        if *incomplete {
-                            "More completions available; keep typing to narrow them."
-                        } else {
-                            "Enter: preview completion"
+            Body::Waiting { .. } => return rows,
+            Body::Notice(message) => rows.plain(message.clone()),
+            Body::Results { reply, .. } => {
+                let buffer = buffer.expect("language results have a buffer");
+                match &reply.result {
+                    LanguageResult::Pending { .. } | LanguageResult::Unavailable { .. } => {}
+                    LanguageResult::Hover { contents, range } => {
+                        if let Some(range) = range {
+                            rows.plain(location(buffer, *range));
                         }
-                        .into(),
-                    );
-                }
-                LanguageResult::Symbols(items) => {
-                    for (i, value) in items.iter().enumerate() {
-                        item(
-                            i,
-                            format!("{} · {}", value.name, location(buffer, value.range)),
+                        for content in contents {
+                            rows.plain(content.clone());
+                        }
+                    }
+                    LanguageResult::Completion { items, incomplete } => {
+                        for (i, value) in items.iter().enumerate() {
+                            let label = value.detail.as_ref().map_or_else(
+                                || value.label.clone(),
+                                |detail| format!("{} — {detail}", value.label),
+                            );
+                            rows.item(i, label);
+                        }
+                        rows.plain(
+                            if *incomplete {
+                                "More completions available; keep typing to narrow them."
+                            } else {
+                                "Enter: preview completion"
+                            }
+                            .into(),
+                        );
+                    }
+                    LanguageResult::Symbols(items) => {
+                        for (i, value) in items.iter().enumerate() {
+                            rows.item(
+                                i,
+                                format!("{} · {}", value.name, location(buffer, value.range)),
+                            );
+                        }
+                    }
+                    LanguageResult::Definitions(items) => {
+                        for (i, value) in items.iter().enumerate() {
+                            let label = if value.document == reply.document
+                                && value.path == buffer.target.path
+                            {
+                                format!(
+                                    "{} · {} · Enter jump",
+                                    value.path,
+                                    location(buffer, value.range)
+                                )
+                            } else {
+                                value.path.clone()
+                            };
+                            rows.item(i, label);
+                        }
+                    }
+                    LanguageResult::Diagnostics { items, .. } => {
+                        for (i, value) in items.iter().enumerate() {
+                            let severity = match value.severity {
+                                Some(1) => "error",
+                                Some(2) => "warning",
+                                Some(3) => "info",
+                                Some(4) => "hint",
+                                _ => "unspecified",
+                            };
+                            rows.item(
+                                i,
+                                format!(
+                                    "{severity} · {}{}{}\n{}",
+                                    location(buffer, value.range),
+                                    value
+                                        .source
+                                        .as_ref()
+                                        .map(|s| format!(" · {s}"))
+                                        .unwrap_or_default(),
+                                    value
+                                        .code
+                                        .as_ref()
+                                        .map(|s| format!(" [{s}]"))
+                                        .unwrap_or_default(),
+                                    value.message
+                                ),
+                            );
+                        }
+                    }
+                    LanguageResult::EditProposal(proposals) => {
+                        if let Some(proposal) = proposals.first() {
+                            preview(&mut rows, proposal, buffer);
+                            rows.plain("Enter: preview edit".into());
+                        } else {
+                            rows.plain("Already formatted.".into());
+                        }
+                    }
+                    LanguageResult::Places(_) | LanguageResult::Rename(_) => {
+                        rows.plain(
+                            "This result is for the agent's code tools, not the editor.".into(),
                         );
                     }
                 }
-                LanguageResult::Definitions(items) => {
-                    for (i, value) in items.iter().enumerate() {
-                        item(
-                            i,
-                            format!(
-                                "{}{}",
-                                value.path,
-                                if value.document == reply.document
-                                    && value.path == buffer.target.path
-                                {
-                                    format!(" · {} · Enter jump", location(buffer, value.range))
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                        );
-                    }
-                }
-                LanguageResult::Diagnostics { items, .. } => {
-                    for (i, value) in items.iter().enumerate() {
-                        let severity = match value.severity {
-                            Some(1) => "error",
-                            Some(2) => "warning",
-                            Some(3) => "info",
-                            Some(4) => "hint",
-                            _ => "unspecified",
-                        };
-                        item(
-                            i,
-                            format!(
-                                "{severity} · {}{}{}\n{}",
-                                location(buffer, value.range),
-                                value
-                                    .source
-                                    .as_ref()
-                                    .map(|s| format!(" · {s}"))
-                                    .unwrap_or_default(),
-                                value
-                                    .code
-                                    .as_ref()
-                                    .map(|s| format!(" [{s}]"))
-                                    .unwrap_or_default(),
-                                value.message
-                            ),
-                        );
-                    }
-                }
-                LanguageResult::EditProposal(proposals) => {
-                    if let Some(proposal) = proposals.first() {
-                        preview(&mut rows, proposal, buffer);
-                        rows.push("Enter: preview edit".into());
-                    } else {
-                        rows.push("Already formatted.".into());
-                    }
-                }
-                LanguageResult::Places(_) | LanguageResult::Rename(_) => {
-                    rows.push("This result is for the agent's code tools, not the editor.".into())
-                }
-            },
+            }
             Body::Preview {
                 proposal,
                 validated,
             } => {
-                rows.push(
+                rows.plain(
                     if *validated {
                         "Press a to apply. Undo reverts it."
                     } else {
@@ -223,32 +213,94 @@ impl Panel {
                     }
                     .into(),
                 );
-                preview(&mut rows, proposal, buffer);
+                preview(
+                    &mut rows,
+                    proposal,
+                    buffer.expect("edit preview has a buffer"),
+                );
             }
         }
-        if rows.is_empty() {
-            rows.push("No results.".into());
+        if rows.len == 0 {
+            rows.plain("No results.".into());
         }
-        (rows, selected_row)
+        rows
+    }
+}
+
+#[derive(Default)]
+struct Rows {
+    groups: Vec<RowGroup>,
+    items: Vec<usize>,
+    len: usize,
+    width: usize,
+}
+struct RowGroup {
+    text: String,
+    starts: Vec<usize>,
+    first: usize,
+    prefix: &'static str,
+    item: Option<usize>,
+}
+impl Rows {
+    fn plain(&mut self, text: String) {
+        self.push(text, "", None);
+    }
+    fn item(&mut self, item: usize, text: String) {
+        self.items.push(self.len);
+        self.push(text, "  ", Some(item));
+    }
+    fn push(&mut self, text: String, prefix: &'static str, item: Option<usize>) {
+        let mut starts = vec![0];
+        let mut offset = 0;
+        for line in text.split('\n') {
+            self.width = self.width.max(super::super::line_width(line, prefix.len()));
+            offset += line.len() + 1;
+            if offset <= text.len() {
+                starts.push(offset);
+            }
+        }
+        let first = self.len;
+        self.len += starts.len();
+        self.groups.push(RowGroup {
+            text,
+            starts,
+            first,
+            prefix,
+            item,
+        });
+    }
+    fn line(&self, row: usize, selected: usize) -> (&str, &str) {
+        let group = &self.groups[self.groups.partition_point(|g| g.first <= row) - 1];
+        let index = row - group.first;
+        let start = group.starts[index];
+        let end = group
+            .starts
+            .get(index + 1)
+            .map_or(group.text.len(), |next| next - 1);
+        let prefix = if index == 0 && group.item == Some(selected) {
+            "▸ "
+        } else {
+            group.prefix
+        };
+        (prefix, &group.text[start..end])
     }
 }
 fn location(buffer: &Buffer, range: ByteRange) -> String {
     let (line, col) = buffer.position(range.start as usize);
     format!("{}:{}", line + 1, col + 1)
 }
-fn preview(rows: &mut Vec<String>, proposal: &BufferEditProposal, buffer: &Buffer) {
-    rows.push(proposal.path.clone());
+fn preview(rows: &mut Rows, proposal: &BufferEditProposal, buffer: &Buffer) {
+    rows.plain(proposal.path.clone());
     for edit in &proposal.edits {
-        rows.push(location(buffer, edit.range));
+        rows.plain(location(buffer, edit.range));
         if validation::range(buffer, edit.range) {
-            rows.extend(
-                buffer
-                    .slice(edit.range.start as usize..edit.range.end as usize)
-                    .split('\n')
-                    .map(|s| format!("- {s}")),
+            rows.push(
+                buffer.slice(edit.range.start as usize..edit.range.end as usize),
+                "- ",
+                None,
             );
         }
-        rows.extend(edit.text.split('\n').map(|s| format!("+ {s}")));
+        rows.push(edit.text.clone(), "+ ", None);
     }
 }
 impl LanguageState {
@@ -256,44 +308,48 @@ impl LanguageState {
         self.panel.is_some()
     }
     pub(super) fn notice(&mut self, message: &str) {
-        self.panel = Some(Panel::new(Body::Notice(message.into())));
+        self.panel = Some(Panel::new(Body::Notice(message.into()), None));
     }
-    pub fn handle_input(&mut self, event: &Event, buffer: &mut Buffer) -> bool {
+    pub fn handle_input(
+        &mut self,
+        event: &Event,
+        buffer: &mut Buffer,
+    ) -> (bool, Option<&'static str>) {
         self.observe(buffer);
         let Event::Key(key) = event else {
-            return self.is_modal();
+            return (self.is_modal(), None);
         };
         if key.code == KeyCode::F(9) && key.modifiers.is_empty() && key.kind == KeyEventKind::Press
         {
             self.dismiss();
-            self.panel = Some(Panel::new(Body::Menu));
-            return true;
+            self.panel = Some(Panel::new(Body::Menu, None));
+            return (true, None);
         }
         if !self.is_modal() {
-            return false;
+            return (false, None);
         }
         // Copy stays the existing exact-source operation, never panel display text.
         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-            return false;
+            return (false, None);
         }
         if key.kind == KeyEventKind::Release {
-            return true;
+            return (true, None);
         }
         if key.code == KeyCode::Esc {
             self.dismiss();
-            return true;
+            return (true, None);
         }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
-            return true;
+            return (true, None);
         }
         let mut panel = self.panel.take().expect("modal panel");
         if !panel.current(self, buffer) {
             self.dismiss();
             self.notice("The file changed. F9 to try again.");
-            return true;
+            return (true, None);
         }
         match key.code {
             KeyCode::Up | KeyCode::Down if panel.count() > 0 => {
@@ -302,37 +358,28 @@ impl LanguageState {
                 } else {
                     (panel.selected + 1).min(panel.count() - 1)
                 };
-                panel.scroll = panel.lines(buffer).1.unwrap_or(0);
+                panel.scroll = panel.rows.items[panel.selected];
             }
             KeyCode::Up => panel.scroll = panel.scroll.saturating_sub(1),
             KeyCode::Down => {
-                panel.scroll = (panel.scroll + 1).min(panel.lines(buffer).0.len().saturating_sub(1))
+                panel.scroll = (panel.scroll + 1).min(panel.rows.len.saturating_sub(1))
             }
             KeyCode::PageUp => panel.scroll = panel.scroll.saturating_sub(8),
             KeyCode::PageDown => {
-                panel.scroll = (panel.scroll + 8).min(panel.lines(buffer).0.len().saturating_sub(1))
+                panel.scroll = (panel.scroll + 8).min(panel.rows.len.saturating_sub(1))
             }
             KeyCode::Left => panel.left = panel.left.saturating_sub(8),
             KeyCode::Right => {
-                let width = panel
-                    .lines(buffer)
-                    .0
-                    .iter()
-                    .map(|line| {
-                        super::super::glyphs(line, 0)
-                            .last()
-                            .map(|g| g.column + g.width)
-                            .unwrap_or(0)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                panel.left = panel.left.saturating_add(8).min(width.saturating_sub(1));
+                panel.left = panel
+                    .left
+                    .saturating_add(8)
+                    .min(panel.rows.width.saturating_sub(1));
             }
             KeyCode::Home => {
                 panel.scroll = 0;
                 panel.left = 0;
             }
-            KeyCode::End => panel.scroll = panel.lines(buffer).0.len().saturating_sub(1),
+            KeyCode::End => panel.scroll = panel.rows.len.saturating_sub(1),
             KeyCode::Enter
                 if key.kind == KeyEventKind::Press
                     && panel.painted.get()
@@ -344,8 +391,7 @@ impl LanguageState {
                         }
                     ) =>
             {
-                self.activate(panel, buffer);
-                return true;
+                return (true, self.activate(panel, buffer));
             }
             // A different confirmation key prevents held/repeated Enter on
             // terminals without repeat reporting from accepting a new preview.
@@ -360,16 +406,15 @@ impl LanguageState {
                         }
                     ) =>
             {
-                self.activate(panel, buffer);
-                return true;
+                return (true, self.activate(panel, buffer));
             }
             _ => {}
         }
         panel.painted.set(false);
         self.panel = Some(panel);
-        true
+        (true, None)
     }
-    fn activate(&mut self, panel: Panel, buffer: &mut Buffer) {
+    fn activate(&mut self, panel: Panel, buffer: &mut Buffer) -> Option<&'static str> {
         match &panel.body {
             Body::Menu => {
                 if self.failed {
@@ -378,7 +423,7 @@ impl LanguageState {
                 }
                 if buffer.composing() {
                     self.notice("Finish typing first.");
-                    return;
+                    return None;
                 }
                 let offset = buffer.selections()[0].head as u32;
                 let operation = match panel.selected {
@@ -393,29 +438,23 @@ impl LanguageState {
                     },
                 };
                 self.queued = Some((buffer.revision(), operation));
-                self.panel = Some(Panel::new(Body::Waiting { suggestions: true }));
+                self.panel = Some(Panel::new(Body::Waiting { suggestions: true }, None));
             }
             Body::Results { reply, offset } => match &reply.result {
                 LanguageResult::Completion { items, .. } => {
                     let Some(item) = items.get(panel.selected) else {
                         self.panel = Some(panel);
-                        return;
+                        return None;
                     };
                     match validation::completion(item, &reply.document, buffer, *offset) {
                         Ok(proposal) => {
-                            self.panel = Some(Panel::new(Body::Preview {
-                                proposal,
-                                validated: false,
-                            }))
+                            self.panel = Some(Panel::preview(proposal, false, buffer));
                         }
                         Err(_) => self.notice(EDIT_FAILED),
                     }
                 }
                 LanguageResult::EditProposal(proposals) if !proposals.is_empty() => {
-                    self.panel = Some(Panel::new(Body::Preview {
-                        proposal: proposals[0].clone(),
-                        validated: false,
-                    }));
+                    self.panel = Some(Panel::preview(proposals[0].clone(), false, buffer));
                 }
                 LanguageResult::Symbols(items) => {
                     if let Some(item) = items.get(panel.selected) {
@@ -450,10 +489,10 @@ impl LanguageState {
             } => {
                 if !validation::proposal(proposal, buffer) {
                     self.notice(EDIT_FAILED);
-                    return;
+                    return None;
                 }
                 self.validation = Some(proposal.clone());
-                self.panel = Some(Panel::new(Body::Waiting { suggestions: false }));
+                self.panel = Some(Panel::new(Body::Waiting { suggestions: false }, None));
             }
             Body::Preview {
                 proposal,
@@ -462,17 +501,17 @@ impl LanguageState {
                 Ok(changed) => {
                     self.dismiss();
                     self.observe(buffer);
-                    self.status = if changed {
+                    return Some(if changed {
                         "Edit applied · Undo reverts it"
                     } else {
                         "No change needed"
-                    }
-                    .into();
+                    });
                 }
                 Err(_) => self.notice(EDIT_FAILED),
             },
             _ => self.panel = Some(panel),
         }
+        None
     }
     fn jump(&mut self, range: ByteRange, buffer: &mut Buffer) {
         if !validation::range(buffer, range) {
@@ -536,11 +575,10 @@ pub(in super::super::super) fn draw_language(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let current = panel.current(state, buffer);
-    let (rows, selected) = if current {
-        panel.lines(buffer)
-    } else {
-        (vec!["The file changed. F9 to try again.".into()], None)
-    };
+    let selected = current
+        .then(|| panel.rows.items.get(panel.selected).copied())
+        .flatten();
+    let count = if current { panel.rows.len } else { 1 };
     let required_height = if matches!(&panel.body, Body::Preview { .. }) {
         6
     } else {
@@ -561,12 +599,21 @@ pub(in super::super::super) fn draw_language(
         inner.height.saturating_sub(1),
     );
     // Skip rows ourselves rather than truncating long output to a u16 line offset.
-    let lines: Vec<_> = rows
-        .iter()
-        .skip(panel.scroll)
-        .take(usize::from(body.height))
-        .map(|s| Line::raw(clipped(s, panel.left, usize::from(body.width))))
-        .collect();
+    let lines: Vec<_> = if current {
+        (panel.scroll..count)
+            .take(usize::from(body.height))
+            .map(|row| {
+                let (prefix, text) = panel.rows.line(row, panel.selected);
+                Line::raw(clipped(
+                    &format!("{prefix}{text}"),
+                    panel.left,
+                    usize::from(body.width),
+                ))
+            })
+            .collect()
+    } else {
+        vec![Line::raw("The file changed. F9 to try again.")]
+    };
     frame.render_widget(
         Paragraph::new(lines).style(theme::style(no_color, theme::TEXT, theme::PANEL)),
         body,
@@ -591,7 +638,7 @@ pub(in super::super::super) fn draw_language(
         format!(
             "↑↓ select/scroll · PgUp/PgDn · ←→ pan · {action} · {}/{}",
             panel.scroll + 1,
-            rows.len()
+            count
         )
     };
     frame.render_widget(

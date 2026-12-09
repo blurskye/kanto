@@ -2,10 +2,10 @@
 //! under the SIL Open Font License (licences beside the files in assets/fonts).
 //!
 //! The faces are declared from Rust so each `src` is the URL the bundler gives
-//! the file, in the browser and the Linux WebView alike. A path written into
-//! input.css would point at an unhashed file the bundle never contains. The
-//! wide layout names both families (`--ui-font`, `--mono-font`); the phone
-//! names Inter only (mobile/shell/phone.css), so it never downloads the mono.
+//! the file. A path written into input.css would point at an unhashed file the
+//! bundle never contains. The wide layout names both families (`--ui-font`,
+//! `--mono-font`); the phone names Inter only (mobile/shell/phone.css), so it
+//! never downloads the mono.
 use dioxus::prelude::*;
 
 const INTER: Asset = asset!("/assets/fonts/InterVariable.woff2");

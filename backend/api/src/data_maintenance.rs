@@ -8,10 +8,7 @@ use kanto_contracts::data_maintenance::*;
 
 #[cfg(feature = "server")]
 async fn owner(
-    principal: &kanto_runtime::identity::Principal,
-    headers: dioxus::fullstack::HeaderMap,
-    state: crate::auth::http::HttpState,
-    device: Option<crate::auth::http::VerifiedDevice>,
+    authority: crate::auth::http::ContinuationAuthority,
 ) -> Result<
     (
         kanto_runtime::storage::maintenance::Maintenance,
@@ -19,12 +16,6 @@ async fn owner(
     ),
     ServerFnError,
 > {
-    let authority = crate::auth::http::ContinuationAuthority::capture(
-        state,
-        headers,
-        principal.clone(),
-        device,
-    );
     authority
         .revalidate()
         .await
@@ -37,7 +28,7 @@ async fn owner(
     let default = resources.data_dir.join("blobs").display().to_string();
     let root = resources
         .credential_store
-        .effective_setting("KANTO_STORAGE_PATH", "storage.path", &default)
+        .effective_setting("KANTO_STORAGE_PATH", &default)
         .map_err(public_error)?
         .value;
     Ok((
@@ -66,9 +57,14 @@ pub(crate) fn public_error(error: anyhow::Error) -> ServerFnError {
         Some(failure) => (
             match failure {
                 Failure::Forbidden => 403,
-                Failure::Conflict | Failure::ActiveWork | Failure::Cancelled => 409,
+                Failure::Conflict | Failure::Cancelled => 409,
                 Failure::Expired => 410,
-                Failure::Invalid | Failure::Bounds | Failure::Verification => 400,
+                Failure::ActiveWork => 423,
+                Failure::Invalid
+                | Failure::Bounds
+                | Failure::Verification
+                | Failure::AgentLimit
+                | Failure::ConfigurationSize => 400,
                 Failure::Busy => 429,
             },
             failure.to_string(),
@@ -86,11 +82,11 @@ pub(crate) fn public_error(error: anyhow::Error) -> ServerFnError {
 }
 macro_rules! read_operation {
     ($name:ident,$path:literal,$method:ident,$result:ty)=>{
-        #[post($path, principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, headers:dioxus::fullstack::HeaderMap, state:dioxus::server::axum::Extension<crate::auth::http::HttpState>, device:Option<dioxus::server::axum::Extension<crate::auth::http::VerifiedDevice>>)]
+        #[post($path, principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, continuation:dioxus::server::axum::Extension<crate::auth::http::ContinuationAuthority>)]
         pub async fn $name()->Result<$result,ServerFnError> {
             #[cfg(feature="server")]
             {
-                let (owner,authority)=owner(&principal,headers,state.0,device.map(|d|d.0)).await?;
+                let (owner,authority)=owner(continuation.0).await?;
                 let value=owner.$method(&principal).await.map_err(public_error)?;
                 authority.revalidate().await.map_err(public_error)?;
                 return Ok(value);
@@ -102,11 +98,11 @@ macro_rules! read_operation {
 }
 macro_rules! write_operation {
     ($name:ident,$path:literal,$method:ident,$request:ty,$result:ty)=>{
-        #[post($path, principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, headers:dioxus::fullstack::HeaderMap, state:dioxus::server::axum::Extension<crate::auth::http::HttpState>, device:Option<dioxus::server::axum::Extension<crate::auth::http::VerifiedDevice>>)]
+        #[post($path, principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, continuation:dioxus::server::axum::Extension<crate::auth::http::ContinuationAuthority>)]
         pub async fn $name(request:$request)->Result<$result,ServerFnError> {
             #[cfg(feature="server")]
             {
-                let (owner,authority)=owner(&principal,headers,state.0,device.map(|d|d.0)).await?;
+                let (owner,authority)=owner(continuation.0).await?;
                 return owner.$method(&principal,request,&authority).await.map_err(public_error);
             }
             #[cfg(not(feature="server"))]
@@ -119,12 +115,6 @@ read_operation!(
     "/api/data-maintenance/usage",
     usage,
     StorageUsageView
-);
-read_operation!(
-    load_retention,
-    "/api/data-maintenance/retention",
-    retention,
-    RetentionPolicy
 );
 write_operation!(
     save_retention,
@@ -173,14 +163,21 @@ write_operation!(
     "/api/data-maintenance/import/apply",
     apply_import,
     ApplyImportRequest,
+    Option<ImportResult>
+);
+write_operation!(
+    cancel_import,
+    "/api/data-maintenance/import/cancel",
+    cancel_import,
+    ApplyImportRequest,
     ImportResult
 );
-#[post("/api/data-maintenance/diagnostics", principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, headers:dioxus::fullstack::HeaderMap, state:dioxus::server::axum::Extension<crate::auth::http::HttpState>, device:Option<dioxus::server::axum::Extension<crate::auth::http::VerifiedDevice>>)]
+#[post("/api/data-maintenance/diagnostics", principal:dioxus::server::axum::Extension<kanto_runtime::identity::Principal>, state:dioxus::server::axum::Extension<crate::auth::http::HttpState>, continuation:dioxus::server::axum::Extension<crate::auth::http::ContinuationAuthority>)]
 pub async fn diagnostics_bundle() -> Result<DiagnosticsView, ServerFnError> {
     #[cfg(feature = "server")]
     {
         let runtime_id = state.runtime_id.clone();
-        let (owner, authority) = owner(&principal, headers, state.0, device.map(|d| d.0)).await?;
+        let (owner, authority) = owner(continuation.0).await?;
         let value = owner
             .diagnostics(&principal, &runtime_id)
             .await

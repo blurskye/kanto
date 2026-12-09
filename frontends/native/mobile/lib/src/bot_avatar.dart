@@ -189,6 +189,78 @@ class _BotAvatarState extends State<BotAvatar> with TickerProviderStateMixin {
     });
   }
 
+  Widget _generatedFace(double size, {required bool noticed}) {
+    final face = botFace(widget.seed);
+    final glance = idleGlance(widget.seed, _wander, widget.working);
+    final gaze = noticed ? Offset.zero : Offset(glance.$1, glance.$2);
+    final duration = _still
+        ? Duration.zero
+        : Duration(milliseconds: noticed ? 140 : 900);
+    final curve = noticed
+        ? const Cubic(.2, .7, .3, 1)
+        : const Cubic(.45, 0, .3, 1);
+    final generated = Stack(
+      key: ValueKey(widget.seed),
+      children: [
+        RepaintBoundary(
+          child: CustomPaint(
+            size: Size.square(size),
+            painter: _BodyPainter(face, felt: size >= 20),
+          ),
+        ),
+        TweenAnimationBuilder<Offset>(
+          tween: Tween(end: gaze),
+          duration: duration,
+          curve: curve,
+          builder: (context, gaze, _) => TweenAnimationBuilder<double>(
+            // Needing you, the eyes lift a little.
+            tween: Tween(end: widget.attention ? -3.0 : 0.0),
+            duration: _still
+                ? Duration.zero
+                : const Duration(milliseconds: 900),
+            curve: const Cubic(.45, 0, .3, 1),
+            builder: (context, lift, _) => TweenAnimationBuilder<double>(
+              // Noticing you, they open a touch wider.
+              tween: Tween(end: noticed ? 1.1 : 1.0),
+              duration: _still
+                  ? Duration.zero
+                  : const Duration(milliseconds: 140),
+              curve: Curves.easeOut,
+              builder: (context, open, _) => AnimatedBuilder(
+                animation: _blink,
+                builder: (context, _) => CustomPaint(
+                  size: Size.square(size),
+                  painter: _EyesPainter(
+                    face,
+                    gaze: gaze,
+                    lift: lift,
+                    open: open,
+                    blink: _blinkScale(_blink.value),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+    return _still
+        ? generated
+        : AnimatedSwitcher(
+            duration: const Duration(milliseconds: 220),
+            reverseDuration: const Duration(milliseconds: 140),
+            switchInCurve: const Cubic(.33, 1, .68, 1),
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: ScaleTransition(
+                scale: Tween(begin: .82, end: 1.0).animate(animation),
+                child: child,
+              ),
+            ),
+            child: generated,
+          );
+  }
+
   @override
   Widget build(BuildContext context) {
     final size = widget.size;
@@ -206,74 +278,12 @@ class _BotAvatarState extends State<BotAvatar> with TickerProviderStateMixin {
             height: size,
             fit: BoxFit.cover,
             gaplessPlayback: true,
+            errorBuilder: (_, _, _) => _generatedFace(size, noticed: false),
           ),
         ),
       );
     } else {
-      final face = botFace(widget.seed);
-      final glance = idleGlance(widget.seed, _wander, widget.working);
-      final gaze = noticed ? Offset.zero : Offset(glance.$1, glance.$2);
-      final duration = _still
-          ? Duration.zero
-          : Duration(milliseconds: noticed ? 140 : 900);
-      final curve = noticed
-          ? const Cubic(.2, .7, .3, 1)
-          : const Cubic(.45, 0, .3, 1);
-      art = AnimatedSwitcher(
-        duration: _still ? Duration.zero : const Duration(milliseconds: 220),
-        reverseDuration: const Duration(milliseconds: 140),
-        switchInCurve: const Cubic(.33, 1, .68, 1),
-        transitionBuilder: (child, animation) => FadeTransition(
-          opacity: animation,
-          child: ScaleTransition(
-            scale: Tween(begin: .82, end: 1.0).animate(animation),
-            child: child,
-          ),
-        ),
-        child: Stack(
-          key: ValueKey(widget.seed),
-          children: [
-            RepaintBoundary(
-              child: CustomPaint(
-                size: Size.square(size),
-                painter: _BodyPainter(face, felt: size >= 20),
-              ),
-            ),
-            TweenAnimationBuilder<Offset>(
-              tween: Tween(end: gaze),
-              duration: duration,
-              curve: curve,
-              builder: (context, gaze, _) => TweenAnimationBuilder<double>(
-                // Needing you, the eyes lift a little.
-                tween: Tween(end: widget.attention ? -3.0 : 0.0),
-                duration: _still
-                    ? Duration.zero
-                    : const Duration(milliseconds: 900),
-                curve: const Cubic(.45, 0, .3, 1),
-                builder: (context, lift, _) => TweenAnimationBuilder<double>(
-                  // Noticing you, they open a touch wider.
-                  tween: Tween(end: noticed ? 1.1 : 1.0),
-                  duration: const Duration(milliseconds: 140),
-                  curve: Curves.easeOut,
-                  builder: (context, open, _) => AnimatedBuilder(
-                    animation: _blink,
-                    builder: (context, _) => CustomPaint(
-                      size: Size.square(size),
-                      painter: _EyesPainter(
-                        face,
-                        gaze: gaze,
-                        lift: lift,
-                        open: open,
-                        blink: _blinkScale(_blink.value),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      );
+      art = _generatedFace(size, noticed: noticed);
     }
     return ExcludeSemantics(
       child: SizedBox.square(

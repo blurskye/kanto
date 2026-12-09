@@ -4,7 +4,7 @@ use crate::components::shared::copy_button::CopyButton;
 use crate::components::shared::icons::ToolIcon;
 use crate::features::tool_message::{parse_tool_presentation, tool_status_label, tool_summary};
 use crate::primitives::controls::Anchor;
-use kanto_contracts::tools::{project::ProjectToolDetails, ToolSources};
+use kanto_contracts::tools::{project::ProjectToolDetails, ToolPresentation, ToolSources};
 mod agent;
 pub(super) use agent::provide_workers;
 mod piece;
@@ -59,6 +59,16 @@ pub(super) fn ToolMessage(
         .filter(|(seen, _)| *seen == epoch)
         .map_or(full, |(_, open)| open);
     let presentation = parse_tool_presentation(&tool);
+    // A bot's request for a project or secret is the mock's request card, where it was asked.
+    if tool.name == "bot_ask" {
+        if let Some(asks) = presentation
+            .as_ref()
+            .map(|p| p.bot_asks.clone())
+            .filter(|asks| !asks.is_empty())
+        {
+            return rsx! { crate::features::conversations::botchat::SavedAsks { app, asks } };
+        }
+    }
     if let Some((command, reason)) = presentation.as_ref().and_then(|p| {
         Some((
             p.target.as_deref().unwrap_or_default(),
@@ -146,7 +156,13 @@ pub(super) fn ToolMessage(
     if let Some(piece) = shown.filter(|piece| !piece.is_interactive() && !failed) {
         return rsx! { div { class: "my-2 min-w-0 w-full", piece::PieceCard { piece } } };
     }
-    if tool.name == "subagent_start" && !failed {
+    if tool.name == "subagent_start"
+        && (!failed
+            || kanto_frontend_shared::conversations::run_projection::worker_start_refresh(
+                &tool.name,
+                tool.presentation_json.as_deref(),
+            ))
+    {
         return rsx! { agent::SpawnedAgent { tool, minimal: wide && !expanded } };
     }
     if wide {
@@ -157,11 +173,6 @@ pub(super) fn ToolMessage(
             .filter(|target| !target.trim().is_empty());
         let (verb, target) = split_target(&summary, target.as_deref(), kind);
         let pending = matches!(tool.status, ToolStatus::Pending | ToolStatus::Running);
-        // A pager slice lacks the recorded header, so it stays raw.
-        let paged = page_offset > 0 || page.is_some_and(|(total, _)| total > body_chars);
-        let readable = (!paged)
-            .then(|| result::readable(&tool, presentation.as_ref()))
-            .flatten();
         return rsx! {
             article { class: if expanded { "tool transcript-tool" } else { "tool transcript-tool minimal" }, aria_label: "{summary}, {status}",
                 Div { class: "tool-head-row",
@@ -195,26 +206,7 @@ pub(super) fn ToolMessage(
                     if let Some(sources) = sources { SourceLinks { sources, expanded } }
                 }
                 crate::primitives::motion::Collapse { open: expanded,
-                    Div { class: "tool-body",
-                        if has_sources {
-                            details { class: "tool-raw-details",
-                                Summary { class: "tool-raw-summary", "Raw output" }
-                                ToolOutput { tool }
-                                if let Some(message_id) = message_id {
-                                    crate::features::conversations::history::MessagePages { key: "{history_epoch}", app, message_id, metadata: page, epoch: history_epoch, offset: page_offset, body_chars }
-                                }
-                            }
-                        } else if let Some(result) = readable {
-                            result::ReadableResult { result }
-                        } else {
-                            ToolDetails { tool, epoch, embedded: file_evidence,
-                                evidence_context: message_id.map(|id| super::captured_syntax::EvidenceContext { message_id: id as i64, history_epoch })
-                            }
-                            if let Some(message_id) = message_id {
-                                crate::features::conversations::history::MessagePages { key: "{history_epoch}", app, message_id, metadata: page, epoch: history_epoch, offset: page_offset, body_chars }
-                            }
-                        }
-                    }
+                    WideBody { app, tool, presentation, has_sources, file_evidence, epoch, message_id, history_epoch, page, page_offset, body_chars }
                 }
             }
         };
@@ -271,6 +263,49 @@ pub(super) fn ToolMessage(
                             crate::features::conversations::history::MessagePages { key: "{history_epoch}", app, message_id, metadata: page, epoch: history_epoch, offset: page_offset, body_chars }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn WideBody(
+    app: Signal<AppState>,
+    tool: ToolCallDisplay,
+    presentation: Option<ToolPresentation>,
+    has_sources: bool,
+    file_evidence: bool,
+    epoch: u64,
+    message_id: Option<usize>,
+    history_epoch: u64,
+    page: Option<(u64, bool)>,
+    page_offset: u32,
+    body_chars: u64,
+) -> Element {
+    // A pager slice lacks the recorded header, so it stays raw.
+    let paged = page_offset > 0 || page.is_some_and(|(total, _)| total > body_chars);
+    let readable = (!paged && !has_sources)
+        .then(|| result::readable(&tool, presentation.as_ref()))
+        .flatten();
+    rsx! {
+        Div { class: "tool-body",
+            if has_sources {
+                details { class: "tool-raw-details",
+                    Summary { class: "tool-raw-summary", "Raw output" }
+                    ToolOutput { tool }
+                    if let Some(message_id) = message_id {
+                        crate::features::conversations::history::MessagePages { key: "{history_epoch}", app, message_id, metadata: page, epoch: history_epoch, offset: page_offset, body_chars }
+                    }
+                }
+            } else if let Some(result) = readable {
+                result::ReadableResult { result }
+            } else {
+                ToolDetails { tool, epoch, embedded: file_evidence,
+                    evidence_context: message_id.map(|id| super::captured_syntax::EvidenceContext { message_id: id as i64, history_epoch })
+                }
+                if let Some(message_id) = message_id {
+                    crate::features::conversations::history::MessagePages { key: "{history_epoch}", app, message_id, metadata: page, epoch: history_epoch, offset: page_offset, body_chars }
                 }
             }
         }

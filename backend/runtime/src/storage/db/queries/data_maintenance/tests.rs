@@ -30,7 +30,16 @@ async fn fixture() -> (Fixture, Maintenance, Principal, Guard) {
     exec(&f.database,"insert into users(id,username,role,enabled,created_at,updated_at) values('other','other','member',1,1,1)").await;
     exec(&f.database,"insert into provider_accounts(id,provider_id,label,enabled,created_at,updated_at) values('account','openai','Owned',0,1,1),('foreign','openai','Other',1,1,1)").await;
     exec(&f.database,"insert into provider_account_scopes(account_id,principal_id,revision,model_revision,valid) values('account','owner',1,1,0),('foreign','other',1,1,1)").await;
-    exec(&f.database,"insert into provider_credentials(account_id,protected_blob,updated_at) values('account','PROTECTED_CREDENTIAL_SENTINEL',1)").await;
+    let mut tx = f.database.write_transaction().await.unwrap();
+    crate::storage::db::queries::providers::set_credential_in(
+        &mut tx,
+        "account",
+        "PROTECTED_CREDENTIAL_SENTINEL",
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
     exec(&f.database,"insert into provider_remote_usage(provider_id,account_id,usage_json,cached_at) values('openai','account','{\"used\":7}',1),('openai','foreign','{\"used\":9}',1)").await;
     exec(&f.database,"insert into bots(id,principal_id,name,icon,instructions,agent_id,provider,model,thinking_variant,ask_first,created_at) values('bot','owner','Owned bot','agent','exact instructions','coding','openai','exact-pin','future-effort','[\"commands\"]',1),('foreign-bot','other','Other bot','agent','','coding','','','','[\"commands\"]',1)").await;
     exec(
@@ -71,7 +80,7 @@ async fn saved_measurement_counts_owned_retained_bodies_once() {
     let usage = m.usage(&p).await.unwrap();
     assert_eq!(usage.saved_bytes.bytes, Some(4));
     assert!(usage.saved_bytes.complete);
-    assert!(usage.attachment_stored_bytes > 4);
+    assert_eq!(usage.attachment_stored_bytes, 10);
 }
 
 #[tokio::test]
@@ -145,6 +154,8 @@ async fn cleanup_is_scoped_bounded_and_preserves_referenced_saved_drafts_credent
     let before = preservation_bytes(&f.database).await;
     let preview = cleanup(&m, &p, &g).await;
     assert_eq!(preview.candidate_rows, 1);
+    assert_eq!(preview.usage_snapshot_rows, 1);
+    assert_eq!(preview.response_event_rows, 0);
     let result = m.apply_cleanup(&p, apply(&preview), &g).await.unwrap();
     assert_eq!(result.deleted_rows, 1);
     assert_eq!(
@@ -271,6 +282,12 @@ async fn active_work_and_cancellation_preserve_data_and_unknown_ack_does_not_rep
     let first = m.apply_cleanup(&p, apply(&preview), &g).await.unwrap(); // simulated lost transport ACK
     let reconciled = m.apply_cleanup(&p, apply(&preview), &g).await.unwrap();
     assert_eq!(first, reconciled);
+    let mut wrong_revision = apply(&preview);
+    wrong_revision.expected_revision += 1;
+    let error = m.cancel_cleanup(&p, wrong_revision, &g).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<Failure>(), Some(&Failure::Conflict));
+    g.0.store(false, Ordering::SeqCst);
+    assert!(m.apply_cleanup(&p, apply(&preview), &g).await.is_err());
     assert_eq!(count(&f.database,"select count(*) from maintenance_audit where operation='cleanup' and outcome='applied'").await,1);
 }
 #[tokio::test]
@@ -323,6 +340,47 @@ async fn ordinary_export_filters_secret_session_run_and_private_replay_and_prese
         .is_err());
 }
 #[tokio::test]
+async fn bot_export_scrubs_legacy_title_and_messages_before_sealing() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let (f, maintenance, principal, guard) = fixture().await;
+    let saved = "cross-account-secret";
+    let mut tx = f.database.write_transaction().await.unwrap();
+    crate::storage::db::queries::providers::set_credential_in(&mut tx, "foreign", saved, 1)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let encoded = STANDARD.encode(saved);
+    sqlx::query("update chats set title=$1 where id=1")
+        .bind(format!("Title {saved}"))
+        .execute(f.database.pool())
+        .await
+        .unwrap();
+    sqlx::query("update messages set content=$1 where id=1")
+        .bind(format!("Message {encoded}"))
+        .execute(f.database.pool())
+        .await
+        .unwrap();
+    let backup = maintenance
+        .export(
+            &principal,
+            ExportRequest {
+                scope: BackupScope::BotTranscripts {
+                    bot_id: "bot".into(),
+                },
+            },
+            &guard,
+        )
+        .await
+        .unwrap();
+    crate::storage::maintenance::backup::verify(&backup).unwrap();
+    let PortableData::Transcripts(chats) = backup.data else {
+        panic!("transcripts")
+    };
+    assert_eq!(chats[0].title, "Title [REDACTED]");
+    assert_eq!(chats[0].messages[0].text, "Message [REDACTED]");
+}
+
+#[tokio::test]
 async fn transcript_import_allocates_new_ids_verifies_preserves_draft_and_reconciles_same_preview()
 {
     let (f, m, p, g) = fixture().await;
@@ -343,7 +401,7 @@ async fn transcript_import_allocates_new_ids_verifies_preserves_draft_and_reconc
         .preview_import(
             &p,
             ImportPreviewRequest {
-                backup: bundle,
+                backup: bundle.clone(),
                 destination_bot_id: Some("bot".into()),
             },
             &g,
@@ -361,7 +419,17 @@ async fn transcript_import_allocates_new_ids_verifies_preserves_draft_and_reconc
         })
         .collect();
     let request = preview.apply_request(&decisions, false);
-    let imported = m.apply_import(&p, request.clone(), &g).await.unwrap();
+    assert_eq!(
+        m.apply_import(&p, preview.apply_request(&decisions, true), &g)
+            .await
+            .unwrap(),
+        None
+    );
+    let imported = m
+        .apply_import(&p, request.clone(), &g)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(imported.verified);
     assert_eq!(imported.new_chat_ids.len(), 1);
     assert!(imported.new_chat_ids[0] > 2);
@@ -369,6 +437,10 @@ async fn transcript_import_allocates_new_ids_verifies_preserves_draft_and_reconc
         m.apply_import(&p, preview.apply_request(&decisions, true), &g)
             .await
             .unwrap(),
+        Some(imported.clone())
+    );
+    assert_eq!(
+        m.cancel_import(&p, request.clone(), &g).await.unwrap(),
         imported
     );
     let mut changed = request;
@@ -386,22 +458,7 @@ async fn transcript_import_allocates_new_ids_verifies_preserves_draft_and_reconc
         1
     );
     assert_eq!(count(&f.database, "select count(*) from chats").await, 3);
-}
-#[tokio::test]
-async fn changed_bot_a_b_a_binding_or_revocation_blocks_import() {
-    let (f, m, p, g) = fixture().await;
-    let bundle = m
-        .export(
-            &p,
-            ExportRequest {
-                scope: BackupScope::BotTranscripts {
-                    bot_id: "bot".into(),
-                },
-            },
-            &g,
-        )
-        .await
-        .unwrap();
+
     let preview = m
         .preview_import(
             &p,
@@ -413,41 +470,94 @@ async fn changed_bot_a_b_a_binding_or_revocation_blocks_import() {
         )
         .await
         .unwrap();
-    let mut bot = crate::storage::db::queries::bots::by_id(&f.database, "owner", "bot")
-        .await
-        .unwrap()
-        .unwrap();
-    for name in ["changed", "Owned bot"] {
-        let mut draft: kanto_contracts::bots::NewBot =
-            serde_json::from_value(serde_json::to_value(&bot).unwrap()).unwrap();
-        draft.name = name.into();
-        bot = crate::storage::db::queries::bots::update(
-            &f.database,
-            "owner",
-            &kanto_contracts::bots::UpdateBot {
-                id: bot.id.clone(),
-                expected_revision: bot.revision,
-                draft,
-            },
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let decisions: Vec<_> = preview
+        .collisions
+        .iter()
+        .map(|item| ImportDecision {
+            key: item.key.clone(),
+            choice: ImportChoice::KeepBoth,
+        })
+        .collect();
+    let request = preview.apply_request(&decisions, false);
+    let cancelled = m.cancel_import(&p, request.clone(), &g).await.unwrap();
+    assert_eq!(cancelled.outcome, MaintenanceOutcome::Cancelled);
+    assert_eq!(
+        m.apply_import(&p, request, &g).await.unwrap(),
+        Some(cancelled)
+    );
+    assert_eq!(count(&f.database, "select count(*) from chats").await, 3);
+}
+#[tokio::test]
+async fn changed_bot_a_b_a_binding_or_revocation_blocks_import() {
+    for expected in [None, Some(Failure::Conflict), Some(Failure::Forbidden)] {
+        let (f, m, p, g) = fixture().await;
+        let bundle = m
+            .export(
+                &p,
+                ExportRequest {
+                    scope: BackupScope::BotTranscripts {
+                        bot_id: "bot".into(),
+                    },
+                },
+                &g,
+            )
+            .await
+            .unwrap();
+        let preview = m
+            .preview_import(
+                &p,
+                ImportPreviewRequest {
+                    backup: bundle,
+                    destination_bot_id: Some("bot".into()),
+                },
+                &g,
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview.collisions.len(), 1);
+        let request = preview.apply_request(
+            &[ImportDecision {
+                key: preview.collisions[0].key.clone(),
+                choice: ImportChoice::KeepBoth,
+            }],
+            false,
+        );
+        match expected {
+            Some(Failure::Conflict) => {
+                let mut bot = crate::storage::db::queries::bots::by_id(&f.database, "owner", "bot")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                for name in ["changed", "Owned bot"] {
+                    let mut draft: kanto_contracts::bots::NewBot =
+                        serde_json::from_value(serde_json::to_value(&bot).unwrap()).unwrap();
+                    draft.name = name.into();
+                    bot = crate::storage::db::queries::bots::update(
+                        &f.database,
+                        "owner",
+                        &kanto_contracts::bots::UpdateBot {
+                            id: bot.id.clone(),
+                            expected_revision: bot.revision,
+                            draft,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                }
+            }
+            Some(Failure::Forbidden) => g.0.store(false, Ordering::SeqCst),
+            _ => {}
+        }
+        let applied = m.apply_import(&p, request, &g).await;
+        if let Some(expected) = expected {
+            assert_eq!(applied.unwrap_err().downcast_ref(), Some(&expected));
+            assert_eq!(count(&f.database, "select count(*) from chats").await, 2);
+        } else {
+            assert_eq!(applied.unwrap().unwrap().new_chat_ids.len(), 1);
+            assert_eq!(count(&f.database, "select count(*) from chats").await, 3);
+        }
     }
-    assert!(m
-        .apply_import(
-            &p,
-            ApplyImportRequest {
-                preview_id: preview.id,
-                expected_revision: preview.revision,
-                decisions: Vec::new(),
-                observe_only: false,
-            },
-            &g
-        )
-        .await
-        .is_err());
-    assert_eq!(count(&f.database, "select count(*) from chats").await, 2);
 }
 #[tokio::test]
 async fn profile_export_refuses_unrepresentable_saved_model_selections() {
@@ -530,6 +640,7 @@ async fn profile_collisions_reject_and_noncolliding_import_keeps_unrelated_confi
         .apply_import(&p, conflict.apply_request(&skips, false), &g)
         .await
         .unwrap()
+        .unwrap()
         .imported_agent_ids
         .is_empty());
     assert_eq!(preservation_bytes(&f.database).await, before);
@@ -569,6 +680,7 @@ async fn profile_collisions_reject_and_noncolliding_import_keeps_unrelated_confi
             &g,
         )
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(result.imported_agent_ids, ["new-import"]);
     let after = preservation_bytes(&f.database).await;
@@ -592,19 +704,128 @@ async fn profile_collisions_reject_and_noncolliding_import_keeps_unrelated_confi
     assert_eq!(agent["is_subagent"], false);
     assert_eq!(agent["prompt"], " \r\n日本語\n ");
 }
+
+#[tokio::test]
+async fn replace_swaps_the_existing_agent_in_place_and_a_stale_preview_changes_nothing() {
+    let (f, m, p, g) = fixture().await;
+    let agents = |payload: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(payload).unwrap()["agents"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let before = preservation_bytes(&f.database).await;
+    let existing = agents(&before.0);
+    let target = existing[0]["id"].as_str().unwrap().to_owned();
+    let name = existing[0]["name"].as_str().unwrap().to_owned();
+    async fn preview(
+        m: &Maintenance,
+        p: &Principal,
+        g: &Guard,
+        name: &str,
+        prompt: &str,
+    ) -> anyhow::Result<ImportPreview> {
+        let backup = backup::seal(
+            PortableData::AgentProfiles(vec![PortableAgent {
+                id: "from-backup".into(),
+                name: name.to_uppercase(),
+                description: "imported".into(),
+                instructions: prompt.into(),
+                provider: "direct-provider".into(),
+                model: "exact-model".into(),
+                thinking_variant: "".into(),
+            }]),
+            1,
+        )?;
+        m.preview_import(
+            p,
+            ImportPreviewRequest {
+                backup,
+                destination_bot_id: None,
+            },
+            g,
+        )
+        .await
+    }
+    let replace = |preview: &ImportPreview| {
+        let decisions: Vec<_> = preview
+            .collisions
+            .iter()
+            .map(|item| ImportDecision {
+                key: item.key.clone(),
+                choice: ImportChoice::Replace,
+            })
+            .collect();
+        preview.apply_request(&decisions, false)
+    };
+
+    // A preview made stale by another save fails whole and changes nothing.
+    let stale = preview(&m, &p, &g, &name, "stale").await.unwrap();
+    assert!(stale.collisions[0].can_replace);
+    exec(
+        &f.database,
+        "update machine_configuration set revision=revision+1 where id=1",
+    )
+    .await;
+    let bumped = preservation_bytes(&f.database).await;
+    assert!(m.apply_import(&p, replace(&stale), &g).await.is_err());
+    assert_eq!(preservation_bytes(&f.database).await, bumped);
+
+    let fresh = preview(&m, &p, &g, &name, "fresh").await.unwrap();
+    assert_eq!(fresh.collisions.len(), 1);
+    assert!(fresh.collisions[0].can_replace);
+    let result = m
+        .apply_import(&p, replace(&fresh), &g)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.imported_agent_ids, [target.clone()]);
+    let after = agents(&preservation_bytes(&f.database).await.0);
+    assert_eq!(after.len(), existing.len());
+    assert_eq!(after[0]["id"], target.as_str());
+    assert_eq!(after[0]["name"], name.to_uppercase());
+    assert_eq!(after[0]["prompt"], "fresh");
+    assert_eq!(after[0]["is_main_agent"], false);
+    assert_eq!(&after[1..], &existing[1..]);
+}
 #[tokio::test]
 async fn redacted_diagnostic_audit_is_bounded_and_filters_untrusted_raw_records() {
     let (f, m, p, _) = fixture().await;
-    exec(&f.database,"insert into maintenance_audit(principal_id,at,operation,outcome) values('owner',1,'https://secret@host.test','RAW_PROTECTED_BODY')").await;
+    exec(&f.database, "with recursive seed(at) as (select 1 union all select at+1 from seed where at<105) insert into maintenance_audit(principal_id,at,operation,outcome) select 'owner',at,'cleanup','previewed' from seed order by at").await;
+    exec(&f.database,"insert into maintenance_audit(principal_id,at,operation,outcome) values('owner',106,'https://secret@host.test','RAW_PROTECTED_BODY')").await;
+    const DRAFT: &str = "設定 👩‍💻 e\u{301}\r\n\r▎\n  trailing  \r\n";
+    sqlx::query("update composer_drafts set text=$1 where principal_id='owner' and chat_id=1")
+        .bind(DRAFT)
+        .execute(f.database.pool())
+        .await
+        .unwrap();
     let bundle = m.diagnostics(&p, "diagnostics-runtime").await.unwrap();
     let metadata = bundle.runtime_metadata.as_ref().unwrap();
     assert_eq!(metadata.runtime_id, "diagnostics-runtime");
     assert_eq!(metadata.platform, std::env::consts::OS);
-    let json = serde_json::to_string(&bundle).unwrap();
-    assert!(!json.contains("RAW_PROTECTED_BODY"));
-    assert!(!json.contains("host.test"));
-    assert!(!json.contains("PROTECTED_CREDENTIAL_SENTINEL"));
-    assert!(bundle.events.len() <= 100);
+    fn contains(value: &serde_json::Value, needle: &str) -> bool {
+        match value {
+            serde_json::Value::String(text) => text.contains(needle),
+            serde_json::Value::Array(values) => values.iter().any(|value| contains(value, needle)),
+            serde_json::Value::Object(fields) => fields
+                .iter()
+                .any(|(key, value)| key.contains(needle) || contains(value, needle)),
+            _ => false,
+        }
+    }
+
+    let report = serde_json::to_value(&bundle).unwrap();
+    for private in [
+        DRAFT,
+        "RAW_PROTECTED_BODY",
+        "host.test",
+        "PROTECTED_CREDENTIAL_SENTINEL",
+    ] {
+        assert!(!contains(&report, private));
+    }
+    assert_eq!(bundle.events.len(), 99);
+    assert_eq!(bundle.events.first().unwrap().at, 105);
+    assert_eq!(bundle.events.last().unwrap().at, 7);
 }
 #[tokio::test]
 async fn transcript_collision_preview_never_reports_foreign_chat_existence() {

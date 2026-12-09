@@ -55,7 +55,31 @@ fn settings_render_descriptions_edit_remove_add_and_reset_without_fake_actions()
     assert!(html.contains("Edit Ctrl+Shift+O for New chat"));
     assert!(html.contains("Remove Ctrl+Shift+O for New chat"));
     assert!(html.contains("Add another shortcut for New chat"));
-    assert!(html.contains("Restore default shortcuts"));
+    assert!(html.contains("Restore defaults"));
+    // The mock's groups, single-key commands included.
+    let order: Vec<usize> = [
+        "Leader key",
+        "General",
+        "Navigation",
+        "Chat",
+        "Transcript",
+        "Focus",
+        "Tabs",
+        "Website",
+        "Editor",
+        "Subagents",
+    ]
+    .iter()
+    .map(|group| {
+        html.find(&format!(">{group}</h2>"))
+            .unwrap_or_else(|| panic!("{group} group"))
+    })
+    .collect();
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(!html.contains(">Runtime</h2>") && !html.contains(">Composer</h2>"));
+    assert!(html.contains(">Terminal below<") && html.contains(">then<"));
+    assert!(!html.contains(">Main chat<"));
+    assert_eq!(html.matches("Add keybinding").count(), 1);
     assert!(!html.contains("Edit Esc"));
     assert!(!html.contains("Archive chat"));
     assert!(!html.contains("New Temporary Chat"));
@@ -64,7 +88,7 @@ fn settings_render_descriptions_edit_remove_add_and_reset_without_fake_actions()
 fn saved_map_survives_settings_disposal_and_failed_writes_keep_previous_bindings() {
     let (mut dom, harness) = mount();
     let (shortcuts, mut show, owner) = harness.0.borrow().unwrap();
-    use kanto_client::shortcut_bindings::{Resolution, ShortcutSequence};
+    use kanto_frontend_shared::commands::shortcut_bindings::{Resolution, ShortcutSequence};
     use kanto_frontend_shared::commands::shortcuts::{EffectiveBinding, ShortcutContext};
     let platform = ShortcutPlatform::WindowsLinux;
     let chord = Chord {
@@ -83,13 +107,16 @@ fn saved_map_survives_settings_disposal_and_failed_writes_keep_previous_bindings
         )
         .unwrap();
     let next = candidate.clone();
-    let feedback = dom.in_scope(owner, || Signal::new(None));
+    let app = dom.in_scope(owner, || Signal::new(crate::models::AppState::default()));
+    let notices = Notices::from(app);
+    let failed = dom.in_scope(owner, || Signal::new(false));
     let (complete, pending) = oneshot::channel();
     dom.in_scope(owner, || {
         assert!(shortcuts.persist(
             next.clone(),
             ShortcutPlatform::WindowsLinux,
-            feedback,
+            notices,
+            failed,
             async move { pending.await.unwrap() }
         ))
     });
@@ -102,7 +129,8 @@ fn saved_map_survives_settings_disposal_and_failed_writes_keep_previous_bindings
         assert!(!shortcuts.persist(
             Bindings::default(),
             ShortcutPlatform::WindowsLinux,
-            feedback,
+            notices,
+            failed,
             async { panic!("overlapping save") }
         ))
     });
@@ -115,14 +143,16 @@ fn saved_map_survives_settings_disposal_and_failed_writes_keep_previous_bindings
         shortcuts.persist(
             Bindings::default(),
             ShortcutPlatform::WindowsLinux,
-            feedback,
+            notices,
+            failed,
             async { Err("Storage denied".into()) },
         );
     });
     dom.render_immediate_to_vec();
     assert_eq!(*shortcuts.value.peek(), next);
-    // Storage wording is intentionally not forwarded to the dialog.
-    assert_eq!(feedback.peek().as_deref(), Some(SAVE_ERROR));
+    // Storage wording is intentionally not forwarded to the notice.
+    assert!(*failed.peek());
+    assert_eq!(app.peek().ui.notice.text(), Some(SAVE_ERROR));
     assert_eq!(
         candidate.chords(ShortcutAction::Leader, ShortcutPlatform::WindowsLinux)[0].key,
         "j"
@@ -159,6 +189,7 @@ fn saved_map_survives_settings_disposal_and_failed_writes_keep_previous_bindings
         Resolution::Action(ShortcutAction::CommandPalette)
     );
 }
+
 #[test]
 fn unreadable_keymap_keeps_effective_bindings_and_blocks_writes_quietly() {
     let (mut dom, harness) = mount();
@@ -173,7 +204,8 @@ fn unreadable_keymap_keeps_effective_bindings_and_blocks_writes_quietly() {
         assert!(!shortcuts.persist(
             Bindings::default(),
             ShortcutPlatform::WindowsLinux,
-            Signal::new(None),
+            Notices::from(Signal::new(crate::models::AppState::default())),
+            Signal::new(false),
             async { panic!("unread keymap must not be overwritten") }
         ));
     });
@@ -191,7 +223,8 @@ fn application_disposal_cancels_publication_not_another_windows_state() {
         shortcuts.persist(
             custom(shortcuts),
             ShortcutPlatform::WindowsLinux,
-            Signal::new(None),
+            Notices::from(Signal::new(crate::models::AppState::default())),
+            Signal::new(false),
             async move { pending.await.unwrap() },
         );
     });
@@ -200,51 +233,4 @@ fn application_disposal_cancels_publication_not_another_windows_state() {
     assert!(complete.send(Ok(())).is_err());
     assert_eq!(*b.0.borrow().unwrap().0.value.peek(), Bindings::default());
     drop(second);
-}
-
-#[cfg(feature = "webview")]
-#[test]
-fn actual_listener_uses_saved_bindings_and_pauses_during_recording() {
-    use crate::primitives::focus::{self, Focus};
-    use dioxus::html::SerializedKeyboardData;
-    #[derive(Clone, Default)]
-    struct ListenerHarness {
-        state: Rc<RefCell<Option<(Shortcuts, Focus, ScopeId)>>>,
-        actions: Rc<RefCell<Vec<ShortcutAction>>>,
-    }
-    fn root(harness: ListenerHarness) -> Element {
-        let mut shortcuts = state();
-        let focus = focus::provide();
-        let app = use_signal(crate::models::AppState::default);
-        use_hook(|| {
-            shortcuts.value.set(custom(shortcuts));
-            *harness.state.borrow_mut() = Some((shortcuts, focus, current_scope_id()));
-        });
-        rsx! { crate::components::shared::command_picker::ShortcutListener { app, on_action: move |action| harness.actions.borrow_mut().push(action) } }
-    }
-    let harness = ListenerHarness::default();
-    let mut dom = VirtualDom::new_with_props(root, harness.clone());
-    dom.rebuild_in_place();
-    let (mut shortcuts, focus, owner) = harness.state.borrow().clone().unwrap();
-    let event = || {
-        Event::new(
-            Rc::new(KeyboardData::new(SerializedKeyboardData::new(
-                Key::Character("j".into()),
-                Code::KeyJ,
-                Location::Standard,
-                false,
-                Modifiers::CONTROL | Modifiers::ALT,
-                false,
-            ))),
-            true,
-        )
-    };
-    dom.in_scope(owner, || focus.dispatch(event()));
-    assert_eq!(*harness.actions.borrow(), [ShortcutAction::NewChat]);
-    shortcuts.recording.set(true);
-    dom.in_scope(owner, || focus.dispatch(event()));
-    assert_eq!(harness.actions.borrow().len(), 1);
-    shortcuts.recording.set(false);
-    dom.in_scope(owner, || focus.dispatch(event()));
-    assert_eq!(harness.actions.borrow().len(), 2);
 }

@@ -6,12 +6,17 @@ import 'package:flutter/services.dart';
 
 import '../bridge.dart';
 import '../color_tokens.dart';
-import '../composer/choice_page.dart';
 import '../icons.dart';
+import '../loading_spinner.dart';
+import '../phone_banner.dart';
 import '../phone_motion.dart';
+import '../mock_icons.dart';
 import '../rust/api.dart' as api;
-import 'tool_style.dart';
+import '../settings/phone_settings_detail.dart' show PhoneSettingsSwitch;
+import '../settings/settings_widgets.dart' show PhoneSearchField;
+import '../sidebar/sidebar_parts.dart' show RunningSpinner;
 import 'code_controller.dart';
+import 'tool_style.dart';
 
 class PhoneEditor extends StatefulWidget {
   const PhoneEditor({
@@ -21,7 +26,8 @@ class PhoneEditor extends StatefulWidget {
     required this.chatId,
     required this.onDirtyChanged,
     required this.onFileChanged,
-    required this.beforeCheckout,
+    required this.checkoutBlocked,
+    required this.applyCheckout,
   });
   final KantoBridge bridge;
   final String machineId;
@@ -30,34 +36,54 @@ class PhoneEditor extends StatefulWidget {
 
   /// The file on screen, for the Tools sheet's line under Editor.
   final ValueChanged<String?> onFileChanged;
-  final Future<void> Function() beforeCheckout;
+  final bool Function() checkoutBlocked;
+  /// Neither a branch nor a worktree is Agent picks.
+  final Future<bool> Function({
+    required String directoryId,
+    api.PhoneBranch? branch,
+    String? worktree,
+    required bool stash,
+  }) applyCheckout;
 
   @override
-  State<PhoneEditor> createState() => _PhoneEditorState();
+  State<PhoneEditor> createState() => PhoneEditorState();
 }
 
 class _Buffer {
   _Buffer(this.file)
     : text = CodeController(text: file.content, path: file.path);
   api.PhoneFile file;
+  bool conflict = false;
   final CodeController text;
+  _CodeLines? _lines;
+  _CodeLines get lines {
+    final source = text.text;
+    final cached = _lines;
+    if (cached != null && cached.source == source) return cached;
+    return _lines = _CodeLines(source);
+  }
+
   bool get dirty => text.text != file.content;
 }
 
-class _PhoneEditorState extends State<PhoneEditor> {
+class PhoneEditorState extends State<PhoneEditor> {
   final Map<String, _Buffer> _buffers = {};
   String? _active;
   String? _opening;
-  final _toast = ComposerActionToast();
-  int _checkoutVersion = 0;
+  final _vertical = ScrollController();
+  final _horizontal = ScrollController();
   bool _saving = false;
   bool _changingCheckout = false;
   bool _explorer = false;
   String? _reported;
 
+  bool get hasPendingFileAction => _opening != null || _saving;
+  bool get _checkoutBusy => _changingCheckout || widget.checkoutBlocked();
+
   @override
   void dispose() {
-    _toast.clear();
+    _vertical.dispose();
+    _horizontal.dispose();
     for (final buffer in _buffers.values) {
       buffer.text.dispose();
     }
@@ -65,13 +91,12 @@ class _PhoneEditorState extends State<PhoneEditor> {
   }
 
   void _files() {
-    _toast.clear();
+    if (_checkoutBusy) return;
     setState(() => _explorer = !_explorer);
   }
 
   Future<void> _openFile(String path) async {
-    if (_opening != null || _changingCheckout) return;
-    _toast.clear();
+    if (_opening != null || _checkoutBusy) return;
     setState(() => _explorer = false);
     if (_buffers.containsKey(path)) {
       setState(() => _active = path);
@@ -91,7 +116,6 @@ class _PhoneEditorState extends State<PhoneEditor> {
         if (!mounted) return;
         if (lastText != buffer.text.text) {
           lastText = buffer.text.text;
-          _toast.clear();
         }
         setState(() {});
         _dirtyChanged();
@@ -106,106 +130,57 @@ class _PhoneEditorState extends State<PhoneEditor> {
     } catch (_) {
       if (mounted) {
         setState(() => _opening = null);
-        _toast.show(context, "Couldn't open the file. Try again.");
+        showPhoneBanner(context, "Couldn't open the file.");
       }
     }
   }
 
   Future<void> _checkout() async {
-    if (_saving || _opening != null || _changingCheckout) return;
-    _toast.clear();
+    if (hasPendingFileAction || _checkoutBusy) return;
     if (_hasDirtyFiles) {
       _showCheckoutGuard();
       return;
     }
+    final bridge = widget.bridge;
+    final machineId = widget.machineId;
+    final chatId = widget.chatId;
+    bool sameChat() =>
+        mounted &&
+        widget.bridge == bridge &&
+        widget.machineId == machineId &&
+        widget.chatId == chatId;
+    bool current() => sameChat() && !widget.checkoutBlocked();
+    setState(() => _changingCheckout = true);
     try {
-      final checkout = await widget.bridge.phoneCheckout(
-        widget.machineId,
-        widget.chatId,
-      );
+      final checkout = await bridge.phoneCheckout(machineId, chatId);
+      if (!current()) return;
       if (!mounted) return;
-      final choice =
-          await showPhoneSheet<({api.PhoneBranch? branch, String? worktree})>(
-            context: context,
-            backgroundColor: KantoColors.of(context).panel,
-            builder: (sheet) => SafeArea(
-              child: SizedBox(
-                height: MediaQuery.sizeOf(context).height * .65,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    ToolRow(
-                      title: const Text('Branch / worktree'),
-                      trailing: ToolButton(
-                        onPressed: () => Navigator.pop(sheet),
-                        child: const WebIcon.close(size: 12),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Text(
-                        checkout.path,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: KantoColors.of(context).textMuted,
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: ListView(
-                        children: [
-                          const ToolRow(dense: true, title: Text('Branch')),
-                          for (final branch in checkout.branches)
-                            ToolRow(
-                              dense: true,
-                              minTileHeight: 44,
-                              title: Text(
-                                branch.name,
-                                style: const TextStyle(fontSize: 14),
-                              ),
-                              trailing: branch.name == checkout.branch
-                                  ? const WebIcon.check(size: 16)
-                                  : null,
-                              onTap: branch.name == checkout.branch
-                                  ? null
-                                  : () => Navigator.pop(sheet, (
-                                      branch: branch,
-                                      worktree: null,
-                                    )),
-                            ),
-                          const ToolRow(dense: true, title: Text('Worktree')),
-                          for (final path in checkout.worktrees)
-                            ToolRow(
-                              dense: true,
-                              minTileHeight: 44,
-                              title: Text(
-                                path,
-                                style: const TextStyle(fontSize: 14),
-                              ),
-                              trailing: path == checkout.path
-                                  ? const WebIcon.check(size: 16)
-                                  : null,
-                              onTap: path == checkout.path
-                                  ? null
-                                  : () => Navigator.pop(sheet, (
-                                      branch: null,
-                                      worktree: path,
-                                    )),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-      if (choice == null || !mounted) return;
-      final target = choice.branch?.name ?? choice.worktree!;
+      final choice = await showPhoneSheet<_CopyChoice>(
+        context: context,
+        backgroundColor: KantoColors.of(context).panel,
+        builder: (sheet) => _WorkingCopySheet(checkout: checkout),
+      );
+      if (choice == null || !current()) return;
+      if (!mounted) return;
+      final main = checkout.worktrees.where((tree) => tree.main).firstOrNull;
+      final auto = choice.branch == null && choice.tree == null;
+      if (auto && (main == null || main.path == checkout.path)) {
+        // Agent picks in the main checkout only clears the pinned worktree.
+        await bridge.phoneSelectCheckout(
+          machineId,
+          chatId,
+          directoryId: checkout.directoryId,
+          stash: choice.stash,
+        );
+        return;
+      }
+      final selection =
+          choice.branch?.name ??
+          (auto ? _worktreeName(main!) : _worktreeName(choice.tree!));
       final confirmed = await showPhoneDialog<bool>(
         context: context,
         builder: (dialog) => ToolDialog(
-          title: Text('Switch to $target?'),
+          title: Text('Switch to $selection?'),
           content: const Text(
             'The editor, agent and Terminal use the same working copy. The open Terminal will close.',
           ),
@@ -221,55 +196,56 @@ class _PhoneEditorState extends State<PhoneEditor> {
           ],
         ),
       );
-      if (confirmed != true || !mounted) return;
+      if (confirmed != true || !current()) return;
       if (_hasDirtyFiles) {
         _showCheckoutGuard();
         return;
       }
-      setState(() => _changingCheckout = true);
-      await widget.beforeCheckout();
-      if (!mounted) return;
-      await widget.bridge.phoneSelectCheckout(
-        widget.machineId,
-        widget.chatId,
+      final confirmedSwitch = await widget.applyCheckout(
+        directoryId: checkout.directoryId,
         branch: choice.branch,
-        worktree: choice.worktree,
+        worktree: choice.tree?.path,
+        stash: choice.stash,
       );
-      if (!mounted) return;
-      final buffers = _buffers.values.toList();
-      setState(() {
-        _buffers.clear();
-        _active = null;
-        _checkoutVersion++;
-      });
-      for (final buffer in buffers) {
-        buffer.text.dispose();
+      if (!confirmedSwitch && sameChat() && widget.checkoutBlocked()) {
+        if (!mounted) return;
+        showPhoneBanner(
+          context,
+          "Couldn't confirm the switch. Editing is paused.",
+        );
       }
-      _dirtyChanged();
     } catch (_) {
-      if (mounted) _toast.show(context, "Couldn't switch. Try again.");
+      if (!current()) return;
+      if (mounted) showPhoneBanner(context, "Couldn't switch.");
     } finally {
-      if (mounted) setState(() => _changingCheckout = false);
+      if (mounted && _changingCheckout) {
+        setState(() => _changingCheckout = false);
+      }
     }
   }
 
   bool get _hasDirtyFiles => _buffers.values.any((buffer) => buffer.dirty);
 
-  void _showCheckoutGuard() => _toast.show(
+  void _showCheckoutGuard() => showPhoneBanner(
     context,
     'Save or close changed files before switching branch or worktree.',
   );
 
   Future<void> _save() async {
     final buffer = _buffers[_active];
-    if (buffer == null || !buffer.dirty || _saving || _changingCheckout) return;
+    if (buffer == null ||
+        !buffer.dirty ||
+        buffer.conflict ||
+        _saving ||
+        _checkoutBusy) {
+      return;
+    }
     final request = api.PhoneFile(
       directoryId: buffer.file.directoryId,
       path: buffer.file.path,
       revision: buffer.file.revision,
       content: buffer.text.text,
     );
-    _toast.clear();
     setState(() => _saving = true);
     try {
       final file = await widget.bridge.phoneSaveFile(
@@ -277,21 +253,69 @@ class _PhoneEditorState extends State<PhoneEditor> {
         widget.chatId,
         request,
       );
-      if (mounted) {
+      if (!mounted) return;
+      if (file == null) {
+        setState(() => buffer.conflict = true);
+        showPhoneBanner(context, 'The file changed on the machine.');
+      } else {
         setState(() => buffer.file = file);
         _dirtyChanged();
       }
     } catch (_) {
       if (mounted) {
-        _toast.show(context, "Couldn't save the file. Try again.");
+        showPhoneBanner(context, "Couldn't save the file.");
       }
     } finally {
       if (mounted) setState(() => _saving = false);
     }
   }
 
+  Future<void> _readCurrent(_Buffer buffer) async {
+    if (_saving || _checkoutBusy) return;
+    setState(() => _saving = true);
+    try {
+      final current = await widget.bridge.phoneOpenFile(
+        widget.machineId,
+        widget.chatId,
+        buffer.file.path,
+      );
+      if (!mounted) return;
+      if (current.directoryId != buffer.file.directoryId) {
+        throw StateError('The chat project changed.');
+      }
+      final keepEditing = await showPhoneDialog<bool>(
+        context: context,
+        builder: (dialog) => ToolDialog(
+          title: const Text('File on machine'),
+          content: SelectableText(current.content),
+          actions: [
+            ToolButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('Close'),
+            ),
+            ToolButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('Keep my edits'),
+            ),
+          ],
+        ),
+      );
+      if (mounted && keepEditing == true) {
+        setState(() {
+          buffer.file = current;
+          buffer.conflict = false;
+        });
+        _dirtyChanged();
+      }
+    } catch (_) {
+      if (mounted) showPhoneBanner(context, "Couldn't read the current file.");
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   Future<void> _close(String path) async {
-    _toast.clear();
+    if (_checkoutBusy) return;
     final buffer = _buffers[path]!;
     if (buffer.dirty) {
       final discard = await showPhoneDialog<bool>(
@@ -322,20 +346,6 @@ class _PhoneEditorState extends State<PhoneEditor> {
   }
 
   void _dirtyChanged() => widget.onDirtyChanged(_hasDirtyFiles);
-
-  String _language(String path) => switch (path.split('.').last.toLowerCase()) {
-    'py' => 'Python',
-    'rs' => 'Rust',
-    'dart' => 'Dart',
-    'js' => 'JavaScript',
-    'ts' => 'TypeScript',
-    'json' => 'JSON',
-    'md' => 'Markdown',
-    'yaml' || 'yml' => 'YAML',
-    'css' => 'CSS',
-    'html' => 'HTML',
-    _ => 'Plain text',
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -372,7 +382,7 @@ class _PhoneEditorState extends State<PhoneEditor> {
                       Positioned.fill(child: _code(buffer)),
                       Positioned.fill(
                         child: Offstage(
-                          offstage: !_explorer,
+                          offstage: !_explorer || _checkoutBusy,
                           child: ColoredBox(
                             color: colors.navigationCanvas,
                             child: _FilePicker(
@@ -380,9 +390,8 @@ class _PhoneEditorState extends State<PhoneEditor> {
                                 widget.bridge,
                                 widget.machineId,
                                 widget.chatId,
-                                _checkoutVersion,
                               )),
-                              visible: _explorer,
+                              visible: _explorer && !_checkoutBusy,
                               bridge: widget.bridge,
                               machineId: widget.machineId,
                               chatId: widget.chatId,
@@ -411,144 +420,91 @@ class _PhoneEditorState extends State<PhoneEditor> {
   Widget _code(_Buffer? buffer) {
     final colors = KantoColors.of(context);
     return _opening != null
-        ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+        ? const LoadingSpinner('Opening file')
         : buffer == null
         ? Center(
             child: ToolButton(
-              onPressed: _files,
+              onPressed: _checkoutBusy ? null : _files,
               child: const Text('Open file'),
             ),
           )
         : LayoutBuilder(
             builder: (context, constraints) {
-              final lines = buffer.text.text.split('\n');
-              final selection = buffer.text.selection;
-              final activeLine = selection.isValid
-                  ? '\n'
-                        .allMatches(
-                          buffer.text.text.substring(0, selection.extentOffset),
-                        )
-                        .length
-                  : 0;
+              final lines = buffer.lines;
+              final activeLine = lines.rowAt(buffer.text.selection.extentOffset);
               final scaler = MediaQuery.textScalerOf(context);
-              final lineHeight = 16 * scaler.scale(12) / 12;
-              final codeStyle = TextStyle(
-                fontFamily: codeFontFamily(context),
-                fontSize: 12,
-                height: 16 / 12,
-                letterSpacing: 0,
-                fontWeight: FontWeight.w400,
+              final codeStyle = workspaceCodeStyle(context).copyWith(
                 color: colors.textPrimary,
               );
-              final metrics = TextPainter(
-                text: TextSpan(text: 'M', style: codeStyle),
-                textScaler: scaler,
-                textDirection: TextDirection.ltr,
-              )..layout();
-              final cellWidth = metrics.width;
-              metrics.dispose();
+              final metrics = lines.measure(codeStyle, scaler);
+              const top = 11.0;
               final width = math.max(
                 constraints.maxWidth,
-                48 +
-                    lines.fold<int>(
-                          0,
-                          (max, line) => math.max(max, line.length),
-                        ) *
-                        cellWidth +
-                    24,
+                metrics.gutter + metrics.width + 8,
               );
-              return SingleChildScrollView(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: SizedBox(
-                    width: width,
-                    child: Padding(
-                      padding: const EdgeInsets.only(top: 11, left: 0),
-                      child: Stack(
-                        children: [
-                          Positioned(
-                            left: 24,
-                            right: 0,
-                            top: activeLine * lineHeight,
-                            height: lineHeight,
-                            child: ColoredBox(color: colors.raised),
-                          ),
-                          Positioned.fill(
-                            left: 24,
-                            child: IgnorePointer(
-                              child: CustomPaint(
-                                painter: _IndentGuides(
-                                  lines,
-                                  cellWidth,
-                                  lineHeight,
-                                  colors.border,
-                                ),
-                              ),
-                            ),
-                          ),
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              SizedBox(
-                                width: 16,
-                                child: Text.rich(
-                                  TextSpan(
-                                    children: [
-                                      for (
-                                        var line = 0;
-                                        line < lines.length;
-                                        line++
-                                      )
-                                        TextSpan(
-                                          text:
-                                              '${line + 1}${line == lines.length - 1 ? '' : '\n'}',
-                                          style: TextStyle(
-                                            color: line == activeLine
-                                                ? colors.textPrimary
-                                                : colors.textMuted,
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                  textAlign: TextAlign.right,
-                                  softWrap: false,
-                                  style: codeStyle.copyWith(
-                                    color: colors.textMuted,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: TextField(
-                                  key: ValueKey(_active),
-                                  cursorWidth: 1,
-                                  cursorColor: colors.textPrimary,
-                                  controller: buffer.text,
-                                  readOnly: _changingCheckout,
-                                  maxLines: null,
-                                  autocorrect: false,
-                                  enableSuggestions: false,
-                                  keyboardType: TextInputType.multiline,
-                                  smartDashesType: SmartDashesType.disabled,
-                                  smartQuotesType: SmartQuotesType.disabled,
-                                  style: codeStyle,
-                                  decoration: const InputDecoration(
-                                    isCollapsed: true,
-                                    filled: false,
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    contentPadding: EdgeInsets.zero,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: CustomPaint(
+                        painter: _CodeMargin(
+                          lines: lines,
+                          metrics: metrics,
+                          style: codeStyle,
+                          scaler: scaler,
+                          colors: colors,
+                          activeLine: activeLine,
+                          vertical: _vertical,
+                          horizontal: _horizontal,
+                          top: top,
+                        ),
                       ),
                     ),
                   ),
-                ),
+                  SingleChildScrollView(
+                    controller: _vertical,
+                    child: SingleChildScrollView(
+                      controller: _horizontal,
+                      scrollDirection: Axis.horizontal,
+                      child: SizedBox(
+                        width: width,
+                        child: Padding(
+                          padding: EdgeInsets.only(
+                            top: top,
+                            left: metrics.gutter,
+                          ),
+                          child: TextField(
+                            key: ValueKey(_active),
+                            cursorWidth: 1,
+                            cursorColor: colors.textPrimary,
+                            controller: buffer.text,
+                            readOnly: _checkoutBusy,
+                            maxLines: null,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            keyboardType: TextInputType.multiline,
+                            smartDashesType: SmartDashesType.disabled,
+                            smartQuotesType: SmartQuotesType.disabled,
+                            textDirection: TextDirection.ltr,
+                            style: codeStyle,
+                            strutStyle: StrutStyle.fromTextStyle(
+                              codeStyle,
+                              forceStrutHeight: true,
+                            ),
+                            decoration: const InputDecoration(
+                              isCollapsed: true,
+                              filled: false,
+                              border: InputBorder.none,
+                              enabledBorder: InputBorder.none,
+                              focusedBorder: InputBorder.none,
+                              contentPadding: EdgeInsets.zero,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               );
             },
           );
@@ -576,10 +532,10 @@ class _PhoneEditorState extends State<PhoneEditor> {
                       path: entry.key,
                       active: _active == entry.key,
                       dirty: entry.value.dirty,
-                      onSelect: _changingCheckout
+                      onSelect: _checkoutBusy
                           ? null
                           : () => setState(() => _active = entry.key),
-                      onClose: _saving || _changingCheckout
+                      onClose: _saving || _checkoutBusy
                           ? null
                           : () => _close(entry.key),
                     ),
@@ -591,7 +547,7 @@ class _PhoneEditorState extends State<PhoneEditor> {
           const SizedBox(width: 3.6),
           ToolPress(
             label: 'Open file',
-            onTap: _changingCheckout ? null : _files,
+            onTap: _checkoutBusy ? null : _files,
             child: ToolIcon(
               ToolGlyph.panelRight,
               size: 14.4,
@@ -624,10 +580,18 @@ class _PhoneEditorState extends State<PhoneEditor> {
               style: style,
             ),
           ),
-          if (buffer?.dirty == true) ...[
+          if (buffer?.conflict == true) ...[
             const SizedBox(width: 7.2),
             ToolButton(
-              onPressed: _saving ? null : _save,
+              onPressed: _saving || _checkoutBusy
+                  ? null
+                  : () => _readCurrent(buffer!),
+              child: const Text('Read current file'),
+            ),
+          ] else if (buffer?.dirty == true) ...[
+            const SizedBox(width: 7.2),
+            ToolButton(
+              onPressed: _saving || _checkoutBusy ? null : _save,
               style: TextButton.styleFrom(
                 foregroundColor: colors.textPrimary,
                 padding: const EdgeInsets.symmetric(horizontal: 10.8),
@@ -638,9 +602,9 @@ class _PhoneEditorState extends State<PhoneEditor> {
               ),
             ),
           ],
-          if (_active != null) ...[
+          if (buffer != null) ...[
             const SizedBox(width: 7.2),
-            Text(_language(_active!), style: style),
+            Text(buffer.text.language.label, style: style),
           ],
         ],
       ),
@@ -740,47 +704,178 @@ class _FileTab extends StatelessWidget {
   }
 }
 
-class _IndentGuides extends CustomPainter {
-  _IndentGuides(this.lines, this.cellWidth, this.lineHeight, this.color);
+typedef _CodeMetrics = ({
+  double width,
+  double cell,
+  double gutter,
+  double rowHeight,
+});
 
-  final List<String> lines;
-  final double cellWidth;
-  final double lineHeight;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final paint = Paint()
-      ..color = color
-      ..strokeWidth = 1;
-    for (var row = 0; row < lines.length; row++) {
-      var columns = 0;
-      for (final char in lines[row].runes) {
+class _CodeLines {
+  _CodeLines(this.source) {
+    var start = 0;
+    for (final line in source.split('\n')) {
+      starts.add(start);
+      var indent = 0;
+      for (final char in line.codeUnits) {
         if (char == 32) {
-          columns++;
+          indent++;
         } else if (char == 9) {
-          columns += 4 - columns % 4;
+          indent += 4 - indent % 4;
         } else {
           break;
         }
       }
-      for (var indent = 0; indent < columns ~/ 4; indent++) {
-        final x = indent * 4 * cellWidth + .5;
-        canvas.drawLine(
-          Offset(x, row * lineHeight),
-          Offset(x, (row + 1) * lineHeight),
-          paint,
-        );
-      }
+      indents.add(indent);
+      start += line.length + 1;
     }
   }
 
+  final String source;
+  final starts = <int>[];
+  final indents = <int>[];
+  TextStyle? _style;
+  TextScaler? _scaler;
+  _CodeMetrics? _metrics;
+
+  int rowAt(int offset) {
+    var low = 0;
+    var high = starts.length;
+    while (low + 1 < high) {
+      final mid = (low + high) ~/ 2;
+      if (starts[mid] <= offset) {
+        low = mid;
+      } else {
+        high = mid;
+      }
+    }
+    return low;
+  }
+
+  _CodeMetrics measure(TextStyle style, TextScaler scaler) {
+    if (_style == style && _scaler == scaler) return _metrics!;
+    final painter = TextPainter(
+      text: TextSpan(text: source, style: style),
+      textScaler: scaler,
+      textDirection: TextDirection.ltr,
+      strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+    )..layout();
+    final width = painter.maxIntrinsicWidth.ceilToDouble();
+    painter.text = TextSpan(text: 'M', style: style);
+    painter.layout();
+    final cell = painter.width;
+    // Measure a whole row step, including the forced strut's rounding.
+    painter.text = TextSpan(text: 'M\nM\nM', style: style);
+    painter.layout();
+    final rows = painter.computeLineMetrics();
+    final rowHeight = rows[1].baseline - rows[0].baseline;
+    painter.text = TextSpan(
+      text: List.filled(starts.length.toString().length, '8').join(),
+      style: style,
+    );
+    painter.layout();
+    final gutter = painter.width.ceilToDouble() + 8;
+    painter.dispose();
+    _style = style;
+    _scaler = scaler;
+    return _metrics = (
+      width: width,
+      cell: cell,
+      gutter: gutter,
+      rowHeight: rowHeight,
+    );
+  }
+}
+
+class _CodeMargin extends CustomPainter {
+  _CodeMargin({
+    required this.lines,
+    required this.metrics,
+    required this.style,
+    required this.scaler,
+    required this.colors,
+    required this.activeLine,
+    required this.vertical,
+    required this.horizontal,
+    required this.top,
+  }) : super(repaint: Listenable.merge([vertical, horizontal]));
+
+  final _CodeLines lines;
+  final _CodeMetrics metrics;
+  final TextStyle style;
+  final TextScaler scaler;
+  final KantoColors colors;
+  final int activeLine;
+  final ScrollController vertical;
+  final ScrollController horizontal;
+  final double top;
+
   @override
-  bool shouldRepaint(_IndentGuides old) =>
+  void paint(Canvas canvas, Size size) {
+    final x = horizontal.hasClients ? horizontal.offset : 0.0;
+    final y = (vertical.hasClients ? vertical.offset : 0.0) - top;
+    final rowHeight = metrics.rowHeight;
+    final first = math.max(0, (y / rowHeight).floor());
+    final last = math.min(
+      lines.starts.length,
+      ((y + size.height) / rowHeight).ceil(),
+    );
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    canvas.translate(-x, -y);
+    canvas.drawRect(
+      Rect.fromLTWH(
+        metrics.gutter,
+        activeLine * rowHeight,
+        size.width + x,
+        rowHeight,
+      ),
+      Paint()..color = colors.raised,
+    );
+    final guides = Paint()
+      ..color = colors.border
+      ..strokeWidth = 1;
+    final numbers = TextPainter(
+      textScaler: scaler,
+      textDirection: TextDirection.ltr,
+      strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+    );
+    final step = 4 * metrics.cell;
+    final firstGuide = math.max(0, ((x - metrics.gutter) / step).floor());
+    final lastGuide = ((x + size.width - metrics.gutter) / step).ceil();
+    for (var row = first; row < last; row++) {
+      final dy = row * rowHeight;
+      if (x < metrics.gutter) {
+        numbers.text = TextSpan(
+          text: '${row + 1}',
+          style: style.copyWith(
+            color: row == activeLine ? colors.textPrimary : colors.textMuted,
+          ),
+        );
+        numbers.layout();
+        numbers.paint(canvas, Offset(metrics.gutter - 8 - numbers.width, dy));
+      }
+      final end = math.min(lines.indents[row] ~/ 4, lastGuide);
+      for (var indent = firstGuide; indent < end; indent++) {
+        final dx = metrics.gutter + indent * step + .5;
+        canvas.drawLine(Offset(dx, dy), Offset(dx, dy + rowHeight), guides);
+      }
+    }
+    numbers.dispose();
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_CodeMargin old) =>
       old.lines != lines ||
-      old.cellWidth != cellWidth ||
-      old.lineHeight != lineHeight ||
-      old.color != color;
+      old.metrics != metrics ||
+      old.style != style ||
+      old.scaler != scaler ||
+      old.colors != colors ||
+      old.activeLine != activeLine ||
+      old.vertical != vertical ||
+      old.horizontal != horizontal ||
+      old.top != top;
 }
 
 class _SaveIntent extends Intent {
@@ -811,9 +906,15 @@ class _FilePicker extends StatefulWidget {
 
 class _FilePickerState extends State<_FilePicker> {
   String _path = '';
-  final _listings = <String, api.PhoneDirectory>{};
+  // Match the server's 8,192-entry scan cap at 128 entries per page.
+  static const _maxPages = 64;
+  api.PhoneDirectory? _listingPage;
   Timer? _retry;
   int _read = 0;
+  int _pages = 0;
+  bool _loading = false;
+  bool _failed = false;
+  bool _failedMore = false;
 
   @override
   void initState() {
@@ -843,50 +944,57 @@ class _FilePickerState extends State<_FilePicker> {
     _read++;
   }
 
-  Future<void> _load({int delay = 500, bool retryPartial = true}) async {
+  Future<void> _load({String? cursor, int delay = 500}) async {
     _cancelRead();
     final read = _read;
     final path = _path;
     bool current() =>
         mounted && widget.visible && read == _read && path == _path;
+    setState(() {
+      _failed = false;
+      _failedMore = false;
+      _loading = true;
+    });
     try {
       final listing = await widget.bridge.phoneFiles(
         widget.machineId,
         widget.chatId,
         path,
+        cursor: cursor,
       );
       if (!current()) return;
-      final previous = _listings[path];
+      final previous = cursor == null ? null : _listingPage;
       setState(() {
-        _listings[path] = listing.truncated && previous != null
-            ? api.PhoneDirectory(
-                entries: {
-                  for (final entry in previous.entries) entry.name: entry,
-                  for (final entry in listing.entries) entry.name: entry,
-                }.values.toList(),
-                truncated: true,
-              )
-            : listing;
-      });
-      if (listing.truncated && retryPartial) {
-        // Some names can never be listed. Retry a partial response once
-        // rather than refreshing it continuously.
-        _retry = Timer(Duration(milliseconds: delay), () {
-          unawaited(_load(delay: delay, retryPartial: false));
-        });
-      }
-    } catch (_) {
-      if (!current()) return;
-      _retry = Timer(Duration(milliseconds: delay), () {
-        unawaited(
-          _load(delay: math.min(delay * 2, 4000), retryPartial: retryPartial),
+        _pages = cursor == null ? 1 : _pages + 1;
+        final atLimit = _pages >= _maxPages && listing.nextCursor != null;
+        _listingPage = api.PhoneDirectory(
+          entries: [...?previous?.entries, ...listing.entries],
+          truncated: listing.truncated || previous?.truncated == true || atLimit,
+          nextCursor: atLimit ? null : listing.nextCursor,
         );
       });
+    } catch (_) {
+      if (!current()) return;
+      setState(() {
+        _failed = true;
+        _failedMore = cursor != null;
+      });
+      if (cursor == null && _listingPage != null) {
+        _retry = Timer(Duration(milliseconds: delay), () {
+          unawaited(_load(delay: math.min(delay * 2, 4000)));
+        });
+      }
+    } finally {
+      if (current()) setState(() => _loading = false);
     }
   }
 
   void _go(String path) {
-    setState(() => _path = path);
+    setState(() {
+      _path = path;
+      _listingPage = null;
+      _pages = 0;
+    });
     unawaited(_load());
   }
 
@@ -901,7 +1009,6 @@ class _FilePickerState extends State<_FilePicker> {
         ),
       ),
       ToolRow(
-        dense: true,
         leading: const WebIcon.branch(size: 16),
         title: const Text('Branch / worktree', style: TextStyle(fontSize: 14)),
         trailing: const WebIcon.chevronDown(size: 16),
@@ -922,33 +1029,227 @@ class _FilePickerState extends State<_FilePicker> {
   );
 
   Widget _listing() {
-    final listing = _listings[_path];
-    if (listing == null) return const SizedBox.shrink();
-    return ListView(
-      children: [
-        if (!listing.truncated && listing.entries.isEmpty)
-          const Padding(padding: EdgeInsets.all(12), child: Text('No files.')),
-        for (final entry in listing.entries)
-          ToolRow(
-            dense: true,
-            minTileHeight: 44,
-            leading: entry.directory
-                ? const WebIcon.folder(size: 16)
-                : const WebIcon.file(size: 16),
-            title: Text(entry.name, style: const TextStyle(fontSize: 14)),
-            onTap: () {
-              final path = [
-                _path,
-                entry.name,
-              ].where((part) => part.isNotEmpty).join('/');
-              if (entry.directory) {
-                _go(path);
-              } else {
-                widget.onSelected(path);
-              }
-            },
+    if (!widget.visible) return const SizedBox.shrink();
+    final listing = _listingPage;
+    if (listing == null) {
+      if (_failed) {
+        return ToolProblem("Couldn't read this folder.", onRetry: () => _load());
+      }
+      return const LoadingSpinner('Loading folder');
+    }
+    final Widget? notice = listing.truncated
+        ? const Padding(
+            padding: EdgeInsets.all(12),
+            child: Text('Some files are not shown.'),
+          )
+        : listing.entries.isEmpty && listing.nextCursor == null
+        ? const Padding(padding: EdgeInsets.all(12), child: Text('No files.'))
+        : null;
+    final Widget? more = _failedMore
+        ? ToolRow(
+            title: const Text("Couldn't read more files."),
+            trailing: ToolButton(
+              onPressed: () => _load(),
+              child: const Text('Reload folder'),
+            ),
+          )
+        : listing.nextCursor != null
+        ? ToolRow(
+            title: const Text('More files'),
+            trailing: _loading
+                ? const ExcludeSemantics(child: RunningSpinner())
+                : null,
+            onTap: _loading ? null : () => _load(cursor: listing.nextCursor),
+          )
+        : null;
+    final start = notice == null ? 0 : 1;
+    return ListView.builder(
+      itemCount: start + listing.entries.length + (more == null ? 0 : 1),
+      itemBuilder: (context, index) {
+        if (index < start) return notice!;
+        final row = index - start;
+        if (row == listing.entries.length) return more!;
+        final entry = listing.entries[row];
+        return ToolRow(
+          minTileHeight: 44,
+          leading: entry.directory
+              ? const WebIcon.folder(size: 16)
+              : const WebIcon.file(size: 16),
+          title: Text(entry.name, style: const TextStyle(fontSize: 14)),
+          onTap: () {
+            final path = _path.isEmpty ? entry.name : '$_path/${entry.name}';
+            if (entry.directory) {
+              _go(path);
+            } else {
+              widget.onSelected(path);
+            }
+          },
+        );
+      },
+    );
+  }
+}
+
+/// A pick from the working copy sheet. Neither a branch nor a worktree is
+/// Agent picks.
+typedef _CopyChoice = ({
+  api.PhoneBranch? branch,
+  api.PhoneWorktree? tree,
+  bool stash,
+});
+
+String _worktreeName(api.PhoneWorktree tree) =>
+    tree.main ? 'Main checkout' : tree.path.split('/').last;
+
+/// "topic · 3 changed": its branch, and how many files changed when known.
+String _worktreeDetail(api.PhoneWorktree tree) {
+  final changed = tree.changedFiles;
+  final branch = tree.branch ?? 'Detached';
+  return changed != null && changed > 0 ? '$branch · $changed changed' : branch;
+}
+
+/// Worktrees with Agent picks first, then the branches no worktree has out.
+class _WorkingCopySheet extends StatefulWidget {
+  const _WorkingCopySheet({required this.checkout});
+
+  final api.PhoneCheckout checkout;
+
+  @override
+  State<_WorkingCopySheet> createState() => _WorkingCopySheetState();
+}
+
+class _WorkingCopySheetState extends State<_WorkingCopySheet> {
+  String _search = '';
+  bool _stash = true;
+
+  bool _matches(String text) =>
+      text.toLowerCase().contains(_search.trim().toLowerCase());
+
+  void _pick({api.PhoneBranch? branch, api.PhoneWorktree? tree}) =>
+      Navigator.pop<_CopyChoice>(context, (
+        branch: branch,
+        tree: tree,
+        stash: _stash,
+      ));
+
+  Widget _section(String title) => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+    child: Text(
+      title,
+      style: TextStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+        color: KantoColors.of(context).textMuted,
+      ),
+    ),
+  );
+
+  Widget _row({
+    required String icon,
+    required String title,
+    String? detail,
+    required bool current,
+    required VoidCallback onTap,
+  }) {
+    final colors = KantoColors.of(context);
+    return ToolRow(
+      minTileHeight: 52,
+      leading: MockIcon(icon, size: 18, color: colors.textMuted),
+      title: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(title, style: const TextStyle(fontSize: 14)),
+          if (detail != null)
+            Text(
+              detail,
+              style: TextStyle(fontSize: 12, color: colors.textMuted),
+            ),
+        ],
+      ),
+      trailing: current ? const WebIcon.check(size: 16) : null,
+      onTap: current ? null : onTap,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final checkout = widget.checkout;
+    final colors = KantoColors.of(context);
+    final trees = [
+      ...checkout.worktrees.where((tree) => tree.main),
+      ...checkout.worktrees.where((tree) => !tree.main),
+    ];
+    final checkedOut = {
+      checkout.branch,
+      for (final tree in trees) ?tree.branch,
+    };
+    const agent = 'Agent picks', agentDetail = 'Starts on the current branch';
+    return Semantics(
+      label: 'Working copy',
+      child: SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(context).height * .65,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+            children: [
+              PhoneSearchField(
+                hint: 'Switch branch or worktree…',
+                onChanged: (value) => setState(() => _search = value),
+              ),
+              _section('Worktrees'),
+              if (_matches('$agent $agentDetail'))
+                _row(
+                  icon: 'worktree',
+                  title: agent,
+                  detail: agentDetail,
+                  current: checkout.agentPicks,
+                  onTap: _pick,
+                ),
+              for (final tree in trees)
+                if (_matches('${_worktreeName(tree)} ${tree.branch ?? ''}'))
+                  _row(
+                    icon: 'worktree',
+                    title: _worktreeName(tree),
+                    detail: _worktreeDetail(tree),
+                    current:
+                        !checkout.agentPicks && tree.path == checkout.path,
+                    onTap: () => _pick(tree: tree),
+                  ),
+              _section('Branches'),
+              if (checkout.branches == null)
+                const ToolRow(title: Text('Too many branches to list.')),
+              for (final branch in checkout.branches ?? const [])
+                if (!checkedOut.contains(branch.name) && _matches(branch.name))
+                  _row(
+                    icon: 'git',
+                    title: branch.name,
+                    current: false,
+                    onTap: () => _pick(branch: branch),
+                  ),
+              Divider(height: 17, color: colors.border),
+              Row(
+                children: [
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      'Stash changes when switching',
+                      style: TextStyle(fontSize: 14),
+                    ),
+                  ),
+                  Semantics(
+                    label: 'Stash changes when switching',
+                    child: PhoneSettingsSwitch(
+                      value: _stash,
+                      onChanged: (value) => setState(() => _stash = value),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
-      ],
+        ),
+      ),
     );
   }
 }

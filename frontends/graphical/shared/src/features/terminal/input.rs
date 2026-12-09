@@ -81,6 +81,8 @@ fn keypad_name(code: &str) -> Option<KeyName> {
         "NumpadSubtract" => KeyName::Char('-'),
         "NumpadMultiply" => KeyName::Char('*'),
         "NumpadDivide" => KeyName::Char('/'),
+        "NumpadComma" => KeyName::Char(','),
+        "NumpadEqual" => KeyName::Char('='),
         "NumpadEnter" => KeyName::Enter,
         _ => return None,
     })

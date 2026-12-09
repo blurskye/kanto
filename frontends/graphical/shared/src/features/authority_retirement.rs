@@ -20,13 +20,7 @@ pub(crate) mod bootstrap;
 pub(crate) mod fixtures;
 // These mounted fixtures use the existing device owner with its honest
 // non-native storage refusal, never a real installation/home or platform API.
-#[cfg(all(
-    test,
-    any(
-        feature = "server",
-        not(any(feature = "webview", feature = "device-store"))
-    )
-))]
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
@@ -54,6 +48,10 @@ impl PartialEq for Epoch {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct RootAuthority(Signal<Epoch>);
 impl RootAuthority {
+    pub(crate) fn epoch(self) -> Epoch {
+        self.0.read().clone()
+    }
+
     pub(crate) fn capture(self) -> Result<Epoch, Refusal> {
         self.0
             .try_peek()
@@ -165,10 +163,7 @@ pub(crate) fn provide() -> Relay {
 #[cfg(test)]
 pub(crate) fn provide_test_root(app: Signal<AppState>) -> Relay {
     assert!(
-        cfg!(any(
-            feature = "server",
-            not(any(feature = "webview", feature = "device-store"))
-        )) && !cfg!(target_arch = "wasm32"),
+        !cfg!(target_arch = "wasm32"),
         "Mounted test root requires the non-native disposable validation graph."
     );
     let relay = provide();

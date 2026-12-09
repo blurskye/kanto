@@ -1,8 +1,6 @@
 //! Session-bound browser playback. No bearer tokens, filesystem paths or
 //! unrestricted attachment URLs are given to the renderer.
-use super::*;
 use crate::auth::http::{self, HttpState};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dioxus::server::axum::{
     body::Body,
     extract::Path,
@@ -49,7 +47,7 @@ pub(crate) async fn serve(
             .unwrap();
     };
     let partial = range_header.is_some();
-    let end = if partial { start + count as u64 } else { total };
+    let end = start + count;
     let mut response = Response::builder()
         .status(if partial {
             StatusCode::PARTIAL_CONTENT
@@ -96,7 +94,7 @@ pub(crate) async fn serve(
             let principal = current
                 .filter(|p| p.user_id() == principal.user_id())
                 .ok_or_else(|| std::io::Error::other("Playback session ended"))?;
-            let chunk = kanto_runtime::attachments::service::read(
+            let (current_total, mut bytes) = kanto_runtime::attachments::service::read_bytes(
                 &store.database,
                 &data_dir,
                 &blobs,
@@ -107,13 +105,10 @@ pub(crate) async fn serve(
             )
             .await
             .map_err(|_| std::io::Error::other("Playback read failed"))?;
-            let mut bytes = STANDARD
-                .decode(chunk.data_base64)
-                .map_err(|_| std::io::Error::other("Invalid media bytes"))?;
-            if chunk.total != total || bytes.is_empty() {
+            if current_total != total || bytes.is_empty() {
                 return Err(std::io::Error::other("Media changed"));
             }
-            bytes.truncate((end - offset).min(ATTACHMENT_CHUNK_BYTES as u64) as usize);
+            bytes.truncate((end - offset).min(bytes.len() as u64) as usize);
             let next = offset + bytes.len() as u64;
             Ok::<_, std::io::Error>(Some((bytes, next)))
         }

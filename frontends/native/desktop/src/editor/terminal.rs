@@ -8,14 +8,13 @@ use super::text_area::{column_width, FONT_SIZE, LINE_HEIGHT};
 use crate::{
     motion, net,
     session::Session,
-    settings::layout::outline_button,
     theme::{px, Theme},
 };
 use gpui::{
-    canvas, div, fill, font, point, prelude::*, rgb, size, AnyElement, Bounds, ClickEvent, Context,
-    FocusHandle, Font, FontStyle, FontWeight, Hsla, KeyDownEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextRun,
-    UnderlineStyle, Window,
+    canvas, div, fill, font, point, prelude::*, rgb, size, AnyElement, Bounds, ClickEvent,
+    ClipboardItem, Context, FocusHandle, Font, FontStyle, FontWeight, Hsla, KeyDownEvent,
+    Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollWheelEvent, TextRun, UnderlineStyle, Window,
 };
 use kanto_client::terminal::execute;
 use kanto_contracts::projects::terminal::{
@@ -29,12 +28,18 @@ use kanto_frontend_shared::{
         TerminalRequest, TerminalSession,
     },
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// How often the view asks the runtime for the terminal's next step while the shell runs.
 const TICK: Duration = Duration::from_millis(150);
-const START_FAILED: &str = "Couldn't start the terminal. Try again.";
-const INPUT_REFUSED: &str = "Couldn't send to the terminal. Try again.";
+const STOP_WAIT: Duration = Duration::from_secs(60);
+const START_FAILED: &str = "Couldn't start the terminal.";
+const INPUT_REFUSED: &str = "Couldn't send to the terminal.";
+const STOP_FAILED: &str = "Couldn't stop the terminal.";
 
 /// The grid asked for before the screen has been measured.
 fn fallback_size() -> TerminalSize {
@@ -54,19 +59,20 @@ pub struct TerminalView {
     /// The protocol state, once the user has started a shell.
     state: Option<TerminalSession>,
     /// What the view has to say: a refusal, or a call that failed.
-    message: Option<String>,
     /// Whether a tick loop is running. At most one is.
     ticking: bool,
+    closing: bool,
+    close_blocked: bool,
     /// Keyboard focus, while the screen is shown.
     focus: FocusHandle,
     restart_focus: FocusHandle,
     /// The grid the screen was last measured at. The next request asks the shell for it.
     grid: Rc<Cell<Option<TerminalSize>>>,
-    geometry: Rc<Cell<Option<(Bounds<Pixels>, Pixels)>>>,
+    geometry: Rc<Cell<Option<(Bounds<Pixels>, Pixels, Pixels)>>>,
     selection: Option<ScreenSelection>,
     dragging: bool,
-    opened: bool,
-    starting_by_request: bool,
+    retrying: bool,
+    starting: bool,
     start_failed: bool,
 }
 
@@ -85,22 +91,30 @@ impl TerminalView {
             no_chat,
             owner: language::new_epoch(),
             state: None,
-            message: None,
             ticking: false,
+            closing: false,
+            close_blocked: false,
             focus: cx.focus_handle(),
             restart_focus: cx.focus_handle(),
             grid: Rc::new(Cell::new(None)),
             geometry: Rc::new(Cell::new(None)),
             selection: None,
             dragging: false,
-            opened: false,
-            starting_by_request: false,
+            retrying: false,
+            starting: false,
             start_failed: false,
         }
     }
 
+    /// The screen takes the keyboard. A view with a chat starts its shell as it is shown.
     pub(crate) fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus);
+        if self.state.is_some() || self.chat.is_some() {
+            window.focus(&self.focus);
+        }
+    }
+
+    pub(super) fn is_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) || self.restart_focus.is_focused(window)
     }
 
     fn painted_screen(&self) -> Option<&TerminalScreen> {
@@ -115,9 +129,9 @@ impl TerminalView {
     }
 
     fn cell_at(&self, position: Point<Pixels>) -> Option<(usize, usize)> {
-        let (bounds, width) = self.geometry.get()?;
+        let (bounds, width, height) = self.geometry.get()?;
         let screen = self.painted_screen()?;
-        let row = ((f32::from(position.y - bounds.top()) / LINE_HEIGHT).floor() as usize)
+        let row = ((f32::from(position.y - bounds.top()) / f32::from(height)).floor() as usize)
             .min(screen.rows.len().checked_sub(1)?);
         let col = ((f32::from(position.x - bounds.left()) / f32::from(width)).floor() as usize)
             .min(screen.rows[row].cells.len().checked_sub(1)?);
@@ -145,12 +159,28 @@ impl TerminalView {
     }
 
     fn screen_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        if key.key == "c"
+            && modifiers.control
+            && modifiers.shift
+            && !modifiers.alt
+            && !modifiers.platform
+        {
+            if let Some((screen, selection)) = self.painted_screen().zip(self.selection) {
+                let text = selection.text(screen);
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.selection.take().is_some() {
             self.dragging = false;
             cx.notify();
         }
-        let key = &event.keystroke;
-        if self.state.as_ref().is_some_and(can_restart)
+        if (self.state.as_ref().is_some_and(can_restart) || self.can_retry())
             && key.key == "tab"
             && !key.modifiers.control
             && !key.modifiers.alt
@@ -171,18 +201,17 @@ impl TerminalView {
 
     fn restart(&mut self, cx: &mut Context<Self>) {
         if self.state.as_ref().is_some_and(can_restart) {
-            self.start(true, cx);
+            self.start(cx);
         }
     }
 
-    /// Starts a shell in the chosen conversation.
-    fn start(&mut self, by_request: bool, cx: &mut Context<Self>) {
-        if self.state.as_ref().is_some_and(|state| !can_restart(state)) {
+    /// Starts a shell in the chat's project.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.state.as_ref().is_some_and(|state| !can_restart(state)) {
             return;
         }
         let Some(chat) = self.chat else {
-            self.message = Some(self.no_chat.to_owned());
-            cx.notify();
+            crate::toast::show(self.no_chat, cx);
             return;
         };
         self.selection = None;
@@ -193,30 +222,154 @@ impl TerminalView {
             chat_id: chat,
         };
         let mut session = TerminalSession::new(scope);
-        self.starting_by_request = by_request;
+        self.starting = true;
         self.start_failed = false;
+        self.retrying = false;
         match session.start(&format!("desktop-{}", self.owner), self.grid_size()) {
             Ok(request) => {
                 self.state = Some(session);
-                self.message = None;
+                self.close_blocked = false;
                 self.send(request, cx);
                 self.keep_ticking(cx);
             }
-            Err(_) => self.start_failed = std::mem::take(&mut self.starting_by_request),
+            Err(_) => self.fail_start(cx),
         }
         cx.notify();
     }
 
-    /// Asks the shell to stop. The screen shows the stop once the runtime confirms it.
+    pub(crate) fn stopped(&self) -> bool {
+        self.state.as_ref().is_none_or(|state| {
+            state.unavailable()
+                || (state.pending().is_none()
+                    && state
+                        .snapshot()
+                        .is_none_or(|snapshot| snapshot.status.cleanup_confirmed))
+        })
+    }
+
+    pub(crate) fn closing(&self) -> bool {
+        self.closing
+    }
+
+    /// Wait for the current command, then close even if the editor or sidebar goes away.
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.state.as_mut() else {
+        if self.closing || self.stopped() {
+            return;
+        }
+        self.closing = true;
+        self.close_blocked = false;
+        cx.notify();
+
+        let terminal = cx.entity();
+        let connection = self.session.connection.clone();
+        cx.spawn(async move |this, cx| {
+            let _terminal = terminal;
+            let deadline = Instant::now() + STOP_WAIT;
+            let mut close_sent = false;
+            loop {
+                let next = this.update(cx, |view, cx| {
+                    let stopped = view.stopped();
+                    if !stopped && Instant::now() >= deadline {
+                        crate::toast::show(STOP_FAILED, cx);
+                        view.close_blocked = true;
+                    }
+                    if stopped || view.close_blocked {
+                        view.closing = false;
+                        cx.notify();
+                        return None;
+                    }
+                    let state = view.state.as_mut()?;
+                    let request = next_stop_request(state, &mut close_sent);
+                    let connection = connection.clone();
+                    Some(request.map(|request| {
+                        net::spawn(cx, async move { execute(&connection, request).await })
+                    }))
+                });
+                let Ok(Some(next)) = next else { return };
+                let wait = if let Some(job) = next {
+                    let reply = job.await;
+                    let wait = if reply.result.is_err() {
+                        Duration::from_secs(1)
+                    } else {
+                        TICK
+                    };
+                    match this.update(cx, |view, cx| {
+                        view.replied(Ok(reply), cx);
+                        view.stopped() || view.close_blocked
+                    }) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => return,
+                    }
+                    wait
+                } else {
+                    TICK
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        })
+        .detach();
+    }
+
+    fn can_retry(&self) -> bool {
+        !self.retrying
+            && self.state.as_ref().is_some_and(|state| {
+                state.uncertain() && !state.unavailable() && !state.checking_cleanup()
+            })
+    }
+
+    fn restart_or_retry(&mut self, cx: &mut Context<Self>) {
+        if self.can_retry() {
+            self.retry_pending(cx);
+        } else if self.state.is_none() {
+            self.start(cx);
+        } else {
+            self.restart(cx);
+        }
+    }
+
+    fn retry_pending(&mut self, cx: &mut Context<Self>) {
+        if !self.can_retry() {
+            return;
+        }
+        if let Some(request) = self.state.as_mut().and_then(TerminalSession::retry) {
+            self.retrying = true;
+            self.send(request, cx);
+            self.keep_ticking(cx);
+            cx.notify();
+        }
+    }
+
+    fn scroll(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let Some(state) = self.state.as_mut().filter(|state| !state.unavailable()) else {
             return;
         };
-        match state.close() {
-            Ok(request) => self.send(request, cx),
-            Err(refused) => self.message = Some(refusal_text(refused).to_owned()),
+        let Some(screen) = state
+            .snapshot()
+            .and_then(|snapshot| snapshot.screen.as_ref())
+        else {
+            return;
+        };
+        let Some((_, _, height)) = self.geometry.get() else {
+            return;
+        };
+        let delta = f32::from(event.delta.pixel_delta(height).y) / f32::from(height);
+        if delta == 0. {
+            return;
         }
-        cx.notify();
+        let lines = delta.signum() * delta.abs().ceil();
+        let offset = state
+            .scrollback()
+            .saturating_add_signed(lines as isize)
+            .min(screen.scrollback_available);
+        if offset != state.scrollback() {
+            state.set_scrollback(offset);
+            self.selection = None;
+            self.dragging = false;
+            self.keep_ticking(cx);
+            cx.notify();
+        }
+        cx.stop_propagation();
     }
 
     /// Runs one request of the session and hands its reply back to the session.
@@ -246,22 +399,66 @@ impl TerminalView {
                             ..
                         })
                     );
-                    match state.apply(reply) {
-                        Some(Outcome::Failed { kept: false, .. }) if start => {
-                            self.start_failed = std::mem::take(&mut self.starting_by_request);
+                    let close = matches!(
+                        &reply.request.call,
+                        Call::Command(TerminalCommand {
+                            action: TerminalAction::Close,
+                            ..
+                        })
+                    );
+                    let read = matches!(&reply.request.call, Call::Read(_));
+                    let refused = reply.result.as_ref().is_err_and(|failure| failure.definite);
+                    let outcome = state.apply(reply);
+                    if outcome.is_some() && !read {
+                        self.retrying = false;
+                    }
+                    match outcome {
+                        Some(Outcome::Failed { kept, .. })
+                            if self.closing && refused && (kept || close || read) =>
+                        {
+                            // A refusal does not settle an earlier ambiguous request.
+                            // Keep it for the user's next attempt, not a background loop.
+                            crate::toast::show(STOP_FAILED, cx);
+                            self.close_blocked = true;
                         }
-                        Some(Outcome::Snapshot { .. }) => {
+                        Some(Outcome::Failed { .. }) if close => {
+                            crate::toast::show(STOP_FAILED, cx);
+                        }
+                        Some(Outcome::Failed { .. }) if read => {
+                            // A finished shell reads only on demand. Leave its current
+                            // viewport in place if that read failed.
+                            let settled = state
+                                .snapshot()
+                                .filter(|snapshot| snapshot.status.cleanup_confirmed);
+                            if let Some(snapshot) = settled {
+                                let offset = snapshot.screen.as_ref().map_or(0, |s| s.scrollback);
+                                state.set_scrollback(offset);
+                            }
+                        }
+                        Some(Outcome::Failed { kept: false, .. }) if start => {
+                            self.fail_start(cx);
+                        }
+                        Some(Outcome::Snapshot { unsent_input, .. }) => {
+                            if unsent_input {
+                                crate::toast::show("Queued input wasn't sent.", cx);
+                            }
+                            if let Some(screen) = state
+                                .snapshot()
+                                .and_then(|snapshot| snapshot.screen.as_ref())
+                            {
+                                let offset = state.scrollback().min(screen.scrollback_available);
+                                state.set_scrollback(offset);
+                            }
                             match state.snapshot().map(|snapshot| &snapshot.status.phase) {
                                 Some(TerminalPhase::Failed) => {
-                                    self.start_failed |=
-                                        std::mem::take(&mut self.starting_by_request);
+                                    self.fail_start(cx);
                                 }
                                 Some(TerminalPhase::Starting) | None => {}
-                                _ => self.starting_by_request = false,
+                                _ => self.starting = false,
                             }
                         }
                         Some(Outcome::Failed { kept: false, .. }) if input => {
-                            self.message = Some(INPUT_REFUSED.to_owned());
+                            crate::toast::show(INPUT_REFUSED, cx);
                         }
                         _ => {}
                     }
@@ -298,15 +495,27 @@ impl TerminalView {
     /// One tick: asks the session for its next request and sends it. Returns whether the shell still
     /// needs ticks.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.close_blocked {
+            self.ticking = false;
+            return false;
+        }
+        if self.closing {
+            return true;
+        }
         let grid = self.grid_size();
         let (request, live) = match self.state.as_mut() {
             Some(state) => {
                 let request = next_request(state, grid);
                 let live = !state.unavailable()
-                    && state.snapshot().map_or_else(
-                        || state.pending().is_some(),
-                        |snapshot| !snapshot.status.cleanup_confirmed,
-                    );
+                    && (!state.uncertain() || self.retrying || state.checking_cleanup())
+                    && (state.pending().is_some()
+                        || state.snapshot().is_some_and(|snapshot| {
+                            !snapshot.status.cleanup_confirmed
+                                || snapshot
+                                    .screen
+                                    .as_ref()
+                                    .is_some_and(|screen| screen.scrollback != state.scrollback())
+                        }));
                 (request, live)
             }
             None => (None, false),
@@ -322,6 +531,9 @@ impl TerminalView {
 
     /// A key press on the screen: typed bytes for the shell, or a paste on Ctrl+Shift+V.
     fn key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        if self.closing || self.close_blocked {
+            return;
+        }
         let Some(state) = self.state.as_mut() else {
             return;
         };
@@ -330,7 +542,7 @@ impl TerminalView {
                 match cx.read_from_clipboard().and_then(|item| item.text()) {
                     Some(text) if valid_paste(&text) => Some(state.input(text, true)),
                     Some(_) => {
-                        self.message = Some(INPUT_REFUSED.to_owned());
+                        crate::toast::show(INPUT_REFUSED, cx);
                         None
                     }
                     None => None,
@@ -347,40 +559,27 @@ impl TerminalView {
             };
         match outcome {
             Some(Ok(request)) => {
-                self.message = None;
+                state.set_scrollback(0);
                 if let Some(request) = request {
                     self.send(request, cx);
                 }
             }
-            Some(Err(_)) => self.message = Some(INPUT_REFUSED.to_owned()),
+            Some(Err(_)) => crate::toast::show(INPUT_REFUSED, cx),
             None => {}
         }
         cx.notify();
     }
 
-    fn status_line(&self) -> Option<String> {
-        if self.start_failed {
-            Some(START_FAILED.to_owned())
-        } else {
-            self.state.as_ref().and_then(status_detail)
+    /// A start that was still waiting failed: say so once, and offer Retry.
+    fn fail_start(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.starting) {
+            self.start_failed = true;
+            crate::toast::show(START_FAILED, cx);
         }
     }
 
-    /// The initial start control; ended shells restart beside their status below.
-    fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        if self.state.is_some() {
-            div().into_any_element()
-        } else {
-            div()
-                .flex_none()
-                .flex()
-                .flex_row()
-                .child(
-                    outline_button(("terminal-start", 0usize), "Start terminal", theme)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start(true, cx))),
-                )
-                .into_any_element()
-        }
+    fn status_line(&self) -> Option<String> {
+        self.state.as_ref().and_then(status_detail)
     }
 
     /// The screen: the rows the runtime sent, the cursor on its cell while the shell runs, and the
@@ -389,13 +588,14 @@ impl TerminalView {
         &self,
         state: &TerminalSession,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let base = font(theme.mono);
         let grid = self.grid.clone();
         let geometry = self.geometry.clone();
-        let measure_font = base.clone();
+        let cell_width = column_width(window, &base, theme.text);
+        let line_height = px(LINE_HEIGHT);
         let spans = self
             .selection
             .zip(self.painted_screen())
@@ -410,11 +610,10 @@ impl TerminalView {
             })
             .unwrap_or_default();
         let measure = canvas(
-            move |bounds, window, _| {
-                let cell_width = column_width(window, &measure_font, theme.text);
-                geometry.set(Some((bounds, cell_width)));
+            move |bounds, _, _| {
+                geometry.set(Some((bounds, cell_width, line_height)));
                 let char_width = f32::from(cell_width);
-                let rows = (f32::from(bounds.size.height) / LINE_HEIGHT).floor();
+                let rows = (f32::from(bounds.size.height) / f32::from(line_height)).floor();
                 let columns = (f32::from(bounds.size.width) / char_width).floor();
                 if rows >= 2. && columns >= 2. {
                     grid.set(Some(fit_size(rows as u16, columns as u16)));
@@ -427,9 +626,9 @@ impl TerminalView {
                                 bounds.origin
                                     + point(
                                         cell_width * cols.start as f32,
-                                        px(row as f32 * LINE_HEIGHT),
+                                        line_height * row as f32,
                                     ),
-                                size(cell_width * cols.len() as f32, px(LINE_HEIGHT)),
+                                size(cell_width * cols.len() as f32, line_height),
                             ),
                             Hsla {
                                 a: 0.28,
@@ -447,17 +646,18 @@ impl TerminalView {
         )
         .absolute()
         .size_full();
-        let mut lines = div().flex_none().flex().flex_col();
+        let mut lines = div().w_full().flex_none().flex().flex_col();
         if let Some(screen) = state
             .snapshot()
             .and_then(|snapshot| snapshot.screen.as_ref())
         {
             for (index, row) in screen.rows.iter().enumerate() {
-                let cursor = (state.is_running()
+                let cursor = (!state.unavailable()
+                    && state.is_running()
                     && screen.cursor_visible
                     && index == usize::from(screen.cursor_row))
                 .then_some(usize::from(screen.cursor_col));
-                lines = lines.child(row_line(row, cursor, theme, &base));
+                lines = lines.child(row_line(row, cursor, cell_width, line_height, theme, &base));
             }
         }
         div()
@@ -486,6 +686,9 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::release_selection))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_selection))
             .on_key_down(cx.listener(Self::screen_key))
+            .on_scroll_wheel(
+                cx.listener(|this, event: &ScrollWheelEvent, _, cx| this.scroll(event, cx)),
+            )
             .child(lines)
             .child(measure)
             .when(
@@ -507,11 +710,6 @@ impl TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::for_appearance(window.appearance());
-        if !self.opened && self.chat.is_some() {
-            self.opened = true;
-            self.start(false, cx);
-            window.focus(&self.focus);
-        }
         let mut column = div()
             .size_full()
             .min_h_0()
@@ -522,18 +720,32 @@ impl Render for TerminalView {
             .px(px(8.))
             .text_size(px(FONT_SIZE))
             .text_color(theme.text);
-        // Without a chat that selects this project there is nothing to start, so the reason is shown.
-        if self.chat.is_some() {
-            column = column.child(self.toolbar(theme, cx));
-        } else if self.state.is_none() {
-            column = column.child(div().text_color(theme.danger).child(self.no_chat));
+        // The shell starts as soon as the view is shown. Without a chat that selects this
+        // project there is nothing to start, so the reason is shown.
+        if self.state.is_none() && !self.start_failed && !self.closing {
+            if self.chat.is_some() {
+                self.start(cx);
+            } else {
+                column = column.child(div().text_color(theme.muted).child(self.no_chat));
+            }
         }
         if let Some(state) = &self.state {
             column = column.child(self.screen(state, theme, window, cx));
         }
         let settled = self.state.as_ref().is_some_and(can_restart);
+        let uncertain = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.uncertain() && !state.unavailable());
+        let action = if settled {
+            Some(("terminal-restart", "Restart"))
+        } else if self.can_retry() || self.state.is_none() && self.start_failed {
+            Some(("terminal-retry", "Retry"))
+        } else {
+            None
+        };
         let detail = self.status_line();
-        if detail.is_some() || self.message.is_some() || settled {
+        if detail.is_some() || action.is_some() || uncertain {
             column = column.child(
                 div()
                     .flex_none()
@@ -549,70 +761,60 @@ impl Render for TerminalView {
                     .border_color(theme.line)
                     .text_size(px(12.))
                     .text_color(theme.muted)
-                    .children(detail.map(|detail| {
-                        div()
-                            .text_color(if self.start_failed {
-                                theme.danger
-                            } else {
-                                theme.muted
-                            })
-                            .child(detail)
-                    }))
-                    .children(
-                        self.message
-                            .iter()
-                            .map(|message| div().text_color(theme.danger).child(message.clone())),
-                    )
-                    .when(settled, |row| {
-                        row.child(
-                            motion::feedback(
-                                div()
-                                    .id("terminal-restart")
-                                    .track_focus(&self.restart_focus),
-                                gpui::transparent_black(),
-                                theme.hover,
-                                theme.selected,
-                                theme.motion,
-                            )
-                            .relative()
-                            .rounded(px(4.))
-                            .px(px(8.))
-                            .py(px(4.))
-                            .min_h(px(30.))
-                            .cursor_pointer()
-                            .child("Restart")
-                            .when(self.restart_focus.is_focused(window), |button| {
-                                button.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(-4.))
-                                        .bottom(px(-4.))
-                                        .left(px(-4.))
-                                        .right(px(-4.))
-                                        .rounded(px(8.))
-                                        .border_2()
-                                        .border_color(theme.accent),
-                                )
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.restart(cx);
-                                this.focus(window);
-                            }))
-                            .on_key_down(cx.listener(
-                                |this, event: &KeyDownEvent, window, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        cx.stop_propagation();
-                                        this.restart(cx);
-                                        this.focus(window);
-                                    } else if event.keystroke.key == "tab" {
-                                        cx.stop_propagation();
-                                        this.focus(window);
-                                        cx.notify();
-                                    }
-                                },
-                            )),
+                    .children(detail)
+                    .when(uncertain, |row| {
+                        if self.retrying {
+                            row.child("Retrying…")
+                        } else {
+                            row.child("Terminal request not confirmed.")
+                        }
+                    })
+                    .children(action.map(|(id, label)| {
+                        motion::feedback(
+                            div().id(id).track_focus(&self.restart_focus),
+                            gpui::transparent_black(),
+                            theme.hover,
+                            theme.selected,
+                            theme.motion,
                         )
-                    }),
+                        .relative()
+                        .rounded(px(4.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .min_h(px(30.))
+                        .cursor_pointer()
+                        .child(label)
+                        .when(self.restart_focus.is_focused(window), |button| {
+                            button.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.))
+                                    .bottom(px(-4.))
+                                    .left(px(-4.))
+                                    .right(px(-4.))
+                                    .rounded(px(8.))
+                                    .border_2()
+                                    .border_color(theme.accent),
+                            )
+                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.restart_or_retry(cx);
+                            this.focus(window);
+                        }))
+                        .on_key_down(cx.listener(
+                            |this, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    cx.stop_propagation();
+                                    this.restart_or_retry(cx);
+                                    this.focus(window);
+                                } else if event.keystroke.key == "tab" {
+                                    cx.stop_propagation();
+                                    this.focus(window);
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                    })),
             );
         }
         column
@@ -656,7 +858,15 @@ impl ScreenSelection {
         let mut text = String::new();
         for (index, row) in screen.rows.iter().enumerate().take(last + 1).skip(first) {
             let mut line = String::new();
-            if let Some(cols) = self.cols(index, row) {
+            if let Some(mut cols) = self.cols(index, row) {
+                if !row.wrapped {
+                    let text_end = row
+                        .cells
+                        .iter()
+                        .rposition(|cell| !cell.text.is_empty() || cell.continuation)
+                        .map_or(0, |last| last + 1);
+                    cols.end = cols.end.min(text_end).max(cols.start);
+                }
                 for cell in &row.cells[cols] {
                     if !cell.continuation {
                         line.push_str(if cell.text.is_empty() {
@@ -667,13 +877,9 @@ impl ScreenSelection {
                     }
                 }
             }
-            if row.wrapped && index != last {
-                text.push_str(&line);
-            } else {
-                text.push_str(line.trim_end_matches(' '));
-                if index != last {
-                    text.push('\n');
-                }
+            text.push_str(&line);
+            if !row.wrapped && index != last {
+                text.push('\n');
             }
         }
         text
@@ -692,24 +898,37 @@ fn terminal_chip(screen: &TerminalScreen, selection: ScreenSelection) -> Option<
     })
 }
 
+fn next_stop_request(state: &mut TerminalSession, sent: &mut bool) -> Option<TerminalRequest> {
+    if state.uncertain() {
+        state.retry()
+    } else if *sent {
+        state.read()
+    } else {
+        let close = state.close().ok();
+        *sent = close.is_some();
+        close
+    }
+}
+
 fn next_request(state: &mut TerminalSession, size: TerminalSize) -> Option<TerminalRequest> {
     // Recover the screen first. A failed read must not replay any input.
     state.poll(size, state.observation_failed())
 }
 
-/// A failed shell can be restarted even when its cleanup cannot be confirmed.
+/// Only replace a shell that is gone or has confirmed cleanup.
 fn can_restart(state: &TerminalSession) -> bool {
-    match state.snapshot() {
-        None => state.pending().is_none(),
-        Some(snapshot) => {
-            snapshot.status.phase == TerminalPhase::Failed
-                || (snapshot.status.cleanup_confirmed && status_detail(state).is_some())
-        }
-    }
+    state.unavailable()
+        || (state.pending().is_none()
+            && state
+                .snapshot()
+                .is_none_or(|snapshot| snapshot.status.cleanup_confirmed))
 }
 
-/// Only ended phases have a line. Start failures are silent unless Restart failed.
+/// Only ended phases have a line.
 fn status_detail(state: &TerminalSession) -> Option<String> {
+    if state.unavailable() {
+        return Some("Terminal ended".into());
+    }
     let status = &state.snapshot()?.status;
     let label = match status.phase {
         TerminalPhase::Exited => {
@@ -719,7 +938,7 @@ fn status_detail(state: &TerminalSession) -> Option<String> {
             });
         }
         TerminalPhase::Closed => "Stopped",
-        TerminalPhase::Failed => return None,
+        TerminalPhase::Failed => "Terminal failed",
         TerminalPhase::OutputLimit => "Output limit reached",
         TerminalPhase::TimedOut => "Time limit reached",
         TerminalPhase::Revoked => "Access was turned off",
@@ -731,28 +950,6 @@ fn status_detail(state: &TerminalSession) -> Option<String> {
         }
     };
     Some(label.into())
-}
-
-/// Full host access is independent of the agent's access setting.
-pub(crate) fn access_badge(theme: Theme) -> gpui::Div {
-    div()
-        .flex_none()
-        .h(px(26.))
-        .px(px(9.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(theme.line)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .text_size(px(11.))
-        .text_color(theme.secondary)
-        .child(crate::icons::icon(
-            crate::icons::SET_SECURITY,
-            px(12.),
-            theme.secondary,
-        ))
-        .child("Unrestricted")
 }
 
 /// What the view says when the session refuses a step.
@@ -876,24 +1073,58 @@ fn look_of(cell: &TerminalCell, cursor: bool, theme: Theme) -> Look {
     }
 }
 
-/// One row as a line of text, with its colours and attributes as runs. Empty cells, the second half
-/// of a wide character, take no text of their own.
-fn row_line(row: &TerminalRow, cursor: Option<usize>, theme: Theme, base: &Font) -> AnyElement {
-    let mut text = String::new();
-    let mut runs: Vec<(Look, usize)> = Vec::new();
+/// Paint backgrounds by cell and place wide glyphs separately so their font advance does not
+/// move the following columns.
+fn row_line(
+    row: &TerminalRow,
+    cursor: Option<usize>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    theme: Theme,
+    base: &Font,
+) -> AnyElement {
     let end = row
         .cells
         .iter()
-        .rposition(|cell| !cell.text.is_empty())
+        .rposition(|cell| {
+            !cell.text.is_empty()
+                || cell.background != TerminalColor::Default
+                || cell.inverse
+                || cell.underline
+        })
         .into_iter()
         .chain(cursor)
         .max()
         .map_or(0, |last| last + 1);
+    if end == 0 {
+        return div().flex_none().h(line_height).into_any_element();
+    }
+    let mut backgrounds: Vec<(Hsla, std::ops::Range<usize>)> = Vec::new();
+    let mut segments = Vec::new();
+    let mut column = 0;
+    let mut text = String::new();
+    let mut runs: Vec<(Look, usize)> = Vec::new();
     for (index, cell) in row.cells.iter().take(end).enumerate() {
+        let look = look_of(cell, cursor == Some(index), theme);
+        if let Some(bg) = look.bg {
+            match backgrounds.last_mut() {
+                Some((color, span)) if *color == bg && span.end == index => span.end += 1,
+                _ => backgrounds.push((bg, index..index + 1)),
+            }
+        }
         if cell.continuation {
+            if !text.is_empty() {
+                segments.push((column, std::mem::take(&mut text), std::mem::take(&mut runs)));
+            }
             continue;
         }
-        let look = look_of(cell, cursor == Some(index), theme);
+        let separate = cell.wide || !cell.text.is_ascii();
+        if separate && !text.is_empty() {
+            segments.push((column, std::mem::take(&mut text), std::mem::take(&mut runs)));
+        }
+        if text.is_empty() {
+            column = index;
+        }
         let contents = if cell.text.is_empty() {
             " "
         } else {
@@ -904,37 +1135,78 @@ fn row_line(row: &TerminalRow, cursor: Option<usize>, theme: Theme, base: &Font)
             Some((last, len)) if *last == look => *len += contents.len(),
             _ => runs.push((look, contents.len())),
         }
+        if separate {
+            segments.push((column, std::mem::take(&mut text), std::mem::take(&mut runs)));
+        }
     }
-    let line = div().flex_none().h(px(LINE_HEIGHT)).whitespace_nowrap();
-    if runs.is_empty() {
-        return line.into_any_element();
+    if !text.is_empty() {
+        segments.push((column, text, runs));
     }
-    let runs: Vec<TextRun> = runs
-        .into_iter()
-        .map(|(look, len)| {
-            let mut run_font = base.clone();
-            if look.bold {
-                run_font.weight = FontWeight::BOLD;
+    let base = base.clone();
+    let font_size = px(FONT_SIZE);
+    canvas(
+        move |bounds, window, _| {
+            let origin = |col| bounds.origin + point(cell_width * col as f32, px(0.));
+            let backgrounds = backgrounds
+                .into_iter()
+                .map(|(color, span)| {
+                    fill(
+                        Bounds::new(
+                            origin(span.start),
+                            size(cell_width * span.len() as f32, line_height),
+                        ),
+                        color,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let lines = segments
+                .into_iter()
+                .map(|(column, text, runs)| {
+                    let runs = runs
+                        .into_iter()
+                        .map(|(look, len)| {
+                            let mut font = base.clone();
+                            if look.bold {
+                                font.weight = FontWeight::BOLD;
+                            }
+                            if look.italic {
+                                font.style = FontStyle::Italic;
+                            }
+                            TextRun {
+                                len,
+                                font,
+                                color: look.fg,
+                                background_color: None,
+                                underline: look.underline.then(|| UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: Some(look.fg),
+                                    wavy: false,
+                                }),
+                                strikethrough: None,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let line = window
+                        .text_system()
+                        .shape_line(text.into(), font_size, &runs, None);
+                    (origin(column), line)
+                })
+                .collect::<Vec<_>>();
+            (backgrounds, lines)
+        },
+        move |_, (backgrounds, lines), window, cx| {
+            for background in backgrounds {
+                window.paint_quad(background);
             }
-            if look.italic {
-                run_font.style = FontStyle::Italic;
+            for (origin, line) in lines {
+                line.paint(origin, line_height, window, cx).ok();
             }
-            TextRun {
-                len,
-                font: run_font,
-                color: look.fg,
-                background_color: look.bg,
-                underline: look.underline.then(|| UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(look.fg),
-                    wavy: false,
-                }),
-                strikethrough: None,
-            }
-        })
-        .collect();
-    line.child(StyledText::new(SharedString::from(text)).with_runs(runs))
-        .into_any_element()
+        },
+    )
+    .flex_none()
+    .h(line_height)
+    .w_full()
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -1025,13 +1297,45 @@ mod tests {
         state
     }
 
+    #[test]
+    fn stop_waits_for_the_command_slot() {
+        let mut state = started(TerminalPhase::Running, None, None);
+        let resize = state
+            .command(TerminalAction::Resize {
+                size: fit_size(24, 100),
+            })
+            .unwrap();
+        let mut sent = false;
+        assert!(next_stop_request(&mut state, &mut sent).is_none());
+        assert!(!sent);
+
+        let mut snapshot = state.snapshot().unwrap().clone();
+        snapshot.revision += 1;
+        snapshot.next_sequence += 1;
+        state.apply(TerminalReply {
+            request: resize,
+            result: Ok(snapshot),
+        });
+        let close = next_stop_request(&mut state, &mut sent).unwrap();
+        assert!(matches!(
+            close.call,
+            Call::Command(TerminalCommand {
+                action: TerminalAction::Close,
+                ..
+            })
+        ));
+        assert!(sent);
+    }
+
     fn with_view(
         cx: &mut gpui::TestAppContext,
         test: impl FnOnce(&mut TerminalView, &mut Context<TerminalView>),
     ) {
+        cx.update(crate::toast::install);
         cx.new(|cx| {
             TerminalView::new(
                 Session {
+                    machine: None,
                     runtime_id: "runtime".into(),
                     connection: kanto_client::http::HttpConnection::new(
                         "http://localhost:9",
@@ -1047,6 +1351,19 @@ mod tests {
             )
         })
         .update(cx, test);
+    }
+
+    #[gpui::test]
+    fn closing_keeps_the_terminal_alive_after_its_owner_is_dropped(cx: &mut gpui::TestAppContext) {
+        let mut terminal = None;
+        with_view(cx, |view, cx| {
+            let mut state = started(TerminalPhase::Running, None, None);
+            assert!(state.input("x".into(), false).unwrap().is_some());
+            view.state = Some(state);
+            terminal = Some(cx.entity().downgrade());
+            view.stop(cx);
+        });
+        assert!(terminal.unwrap().upgrade().is_some());
     }
 
     #[gpui::test]
@@ -1105,11 +1422,12 @@ mod tests {
                         message: "private detail".into(),
                         definite: false,
                         missing: false,
+                        not_running: false,
                     }),
                 }),
                 cx,
             );
-            assert!(view.message.is_none());
+            assert!(crate::toast::shown(cx).is_none());
             assert!(view.status_line().is_none());
             let state = view.state.as_mut().unwrap();
             assert_eq!(state.snapshot(), Some(&before));
@@ -1125,7 +1443,7 @@ mod tests {
             let mut state = TerminalSession::new(failed.scope().clone());
             let request = state.start("desktop-test", fallback_size()).unwrap();
             view.state = Some(state);
-            view.starting_by_request = true;
+            view.starting = true;
 
             view.replied(
                 Ok(TerminalReply {
@@ -1134,21 +1452,9 @@ mod tests {
                 }),
                 cx,
             );
-            assert_eq!(view.status_line().as_deref(), Some(START_FAILED));
-            assert!(view.message.is_none());
+            assert!(view.start_failed);
+            assert_eq!(crate::toast::shown(cx).as_deref(), Some(START_FAILED));
         });
-    }
-
-    #[test]
-    fn an_automatic_start_failure_stays_quiet() {
-        use kanto_contracts::projects::terminal::TerminalPhase;
-        let state = started(
-            TerminalPhase::Failed,
-            Some("Supervised PTY could not start."),
-            None,
-        );
-        assert_eq!(status_detail(&state), None);
-        assert!(!state.is_running());
     }
 
     #[test]
@@ -1195,19 +1501,23 @@ mod tests {
             Some("error: /private/shell id=123"),
             None,
         );
-        assert_eq!(status_detail(&state), None);
+        assert_eq!(status_detail(&state).as_deref(), Some("Terminal failed"));
     }
 
     #[test]
-    fn failed_start_allows_restart_even_without_confirmed_cleanup() {
-        for detail in [
-            "Supervised PTY could not start.",
-            "Verified cgroup supervision or current authority unavailable; shell gate was not admitted.",
-        ] {
-            let state = started(TerminalPhase::Failed, Some(detail), None);
-            assert!(!state.snapshot().unwrap().status.cleanup_confirmed);
-            assert!(can_restart(&state));
-        }
+    fn failed_shell_can_restart_only_after_confirmed_cleanup() {
+        let mut state = started(TerminalPhase::Failed, None, None);
+        assert!(!state.snapshot().unwrap().status.cleanup_confirmed);
+        assert!(!can_restart(&state));
+        let request = state.read().unwrap();
+        let mut snapshot = state.snapshot().unwrap().clone();
+        snapshot.revision += 1;
+        snapshot.status.cleanup_confirmed = true;
+        state.apply(TerminalReply {
+            request,
+            result: Ok(snapshot),
+        });
+        assert!(can_restart(&state));
     }
 
     #[test]
@@ -1235,6 +1545,7 @@ mod tests {
         let view = cx.new(|cx| {
             TerminalView::new(
                 Session {
+                    machine: None,
                     runtime_id: "runtime".into(),
                     connection: HttpConnection::new("http://localhost:9", "test-token")
                         .unwrap()
@@ -1247,8 +1558,46 @@ mod tests {
             )
         });
         view.update(cx, |view, cx| {
-            view.state = Some(started(TerminalPhase::Exited, None, Some(0)));
+            let mut failed = started(TerminalPhase::Failed, None, None);
+            let close = failed.close().unwrap();
+            view.state = Some(failed);
+            view.close_blocked = true;
             view.restart(cx);
+            assert!(view.state.as_ref().unwrap().pending() == Some(&close.call));
+            assert!(view.close_blocked);
+
+            view.replied(
+                Ok(TerminalReply {
+                    request: close,
+                    result: Err(kanto_frontend_shared::terminal::TerminalFailure {
+                        message: "refused".into(),
+                        definite: true,
+                        missing: false,
+                        not_running: false,
+                    }),
+                }),
+                cx,
+            );
+            view.restart(cx);
+            assert!(
+                view.close_blocked,
+                "a refused close does not confirm cleanup"
+            );
+
+            let state = view.state.as_mut().unwrap();
+            let read = state.read().unwrap();
+            let mut snapshot = state.snapshot().unwrap().clone();
+            snapshot.revision += 1;
+            snapshot.status.cleanup_confirmed = true;
+            view.replied(
+                Ok(TerminalReply {
+                    request: read,
+                    result: Ok(snapshot),
+                }),
+                cx,
+            );
+            view.restart(cx);
+            assert!(!view.close_blocked);
             let Call::Start(first) = view.state.as_ref().unwrap().pending().unwrap().clone() else {
                 panic!()
             };
@@ -1264,11 +1613,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_view_with_a_chat_starts_its_shell_when_shown(cx: &mut gpui::TestAppContext) {
+        use kanto_client::http::HttpConnection;
+        static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+            std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+        cx.update(|cx| cx.set_global(net::Runtime(RUNTIME.handle().clone())));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            TerminalView::new(
+                Session {
+                    machine: None,
+                    runtime_id: "runtime".into(),
+                    connection: HttpConnection::new("http://localhost:9", "test-token")
+                        .unwrap()
+                        .into(),
+                },
+                "project".into(),
+                Some(1),
+                "",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.state.is_some(), "the shell starts without a click");
+            view.focus(window);
+            assert!(view.focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn tab_reaches_restart_and_shift_tab_returns_to_the_screen(cx: &mut gpui::TestAppContext) {
         use kanto_client::http::HttpConnection;
         let (view, cx) = cx.add_window_view(|_, cx| {
             TerminalView::new(
                 Session {
+                    machine: None,
                     runtime_id: "runtime".into(),
                     connection: HttpConnection::new("http://localhost:9", "test-token")
                         .unwrap()
@@ -1313,6 +1692,13 @@ mod tests {
         snapshot.next_sequence += 1;
         state.apply(TerminalReply {
             request: first,
+            result: Ok(snapshot),
+        });
+        let read = state.poll(fallback_size(), false).unwrap();
+        assert!(matches!(&read.call, Call::Read(_)));
+        let snapshot = state.snapshot().unwrap().clone();
+        state.apply(TerminalReply {
+            request: read,
             result: Ok(snapshot),
         });
         let next = state.poll(fallback_size(), false).unwrap();

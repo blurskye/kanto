@@ -9,11 +9,9 @@ use kanto_client::{
     conversations::{drafts::ComposerDraftConnection, ConversationConnection},
     projects::ProjectConnection,
 };
-use kanto_contracts::{
-    attachments::{Attachment, AttachmentPreview, CopyAttachment},
-    conversations::transcript::TranscriptRequest,
-};
+use kanto_contracts::attachments::{Attachment, AttachmentPreview, CopyAttachment};
 use kanto_frontend_shared::presentation::saved_files::{kind_label, size_label};
+use std::collections::HashSet;
 
 pub(crate) async fn list(
     machine_id: String,
@@ -42,19 +40,16 @@ fn page(
     after: Option<&str>,
     rows: Vec<Attachment>,
 ) -> Result<SavedFilePage, ClientError> {
+    let mut seen = HashSet::new();
     if rows.len() > 256
         || rows.iter().any(|row| {
             row.project_directory_id != directory_id
                 || row.retired
                 || row.file.id.is_empty()
                 || row.file.id.len() > 80
+                || Some(row.file.id.as_str()) == after
+                || !seen.insert(row.file.id.as_str())
         })
-        || rows
-            .first()
-            .is_some_and(|row| after.is_some_and(|cursor| row.file.id.as_str() <= cursor))
-        || rows
-            .windows(2)
-            .any(|rows| rows[0].file.id >= rows[1].file.id)
     {
         return Err(ClientError::InvalidResponse);
     }
@@ -75,6 +70,7 @@ fn page(
                     name: row.file.name,
                     content_type: row.file.content_type,
                     size: row.file.size,
+                    size_label: size_label(row.file.size),
                 },
             })
             .collect(),
@@ -112,7 +108,7 @@ async fn attach_to_draft(
     id: String,
     copy_to_chat: bool,
 ) -> Result<AttachmentInfo, String> {
-    let problem = |_| "Couldn't attach the file. Try again.".to_owned();
+    let problem = |_| "Couldn't attach the file.".to_owned();
     if chat_id <= 0 || id.is_empty() || id.len() > 80 {
         return Err(problem(ClientError::InvalidRequest));
     }
@@ -123,30 +119,10 @@ async fn attach_to_draft(
     if i64::try_from(draft.revision).ok() != Some(expected_revision) {
         return Err("The draft changed. Reopen the chat.".into());
     }
-    let project = connection
-        .transcript_page(TranscriptRequest {
-            chat_id,
-            before: None,
-            through: 0,
-            limit: 1,
-        })
+    let target_directory_id = directory_for_chat(connection, chat_id)
         .await
         .map_err(problem)?
-        .project
-        .ok_or_else(|| problem(ClientError::InvalidResponse))?;
-    let target_directory_id = match (project.directory, project.record) {
-        (Some(directory), _) => directory.id,
-        // The separate workspace read only looks up a chat's scratch folder.
-        (None, None) => {
-            connection
-                .chat_workspace(chat_id)
-                .await
-                .map_err(problem)?
-                .ok_or_else(|| problem(ClientError::Conflict))?
-                .directory_id
-        }
-        (None, Some(_)) => return Err(problem(ClientError::Conflict)),
-    };
+        .ok_or_else(|| problem(ClientError::Conflict))?;
     let attachment = if target_directory_id == directory_id {
         connection.claim_attachment(directory_id, id).await
     } else if copy_to_chat {
@@ -170,7 +146,36 @@ async fn attach_to_draft(
         name: file.name,
         content_type: file.content_type,
         size: file.size,
+        size_label: size_label(file.size),
     })
+}
+
+pub(crate) async fn directory(machine_id: String, chat_id: i64) -> Result<Option<String>, String> {
+    if chat_id == 0 {
+        return Ok(None);
+    }
+    let connection = machines::connection(&machine_id)?;
+    directory_for_chat(&connection, chat_id)
+        .await
+        .map_err(describe)
+}
+
+async fn directory_for_chat(
+    connection: &(impl ConversationConnection + ProjectConnection),
+    chat_id: i64,
+) -> Result<Option<String>, ClientError> {
+    let project = crate::workspace::chat_project(connection, chat_id)
+        .await
+        .map_err(|_| ClientError::InvalidResponse)?;
+    match (project.directory, project.record) {
+        (Some(directory), _) => Ok(Some(directory.id)),
+        // Only an unbound chat can use its existing private folder.
+        (None, None) => Ok(connection
+            .chat_workspace(chat_id)
+            .await?
+            .map(|workspace| workspace.directory_id)),
+        (None, Some(_)) => Ok(None),
+    }
 }
 
 pub(crate) async fn retire(
@@ -181,7 +186,7 @@ pub(crate) async fn retire(
     machines::connection(&machine_id)?
         .retire_attachment(directory_id, id.clone())
         .await
-        .map_err(|_| "Couldn't remove the file. Try again.".to_owned())?;
+        .map_err(|_| "Couldn't remove the file.".to_owned())?;
     // The existing RPC acknowledges this exact request with an empty reply.
     Ok(id)
 }
@@ -193,12 +198,22 @@ pub(crate) async fn preview(
     expanded: bool,
 ) -> Result<Option<Vec<u8>>, String> {
     let connection = machines::connection(&machine_id)?;
+    read_preview(&connection, directory_id, id, expanded)
+        .await
+        .map_err(describe)
+}
+
+pub(crate) async fn read_preview(
+    connection: &impl AttachmentConnection,
+    directory_id: String,
+    id: String,
+    expanded: bool,
+) -> Result<Option<Vec<u8>>, ClientError> {
     decode_preview(
         connection
             .attachment_preview(directory_id, id, expanded)
             .await,
     )
-    .map_err(describe)
 }
 
 fn decode_preview(
@@ -220,18 +235,27 @@ pub(crate) async fn chunk(
     id: String,
     offset: u64,
 ) -> Result<AttachmentChunk, String> {
-    let chunk = machines::connection(&machine_id)?
+    read_chunk(
+        &machines::connection(&machine_id)?,
+        directory_id,
+        id,
+        offset,
+    )
+    .await
+}
+
+async fn read_chunk(
+    connection: &impl AttachmentConnection,
+    directory_id: String,
+    id: String,
+    offset: u64,
+) -> Result<AttachmentChunk, String> {
+    let chunk = connection
         .attachment_chunk(directory_id, id, offset)
         .await
         .map_err(describe)?;
-    let bytes = STANDARD
-        .decode(chunk.data_base64)
-        .map_err(|_| describe(ClientError::InvalidResponse))?;
-    if bytes.len() as u64 > chunk.total - offset || (bytes.is_empty() && offset < chunk.total) {
-        return Err(describe(ClientError::InvalidResponse));
-    }
     Ok(AttachmentChunk {
-        bytes,
+        bytes: chunk.bytes,
         total: chunk.total,
     })
 }
@@ -240,6 +264,36 @@ pub(crate) async fn chunk(
 mod tests {
     use super::*;
     use kanto_contracts::attachments::StoredAttachment;
+
+    #[tokio::test]
+    async fn chunk_rejects_empty_and_oversized_replies_before_eof() {
+        use kanto_client::in_process::{InProcessBody, InProcessConnection};
+        use serde_json::json;
+
+        for (data, expected) in [("", None), ("AQI=", None), ("AQ==", Some(vec![1]))] {
+            let connection = InProcessConnection::from_dispatch(move |path, body, stream| {
+                assert!(!stream);
+                assert_eq!(path, "/api/attachments/read");
+                assert_eq!(
+                    body,
+                    json!({"project_directory_id": "dir", "id": "video", "offset": 3})
+                );
+                let reply = json!({"id": "video", "offset": 3, "total": 4, "data_base64": data});
+                Box::pin(
+                    async move { Ok(InProcessBody::from_bytes(reply.to_string().into_bytes())) },
+                )
+            });
+            let result = read_chunk(&connection, "dir".into(), "video".into(), 3).await;
+            match expected {
+                Some(bytes) => {
+                    let chunk = result.unwrap();
+                    assert_eq!(chunk.bytes, bytes);
+                    assert_eq!(chunk.total, 4);
+                }
+                None => assert!(result.is_err()),
+            }
+        }
+    }
 
     #[tokio::test]
     async fn attaching_a_saved_file_claims_its_id_or_copies_only_when_requested() {
@@ -273,7 +327,10 @@ mod tests {
                             );
                         } else {
                             assert_eq!(path, "/api/attachments/claim");
-                            assert_eq!(body, json!({"workspace_id":"here","id":"original"}));
+                            assert_eq!(
+                                body,
+                                json!({"project_directory_id":"here","id":"original"})
+                            );
                         }
                         json!({
                             "file":{"id":id,"name":"note.txt","content_type":"text/plain","size":5},
@@ -300,7 +357,7 @@ mod tests {
             if copy {
                 assert_eq!(
                     attach(4, false).await.unwrap_err(),
-                    "Couldn't attach the file. Try again."
+                    "Couldn't attach the file."
                 );
             }
             assert_eq!(attach(4, copy).await.unwrap().id, id);
@@ -322,9 +379,14 @@ mod tests {
             retired: false,
         };
         let a = page("a", None, vec![file("a", "first")]).unwrap();
-        let b = page("b", None, vec![file("b", "second")]).unwrap();
+        let b = page(
+            "b",
+            Some("third"),
+            vec![file("b", "second"), file("b", "first")],
+        )
+        .unwrap();
         assert_eq!(a.next_after.as_deref(), Some("first"));
-        assert_eq!(b.next_after.as_deref(), Some("second"));
+        assert_eq!(b.next_after.as_deref(), Some("first"));
         assert_eq!(
             (&*a.rows[0].directory_id, &*a.rows[0].file.id),
             ("a", "first")
@@ -334,6 +396,8 @@ mod tests {
             ("b", "second")
         );
         assert!(page("a", None, vec![file("b", "second")]).is_err());
+        assert!(page("a", None, vec![file("a", "first"), file("a", "first")]).is_err());
+        assert!(page("a", Some("first"), vec![file("a", "first")]).is_err());
     }
 
     #[test]

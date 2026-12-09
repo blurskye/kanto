@@ -62,7 +62,7 @@ fn completed_file_tool_has_one_semantic_header_and_exact_source_copy_action() {
                 after: Some("const value: string = '中文🙂';\n".into()),
                 preview_omitted: Some("Before state unavailable".into()), ..Default::default()
             }).unwrap()), arguments_json: String::new(), details: "Written".into(),
-            success: true, status: ToolStatus::Succeeded, duration_ms: Some(11),
+            status: ToolStatus::Succeeded, duration_ms: Some(11),
         } } }
     });
     dom.rebuild_in_place();
@@ -116,6 +116,7 @@ fn ordinary_and_goal_chat_responses_never_infer_goal_achievement() {
                             app, message: ChatMessage { plan_request: false,
                                 attachments: Vec::new(), id, role: MessageRole::Assistant,
                                 content: format!("Ordinary response {id}"), tool: None, persisted: true,
+                                reminder_names: Vec::new(),
                             },
                             show_actions: true, plan_document: false, plan_actionable: false,
                             history_epoch: 0, selected_chat: 7, fork_pending: false,
@@ -160,7 +161,7 @@ fn full_and_folded_apply_to_new_rows_without_waiting_for_a_toggle_effect() {
                     id: "call".into(), name: "file_read".into(), title: "Read file".into(), target: Some("fixture.txt".into()),
                     presentation_json: None, arguments_json: String::new(),
                     details: (0..12).map(|n| format!("output-line-{n:02}\n")).collect::<String>(),
-                    success: true, status: ToolStatus::Succeeded, duration_ms: Some(10),
+                    status: ToolStatus::Succeeded, duration_ms: Some(10),
                 } } }
             },
             folded,
@@ -191,7 +192,7 @@ fn already_mounted_tool_rows_follow_each_global_change() {
                 id: "existing".into(), name: "file_read".into(), title: "Read file".into(), target: None,
                 presentation_json: None, arguments_json: String::new(),
                 details: (0..12).map(|n| format!("output-line-{n:02}\n")).collect::<String>(),
-                success: true, status: ToolStatus::Succeeded, duration_ms: None,
+                status: ToolStatus::Succeeded, duration_ms: None,
             } } }
         },
         control.clone(),
@@ -238,7 +239,7 @@ fn a_call_opened_by_the_reader_stays_open_when_it_is_mounted_again() {
                     id: "call".into(), name: "file_read".into(), title: "Read file".into(), target: Some("fixture.txt".into()),
                     presentation_json: None, arguments_json: String::new(),
                     details: (0..12).map(|n| format!("output-line-{n:02}\n")).collect::<String>(),
-                    success: true, status: ToolStatus::Succeeded, duration_ms: Some(10),
+                    status: ToolStatus::Succeeded, duration_ms: Some(10),
                 } } }
             },
             epoch,
@@ -254,10 +255,18 @@ fn a_call_opened_by_the_reader_stays_open_when_it_is_mounted_again() {
 }
 
 fn render_file(before: &str, after: &str) -> String {
+    render_file_at_width(before, after, 1024.0)
+}
+
+fn render_file_at_width(before: &str, after: &str, width: f64) -> String {
     let before = before.to_owned();
     let after = after.to_owned();
     let mut dom = VirtualDom::new_with_props(
         move |(before, after): (String, String)| {
+            let size = use_signal(|| (1440.0, 844.0));
+            use_context_provider(|| crate::Viewport(size.into()));
+            let split = use_signal(|| width > TranscriptDiffLayout::SPLIT_BREAKPOINT);
+            use_context_provider(|| TranscriptDiffLayout(split.into()));
             use_context_provider(crate::platform::clipboard::Clipboard::default);
             use_context_provider(|| Signal::new(AppState::default()));
             rsx! { FileWriteMessage { presentation: ToolPresentation { kind: ToolPresentationKind::Write, target: Some("src/example.rs".into()), before: Some(before), after: Some(after), ..Default::default() } } }
@@ -301,6 +310,7 @@ fn plan_documents_follow_explicit_plan_requests_and_only_latest_is_actionable() 
         content: content.into(),
         persisted: true,
         tool: None,
+        reminder_names: Vec::new(),
     };
     let plan_tool = |id, body: &str| ChatMessage {
         plan_request: false,
@@ -319,10 +329,10 @@ fn plan_documents_follow_explicit_plan_requests_and_only_latest_is_actionable() 
             ),
             arguments_json: String::new(),
             details: String::new(),
-            success: true,
             status: ToolStatus::Succeeded,
             duration_ms: None,
         }),
+        reminder_names: Vec::new(),
     };
     let messages = vec![
         message(1, MessageRole::User, "/plan first change"),
@@ -345,7 +355,6 @@ fn plan_documents_follow_explicit_plan_requests_and_only_latest_is_actionable() 
     ] {
         let mut failed = plan_tool(8, "This proposal did not save");
         failed.tool.as_mut().unwrap().status = status;
-        failed.tool.as_mut().unwrap().success = false;
         failed.content = "Could not save plan todos".into();
         assert!(plan_tool_content(&failed).is_none());
         let (documents, actionable) = classify_plan_documents(&[failed]);
@@ -368,6 +377,9 @@ fn additions_and_deletions_do_not_render_an_empty_second_pane() {
     }
     let html = render_file("old\n", "new\n");
     assert!(html.contains("Side-by-side file diff"));
+    assert!(!html.contains("Unified file diff"));
+    let html = render_file_at_width("old\n", "new\n", 640.0);
+    assert!(!html.contains("Side-by-side file diff"));
     assert!(html.contains("Unified file diff"));
 }
 
@@ -378,6 +390,12 @@ fn unchanged_writes_show_the_file_and_empty_turns_do_not_render() {
     assert!(html.contains("written file"));
     assert!(!html.contains("Full file"));
     assert!(!html.contains("Side-by-side file diff"));
+    for width in [640.0, 1024.0] {
+        let html = render_file_at_width("", "", width);
+        assert!(html.contains("Empty file · no content changes"));
+        assert!(!html.contains("Side-by-side file diff"));
+        assert!(!html.contains("Unified file diff"));
+    }
     let messages = vec![
         ChatMessage {
             plan_request: false,
@@ -387,6 +405,7 @@ fn unchanged_writes_show_the_file_and_empty_turns_do_not_render() {
             content: String::new(),
             persisted: true,
             tool: None,
+            reminder_names: Vec::new(),
         },
         ChatMessage {
             plan_request: false,
@@ -396,6 +415,7 @@ fn unchanged_writes_show_the_file_and_empty_turns_do_not_render() {
             content: " \n".into(),
             persisted: false,
             tool: None,
+            reminder_names: Vec::new(),
         },
         ChatMessage {
             plan_request: false,
@@ -405,6 +425,7 @@ fn unchanged_writes_show_the_file_and_empty_turns_do_not_render() {
             content: String::new(),
             persisted: true,
             tool: None,
+            reminder_names: Vec::new(),
         },
         ChatMessage {
             plan_request: false,
@@ -414,6 +435,7 @@ fn unchanged_writes_show_the_file_and_empty_turns_do_not_render() {
             content: "Done".into(),
             persisted: true,
             tool: None,
+            reminder_names: Vec::new(),
         },
     ];
     let visible = visible_messages(messages);
@@ -525,7 +547,10 @@ fn render_thought(
         )| {
             use_context_provider(crate::platform::clipboard::Clipboard::default);
             if phone {
-                use_context_provider(|| crate::models::AppPlatform::Mobile);
+                // A phone-width viewport: the layout comes from the width.
+                let size = use_signal(|| (390.0, 844.0));
+                use_context_provider(|| crate::Viewport(size.into()));
+                use_context_provider(|| TranscriptDiffLayout(Signal::new(false).into()));
             }
             let app = use_context_provider(|| {
                 let mut state = AppState::default();
@@ -544,7 +569,7 @@ fn render_thought(
             rsx! {
                 Message {
                     app,
-                    message: ChatMessage { plan_request: false, attachments: Vec::new(), id: 40, role: MessageRole::Thinking, content, tool: None, persisted },
+                    message: ChatMessage { plan_request: false, attachments: Vec::new(), id: 40, role: MessageRole::Thinking, content, tool: None, persisted, reminder_names: Vec::new()  },
                     show_actions: false, plan_document: false, plan_actionable: false,
                     history_epoch: 0, selected_chat: 7, fork_pending: false,
                     thinking: view(expanded), run_active: false, page, page_offset,
@@ -596,7 +621,9 @@ fn render_state(state: AppState, id: usize, expanded: bool) -> String {
     let mut dom = VirtualDom::new_with_props(
         move |(state, id, expanded): (AppState, usize, bool)| {
             use_context_provider(crate::platform::clipboard::Clipboard::default);
-            use_context_provider(|| crate::models::AppPlatform::Mobile);
+            let size = use_signal(|| (390.0, 844.0));
+            use_context_provider(|| crate::Viewport(size.into()));
+            use_context_provider(|| TranscriptDiffLayout(Signal::new(false).into()));
             let app = use_context_provider(|| Signal::new(state));
             provide_row_context(app);
             let (page, page_offset) =
@@ -637,9 +664,17 @@ fn a_cold_canonical_preview_exposes_continuation_and_whole_reasoning_copy() {
     crate::features::conversations::history::replace(
         &mut state,
         TranscriptPage {
+            started_by: None,
+            bot_ids: Vec::new(),
+            running_since: None,
             project: None,
+            seen_through: None,
             entries: vec![TranscriptEntry {
-                message: kanto_contracts::conversations::sessions::StoredMessage {
+                signed_out: None,
+                message: kanto_contracts::conversations::transcript::TranscriptMessage {
+                    created_at: None,
+                    reminder_prompt_names: Vec::new(),
+                    sender: None,
                     steered: false,
                     bot_id: None,
                     attachments: Vec::new(),
@@ -652,7 +687,6 @@ fn a_cold_canonical_preview_exposes_continuation_and_whole_reasoning_copy() {
                     tool_target: None,
                     tool_success: None,
                     tool_presentation_json: None,
-                    provider_payload_json: None,
                 },
                 content_chars: total,
                 tool_call_id: None,
@@ -760,11 +794,11 @@ fn tool_row(id: usize, name: &str, status: ToolStatus) -> (ChatMessage, bool) {
                 presentation_json: None,
                 arguments_json: "{}".into(),
                 details: String::new(),
-                success: status == ToolStatus::Succeeded,
                 status,
                 duration_ms: None,
             }),
             persisted: true,
+            reminder_names: Vec::new(),
         },
         false,
     )
@@ -871,7 +905,6 @@ fn running_tools_use_incremental_language() {
         presentation_json: None,
         arguments_json: "{\"path\":\"src/lib.rs\"".into(),
         details: String::new(),
-        success: true,
         status: ToolStatus::Running,
         duration_ms: None,
     };
@@ -901,7 +934,6 @@ fn durable_tool_metadata_replays_without_name_heuristics() {
         presentation_json: Some(raw),
         arguments_json: String::new(),
         details: "content".into(),
-        success: true,
         status: ToolStatus::Succeeded,
         duration_ms: None,
     };
@@ -916,7 +948,7 @@ fn durable_tool_metadata_replays_without_name_heuristics() {
 }
 
 #[test]
-fn transient_assistant_failures_use_the_error_presentation() {
+fn live_assistant_prose_does_not_become_an_error() {
     let message = ChatMessage {
         plan_request: false,
         attachments: Vec::new(),
@@ -925,13 +957,17 @@ fn transient_assistant_failures_use_the_error_presentation() {
         content: "Agent request failed: provider unavailable".to_owned(),
         tool: None,
         persisted: false,
+        reminder_names: Vec::new(),
     };
-    assert!(assistant_message_is_error(&message));
+    assert!(!assistant_message_is_error(&message));
 }
 
 #[test]
 fn saved_run_failures_stay_errors_after_reload() {
-    let stored = kanto_contracts::conversations::sessions::StoredMessage {
+    let stored = kanto_contracts::conversations::transcript::TranscriptMessage {
+        created_at: None,
+        reminder_prompt_names: Vec::new(),
+        sender: None,
         steered: false,
         bot_id: None,
         id: 9,
@@ -944,9 +980,8 @@ fn saved_run_failures_stay_errors_after_reload() {
         tool_target: None,
         tool_success: None,
         tool_presentation_json: None,
-        provider_payload_json: None,
     };
-    let message = crate::features::conversations::state::chat_message_from_store(stored);
+    let message = crate::features::conversations::state::chat_message_from_store(stored, None);
     assert_eq!(message.role, MessageRole::Error);
     assert!(message.persisted && assistant_message_is_error(&message));
     let saved_reply = ChatMessage {
@@ -959,17 +994,26 @@ fn saved_run_failures_stay_errors_after_reload() {
 
 #[test]
 fn a_stopped_run_is_a_note_not_an_error() {
-    let message = ChatMessage {
-        plan_request: false,
-        attachments: Vec::new(),
-        id: 2,
-        role: MessageRole::Error,
-        content: "Run cancelled.".to_owned(),
-        tool: None,
-        persisted: true,
+    let message = |role: &str| {
+        let stored = serde_json::from_value(serde_json::json!({
+            "id": 2, "chat_id": 7, "role": role, "content": "Run cancelled."
+        }))
+        .unwrap();
+        crate::features::conversations::state::chat_message_from_store(stored, None)
     };
-    assert!(super::stopped_note(&message));
-    assert!(!assistant_message_is_error(&message));
+    let stopped = message("error");
+    assert_eq!(stopped.role, MessageRole::Stopped);
+    assert!(super::stopped_note(&stopped));
+    assert!(!assistant_message_is_error(&stopped));
+    assert_eq!(super::stop_detail(&stopped.content), "");
+    assert_eq!(
+        super::stop_detail("Run cancelled.\nCheckout retained on review."),
+        "Checkout retained on review."
+    );
+    let reply = message("assistant");
+    assert_eq!(reply.role, MessageRole::Assistant);
+    assert_eq!(reply.content, "Run cancelled.");
+    assert!(!super::stopped_note(&reply));
 }
 
 #[test]
@@ -982,6 +1026,7 @@ fn actions_only_appear_on_a_finished_final_response() {
         content: "content".to_owned(),
         tool: None,
         persisted: true,
+        reminder_names: Vec::new(),
     };
     let messages = vec![
         message(1, MessageRole::Assistant),
@@ -989,9 +1034,9 @@ fn actions_only_appear_on_a_finished_final_response() {
         message(3, MessageRole::Assistant),
     ];
 
-    assert!(!show_assistant_actions(&messages, 0, false));
-    assert!(!show_assistant_actions(&messages, 2, true));
-    assert!(show_assistant_actions(&messages, 2, false));
+    assert!(!show_assistant_actions(&messages, 0, false, None));
+    assert!(!show_assistant_actions(&messages, 2, true, None));
+    assert!(show_assistant_actions(&messages, 2, false, None));
     let history = vec![
         message(1, MessageRole::User),
         message(2, MessageRole::Assistant),
@@ -999,14 +1044,14 @@ fn actions_only_appear_on_a_finished_final_response() {
         message(4, MessageRole::Assistant),
     ];
     assert!(
-        show_assistant_actions(&history, 1, true),
+        show_assistant_actions(&history, 1, true, Some(2)),
         "historical action rows stay mounted during the next turn"
     );
-    assert!(!show_assistant_actions(&history, 3, true));
+    assert!(!show_assistant_actions(&history, 3, true, Some(2)));
     let mut partial = history;
     partial[1].persisted = false;
     assert!(
-        !show_assistant_actions(&partial, 1, true),
+        !show_assistant_actions(&partial, 1, true, Some(2)),
         "an interrupted/live fragment is not a finished historical response"
     );
 }
@@ -1026,7 +1071,7 @@ fn memory_results_render_as_text_without_internal_ids() {
                 kind: ToolPresentationKind::Memory, title: "Memory".into(), ..Default::default()
             }).unwrap()), arguments_json: String::new(),
             details: "mem_ab12 v1 · Preference · All my chats · top level · not pinned\n  Favourite colour\n  The user's favourite colour is **teal**.".into(),
-            success: true, status: ToolStatus::Succeeded, duration_ms: Some(5),
+            status: ToolStatus::Succeeded, duration_ms: Some(5),
         } } }
     });
     dom.rebuild_in_place();
@@ -1038,10 +1083,10 @@ fn memory_results_render_as_text_without_internal_ids() {
     assert!(!html.contains("mem_ab12"), "{html}");
 }
 
-/// A wide reasoning row under `view`, either still streaming or settled.
-fn render_wide_thought(view: ThinkingView, streaming: bool) -> String {
+/// A wide reasoning row under `view`, while streaming, paused or settled.
+fn render_wide_thought(view: ThinkingView, run_active: bool, streaming: bool) -> String {
     let mut dom = VirtualDom::new_with_props(
-        |(view, streaming): (ThinkingView, bool)| {
+        |(view, run_active, streaming): (ThinkingView, bool, bool)| {
             use_context_provider(crate::platform::clipboard::Clipboard::default);
             let app = use_context_provider(|| {
                 let mut state = AppState::default();
@@ -1052,14 +1097,14 @@ fn render_wide_thought(view: ThinkingView, streaming: bool) -> String {
             rsx! {
                 Message {
                     app,
-                    message: ChatMessage { plan_request: false, attachments: Vec::new(), id: 40, role: MessageRole::Thinking, content: "Weighing the *window* size".into(), tool: None, persisted: !streaming },
+                    message: ChatMessage { plan_request: false, attachments: Vec::new(), id: 40, role: MessageRole::Thinking, content: "Weighing the *window* size".into(), tool: None, persisted: !run_active, reminder_names: Vec::new()  },
                     show_actions: false, plan_document: false, plan_actionable: false,
                     history_epoch: 0, selected_chat: 7, fork_pending: false,
-                    thinking: view, run_active: streaming, page: None, page_offset: 0,
+                    thinking: view, thinking_streaming: streaming, run_active, page: None, page_offset: 0,
                 }
             }
         },
-        (view, streaming),
+        (view, run_active, streaming),
     );
     dom.rebuild_in_place();
     dioxus::ssr::render(&dom)
@@ -1068,16 +1113,18 @@ fn render_wide_thought(view: ThinkingView, streaming: bool) -> String {
 #[test]
 fn wide_thinking_is_a_marker_and_quiet_text_by_view() {
     use ThinkingView::{Compact, Compressed, Full};
-    for (view, streaming, shown) in [
-        (Compressed, true, false),
-        (Compressed, false, false),
-        (Compact, true, true),
-        (Compact, false, false),
-        (Full, true, true),
-        (Full, false, true),
+    for (view, run_active, streaming, shown) in [
+        (Compressed, true, true, false),
+        (Compressed, false, false, false),
+        (Compact, true, true, true),
+        // Answer started; the reasoning is not durable yet, but folds anyway.
+        (Compact, true, false, false),
+        (Compact, false, false, false),
+        (Full, true, true, true),
+        (Full, false, false, true),
     ] {
-        let html = render_wide_thought(view, streaming);
-        let label = format!("{view:?} streaming {streaming}: {html}");
+        let html = render_wide_thought(view, run_active, streaming);
+        let label = format!("{view:?} run active {run_active} streaming {streaming}: {html}");
         assert!(html.contains("thought-marker"), "{label}");
         assert_eq!(html.contains("Thinking…"), streaming, "{label}");
         assert_eq!(html.contains(">Thought<"), !streaming, "{label}");
@@ -1099,7 +1146,7 @@ fn wide_thinking_is_a_marker_and_quiet_text_by_view() {
             "{label}"
         );
     }
-    let full = render_wide_thought(Full, false);
+    let full = render_wide_thought(Full, false, false);
     assert!(full.contains("<em>window</em>"), "{full}");
 }
 
@@ -1271,7 +1318,7 @@ fn script_view_lists_its_calls_marks_the_failed_one_and_folds_long_output() {
     ];
     let html = render_script(&output, calls);
     assert!(
-        html.contains("Ran a script<span class=\"codemode-count\"> · 2 tools</span>"),
+        html.contains("Ran a script</span><span class=\"codemode-count\">2 calls</span>"),
         "{html}"
     );
     assert!(
@@ -1332,14 +1379,14 @@ fn script_view_lists_its_calls_marks_the_failed_one_and_folds_long_output() {
         .unwrap()],
     );
     assert!(
-        clean.contains("· 1 tool<") && clean.contains("codemode-ok"),
+        clean.contains(">1 call<") && clean.contains("codemode-ok"),
         "{clean}"
     );
     assert!(!clean.contains("Show all"), "{clean}");
     // Without loaded call rows the audit's own list stands in (empty here).
     let fallback = render_script("ok", Vec::new());
     assert!(
-        !fallback.contains("· 0 tools") && !fallback.contains("codemode-calls"),
+        !fallback.contains("0 calls") && !fallback.contains("codemode-calls"),
         "{fallback}"
     );
 }
@@ -1427,7 +1474,7 @@ fn compressed_runs_cover_each_stretch_of_calls_and_count_script_calls() {
 fn wide_compressed_run_header_reads_like_the_mock() {
     let mut dom = VirtualDom::new(|| {
         let app = use_context_provider(|| Signal::new(AppState::default()));
-        rsx! { ToolRunHeader { app, first_message: 1, summary: "Read 2 files, ran 1 shell command".to_owned(), failed: 1, open: false } }
+        rsx! { ToolRunHeader { app, first_message: 1, summary: "Read 2 files, used 1 command tool".to_owned(), failed: 1, open: false } }
     });
     dom.rebuild_in_place();
     let html = dioxus::ssr::render(&dom);
@@ -1436,7 +1483,7 @@ fn wide_compressed_run_header_reads_like_the_mock() {
         "{html}"
     );
     assert!(
-        html.contains("<span class=\"tool-summary\">Read 2 files, ran 1 shell command</span>"),
+        html.contains("<span class=\"tool-summary\">Read 2 files, used 1 command tool</span>"),
         "{html}"
     );
     assert!(
@@ -1460,7 +1507,7 @@ fn script_audit_lists_calls_by_their_script_names() {
         ],
     })
     .to_string();
-    let script = codemode::script(tool, &[]);
+    let script = kanto_frontend_shared::presentation::tool_views::script(tool, &[]);
     assert_eq!(
         script
             .calls
@@ -1490,6 +1537,7 @@ fn compressed_thinking_folds_every_thought() {
             content: format!("Reasoning block {id}"),
             tool: None,
             persisted,
+            reminder_names: Vec::new(),
         };
         let answer = ChatMessage {
             plan_request: false,
@@ -1499,6 +1547,7 @@ fn compressed_thinking_folds_every_thought() {
             content: "Between the thoughts".into(),
             tool: None,
             persisted: true,
+            reminder_names: Vec::new(),
         };
         rsx! {
             for (message, live) in [(thought(40, true), false), (answer, false), (thought(42, true), false), (thought(43, false), true)] {
@@ -1508,7 +1557,7 @@ fn compressed_thinking_folds_every_thought() {
                     message,
                     show_actions: false, plan_document: false, plan_actionable: false,
                     history_epoch: 0, selected_chat: 7, fork_pending: false,
-                    thinking: ThinkingView::Compressed, run_active: live, page: None, page_offset: 0,
+                    thinking: ThinkingView::Compressed, thinking_streaming: live, run_active: live, page: None, page_offset: 0,
                 }
             }
         }
@@ -1520,4 +1569,20 @@ fn compressed_thinking_folds_every_thought() {
     assert!(!html.contains("thought-text"), "{html}");
     assert!(!html.contains("Reasoning block"), "{html}");
     assert!(!html.contains("aria-expanded=true"), "{html}");
+}
+
+#[test]
+fn a_reminder_line_names_the_prompts_it_sent() {
+    let stored: kanto_contracts::conversations::transcript::TranscriptMessage = serde_json::from_value(serde_json::json!({
+        "id": 3, "chat_id": 7, "role": kanto_contracts::conversations::transcript::PROMPT_REMINDER_ROLE,
+        "content": "Stay within the budget.", "reminder_prompt_names": ["Stay in budget", "Cite sources"]
+    }))
+    .unwrap();
+    let message = crate::features::conversations::state::chat_message_from_store(stored, None);
+    assert_eq!(message.role, MessageRole::Reminder);
+    assert_eq!(
+        reminded(&message.reminder_names),
+        "Reminded: Stay in budget, Cite sources"
+    );
+    assert_eq!(reminded(&[]), "Reminded");
 }

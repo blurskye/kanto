@@ -57,6 +57,7 @@ fn state() -> AppState {
             usage: None,
             models: (0..36)
                 .map(|i| CatalogModelView {
+                    family: None,
                     id: format!("model-{i}"),
                     label: format!("Fixture model {i:02}"),
                     protocol: ModelProtocol::OpenAiResponses,
@@ -111,7 +112,7 @@ pub(super) fn Fixture() -> Element {
                         on_change: move |next| value.set(next) }
                 }
                 output { id: "choice", "{value}" }
-                crate::features::identity::DeviceProfile { active: page() == 0 }
+                crate::features::identity::ThisDeviceRow {}
                 crate::components::shared::dropdown::Dropdown { aria_label: "Select machine", searchable: true, value: value(),
                     options: (0..2).map(|i| crate::components::shared::dropdown::DropdownOption { value: format!("model-{i}"), label: format!("Machine {i}") }).collect(),
                     on_change: move |next| value.set(next) }

@@ -3,6 +3,8 @@
 //! One implementation for the desktop, mobile and web surfaces; the previous
 //! copies had already drifted in their `None` handling.
 
+use kanto_frontend_shared::presentation::relative_time::civil_from_days;
+
 /// Compact token count, e.g. `1.2M`, `12.3K`, `950`.
 pub(crate) fn format_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
@@ -30,6 +32,54 @@ pub(crate) fn local_datetime(unix: i64, offset_minutes: i32) -> String {
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
 }
 
+pub(crate) fn short_date_time(unix: i64, offset_minutes: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, month, day, hour, minute, _) = local_parts(unix, offset_minutes);
+    format!(
+        "{} {day}, {}",
+        MONTHS[month as usize - 1],
+        short_time(hour as u8, minute as u8)
+    )
+}
+
+/// The month and day in a fixed UTC offset: "Nov 21".
+pub(crate) fn month_day(unix: i64, offset_minutes: i32) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, month, day, ..) = local_parts(unix, offset_minutes);
+    format!("{} {day}", MONTHS[month as usize - 1])
+}
+
+/// The year in a fixed UTC offset.
+pub(crate) fn year(unix: i64, offset_minutes: i32) -> i64 {
+    local_parts(unix, offset_minutes).0
+}
+
+/// The weekday's name in a fixed UTC offset: "Monday".
+pub(crate) fn weekday(unix: i64, offset_minutes: i32) -> &'static str {
+    const DAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    // 1970-01-01 was a Thursday.
+    DAYS[(unix + i64::from(offset_minutes) * 60)
+        .div_euclid(86_400)
+        .rem_euclid(7) as usize]
+}
+
+pub(crate) fn short_time(hour: u8, minute: u8) -> String {
+    let period = if hour < 12 { "AM" } else { "PM" };
+    format!("{}:{minute:02} {period}", (hour + 11) % 12 + 1)
+}
+
 /// The value a `datetime-local` input shows. It keeps the seconds so the
 /// boundary shown is exactly the boundary queried.
 pub(crate) fn local_input_value(unix: i64, offset_minutes: i32) -> String {
@@ -38,9 +88,10 @@ pub(crate) fn local_input_value(unix: i64, offset_minutes: i32) -> String {
 }
 
 fn local_parts(unix: i64, offset_minutes: i32) -> (i64, i64, i64, i64, i64, i64) {
-    let local = unix + i64::from(offset_minutes) * 60;
-    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
-    let seconds = local.rem_euclid(86_400);
+    let local_seconds = unix.rem_euclid(86_400) + i64::from(offset_minutes) * 60;
+    let days = unix.div_euclid(86_400) + local_seconds.div_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let seconds = local_seconds.rem_euclid(86_400);
     (
         year,
         month,
@@ -51,68 +102,10 @@ fn local_parts(unix: i64, offset_minutes: i32) -> (i64, i64, i64, i64, i64, i64)
     )
 }
 
-/// Reads `YYYY-MM-DDTHH:MM` (or with a space, or with seconds) in a fixed UTC offset.
-pub(crate) fn parse_local_datetime(value: &str, offset_minutes: i32) -> Option<i64> {
-    let value = value.trim().replace(' ', "T");
-    let (date, time) = value.split_once('T')?;
-    let mut date_parts = date.split('-').map(|part| part.parse::<i64>().ok());
-    let (year, month, day) = (
-        date_parts.next()??,
-        date_parts.next()??,
-        date_parts.next()??,
-    );
-    if date_parts.next().is_some() {
-        return None;
-    }
-    let mut time_parts = time.split(':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute) = (time_parts.next()??, time_parts.next()??);
-    let second = match time_parts.next() {
-        Some(second) => second?,
-        None => 0,
-    };
-    if time_parts.next().is_some()
-        || !(1..=12).contains(&month)
-        || !(0..24).contains(&hour)
-        || !(0..60).contains(&minute)
-        || !(0..60).contains(&second)
-    {
-        return None;
-    }
-    let days = days_from_civil(year, month, day);
-    // Rejects dates such as 31 February instead of letting them roll over.
-    if civil_from_days(days) != (year, month, day) {
-        return None;
-    }
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - i64::from(offset_minutes) * 60)
-}
-
-/// Howard Hinnant's proleptic Gregorian day arithmetic; days are counted from 1970-01-01.
-pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let yoe = year - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanto_frontend_shared::presentation::relative_time::parse_local_datetime;
 
     #[test]
     fn local_datetime_uses_the_fixed_offset() {
@@ -131,12 +124,20 @@ mod tests {
         }
         assert_eq!(parse_local_datetime("1970-01-01T01:30", 90), Some(0));
         assert_eq!(parse_local_datetime("1970-01-01T01:30:15", 90), Some(15));
+        assert_eq!(
+            parse_local_datetime("10000-01-01T00:00", 0),
+            Some(253_402_300_800)
+        );
     }
 
     #[test]
     fn parse_rejects_impossible_and_partial_values() {
         assert_eq!(parse_local_datetime("2026-02-31T00:00", 0), None);
         assert_eq!(parse_local_datetime("2026-13-01T00:00", 0), None);
+        assert_eq!(
+            parse_local_datetime("9223372036854775807-01-01T00:00", 0),
+            None
+        );
         assert_eq!(parse_local_datetime("2026-10-08", 0), None);
         assert_eq!(parse_local_datetime("", 0), None);
     }

@@ -1,8 +1,10 @@
 /* Tools, Extensions & MCP, Skills, Hooks, Editor and Browser pages, from the crisp mock
    (settings/kit.css and each panel's own styles). */
 .kanto-app[data-phone=false] .settings-release:not([data-compact="true"]) {
-  /* Tools: the rule picker and the search provider choice. */
+  /* Tools: the search provider choice, and a rule's limit lists. */
   .tl-pick { min-width: 220px; }
+  .sk-card > .sk-card-text { display: block; width: 100%; min-height: 56px; margin: 0; padding: 10px 12px; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 9px 9px; background: transparent; resize: vertical; }
+  section[aria-label="Limit to"] > .sk-card + .sk-card { margin-top: 8px; }
   .tl-search { width: 170px; }
 
   /* Shared: a list's search above its card, "Show more" under it, the hidden file input,
@@ -28,7 +30,6 @@
   .sk-danger { color: #e5534b; }
 
   /* Skills: the project filter, and the install dialog's file list and target. */
-  .sks-filter { position: relative; z-index: 1; width: 180px; }
   .ski-files { padding: 4px 0; }
   .ski-file { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 30px; padding: 0 14px; font-size: 12px; }
   .ski-file .mono { overflow: hidden; color: var(--text); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
@@ -54,13 +55,4 @@
   .hk-tool-pick { min-width: 180px; }
 
   /* The hook page: tabs under the breadcrumb, a suffixed number, a bare fieldset. */
-  .sk-detail-body > .sk-tabs { display: flex; flex: none; gap: 4px; margin-bottom: -4px; padding: 0; border-bottom: 1px solid var(--line); }
-  .sk-detail-body > .sk-tabs button { min-height: 0; height: 32px; padding: 0 8px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: var(--text-small); cursor: pointer; }
-  .sk-detail-body > .sk-tabs button:hover { color: var(--text); }
-  .sk-detail-body > .sk-tabs button.on { border-bottom-color: var(--text); color: var(--text); }
-  .sk-suffix { position: relative; display: flex; align-items: center; }
-  .sk-suffix > .sk-input { padding-right: 56px; }
-  .sk-suffix > small { position: absolute; right: 10px; color: var(--muted); font-size: var(--text-small); pointer-events: none; }
-  .sk-fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-  .sk-fieldset:disabled { opacity: 1; }
 }

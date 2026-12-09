@@ -1,9 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kanto/src/rust/api.dart' as api;
-import 'package:kanto/src/settings/context_memory_page.dart';
 import 'package:kanto/src/settings/quota_usage_page.dart';
-import 'package:kanto/src/settings/settings_widgets.dart';
 import 'package:kanto/src/settings/phone_settings_detail.dart';
 
 import 'support/fake_bridge.dart';
@@ -51,7 +49,7 @@ void main() {
     await pump(tester, QuotaUsagePage(bridge: bridge, machineId: 'machine-a'));
     await tester.tap(find.text('7 days'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Filters'));
+    await tester.tap(find.byTooltip('Filters'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'work');
     await tester.tap(find.text('Apply'));
@@ -62,7 +60,7 @@ void main() {
         .onRefresh!();
     await tester.pump();
     expect(find.text('7 days'), findsOneWidget);
-    expect(find.text('Filters •'), findsOneWidget);
+    expect(find.byTooltip('Filters, 1 on'), findsOneWidget);
     expect(find.text('0 requests'), findsOneWidget);
     expect(find.textContaining('private'), findsNothing);
     expect(find.text('Retry'), findsNothing);
@@ -80,12 +78,22 @@ void main() {
   ) async {
     final bridge = FakeBridge()
       ..usageSummaryValue = api.UsageSummary(
+        from: 1791072000,
+        until: 1793664000,
+        granularity: api.UsageGranularity.day,
+        totalTokensPartial: false,
         requests: 12,
         succeeded: 10,
         failed: 2,
         inputTokens: 1000,
         outputTokens: null,
-        costs: ['USD 0.42'],
+        costs: [
+          api.UsageCost(
+            currency: 'USD',
+            basis: api.UsageCostBasis.estimatedApi,
+            millionths: 420000,
+          ),
+        ],
         buckets: [],
         providers: [],
         truncated: false,
@@ -98,71 +106,178 @@ void main() {
           label: 'Work key',
           plan: 'Pro',
           enabled: true,
+          limits: ['Weekly: 30.00 remaining'],
         ),
       ];
     await pump(tester, QuotaUsagePage(bridge: bridge, machineId: 'machine-a'));
 
-    expect(find.text('12 requests'), findsOneWidget);
-    await tester.ensureVisible(find.text('Report details'));
+    expect(find.text('12 requests · API estimate'), findsOneWidget);
+    expect(find.text('\$0.42'), findsOneWidget);
+    final scroll = find.byType(Scrollable).first;
+    await tester.scrollUntilVisible(
+      find.text('Work key'),
+      150,
+      scrollable: scroll,
+    );
+    expect(find.text('OpenAI · Pro'), findsOneWidget);
+    final details = find.widgetWithText(InkWell, 'Report details');
+    await tester.scrollUntilVisible(details, 150, scrollable: scroll);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Report details'));
+    expect(details.hitTestable(), findsOneWidget);
+    await tester.tap(details);
     await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Output tokens'),
+      150,
+      scrollable: scroll,
+    );
     expect(find.text('12'), findsOneWidget);
     expect(find.text('1000'), findsOneWidget);
     expect(find.text('Not reported'), findsOneWidget);
-    expect(find.text('USD 0.42'), findsOneWidget);
-    expect(find.text('Work key'), findsOneWidget);
-    expect(find.text('OpenAI · Pro'), findsOneWidget);
+    final limits = find.text('Limits');
+    await tester.scrollUntilVisible(limits, -150, scrollable: scroll);
+    await tester.tap(limits);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Weekly: 30.00 remaining'), findsOneWidget);
+    expect(find.text('Saved resets'), findsNothing);
   });
 
-  testWidgets('choosing a range asks for that many days', (tester) async {
+  testWidgets('saved resets are used and their history read on Limits', (
+    tester,
+  ) async {
+    final soon = DateTime.now().add(const Duration(days: 2));
+    final bridge = FakeBridge()
+      ..usageAccountsValue = [
+        api.UsageAccountRow(
+          accountId: 'work',
+          providerId: 'openai_codex',
+          providerLabel: 'OpenAI Codex',
+          label: 'Work',
+          enabled: true,
+          limits: const ['5 hours: 100.0% used'],
+          resets: api.PhoneSavedResets(
+            saved: [
+              api.PhoneSavedReset(
+                id: 'soon',
+                kind: api.PhoneResetKind.session,
+                expiresAt: soon.millisecondsSinceEpoch ~/ 1000,
+              ),
+              const api.PhoneSavedReset(id: 'odd'),
+            ],
+            usable: true,
+          ),
+        ),
+      ]
+      ..resetHistoryValue = [
+        api.PhoneUsedReset(
+          id: 'op-1',
+          kind: api.PhoneResetKind.full,
+          usedAt: soon.millisecondsSinceEpoch ~/ 1000,
+        ),
+      ];
+    await pump(tester, QuotaUsagePage(bridge: bridge, machineId: 'machine-a'));
+    final scroll = find.byType(Scrollable).first;
+    final limits = find.text('Limits');
+    await tester.scrollUntilVisible(limits, 150, scrollable: scroll);
+    await tester.tap(limits);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('Saved reset'),
+      150,
+      scrollable: scroll,
+    );
+    expect(find.text('Saved resets'), findsOneWidget);
+    expect(find.text('Available 2'), findsOneWidget);
+    expect(find.text('5-hour reset'), findsOneWidget);
+    expect(find.textContaining('Expires '), findsOneWidget);
+    // The machine uses the one that expires soonest.
+    expect(find.text('Use reset'), findsOneWidget);
+    await tester.tap(find.text('Use reset'));
+    await tester.pumpAndSettle();
+    expect(find.text('Use a 5-hour reset?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Use reset'));
+    await tester.pumpAndSettle();
+    expect(bridge.resetUses.single.accountId, 'work');
+    expect(find.text('Limits restored'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(bridge.resetHistoryReads, ['work']);
+    expect(find.text('Full reset'), findsOneWidget);
+    expect(find.textContaining('Used '), findsOneWidget);
+    bridge.resetHistoryValue = [];
+    await tester.tap(find.text('Available 2'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History'));
+    await tester.pumpAndSettle();
+    expect(find.text('None used yet'), findsOneWidget);
+  });
+
+  testWidgets('a reset that fails keeps the operation for the next try', (
+    tester,
+  ) async {
+    final bridge = FakeBridge()
+      ..useResetFails = true
+      ..usageAccountsValue = [
+        const api.UsageAccountRow(
+          accountId: 'spare',
+          providerId: 'openai_codex',
+          providerLabel: 'OpenAI Codex',
+          label: 'Spare',
+          enabled: true,
+          limits: [],
+          resets: api.PhoneSavedResets(
+            saved: [api.PhoneSavedReset(id: 'one')],
+            usable: true,
+          ),
+        ),
+      ];
+    await pump(tester, QuotaUsagePage(bridge: bridge, machineId: 'machine-a'));
+    final scroll = find.byType(Scrollable).first;
+    final limits = find.text('Limits');
+    await tester.scrollUntilVisible(limits, 150, scrollable: scroll);
+    await tester.tap(limits);
+    await tester.pumpAndSettle();
+    Future<void> use() async {
+      final button = find.widgetWithText(TextButton, 'Use reset');
+      await tester.scrollUntilVisible(button, 150, scrollable: scroll);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Use reset'));
+      await tester.pumpAndSettle();
+    }
+
+    await use();
+    expect(find.text("Couldn't use the reset."), findsOneWidget);
+    expect(find.textContaining('private'), findsNothing);
+    await tester.pump(const Duration(seconds: 4));
+    bridge.useResetFails = false;
+    await use();
+    expect(bridge.resetUses, hasLength(2));
+    expect(
+      bridge.resetUses.last.operationId,
+      bridge.resetUses.first.operationId,
+    );
+    expect(find.text('Limits restored'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 4));
+  });
+
+  testWidgets('the token chart heading follows the requested range', (
+    tester,
+  ) async {
     final bridge = FakeBridge();
     await pump(tester, QuotaUsagePage(bridge: bridge, machineId: 'machine-a'));
 
+    await tester.tap(find.text('Past 24h'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tokens'));
+    await tester.pumpAndSettle();
+    expect(bridge.usageSummaryDays.last, 1);
+    expect(find.text('Hourly tokens'), findsOneWidget);
+
     await tester.tap(find.text('7 days'));
     await tester.pumpAndSettle();
-
     expect(bridge.usageSummaryDays.last, 7);
-  });
-
-  testWidgets(
-    'the memory page shows the mode, the budget and the memory file',
-    (tester) async {
-      final bridge = FakeBridge()
-        ..memorySettingsValue = api.MemorySettingsView(
-          revision: 4,
-          mode: 'file',
-          modeLabel: 'Memory file only',
-          modeHelp: 'One memory file that every chat reads.',
-          budgetTokens: 2048,
-        )
-        ..memoryFileValue = 'Prefer short answers.';
-      await pump(
-        tester,
-        ContextMemoryPage(bridge: bridge, machineId: 'machine-a'),
-      );
-
-      expect(find.text('Memory mode'), findsOneWidget);
-      expect(find.text('Memory file only'), findsOneWidget);
-      expect(find.text('2048'), findsOneWidget);
-      expect(find.text('Tokens per lookup'), findsOneWidget);
-      expect(find.text('Prefer short answers.'), findsOneWidget);
-    },
-  );
-
-  testWidgets('a page the phone does not offer says why', (tester) async {
-    await pump(
-      tester,
-      const SettingsUnsupportedPage(
-        title: 'Media & voice',
-        reason: 'The phone cannot record or play voice or media yet.',
-      ),
-    );
-
-    expect(find.text('Media & voice'), findsOneWidget);
-    expect(
-      find.text('The phone cannot record or play voice or media yet.'),
-      findsOneWidget,
-    );
+    expect(find.text('Daily tokens'), findsOneWidget);
   });
 }

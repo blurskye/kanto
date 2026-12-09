@@ -15,11 +15,23 @@ fn controlled(
     permits: &Arc<Semaphore>,
 ) -> mpsc::UnboundedReceiver<oneshot::Sender<bool>> {
     let (control, receive) = StopControl::new();
-    custody.start(Target::Cached(Cached {
-        server: None,
-        permit: Some(permits.clone().try_acquire_owned().unwrap()),
-        control: Some(control),
-    }));
+    custody.start(
+        DocumentKey {
+            id: "document".into(),
+            principal: "owner".into(),
+            scope: LanguageScope {
+                runtime_id: "runtime".into(),
+                project_directory_id: "project".into(),
+                client_epoch: "client".into(),
+                chat_id: None,
+            },
+        },
+        Target::Cached(Cached {
+            server: None,
+            permit: Some(permits.clone().try_acquire_owned().unwrap()),
+            control: Some(control),
+        }),
+    );
     receive
 }
 async fn settle(custody: &CleanupTasks) {
@@ -55,11 +67,13 @@ async fn one_failed_stop_does_not_skip_any_owner_and_retry_restores_success() {
         1,
         "all other owners were actually observed and joined"
     );
+    let job = custody.jobs()[0].clone();
+    assert!(*job.phase.borrow() == Phase::Failed);
     retry.send(true).unwrap();
     settle(&custody).await;
+    assert!(*job.phase.borrow() == Phase::Stopped);
     assert_eq!(permits.available_permits(), 8);
     custody.wait().await.unwrap();
-    assert_eq!(custody.history.failed.load(Ordering::Acquire), 1);
     let mut later = controlled(&custody, &permits);
     next(&mut later).await.send(true).unwrap();
     custody.wait().await.unwrap();

@@ -3,6 +3,7 @@
 //! `crate::conversations::inspection`.
 
 use crate::storage::db::Database;
+use kanto_contracts::inspection::RequestMetrics;
 
 pub type InjectionRow = (
     i64,
@@ -30,15 +31,28 @@ pub async fn baseline_id(database: &Database, chat_id: i64) -> anyhow::Result<Op
 }
 
 /// The latest bounded request-metrics payload for the chat.
-pub async fn metrics_content(database: &Database, chat_id: i64) -> anyhow::Result<Option<String>> {
-    let sql = "select content from messages where chat_id=$1 and role='runtime_metrics' and length(content)<=4096 order by id desc limit 1";
-    Ok({
-        let pool = database.pool();
-        sqlx::query_scalar(sql)
-            .bind(chat_id)
-            .fetch_optional(pool)
-            .await?
-    })
+pub async fn latest_metrics(
+    database: &Database,
+    chat_id: i64,
+) -> anyhow::Result<Option<RequestMetrics>> {
+    let sql = "select id, content from messages where chat_id=$1 and role='runtime_metrics'
+        and length(content)<=4096 and instr(content,char(0))=0 order by id desc limit 1";
+    let Some((id, content)) = sqlx::query_as::<_, (i64, String)>(sql)
+        .bind(chat_id)
+        .fetch_optional(database.pool())
+        .await?
+    else {
+        return Ok(None);
+    };
+    if let Ok(metrics) = serde_json::from_str(&content) {
+        return Ok(Some(metrics));
+    }
+    tracing::warn!(
+        chat_id,
+        message_id = id,
+        "Stored request metrics are unreadable"
+    );
+    Ok(None)
 }
 
 /// Bounded display data plus one safe correlation ID, never native replay.
@@ -56,24 +70,21 @@ pub async fn injection_rows(
         "and c.id=case when json_valid(i.tool_presentation_json) then json_extract(i.tool_presentation_json,'$.compaction_id') end ",
         "and i.tool_title in ('Compaction · Harness','Compaction · Native') ",
         "where i.chat_id=$1 and i.role='runtime_injection' and i.id<$2 and (cast($3 as bigint) is null or i.id=$3)) ",
-        "select i.id,substr(coalesce(i.tool_title,'Injected context'),1,1024),substr(coalesce(i.tool_target,'user'),1,64),substr(i.display,$4,4096),cast(length(i.display) as bigint),a.id,",
-        "case when json_valid(a.provider_payload_json) then case when a.role='tool' then substr(json_extract(a.provider_payload_json,'$.tool_call_id'),1,256) when a.role='assistant' and json_array_length(a.provider_payload_json,'$.tool_calls')=1 then substr(json_extract(a.provider_payload_json,'$.tool_calls[0].id'),1,256) end end",
+        "select i.id,coalesce(i.tool_title,'Injected context'),coalesce(i.tool_target,'user'),case when length(cast(i.display as blob)) <= 16777216 then i.display else 'Capture exceeds the inspection limit.' end,cast(length(i.display) as bigint),a.id,",
+        "case when json_valid(a.provider_payload_json) then case when a.role='tool' then json_extract(a.provider_payload_json,'$.tool_call_id') when a.role='assistant' and json_array_length(a.provider_payload_json,'$.tool_calls')=1 then json_extract(a.provider_payload_json,'$.tool_calls[0].id') end end",
         ",substr(i.tool_presentation_json,1,256) from captures i left join messages a on a.id=(select max(p.id) from messages p where p.chat_id=i.chat_id and p.id<i.id and p.role in ('user','assistant','thinking','tool')) order by i.id desc limit 11",
     );
     Ok(sqlx::query_as::<_, InjectionRow>(sql)
         .bind(request.chat_id)
         .bind(request.before)
         .bind(request.message_id)
-        .bind(request.offset)
         .fetch_all(database.pool())
         .await?)
 }
 
-/// Bind values for one injection page; `before` is `i64::MAX` at the tail and
-/// `offset` is the one-based text slice start.
+/// Bind values for one capture page; a missing message ID lists captures.
 pub struct InjectionQuery {
     pub chat_id: i64,
     pub before: i64,
     pub message_id: Option<i64>,
-    pub offset: i64,
 }
