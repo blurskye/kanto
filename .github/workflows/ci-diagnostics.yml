@@ -6,38 +6,54 @@ on:
 permissions:
   actions: read
 jobs:
-  chromium:
+  intel-refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Verify the private-bus canvas and Wayland input outcomes
+      - name: Read Intel fixture refresh and scroll data, including failures and picture traces
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/kanto-chromium-smoke"
-          for arch in x86_64 aarch64; do
-            gh run download 48329776124 -n "chromium-startup-$arch" -D "$root/$arch"
-          done
-          python3 - "$root" <<'PY'
+          reports="$RUNNER_TEMP/kanto-reports"
+          gh run download 48325460271 -n intel-scroll-cadence -D "$reports"
+          python3 - "$reports" <<'PY'
           import json
-          import re
-          import sys
+          from math import ceil
           from pathlib import Path
+          import re
+          from statistics import median
+          import sys
+
+          def note(title, rows):
+              body = "\n".join(rows)[:3900]
+              print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
           root = Path(sys.argv[1])
-          markers = re.compile(r'Received signal|exitCode=|did exit|Error:|FATAL|Check failed|did not start|could not set|timed out|TimeoutError|No such|not found', re.I)
-          for folder in sorted(root.glob("*/*")):
-              if not folder.is_dir():
-                  continue
-              log = (folder / "startup.log").read_text(errors="replace").splitlines()
-              result = next((json.loads(line) for line in log if line.startswith('{"painted":true,')), None)
-              lines = [f"canvas.png: {(folder / 'canvas.png').is_file()}; paint result: {result}"]
-              lines.extend(line[:400] for line in log
-                           if markers.search(line) and "<launching>" not in line
-                           and "ERROR:dbus/bus.cc" not in line)
-              lines += log[-7:]
-              detail = "\n".join(lines)[:3550].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title={folder.parent.name} {folder.name} startup::{detail}")
+          note("Intel refresh exit codes", [(root / "exit-codes.tsv").read_text().strip()])
+          for label in ("1-auto", "2-60", "3-60", "4-auto"):
+              folder = root / label
+              report = json.loads((folder / "report.json").read_text())
+              pictures = [json.loads(line) for line in (folder / "pictures.jsonl").read_text().splitlines()]
+              rows = list(report["notes"])
+              samples = [float(n) for n in re.findall(r"{\s*([\d.]+)", (folder / "runner-load.log").read_text())]
+              if samples:
+                  rows.append(f"1-minute load: min {min(samples)}, median {median(samples)}, max {max(samples)}")
+              rows += [str(check) for check in report["checks"] if check["name"] in ("fixture", "scrolling with 60 Hz input")]
+              for load in report["loads"]:
+                  if "60 Hz input" not in load["name"]:
+                      continue
+                  start, stop = load["input_window_us"]
+                  delivered = sorted({p["captured"] for p in pictures
+                                      if p.get("captured") and start <= p["decoded"] < stop})
+                  gaps = sorted((b - a) / 1000 for a, b in zip(delivered, delivered[1:]))
+                  captured = f"{gaps[ceil(len(gaps) * .95) - 1]:.1f}/{gaps[-1]:.1f}" if gaps else "missing"
+                  stage = load["stage_p95_ms"]
+                  rows.append(f"{load['name']}: {load['shown']}/{load['sent']}, input {load['input_hz']:.2f} Hz, "
+                              f"viewport {load['fixture_viewport']}, encoded {load['stream_pictures_per_second']:.1f} Hz, "
+                              f"input p95 {load['p95_ms']:.1f} ms, capture gap p95/max {captured} ms, "
+                              f"stages p95: inject-to-capture {stage['engine total']}, encode {stage['encode']}, "
+                              f"decode {stage['decode']}")
+              note(label, rows)
           PY
