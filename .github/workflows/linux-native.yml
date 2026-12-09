@@ -1,0 +1,342 @@
+name: linux-native
+
+# Reuse the engines and desktop executables; build the fixed daemon, driver and launcher.
+on:
+  push:
+    branches: [linux-native-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  NIX_EXPORT: /af/nix-ci
+  OUT: /af/out
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package-x86_64:
+    needs: repairs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: x86_64
+      WRITER: ""
+      ENGINE_RUN: "48246015427"
+      REPORT: package-x86_64
+    steps: &package-steps
+      - &room
+        name: Room on the runner
+        run: |
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /opt/microsoft /opt/az; do
+            if [[ -e $dir ]]; then sudo rm -rf "$dir" & fi
+          done
+          wait
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          room() { df --output=avail -B1G "$1" | tail -n 1 | tr -d ' '; }
+          sudo mkdir -p /af
+          if mountpoint -q /mnt && (( $(room /mnt) > $(room /) )); then
+            sudo mkdir -p /mnt/af /mnt/workspace
+            sudo mount --bind /mnt/af /af
+            sudo mount --bind /mnt/workspace "$GITHUB_WORKSPACE"
+          fi
+          sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
+          df -h / /mnt 2> /dev/null || df -h /
+      - &checkout
+        uses: actions/checkout@v4
+      - &install-nix
+        name: Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            max-jobs = auto
+            cores = 0
+            download-buffer-size = 268435456
+      - &nix-export
+        name: The saved Nix store export
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: nix-store
+          path: /af/nix-ci
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - &nix-use
+        name: Use it
+        run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
+      - name: The engine
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-${{ env.ARCH }}
+          path: /af/in/engine
+          run-id: ${{ env.ENGINE_RUN }}
+          github-token: ${{ github.token }}
+      - name: The programs
+        uses: actions/download-artifact@v4
+        with:
+          name: bins-${{ env.ARCH }}
+          path: /af/in
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: The rebuilt daemon
+        uses: actions/download-artifact@v4
+        with:
+          name: web-${{ env.ARCH }}
+          path: /af/in
+      - name: The rebuilt AgentFox driver
+        uses: actions/download-artifact@v4
+        with:
+          name: agentfox-driver-${{ env.ARCH }}
+          path: /af/driver
+      - name: The x86_64 package, whose daemon writes this one's bundle.json
+        if: env.WRITER != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-x86_64
+          path: /af/in
+      - &unpack
+        name: Unpack
+        run: for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
+      - name: The daemon package
+        run: |
+          tar -xf /af/driver/driver.tar -C "/af/in/bins-$ARCH" agentfox
+          bash scripts/linux-ci/round.sh package "$ARCH" "$OUT" "/af/in/engine/agentfox-engine-linux-$ARCH.tar.zst" \
+            "/af/in/bins-$ARCH" /af/in/web ${WRITER:+"$WRITER"}
+      - name: Upload it
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ env.ARCH }}
+          path: /af/out/pkg-${{ env.ARCH }}.tar
+          if-no-files-found: warn
+          retention-days: 7
+      - &report
+        name: Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ env.REPORT }}
+          path: /af/out/report
+          if-no-files-found: ignore
+          retention-days: 14
+
+  package-aarch64:
+    needs: package-x86_64
+    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARCH: aarch64
+      WRITER: /af/in/pkg-x86_64/kanto-daemon
+      ENGINE_RUN: "48227566257"
+      REPORT: package-aarch64
+    steps: *package-steps
+
+  proof-x86_64:
+    needs: package-x86_64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:stable", slug: debian-stable }
+          - { image: "ubuntu:22.04", slug: ubuntu-22-04 }
+          - { image: "archlinux:latest", slug: archlinux-latest }
+          - { image: "no-mesa/debian:stable", slug: no-mesa-debian-stable }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      ARCH: x86_64
+      IMAGE: ${{ matrix.image }}
+      REPORT: proof-x86_64-${{ matrix.slug }}
+    steps: &proof-steps
+      - *room
+      - *checkout
+      - *install-nix
+      - &pkg-get
+        name: The package
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-${{ env.ARCH }}
+          path: /af/in
+      - &bins-get
+        name: The latency and input tools
+        uses: actions/download-artifact@v4
+        with:
+          name: bins-${{ env.ARCH }}
+          path: /af/in
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - *unpack
+      - &repaired-tool
+        name: Use the local-socket latency tool
+        uses: actions/download-artifact@v4
+        with:
+          name: repaired-latency-tool-${{ env.ARCH }}
+          path: /af/latency-tool
+          run-id: "48263067121"
+          github-token: ${{ github.token }}
+      - &replace-tool
+        name: Unpack the new latency tool
+        run: tar -xf /af/latency-tool/latency-tool.tar -C "/af/in/bins-$ARCH" kanto-browser-latency
+      - name: Clean-container proof
+        run: bash scripts/linux-ci/round.sh proof "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "$IMAGE"
+      - *report
+
+  proof-aarch64:
+    needs: package-aarch64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "debian:stable", slug: debian-stable }
+          - { image: "ubuntu:22.04", slug: ubuntu-22-04 }
+          - { image: "no-mesa/debian:stable", slug: no-mesa-debian-stable }
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    env:
+      ARCH: aarch64
+      IMAGE: ${{ matrix.image }}
+      REPORT: proof-aarch64-${{ matrix.slug }}
+    steps: *proof-steps
+
+  host-x86_64:
+    needs: package-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    env:
+      ARCH: x86_64
+      REPORT: host-x86_64
+    steps: &host-steps
+      - *room
+      - *checkout
+      - *pkg-get
+      - *bins-get
+      - name: The desktop app
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: app-${{ env.ARCH }}
+          path: /af/in
+      - *unpack
+      - *repaired-tool
+      - *replace-tool
+      # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
+      # the desktop app's run can draw with lavapipe.
+      - name: Mesa
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+      - name: The package's checks on the runner
+        run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
+      - *report
+
+  host-aarch64:
+    needs: package-aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 200
+    env:
+      ARCH: aarch64
+      REPORT: host-aarch64
+    steps: *host-steps
+
+  first-stream:
+    needs: package-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ARCH: x86_64
+      REPORT: first-stream
+    steps:
+      - *room
+      - *checkout
+      - *pkg-get
+      - *bins-get
+      - *unpack
+      - name: Try the raw packaged browser stream before the longer checks
+        run: |
+          mkdir -p "$OUT/report/probe"
+          timeout --kill-after=10s 8m bash scripts/check-browser-package.sh /af/in/pkg-x86_64 \
+            "$OUT/report/probe" --input /af/in/bins-x86_64/kanto-browser-input
+      - *report
+
+
+  repairs:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      ARCH: ${{ matrix.arch }}
+      REPORT: repairs-${{ matrix.arch }}
+    steps:
+      - *room
+      - *checkout
+      - *install-nix
+      - *nix-export
+      - *nix-use
+      - name: The settled Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: cargo-lock
+          path: /af/lock
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: The existing desktop app and its library tree
+        uses: actions/download-artifact@v4
+        with:
+          name: app-${{ env.ARCH }}
+          path: /af/desktop
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Rebuild the driver and repackage the desktop app with the launcher
+        run: |
+          mkdir -p "$OUT"
+          cp /af/lock/Cargo.lock Cargo.lock
+          tar -xf "/af/desktop/app-$ARCH.tar" -C /af/desktop
+          nix develop .#linux-compat -c bash -euo pipefail -s <<'BASH'
+          triple=$ARCH-unknown-linux-gnu
+          cargo build --locked --release --target "$triple" -p agentfox
+          tar -C "target/$triple/release" -cf "$OUT/driver.tar" agentfox
+          if [[ $ARCH == x86_64 ]]; then
+            cargo test --locked --release --target "$triple" -p agentfox --bin agentfox \
+              closing_the_wire_wakes_a_connection_with_live_subscribers
+          fi
+          cargo build --locked --release --target "$triple" -p kanto-platform \
+            --bin kanto-desktop-launcher --features desktop-launcher
+          app="/af/desktop/app-$ARCH"
+          bash scripts/package-app.sh "$app/kanto-desktop-native" "target/$triple/release/kanto-desktop-launcher" \
+            "$app" "$OUT/app-$ARCH"
+          tar -C "$OUT" -cf "$OUT/app-$ARCH.tar" "app-$ARCH"
+          BASH
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentfox-driver-${{ env.ARCH }}
+          path: /af/out/driver.tar
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ env.ARCH }}
+          path: /af/out/app-${{ env.ARCH }}.tar
+          if-no-files-found: error
+          retention-days: 7
+      - name: Rebuild the daemon with the compositor exit fix
+        run: bash scripts/linux-ci/round.sh daemon "$ARCH" "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-${{ env.ARCH }}
+          path: /af/out/web-${{ env.ARCH }}.tar
+          if-no-files-found: error
+          retention-days: 7
+      - *report

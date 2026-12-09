@@ -85,7 +85,7 @@ const CACHE_FLAGS: i32 = -1;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const TRUSTED: &[&str] = &[];
 
-/// Set in a program `restart_with_newer` started again, with LD_LIBRARY_PATH as it was.
+/// Set by the launcher or a restart, with LD_LIBRARY_PATH as it was.
 const RESTARTED: &str = "KANTO_NEWER_WINS_RESTARTED";
 const LIBRARY_PATH_BEFORE: &str = "KANTO_NEWER_WINS_LIBRARY_PATH";
 
@@ -510,13 +510,13 @@ fn text_at(data: &[u8], at: usize) -> Option<&str> {
 /// was, so what the program starts gets the system's libraries), and when the restart
 /// failed, in which case the system's copies are used and `restart_failed` says why.
 pub fn restart_with_newer() -> Restart {
-    let Some(package) = std::env::current_exe()
-        .ok()
-        .and_then(|program| Some(program.parent()?.to_owned()))
-    else {
+    let Ok(program) = std::env::current_exe() else {
         return Restart::default();
     };
-    let choice = choose(&package.join("lib/newer-wins"), &package);
+    let Some(package) = program.parent() else {
+        return Restart::default();
+    };
+    let choice = choose(&package.join("lib/newer-wins"), package);
     if std::env::var_os(RESTARTED).is_some() {
         match std::env::var_os(LIBRARY_PATH_BEFORE) {
             Some(before) => std::env::set_var("LD_LIBRARY_PATH", before),
@@ -535,32 +535,52 @@ pub fn restart_with_newer() -> Restart {
             restart_failed: None,
         };
     }
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|folder| folder.is_absolute() && folder.is_dir());
-    let links = match place_links(&choice, runtime.as_deref()) {
-        Ok(links) => links,
-        Err(error) => {
-            return Restart {
-                choice,
-                restart_failed: Some(format!("the library links could not be made: {error}")),
-            }
-        }
-    };
-    let before = std::env::var_os("LD_LIBRARY_PATH");
-    let Ok(path) = std::env::join_paths(
-        std::iter::once(links).chain(before.iter().flat_map(std::env::split_paths)),
-    ) else {
-        return Restart {
-            choice,
-            restart_failed: Some("a library folder's path cannot be on LD_LIBRARY_PATH".into()),
-        };
-    };
-    let error = restart(path, before);
+    let error = exec_with_newer(&program, &choice);
     Restart {
         choice,
         restart_failed: Some(error.to_string()),
     }
+}
+
+/// Replaces a launcher with its packaged application. Its libraries must be
+/// chosen before the loader maps the application's dependencies.
+pub fn launch_with_newer(program: &Path) -> std::io::Error {
+    let Some(package) = program.parent() else {
+        return std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "missing package directory",
+        );
+    };
+    let choice = choose(&package.join("lib/newer-wins"), package);
+    exec_with_newer(program, &choice)
+}
+
+fn exec_with_newer(program: &Path, choice: &Choice) -> std::io::Error {
+    let before = std::env::var_os("LD_LIBRARY_PATH");
+    if !choice.uses_ours() {
+        return exec(program, before.clone(), before);
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|folder| folder.is_absolute() && folder.is_dir());
+    let links = match place_links(choice, runtime.as_deref()) {
+        Ok(links) => links,
+        Err(error) => {
+            return std::io::Error::new(
+                error.kind(),
+                format!("the library links could not be made: {error}"),
+            );
+        }
+    };
+    let Ok(path) = std::env::join_paths(
+        std::iter::once(links).chain(before.iter().flat_map(std::env::split_paths)),
+    ) else {
+        return std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a library folder's path cannot be on LD_LIBRARY_PATH",
+        );
+    };
+    exec(program, Some(path), before)
 }
 
 /// The links for `choice` in the user's runtime folder, named by what they point to, so
@@ -618,23 +638,19 @@ fn place_links(choice: &Choice, runtime: Option<&Path>) -> std::io::Result<PathB
     }
 }
 
-/// Starts this program again in place with `path` as its library path; returns only
-/// on failure.
-fn restart(path: OsString, before: Option<OsString>) -> std::io::Error {
+/// Starts `program` in place with its library path; returns only on failure.
+fn exec(program: &Path, path: Option<OsString>, before: Option<OsString>) -> std::io::Error {
     use std::os::unix::process::CommandExt as _;
-    let program = match std::env::current_exe() {
-        Ok(program) => program,
-        Err(error) => return error,
-    };
     let mut arguments = std::env::args_os();
     let mut command = std::process::Command::new(program);
     if let Some(name) = arguments.next() {
         command.arg0(name);
     }
-    command
-        .args(arguments)
-        .env("LD_LIBRARY_PATH", path)
-        .env(RESTARTED, "");
+    command.args(arguments).env(RESTARTED, "");
+    match path {
+        Some(path) => command.env("LD_LIBRARY_PATH", path),
+        None => command.env_remove("LD_LIBRARY_PATH"),
+    };
     match before {
         Some(before) => command.env(LIBRARY_PATH_BEFORE, before),
         None => command.env_remove(LIBRARY_PATH_BEFORE),

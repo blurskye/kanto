@@ -542,6 +542,16 @@ impl Process {
         self.frames.as_mut()?.recv().await
     }
 
+    /// A wrapper can exit while its child still holds the output pipe open.
+    pub(crate) async fn next_raw_frame_or_exit(&mut self) -> Option<Result<QueuedFrame>> {
+        let frames = self.frames.as_mut()?;
+        tokio::select! {
+            biased;
+            frame = frames.recv() => frame,
+            _ = self.group.wait_for_exit(&mut self.child) => None,
+        }
+    }
+
     /// The next engine frame, or `None` once the engine closed its output.
     pub(crate) async fn next_frame(&mut self) -> Option<Result<Value>> {
         let frame = self
@@ -636,6 +646,22 @@ mod tests {
         assert_eq!(last_lines("abcdefghij", 4), "ghij");
         assert_eq!(last_lines("ééé", 3), "é");
         assert_eq!(last_lines("", 10), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sees_the_leader_exit_while_a_child_still_holds_stdout() {
+        let mut process = Process::start(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 10 & exit".into()],
+            &std::env::temp_dir(),
+            &[("PATH", "/usr/bin:/bin".to_owned())],
+        )
+        .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(2), process.next_raw_frame_or_exit())
+            .await
+            .expect("a child holding stdout must not hide its leader's exit");
+        assert!(next.is_none());
     }
 
     #[cfg(unix)]
