@@ -4,10 +4,9 @@ on:
     branches: [ci-diagnostics]
     paths: [.github/workflows/ci-diagnostics.yml]
 permissions:
-  contents: read
   actions: read
 jobs:
-  ui-match:
+  gpui:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     strategy:
@@ -19,81 +18,64 @@ jobs:
       GH_REPO: ${{ github.repository }}
       ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 23a59dc27b0f766805b09ffff388494be2ddb5fb
-      - name: Read only matched viewport and input pairs
+      - name: Read GPUI input and picture-path trials, including matched views, draw gaps and CPU
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/kanto-ui-reports"
-          gh run download 48332981040 -n "browser-ui-retry-$ARCH" -D "$root"
+          root="$RUNNER_TEMP/kanto-gpui-ab"
+          gh run download 48319740393 -n "gpui-scroll-ab-$ARCH" -D "$root"
           python3 - "$root" "$ARCH" <<'PY'
           import json
-          from math import isclose
-          from pathlib import Path
+          import re
           import sys
+          from pathlib import Path
 
-          sys.path.insert(0, "scripts/tests")
-          from browser_ui_match import read_run, input_totals
-
-          def note(label, rows):
-              text = "\n".join(rows)[:3750]
-              print(f"::notice title={arch} {label}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+          def note(title, rows):
+              details = "\n".join(rows)[:3750].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::notice title={arch} {title}::{details}")
 
           def fmt(value):
               return "—" if value is None else f"{value:.1f}"
 
           root, arch = Path(sys.argv[1]), sys.argv[2]
-          codes = (root / "exit-codes.tsv").read_text().strip()
-          note("exit codes", [codes])
-          for pair in ("preflight", "1", "2"):
-              a, b = root / f"{pair}-gpui", root / f"{pair}-web"
-              if not all((path / "report.json").is_file() for path in (a, b)):
-                  rows = [f"Reports: GPUI {(a / 'report.json').is_file()}, Chromium {(b / 'report.json').is_file()}"]
-                  for folder in (a, b):
-                      for path in (folder / "app.log", folder / "web-driver.log"):
-                          if path.is_file():
-                              lines = path.read_text(errors="replace").splitlines()
-                              safe = [line[:290] for line in lines
-                                      if any(word in line.lower() for word in ("error", "failed", "clipped", "timeout"))
-                                      and "pkarr" not in line and "upower" not in line and "launching" not in line]
-                              rows.extend(f"{path.name}: {line}" for line in safe[-4:])
-                  note(pair, rows)
+          codes = root / "exit-codes.tsv"
+          note("trial exit codes", [codes.read_text().strip() if codes.is_file() else "No exit codes"])
+          for trial in ("1-legacy", "1-current", "1-bgra", "1-legacy-wheel",
+                        "2-legacy-wheel", "2-bgra", "2-current", "2-legacy"):
+              folder = root / trial
+              path = folder / "report.json"
+              if not path.is_file():
+                  rows = ["No benchmark report"]
+                  for log in (folder / "app.log", folder / "daemon.log"):
+                      if log.is_file():
+                          lines = log.read_text(errors="replace").splitlines()
+                          rows.extend(line[:350] for line in lines
+                                      if re.search(r"fail|error|not found|symbol|timeout", line, re.I)
+                                      and "pkarr" not in line and "token" not in line)
+                  note(trial, rows)
                   continue
-              app, app_loads, app_events = read_run(a)
-              web, web_loads, web_events = read_run(b)
-              rows = [f"GPUI {len(app_loads)} workloads; web {len(web_loads)} workloads"]
-              for name, gpui in app_loads.items():
-                  chrome = web_loads.get(name)
-                  if chrome is None:
-                      rows.append(f"{name}: not matched; web workload missing")
+              data = json.loads(path.read_text())
+              rows = [f"client {data['client']}; decoder {data['decoder']}; copies {data['copies']['viewer']}"]
+              trace = folder / "input-trace.jsonl"
+              events = [json.loads(line) for line in trace.read_text().splitlines()] if trace.is_file() else []
+              for load in data["loads"]:
+                  if "60 Hz input" not in load["name"]:
                       continue
-                  viewport, size = gpui["fixture_viewport"], gpui["stream_frame_sizes"]
-                  g = input_totals(gpui, app_events)
-                  c = input_totals(chrome, web_events)
-                  rates = [gpui["input_hz"], chrome["input_hz"]]
-                  matched = (bool(viewport and size and viewport == chrome["fixture_viewport"]
-                                  and size == chrome["stream_frame_sizes"])
-                             and gpui["sent"] == chrome["sent"]
-                             and all(isclose(rate or 0, 60, abs_tol=1) for rate in rates)
-                             and g[0] > 0 and c[0] > 0 and g[3] == c[3]
-                             and all(isclose(x, y, abs_tol=0.1) for x, y in zip(g[1:3], c[1:3]))
-                             and all(load["shown"] and load["pictures_per_second"] for load in (gpui, chrome)))
-                  rows.append(f"{name}: {'matched' if matched else 'unmatched'}; "
-                              f"viewport {viewport}/{chrome['fixture_viewport']}; "
-                              f"stream {size}/{chrome['stream_frame_sizes']}; "
-                              f"input GPUI {g}, web {c}; programmed {gpui['sent']}/{chrome['sent']} at "
-                              f"{fmt(rates[0])}/{fmt(rates[1])} Hz")
-                  if matched:
-                      rows.append("GPUI / web: " + "; ".join(
-                          f"{fmt(load['pictures_per_second'])} draws/s, "
-                          f"p50/p95 {fmt(load['p50_ms'])}/{fmt(load['p95_ms'])} ms, "
-                          f"gap p95/max {fmt(load['frame_interval_ms']['p95'])}/{fmt(load['frame_interval_ms']['max'])} ms, "
-                          f"skips {load['skipped']}, matched answers {load['shown']}/{load['sent']}"
-                          for load in (gpui, chrome)))
-              for tag, data in (("GPUI", app), ("web", web)):
-                  for failure in data["failures"]:
-                      if "fixture viewport" in failure or "scrolling with 60 Hz input" in failure:
-                          rows.append(f"{tag}: {failure}")
-              note(pair, rows)
+                  gap = load["frame_interval_ms"]
+                  cpu = next((role for role in (load.get("cpu") or {}).get("roles", []) if role["role"] == "app"), {})
+                  start, stop = load["input_window_us"]
+                  wheel = [row["received"] for row in events
+                           if start <= row.get("at", 0) < stop + 500_000
+                           and row.get("received", {}).get("kind") == "wheel"]
+                  rows.append(f"{load['name']}: viewport {load['fixture_viewport']}, stream {load['stream_frame_sizes']}; "
+                              f"sent {load['sent']} at {fmt(load['input_hz'])} Hz, answered {load['shown']}, "
+                              f"received {len(wheel)} events and {sum(e['dy'] for e in wheel):.0f} px, "
+                              f"notch {sorted({e['notch'] for e in wheel})}")
+                  rows.append(f"draws {fmt(load['pictures_per_second'])} Hz, stream {fmt(load['stream_pictures_per_second'])} Hz; "
+                              f"latency p50/p95 {fmt(load['p50_ms'])}/{fmt(load['p95_ms'])} ms; "
+                              f"draw gap p95/max {fmt(gap['p95'])}/{fmt(gap['max'])} ms; skipped {load['skipped']}; "
+                              f"stop lag {fmt(load['stop_lag_ms'])} ms; app CPU {fmt(cpu.get('percent'))}% "
+                              f"(main {fmt(cpu.get('main_thread_percent'))}%), dropped inputs {load['dropped']}")
+              rows.extend(f"check: {failure}" for failure in data["failures"]
+                          if "60 Hz input" in failure or "draw trace" in failure)
+              note(trial, rows)
           PY
