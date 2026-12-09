@@ -13,12 +13,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read available hosted scroll reports
+      - name: Read Windows and macOS hosted scroll reports
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
           mkdir -p "$reports"
-          for target in linux-x86_64 linux-aarch64 windows-x86_64 macos-arm64 macos-x86_64; do
+          for target in windows-x86_64 macos-arm64 macos-x86_64; do
             gh run download 48310182929 -n "browser-benchmark-$target" -D "$reports/$target" ||
               echo "::notice title=$target::Artifact not available yet."
           done
