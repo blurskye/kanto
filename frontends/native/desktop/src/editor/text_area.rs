@@ -9,8 +9,8 @@ use crate::theme::{px, Theme};
 use gpui::{
     fill, point, relative, size, App, Bounds, ContentMask, Element, ElementId, ElementInputHandler,
     Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString,
-    Style, TextRun, UnderlineStyle, Window,
+    InspectorElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UnderlineStyle, Window,
 };
 use kanto_frontend_shared::editor::{Buffer, Selection};
 use std::ops::Range;
@@ -119,14 +119,6 @@ pub struct Frame {
     lines: Vec<(Point<Pixels>, ShapedLine)>,
     /// The caret, painted over the text.
     caret: Option<PaintQuad>,
-}
-
-impl IntoElement for CodeArea {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for CodeArea {

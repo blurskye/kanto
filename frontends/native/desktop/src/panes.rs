@@ -294,14 +294,6 @@ impl Region {
     }
 }
 
-impl IntoElement for Region {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Region {
     type RequestLayoutState = ();
     type PrepaintState = Option<Rc<Pane>>;
@@ -396,14 +388,6 @@ pub fn column(child: impl IntoElement) -> Column {
 
 pub struct Column {
     child: AnyElement,
-}
-
-impl IntoElement for Column {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Column {

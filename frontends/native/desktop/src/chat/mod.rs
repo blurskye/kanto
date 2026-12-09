@@ -40,7 +40,7 @@ use futures_util::{SinkExt, StreamExt};
 use gpui::Image;
 use gpui::{
     div, list, prelude::*, AnyElement, ClickEvent, Context, Entity, EventEmitter, ListAlignment,
-    ListScrollEvent, ListState, Subscription, Task, Timer, Window,
+    ListScrollEvent, ListState, Subscription, Task, Window,
 };
 use kanto_client::bots::BotConnection;
 use kanto_client::projects::ProjectConnection;
@@ -2057,7 +2057,7 @@ impl ChatView {
                 })
                 .unwrap_or(false)
             {
-                Timer::after(Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         }));
     }
@@ -2095,7 +2095,7 @@ impl ChatView {
                 })
                 .unwrap_or(false)
             {
-                Timer::after(Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
             }
         }));
     }
@@ -2795,7 +2795,7 @@ impl ChatView {
         let request = net::spawn(cx, async move { connection.inspect_run(&wanted).await });
         self.tasks.stream = Some(cx.spawn(async move |this, cx| {
             let inspection = request.await;
-            Timer::after(Duration::from_secs(1)).await;
+            cx.background_executor().timer(Duration::from_secs(1)).await;
             this.update(cx, |chat, cx| {
                 if chat.epoch != epoch || !chat.run.as_ref().is_some_and(|run| run.run_id == run_id)
                 {
@@ -4648,7 +4648,7 @@ impl ChatView {
         draft.text = text;
         draft.dirty = true;
         draft.timer = Some(cx.spawn(async move |this, cx| {
-            Timer::after(DRAFT_SAVE_DELAY).await;
+            cx.background_executor().timer(DRAFT_SAVE_DELAY).await;
             this.update(cx, |chat, cx| chat.save_draft(chat_id, cx))
                 .ok();
         }));
@@ -4788,7 +4788,7 @@ impl ChatView {
                 // Re-read before another conditional save: an acknowledgement
                 // may have been lost even though the draft was stored.
                 draft.timer = Some(cx.spawn(async move |this, cx| {
-                    Timer::after(Duration::from_secs(1)).await;
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
                     this.update(cx, |chat, cx| chat.reload_draft(chat_id, cx))
                         .ok();
                 }));

@@ -216,7 +216,8 @@ impl Default for Prefs {
 static PREFS: OnceLock<RwLock<Prefs>> = OnceLock::new();
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 // Until Linux reports its setting, don't animate the first window.
-static SYSTEM_REDUCES_MOTION: AtomicBool = AtomicBool::new(cfg!(target_os = "linux"));
+#[cfg(target_os = "linux")]
+static SYSTEM_REDUCES_MOTION: AtomicBool = AtomicBool::new(true);
 fn store() -> &'static RwLock<Prefs> {
     PREFS.get_or_init(|| RwLock::new(Prefs::default()))
 }

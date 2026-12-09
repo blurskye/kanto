@@ -1331,9 +1331,9 @@ fn run_bar(
                 .child(
                     gpui::anchored()
                         .anchor(if flip {
-                            gpui::Corner::TopRight
+                            gpui::Anchor::TopRight
                         } else {
-                            gpui::Corner::TopLeft
+                            gpui::Anchor::TopLeft
                         })
                         .child(tip),
                 ),

@@ -955,14 +955,6 @@ pub fn glide(state: &Rc<RefCell<GlideState>>, composer: bool, child: impl IntoEl
     }
 }
 
-impl IntoElement for Glide {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Glide {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1029,14 +1021,6 @@ impl Element for Glide {
 struct Measured {
     height: Rc<Cell<f32>>,
     child: AnyElement,
-}
-
-impl IntoElement for Measured {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Measured {
@@ -1184,14 +1168,6 @@ pub struct Over {
     child: Option<AnyElement>,
 }
 
-impl IntoElement for Over {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for Over {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1248,14 +1224,6 @@ impl Element for Over {
 struct Clipped {
     clip: Clip,
     child: AnyElement,
-}
-
-impl IntoElement for Clipped {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Clipped {

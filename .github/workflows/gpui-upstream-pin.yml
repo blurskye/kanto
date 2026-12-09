@@ -40,16 +40,24 @@ jobs:
         shell: python {0}
         run: |
           import json
+          import re
           import subprocess
           import sys
 
           command = ["cargo", "check", "--locked", "-p", "kanto-desktop-native", "--message-format=json"]
           process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          cargo_errors = []
+          current_error = None
           for line in process.stdout:
               try:
                   record = json.loads(line)
               except json.JSONDecodeError:
                   print(line, end="", flush=True)
+                  if re.match(r"^error(?:\[E\d+\])?: ", line):
+                      current_error = [line.strip()]
+                      cargo_errors.append(current_error)
+                  elif current_error is not None and len(current_error) < 35:
+                      current_error.append(line.rstrip())
                   continue
               if record.get("reason") != "compiler-message":
                   continue
@@ -57,7 +65,12 @@ jobs:
               print(diagnostic.get("rendered") or diagnostic["message"], flush=True)
               if diagnostic["level"] == "error":
                   span = next((span for span in diagnostic["spans"] if span["is_primary"]), None)
+                  location = ""
                   if span and span["file_name"].startswith("frontends/native/desktop/"):
-                      text = diagnostic["message"].replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
-                      print(f"::error file={span['file_name']},line={span['line_start']}::{text}", flush=True)
+                      location = f" file={span['file_name']},line={span['line_start']}"
+                  text = diagnostic["message"].replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+                  print(f"::error{location}::{text}", flush=True)
+          for error in cargo_errors:
+              text = "\n".join(error).strip().replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
+              print(f"::error title=Cargo check::{text}", flush=True)
           sys.exit(process.wait())

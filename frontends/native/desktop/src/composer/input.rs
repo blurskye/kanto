@@ -1782,14 +1782,6 @@ struct InputPrepaint {
     max_scroll_y: Pixels,
 }
 
-impl IntoElement for InputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for InputElement {
     type RequestLayoutState = ();
     type PrepaintState = InputPrepaint;

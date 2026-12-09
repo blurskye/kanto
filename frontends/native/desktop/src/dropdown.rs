@@ -5,8 +5,8 @@
 use crate::single_line::SingleLine;
 use crate::theme::{px, Theme, MENU_RADIUS, ROW, TEXT_BASE, TEXT_SMALL};
 use gpui::{
-    anchored, canvas, deferred, div, hsla, point, prelude::*, AnchoredPositionMode, AnyElement,
-    App, Bounds, BoxShadow, Corner, Div, IntoElement, MouseButton, MouseDownEvent, Pixels,
+    anchored, canvas, deferred, div, hsla, point, prelude::*, Anchor, AnchoredPositionMode,
+    AnyElement, App, Bounds, BoxShadow, Div, IntoElement, MouseButton, MouseDownEvent, Pixels,
     RenderOnce, SharedString, Window,
 };
 use std::{cell::Cell, rc::Rc};
@@ -127,10 +127,10 @@ fn placed(
 ) -> impl IntoElement {
     let room = px(SHADOW_ROOM);
     let (corner, offset) = match placement {
-        Placement::Above { end: false } => (Corner::BottomLeft, point(-room, room - gap)),
-        Placement::Above { end: true } => (Corner::BottomRight, point(room, room - gap)),
-        Placement::Below { end: false } => (Corner::TopLeft, point(-room, gap - room)),
-        Placement::Below { end: true } => (Corner::TopRight, point(room, gap - room)),
+        Placement::Above { end: false } => (Anchor::BottomLeft, point(-room, room - gap)),
+        Placement::Above { end: true } => (Anchor::BottomRight, point(room, room - gap)),
+        Placement::Below { end: false } => (Anchor::TopLeft, point(-room, gap - room)),
+        Placement::Below { end: true } => (Anchor::TopRight, point(room, gap - room)),
     };
     let surface = FloatingSurface { menu };
     // The mock's pop: a menu that opens upward rises into place, one that drops down falls.

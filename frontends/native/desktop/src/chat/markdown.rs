@@ -858,14 +858,6 @@ struct CodeChips {
     answer: Option<AnswerFragment>,
 }
 
-impl gpui::IntoElement for CodeChips {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for CodeChips {
     type RequestLayoutState = ();
     /// The hitbox that answers clicks on the links. None when the paragraph has no links.
