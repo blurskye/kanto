@@ -13,11 +13,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read the finished Linux live-peer package checks
+      - name: Read the Intel macOS packaged browser launch failure
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48286745405 -p 'report-host-*' -p 'report-proof-*' -D "$reports"
+          gh run download 48289696910 -n launch-macos-26-intel -D "$reports"
           python3 - "$reports" <<'PY'
           from collections import Counter
           import json
@@ -28,33 +28,32 @@ jobs:
           root = Path(sys.argv[1])
           secret = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
 
-          def text(path):
+          def note(title, items):
+              text = "\n".join(secret.sub("[redacted]", str(item))[:750] for item in items)[:3600]
+              if text:
+                  print(f"::notice title={title}::" + text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
+
+          def read(name):
+              path = root / name
               return path.read_text(errors="replace") if path.is_file() else ""
 
-          def load(path):
-              return json.loads(text(path) or "{}")
-
-          def note(title, items):
-              detail = "\n".join(secret.sub("[redacted]", str(item))[:700] for item in items if item)[:3650]
-              if detail:
-                  print(f"::notice title={title}::" + detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
-          def launch(path):
-              data = load(path)
-              failures = Counter((scenario["name"], item["step"], item["cause"], item["detail"])
-                                 for scenario in data.get("scenarios", [])
-                                 for item in scenario.get("failures", []))
-              return [data.get("summary"), data.get("failures"), data.get("leaks"),
-                      data.get("encoder"), *failures.most_common(3)]
-
-          for folder in sorted(root.iterdir()):
-              if folder.name.startswith("report-host-"):
-                  note(folder.name, [text(folder / "steps.txt"), text(folder / "typing.txt"),
-                                     *launch(folder / "launch/report.json")])
-              else:
-                  base = folder / "proof"
-                  for proof in load(base / "report.json").get("runs", []):
-                      note(folder.name, [proof.get("failures"), proof.get("unexpected"),
-                                         proof.get("typing"),
-                                         *launch(base / proof["label"] / "browser_launch_check/report.json")])
+          report = json.loads(read("report.json") or "{}")
+          note("Intel macOS packaged launch", [report.get(key) for key in
+               ("summary", "failures", "input", "audio", "encoder", "leaks")])
+          for scenario in report.get("scenarios", []):
+              failures = Counter()
+              for item in scenario.get("failures", []):
+                  failures[(item.get("step"), item.get("cause"), item.get("detail"))] += 1
+              if failures:
+                  note(scenario["name"], [f"{scenario['succeeded']}/{scenario['attempted']}",
+                                          *failures.most_common(3)])
+          tool = read("tool.log").splitlines()
+          if not report:
+              note("Intel macOS launch tool", tool[-12:])
+          daemon = read("daemon.log").splitlines()
+          matches = [line for line in daemon if re.search(
+              r"WARN|ERROR|dyld|first.picture|picture.encoder|panic|no such file|permission denied",
+              line, re.I)]
+          note("Intel macOS daemon errors", list(dict.fromkeys(matches))[:6])
+          note("Intel macOS daemon final errors", list(dict.fromkeys(matches))[-6:])
           PY
