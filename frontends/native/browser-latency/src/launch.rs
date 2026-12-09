@@ -60,6 +60,9 @@ const ENDED_LIMIT: Duration = Duration::from_secs(30);
 const COMMAND_LIMIT: Duration = Duration::from_secs(30);
 /// How long processes, folders and counts may take to settle after a browser ends.
 const SETTLE_LIMIT: Duration = Duration::from_secs(30);
+// The local HTTP client keeps idle connections for 90 seconds. Parallel
+// launches open more connections than the sequential baseline needs.
+const COUNTS_SETTLE_LIMIT: Duration = Duration::from_secs(120);
 const RESTART_LIMIT: Duration = Duration::from_secs(180);
 /// How long the page may take to show it took an input.
 const ANSWER: Duration = Duration::from_secs(10);
@@ -811,10 +814,10 @@ impl Run {
     }
 
     /// The daemon's counts back near where they started, or the last ones after
-    /// [`SETTLE_LIMIT`]: idle pool threads take a while to go.
+    /// the local client's idle connections and the daemon's pool threads can expire.
     async fn counts_after(&self) -> Option<Counts> {
         let before = self.leaks.before?;
-        let deadline = Instant::now() + SETTLE_LIMIT;
+        let deadline = Instant::now() + COUNTS_SETTLE_LIMIT;
         loop {
             let now = procs::counts(self.daemon)?;
             let settled = now.files <= before.files + procs::FILE_SLACK
