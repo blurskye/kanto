@@ -58,6 +58,14 @@ jobs:
                                       if any(word in line.lower() for word in ("error", "failed", "clipped", "timeout", "did not fit", "window"))
                                       and "pkarr" not in line and "upower" not in line and "launching" not in line]
                               rows.extend(f"{path.name}: {line}" for line in safe[-4:])
+                  if (a / "report.json").is_file():
+                      _, gpui_loads, gpui_events = read_run(a)
+                      for name, load in gpui_loads.items():
+                          gap = load["frame_interval_ms"]
+                          rows.append(f"GPUI only {name}: viewport {load['fixture_viewport']}, "
+                                      f"stream {load['stream_frame_sizes']}, delivered {input_totals(load, gpui_events)}, "
+                                      f"draws {fmt(load['pictures_per_second'])} Hz, latency p95 {fmt(load['p95_ms'])} ms, "
+                                      f"draw gap p95 {fmt(gap['p95'])} ms, skips {load['skipped']}")
                   note(pair, rows)
                   continue
               app, app_loads, app_events = read_run(a)
