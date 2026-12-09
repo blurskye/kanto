@@ -9,40 +9,26 @@ permissions:
   actions: read
 
 jobs:
-  windows-launch:
+  first-stream:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      JOB: "148158081740"
     steps:
-      - name: Read the completed Windows launch report
+      - name: Read the successful Linux x86_64 raw-stream report
         run: |
           set -euo pipefail
-          gh run view 48262043796 --job "$JOB" --log-failed > "$RUNNER_TEMP/package.log"
-          gh run download 48262043796 -n launch-windows-2025 -D "$RUNNER_TEMP/launch"
-          python3 - "$RUNNER_TEMP/package.log" "$RUNNER_TEMP/launch" <<'PY'
+          reports="$RUNNER_TEMP/kanto-reports"
+          gh run download 48261247365 -n report-first-stream -D "$reports"
+          python3 - "$reports" <<'PY'
           from pathlib import Path
-          import re
+          import json
           import sys
 
-          lines = Path(sys.argv[1]).read_text(errors="replace").splitlines()
-          step = [line.split("\t", 2)[-1] for line in lines if "\tLaunch check (from the package)\t" in line]
-          selected = [line for line in step if re.search(
-              r"(?i)error|cannot|failed|not found|missing|unexpected|refused|denied|"
-              r"no such file|fatal|tar:|gzip:|traceback", line
-          )][-10:] or (step or lines)[-10:]
-          secret = re.compile(r"(?i)\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
-          message = "\n".join(secret.sub("[redacted]", line)[:350] for line in selected)
-          message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::notice title=Windows launch log::{message}")
-          folder = Path(sys.argv[2])
-          for file in sorted(folder.glob("*.log")):
-              lines = file.read_text(errors="replace").splitlines()
-              keys = [line for line in lines if re.search(
-                  r"(?i)failed|error|exception|denied|could not|not found|incompatible|timed out", line)]
-              excerpt = [secret.sub("[redacted]", line)[:320] for line in (keys or lines)[-7:]]
-              message = "\n".join(excerpt).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::notice title=Windows {file.name}::{message}")
+          reports = Path(sys.argv[1])
+          report = json.loads((reports / "probe" / "report.json").read_text())
+          summary = {k: report.get(k) for k in ("renderer", "encoders", "encoder_errors",
+                     "pictures_total", "picture_sizes", "failures")}
+          print("::notice title=Linux x86_64 hosted raw stream::" + json.dumps(summary))
           PY
