@@ -43,15 +43,19 @@ jobs:
                         "2-legacy-wheel", "2-bgra", "2-current", "2-legacy"):
               folder = root / trial
               path = folder / "report.json"
+              if trial not in ("1-current", "1-bgra"):
+                  continue
+              rows = ["Benchmark report present: " + str(path.is_file())]
+              for log in (folder / "app.log", folder / "daemon.log"):
+                  if log.is_file():
+                      lines = log.read_text(errors="replace").splitlines()
+                      errors = [line for line in lines if "symbol the system" not in line
+                                and re.search(r"panic|fail|error|not found|timeout|keymap", line, re.I)
+                                and "pkarr" not in line and "token" not in line]
+                      rows.extend(line[:300] for line in errors[:8])
+                      rows.extend(line[:300] for line in lines[-4:] if "token" not in line)
+              note(trial + " startup", rows)
               if not path.is_file():
-                  rows = ["No benchmark report"]
-                  for log in (folder / "app.log", folder / "daemon.log"):
-                      if log.is_file():
-                          lines = log.read_text(errors="replace").splitlines()
-                          rows.extend(line[:350] for line in lines
-                                      if re.search(r"fail|error|not found|symbol|timeout", line, re.I)
-                                      and "pkarr" not in line and "token" not in line)
-                  note(trial, rows)
                   continue
               data = json.loads(path.read_text())
               rows = [f"client {data['client']}; decoder {data['decoder']}; copies {data['copies']['viewer']}"]
