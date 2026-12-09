@@ -91,11 +91,11 @@ def sync_video(ffmpeg, path):
     )
 
 
-def loop_video(ffmpeg, path):
+def loop_video(ffmpeg, path, rate=30):
     """Ten seconds of a moving test picture for the long page's video, which loops it."""
     subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=10",
+         "-f", "lavfi", "-i", f"testsrc2=s=640x360:r={rate}:d=10",
          "-c:v", "libvpx", "-b:v", "2M", "-an", str(path)],
         check=True, timeout=120,
     )
@@ -150,6 +150,8 @@ def start_app(args, package, state, env, output):
     })
     if args.decoder != "auto":
         app_env["KANTO_VIDEO_DECODER"] = args.decoder
+    if args.app_llvmpipe_threads:
+        app_env["LP_NUM_THREADS"] = str(args.app_llvmpipe_threads)
     if args.app_library_path:
         app_env["LD_LIBRARY_PATH"] = args.app_library_path
     log = (output / "app.log").open("w")
@@ -401,7 +403,7 @@ def start_web(args, state, env, output, origin, password):
         "--disable-background-networking", "--disable-component-update", "--kiosk",
     ]
     if args.web_software:
-        flags.append("--disable-gpu")
+        flags.extend(("--disable-gpu", "--disable-accelerated-video-decode"))
     else:
         # Decode on the video hardware where Chromium can (VA-API on Linux).
         flags += ["--ignore-gpu-blocklist",
@@ -482,6 +484,7 @@ def main():
     parser.add_argument("--injector", type=Path)
     parser.add_argument("--app-size", default="2700x960")
     parser.add_argument("--app-library-path")
+    parser.add_argument("--app-llvmpipe-threads", type=int, choices=range(1, 17))
     parser.add_argument("--app-area")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--chromium", type=Path)
@@ -494,6 +497,7 @@ def main():
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--typing-only", action="store_true")
     selection.add_argument("--scroll-preflight", action="store_true")
+    selection.add_argument("--playback-only", action="store_true")
     parser.add_argument("--decoder", choices=("auto", "hardware", "software"), default="auto")
     args = parser.parse_args()
     if args.web and args.decoder != "auto":
@@ -533,6 +537,8 @@ def main():
             command += ["--only", "typing"]
         elif args.scroll_preflight:
             command += ["--only", "scroll-preflight"]
+        elif args.playback_only:
+            command += ["--only", "playback"]
         if args.benchmark_media and not args.typing_only:
             for name, flag in (("sync.webm", "--sync-video"), ("loop.webm", "--loop-video")):
                 sample = (args.benchmark_media / name).resolve()

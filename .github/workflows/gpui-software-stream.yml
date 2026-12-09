@@ -1,0 +1,121 @@
+name: gpui-software-stream
+
+on:
+  push:
+    branches: [gpui-software-stream-ci]
+    paths:
+      - .github/workflows/gpui-software-stream.yml
+      - frontends/native/browser-latency/**
+      - scripts/tests/browser_latency_check.py
+      - scripts/tests/browser_playback_compare.py
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  playback:
+    name: Firefox streaming to GPUI and Chrome (software)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      CHROME_VERSION: "159.0.8154.59"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: traced-package-x86_64
+          path: inputs
+          run-id: "48310654141"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-x86_64
+          path: inputs
+          run-id: "48272083548"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bins-x86_64
+          path: inputs
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Prepare the observer, display and a 60 fps playback fixture
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            dbus-daemon ffmpeg nasm libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-audit --no-fund playwright@1.58.2
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install-deps chromium
+          curl -fsSL --retry 3 \
+            "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/linux64/chrome-linux64.zip" \
+            -o "$RUNNER_TEMP/chrome.zip"
+          unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/chrome-linux64/chrome" --version
+          mkdir media
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts/tests")
+          from browser_latency_check import loop_video, sync_video
+
+          sync_video("ffmpeg", Path("media/sync.webm"))
+          loop_video("ffmpeg", Path("media/loop.webm"), rate=60)
+          PY
+      - name: Alternate viewers and vary only GPUI's llvmpipe worker count
+        run: |
+          mkdir -p playback release
+          for archive in inputs/*.tar; do tar -xf "$archive" -C release; done
+          pkg=$PWD/release/pkg-x86_64
+          cage=$RUNNER_TEMP/benchmark-cage
+          cat > "$cage" <<BASH
+          #!/usr/bin/env bash
+          if [[ \${1:-} == -- ]]; then shift; fi
+          exec env WLR_RENDERER=pixman LD_LIBRARY_PATH='$pkg/browser/lib' XKB_CONFIG_ROOT='$pkg/browser/share/xkb' \
+            '$pkg/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT "\$@"
+          BASH
+          chmod +x "$cage"
+          common=(--benchmark-media media --no-sites --playback-only --cage "$cage"
+            --injector "$PWD/release/bins-x86_64/kanto-browser-input")
+          gpui=(--app "$PWD/release/app-x86_64/kanto-desktop-native" --decoder software)
+          chrome=(--web --web-software --chromium "$RUNNER_TEMP/chrome-linux64/chrome"
+            --playwright "$RUNNER_TEMP/playwright/node_modules/playwright"
+            --web-size 2700x1100 --web-viewport 1280x816)
+          run() {
+            local label=$1 status=0
+            shift
+            python3 -I scripts/tests/browser_latency_check.py "$pkg" target/daemon/kanto-browser-latency \
+              "playback/$label" --label "$label" "${common[@]}" "$@" || status=$?
+            printf '%s\t%s\n' "$label" "$status" | tee -a playback/exit-codes.tsv
+          }
+          run gpui-1 "${gpui[@]}"
+          run chrome-1 "${chrome[@]}"
+          run gpui-one-worker-1 "${gpui[@]}" --app-llvmpipe-threads 1
+          run gpui-one-worker-2 "${gpui[@]}" --app-llvmpipe-threads 1
+          run chrome-2 "${chrome[@]}"
+          run gpui-2 "${gpui[@]}"
+      - name: Report stream cadence, encode, decode and draw delays
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -I scripts/tests/browser_playback_compare.py playback \
+            gpui-1 chrome-1 gpui-one-worker-1 gpui-one-worker-2 chrome-2 gpui-2
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: firefox-playback-software-x86_64
+          path: playback
+          if-no-files-found: warn
+          retention-days: 14

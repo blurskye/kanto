@@ -82,6 +82,8 @@ pub struct Options {
     pub typing_only: bool,
     /// Gate the paired UI comparison on the same input using one-second workloads.
     pub scroll_preflight: bool,
+    /// Only sample live video of a playing fixture without input.
+    pub playback_only: bool,
     /// The decoder asked for (--decoder): auto, hardware or software.
     pub decoder: String,
 }
@@ -420,7 +422,13 @@ impl<'a> Suite<'a> {
             ("real sites", 5),
         ];
         let app = self.viewer.is_app();
-        let parts = if self.options.typing_only {
+        let parts = if self.options.playback_only {
+            if let Err(error) = Box::pin(self.playback()).await {
+                self.report
+                    .check("live playback", false, format!("{error:#}"));
+            }
+            Vec::new()
+        } else if self.options.typing_only {
             Vec::new()
         } else if self.options.scroll_preflight {
             vec![("scrolling with 60 Hz input", 3)]
@@ -469,7 +477,7 @@ impl<'a> Suite<'a> {
                 break;
             }
         }
-        if !self.viewer.ended() && !self.options.scroll_preflight {
+        if !self.viewer.ended() && !self.options.scroll_preflight && !self.options.playback_only {
             Box::pin(self.typing()).await;
         }
         self.explain_refresh();
@@ -484,9 +492,11 @@ impl<'a> Suite<'a> {
         }
         if let Some(link) = &self.options.app {
             let client = client_text(&self.options.client);
-            self.report.notes.push(format!(
-                "timed through {client}: input went into its display as a person's does; sound and real sites were not part of this run"
-            ));
+            if !self.options.playback_only {
+                self.report.notes.push(format!(
+                    "timed through {client}: input went into its display as a person's does; sound and real sites were not part of this run"
+                ));
+            }
             if !AppTrace::read(&link.trace, self.wall_offset).drew_any()
                 && !self.options.typing_only
             {
@@ -1570,6 +1580,57 @@ impl<'a> Suite<'a> {
                 pictures.len(),
                 if back { "same as before" } else { "different" }
             ),
+        );
+        Ok(())
+    }
+
+    async fn playback(&mut self) -> Result<()> {
+        if !self.options.loop_video || self.options.app.is_none() {
+            bail!("playback needs a looping video and an app or web client");
+        }
+        self.open_fixture("/long?sections=80&video=1&playback=1")
+            .await?;
+        self.sleep(2_000).await;
+        let cpu_before = self.watch.snapshot();
+        let before = self.viewer.stream_counts();
+        let from = now_us();
+        self.sleep(12_000).await;
+        let to = now_us();
+        let after = self.viewer.stream_counts();
+        let cpu = self.watch.usage(&cpu_before, &self.watch.snapshot());
+        let app = self.app_trace().context("client did not write a trace")?;
+        let draws = app.drawn_between(from, to).count();
+        if draws == 0 || after.visible_video_parts == before.visible_video_parts {
+            bail!("no live video arrived or was drawn in the measurement window");
+        }
+        let y = self
+            .viewer
+            .pictures_since(from)
+            .into_iter()
+            .filter(|picture| picture.received < to)
+            .filter_map(|picture| picture.y)
+            .collect::<Vec<_>>();
+        std::fs::write(
+            self.options.out.join("playback-window.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "from": from,
+                "to": to,
+                "wall_offset": self.wall_offset,
+                "width": self.size.0,
+                "height": self.size.1,
+                "dpr": self.long_dpr,
+                "app_area": self.app_area,
+                "received": after.visible_video_parts - before.visible_video_parts,
+                "gap_events": after.gap_events - before.gap_events,
+                "gap_missed": after.gap_missed - before.gap_missed,
+                "scroll_y": y,
+                "cpu": cpu.json(),
+            }))?,
+        )?;
+        self.report.check(
+            "live playback",
+            true,
+            format!("{draws} client draws with no injected input"),
         );
         Ok(())
     }

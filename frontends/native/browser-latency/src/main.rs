@@ -64,6 +64,7 @@ struct Args {
     decoder: String,
     typing_only: bool,
     scroll_preflight: bool,
+    playback_only: bool,
 }
 
 /// What kanto-video reads to force its decoder (measurement only).
@@ -93,6 +94,7 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args> {
         cpu: Vec::new(),
         typing_only: false,
         scroll_preflight: false,
+        playback_only: false,
         decoder: "auto".into(),
     };
     while let Some(arg) = given.next() {
@@ -117,7 +119,8 @@ fn args(mut given: impl Iterator<Item = String>) -> Result<Args> {
             "--only" => match value()?.as_str() {
                 "typing" => args.typing_only = true,
                 "scroll-preflight" => args.scroll_preflight = true,
-                part => bail!("--only {part}: choose typing or scroll-preflight"),
+                "playback" => args.playback_only = true,
+                part => bail!("--only {part}: choose typing, scroll-preflight or playback"),
             },
             "--app-display" => args.app_display = Some(value()?.into()),
             "--app-trace" => args.app_trace = Some(value()?.into()),
@@ -264,6 +267,7 @@ async fn run(args: Args) -> Result<bool> {
             .collect(),
         typing_only: args.typing_only,
         scroll_preflight: args.scroll_preflight,
+        playback_only: args.playback_only,
         decoder: args.decoder.clone(),
         app,
     };
