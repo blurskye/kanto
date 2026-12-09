@@ -124,7 +124,10 @@ jobs:
       - name: Restore the compiled tree and build tools
         run: |
           bash scripts/winmac/engine.sh "$WORK" unpack "$RUNNER_TEMP/incoming/source.tar.zst"
-          bash scripts/winmac/engine.sh "$WORK" prepare
+          make -C agentfox/engine SOURCE_DIR="$WORK/source" check-patches
+          patch="$GITHUB_WORKSPACE/agentfox/engine/patches/0034-no-smart-window-prompt-sync.patch"
+          git -C "$WORK/source" apply --check "$patch"
+          git -C "$WORK/source" apply "$patch"
           bash scripts/winmac/engine.sh "$WORK" bootstrap
       - name: Rebuild the changed Remote Settings module
         timeout-minutes: 40

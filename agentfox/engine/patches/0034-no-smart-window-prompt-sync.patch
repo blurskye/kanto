@@ -3,8 +3,24 @@ Subject: [PATCH] Keep disabled Smart Window prompts out of Remote Settings
 The settings poller can create a collection client just because the local
 dump exists, even when Smart Window is disabled and never opens. Do not
 ship that dump, poll the collection for existing profiles, or import it
-from a startup bundle. Leave the other settings collections alone.
+from a startup bundle. Refuse direct model lookups while Smart Window is
+disabled. Leave the other settings collections alone.
 
+diff --git a/browser/components/aiwindow/models/Utils.sys.mjs b/browser/components/aiwindow/models/Utils.sys.mjs
+index 332b538..66f7bb4 100644
+--- a/browser/components/aiwindow/models/Utils.sys.mjs
++++ b/browser/components/aiwindow/models/Utils.sys.mjs
+@@ -351,6 +351,10 @@ export class openAIEngine {
+    * @returns {RemoteSettingsClient}
+    */
+   static getRemoteClient() {
++    if (!Services.prefs.getBoolPref("browser.smartwindow.enabled", false)) {
++      throw new Error("Smart Window is disabled.");
++    }
++
+     if (openAIEngine._remoteClient) {
+       return openAIEngine._remoteClient;
+     }
 diff --git a/services/settings/dumps/main/moz.build b/services/settings/dumps/main/moz.build
 index 2c83ffc..fc1ee65 100644
 --- a/services/settings/dumps/main/moz.build
