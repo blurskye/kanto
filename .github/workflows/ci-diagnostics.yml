@@ -13,12 +13,12 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Verify canvas artifacts and read each Chromium smoke exit
+      - name: Verify the private-bus canvas and Wayland input outcomes
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/kanto-chromium-smoke"
           for arch in x86_64 aarch64; do
-            gh run download 48328175609 -n "chromium-startup-$arch" -D "$root/$arch"
+            gh run download 48329776124 -n "chromium-startup-$arch" -D "$root/$arch"
           done
           python3 - "$root" <<'PY'
           import json
