@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
           gh run download "$SOURCE_RUN" -D "$reports" \
-            -p 'report-host-*' -p 'report-proof-*debian-stable'
+            -p 'report-host-x86_64' -p 'report-proof-x86_64*debian-stable'
           python3 - "$reports" <<'PY'
           from pathlib import Path
           import re
@@ -51,21 +51,31 @@ jobs:
               message = "\n".join(clean).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={title}::{message}")
 
-          for artifact in sorted(reports.iterdir()):
-              for name in ("steps.txt", "typing.txt", "proof/report.txt"):
-                  file = artifact / name
-                  if file.is_file():
-                      report(f"{artifact.name} {name}", read(file))
+          host = reports / "report-host-x86_64"
+          for path in ("launch/tool.log", "launch/daemon.log", "latency-viewer/daemon.log",
+                       "typing-viewer/daemon.log", "round.log"):
+              file = host / path
+              if not file.is_file():
+                  continue
+              lines = read(file)
+              if path == "round.log":
+                  idx = next((i for i, line in enumerate(lines) if line == "=== probe-video ==="), 0)
+                  lines = lines[idx:idx + 20]
+              important = [line for line in lines if failure.search(line) and "browser library" not in line]
+              report(f"Host x86_64 {path}", important[:8] + important[-2:] or lines[-5:])
+
+          def proof_logs(artifact):
               for file in sorted(artifact.rglob("*")):
-                  if file.suffix not in (".log", ".txt") or file.name in {"steps.txt", "typing.txt"}:
-                      continue
-                  if file.name not in {"round.log", "daemon.log", "harness.log", "app.log",
-                                      "errors.txt", "report.txt", "stderr.log"} and "probe" not in file.parts:
-                      continue
-                  if not file.is_file() or file.stat().st_size > 10_000_000:
-                      continue
+                  if file.is_file() and file.stat().st_size < 10_000_000:
+                      yield file
+
+          for artifact in sorted(reports.glob("report-proof*")):
+              files = list(proof_logs(artifact))
+              logs = [file for file in files if file.name in ("report.txt", "probe.log", "daemon.log")]
+              for file in logs:
                   lines = read(file)
-                  matches = [line for line in lines if failure.search(line)]
-                  if matches or file.name in {"daemon.log", "harness.log", "app.log", "stderr.log"}:
-                      report(f"{artifact.name} {file.relative_to(artifact)}", matches or lines[-4:])
+                  report(f"{artifact.name} {file.relative_to(artifact)}",
+                         [line for line in lines if failure.search(line)][:10] or lines[-5:])
+              if not logs:
+                  report(f"{artifact.name} files", [str(file.relative_to(artifact)) for file in files])
           PY
