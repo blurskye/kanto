@@ -26,7 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/kanto-ui-reports"
-          gh run download 48337861285 -n "browser-ui-retry-$ARCH" -D "$root"
+          gh run download 48340466076 -n "browser-ui-retry-$ARCH" -D "$root"
           python3 - "$root" "$ARCH" <<'PY'
           import json
           from math import isclose
@@ -100,8 +100,10 @@ jobs:
                           f"skips {load['skipped']}, matched answers {load['shown']}/{load['sent']}"
                           for load in (gpui, chrome)))
               for tag, data in (("GPUI", app), ("web", web)):
+                  rows.append(f"{tag} decoder: {data['decoder']}; copies: {data['copies']['viewer']}")
                   for failure in data["failures"]:
-                      if "fixture viewport" in failure or "scrolling with 60 Hz input" in failure:
+                      if ("fixture viewport" in failure or "scrolling with 60 Hz input" in failure
+                          or "draw trace" in failure):
                           rows.append(f"{tag}: {failure}")
               note(pair, rows)
           PY
