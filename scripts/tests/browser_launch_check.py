@@ -16,7 +16,8 @@ tool.log. Exit 0: every launch worked and nothing was left behind. 1: something 
 2: the check could not run.
 
 Usage: browser_launch_check.py DAEMON-PACKAGE TOOL OUTPUT [--label LABEL] [--cycles N]
-       [--rounds N] [--public-url URL|none] [--picture-p95-ms MS] [--time-limit MINUTES]
+       [--rounds N] [--parallel-width 2|4] [--public-url URL|none]
+       [--picture-p95-ms MS] [--time-limit MINUTES]
        [--summary FILE] [--tool-library-path PATH]
 --summary appends one Markdown table row per run to FILE (a CI job summary).
 """
@@ -232,6 +233,7 @@ def main():
     parser.add_argument("--label", default="builder")
     parser.add_argument("--cycles", type=int, default=50)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--parallel-width", type=int, choices=(2, 4))
     parser.add_argument("--public-url")
     parser.add_argument("--picture-p95-ms", type=float)
     parser.add_argument("--time-limit", type=float, default=40, help="minutes")
@@ -265,6 +267,8 @@ def run(args, package, tool, output):
                    "--data-dir", env["KANTO_DATA_DIR"],
                    "--label", args.label, "--cycles", str(args.cycles),
                    "--rounds", str(args.rounds), "--restartable"]
+        if args.parallel_width is not None:
+            command += ["--parallel-width", str(args.parallel_width)]
         if args.public_url:
             command += ["--public-url", args.public_url]
         if args.picture_p95_ms:

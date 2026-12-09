@@ -14,7 +14,7 @@ defaults:
 jobs:
   launch:
     runs-on: macos-26-intel
-    timeout-minutes: 55
+    timeout-minutes: 95
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -27,39 +27,76 @@ jobs:
           path: inputs/package
           run-id: "48305143497"
           github-token: ${{ github.token }}
-      - name: The fresh-connection launch tool
-        uses: actions/download-artifact@v4
-        with:
-          name: latency-tool-macos-26-intel
-          path: inputs/tool
-          run-id: "48290106391"
-          github-token: ${{ github.token }}
-      - name: Measure startup, parallel launch, and recovery with runner-load samples
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the launch tool with a selectable parallel width
         run: |
-          mkdir -p launch package tool
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+      - name: Compare two and four simultaneous launches on one runner
+        run: |
+          mkdir -p launch package
           tar -xzf inputs/package/kanto-macos-x86_64.tar.gz -C package
-          tar -xf inputs/tool/latency-tool.tar -C tool
           {
             sw_vers
             sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
             system_profiler SPDisplaysDataType
           } > launch/machine.txt
-          (
-            while :; do
-              date -u +%FT%TZ
-              sysctl -n vm.loadavg
-              sleep 2
-            done
-          ) > launch/runner-load.log &
-          sampler=$!
-          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
-          python -I scripts/tests/browser_launch_check.py package/kanto-macos-x86_64 \
-            tool/kanto-browser-latency launch --label gh-intel-startup-benchmark \
-            --cycles 12 --rounds 4 --time-limit 45 --summary "$GITHUB_STEP_SUMMARY"
+          trial() (
+            label=$1
+            width=$2
+            out="launch/$label"
+            mkdir -p "$out"
+            (
+              while :; do
+                date -u +%FT%TZ
+                sysctl -n vm.loadavg
+                sleep 2
+              done
+            ) > "$out/runner-load.log" &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
+            code=0
+            python -I scripts/tests/browser_launch_check.py package/kanto-macos-x86_64 \
+              target/daemon/kanto-browser-latency "$out" --label "$label" \
+              --cycles 8 --rounds 4 --parallel-width "$width" --public-url none \
+              --time-limit 16 --summary "$GITHUB_STEP_SUMMARY" || code=$?
+            printf '%s\t%s\t%s\n' "$label" "$width" "$code" >> launch/exit-codes.tsv
+          )
+          trial 1-two 2
+          trial 2-four 4
+          trial 3-four 4
+          trial 4-two 2
+      - name: Record parallel timing and failures
+        if: ${{ !cancelled() }}
+        run: |
+          python -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          missing = False
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              print("\n| Trial | Parallel checks passed | Open p95 (ms) | First picture p95 (ms) | Failures |",
+                    "\n|---|---:|---:|---:|---|", file=summary)
+              for label in ("1-two", "2-four", "3-four", "4-two"):
+                  path = Path("launch") / label / "report.json"
+                  if not path.is_file():
+                      print(f"| {label} | No report | — | — | See logs |", file=summary)
+                      missing = True
+                      continue
+                  report = json.loads(path.read_text())
+                  case = next(case for case in report["scenarios"] if case["name"] == "parallel")
+                  failures = ", ".join(sorted({failure["cause"] for failure in case["failures"]}))
+                  print(f"| {label} | {case['succeeded']}/{case['attempted']} | "
+                        f"{case['open_ms']['p95']} | {case['first_picture_ms']['p95']} | "
+                        f"{failures or '—'} |", file=summary)
+          raise SystemExit(int(missing))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: intel-launch-benchmark
+          name: intel-launch-width-benchmark
           path: launch
           if-no-files-found: warn
           retention-days: 14

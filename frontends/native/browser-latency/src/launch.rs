@@ -5,7 +5,8 @@
 //!
 //! The scenarios, each of which must work every time:
 //! - sequential: open, first picture, close, --cycles times (50);
-//! - parallel: four profiles at once, and a fifth is told the browser is busy;
+//! - parallel: four profiles at once, and a fifth is told the browser is busy
+//!   (a two-profile benchmark can measure a lower load);
 //! - same_profile: one profile opened twice at once gives one session;
 //! - kill_engine and kill_cage (Linux only): kill -9 the engine or its compositor, the
 //!   session ends, nothing of it is left, and the browser opens again;
@@ -95,6 +96,7 @@ pub struct Options {
     pub data_dir: Option<PathBuf>,
     pub cycles: usize,
     pub rounds: usize,
+    parallel_width: usize,
     pub public_url: Option<String>,
     pub restartable: bool,
     pub picture_p95_ms: f64,
@@ -102,7 +104,7 @@ pub struct Options {
 
 pub const USAGE: &str = "kanto-browser-latency launch --out DIR --daemon-pid PID \
     [--daemon-log FILE] [--data-dir DIR] [--label TEXT] [--cycles N] [--rounds N] \
-    [--public-url URL|none] [--restartable] [--picture-p95-ms MS]";
+    [--parallel-width 2|4] [--public-url URL|none] [--restartable] [--picture-p95-ms MS]";
 
 impl Options {
     pub fn parse(mut given: impl Iterator<Item = String>) -> Result<Self> {
@@ -114,6 +116,7 @@ impl Options {
             data_dir: std::env::var_os("KANTO_DATA_DIR").map(PathBuf::from),
             cycles: 50,
             rounds: 3,
+            parallel_width: 4,
             public_url: Some(PUBLIC_URL.into()),
             restartable: false,
             picture_p95_ms: 15_000.0,
@@ -128,6 +131,13 @@ impl Options {
                 "--data-dir" => options.data_dir = Some(value()?.into()),
                 "--cycles" => options.cycles = value()?.parse().context("--cycles")?,
                 "--rounds" => options.rounds = value()?.parse().context("--rounds")?,
+                "--parallel-width" => {
+                    options.parallel_width = match value()?.as_str() {
+                        "2" => 2,
+                        "4" => 4,
+                        _ => bail!("--parallel-width must be 2 or 4"),
+                    };
+                }
                 "--public-url" => {
                     let url = value()?;
                     options.public_url = (url != "none" && !url.is_empty()).then_some(url);
@@ -899,14 +909,16 @@ impl Run {
         for round in 0..self.options.rounds {
             let mark = self.log.mark();
             let connection = &self.connection;
-            let (a, b, c, d) = tokio::join!(
-                open_watched(connection.clone(), profiles[0].clone()),
-                open_watched(connection.clone(), profiles[1].clone()),
-                open_watched(connection.clone(), profiles[2].clone()),
-                open_watched(connection.clone(), profiles[3].clone()),
-            );
+            let open = |index: usize| open_watched(connection.clone(), profiles[index].clone());
+            let launches = if self.options.parallel_width == 2 {
+                let (a, b) = tokio::join!(open(0), open(1));
+                vec![a, b]
+            } else {
+                let (a, b, c, d) = tokio::join!(open(0), open(1), open(2), open(3));
+                vec![a, b, c, d]
+            };
             let mut opened = Vec::new();
-            for (profile, launch) in profiles.iter().zip([a, b, c, d]) {
+            for (profile, launch) in profiles.iter().zip(launches) {
                 scenario.attempted += 1;
                 match launch {
                     Ok(open) => opened.push(open),
@@ -916,42 +928,9 @@ impl Run {
                     }
                 }
             }
-            // A fifth browser while four run is refused as busy.
-            scenario.attempted += 1;
-            let fifth = &profiles[4];
-            match call(
-                &self.connection,
-                fifth,
-                BrowserSessionAction::Open,
-                OPEN_LIMIT,
-            )
-            .await
-            {
-                Err(Refusal::Browser(BrowserError::Busy)) if opened.len() == 4 => {
-                    scenario.succeeded += 1
-                }
-                Err(Refusal::Browser(BrowserError::Busy)) => {
-                    let missed = Missed::new(
-                        "busy",
-                        "busy_early",
-                        format!("busy with {} browsers running", opened.len()),
-                    );
-                    self.fail(&mut scenario, round, missed, mark);
-                }
-                Ok(_) => {
-                    let missed = Missed::new(
-                        "busy",
-                        "opened",
-                        format!("a fifth browser opened with {} running", opened.len()),
-                    );
-                    self.fail(&mut scenario, round, missed, mark);
-                    self.recover(fifth).await;
-                }
-                Err(refusal) => {
-                    let missed = refused("busy", refusal);
-                    self.fail(&mut scenario, round, missed, mark);
-                    self.recover(fifth).await;
-                }
+            if self.options.parallel_width == 4 {
+                self.check_browser_limit(&mut scenario, round, mark, opened.len(), &profiles[4])
+                    .await;
             }
             for open in opened {
                 let (profile, open_ms, picture_ms) =
@@ -975,6 +954,48 @@ impl Run {
             scenario.succeeded, scenario.attempted
         );
         self.scenarios.push(scenario);
+    }
+
+    async fn check_browser_limit(
+        &mut self,
+        scenario: &mut Scenario,
+        round: usize,
+        mark: u64,
+        running: usize,
+        extra_profile: &str,
+    ) {
+        // A fifth browser while four run is refused as busy.
+        scenario.attempted += 1;
+        let missed = match call(
+            &self.connection,
+            extra_profile,
+            BrowserSessionAction::Open,
+            OPEN_LIMIT,
+        )
+        .await
+        {
+            Err(Refusal::Browser(BrowserError::Busy)) if running == 4 => {
+                scenario.succeeded += 1;
+                return;
+            }
+            Err(Refusal::Browser(BrowserError::Busy)) => {
+                let missed = Missed::new(
+                    "busy",
+                    "busy_early",
+                    format!("busy with {running} browsers running"),
+                );
+                self.fail(scenario, round, missed, mark);
+                return;
+            }
+            Ok(_) => Missed::new(
+                "busy",
+                "opened",
+                format!("a fifth browser opened with {running} running"),
+            ),
+            Err(refusal) => refused("busy", refusal),
+        };
+        self.fail(scenario, round, missed, mark);
+        self.recover(extra_profile).await;
     }
 
     async fn same_profile(&mut self) {
@@ -1571,6 +1592,7 @@ impl Run {
         json!({
             "os": std::env::consts::OS,
             "label": self.options.label,
+            "parallel_width": self.options.parallel_width,
             "renderer": renderer,
             "encoder": encoder,
             "scenarios": self.scenarios.iter().map(Scenario::json).collect::<Vec<_>>(),
