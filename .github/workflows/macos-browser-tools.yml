@@ -1,0 +1,36 @@
+name: macos-browser-tools
+
+on:
+  push:
+    branches: [macos-package-ci]
+    paths:
+      - .github/workflows/macos-browser-tools.yml
+      - frontends/client/src/browser_sessions.rs
+      - frontends/native/browser-latency/src/launch.rs
+
+permissions:
+  contents: read
+
+jobs:
+  tool:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the corrected browser launch check
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-browser-latency
+          tar -C target/daemon -cf "$RUNNER_TEMP/latency-tool.tar" kanto-browser-latency
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latency-tool-${{ matrix.os }}
+          path: ${{ runner.temp }}/latency-tool.tar
+          if-no-files-found: error
+          retention-days: 7
