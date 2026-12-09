@@ -172,6 +172,21 @@ jobs:
             printf '%s\t%s\n' "$label" "$code" >> benchmark/exit-codes.tsv
           }
 
+          run preflight-current --scroll-preflight
+          run preflight-bgra --scroll-preflight --gpui-bgra
+          python3 -I scripts/tests/browser_benchmark_summary.py benchmark "$GITHUB_STEP_SUMMARY" \
+            preflight-current preflight-bgra
+          python3 -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          for variant, expected in (("current", "planes"), ("bgra", "bgra")):
+              report = json.loads(Path(f"benchmark/preflight-{variant}/report.json").read_text())
+              actual = (report["copies"]["viewer"] or {}).get("path")
+              if actual != expected:
+                  raise SystemExit(f"{variant} drew through {actual}; expected {expected}")
+          PY
+
           run 1-legacy --gpui-legacy-wheel --gpui-bgra
           run 1-current
           run 1-bgra --gpui-bgra

@@ -433,7 +433,9 @@ def main():
     parser.add_argument("--web-software", action="store_true")
     parser.add_argument("--phone-bridge", action="store_true")
     parser.add_argument("--tool-library-path")
-    parser.add_argument("--typing-only", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--typing-only", action="store_true")
+    selection.add_argument("--scroll-preflight", action="store_true")
     parser.add_argument("--decoder", choices=("auto", "hardware", "software"), default="auto")
     args = parser.parse_args()
     if args.web and args.decoder != "auto":
@@ -468,6 +470,8 @@ def main():
                    "--client", client, "--decoder", args.decoder]
         if args.typing_only:
             command += ["--only", "typing"]
+        elif args.scroll_preflight:
+            command += ["--only", "scroll-preflight"]
         if args.benchmark_media and not args.typing_only:
             for name, flag in (("sync.webm", "--sync-video"), ("loop.webm", "--loop-video")):
                 sample = (args.benchmark_media / name).resolve()
