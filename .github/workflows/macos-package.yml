@@ -19,10 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26
-            target: macos-arm64
-            daemon_run: "48227810178"
-            engine_run: "48296042895"
+          - os: macos-26-intel
+            target: macos-x86_64
+            daemon_run: "48249141853"
+            engine_run: "48298121481"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     env:
