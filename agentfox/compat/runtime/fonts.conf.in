@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
 <!-- The browser session's fontconfig (fontconfig 2.13.1, Debian bullseye). The
-     daemon writes it to @RUN@/xdg/fontconfig/fonts.conf with @ROOT@ set to the
+     daemon writes it to @RUN@/fonts.conf with @ROOT@ set to the
      browser/ folder. The computer's fonts and settings come first; the bundled
      DejaVu and Liberation fonts make sure a machine without fonts still draws text.
      The engine adds its own fonts (engine/fonts) itself. -->

@@ -231,6 +231,8 @@ def software_gl(package, browser, browser_env, output):
     display = Path(tempfile.mkdtemp(prefix="kanto-display-"))
     env = {**browser_env, "XDG_RUNTIME_DIR": str(display), "WLR_BACKENDS": "headless",
            "WLR_LIBINPUT_NO_DEVICES": "1", "WLR_RENDERER": "pixman",
+           # Otherwise glxtest redirects logging FDs, including LD_DEBUG_OUTPUT.
+           "MOZ_GFX_DEBUG": "1",
            "LD_DEBUG": "files", "LD_DEBUG_OUTPUT": str(folder / "ld")}
     glxtest = Path(browser["engine"]).parent / "glxtest"
     result = {"renderer": None, "loaded": []}

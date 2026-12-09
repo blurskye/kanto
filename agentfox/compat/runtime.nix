@@ -41,6 +41,13 @@ let
     urls = [ "https://github.com/blurskye/kanto" ];
     licenses = [ "${agentfoxLicense}/agentfox" ];
   };
+  # Debian's GdkPixbuf asks GIO to identify even GTK's built-in fallback PNG.
+  # Its PNG loader needs a MIME record on systems without a desktop database.
+  pngMime = pkgs.runCommand "agentfox-png-mime" { nativeBuildInputs = [ pkgs.shared-mime-info ]; } ''
+    mkdir -p "$out/packages"
+    cp ${./runtime/png-mime.xml} "$out/packages/agentfox-png.xml"
+    update-mime-database "$out"
+  '';
   cage = own native.cage "cage" "MIT" [
     native.wlroots
     native.pixman
@@ -255,7 +262,10 @@ let
           target = "share/gdk-pixbuf/loaders.cache.in";
         }
       ]
-    );
+    ) ++ lib.optionals browser (map (name: agentfox // {
+      source = "${pngMime}/${name}";
+      target = "share/mime/${name}";
+    }) [ "mime.cache" "globs2" "magic" ]);
     # The row for the file package-browser.sh adds: the driver.
     rows = lib.optionals browser [ (agentfox // { path = "agentfox"; }) ];
     tools = {
