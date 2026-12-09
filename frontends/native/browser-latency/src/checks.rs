@@ -1588,8 +1588,10 @@ impl<'a> Suite<'a> {
         if !self.options.loop_video || self.options.app.is_none() {
             bail!("playback needs a looping video and an app or web client");
         }
-        self.open_fixture("/long?sections=80&video=1&playback=1")
-            .await?;
+        self.open_fixture("/")
+            .await
+            .context("warm the Firefox stream")?;
+        self.open_fixture("/long?sections=80&video=1").await?;
         self.sleep(2_000).await;
         let cpu_before = self.watch.snapshot();
         let before = self.viewer.stream_counts();

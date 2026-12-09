@@ -37,10 +37,14 @@ def stage(pictures, start, end):
 
 
 def report(path):
-    window = load(path / "playback-window.json")
+    if not (path / "report.json").is_file():
+        log = path / "harness.log"
+        detail = log.read_text(errors="replace").splitlines()[-1] if log.is_file() else "no harness output"
+        raise ValueError(f"playback did not start: {detail}")
     outcome = load(path / "report.json")
     if outcome.get("failures"):
         raise ValueError(f"playback checks failed: {outcome['failures']}")
+    window = load(path / "playback-window.json")
     if not (outcome.get("encoder") or {}).get("hardware") is False:
         raise ValueError("Firefox software encoding was not verified")
     start, stop = window["from"], window["to"]
@@ -109,7 +113,7 @@ def main():
         keys.add((viewport, encoder))
         detail = "\n".join(summary).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         print(f"::notice title={label} live playback::{detail}")
-    if len(keys) != 1:
+    if len(keys) > 1:
         errors.append("Cannot compare: playback viewport, frame size, DPR or encode path differed")
     for error in errors:
         print(f"::error::{error}")

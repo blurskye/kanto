@@ -54,9 +54,6 @@ const report = media => fetch("/report", {method: "POST", body: JSON.stringify({
 if (query.get("video") === "1") {
   const video = document.createElement("video");
   video.id = "player";
-  if (query.get("playback") === "1") {
-    Object.assign(video.style, {top: "0", width: "100vw", height: "100vh", objectFit: "contain"});
-  }
   video.src = "/loop.webm";
   video.muted = true; video.loop = true; video.autoplay = true; video.playsInline = true;
   video.addEventListener("error", () => report("video error"), {once: true});

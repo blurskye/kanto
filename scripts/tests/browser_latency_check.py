@@ -91,11 +91,11 @@ def sync_video(ffmpeg, path):
     )
 
 
-def loop_video(ffmpeg, path, rate=30):
+def loop_video(ffmpeg, path):
     """Ten seconds of a moving test picture for the long page's video, which loops it."""
     subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-         "-f", "lavfi", "-i", f"testsrc2=s=640x360:r={rate}:d=10",
+         "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=10",
          "-c:v", "libvpx", "-b:v", "2M", "-an", str(path)],
         check=True, timeout=120,
     )

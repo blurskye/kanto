@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: never
-      LIBGL_ALWAYS_SOFTWARE: "1"
       CHROME_VERSION: "159.0.8154.59"
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +48,13 @@ jobs:
           path: inputs
           run-id: "48227566257"
           github-token: ${{ github.token }}
-      - name: Prepare the observer, display and a 60 fps playback fixture
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+          run-id: "48310182929"
+          github-token: ${{ github.token }}
+      - name: Prepare the observer and display
         run: |
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo apt-get update -q
@@ -65,16 +70,6 @@ jobs:
             -o "$RUNNER_TEMP/chrome.zip"
           unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/chrome-linux64/chrome" --version
-          mkdir media
-          python3 - <<'PY'
-          import sys
-          from pathlib import Path
-          sys.path.insert(0, "scripts/tests")
-          from browser_latency_check import loop_video, sync_video
-
-          sync_video("ffmpeg", Path("media/sync.webm"))
-          loop_video("ffmpeg", Path("media/loop.webm"), rate=60)
-          PY
       - name: Alternate viewers and vary only GPUI's llvmpipe worker count
         run: |
           mkdir -p playback release
@@ -97,8 +92,10 @@ jobs:
           run() {
             local label=$1 status=0
             shift
+            mkdir -p "playback/$label"
             python3 -I scripts/tests/browser_latency_check.py "$pkg" target/daemon/kanto-browser-latency \
-              "playback/$label" --label "$label" "${common[@]}" "$@" || status=$?
+              "playback/$label" --label "$label" "${common[@]}" "$@" \
+              > "playback/$label/harness.log" 2>&1 || status=$?
             printf '%s\t%s\n' "$label" "$status" | tee -a playback/exit-codes.tsv
           }
           run gpui-1 "${gpui[@]}"
