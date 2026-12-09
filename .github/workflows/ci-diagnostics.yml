@@ -17,7 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48263067121 -p 'report-proof-*-debian-stable' -p 'report-proof-*-no-mesa-debian-stable' -D "$reports/linux"
+          gh run download 48263067121 -n report-proof-x86_64-no-mesa-debian-stable -D "$reports/linux"
           python3 - "$reports" <<'PY'
           from collections import Counter
           import json
@@ -38,28 +38,11 @@ jobs:
               message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={title}::{message}")
 
-          for artifact in sorted((reports / "linux").iterdir()):
-              aggregate = load(artifact / "proof/report.json")
-              for run in aggregate.get("runs", []):
-                  folder = artifact / "proof" / run["label"]
-                  report = load(folder / "browser_launch_check/report.json")
-                  launch = report.get("scenarios", [])
-                  notes = []
-                  for case in launch[:3]:
-                      failures = Counter((f["step"], f["cause"], f["detail"]) for f in case.get("failures", []))
-                      notes.append(f"{case['name']}: {failures.most_common(2)}")
-                  log = folder / "browser_launch_check/daemon.log"
-                  if log.is_file():
-                      lines = log.read_text(errors="replace").splitlines()
-                      messages = [line for line in lines if re.search(
-                          r"Gtk:ERROR|Gdk.*error|cannot|error while loading|panic|"
-                          r"browser.*step=|launch failed|unable|symbol lookup|not permitted", line, re.I)]
-                      notes.extend(list(dict.fromkeys(messages))[:5])
-                  note(artifact.name, notes or excerpt(folder / "probe.log"))
-                  if "no-mesa" in artifact.name:
-                      gl = run.get("software_gl", {})
-                      note(artifact.name + " GL probe", [
-                          gl.get("renderer"), gl.get("exit"), gl.get("loaded"),
-                          *excerpt(folder / "software-gl/cage.log")[-4:],
-                      ])
+          folder = reports / "linux" / "proof" / "no-mesa-debian-stable-no-dri" / "software-gl"
+          if not folder.is_dir():
+              folder = next((reports / "linux").rglob("software-gl"))
+          for file in sorted(folder.glob("ld.*")):
+              lines = file.read_text(errors="replace").splitlines()
+              matched = [line for line in lines if re.search(r"libEGL_mesa|swrast_dri|libgallium", line)]
+              note(file.name, matched[:10] or lines[-2:])
           PY
