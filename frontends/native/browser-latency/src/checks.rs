@@ -154,6 +154,7 @@ impl Rect {
 struct Layout {
     origin: f64,
     width: f64,
+    scrollbar_gutter: f64,
     hover: Rect,
     press: Rect,
     field: Rect,
@@ -729,6 +730,7 @@ impl<'a> Suite<'a> {
             self.layout = Some(Layout {
                 origin: layout["origin"].as_f64().unwrap_or_default(),
                 width,
+                scrollbar_gutter: layout["scrollbarGutter"].as_f64().unwrap_or_default(),
                 hover: rect("hover"),
                 press: rect("press"),
                 field: rect("field"),
@@ -1155,7 +1157,7 @@ impl<'a> Suite<'a> {
         .await;
 
         self.drag_select(&layout).await?;
-        self.scrollbar_drag(&layout).await?;
+        self.scrollbar_drag().await?;
 
         // Wheel and touchpad on a fresh page, from the top.
         self.open_fixture("/").await?;
@@ -1434,13 +1436,16 @@ impl<'a> Suite<'a> {
         Ok(())
     }
 
-    async fn scrollbar_drag(&mut self, layout: &Layout) -> Result<()> {
+    async fn scrollbar_drag(&mut self) -> Result<()> {
         self.open_fixture("/").await?;
+        let layout = self.layout()?;
         let thumb = (layout.width - 6.0, 10.0);
         self.viewer.send(self.move_to(thumb));
         self.sleep(500).await;
         self.quiet().await;
         let start = self.current().await?;
+        self.viewer
+            .save_latest(&self.options.out.join("scrollbar-before.png"));
         self.viewer.send(self.button(thumb, true));
         self.sleep(40).await;
         let steps = 8;
@@ -1458,16 +1463,25 @@ impl<'a> Suite<'a> {
             .send(self.button((thumb.0, thumb.1 + 12.0 * f64::from(steps)), false));
         self.quiet().await;
         let end = self.current().await?;
+        self.viewer
+            .save_latest(&self.options.out.join("scrollbar-after.png"));
         let travelled = match (start.y, end.y) {
             (Some(from), Some(to)) => to - from,
             _ => 0.0,
         };
+        let dom_pointer = |picture: &Picture| picture.marker.map(|m| (m.x, m.y, m.downs));
         self.report.check(
             "drag the scrollbar",
             travelled > 100.0 && shown.len() >= steps as usize - 2,
             format!(
-                "the page moved {travelled:.0} px; {} of {steps} drag steps showed",
-                shown.len()
+                "the page moved {travelled:.0} px; {} of {steps} drag steps showed; \
+                 gutter {:.1} CSS px, attempted x {:.1}; \
+                 DOM (x, y, downs) {:?} before, {:?} after",
+                shown.len(),
+                layout.scrollbar_gutter,
+                thumb.0,
+                dom_pointer(&start),
+                dom_pointer(&end),
             ),
         );
         self.latency(

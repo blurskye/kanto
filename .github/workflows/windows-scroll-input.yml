@@ -1,0 +1,86 @@
+name: windows-scroll-input
+
+on:
+  push:
+    branches: [windows-scroll-input-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  inputs:
+    runs-on: windows-2025
+    timeout-minutes: 65
+    steps:
+      - name: Git keeps line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-windows-x86_64
+          path: inputs
+          run-id: "48269060400"
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmark-media
+          path: media
+          run-id: "48310182929"
+          github-token: ${{ github.token }}
+      - name: Build the instrumented benchmark
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon --target x86_64-pc-windows-msvc -p kanto-browser-latency
+      - name: Repeat the workload and record the scrollbar hit point
+        run: |
+          mkdir -p release benchmark
+          tar -xf inputs/kanto-windows-x86_64.tar.gz -C release
+          tool=target/x86_64-pc-windows-msvc/daemon/kanto-browser-latency.exe
+          status=0
+          for decode in auto software; do
+            code=0
+            python -I scripts/tests/browser_latency_check.py release/kanto-windows-x86_64 "$tool" \
+              "benchmark/$decode" --label "hosted-windows-scroll-input-$decode" --decoder "$decode" \
+              --benchmark-media media --no-sites || code=$?
+            printf '%s\t%s\n' "$decode" "$code" >> benchmark/exit-codes.tsv
+            if [[ $code -gt 1 ]]; then status=1; fi
+          done
+          exit "$status"
+      - name: Report scrollbar geometry and DOM pointer input
+        if: ${{ !cancelled() }}
+        run: |
+          python -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          missing = False
+          for mode in ("auto", "software"):
+              path = Path("benchmark") / mode / "report.json"
+              if not path.is_file():
+                  missing = True
+                  continue
+              report = json.loads(path.read_text())
+              check = next(check for check in report["checks"] if check["name"] == "drag the scrollbar")
+              print(f"::notice title=Windows scrollbar {mode}::{check['detail']}")
+          raise SystemExit(int(missing))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-scroll-input
+          path: benchmark
+          if-no-files-found: warn
+          retention-days: 14
