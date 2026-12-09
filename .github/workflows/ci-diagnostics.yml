@@ -6,49 +6,74 @@ on:
 permissions:
   actions: read
 jobs:
-  intel-refresh:
+  ui:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read Intel fixture refresh and scroll data, including failures and picture traces
+      - name: Read Chromium pipe diagnostics and the saved GPUI and web draws
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download 48317086367 -n intel-scroll-cadence -D "$reports"
+          for arch in x86_64 aarch64; do
+            gh run download 48324188998 -n "browser-ui-retry-$arch" -D "$reports/$arch"
+          done
           python3 - "$reports" <<'PY'
           import json
-          from math import ceil
           from pathlib import Path
+          import re
           import sys
 
-          def note(title, rows):
-              body = "\n".join(rows)[:3900]
+          root = Path(sys.argv[1])
+          redacted = re.compile(r"(?i)(?:\b(?:authorization|token|password|secret|api.?key)\b\s*[:=]\s*)\S+|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{10,}")
+          known = re.compile(r"failed|error|could not|timeout|apparmor|undefined symbol|not found|no such|thread [^ ]+ panicked|panic|exited|wayland|closed", re.I)
+
+          def note(title, lines):
+              body = "\n".join(redacted.sub("[redacted]", str(line))[:460] for line in lines)[:3500]
               print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
 
-          root = Path(sys.argv[1])
-          note("Intel refresh exit codes", [(root / "exit-codes.tsv").read_text().strip()])
-          for label in ("1-auto", "2-60", "3-60", "4-auto"):
-              folder = root / label
-              report = json.loads((folder / "report.json").read_text())
-              pictures = [json.loads(line) for line in (folder / "pictures.jsonl").read_text().splitlines()]
-              rows = list(report["notes"])
-              rows += [str(check) for check in report["checks"] if check["name"] in ("fixture", "scrolling with 60 Hz input")]
-              for load in report["loads"]:
-                  if "60 Hz input" not in load["name"]:
-                      continue
-                  start, stop = load["input_window_us"]
-                  delivered = sorted({p["captured"] for p in pictures
-                                      if p.get("captured") and start <= p["decoded"] < stop})
-                  gaps = sorted((b - a) / 1000 for a, b in zip(delivered, delivered[1:]))
-                  captured = f"{gaps[ceil(len(gaps) * .95) - 1]:.1f}/{gaps[-1]:.1f}" if gaps else "missing"
-                  stage = load["stage_p95_ms"]
-                  rows.append(f"{load['name']}: {load['shown']}/{load['sent']}, input {load['input_hz']:.2f} Hz, "
-                              f"viewport {load['fixture_viewport']}, encoded {load['stream_pictures_per_second']:.1f} Hz, "
-                              f"input p95 {load['p95_ms']:.1f} ms, capture gap p95/max {captured} ms, "
-                              f"stages p95: inject-to-capture {stage['engine total']}, encode {stage['encode']}, "
-                              f"decode {stage['decode']}")
-              note(label, rows)
+          for arch in ("x86_64", "aarch64"):
+              folder = root / arch
+              codes = folder / "exit-codes.tsv"
+              for mode in ("1-gpui", "1-web", "2-web", "2-gpui"):
+                  path = folder / mode
+                  report = path / "report.json"
+                  if report.is_file():
+                      data = json.loads(report.read_text())
+                      rows = [f"Draw path: {data.get('copies', {}).get('viewer')}; client={data['client']}"]
+                      if mode.endswith("-web"):
+                          note(f"{arch} {mode} setup", data["failures"][:12] + data["notes"][:8])
+                      else:
+                          for load in data["loads"]:
+                              if "60 Hz input" not in load["name"]:
+                                  continue
+                              roles = (load.get("cpu") or {}).get("roles", [])
+                              app = next((cpu for cpu in roles if cpu["role"] == "app"), {})
+                              times = load.get("stage_p95_ms") or {}
+                              rows.append(f"{load['name']}: app CPU {app.get('percent')}, main {app.get('main_thread_percent')}, "
+                                          f"decode threads {app.get('threads', [])[:3]}, H264 Hz {load.get('stream_pictures_per_second')}, "
+                                          f"decode p95 {times.get('decode')}, draw p95 {times.get('app draw')}")
+                      for load in data["loads"]:
+                          if "60 Hz input" not in load["name"]:
+                              continue
+                          gap = load["frame_interval_ms"]
+                          rows.append(f"{load['name']}: {load['shown']}/{load['sent']} answered; "
+                                      f"input {load['input_hz']} Hz; viewport {load['fixture_viewport']}; "
+                                      f"frame size {load['stream_frame_sizes']}; "
+                                      f"draws {load['pictures_per_second']} Hz; skipped {load['skipped']}; "
+                                      f"latency p50/p95 {load['p50_ms']}/{load['p95_ms']} ms; "
+                                      f"draw gap p95/max {gap['p95']}/{gap['max']} ms")
+                      note(f"{arch} {mode}", rows + data["failures"][:4])
+                  else:
+                      lines = [f"No report; exit codes: {codes.read_text().strip() if codes.is_file() else 'missing'}"]
+                      for name in ("app.log", "chromium.log", "web-driver.log", "daemon.log"):
+                          log = path / name
+                          if log.is_file():
+                              last = log.read_text(errors="replace").splitlines()
+                              interesting = [line for line in last if known.search(line)
+                                             and "pkarr" not in line and "VideoToolbox" not in line]
+                              lines += [f"{name}: {line}" for line in ((interesting[:3] + last[-9:]) if name == "web-driver.log" else (interesting or last)[-2:])]
+                      note(f"{arch} {mode}", lines)
           PY
