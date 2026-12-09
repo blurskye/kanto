@@ -287,13 +287,11 @@ prepare_stock() (
   fi
   printf 'Stock Firefox %s SHA-256: %s\n' "$release_file" "$digest"
   tar -xJf "$archive" -C "$stage/stock"
-  # The verified Mozilla payload is not a Nix binary. On NixOS without the
-  # conventional loader path, change only PT_INTERP in the staged ELF copies.
-  if [[ ! -e /lib64/ld-linux-x86-64.so.2 ]]; then
-    for executable in firefox firefox-bin; do
-      patchelf --set-interpreter "${AGENTFOX_STOCK_LOADER:?}" "$stage/stock/firefox/$executable"
-    done
-  fi
+  # The stock smoke uses Nix libraries via AGENTFOX_STOCK_LIBS. Pair those
+  # libraries with their own loader even when the runner also has a system one.
+  for executable in firefox firefox-bin; do
+    patchelf --set-interpreter "${AGENTFOX_STOCK_LOADER:?}" "$stage/stock/firefox/$executable"
+  done
   test -x "$stage/stock/firefox/firefox"
 )
 

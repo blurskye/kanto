@@ -1,0 +1,210 @@
+name: linux-engine
+
+# Resume the saved x86_64 object directory and rerun the engine smoke tests.
+on:
+  push:
+    branches: [linux-engine-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  NIX_EXPORT: /af/nix-ci
+  OUT: /af/out
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  engine-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    env:
+      ARCH: x86_64
+      PHASE: "1"
+      PREVIOUS: ""
+      REPORT: engine-x86_64-p1
+    steps: &engine-steps
+      - name: The earlier phase's state
+        if: env.PHASE != '1'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-state-${{ env.ARCH }}-p${{ env.PREVIOUS }}
+          path: ${{ runner.temp }}/previous
+      - name: The earlier run's states
+        if: env.PHASE == '1'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: engine-state-${{ env.ARCH }}-p*
+          path: ${{ runner.temp }}/earlier
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Phase
+        id: go
+        env:
+          RESUME_RUN: "48227566257"
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          run=no from='' from_run=$GITHUB_RUN_ID
+          if [[ $PHASE == 1 ]]; then
+            run=yes
+            if [[ -n $RESUME_RUN ]]; then
+              # The newest source and objdir that run kept.
+              for phase in 3 2 1; do
+                if [[ -f $RUNNER_TEMP/earlier/engine-state-$ARCH-p$phase/state ]]; then
+                  from=objdir-$ARCH-p$phase from_run=$RESUME_RUN
+                  break
+                fi
+              done
+              if [[ -z $from ]]; then
+                echo "::warning::run $RESUME_RUN kept no $ARCH engine objdir; building from the start"
+              fi
+            fi
+          elif [[ $(cat "$RUNNER_TEMP/previous/state" 2> /dev/null) == resume ]]; then
+            run=yes from=objdir-$ARCH-p$PREVIOUS
+          fi
+          { echo "run=$run"; echo "from=$from"; echo "from-run=$from_run"; } >> "$GITHUB_OUTPUT"
+          echo "engine $ARCH, phase $PHASE: run=$run, building on: ${from:-nothing}"
+      - name: Room on the runner
+        if: steps.go.outputs.run == 'yes'
+        run: |
+          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /usr/local/share/powershell /opt/microsoft /opt/az; do
+            if [[ -e $dir ]]; then sudo rm -rf "$dir" & fi
+          done
+          wait
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          room() { df --output=avail -B1G "$1" | tail -n 1 | tr -d ' '; }
+          sudo mkdir -p /af
+          if mountpoint -q /mnt && (( $(room /mnt) > $(room /) )); then
+            sudo mkdir -p /mnt/af /mnt/workspace
+            sudo mount --bind /mnt/af /af
+            sudo mount --bind /mnt/workspace "$GITHUB_WORKSPACE"
+          fi
+          sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
+          df -h / /mnt 2> /dev/null || df -h /
+      - name: Checkout
+        if: steps.go.outputs.run == 'yes'
+        uses: actions/checkout@v4
+      - name: Nix
+        if: steps.go.outputs.run == 'yes'
+        uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            max-jobs = auto
+            cores = 0
+            download-buffer-size = 268435456
+      - name: The run's Nix store export
+        if: steps.go.outputs.run == 'yes'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: nix-store
+          path: /af/nix-ci
+          run-id: "48227566257"
+          github-token: ${{ github.token }}
+      - name: Use it
+        if: steps.go.outputs.run == 'yes'
+        run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
+      - name: The objdir to build on
+        if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.go.outputs.from }}
+          path: /af/incoming
+          run-id: ${{ steps.go.outputs.from-run }}
+          github-token: ${{ github.token }}
+      - name: Unpack it
+        if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
+        run: bash scripts/linux-ci/engine.sh "$ARCH" /af/work unpack /af/incoming/source.tar.zst
+      # Stops by minute 290 of the job, leaving time to pack and upload.
+      - name: builder-engine.sh
+        id: build
+        if: steps.go.outputs.run == 'yes'
+        run: |
+          minutes=$(( 290 - ($(date +%s) - JOB_START) / 60 ))
+          bash scripts/linux-ci/engine.sh "$ARCH" /af/work run "$minutes"
+          state=$(cat /af/work/state)
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "- engine $ARCH, phase $PHASE: $state after $(( ($(date +%s) - JOB_START) / 60 )) min" >> "$GITHUB_STEP_SUMMARY"
+      - name: The engine archive
+        id: collect
+        if: steps.build.outputs.state == 'done'
+        run: bash scripts/linux-ci/engine.sh "$ARCH" /af/work collect /af/engine-out
+      - name: Upload it
+        if: steps.collect.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ env.ARCH }}
+          path: /af/engine-out
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+      # Kept also when the build finished or failed, so resume_run_id rebuilds only changes.
+      - name: Pack source and objdir
+        id: pack
+        if: ${{ !cancelled() && steps.build.outputs.state != '' }}
+        run: |
+          bash scripts/linux-ci/engine.sh "$ARCH" /af/work pack /af/outgoing/source.tar.zst
+          mkdir -p "$RUNNER_TEMP/state"
+          cp /af/work/state "$RUNNER_TEMP/state/state"
+      - name: Upload them
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: objdir-${{ env.ARCH }}-p${{ env.PHASE }}
+          path: /af/outgoing/source.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload the phase's state
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-state-${{ env.ARCH }}-p${{ env.PHASE }}
+          path: ${{ runner.temp }}/state
+          if-no-files-found: error
+          retention-days: 3
+      - name: The engine log
+        if: ${{ always() && steps.go.outputs.run == 'yes' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ env.REPORT }}
+          path: /af/work/engine-${{ env.ARCH }}.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Result
+        if: steps.go.outputs.run == 'yes'
+        run: bash scripts/linux-ci/engine.sh "$ARCH" /af/work verdict
+
+  engine-x86_64-p2:
+    needs: [engine-x86_64]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    env:
+      ARCH: x86_64
+      PHASE: "2"
+      PREVIOUS: "1"
+      REPORT: engine-x86_64-p2
+    steps: *engine-steps
+
+  engine-x86_64-p3:
+    needs: [engine-x86_64-p2]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 358
+    env:
+      ARCH: x86_64
+      PHASE: "3"
+      PREVIOUS: "2"
+      REPORT: engine-x86_64-p3
+    steps: *engine-steps
