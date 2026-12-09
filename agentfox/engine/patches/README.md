@@ -171,9 +171,12 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
     The engine is built without ONNX Runtime (`mozconfig`), and the
     packaging drops libmozinference, which only the local-model backend
     loads.
+34. `0034-no-smart-window-prompt-sync.patch` — excludes the disabled Smart
+    Window's prompt collection from Remote Settings app defaults and
+    background synchronization, including startup bundles.
 
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay
-all thirty-three patches to tree `cc5481613e6b23264d3f5861a327b866900af660` before
+all thirty-four patches to tree `a18c5e148d6795a2d6329e59feadbfa30e1536b6` before
 publication. Patch files are MPL-2.0; modified Firefox files retain upstream
 license headers.

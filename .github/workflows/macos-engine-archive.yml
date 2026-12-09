@@ -15,7 +15,7 @@ defaults:
 jobs:
   apple-silicon:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - name: Read the completed stage-two checkpoint
         uses: actions/download-artifact@v4
@@ -126,6 +126,11 @@ jobs:
           bash scripts/winmac/engine.sh "$WORK" unpack "$RUNNER_TEMP/incoming/source.tar.zst"
           bash scripts/winmac/engine.sh "$WORK" prepare
           bash scripts/winmac/engine.sh "$WORK" bootstrap
+      - name: Rebuild the changed Remote Settings module
+        timeout-minutes: 40
+        run: |
+          bash scripts/winmac/engine.sh "$WORK" build 35
+          test "$(cat "$WORK/state")" = "done"
       - name: Stage and archive AgentFox.app
         timeout-minutes: 20
         run: |
