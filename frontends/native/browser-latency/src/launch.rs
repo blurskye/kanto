@@ -41,7 +41,7 @@ use kanto_client::{
 use kanto_contracts::browser::*;
 use kanto_live::{
     input::{self, WheelDelta},
-    native::{Pipeline, MAX_BACKLOG},
+    native::{InputChannel, Pipeline, MAX_BACKLOG},
     Output,
 };
 use serde_json::{json, Value};
@@ -324,6 +324,7 @@ struct Watch {
     seen: Arc<Mutex<Seen>>,
     reader: tokio::task::JoinHandle<()>,
     peer: tokio::task::JoinHandle<()>,
+    channel: InputChannel,
 }
 
 impl Drop for Watch {
@@ -420,8 +421,9 @@ impl Watch {
             seen,
             reader,
             peer: tokio::spawn(work),
+            channel,
         };
-        wait(COMMAND_LIMIT, || channel.is_open().then_some(()))
+        wait(COMMAND_LIMIT, || watch.channel.is_open().then_some(()))
             .await
             .ok_or_else(|| {
                 Missed::new("stream", "no_input_channel", "the live peer did not open")
