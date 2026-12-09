@@ -1,0 +1,148 @@
+name: intel-daemon
+
+# Validate the production daemon job without restarting the browser engine builds.
+on:
+  push:
+    branches: [winmac-intel-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kanto:
+    strategy:
+      matrix:
+        include:
+          - os: macos-26-intel
+            target: macos-x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.target == 'macos-x86_64' && 350 || 180 }}
+    steps:
+      - name: Git keeps line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@v2
+      - uses: cargo-bins/cargo-binstall@main
+      - name: dx (the workspace pins dioxus 0.7.10)
+        run: cargo binstall -y --force dioxus-cli@0.7.10
+      # sync-temp-repo.sh trims Cargo.lock without cargo; cargo settles it once here (it
+      # only drops what the trimmed workspace no longer needs), then everything is locked.
+      - name: Cargo.lock as cargo settles it
+        run: |
+          cargo metadata --format-version 1 > /dev/null
+          if ! git diff --quiet Cargo.lock; then
+            echo "::warning::cargo changed the trimmed Cargo.lock"
+            git diff --stat Cargo.lock
+          fi
+      - name: Dependencies
+        run: cargo fetch --locked
+      # dx strips the daemon with the toolchain's rust-objcopy. On macOS that loads
+      # @rpath/libLLVM.dylib from rustlib/<host>/lib, but the toolchain keeps LLVM in its
+      # own lib (dx's LD_LIBRARY_PATH hint means nothing to macOS), so it gets a link there.
+      - name: rust-objcopy finds LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sysroot=$(rustc --print sysroot)
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          objcopy=$sysroot/lib/rustlib/$host/bin/rust-objcopy
+          if ! "$objcopy" --version > /dev/null 2>&1; then
+            llvm=$(find "$sysroot/lib" -name 'libLLVM*.dylib' ! -path "*/rustlib/$host/lib/*" | sort | head -n 1)
+            if [[ -z $llvm ]]; then
+              echo "::error::no libLLVM dylib under $sysroot/lib for rust-objcopy"
+              exit 1
+            fi
+            mkdir -p "$sysroot/lib/rustlib/$host/lib"
+            ln -sf "$llvm" "$sysroot/lib/rustlib/$host/lib/libLLVM.dylib"
+          fi
+          "$objcopy" --version | head -n 1
+      - name: ONNX Runtime v1.28.0 (Intel macOS)
+        if: matrix.target == 'macos-x86_64'
+        run: |
+          # ort-sys rc.13 has no x86_64-apple-darwin distribution. Use Microsoft's
+          # full CPU runtime; upstream CMake owns the transitive link dependencies.
+          commit=da9b5e364c465de65c49d91e696cd6485270757f
+          cd "$RUNNER_TEMP"
+          curl --fail --location --retry 3 \
+            "https://codeload.github.com/microsoft/onnxruntime/tar.gz/$commit" -o onnxruntime.tar.gz
+          echo 'bf6f1db69e3bc7d075f97d1bd7271ce7b062b9ba33d8a3ffb82638ad57331f9f  onnxruntime.tar.gz' |
+            shasum -a 256 --check
+          tar -xzf onnxruntime.tar.gz
+          cmake -S "onnxruntime-$commit/cmake" -B onnxruntime-build -G Ninja \
+            --compile-no-warning-as-error -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DFETCHCONTENT_TRY_FIND_PACKAGE_MODE=NEVER -DBUILD_SHARED_LIBS=OFF \
+            -Donnxruntime_BUILD_SHARED_LIB=ON -Donnxruntime_BUILD_UNIT_TESTS=OFF
+          cmake --build onnxruntime-build --target onnxruntime --parallel "$(sysctl -n hw.ncpu)"
+          lipo -verify_arch x86_64 onnxruntime-build/libonnxruntime.1.dylib
+          # With these set, ort-sys links -lonnxruntime from this directory instead of
+          # trying its prebuilt download.
+          { echo "ORT_LIB_PATH=$RUNNER_TEMP/onnxruntime-build"; echo "ORT_PREFER_DYNAMIC_LINK=1"; } >> "$GITHUB_ENV"
+      - name: Daemon
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ $TARGET == macos-x86_64 ]]; then
+            # The v1.28.0 dylib's install name is @rpath/libonnxruntime.1.dylib.
+            export CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS='-C link-arg=-Wl,-rpath,@executable_path/lib'
+          fi
+          dx build --package kanto-web --platform web --renderer web --release --profile daemon \
+            --frozen --fullstack true --force-sequential --codesign false
+          # The bundle goes to the check job, which packages it with the browser; pkg is the
+          # daemon alone, for this job's audit.
+          bundle="$RUNNER_TEMP/kanto/bundle"
+          mkdir -p "$RUNNER_TEMP/kanto"
+          cp -R target/dx/kanto-web/release/web "$bundle"
+          if [[ $TARGET == macos-x86_64 ]]; then
+            otool -L "$bundle/server" | awk '$1 == "@rpath/libonnxruntime.1.dylib" { found=1 } END { exit !found }'
+            mkdir -p "$bundle/lib"
+            cp -L "$ORT_LIB_PATH/libonnxruntime.1.dylib" "$bundle/lib/"
+          fi
+          python -I scripts/winmac/package-daemon.py "$bundle" "$RUNNER_TEMP/kanto/pkg"
+      - name: agentfox and kanto-browser-latency
+        if: ${{ !cancelled() }}
+        run: |
+          exe='' out=target/daemon
+          if [[ $RUNNER_OS == Windows ]]; then
+            # These two carry the C runtime inside them (no DLLs beside agentfox in browser/).
+            # The daemon cannot: ort-sys's prebuilt ONNX Runtime is built for the DLL runtime,
+            # so package-daemon.py puts those DLLs beside it. With --target, RUSTFLAGS
+            # leaves build scripts alone.
+            exe=.exe out=target/x86_64-pc-windows-msvc/daemon
+            RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --profile daemon \
+              --target x86_64-pc-windows-msvc -p agentfox -p kanto-browser-latency
+          else
+            cargo build --locked --profile daemon -p agentfox -p kanto-browser-latency
+          fi
+          mkdir -p "$RUNNER_TEMP/kanto/bins"
+          cp "$out/agentfox$exe" "$out/kanto-browser-latency$exe" "$RUNNER_TEMP/kanto/bins/"
+      # One tarball keeps the executables' permissions, which artifacts drop.
+      - name: Pack
+        id: pack
+        run: tar -C "$RUNNER_TEMP" -cf kanto.tar kanto
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kanto-${{ matrix.os }}
+          path: kanto.tar
+          if-no-files-found: error
+          retention-days: 7
+      # Last, so the check job still gets the programs when this finds something.
+      - name: Nothing loaded from outside the app but the OS
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        run: python -I scripts/winmac/bundle-audit.py "$RUNNER_TEMP/kanto"
