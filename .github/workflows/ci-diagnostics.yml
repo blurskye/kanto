@@ -6,14 +6,14 @@ on:
 permissions:
   actions: read
 jobs:
-  mac-cadence:
+  capture-cadence:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Compare saved macOS input, capture, encode, and decode stages
+      - name: Locate cadence gaps in the saved macOS picture traces
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
@@ -22,33 +22,35 @@ jobs:
           done
           python3 - "$reports" <<'PY'
           import json
-          import sys
+          from math import ceil
           from pathlib import Path
+          import sys
+
+          def gaps(timestamps):
+              timestamps = sorted(timestamps)
+              gaps_ms = sorted((b - a) / 1000 for a, b in zip(timestamps, timestamps[1:]))
+              if not gaps_ms:
+                  return "no data"
+              return f"{gaps_ms[ceil(len(gaps_ms) * .95) - 1]:.1f}/{gaps_ms[-1]:.1f}"
 
           root = Path(sys.argv[1])
-          stages = ("to daemon", "daemon queue", "input helper", "engine total",
-                    "engine to paint", "paint to capture", "encode", "relay", "to viewer", "decode")
-
-          def show(values):
-              # Rows use the headings from report.rs.
-              return ", ".join(f"{stage}={values[stage]:.1f}" for stage in stages if values.get(stage) is not None)
-
-          def note(title, lines):
-              body = "\n".join(lines)
-              print(f"::notice title={title}::" + body.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))
-
+          stamps = ("captured", "encoded", "received", "decoded")
           for target in ("macos-x86_64", "macos-arm64"):
               for mode in ("auto", "software"):
-                  data = json.loads((root / target / mode / "report.json").read_text())
-                  rows = []
-                  for load in data["loads"]:
+                  folder = root / target / mode
+                  report = json.loads((folder / "report.json").read_text())
+                  pictures = [json.loads(line) for line in (folder / "pictures.jsonl").read_text().splitlines()]
+                  details = [line for line in report["notes"] if "animation callbacks" in line]
+                  for load in report["loads"]:
                       if "60 Hz input" not in load["name"]:
                           continue
-                      rows.extend([
-                          f"{load['name']}: end-of-motion lag {load['stop_lag_ms']} ms, "
-                          f"growth {load['growth_ms']} ms",
-                          "Stage p50 ms: " + show(load["stage_medians_ms"]),
-                          "Stage p95 ms: " + show(load["stage_p95_ms"]),
-                      ])
-                  note(f"{target} {mode} scroll stages", rows)
+                      start, stop = load["input_window_us"]
+                      window = [p for p in pictures if start <= p["decoded"] < stop]
+                      gaps_by_stage = ", ".join(
+                          f"{stage} {gaps(p[stage] for p in window if p.get(stage))}" for stage in stamps
+                      )
+                      details.append(f"{load['name']}: {len(window)} frames; gaps p95/max ms: {gaps_by_stage}")
+
+                  body = "\n".join(details).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::notice title={target} {mode} capture cadence::{body}")
           PY
