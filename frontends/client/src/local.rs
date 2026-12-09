@@ -202,6 +202,8 @@ impl LocalInstallation {
         #[cfg(windows)]
         let builder = reqwest::Client::builder().windows_named_pipe(self.directory.pipe_name()?);
         Ok(builder
+            // This HTTP client only uses the installation's protected socket or pipe.
+            .tls_certs_only([])
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

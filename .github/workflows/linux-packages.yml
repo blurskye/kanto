@@ -20,7 +20,7 @@ defaults:
     shell: bash
 
 jobs:
-  drivers:
+  tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -79,31 +79,23 @@ jobs:
           path: /af/lock
           run-id: "48227566257"
           github-token: ${{ github.token }}
-      - name: Build the portable AgentFox driver
+      - name: Build the latency tool with the local socket fix
         run: |
           cp /af/lock/Cargo.lock Cargo.lock
           mkdir -p "$OUT"
           nix develop .#linux-compat -c bash -euo pipefail -s <<'BASH'
           triple=$ARCH-unknown-linux-gnu
-          cargo build --locked --release --target "$triple" -p agentfox
-          install -m755 "target/$triple/release/agentfox" "$OUT/agentfox"
-          "$KANTO_LLVM_STRIP" -- "$OUT/agentfox"
-          if LC_ALL=C grep -aqF /nix/store/ "$OUT/agentfox"; then
-            echo "::error::AgentFox still contains a Nix store path"
-            exit 1
-          fi
-          tar -C "$OUT" -cf "$OUT/driver.tar" agentfox
+          cargo build --locked --release --target "$triple" -p kanto-browser-latency
+          tar -C "target/$triple/release" -cf "$OUT/latency-tool.tar" kanto-browser-latency
           BASH
-      - name: Upload the driver
+      - name: Upload the latency tool
         uses: actions/upload-artifact@v4
         with:
-          name: agentfox-driver-${{ env.ARCH }}
-          path: /af/out/driver.tar
+          name: repaired-latency-tool-${{ env.ARCH }}
+          path: /af/out/latency-tool.tar
           if-no-files-found: error
 
   package-x86_64:
-    needs: drivers
-    if: ${{ !cancelled() && needs.drivers.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -143,6 +135,8 @@ jobs:
         with:
           name: agentfox-driver-${{ env.ARCH }}
           path: /af/driver
+          run-id: "48250588378"
+          github-token: ${{ github.token }}
       - name: The x86_64 package, whose daemon writes this one's bundle.json
         if: env.WRITER != ''
         uses: actions/download-artifact@v4
@@ -188,8 +182,7 @@ jobs:
     steps: *package-steps
 
   proof-x86_64:
-    needs: package-x86_64
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
+    needs: [package-x86_64, tools]
     strategy:
       fail-fast: false
       matrix:
@@ -223,13 +216,21 @@ jobs:
           run-id: "48227566257"
           github-token: ${{ github.token }}
       - *unpack
+      - &repaired-tool
+        name: Use the local-socket latency tool
+        uses: actions/download-artifact@v4
+        with:
+          name: repaired-latency-tool-${{ env.ARCH }}
+          path: /af/latency-tool
+      - &replace-tool
+        name: Unpack the new latency tool
+        run: tar -xf /af/latency-tool/latency-tool.tar -C "/af/in/bins-$ARCH" kanto-browser-latency
       - name: Clean-container proof
         run: bash scripts/linux-ci/round.sh proof "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "$IMAGE"
       - *report
 
   proof-aarch64:
-    needs: package-aarch64
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
+    needs: [package-aarch64, tools]
     strategy:
       fail-fast: false
       matrix:
@@ -246,8 +247,7 @@ jobs:
     steps: *proof-steps
 
   host-x86_64:
-    needs: package-x86_64
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
+    needs: [package-x86_64, tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
@@ -267,6 +267,8 @@ jobs:
           run-id: "48227566257"
           github-token: ${{ github.token }}
       - *unpack
+      - *repaired-tool
+      - *replace-tool
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
       # the desktop app's run can draw with lavapipe.
       - name: Mesa
@@ -279,11 +281,30 @@ jobs:
       - *report
 
   host-aarch64:
-    needs: package-aarch64
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
+    needs: [package-aarch64, tools]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 200
     env:
       ARCH: aarch64
       REPORT: host-aarch64
     steps: *host-steps
+
+  first-stream:
+    needs: package-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      ARCH: x86_64
+      REPORT: first-stream
+    steps:
+      - *room
+      - *checkout
+      - *pkg-get
+      - *bins-get
+      - *unpack
+      - name: Try the raw packaged browser stream before the longer checks
+        run: |
+          mkdir -p "$OUT/report/probe"
+          timeout --kill-after=10s 8m bash scripts/check-browser-package.sh /af/in/pkg-x86_64 \
+            "$OUT/report/probe" --input /af/in/bins-x86_64/kanto-browser-input
+      - *report

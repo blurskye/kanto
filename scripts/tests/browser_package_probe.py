@@ -534,7 +534,7 @@ def grim_shot(grim, runtime, path):
 
 
 def run_agentfox(browser, out, args, report):
-    work = Path(tempfile.mkdtemp(prefix="kbp."))
+    work = Path(tempfile.mkdtemp(prefix="kbp.")).resolve()
     runtime = work / "run"
     runtime.mkdir(mode=0o700)
     home = work / "home"
@@ -561,6 +561,7 @@ def run_agentfox(browser, out, args, report):
     try:
         started = embed.call(
             "start", timeout=90,
+            profile_root=str(work),
             profile_dir=str(work / "profile"), downloads_dir=str(work / "downloads"),
             screenshots_dir=str(work / "screenshots"),
         )
