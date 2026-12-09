@@ -816,7 +816,7 @@ impl Composer {
     ) -> bool {
         let keystroke = &event.keystroke;
         let modifiers = keystroke.modifiers;
-        if modifiers.secondary() && !modifiers.shift && !modifiers.alt {
+        if modifiers.secondary(cx) && !modifiers.shift && !modifiers.alt {
             if panel == Category::Model && keystroke.key == "d" && !self.effort_focus {
                 if let Some(choice) = self
                     .visible_choices(Category::Model, cx)
