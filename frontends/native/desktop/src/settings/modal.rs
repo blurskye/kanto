@@ -265,7 +265,7 @@ fn dialog<T: 'static>(
         card = card.child(
             div()
                 .id("settings-dialog-body")
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .p(px(16.))

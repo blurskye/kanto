@@ -612,7 +612,7 @@ impl DesktopTab {
             )
             .child(
                 div()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .min_w_0()
                     .single_line()
                     .text_color(theme.secondary)

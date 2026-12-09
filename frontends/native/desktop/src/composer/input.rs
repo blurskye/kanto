@@ -19,6 +19,7 @@ use kanto_contracts::{
 use kanto_frontend_shared::conversations::chips::{self, Chip, ChipKind, DeleteDirection};
 use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -342,7 +343,7 @@ struct Shaped {
 #[derive(Clone)]
 struct Line {
     start: usize,
-    shaped: WrappedLine,
+    shaped: Rc<WrappedLine>,
     top: Pixels,
 }
 
@@ -892,7 +893,9 @@ impl TextInput {
                 .iter()
                 .fold(0_usize, |bytes, entry| match entry {
                     gpui::ClipboardEntry::String(text) => bytes.saturating_add(text.text().len()),
-                    gpui::ClipboardEntry::Image(_) => bytes,
+                    gpui::ClipboardEntry::Image(_) | gpui::ClipboardEntry::ExternalPaths(_) => {
+                        bytes
+                    }
                 });
             let range = self.whole_chips(
                 self.marked_range
@@ -1412,7 +1415,7 @@ impl TextInput {
             let length = line.text.len();
             built.push(Line {
                 start,
-                shaped: line,
+                shaped: Rc::new(line),
                 top,
             });
             top += line_height * rows as f32;

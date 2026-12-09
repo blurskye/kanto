@@ -154,8 +154,7 @@ impl ConnectorsPage {
                     }
                     cx.notify();
                 });
-            })
-            .ok();
+            });
             this.update(cx, |page, cx| {
                 if let Some(message) = message {
                     crate::toast::show(message, cx);

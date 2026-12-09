@@ -629,7 +629,7 @@ impl Dashboard {
                 if *cost > 0 && !day.uncounted {
                     stack = stack.child(
                         div()
-                            .flex_grow()
+                            .flex_grow_1()
                             .flex_basis(px(0.))
                             .min_h(px(1.))
                             .h(px((BARS - BAR_LABEL) * *cost as f32 / peak))

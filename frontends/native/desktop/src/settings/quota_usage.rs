@@ -906,7 +906,7 @@ fn cost_by_type(parts: &CostPartTotals, theme: Theme) -> Option<Div> {
         let color = series_color(index, theme);
         bar = bar.child(
             div()
-                .flex_shrink()
+                .flex_shrink_1()
                 .min_w(px(2.))
                 .w(relative(value as f32 / total as f32))
                 .h_full()

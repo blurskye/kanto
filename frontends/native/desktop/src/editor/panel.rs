@@ -238,7 +238,7 @@ impl EditorTab {
         };
         div()
             .relative()
-            .flex_shrink()
+            .flex_shrink_1()
             .min_h_0()
             .h(height)
             .overflow_hidden()

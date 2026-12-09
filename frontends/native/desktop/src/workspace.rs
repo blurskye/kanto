@@ -1739,7 +1739,7 @@ impl Workspace {
         key_trace(|| {
             format!(
                 "key-decision: {} editable={editable} resolution={resolution:?}",
-                event.keystroke.unparse()
+                event.keystroke.unparse(cx.platform_info().os)
             )
         });
         if resolution != Resolution::Pass {
@@ -1805,7 +1805,7 @@ impl Workspace {
             key_trace(|| {
                 format!(
                     "key-trace: {} focus={} leader={} settings={}",
-                    event.keystroke.unparse(),
+                    event.keystroke.unparse(cx.platform_info().os),
                     if lost { "lost" } else { "kept" },
                     this.leader,
                     this.settings.is_some(),
@@ -1827,7 +1827,7 @@ impl Workspace {
         }
         if key_tracing() {
             // The state once the key has been handled, so a trace shows what the key did.
-            let stroke = event.keystroke.unparse();
+            let stroke = event.keystroke.unparse(cx.platform_info().os);
             let workspace = workspace.downgrade();
             window.defer(cx, move |window, cx| {
                 if let Some(workspace) = workspace.upgrade() {

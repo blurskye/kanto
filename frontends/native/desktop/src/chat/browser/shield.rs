@@ -57,7 +57,7 @@ pub(crate) fn load(connection: NativeConnection, cx: &mut App) {
     let pending = net::spawn(cx, async move { connection.browser_adblock().await });
     cx.spawn(async move |cx| {
         if let Ok(Ok(settings)) = pending.await {
-            cx.update(|cx| AdblockStore::take(cx, settings)).ok();
+            cx.update(|cx| AdblockStore::take(cx, settings));
         }
     })
     .detach();
@@ -124,8 +124,7 @@ pub(crate) fn change(
                     done(false, cx);
                 }
             }
-        })
-        .ok();
+        });
     })
     .detach();
 }

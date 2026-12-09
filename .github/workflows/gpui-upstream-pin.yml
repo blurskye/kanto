@@ -27,8 +27,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.0"
-      - uses: ilammy/setup-nasm@v1
-        if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux desktop build dependencies
         if: runner.os == 'Linux'
@@ -48,10 +46,10 @@ jobs:
           import sys
 
           command = ["cargo", "check", "--locked", "--color", "never", "-p", "kanto-desktop-native", "--message-format=json"]
-          process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace")
           recent = deque(maxlen=30)
           cargo_errors = []
-          diagnostics = {}
+          diagnostics = []
           current_error = None
           for line in process.stdout:
               try:
@@ -72,21 +70,24 @@ jobs:
               if diagnostic["level"] == "error":
                   span = next((span for span in diagnostic["spans"] if span["is_primary"]), None)
                   location = ""
-                  if span and span["file_name"].startswith("frontends/native/desktop/"):
-                      location = f" file={span['file_name']},line={span['line_start']}"
-                  diagnostics.setdefault(diagnostic["message"], location)
+                  if span:
+                      path = span["file_name"].replace(chr(92), "/")
+                      if path.startswith("frontends/native/desktop/"):
+                          location = f" file={path},line={span['line_start']}"
+                  diagnostics.append((location, diagnostic["message"]))
 
           def escape(message):
               return message.replace("%", "%25").replace("\n", "%0A").replace("\r", "%0D")
 
           status = process.wait()
           if status:
-              for message, location in list(diagnostics.items())[:8]:
+              for location, message in diagnostics[:8]:
                   print(f"::error{location}::{escape(message)}", flush=True)
-              if cargo_errors or not diagnostics:
+              if not diagnostics:
                   detail = "\n\n".join("\n".join(error) for error in cargo_errors) or "\n".join(recent)
                   print(f"::error title=Cargo check::{escape(detail.strip()[:7500])}", flush=True)
               if len(diagnostics) > 8:
-                  remaining = "\n".join(list(diagnostics)[8:])
-                  print(f"::notice title=Additional compiler errors::{escape(remaining[:7500])}", flush=True)
+                  for index in range(8, min(len(diagnostics), 48), 8):
+                      remaining = "\n".join(f"{location.strip()}: {message}" for location, message in diagnostics[index:index + 8])
+                      print(f"::notice title=Additional compiler errors {index + 1}::{escape(remaining[:7500])}", flush=True)
           sys.exit(status)

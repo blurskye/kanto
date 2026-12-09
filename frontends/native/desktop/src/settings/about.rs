@@ -492,7 +492,7 @@ impl AboutPage {
             });
             if cleared && updated.is_err() {
                 // Settings may have reopened and rendered the old pending ID.
-                cx.update(|cx| cx.refresh_windows()).ok();
+                cx.refresh();
             }
         })
         .detach();

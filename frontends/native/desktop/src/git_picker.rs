@@ -75,7 +75,7 @@ impl GitPicker {
                 let connection = connection.clone();
                 let scope = scope.clone();
                 let pending = pending.clone();
-                let Ok(work) = cx.update(|cx| {
+                let work = cx.update(|cx| {
                     net::spawn(cx, async move {
                         let client = git_client(connection, &scope).await?;
                         let selection = GitSelection::new(scope.chat_id);
@@ -99,9 +99,7 @@ impl GitPicker {
                         };
                         Ok::<_, ClientError>((metadata, outcome))
                     })
-                }) else {
-                    break;
-                };
+                });
                 let result = work.await;
                 let retry = this.update(cx, |picker, cx| {
                     match result {

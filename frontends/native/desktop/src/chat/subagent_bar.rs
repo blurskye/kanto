@@ -607,13 +607,16 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
-        let state = self.subagent_bar.as_ref()?.read(cx);
+        let bar = self.subagent_bar.as_ref()?;
+        let state = bar.read(cx);
         if !state.visible() {
             return None;
         }
         if state.focus_when_armed.replace(false) && state.armed {
-            window.focus(&state.toggle, cx);
+            let toggle = state.toggle.clone();
+            window.focus(&toggle, cx);
         }
+        let state = bar.read(cx);
         let viewing = state.viewing.clone();
         let open = state.open;
         let live = state.agents.iter().filter(|agent| agent.live).count();

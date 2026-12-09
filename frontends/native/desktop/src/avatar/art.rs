@@ -238,8 +238,7 @@ pub(super) fn body_image(key: &Key, view: EntityId, cx: &mut App) -> Option<Arc<
                 for view in views {
                     cx.notify(view);
                 }
-            })
-            .ok();
+            });
         })
         .detach();
     }
