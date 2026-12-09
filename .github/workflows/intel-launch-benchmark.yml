@@ -1,0 +1,65 @@
+name: intel-launch-benchmark
+on:
+  push:
+    branches: [intel-launch-benchmark-ci]
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  launch:
+    runs-on: macos-26-intel
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The smoke-tested Intel release package
+        uses: actions/download-artifact@v4
+        with:
+          name: package-macos-x86_64
+          path: inputs/package
+          run-id: "48305143497"
+          github-token: ${{ github.token }}
+      - name: The fresh-connection launch tool
+        uses: actions/download-artifact@v4
+        with:
+          name: latency-tool-macos-26-intel
+          path: inputs/tool
+          run-id: "48290106391"
+          github-token: ${{ github.token }}
+      - name: Measure startup, parallel launch, and recovery with runner-load samples
+        run: |
+          mkdir -p launch package tool
+          tar -xzf inputs/package/kanto-macos-x86_64.tar.gz -C package
+          tar -xf inputs/tool/latency-tool.tar -C tool
+          {
+            sw_vers
+            sysctl machdep.cpu.brand_string hw.ncpu hw.memsize
+            system_profiler SPDisplaysDataType
+          } > launch/machine.txt
+          (
+            while :; do
+              date -u +%FT%TZ
+              sysctl -n vm.loadavg
+              sleep 2
+            done
+          ) > launch/runner-load.log &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true; wait "$sampler" 2>/dev/null || true' EXIT
+          python -I scripts/tests/browser_launch_check.py package/kanto-macos-x86_64 \
+            tool/kanto-browser-latency launch --label gh-intel-startup-benchmark \
+            --cycles 12 --rounds 4 --time-limit 45 --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: intel-launch-benchmark
+          path: launch
+          if-no-files-found: warn
+          retention-days: 14
