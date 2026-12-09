@@ -13,7 +13,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Read both Linux GPUI and Chromium benchmark artifacts
+      - name: Find the Chromium startup error and GPUI CPU and draw timing
         run: |
           set -euo pipefail
           reports="$RUNNER_TEMP/kanto-reports"
@@ -43,6 +43,18 @@ jobs:
                   if report.is_file():
                       data = json.loads(report.read_text())
                       rows = [f"Draw path: {data.get('copies', {}).get('viewer')}"]
+                      if mode.endswith("-web"):
+                          note(f"{arch} {mode} setup", data["failures"][:12] + data["notes"][:8])
+                      else:
+                          for load in data["loads"]:
+                              if "60 Hz input" not in load["name"]:
+                                  continue
+                              roles = (load.get("cpu") or {}).get("roles", [])
+                              app = next((cpu for cpu in roles if cpu["role"] == "app"), {})
+                              times = load.get("stage_p95_ms") or {}
+                              rows.append(f"{load['name']}: app CPU {app.get('percent')}, main {app.get('main_thread_percent')}, "
+                                          f"decode threads {app.get('threads', [])[:3]}, H264 Hz {load.get('stream_pictures_per_second')}, "
+                                          f"decode p95 {times.get('decode')}, draw p95 {times.get('app draw')}")
                       for load in data["loads"]:
                           if "60 Hz input" not in load["name"]:
                               continue
@@ -59,6 +71,6 @@ jobs:
                               last = log.read_text(errors="replace").splitlines()
                               interesting = [line for line in last if known.search(line)
                                              and "pkarr" not in line and "VideoToolbox" not in line]
-                              lines += [f"{name}: {line}" for line in (interesting or last)[-3:]]
+                              lines += [f"{name}: {line}" for line in (last[:8] if name == "web-driver.log" else (interesting or last)[-2:])]
                       note(f"{arch} {mode}", lines)
           PY
