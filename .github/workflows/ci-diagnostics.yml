@@ -15,13 +15,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      SOURCE_RUN: "48227566257"
+      SOURCE_RUN: "48248989839"
     steps:
       - name: Read the saved public CI reports
         run: |
           reports="$RUNNER_TEMP/kanto-reports"
-          gh run download "$SOURCE_RUN" -n report-engine-x86_64-p1 -D "$reports/engine"
-          gh run download "$SOURCE_RUN" -n report-flutter -D "$reports/flutter"
           gh run download "$SOURCE_RUN" -n report-package-x86_64 -D "$reports/package"
           python3 - "$reports" <<'PY'
           from pathlib import Path
@@ -47,24 +45,7 @@ jobs:
               escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::notice title={title}::{escaped}")
 
-          engine = read("engine", "*.log")
-          section = engine.partition("=== smoke-shields-weston ===")[2].partition("\nSTEP smoke-shields-weston")[0]
-          engine_lines = section.splitlines()
-          indices = set()
-          for index, line in enumerate(engine_lines):
-              if "GLIBC_ABI_GNU2_TLS" in line or re.match(r"(?:Error|AssertionError):", line):
-                  indices.update(range(max(0, index - 1), min(len(engine_lines), index + 2)))
-          report("Linux x86_64 Weston smoke", [engine_lines[i] for i in sorted(indices)])
-
-          flutter = read("flutter", "flutter.log")
-          flutter_lines = flutter.splitlines()
-          explicit = [line for line in flutter_lines if re.search(
-              r"\[E\]|expected:|actual:|exception caught|to run this test again|error:", line, re.I
-          )]
-          failure_progress = [line for line in flutter_lines if re.search(r"\+\d+\s+-[1-9]\d*:", line)]
-          report("Flutter failing test", explicit + failure_progress[:3])
-
-          packaging = read("package", "round.log").partition("=== package ===")[2]
+          packaging = read("package", "round.log").partition("=== package ===")[2].split("\nSTEP package", 1)[0]
           failures = [line for line in packaging.splitlines() if re.search(
               r"(?i)error|failed|fatal|missing|not found|unexpected|unresolved|not stripped|forbidden|GLIBC|needed|license",
               line,
