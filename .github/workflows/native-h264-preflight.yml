@@ -1,0 +1,56 @@
+name: Windows GPUI H.264 harness preflight
+on:
+  push:
+    branches: [kanto/zc-native-h264-preflight]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  playback:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download the current native app and daemon
+        uses: actions/download-artifact@v4
+        with:
+          name: kanto-windows-2025
+          path: ${{ runner.temp }}/download/kanto
+          run-id: '48653913990'
+          github-token: ${{ github.token }}
+      - name: Download the previously built H.264 engine
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-windows-2025
+          path: ${{ runner.temp }}/download/engine
+          run-id: '48227810178'
+          github-token: ${{ github.token }}
+      - name: Assemble the package and run the H.264 preflight
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine playback
+          tar -xf download/kanto/kanto.tar
+          tar -xzf download/engine/engine.tar.gz -C engine
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          python -m pip install Pillow psutil pyautogui
+          powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion' > playback/adapter.txt
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native.exe" \
+            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            --h264-preflight 2>&1 | tee playback/runner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-h264-preflight-windows
+          path: ${{ runner.temp }}/playback
+          if-no-files-found: warn

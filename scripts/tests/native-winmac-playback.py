@@ -147,6 +147,18 @@ def app_window(pid):
             return tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
 
 
+def diagnose_window(process, out):
+    if (out / "browser.png").is_file():
+        return
+    try:
+        window = app_window(process.pid)
+        if window:
+            x, y, width, height = window
+            ImageGrab.grab(bbox=(x, y, x + width, y + height)).save(out / "window-on-failure.png")
+    except Exception as error:
+        print(f"Could not save the GPUI window for diagnosis: {error}", flush=True)
+
+
 def page_rect(process, area):
     x, y, width, height = wait(lambda: app_window(process.pid), "GPUI has no visible window")
     scale_x = width / area["windowWidth"]
@@ -244,6 +256,7 @@ def run_trial(package, app, mode, out, video):
         process = subprocess.Popen([str(app)], env=env, cwd=work,
                                    stdout=desktop_log, stderr=desktop_log, **options)
         stack.callback(launch.stop, process)
+        stack.callback(diagnose_window, process, out)
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
         time.sleep(5)
@@ -361,10 +374,21 @@ def main():
     parser.add_argument("video", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--h264-preflight", action="store_true")
     args = parser.parse_args()
     gui.PAUSE = 0
+    gui.FAILSAFE = False  # The cursor on a disposable hosted desktop starts in a corner.
     if launch.WINDOWS:
         ctypes.windll.user32.SetProcessDPIAware()
+    if args.h264_preflight:
+        out = args.output.resolve() / "h264"
+        result = run_trial(args.package.resolve(), args.desktop.resolve(),
+                           "h264", out, args.video.read_bytes())
+        _, rows = row_edges(out / "browser.png")
+        if len(rows) < 4:
+            raise RuntimeError(f"the H.264 GPUI screenshot did not show enough fixture rows: {rows}")
+        print(json.dumps(result), flush=True)
+        return
     results = []
     for index in range(args.pairs):
         order = ("local", "h264") if index % 2 == 0 else ("h264", "local")
