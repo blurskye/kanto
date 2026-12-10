@@ -1,6 +1,7 @@
 """Measure the real GPUI window with the same playing page and wheel load in both modes."""
 
 import argparse
+import colorsys
 from contextlib import ExitStack
 import ctypes
 import http.cookiejar
@@ -390,8 +391,11 @@ def run_trial(package, app, mode, out, video):
             "mode": mode, "area": area, "fixture": positions[-1],
             "viewport_after_wheel": scrolled,
             "renderer": next((row["gpu"] for row in records if "gpu" in row), None),
-            "wheel_events_sent": sum(event["kind"] == "wheel" and start <= event["sent"] < end
-                                     for row in records if (event := row.get("input"))),
+            "wheel_events_sent": sum(
+                event["kind"] == "wheel" and start <= event["sent"] < end
+                for row in records if (event := row.get("input"))
+            ),
+            "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
@@ -428,10 +432,23 @@ def row_edges(path):
     return image.size, edges, colors
 
 
+def matched_rows(path):
+    size, edges, colors = row_edges(path)
+    if len(edges) < 4:
+        raise RuntimeError(f"{path} did not show enough fixture rows: {edges}")
+    first_row = FINAL_Y // 64
+    for index, color in enumerate(colors, first_row):
+        h, lightness = (index * 29 % 360) / 360, (54 + index % 5 * 6) / 100
+        expected = colorsys.hls_to_rgb(h, lightness, 0.65)
+        if max(abs(actual - reference * 255) for actual, reference in zip(color, expected)) > 35:
+            raise RuntimeError(f"{path} does not show fixture row {index}: {color}")
+    return size, edges, colors
+
+
 def compare_rows(local, encoded):
-    lsize, lrows, lcolors = row_edges(local)
-    esize, erows, ecolors = row_edges(encoded)
-    if lsize != esize or len(lrows) < 4 or len(lrows) != len(erows):
+    lsize, lrows, lcolors = matched_rows(local)
+    esize, erows, ecolors = matched_rows(encoded)
+    if lsize != esize or len(lrows) != len(erows):
         raise RuntimeError(f"non-matching screenshot row coverage: {lsize, lrows} vs {esize, erows}")
     if any(abs(a - b) > 1 for a, b in zip(lrows, erows)):
         raise RuntimeError(f"local rows {lrows} do not match H.264 rows {erows}")
@@ -461,32 +478,45 @@ def main():
         out = args.output.resolve() / mode
         result = run_trial(args.package.resolve(), args.desktop.resolve(),
                            mode, out, args.video.read_bytes())
-        _, rows, _ = row_edges(out / "browser.png")
-        if len(rows) < 4:
-            raise RuntimeError(f"the H.264 GPUI screenshot did not show enough fixture rows: {rows}")
+        matched_rows(out / "browser.png")
         print(json.dumps(result), flush=True)
         return
+    package = args.package.resolve()
+    desktop = args.desktop.resolve()
+    output = args.output.resolve()
+    video = args.video.read_bytes()
+    try:
+        run_pairs(package, desktop, output, video, args.pairs)
+    finally:
+        refusal = run_trial(package, desktop, "refusal", output / "refusal", video)
+        encoded = output / "1/h264/browser.png"
+        if encoded.is_file():
+            compare_rows(output / "refusal/browser.png", encoded)
+        print(json.dumps(refusal), flush=True)
+
+
+def run_pairs(package, desktop, output, video, pairs):
     results = []
-    for index in range(args.pairs):
-        order = ("local", "h264") if index % 2 == 0 else ("h264", "local")
-        records = {}
-        for mode in order:
-            out = args.output.resolve() / str(index + 1) / mode
-            records[mode] = run_trial(args.package.resolve(), args.desktop.resolve(),
-                                      mode, out, args.video.read_bytes())
-        pair = args.output.resolve() / str(index + 1)
+    for index in range(pairs):
+        order = ("h264", "local") if index % 2 == 0 else ("local", "h264")
+        pair = output / str(index + 1)
+        records = {
+            mode: run_trial(package, desktop, mode, pair / mode, video)
+            for mode in order
+        }
         compare_rows(pair / "local/browser.png", pair / "h264/browser.png")
         local = records["local"]["fixture"]
-        video = records["h264"]["fixture"]
-        if any(local[key] != video[key] for key in ("width", "height", "dpr", "y")):
-            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {video}")
+        encoded = records["h264"]["fixture"]
+        if any(local[key] != encoded[key] for key in ("width", "height", "dpr", "y")):
+            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {encoded}")
+        renderer = records["local"]["renderer"]
+        if not renderer or not renderer["device_name"]:
+            raise RuntimeError("GPUI did not report the renderer for the matched trials")
+        if renderer != records["h264"]["renderer"]:
+            raise RuntimeError("GPUI used different renderers for the two playback paths")
         results.append(records)
         print(json.dumps(records), flush=True)
-    (args.output / "pairs.json").write_text(json.dumps(results, indent=2))
-    refusal = run_trial(args.package.resolve(), args.desktop.resolve(), "refusal",
-                        args.output.resolve() / "refusal", args.video.read_bytes())
-    compare_rows(args.output / "refusal/browser.png", args.output / "1/h264/browser.png")
-    print(json.dumps(refusal), flush=True)
+    (output / "pairs.json").write_text(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

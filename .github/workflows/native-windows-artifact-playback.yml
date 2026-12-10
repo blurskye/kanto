@@ -1,0 +1,72 @@
+name: Windows production GPUI browser frame comparison
+on:
+  push:
+    branches: [kanto/zc-native-windows-artifact-playback]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  playback:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ENGINE_RUN: '48670919534'
+      RENDERER_RUN: '48669493139'
+      DAEMON_RUN: '48653913990'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download the current daemon and launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: kanto-windows-2025
+          path: ${{ runner.temp }}/download/kanto
+          run-id: ${{ env.DAEMON_RUN }}
+          github-token: ${{ github.token }}
+      - name: Download the current Windows engine
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-windows-2025
+          path: ${{ runner.temp }}/download/engine
+          run-id: ${{ env.ENGINE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Download the GPUI desktop with renderer tracing
+        uses: actions/download-artifact@v4
+        with:
+          name: gpui-renderer-windows-2025
+          path: ${{ runner.temp }}/download/desktop
+          run-id: ${{ env.RENDERER_RUN }}
+          github-token: ${{ github.token }}
+      - name: Assemble the package
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine desktop playback
+          tar -xf download/kanto/kanto.tar
+          tar -xzf download/engine/engine.tar.gz -C engine
+          tar -xf download/desktop/desktop.tar -C desktop
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          python -m pip install Pillow psutil pyautogui
+          powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion' > playback/adapter.txt
+      - name: Compare production local and H.264 GPUI playback
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/desktop/kanto-desktop-native.exe" \
+            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            2>&1 | tee playback/runner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-native-artifact-playback-windows
+          path: ${{ runner.temp }}/playback
+          if-no-files-found: warn
