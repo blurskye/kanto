@@ -1,0 +1,112 @@
+Subject: [PATCH] Carry viewport geometry with local scroll stamps
+
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.h b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+index 4e1e7d2e47bf67a93c561846592c646f34749a1f..6f87ef6bd292ea0d9573f91e90d4ac030a7cec22 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.h
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+@@ -32,7 +32,7 @@ namespace wr {
+  *           u64 modifier, u32 offset, u32 pitch, with the dmabuf's fd;
+  *           'F' u32 generation, u8 slot, u64 captured, u64 ready
+  *           (AgentFoxMonotonicMicros), then the scroll block of a video
+- *           picture;
++ *           picture, then i32 viewport y, u32 viewport height (window px);
+  *           'N' a short reason it cannot: the viewer goes back to video.
+  */
+ class LocalViewer final {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index f62918ba35136a5a79f94353f83d64c5bc1440ff..8d5f746dd4c185a16b43ad974c9cdbb51415cf84 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -64,7 +64,8 @@ namespace {
+ constexpr uint8_t kStart = 'S';     // u16 frames per second, u32 bits/s
+ constexpr uint8_t kStop = 'P';
+ constexpr uint8_t kKeyframe = 'K';  // the next picture starts a new encoder
+-constexpr uint8_t kCrop = 'C';      // i32 x, y, width, height in window px
++// Crop (x, y, width, height) and viewport (y, height), all in window px.
++constexpr uint8_t kCrop = 'C';
+ constexpr uint8_t kScale = 'Z';     // u8 percent, 10 to 100
+ // u8 1 or 0: whether pictures are encoded. Off while every viewer draws the
+ // picture itself on this machine (kLocal); a start turns it on again.
+@@ -335,7 +336,8 @@ class Stream final {
+ 
+   bool Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+              gfx::IntRect* aSource, gfx::IntSize* aBuffer,
+-             uint64_t* aGeneration, Offer* aOffer);
++             uint64_t* aGeneration, Offer* aOffer,
++             gfx::IntRect* aPage = nullptr);
+   void Grabbed(wr::WindowId aWindowId);
+   void Submit(Picture&& aPicture);
+   void Forget(wr::WindowId aWindowId);
+@@ -420,6 +422,7 @@ class Stream final {
+   uint32_t mFramerate MOZ_GUARDED_BY(mMutex) = 60;
+   uint32_t mScale MOZ_GUARDED_BY(mMutex) = 100;
+   gfx::IntRect mCrop MOZ_GUARDED_BY(mMutex);
++  gfx::IntRect mPage MOZ_GUARDED_BY(mMutex);
+   uint64_t mGeneration MOZ_GUARDED_BY(mMutex) = 1;
+   // Pictures are encoded (kVideo).
+   bool mVideo MOZ_GUARDED_BY(mMutex) = true;
+@@ -612,7 +615,7 @@ void Stream::Io() {
+           switch (input[used]) {
+             case kStart: need = 7; break;
+             case kStop: case kKeyframe: need = 1; break;
+-            case kCrop: need = 17; break;
++            case kCrop: need = 25; break;
+             case kScale: need = 2; break;
+             case kLayers: need = 2; break;
+             case kVideo: need = 2; break;
+@@ -761,8 +764,11 @@ bool Stream::Apply(const uint8_t* aCommand, size_t aLength) {
+       if (values[2] <= 0 || values[3] <= 0) {
+         crop = gfx::IntRect();
+       }
+-      if (!crop.IsEqualEdges(mCrop)) {
++      gfx::IntRect page(crop.x, int32_t(GetU32(aCommand + 17)),
++                        crop.width, int32_t(GetU32(aCommand + 21)));
++      if (!crop.IsEqualEdges(mCrop) || !page.IsEqualEdges(mPage)) {
+         mCrop = crop;
++        mPage = page;
+         mGeneration++;
+         mRepaint = true;
+       }
+@@ -922,7 +928,8 @@ Maybe<wr::WindowId> Stream::TargetLocked() {
+ 
+ bool Stream::Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+                    gfx::IntRect* aSource, gfx::IntSize* aBuffer,
+-                   uint64_t* aGeneration, Offer* aOffer) {
++                   uint64_t* aGeneration, Offer* aOffer,
++                   gfx::IntRect* aPage) {
+   MutexAutoLock lock(mMutex);
+   bool known = false;
+   for (auto& window : mWindows) {
+@@ -974,6 +981,11 @@ bool Stream::Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+   if (aOffer) {
+     *aOffer = mOffer;
+   }
++  if (aPage) {
++    // The relay also discards the stamp when the window no longer matches
++    // the requested crop (for example while resizing).
++    *aPage = source.IsEqualEdges(mCrop) ? mPage : gfx::IntRect();
++  }
+   return true;
+ }
+ 
+@@ -1845,9 +1857,10 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   gfx::IntSize buffer;
+   uint64_t generation = 0;
+   Offer offer;
++  gfx::IntRect page;
+   wr::WindowId window = aRenderer->GetWindowId();
+   if (!stream || !stream->Wants(window, aWindowSize, &source, &buffer,
+-                                &generation, &offer)) {
++                                &generation, &offer, &page)) {
+     return;
+   }
+   RenderCompositor* compositor = aRenderer->GetCompositor();
+@@ -1877,6 +1890,8 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   if (RefPtr<LocalViewer> local = stream->Local()) {
+     nsTArray<uint8_t> block;
+     PutStamp(block, picture);
++    PutU32(block, uint32_t(page.y));
++    PutU32(block, uint32_t(page.height));
+     DrawLocal(local, compositor, from, aWindowSize, topLeft, picture.mSize,
+               picture.mCaptureMicros, std::move(block));
+   } else if (mLocalViewer) {
