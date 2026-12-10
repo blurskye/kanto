@@ -1,0 +1,31 @@
+name: GPUI local renderer
+on:
+  push:
+    branches: [kanto/zc-local-native-desktop-check]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 80
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile the GPUI desktop and its shaders
+        shell: bash
+        run: |
+          rustup toolchain install 1.97 --profile minimal
+          set -o pipefail
+          cargo +1.97 check --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renderer-build-log-${{ matrix.os }}
+          path: ${{ runner.temp }}/build.log
