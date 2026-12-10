@@ -1,0 +1,33 @@
+name: Cancel superseded Windows engine builds
+on:
+  push:
+    branches: [kanto/zc-cancel-superseded-native-windows]
+permissions:
+  actions: write
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Cancel the two superseded runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = blurskye/kanto
+          cancel() {
+            local run=$1 expected_sha=$2 info
+            info=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run")
+            jq -e --arg run "$run" --arg sha "$expected_sha" \
+              '(.id|tostring) == $run and .head_sha == $sha and (.head_branch|startswith("kanto/zc-"))' \
+              <<< "$info" >/dev/null
+            if [[ $(jq -r .status <<< "$info") == completed ]]; then
+              echo "Run $run is already complete." | tee -a "$GITHUB_STEP_SUMMARY"
+              return
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run/cancel"
+            echo "Cancellation accepted for run $run." | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          cancel 48658460310 16c345d74fcd58f0f932eb20e46269b08c13afee
+          cancel 48653913990 f104193f6d854f865f582cf87d500cc9f20ca1af
