@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.request
 
-from PIL import ImageGrab
+from PIL import Image, ImageGrab
 import psutil
 import pyautogui as gui
 
@@ -140,6 +140,12 @@ def app_window(pid):
         user.EnumWindows(visit, 0)
         return max(found, key=lambda rect: rect[2] * rect[3], default=None)
 
+    window = mac_window(pid)
+    if window:
+        return window[0]
+
+
+def mac_window(pid):
     import Quartz
 
     windows = Quartz.CGWindowListCopyWindowInfo(
@@ -148,7 +154,9 @@ def app_window(pid):
     for window in windows:
         if window.get("kCGWindowOwnerPID") == pid and window.get("kCGWindowLayer") == 0:
             rect = window["kCGWindowBounds"]
-            return tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
+            bounds = tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
+            if bounds[2] > 300 and bounds[3] > 300:
+                return bounds, window["kCGWindowNumber"]
 
 
 def diagnose_window(process, out):
@@ -163,17 +171,42 @@ def diagnose_window(process, out):
         print(f"Could not save the GPUI window for diagnosis: {error}", flush=True)
 
 
-def page_rect(process, area):
-    x, y, width, height = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+def page_rect(window, area):
+    x, y, width, height = window
     scale_x = width / area["windowWidth"]
     scale_y = height / area["windowHeight"]
+    content_y = y
+    if not launch.WINDOWS:
+        # Quartz reports the frame including the title bar. The GPUI viewport
+        # starts below it, with the same backing scale on both axes.
+        scale_y = scale_x
+        content_y += height - round(area["windowHeight"] * scale_y)
     left = x + round(area["x"] * scale_x)
-    top = y + round(area["y"] * scale_y)
+    top = content_y + round(area["y"] * scale_y)
     right = left + round(area["width"] * scale_x)
     bottom = top + round(area["height"] * scale_y)
     if not (x <= left < right <= x + width and y <= top < bottom <= y + height):
         raise RuntimeError(f"the GPUI page {area} does not fit its window {(x, y, width, height)}")
     return left, top, right, bottom
+
+
+def capture_page(process, area, path):
+    if launch.WINDOWS:
+        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+        ImageGrab.grab(bbox=page_rect(window, area)).save(path)
+        return
+
+    window, window_id = wait(lambda: mac_window(process.pid), "GPUI has no visible window")
+    # Capture the app window by itself so system dialogs cannot cover its pixels.
+    whole = path.with_name("gpui-window.png")
+    subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{window_id}", str(whole)],
+                   check=True, timeout=8)
+    with Image.open(whole) as image:
+        x, y, width, height = window
+        left, top, right, bottom = page_rect(window, area)
+        scale_x, scale_y = image.width / width, image.height / height
+        image.crop((round((left - x) * scale_x), round((top - y) * scale_y),
+                    round((right - x) * scale_x), round((bottom - y) * scale_y))).save(path)
 
 
 def leader(key):
@@ -319,7 +352,8 @@ def run_trial(package, app, mode, out, video):
             picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
             for row in trace(app_trace) if (picture := row.get("picture"))
         ), f"the GPUI window did not draw a timed {expected} frame")
-        left, top, right, bottom = page_rect(process, area)
+        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+        left, top, right, bottom = page_rect(window, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
         cpu = psutil.Process(process.pid)
         before = sum(cpu.cpu_times()[:2])
@@ -352,7 +386,19 @@ def run_trial(package, app, mode, out, video):
             for row in trace(app_trace) if (picture := row.get("picture"))
         ), "the desktop did not paint a live frame after the fixture matched rows")
         area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
-        ImageGrab.grab(bbox=page_rect(process, area)).save(out / "browser.png")
+        screenshot = out / "browser.png"
+
+        def painted_rows():
+            capture_page(process, area, screenshot)
+            try:
+                matched_rows(screenshot)
+            except RuntimeError:
+                return False
+            return True
+
+        # A newly captured frame can still contain the previous scroll position.
+        # The screenshot must show the fixture rows, not just have a fresh timestamp.
+        wait(painted_rows, "the GPUI window did not show the common screenshot rows", 12)
 
         records = trace(app_trace)
         pictures = {}
@@ -407,9 +453,8 @@ def run_trial(package, app, mode, out, video):
 
 
 def row_edges(path):
-    from PIL import Image
-
-    image = Image.open(path).convert("RGB")
+    with Image.open(path) as source:
+        image = source.convert("RGB")
     width, height = image.size
     columns = (width * 2 // 3, width * 3 // 4, width * 4 // 5)
     # The fixture has full-width two-pixel black rules between brightly colored rows.
