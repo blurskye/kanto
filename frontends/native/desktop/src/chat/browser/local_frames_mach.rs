@@ -191,6 +191,9 @@ impl Shares {
             let identity = message.audit.msgh_audit.val;
             // Audit token words 1 and 5 are the effective uid and pid.
             if picture.header.msgh_size as usize != size_of::<PictureRight>()
+                || message.audit.msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0
+                || (message.audit.msgh_trailer_size as usize)
+                    < size_of::<mach_msg_audit_trailer_t>()
                 || picture.header.msgh_bits & MACH_MSGH_BITS_COMPLEX == 0
                 || picture.body.msgh_descriptor_count != 1
                 || picture.port.type_ != MACH_MSG_PORT_DESCRIPTOR as u8

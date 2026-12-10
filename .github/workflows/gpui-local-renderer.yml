@@ -1,7 +1,7 @@
 name: GPUI local renderer
 on:
   push:
-    branches: [kanto/zc-native-bridge-compile]
+    branches: [kanto/zc-native-bridge-retry]
 permissions:
   contents: read
 jobs:

@@ -389,7 +389,7 @@ impl Subscription {
                 let state = self.shared.lock();
                 if let Some(viewer) = state.viewers.get(&self.viewer) {
                     view.holds_input = state.holds_input(&viewer.client, view);
-                    if viewer.local_ingress {
+                    if viewer.local_ingress && view.phase == BrowserPhase::Running {
                         *local = state.local.as_ref().and_then(|offers| offers.offer(self.viewer));
                     }
                 }
@@ -3842,6 +3842,7 @@ mod tests {
     #[tokio::test]
     async fn only_private_streams_receive_the_frames_socket() {
         let shared = Arc::new(fresh_state());
+        shared.lock().view.phase = BrowserPhase::Running;
         let session = session_of(shared.clone());
         let mut local = session.subscribe("same login", true);
         let mut remote = session.subscribe("same login", false);

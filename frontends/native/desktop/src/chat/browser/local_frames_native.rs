@@ -131,7 +131,7 @@ impl LocalFrames {
         let reader = state.clone();
         let work = runtime.spawn(async move {
             let result = run(
-                socket, nonce, viewer, target, &reader, outgoing, clock, &ready,
+                socket, nonce, viewer, target, &reader, outgoing, clock, ready,
             )
             .await;
             reader.failed.store(true, Ordering::SeqCst);
@@ -170,7 +170,7 @@ async fn run(
     state: &Arc<State>,
     outgoing: mpsc::Receiver<Control>,
     clock: fn() -> u64,
-    ready: &(impl Fn() + Send),
+    ready: impl Fn() + Send,
 ) -> io::Result<()> {
     let (mut socket, platform) = tokio::time::timeout(STARTUP, async {
         let mut socket = platform::connect(&socket).await?;
@@ -238,7 +238,7 @@ async fn receive(
     mut platform: platform::Shares,
     state: &Arc<State>,
     clock: fn() -> u64,
-    ready: &(impl Fn() + Send),
+    ready: impl Fn() + Send,
 ) -> io::Result<()> {
     static KEYS: AtomicU64 = AtomicU64::new(1 << 48);
     let mut buffers: [Option<(u32, Arc<platform::Buffer>)>; 8] = Default::default();

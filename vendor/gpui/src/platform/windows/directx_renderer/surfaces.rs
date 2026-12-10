@@ -404,9 +404,12 @@ impl DirectXSurfaces {
                 }
             }
             if let SurfaceSource::D3d11(shared) = &surface.source {
-                self.drawing.push(shared.keep_alive.clone());
                 if let Some(drawn) = &shared.drawn {
+                    // ReleaseSync orders this sample before the producer's next
+                    // acquire. Keeping extra leases would starve its small pool.
                     drawn(true);
+                } else {
+                    self.drawing.push(shared.keep_alive.clone());
                 }
             }
         }
