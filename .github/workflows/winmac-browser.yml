@@ -16,20 +16,8 @@ name: winmac-browser
 # (ZC7: the daemon with browser/ next to it), checks that nothing outside it but the OS
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
-  workflow_dispatch:
-    inputs:
-      resume_run_id:
-        description: Build the engine on from this run's objdir
-        required: false
-        default: ""
-      engine_run_id:
-        description: Skip the engine build and check this run's engine
-        required: false
-        default: ""
-      targets:
-        description: Only these targets, comma-separated (windows-x86_64, macos-arm64, macos-x86_64); empty for all
-        required: false
-        default: ""
+  push:
+    branches: [kanto/zc-native-pools-winmac]
 
 permissions:
   contents: read
@@ -55,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: ${{ inputs.targets }}
+          TARGETS: windows-x86_64,macos-arm64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -70,7 +58,6 @@ jobs:
 
   engine:
     needs: systems
-    if: ${{ inputs.engine_run_id == '' }}
     strategy: &systems
       fail-fast: false
       matrix:
@@ -90,18 +77,18 @@ jobs:
           name: engine-state-${{ matrix.os }}-p${{ env.PREVIOUS }}
           path: ${{ runner.temp }}/previous
       - name: The earlier run's states
-        if: env.PHASE == '1' && inputs.resume_run_id != ''
+        if: env.PHASE == '1'
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: engine-state-${{ matrix.os }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: ${{ inputs.resume_run_id }}
+          run-id: '48227810178'
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ inputs.resume_run_id }}
+          RESUME_RUN: '48227810178'
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -353,7 +340,7 @@ jobs:
 
   engine-p2:
     needs: [systems, engine]
-    if: ${{ !cancelled() && inputs.engine_run_id == '' }}
+    if: ${{ !cancelled() }}
     strategy: *systems
     runs-on: ${{ matrix.os }}
     timeout-minutes: 358
@@ -365,7 +352,7 @@ jobs:
 
   engine-p3:
     needs: [systems, engine-p2]
-    if: ${{ !cancelled() && inputs.engine_run_id == '' }}
+    if: ${{ !cancelled() }}
     strategy: *systems
     runs-on: ${{ matrix.os }}
     timeout-minutes: 358
@@ -452,6 +439,20 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/kanto/bins"
           cp "$out/agentfox$exe" "$out/kanto-browser-latency$exe" "$RUNNER_TEMP/kanto/bins/"
+      - name: Native GPUI desktop
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
+          exe=''
+          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
+          mkdir -p "$RUNNER_TEMP/kanto/bins"
+          cp "target/daemon/kanto-desktop-native$exe" "$RUNNER_TEMP/kanto/bins/"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gpui-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/gpui.log
       # One tarball keeps the executables' permissions, which artifacts drop.
       - name: Pack
         id: pack
@@ -492,7 +493,7 @@ jobs:
         with:
           name: engine-${{ matrix.os }}
           path: ${{ runner.temp }}/download/engine
-          run-id: ${{ inputs.engine_run_id != '' && inputs.engine_run_id || github.run_id }}
+          run-id: ${{ github.run_id }}
           github-token: ${{ github.token }}
       # The package as it ships (ZC7): the daemon's folder with browser/ next to the daemon,
       # on Windows browser\agentfox.exe and browser\engine\ (the engine's own folder), on
