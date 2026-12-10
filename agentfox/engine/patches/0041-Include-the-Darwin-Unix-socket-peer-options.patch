@@ -1,0 +1,12 @@
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+index 7d2712e7c07bebf48d93c1c07694b0b63edb8d9a..2a29a5515dd5236fee6db1d111b9175bd79f895c 100644
+--- a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+@@ -21,6 +21,7 @@
+ #  include <mach/mach.h>
+ #  include <servers/bootstrap.h>
+ #  include <sys/socket.h>
++#  include <sys/un.h>
+ #  include <unistd.h>
+ #endif
+ 

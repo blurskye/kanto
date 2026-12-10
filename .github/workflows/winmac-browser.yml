@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-playback]
+    branches: [kanto/zc-native-playback-macos15]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: windows-x86_64,macos-arm64
+          TARGETS: macos-arm64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.systems.outputs.include) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -83,12 +83,12 @@ jobs:
         with:
           pattern: engine-state-${{ matrix.os }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: '48227810178'
+          run-id: '48650516472'
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: '48227810178'
+          RESUME_RUN: '48650516472'
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -284,12 +284,37 @@ jobs:
       - name: Source and patches
         if: steps.go.outputs.run == 'yes'
         run: bash scripts/winmac/engine.sh "$WORK" prepare
+      - name: Pin Firefox's required macOS SDK on the Sequoia runner
+        if: steps.go.outputs.run == 'yes'
+        run: |
+          sdk_version=$(xcrun --sdk macosx --show-sdk-version)
+          if [[ $(printf '%s\n' "$sdk_version" 26.4 | sort -V | tail -n 1) != "$sdk_version" ]]; then
+            src="$WORK/source"
+            sdk=MacOSX26.4.sdk
+            # Read the same Apple CDN URL and SHA-512 used by Firefox's
+            # toolchain. The SDK is needed only in this build, not the upload.
+            pin="$src/taskcluster/kinds/toolchain/macos-sdk.yml"
+            mapfile -t sdk_source < <(
+              sed -n '/^macosx64-sdk-26\.4:/,/^ios-sdk-/p' "$pin" |
+                sed -n '/arguments:/,+3p' | sed -n '2,4s/^ *- //p'
+            )
+            test "${#sdk_source[@]}" -eq 3
+            mkdir -p "$WORK/sdk/$sdk"
+            PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$src/python/mozbuild" \
+              python "$src/taskcluster/scripts/misc/unpack-sdk.py" \
+              "${sdk_source[0]}" "${sdk_source[1]}" "${sdk_source[2]}" "$WORK/sdk/$sdk"
+            test -f "$WORK/sdk/$sdk/SDKSettings.plist"
+            echo "MACOS_SDK_DIR=$WORK/sdk/$sdk" >> "$GITHUB_ENV"
+          fi
       - name: Bootstrap
         if: steps.go.outputs.run == 'yes'
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
         # job's six hours.
         timeout-minutes: 90
-        run: bash scripts/winmac/engine.sh "$WORK" bootstrap
+        run: |
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" bootstrap 2>&1 |
+            tee "$RUNNER_TEMP/engine-bootstrap-$OS-p$PHASE.log"
       - name: Restore sccache
         if: steps.go.outputs.run == 'yes'
         uses: actions/cache/restore@v4
@@ -304,11 +329,21 @@ jobs:
         run: |
           minutes=$(( 290 - ($(date +%s) - JOB_START) / 60 ))
           status=0
-          bash scripts/winmac/engine.sh "$WORK" build "$minutes" || status=$?
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" build "$minutes" 2>&1 |
+            tee "$RUNNER_TEMP/engine-build-$OS-p$PHASE.log" || status=$?
           state=$(cat "$WORK/state" 2> /dev/null || echo failed)
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "- engine on $OS, phase $PHASE: $state after $(( ($(date +%s) - JOB_START) / 60 )) min" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.go.outputs.run == 'yes' }}
+        with:
+          name: engine-compile-${{ matrix.os }}-p${{ env.PHASE }}
+          path: |
+            ${{ runner.temp }}/engine-bootstrap-${{ matrix.os }}-p${{ env.PHASE }}.log
+            ${{ runner.temp }}/engine-build-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: warn
       - name: Save sccache
         if: always() && steps.go.outputs.run == 'yes' && env.WORK != ''
         continue-on-error: true
@@ -362,7 +397,7 @@ jobs:
     needs: [systems, engine]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -374,7 +409,7 @@ jobs:
     needs: [systems, engine-p2]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}

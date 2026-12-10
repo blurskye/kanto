@@ -96,6 +96,12 @@ case "$(uname -s)" in
     ;;
 esac
 src=$work/source
+state_tar_options=()
+if [[ $os == windows ]]; then
+  # The release mozconfig disables tests. The generated mozbase test staging
+  # tree still has MSYS symlinks that conflict with files during extraction.
+  state_tar_options+=(--exclude=source/objdir/_tests)
+fi
 engine=$(cd "$(dirname "$0")/../../agentfox/engine" && pwd)
 build=$engine/scripts/build.sh
 export AGENTFOX_ENGINE_SOURCE=$src
@@ -244,12 +250,12 @@ case $step in
   pack)
     stop_build
     mkdir -p "$(dirname "$arg")"
-    tar -C "$work" -cf - source | zstd -T0 -3 -q -o "$arg"
+    tar "${state_tar_options[@]}" -C "$work" -cf - source | zstd -T0 -3 -q -o "$arg"
     ls -l "$arg"
     ;;
   unpack)
     mkdir -p "$work"
-    zstd -d -q -c "$arg" | tar -C "$work" -xf -
+    zstd -d -q -c "$arg" | tar "${state_tar_options[@]}" -C "$work" -xf -
     rm -f "$arg"
     ;;
   package)
