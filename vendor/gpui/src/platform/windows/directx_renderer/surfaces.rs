@@ -326,6 +326,13 @@ impl DirectXSurfaces {
             context.OMSetBlendState(&self.blend_state, None, 0xFFFFFFFF);
         }
         for surface in surfaces {
+            let report_failure = || {
+                if let SurfaceSource::D3d11(shared) = &surface.source {
+                    if let Some(drawn) = &shared.drawn {
+                        drawn(false);
+                    }
+                }
+            };
             let draw = self.draw;
             let picked = match &surface.source {
                 SurfaceSource::D3d11(shared) => self.open(device, shared).map(|opened| {
@@ -350,6 +357,7 @@ impl DirectXSurfaces {
                 Ok(picked) => picked,
                 Err(err) => {
                     self.failure = Some(format!("{err:#}"));
+                    report_failure();
                     continue;
                 }
             };
@@ -376,7 +384,8 @@ impl DirectXSurfaces {
                     rgb: u32::from(rgb),
                     pad: 0,
                 }],
-            )?;
+            )
+            .inspect_err(|_| report_failure())?;
             if let Some(mutex) = &mutex {
                 // Both WAIT_* statuses are success HRESULTs, but neither acquires the texture.
                 let code = unsafe {
@@ -388,6 +397,7 @@ impl DirectXSurfaces {
                 };
                 if code == WAIT_TIMEOUT || code == WAIT_ABANDONED || code.is_err() {
                     self.failure = Some(format!("could not acquire the shared picture ({code:?})"));
+                    report_failure();
                     continue;
                 }
             }
@@ -400,6 +410,7 @@ impl DirectXSurfaces {
             if let Some(mutex) = mutex {
                 if let Err(err) = unsafe { mutex.ReleaseSync(0) } {
                     self.failure = Some(format!("handing the picture back: {err}"));
+                    report_failure();
                     continue;
                 }
             }

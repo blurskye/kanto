@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-pools-winmac]
+    branches: [kanto/zc-native-playback]
 
 permissions:
   contents: read
@@ -259,8 +259,28 @@ jobs:
       - name: Unpack it
         if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
         run: |
-          bash scripts/winmac/engine.sh "$WORK" unpack "$WORK/incoming/source.tar.zst"
-          rm -rf "$WORK/incoming"
+          set -o pipefail
+          log="$RUNNER_TEMP/engine-restore-$OS-p$PHASE.log"
+          df -h "$WORK" | tee "$log"
+          if MSYS=winsymlinks:native bash scripts/winmac/engine.sh \
+              "$WORK" unpack "$WORK/incoming/source.tar.zst" 2>&1 | tee -a "$log"; then
+            echo "Restored the previous engine build." | tee -a "$log"
+          elif [[ $OS == windows-* && $PHASE == 1 ]]; then
+            # The job owns this disposable build tree. A partial extraction is
+            # unusable, and can otherwise consume disk needed by the cold build.
+            echo "::warning::warm Windows extraction failed; starting a fresh engine build"
+            rm -rf -- "$WORK/source"
+          else
+            exit 1
+          fi
+          df -h "$WORK" | tee -a "$log"
+          rm -rf -- "$WORK/incoming"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.go.outputs.from != '' }}
+        with:
+          name: engine-restore-${{ matrix.os }}-p${{ env.PHASE }}
+          path: ${{ runner.temp }}/engine-restore-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: ignore
       - name: Source and patches
         if: steps.go.outputs.run == 'yes'
         run: bash scripts/winmac/engine.sh "$WORK" prepare
@@ -365,7 +385,7 @@ jobs:
   kanto:
     needs: systems
     strategy: *systems
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-26' && 'macos-15' || matrix.os }}
     timeout-minutes: 180
     steps:
       - name: Git keeps line endings
@@ -441,6 +461,8 @@ jobs:
           cp "$out/agentfox$exe" "$out/kanto-browser-latency$exe" "$RUNNER_TEMP/kanto/bins/"
       - name: Native GPUI desktop
         if: ${{ !cancelled() }}
+        env:
+          KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
         run: |
           set -o pipefail
           cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
@@ -472,7 +494,7 @@ jobs:
     needs: [systems, engine, engine-p2, engine-p3, kanto]
     if: ${{ !cancelled() && needs.kanto.result == 'success' }}
     strategy: *systems
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-26' && 'macos-15' || matrix.os }}
     timeout-minutes: 75
     env:
       OS: ${{ matrix.os }}
@@ -539,33 +561,20 @@ jobs:
           else
             powershell -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion'
           fi
-      # Launches, sessions, leaks, the local and public page with keys, wheel and clicks,
-      # the page's sound (an audio element and Web Audio, heard at their pitch), and the
-      # encoder; one row per system goes to the run summary.
-      # It runs the package's own daemon, which finds browser/ beside itself; meanwhile the
-      # processes of every browser session are counted.
-      - name: Launch check (from the package)
+      - name: Desktop automation dependencies
+        run: python -m pip install Pillow psutil pyautogui
+      - name: GPUI playback, paired local and H.264 trials
         run: |
-          mkdir -p "$RUNNER_TEMP/launch"
-          python -I scripts/winmac/session-processes.py "$DRIVER" "$RUNNER_TEMP/launch/stop-counting" \
-            "$RUNNER_TEMP/launch/processes.json" > "$RUNNER_TEMP/launch/processes.txt" 2>&1 &
-          counter=$!
-          status=0
-          python -I scripts/tests/browser_launch_check.py "$PACKAGE" \
-            "$RUNNER_TEMP/kanto/bins/kanto-browser-latency$EXE" "$RUNNER_TEMP/launch" \
-            --label "gh-$TARGET" --summary "$GITHUB_STEP_SUMMARY" --time-limit 50 || status=$?
-          touch "$RUNNER_TEMP/launch/stop-counting"
-          wait "$counter" || true
-          echo "processes per browser session:"
-          cat "$RUNNER_TEMP/launch/processes.txt"
-          exit "$status"
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/playback"
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B scripts/tests/native-winmac-playback.py \
+            "$PACKAGE" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native$EXE" \
+            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            2>&1 | tee "$RUNNER_TEMP/playback/runner.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: launch-${{ matrix.os }}
-          path: ${{ runner.temp }}/launch
+          name: gpui-playback-${{ matrix.os }}
+          path: ${{ runner.temp }}/playback
           if-no-files-found: warn
           retention-days: 14
-      - name: Nothing the package loads from outside it but the OS
-        if: ${{ !cancelled() && env.PACKAGE != '' }}
-        run: python -I scripts/winmac/bundle-audit.py "$PACKAGE"

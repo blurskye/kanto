@@ -1106,9 +1106,16 @@ impl MetalRenderer {
         );
 
         for surface in surfaces {
-            let image_buffer = match &surface.source {
-                crate::SurfaceSource::Surface(buffer) => buffer,
-                crate::SurfaceSource::LeasedPixelBuffer(surface) => &surface.buffer,
+            let (image_buffer, local) = match &surface.source {
+                crate::SurfaceSource::Surface(buffer) => (buffer, None),
+                crate::SurfaceSource::LeasedPixelBuffer(surface) => {
+                    (&surface.buffer, Some(surface))
+                }
+            };
+            let report_failure = || {
+                if let Some(local) = local {
+                    (local.drawn)(false);
+                }
             };
             let texture_size = size(
                 DevicePixels::from(image_buffer.get_width() as i32),
@@ -1125,6 +1132,7 @@ impl MetalRenderer {
                 }
                 other => {
                     self.surface_failure = Some(format!("unsupported pixel format {other:#x}"));
+                    report_failure();
                     continue;
                 }
             };
@@ -1152,6 +1160,7 @@ impl MetalRenderer {
                 Err(error) => {
                     self.surface_failure =
                         Some(format!("importing the color plane into Metal: {error:?}"));
+                    report_failure();
                     continue;
                 }
             };
@@ -1166,6 +1175,7 @@ impl MetalRenderer {
                     Err(error) => {
                         self.surface_failure =
                             Some(format!("importing the chroma plane into Metal: {error:?}"));
+                        report_failure();
                         continue;
                     }
                 }
@@ -1178,6 +1188,7 @@ impl MetalRenderer {
             };
             if color_texture.is_null() || chroma_texture.is_null() {
                 self.surface_failure = Some("CoreVideo returned an empty Metal texture".into());
+                report_failure();
                 continue;
             }
             let to_rgb = range.map(crate::ycbcr_to_rgb).unwrap_or_default();
@@ -1230,8 +1241,8 @@ impl MetalRenderer {
             }
 
             command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
-            if let crate::SurfaceSource::LeasedPixelBuffer(surface) = &surface.source {
-                leases.push((surface.lease.clone(), surface.drawn.clone()));
+            if let Some(local) = local {
+                leases.push((local.lease.clone(), local.drawn.clone()));
             }
             *instance_offset = next_offset;
         }

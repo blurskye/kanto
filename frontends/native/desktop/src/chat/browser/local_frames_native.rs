@@ -131,7 +131,7 @@ impl LocalFrames {
         let reader = state.clone();
         let work = runtime.spawn(async move {
             let result = run(
-                socket, nonce, viewer, target, &reader, outgoing, clock, &ready,
+                socket, nonce, viewer, target, &reader, outgoing, clock, ready,
             )
             .await;
             reader.failed.store(true, Ordering::SeqCst);
@@ -170,7 +170,7 @@ async fn run(
     state: &Arc<State>,
     outgoing: mpsc::Receiver<Control>,
     clock: fn() -> u64,
-    ready: &(impl Fn() + Send),
+    ready: impl Fn() + Send,
 ) -> io::Result<()> {
     let (mut socket, platform) = tokio::time::timeout(STARTUP, async {
         let mut socket = platform::connect(&socket).await?;
@@ -178,7 +178,14 @@ async fn run(
         greeting.extend(nonce);
         greeting.extend(viewer.to_le_bytes());
         socket.write_all(&greeting).await?;
-        send(&mut socket, &target.hello()).await?;
+        let mut hello = target.hello();
+        // Only a benchmark build can exercise refusal with a real admitted viewer.
+        if option_env!("KANTO_BUILD_NATIVE_FRAME_BENCHMARK").is_some()
+            && std::env::var_os("KANTO_BENCH_REFUSE_NATIVE_FRAMES").is_some()
+        {
+            hello[0] = b'!';
+        }
+        send(&mut socket, &hello).await?;
         let platform = platform::Shares::negotiate(message(&mut socket).await?, target).await?;
         Ok::<_, io::Error>((socket, platform))
     })
@@ -238,7 +245,7 @@ async fn receive(
     mut platform: platform::Shares,
     state: &Arc<State>,
     clock: fn() -> u64,
-    ready: &(impl Fn() + Send),
+    ready: impl Fn() + Send,
 ) -> io::Result<()> {
     static KEYS: AtomicU64 = AtomicU64::new(1 << 48);
     let mut buffers: [Option<(u32, Arc<platform::Buffer>)>; 8] = Default::default();
