@@ -1,0 +1,1170 @@
+From 8815605de3d910a425125a2af7efc8f57f01c84b Mon Sep 17 00:00:00 2001
+From: blurskye <blurskye@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:15:20 +0600
+Subject: [PATCH] Live picture as shared dmabufs for a viewer on this machine
+
+A host watching the window from the same machine can now take the picture
+straight from the GPU, with no encoder or decoder. The host checks the
+viewer and hands its connection over the picture socket ('Q', u64 viewer,
+with the descriptor); the engine reads descriptors that come with the
+host's bytes. Linux only.
+
+The engine allocates a few XRGB8888 dmabufs with GBM, in a layout the
+viewer samples and GL draws into, on the render node the viewer draws with.
+The render thread blits each cropped, scaled picture into a free one with a
+VideoGL of its own, so the encoder's imports stay, and the viewer's thread
+waits for the GL fence and sends it. On the viewer's connection the viewer
+says 'H' (render node, layouts) and 'R' (done with a picture); the engine
+sends 'B' (a dmabuf with its descriptor, once per slot), 'F' (a picture:
+slot, capture and ready times, the scroll block) and 'N' (why it cannot,
+before it closes). A slot the viewer still holds is not drawn into; one
+given back repaints a still page.
+
+The engine tells the host 'Q' (u64 viewer, u8 1 once it gave a picture
+back, 0 once it is gone). The host's 'O' (u8) turns encoding off while
+every viewer draws locally; a start turns it on again, and turning it on
+starts at a key picture.
+---
+ .../AgentFoxLocalFrames.cpp                   | 454 ++++++++++++++++++
+ gfx/webrender_bindings/AgentFoxLocalFrames.h  | 122 +++++
+ gfx/webrender_bindings/AgentFoxSocket.cpp     |  53 +-
+ gfx/webrender_bindings/AgentFoxSocket.h       |   5 +
+ .../AgentFoxVideoStream.cpp                   | 236 ++++++++-
+ gfx/webrender_bindings/AgentFoxVideoStream.h  |  15 +
+ gfx/webrender_bindings/moz.build              |   7 +
+ 7 files changed, 887 insertions(+), 5 deletions(-)
+ create mode 100644 gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+ create mode 100644 gfx/webrender_bindings/AgentFoxLocalFrames.h
+
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+new file mode 100644
+index 0000000..c8da8bb
+--- /dev/null
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+@@ -0,0 +1,454 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "AgentFoxLocalFrames.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++
++#include "AgentFoxSocket.h"
++#include "mozilla/Logging.h"
++#include "nsPrintfCString.h"
++#include "mozilla/widget/DMABufDevice.h"
++#include "prthread.h"
++
++namespace mozilla {
++namespace wr {
++
++static LazyLogModule sLocalLog("AgentFoxVideo");
++
++namespace {
++
++constexpr uint8_t kHello = 'H';
++constexpr uint8_t kRelease = 'R';
++constexpr uint8_t kBuffer = 'B';
++constexpr uint8_t kFrame = 'F';
++constexpr uint8_t kCannot = 'N';
++constexpr uint32_t kDrmXrgb8888 = 0x34325258;  // 'XR24'
++constexpr uint64_t kModifierInvalid = 0x00ffffffffffffffULL;
++// A hello names at most this many layouts.
++constexpr uint32_t kMaxModifiers = 256;
++constexpr size_t kMaxMessage = 4 + 1 + 4 + 4 + 2 + 8 * kMaxModifiers;
++// How long the viewer's thread waits for the GPU to finish a picture.
++constexpr uint32_t kFenceTimeoutMs = 1000;
++
++void PutU16(nsTArray<uint8_t>& aOut, uint32_t aValue) {
++  aOut.AppendElement(uint8_t(aValue));
++  aOut.AppendElement(uint8_t(aValue >> 8));
++}
++void PutU32(nsTArray<uint8_t>& aOut, uint32_t aValue) {
++  PutU16(aOut, aValue & 0xffff);
++  PutU16(aOut, aValue >> 16);
++}
++void PutU64(nsTArray<uint8_t>& aOut, uint64_t aValue) {
++  PutU32(aOut, uint32_t(aValue));
++  PutU32(aOut, uint32_t(aValue >> 32));
++}
++uint32_t GetU16(const uint8_t* aIn) { return aIn[0] | (uint32_t(aIn[1]) << 8); }
++uint32_t GetU32(const uint8_t* aIn) {
++  return GetU16(aIn) | (GetU16(aIn + 2) << 16);
++}
++uint64_t GetU64(const uint8_t* aIn) {
++  return GetU32(aIn) | (uint64_t(GetU32(aIn + 4)) << 32);
++}
++
++nsTArray<uint8_t> Message(uint8_t aKind) {
++  nsTArray<uint8_t> message;
++  PutU32(message, 0);
++  message.AppendElement(aKind);
++  return message;
++}
++void Seal(nsTArray<uint8_t>& aMessage) {
++  uint32_t length = uint32_t(aMessage.Length() - 4);
++  for (int i = 0; i < 4; i++) {
++    aMessage[i] = uint8_t(length >> (8 * i));
++  }
++}
++
++}  // namespace
++
++LocalViewer::LocalViewer(int aFd, uint64_t aId,
++                         void (*aReport)(uint64_t, bool), void (*aRepaint)())
++    : mId(aId), mReport(aReport), mRepaint(aRepaint), mFd(aFd) {}
++
++LocalViewer::~LocalViewer() {
++  for (int fd : {mFd, mWake[0], mWake[1]}) {
++    if (fd >= 0) {
++      close(fd);
++    }
++  }
++}
++
++bool LocalViewer::Start() {
++  if (mFd < 0 || pipe2(mWake, O_CLOEXEC | O_NONBLOCK) != 0) {
++    return false;
++  }
++  int flags = fcntl(mFd, F_GETFL);
++  if (flags < 0 || fcntl(mFd, F_SETFL, flags | O_NONBLOCK) != 0) {
++    return false;
++  }
++  // The thread holds a reference until it ends.
++  AddRef();
++  if (!PR_CreateThread(PR_USER_THREAD, IoMain, this, PR_PRIORITY_HIGH,
++                       PR_GLOBAL_THREAD, PR_UNJOINABLE_THREAD, 0)) {
++    Release();
++    return false;
++  }
++  return true;
++}
++
++void LocalViewer::IoMain(void* aArg) {
++  PR_SetCurrentThreadName("AgentFoxLocal");
++  RefPtr<LocalViewer> self =
++      dont_AddRef(static_cast<LocalViewer*>(aArg));
++  self->Io();
++}
++
++void LocalViewer::Wake() {
++  uint8_t byte = 1;
++  (void)!write(mWake[1], &byte, 1);
++}
++
++bool LocalViewer::Ready(uint32_t* aMajor, uint32_t* aMinor,
++                        nsTArray<uint64_t>* aModifiers) {
++  MutexAutoLock lock(mMutex);
++  if (!mHello || mClosing || mGone) {
++    return false;
++  }
++  *aMajor = mMajor;
++  *aMinor = mMinor;
++  *aModifiers = mModifiers.Clone();
++  return true;
++}
++
++void LocalViewer::Send(RefPtr<agentfox::FrameImage>&& aImage,
++                       agentfox::FrameTargets* aTargets, uint32_t aGeneration,
++                       uint64_t aCaptured, nsTArray<uint8_t>&& aBlock) {
++  {
++    MutexAutoLock lock(mMutex);
++    if (mClosing || mGone) {
++      return;
++    }
++    mPictures.AppendElement(Picture{std::move(aImage), aTargets, aGeneration,
++                                    aCaptured, std::move(aBlock)});
++  }
++  Wake();
++}
++
++void LocalViewer::Fail(const nsACString& aReason) {
++  {
++    MutexAutoLock lock(mMutex);
++    if (mClosing || mGone) {
++      return;
++    }
++    mFailure = aReason;
++    mClosing = true;
++  }
++  MOZ_LOG(sLocalLog, LogLevel::Warning,
++          ("AgentFoxVideo: the viewer on this machine goes back to video: %s",
++           PromiseFlatCString(aReason).get()));
++  Wake();
++}
++
++void LocalViewer::Close() {
++  {
++    MutexAutoLock lock(mMutex);
++    mClosing = true;
++  }
++  Wake();
++}
++
++bool LocalViewer::Gone() {
++  MutexAutoLock lock(mMutex);
++  return mGone || mClosing;
++}
++
++bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
++  switch (aMessage[0]) {
++    case kHello: {
++      if (aLength < 11) {
++        return false;
++      }
++      uint32_t count = GetU16(aMessage + 9);
++      if (count > kMaxModifiers || aLength != 11 + 8 * size_t(count)) {
++        return false;
++      }
++      MutexAutoLock lock(mMutex);
++      mMajor = GetU32(aMessage + 1);
++      mMinor = GetU32(aMessage + 5);
++      mModifiers.Clear();
++      for (uint32_t i = 0; i < count; i++) {
++        mModifiers.AppendElement(GetU64(aMessage + 11 + 8 * i));
++      }
++      mHello = true;
++      MutexAutoUnlock unlock(mMutex);
++      mRepaint();
++      return true;
++    }
++    case kRelease: {
++      if (aLength != 6) {
++        return false;
++      }
++      uint32_t generation = GetU32(aMessage + 1);
++      uint32_t slot = aMessage[5];
++      if (slot >= agentfox::FrameSlots::kMaxSlots ||
++          generation != mAnnouncedGeneration) {
++        return true;  // A picture of earlier targets, already let go.
++      }
++      // Its slot goes back to the render thread.
++      mHeld[slot] = nullptr;
++      if (!mDrawing) {
++        mDrawing = true;
++        mReport(mId, true);
++      }
++      return true;
++    }
++    default:
++      return false;
++  }
++}
++
++void LocalViewer::Io() {
++  nsTArray<uint8_t> input;
++  bool lost = false;
++  while (!lost) {
++    nsTArray<Picture> pictures;
++    nsCString failure;
++    bool closing;
++    {
++      MutexAutoLock lock(mMutex);
++      pictures = std::move(mPictures);
++      closing = mClosing;
++      failure = mFailure;
++    }
++    if (closing) {
++      if (!failure.IsEmpty()) {
++        // Best effort: the viewer learns why before the connection ends.
++        nsTArray<uint8_t> message = Message(kCannot);
++        message.AppendElements(failure.BeginReading(),
++                               std::min<size_t>(failure.Length(), 200));
++        Seal(message);
++        (void)!send(mFd, message.Elements(), message.Length(), MSG_NOSIGNAL);
++      }
++      break;
++    }
++    for (Picture& picture : pictures) {
++      // The viewer's GPU reads what this one wrote: wait until it is written.
++      if (!picture.mImage->WaitReady(kFenceTimeoutMs)) {
++        continue;
++      }
++      uint32_t slot = picture.mImage->Slot();
++      if (picture.mGeneration != mAnnouncedGeneration) {
++        // New targets: the old ones' pictures are not coming back.
++        for (auto& held : mHeld) {
++          held = nullptr;
++        }
++        mAnnouncedGeneration = picture.mGeneration;
++        mAnnounced = 0;
++      }
++      if (!(mAnnounced & (1u << slot))) {
++        const agentfox::TargetLayer& layer =
++            picture.mTargets->Get(slot).mLayer;
++        nsTArray<uint8_t> buffer = Message(kBuffer);
++        PutU32(buffer, picture.mGeneration);
++        buffer.AppendElement(uint8_t(slot));
++        PutU16(buffer, uint32_t(picture.mTargets->mSize.width));
++        PutU16(buffer, uint32_t(picture.mTargets->mSize.height));
++        PutU32(buffer, layer.mFourcc);
++        PutU64(buffer, layer.mModifier);
++        PutU32(buffer, layer.mOffsets[0]);
++        PutU32(buffer, layer.mPitches[0]);
++        Seal(buffer);
++        mOut.AppendElement(
++            Out{std::move(buffer), layer.mFds[0], picture.mTargets, 0});
++        mAnnounced |= 1u << slot;
++      }
++      nsTArray<uint8_t> frame = Message(kFrame);
++      PutU32(frame, picture.mGeneration);
++      frame.AppendElement(uint8_t(slot));
++      PutU64(frame, picture.mCaptured);
++      PutU64(frame, AgentFoxMonotonicMicros());
++      frame.AppendElements(picture.mBlock);
++      Seal(frame);
++      mOut.AppendElement(Out{std::move(frame), -1, nullptr, 0});
++      mHeld[slot] = std::move(picture.mImage);
++    }
++    // Write what fits.
++    while (!mOut.IsEmpty()) {
++      Out& out = mOut[0];
++      const uint8_t* bytes = out.mBytes.Elements() + out.mWritten;
++      size_t left = out.mBytes.Length() - out.mWritten;
++      ssize_t count;
++      if (out.mFd >= 0 && out.mWritten == 0) {
++        struct iovec iov = {const_cast<uint8_t*>(bytes), left};
++        union {
++          char buf[CMSG_SPACE(sizeof(int))];
++          struct cmsghdr align;
++        } control;
++        memset(&control, 0, sizeof(control));
++        struct msghdr msg = {};
++        msg.msg_iov = &iov;
++        msg.msg_iovlen = 1;
++        msg.msg_control = control.buf;
++        msg.msg_controllen = sizeof(control.buf);
++        struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++        cmsg->cmsg_level = SOL_SOCKET;
++        cmsg->cmsg_type = SCM_RIGHTS;
++        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++        memcpy(CMSG_DATA(cmsg), &out.mFd, sizeof(int));
++        count = sendmsg(mFd, &msg, MSG_NOSIGNAL);
++      } else {
++        count = send(mFd, bytes, left, MSG_NOSIGNAL);
++      }
++      if (count < 0) {
++        lost = !(errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
++        break;
++      }
++      out.mWritten += size_t(count);
++      if (out.mWritten < out.mBytes.Length()) {
++        break;
++      }
++      mOut.RemoveElementAt(0);
++    }
++    if (lost) {
++      break;
++    }
++    struct pollfd fds[2] = {
++        {mFd, short(POLLIN | (mOut.IsEmpty() ? 0 : POLLOUT)), 0},
++        {mWake[0], POLLIN, 0}};
++    int ready = poll(fds, 2, -1);
++    if (ready < 0) {
++      if (errno == EINTR) {
++        continue;
++      }
++      break;
++    }
++    if (fds[1].revents & POLLIN) {
++      uint8_t drain[64];
++      while (read(mWake[0], drain, sizeof(drain)) > 0) {
++      }
++    }
++    if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
++      uint8_t buffer[4096];
++      ssize_t count = recv(mFd, buffer, sizeof(buffer), 0);
++      if (count == 0 ||
++          (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
++           errno != EINTR)) {
++        break;
++      }
++      if (count > 0) {
++        input.AppendElements(buffer, size_t(count));
++      }
++      size_t used = 0;
++      while (input.Length() - used >= 5) {
++        size_t length = GetU32(input.Elements() + used);
++        if (length == 0 || length > kMaxMessage) {
++          lost = true;
++          break;
++        }
++        if (input.Length() - used - 4 < length) {
++          break;
++        }
++        if (!Parse(input.Elements() + used + 4, length)) {
++          lost = true;
++          break;
++        }
++        used += 4 + length;
++      }
++      input.RemoveElementsAt(0, std::min(used, input.Length()));
++    }
++  }
++  {
++    MutexAutoLock lock(mMutex);
++    mGone = true;
++    mPictures.Clear();
++  }
++  mOut.Clear();
++  for (auto& held : mHeld) {
++    held = nullptr;
++  }
++  shutdown(mFd, SHUT_RDWR);
++  mReport(mId, false);
++}
++
++already_AddRefed<agentfox::FrameTargets> AllocateLocalTargets(
++    const gfx::IntSize& aSize, uint32_t aCount, uint32_t aMajor,
++    uint32_t aMinor, const nsTArray<uint64_t>& aViewer,
++    const nsTArray<uint64_t>& aGL, void (*aOnFreed)(), nsACString& aFailure) {
++  if (!widget::GbmLib::IsAvailable()) {
++    aFailure.AssignLiteral("no GBM library");
++    return nullptr;
++  }
++  widget::DMABufDeviceLock lock;
++  gbm_device* gbm = lock.GetGBMDevice();
++  if (!gbm || !lock.GetDMABufDevice()) {
++    aFailure.AssignLiteral("no GBM device");
++    return nullptr;
++  }
++  // The viewer imports what this GPU wrote: it must draw on the same one.
++  int node = lock.GetDMABufDevice()->OpenDRMFd();
++  struct stat info;
++  bool same = node >= 0 && fstat(node, &info) == 0 &&
++              major(info.st_rdev) == aMajor && minor(info.st_rdev) == aMinor;
++  if (node >= 0) {
++    close(node);
++  }
++  if (!same) {
++    aFailure = nsPrintfCString("the viewer draws on render node %u:%u",
++                               aMajor, aMinor);
++    return nullptr;
++  }
++  nsTArray<uint64_t> modifiers;
++  for (uint64_t modifier : aViewer) {
++    if (modifier != kModifierInvalid &&
++        (aGL.IsEmpty() || aGL.Contains(modifier))) {
++      modifiers.AppendElement(modifier);
++    }
++  }
++  if (modifiers.IsEmpty()) {
++    aFailure.AssignLiteral("no layout both GPUs' users take");
++    return nullptr;
++  }
++  RefPtr<agentfox::FrameTargets> targets =
++      new agentfox::FrameTargets(aSize, aCount, aOnFreed);
++  for (uint32_t slot = 0; slot < targets->mSlots->Count(); slot++) {
++    // GbmLib loads only with the modifier calls, so layouts can be asked for.
++    gbm_bo* bo = widget::GbmLib::CreateWithModifiers2(
++        gbm, uint32_t(aSize.width), uint32_t(aSize.height), GBM_FORMAT_XRGB8888,
++        modifiers.Elements(), modifiers.Length(), GBM_BO_USE_RENDERING);
++    if (!bo) {
++      aFailure.AssignLiteral("GBM made no picture for the viewer");
++      return nullptr;
++    }
++    agentfox::TargetLayer layer;
++    layer.mFourcc = kDrmXrgb8888;
++    layer.mModifier = widget::GbmLib::GetModifier(bo);
++    layer.mPlanes = 1;
++    bool single = widget::GbmLib::GetPlaneCount(bo) == 1;
++    layer.mFds[0] = widget::GbmLib::GetFd(bo);
++    layer.mOffsets[0] = widget::GbmLib::GetOffset(bo, 0);
++    layer.mPitches[0] = widget::GbmLib::GetStrideForPlane(bo, 0);
++    widget::GbmLib::Destroy(bo);
++    bool usable =
++        single && layer.mFds[0] >= 0 && modifiers.Contains(layer.mModifier);
++    // The targets close the fd once added, so add before giving up.
++    targets->Add(slot, layer);
++    if (!usable) {
++      aFailure = nsPrintfCString(
++          "GBM made a picture the viewer cannot take (layout %llx)",
++          static_cast<unsigned long long>(layer.mModifier));
++      return nullptr;
++    }
++  }
++  return targets.forget();
++}
++
++}  // namespace wr
++}  // namespace mozilla
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.h b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+new file mode 100644
+index 0000000..4e1e7d2
+--- /dev/null
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+@@ -0,0 +1,122 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_webrender_AgentFoxLocalFrames_h
++#define mozilla_webrender_AgentFoxLocalFrames_h
++
++#include "AgentFoxFrame.h"
++#include "mozilla/Mutex.h"
++#include "mozilla/RefPtr.h"
++#include "mozilla/gfx/Point.h"
++#include "nsString.h"
++#include "nsTArray.h"
++
++namespace mozilla {
++namespace wr {
++
++/**
++ * A viewer on this machine that draws the window's live picture itself, with
++ * no encoder or decoder in between. The host checks the viewer and hands its
++ * connection over the picture socket; the render thread then blits each
++ * picture into one of a few dmabufs shared with the viewer
++ * (DRM_FORMAT_XRGB8888, one plane), and the viewer gives each back once it
++ * drew a newer one. Linux only.
++ *
++ * On the viewer's connection each message is a u32 little-endian length of
++ * the rest, a kind byte and its fields:
++ *   viewer: 'H' u32 render node major, u32 minor, u16 count, count x u64:
++ *           the layouts it can sample XRGB8888 in, one plane each;
++ *           'R' u32 generation, u8 slot: done with that picture.
++ *   engine: 'B' u32 generation, u8 slot, u16 width, u16 height, u32 fourcc,
++ *           u64 modifier, u32 offset, u32 pitch, with the dmabuf's fd;
++ *           'F' u32 generation, u8 slot, u64 captured, u64 ready
++ *           (AgentFoxMonotonicMicros), then the scroll block of a video
++ *           picture;
++ *           'N' a short reason it cannot: the viewer goes back to video.
++ */
++class LocalViewer final {
++ public:
++  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(LocalViewer)
++
++  // Takes aFd. aReport runs on the viewer's own thread: true once the viewer
++  // gave a picture back (it draws them), false when it is gone. aRepaint runs
++  // there once it said what it takes, so a still page sends it a picture.
++  LocalViewer(int aFd, uint64_t aId, void (*aReport)(uint64_t, bool),
++              void (*aRepaint)());
++  // Starts the viewer's thread; false when none starts.
++  bool Start();
++  uint64_t Id() const { return mId; }
++
++  // Render thread. Whether the viewer said what it takes and is still there,
++  // with its GPU's render node and the layouts it takes.
++  bool Ready(uint32_t* aMajor, uint32_t* aMinor,
++             nsTArray<uint64_t>* aModifiers);
++  // aImage was drawn into a slot of aTargets, the targets of aGeneration;
++  // aBlock is the picture's scroll block. Sent once the GPU finished it.
++  void Send(RefPtr<agentfox::FrameImage>&& aImage,
++            agentfox::FrameTargets* aTargets, uint32_t aGeneration,
++            uint64_t aCaptured, nsTArray<uint8_t>&& aBlock);
++  // Gives up on this viewer, which goes back to video.
++  void Fail(const nsACString& aReason);
++  // Any thread.
++  void Close();
++  bool Gone();
++
++ private:
++  ~LocalViewer();
++  static void IoMain(void* aArg);
++  void Io();
++  void Wake();
++  bool Parse(const uint8_t* aMessage, size_t aLength);
++
++  struct Picture {
++    RefPtr<agentfox::FrameImage> mImage;
++    RefPtr<agentfox::FrameTargets> mTargets;
++    uint32_t mGeneration;
++    uint64_t mCaptured;
++    nsTArray<uint8_t> mBlock;
++  };
++  struct Out {
++    nsTArray<uint8_t> mBytes;
++    int mFd = -1;  // the targets' own, sent with the first byte
++    RefPtr<agentfox::FrameTargets> mTargets;
++    size_t mWritten = 0;
++  };
++
++  const uint64_t mId;
++  void (*const mReport)(uint64_t, bool);
++  void (*const mRepaint)();
++  int mFd;
++  int mWake[2] = {-1, -1};
++
++  Mutex mMutex{"AgentFoxLocalViewer"};
++  bool mHello MOZ_GUARDED_BY(mMutex) = false;
++  uint32_t mMajor MOZ_GUARDED_BY(mMutex) = 0;
++  uint32_t mMinor MOZ_GUARDED_BY(mMutex) = 0;
++  nsTArray<uint64_t> mModifiers MOZ_GUARDED_BY(mMutex);
++  bool mClosing MOZ_GUARDED_BY(mMutex) = false;
++  bool mGone MOZ_GUARDED_BY(mMutex) = false;
++  nsCString mFailure MOZ_GUARDED_BY(mMutex);
++  nsTArray<Picture> mPictures MOZ_GUARDED_BY(mMutex);
++
++  // The viewer's thread only.
++  nsTArray<Out> mOut;
++  uint32_t mAnnouncedGeneration = 0;
++  uint32_t mAnnounced = 0;
++  RefPtr<agentfox::FrameImage> mHeld[agentfox::FrameSlots::kMaxSlots];
++  bool mDrawing = false;
++};
++
++// Render thread: aCount dmabufs of aSize, XRGB8888 in one plane, in a layout
++// both the viewer (aViewer) and GL (aGL, empty when any) take, on the render
++// node the viewer draws with. Null, with the reason, when there are none.
++already_AddRefed<agentfox::FrameTargets> AllocateLocalTargets(
++    const gfx::IntSize& aSize, uint32_t aCount, uint32_t aMajor,
++    uint32_t aMinor, const nsTArray<uint64_t>& aViewer,
++    const nsTArray<uint64_t>& aGL, void (*aOnFreed)(), nsACString& aFailure);
++
++}  // namespace wr
++}  // namespace mozilla
++
++#endif  // mozilla_webrender_AgentFoxLocalFrames_h
+diff --git a/gfx/webrender_bindings/AgentFoxSocket.cpp b/gfx/webrender_bindings/AgentFoxSocket.cpp
+index 32f9e20..bfe8971 100644
+--- a/gfx/webrender_bindings/AgentFoxSocket.cpp
++++ b/gfx/webrender_bindings/AgentFoxSocket.cpp
+@@ -6,6 +6,9 @@
+ 
+ #include <string.h>
+ 
++#include <algorithm>
++#include <iterator>
++
+ #include "nsString.h"
+ 
+ #ifdef XP_WIN
+@@ -128,6 +131,8 @@ ptrdiff_t AgentFoxSocket::Read(uint8_t* aBuffer, size_t aLength) {
+   return count < 0 && WSAGetLastError() == WSAEWOULDBLOCK ? 0 : -1;
+ }
+ 
++int AgentFoxSocket::TakeFd() { return -1; }
++
+ ptrdiff_t AgentFoxSocket::Write(const uint8_t* aBuffer, size_t aLength) {
+   int count =
+       send(mSocket, reinterpret_cast<const char*>(aBuffer), int(aLength), 0);
+@@ -275,8 +280,39 @@ int AgentFoxSocket::Wait(bool aWantWrite, int aTimeoutMs) {
+ }
+ 
+ ptrdiff_t AgentFoxSocket::Read(uint8_t* aBuffer, size_t aLength) {
+-  ssize_t count = read(mSocket, aBuffer, aLength);
++  struct iovec iov = {aBuffer, aLength};
++  union {
++    char buf[CMSG_SPACE(sizeof(int) * 4)];
++    struct cmsghdr align;
++  } control;
++  struct msghdr msg = {};
++  msg.msg_iov = &iov;
++  msg.msg_iovlen = 1;
++  msg.msg_control = control.buf;
++  msg.msg_controllen = sizeof(control.buf);
++#  ifdef MSG_CMSG_CLOEXEC
++  ssize_t count = recvmsg(mSocket, &msg, MSG_CMSG_CLOEXEC);
++#  else
++  ssize_t count = recvmsg(mSocket, &msg, 0);
++#  endif
+   if (count > 0) {
++    for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg;
++         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++      if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
++        continue;
++      }
++      size_t fds = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++      for (size_t i = 0; i < fds; i++) {
++        int fd;
++        memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
++        int* free = std::find(std::begin(mFds), std::end(mFds), -1);
++        if (free == std::end(mFds)) {
++          close(fd);  // More than the host ever sends at once.
++        } else {
++          *free = fd;
++        }
++      }
++    }
+     return count;
+   }
+   return count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+@@ -297,7 +333,22 @@ ptrdiff_t AgentFoxSocket::Write(const uint8_t* aBuffer, size_t aLength) {
+   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ? 0 : -1;
+ }
+ 
++int AgentFoxSocket::TakeFd() {
++  int fd = mFds[0];
++  for (size_t i = 0; i + 1 < std::size(mFds); i++) {
++    mFds[i] = mFds[i + 1];
++  }
++  mFds[std::size(mFds) - 1] = -1;
++  return fd;
++}
++
+ void AgentFoxSocket::Close() {
++  for (int& fd : mFds) {
++    if (fd >= 0) {
++      close(fd);
++      fd = -1;
++    }
++  }
+   if (mSocket >= 0) {
+     close(mSocket);
+     mSocket = -1;
+diff --git a/gfx/webrender_bindings/AgentFoxSocket.h b/gfx/webrender_bindings/AgentFoxSocket.h
+index f47548a..443716a 100644
+--- a/gfx/webrender_bindings/AgentFoxSocket.h
++++ b/gfx/webrender_bindings/AgentFoxSocket.h
+@@ -48,7 +48,10 @@ class AgentFoxSocket final {
+   // no limit). Returns what it saw, or -1 when waiting itself failed.
+   int Wait(bool aWantWrite, int aTimeoutMs);
+   // Bytes moved, 0 when that would block, -1 when the connection is gone.
++  // On Unix, file descriptors the host sent with the bytes queue for TakeFd.
+   ptrdiff_t Read(uint8_t* aBuffer, size_t aLength);
++  // The oldest descriptor received and not taken, or -1. The caller owns it.
++  int TakeFd();
+   ptrdiff_t Write(const uint8_t* aBuffer, size_t aLength);
+   void Close();
+ 
+@@ -65,6 +68,8 @@ class AgentFoxSocket final {
+ #else
+   int mSocket = -1;
+   int mWake[2] = {-1, -1};
++  // Descriptors received, oldest first (at most a few).
++  int mFds[4] = {-1, -1, -1, -1};
+ #endif
+ };
+ 
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 8a0a509..f62918b 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -3,6 +3,9 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "AgentFoxVideoStream.h"
++#ifdef MOZ_WIDGET_GTK
++#  include "AgentFoxLocalFrames.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -63,6 +66,12 @@ constexpr uint8_t kStop = 'P';
+ constexpr uint8_t kKeyframe = 'K';  // the next picture starts a new encoder
+ constexpr uint8_t kCrop = 'C';      // i32 x, y, width, height in window px
+ constexpr uint8_t kScale = 'Z';     // u8 percent, 10 to 100
++// u8 1 or 0: whether pictures are encoded. Off while every viewer draws the
++// picture itself on this machine (kLocal); a start turns it on again.
++constexpr uint8_t kVideo = 'O';
++// u64 viewer, with the viewer's connection as a file descriptor: a viewer on
++// this machine that takes the picture as dmabufs (AgentFoxLocalFrames.h).
++constexpr uint8_t kLocal = 'Q';
+ // Engine messages: u32 length of the rest, one kind byte, then its fields.
+ constexpr uint8_t kHello = 'H';   // u8 version, u8 flags, the encoder's name
+                                   // and how pictures reach it (AppendHello)
+@@ -80,6 +89,8 @@ constexpr uint8_t kAck = 'A';
+ // that many frames of interleaved signed 16-bit stereo at 48 kHz: the page's
+ // sound from the engine's sound sink (AgentFoxSound.h).
+ constexpr uint8_t kSound = 'U';
++// u64 viewer, u8 1 once it draws pictures, 0 once it is gone.
++constexpr uint8_t kLocalState = 'Q';
+ constexpr uint8_t kVersion = 4;
+ 
+ // Layers: a host that composites WebRender's tiles itself. Host command:
+@@ -334,6 +345,14 @@ class Stream final {
+   void SendVerdict(const layers::agentfox::Verdict& aVerdict);
+   void Ack(uint32_t aSeq);
+   void Sound(uint64_t aMicros, const int16_t* aSamples, uint32_t aFrames);
++#ifdef MOZ_WIDGET_GTK
++  // The viewer on this machine that takes pictures as dmabufs, if any.
++  already_AddRefed<LocalViewer> Local();
++  // Whether pictures are encoded for viewers that decode them.
++  bool VideoWanted();
++  // Any thread: a local viewer drawing pictures, or gone.
++  void LocalState(uint64_t aViewer, bool aDrawing);
++#endif
+ 
+   // Layers. Render thread.
+   bool LayersWatching(wr::WindowId aWindowId);
+@@ -357,6 +376,9 @@ class Stream final {
+   static void IoMain(void* aArg);
+   void Io();
+   bool Apply(const uint8_t* aCommand, size_t aLength);
++#ifdef MOZ_WIDGET_GTK
++  void AttachLocal(int aFd, uint64_t aViewer);
++#endif
+   void Input(const uint8_t* aMessage, size_t aLength);
+   Maybe<wr::WindowId> TargetLocked() MOZ_REQUIRES(mMutex);
+   void Queue(nsTArray<uint8_t>&& aMessage, bool aDroppable);
+@@ -399,6 +421,11 @@ class Stream final {
+   uint32_t mScale MOZ_GUARDED_BY(mMutex) = 100;
+   gfx::IntRect mCrop MOZ_GUARDED_BY(mMutex);
+   uint64_t mGeneration MOZ_GUARDED_BY(mMutex) = 1;
++  // Pictures are encoded (kVideo).
++  bool mVideo MOZ_GUARDED_BY(mMutex) = true;
++#ifdef MOZ_WIDGET_GTK
++  RefPtr<LocalViewer> mLocal MOZ_GUARDED_BY(mMutex);
++#endif
+   bool mRestart MOZ_GUARDED_BY(mMutex) = true;
+   bool mRepaint MOZ_GUARDED_BY(mMutex) = false;
+   nsTArray<Window> mWindows MOZ_GUARDED_BY(mMutex);
+@@ -530,7 +557,11 @@ void Stream::Io() {
+     Maybe<wr::WindowId> repaint;
+     {
+       MutexAutoLock lock(mMutex);
+-      if (mRepaint && (mActive || mLayers)) {
++      bool local = false;
++#ifdef MOZ_WIDGET_GTK
++      local = mLocal && !mLocal->Gone();
++#endif
++      if (mRepaint && (mActive || mLayers || local)) {
+         mRepaint = false;
+         repaint = TargetLocked();
+       }
+@@ -584,6 +615,8 @@ void Stream::Io() {
+             case kCrop: need = 17; break;
+             case kScale: need = 2; break;
+             case kLayers: need = 2; break;
++            case kVideo: need = 2; break;
++            case kLocal: need = 9; break;
+             default:
+               need = widget::agentfox::InputMessageLength(
+                   input.Elements() + used, input.Length() - used);
+@@ -599,6 +632,16 @@ void Stream::Io() {
+           }
+           if (live) {
+             Input(input.Elements() + used, need);
++          } else if (input[used] == kLocal) {
++            // The descriptor came with the command's bytes.
++            int fd = mSocket.TakeFd();
++#ifdef MOZ_WIDGET_GTK
++            uint64_t viewer = uint64_t(GetU32(input.Elements() + used + 1)) |
++                              (uint64_t(GetU32(input.Elements() + used + 5)) << 32);
++            AttachLocal(fd, viewer);
++#else
++            (void)fd;  // Only a Linux host hands viewers over.
++#endif
+           } else {
+             Apply(input.Elements() + used, need);
+           }
+@@ -665,6 +708,14 @@ void Stream::Disconnected() {
+   mLayerResync = false;
+   mLayerOverflow = false;
+   mLayerTarget.reset();
++  mVideo = true;
++#ifdef MOZ_WIDGET_GTK
++  // The host that checked the viewer is gone.
++  if (mLocal) {
++    mLocal->Close();
++    mLocal = nullptr;
++  }
++#endif
+   VLOG("AgentFoxVideo: disconnected");
+ }
+ 
+@@ -676,10 +727,22 @@ bool Stream::Apply(const uint8_t* aCommand, size_t aLength) {
+       mFramerate = std::clamp<uint32_t>(GetU16(aCommand + 1), 1, 240);
+       mBitrate = std::clamp<uint32_t>(GetU32(aCommand + 3), 100000, 80000000);
+       mActive = true;
++      mVideo = true;
+       mRestart = true;
+       mRepaint = true;
+       mGeneration++;
+       break;
++    case kVideo:
++      if (bool(aCommand[1]) != mVideo) {
++        mVideo = aCommand[1];
++        // Video viewers start at a key picture of what shows now.
++        mRestart = true;
++        mRepaint = true;
++        if (!mVideo) {
++          dropped = mNext.take();
++        }
++      }
++      break;
+     case kStop:
+       mActive = false;
+       dropped = mNext.take();
+@@ -746,6 +809,62 @@ void Stream::Input(const uint8_t* aMessage, size_t aLength) {
+   }
+ }
+ 
++#ifdef MOZ_WIDGET_GTK
++void Stream::AttachLocal(int aFd, uint64_t aViewer) {
++  if (aFd < 0) {
++    return;
++  }
++  RefPtr<LocalViewer> viewer = new LocalViewer(
++      aFd, aViewer, [](uint64_t aId, bool aDrawing) {
++        if (Stream* stream = Stream::Get()) {
++          stream->LocalState(aId, aDrawing);
++        }
++      },
++      SlotFreed);
++  if (!viewer->Start()) {
++    return;
++  }
++  RefPtr<LocalViewer> old;
++  {
++    MutexAutoLock lock(mMutex);
++    // One viewer on this machine at a time: the newest.
++    old = std::move(mLocal);
++    mLocal = viewer;
++    mRepaint = true;
++  }
++  if (old) {
++    old->Close();
++  }
++  VLOG("AgentFoxVideo: a viewer on this machine takes dmabufs");
++}
++
++already_AddRefed<LocalViewer> Stream::Local() {
++  MutexAutoLock lock(mMutex);
++  if (!mLocal || mLocal->Gone()) {
++    return nullptr;
++  }
++  return do_AddRef(mLocal);
++}
++
++bool Stream::VideoWanted() {
++  MutexAutoLock lock(mMutex);
++  return mActive && mVideo;
++}
++
++void Stream::LocalState(uint64_t aViewer, bool aDrawing) {
++  nsTArray<uint8_t> message = Message(kLocalState);
++  PutU64(message, aViewer);
++  message.AppendElement(aDrawing ? 1 : 0);
++  Queue(std::move(message), false);
++  if (!aDrawing) {
++    MutexAutoLock lock(mMutex);
++    if (mLocal && mLocal->Id() == aViewer && mLocal->Gone()) {
++      mLocal = nullptr;
++    }
++  }
++}
++#endif
++
+ void Stream::Ack(uint32_t aSeq) {
+   nsTArray<uint8_t> message = Message(kAck);
+   PutU32(message, aSeq);
+@@ -815,7 +934,11 @@ bool Stream::Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+   if (!known) {
+     mWindows.AppendElement(Window{aWindowId, aWindowSize});
+   }
+-  if (!mActive) {
++  bool local = false;
++#ifdef MOZ_WIDGET_GTK
++  local = mLocal && !mLocal->Gone();
++#endif
++  if (!mActive && !local) {
+     return false;
+   }
+   // The browser window is the largest one; popups and hidden windows are
+@@ -884,7 +1007,7 @@ void Stream::Submit(Picture&& aPicture) {
+   Maybe<Picture> dropped;
+   {
+     MutexAutoLock lock(mMutex);
+-    if (!mActive || aPicture.mGeneration != mGeneration) {
++    if (!mActive || !mVideo || aPicture.mGeneration != mGeneration) {
+       return;
+     }
+     // The newest picture replaces one the encoder has not taken yet, so a
+@@ -1291,7 +1414,11 @@ void Stream::Retry(bool aKeyframe) {
+ void Stream::Repaint() {
+   {
+     MutexAutoLock lock(mMutex);
+-    if (!mActive) {
++    bool local = false;
++#ifdef MOZ_WIDGET_GTK
++    local = mLocal && !mLocal->Gone();
++#endif
++    if (!mActive && !local) {
+       return;
+     }
+     mRepaint = true;
+@@ -1744,6 +1871,22 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   bool current = offer.mSerial && offer.mGeneration == generation &&
+                  offer.mSize == picture.mSize;
+ 
++#ifdef MOZ_WIDGET_GTK
++  // A viewer on this machine draws the picture itself: one blit into a dmabuf
++  // it shares, no encoder or decoder.
++  if (RefPtr<LocalViewer> local = stream->Local()) {
++    nsTArray<uint8_t> block;
++    PutStamp(block, picture);
++    DrawLocal(local, compositor, from, aWindowSize, topLeft, picture.mSize,
++              picture.mCaptureMicros, std::move(block));
++  } else if (mLocalViewer) {
++    DestroyLocal(true);
++  }
++  if (!stream->VideoWanted()) {
++    return;
++  }
++#endif
++
+   // Software WebRender: the frame is in memory already.
+   const uint8_t* data = nullptr;
+   int32_t stride = 0;
+@@ -1972,10 +2115,95 @@ void VideoStreamGrabber::Process(RendererOGL* aRenderer, bool aAll) {
+   mPending = std::move(keep);
+ }
+ 
++#ifdef MOZ_WIDGET_GTK
++void VideoStreamGrabber::DrawLocal(LocalViewer* aViewer,
++                                   RenderCompositor* aCompositor,
++                                   const gfx::IntRect& aFrom,
++                                   const gfx::IntSize& aWindowSize,
++                                   bool aTopLeft, const gfx::IntSize& aSize,
++                                   uint64_t aCaptured,
++                                   nsTArray<uint8_t>&& aBlock) {
++  uint32_t major = 0;
++  uint32_t minor = 0;
++  nsTArray<uint64_t> modifiers;
++  if (!aViewer->Ready(&major, &minor, &modifiers)) {
++    return;  // It has not said what it takes yet.
++  }
++  gl::GLContext* gl = aCompositor->gl();
++  if (!gl || aCompositor->UseLayerCompositor() ||
++      aCompositor->ShouldUseNativeCompositor()) {
++    aViewer->Fail("WebRender does not draw with GL into one framebuffer"_ns);
++    return;
++  }
++  if (!mLocalGL && !mLocalGLFailed) {
++    nsAutoCString reason;
++    mLocalGL = VideoGL::Create(gl, SlotFreed, reason);
++    if (mLocalGL && !mLocalGL->CanDrawTargets()) {
++      reason = mLocalGL->TargetsFailure();
++      mLocalGL->Destroy();
++      mLocalGL = nullptr;
++    }
++    if (!mLocalGL) {
++      mLocalGLFailed = true;
++      aViewer->Fail(reason);
++      return;
++    }
++  }
++  if (!mLocalGL) {
++    aViewer->Fail("GL cannot draw into dmabufs"_ns);
++    return;
++  }
++  if (mLocalViewer != aViewer || !mLocalTargets ||
++      mLocalTargets->mSize != aSize) {
++    mLocalGL->ForgetTargets();
++    mLocalTargets = nullptr;
++    nsAutoCString failure;
++    mLocalTargets = AllocateLocalTargets(aSize, kTargets, major, minor,
++                                         modifiers, mLocalGL->Modifiers(),
++                                         SlotFreed, failure);
++    if (!mLocalTargets) {
++      aViewer->Fail(failure);
++      return;
++    }
++    mLocalViewer = aViewer;
++    mLocalGeneration++;
++  }
++  nsAutoCString failure;
++  RefPtr<agentfox::FrameImage> image = mLocalGL->DrawTarget(
++      mLocalTargets, aFrom, aWindowSize, aTopLeft, failure);
++  if (!image) {
++    if (!failure.IsEmpty()) {
++      aViewer->Fail(failure);
++    }
++    // Every picture is with the viewer: the next one back repaints.
++    return;
++  }
++  aViewer->Send(std::move(image), mLocalTargets, mLocalGeneration, aCaptured,
++                std::move(aBlock));
++}
++
++void VideoStreamGrabber::DestroyLocal(bool aCurrent) {
++  mLocalViewer = nullptr;
++  mLocalTargets = nullptr;
++  if (mLocalGL) {
++    if (aCurrent) {
++      mLocalGL->Destroy();
++    } else {
++      mLocalGL->Abandon();
++      (void)mLocalGL.release();
++    }
++    mLocalGL = nullptr;
++  }
++}
++#endif
++
+ void VideoStreamGrabber::Destroy(RendererOGL* aRenderer) {
+   if (Stream* stream = Stream::Get()) {
+     stream->Forget(aRenderer->GetWindowId());
+   }
++#ifdef MOZ_WIDGET_GTK
++  DestroyLocal(aRenderer->GetCompositor()->MakeCurrent());
++#endif
+   if (mGL) {
+     if (aRenderer->GetCompositor()->MakeCurrent()) {
+       for (const Pending& pending : mPending) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 34b8f63..68d0a69 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -16,9 +16,11 @@
+ namespace mozilla {
+ namespace agentfox {
+ enum class Packing : uint8_t;
++class FrameTargets;
+ }
+ namespace wr {
+ 
++class LocalViewer;
+ class RenderCompositor;
+ class RendererOGL;
+ class VideoGL;
+@@ -81,6 +83,12 @@ class VideoStreamGrabber final {
+   };
+   void Process(RendererOGL* aRenderer, bool aAll);
+   bool UseGL(RenderCompositor* aCompositor);
++  // Draws the picture into a dmabuf of the viewer on this machine.
++  void DrawLocal(LocalViewer* aViewer, RenderCompositor* aCompositor,
++                 const gfx::IntRect& aFrom, const gfx::IntSize& aWindowSize,
++                 bool aTopLeft, const gfx::IntSize& aSize,
++                 uint64_t aCaptured, nsTArray<uint8_t>&& aBlock);
++  void DestroyLocal(bool aCurrent);
+ 
+   nsTArray<Pending> mPending;
+   uint64_t mFrame = 0;
+@@ -91,6 +99,13 @@ class VideoStreamGrabber final {
+   bool mNativeFailed = false;
+   // Software WebRender's frame scaled, before it is converted.
+   nsTArray<uint8_t> mScaled;
++  // The viewer on this machine: its own VideoGL, so the encoder's imports
++  // stay, and the dmabufs shared with it.
++  UniquePtr<VideoGL> mLocalGL;
++  bool mLocalGLFailed = false;
++  RefPtr<LocalViewer> mLocalViewer;
++  RefPtr<::mozilla::agentfox::FrameTargets> mLocalTargets;
++  uint32_t mLocalGeneration = 0;
+ };
+ 
+ }  // namespace wr
+diff --git a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+index b85d3d0..3d10c7f 100644
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -104,8 +104,15 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "gtk":
+         "RenderDMABUFTextureHost.h",
+     ]
+     SOURCES += [
++        "AgentFoxLocalFrames.cpp",
+         "RenderDMABUFTextureHost.cpp",
+     ]
++    LOCAL_INCLUDES += [
++        "/third_party/drm/drm/",
++        "/third_party/drm/drm/include",
++        "/third_party/drm/drm/include/libdrm",
++        "/third_party/gbm/gbm/",
++    ]
+ 
+ if CONFIG["MOZ_WAYLAND"]:
+     EXPORTS.mozilla.webrender += [
+-- 
+2.56.1
+

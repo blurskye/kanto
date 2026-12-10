@@ -1,0 +1,203 @@
+diff --git a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
+index 43906e5..9d0959c 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "FFmpegDataEncoder.h"
+ 
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <utility>
+@@ -59,9 +60,22 @@ AVCodecID GetFFmpegEncoderCodecId<LIBAV_VER>(CodecType aCodec) {
+ 
+ /* static */
+ AVCodec* FFmpegDataEncoder<LIBAV_VER>::FindSoftwareEncoder(
+-    const FFmpegLibWrapper* aLib, AVCodecID aCodecId) {
++    const FFmpegLibWrapper* aLib, AVCodecID aCodecId, bool aLowDelay) {
+   MOZ_ASSERT(aLib);
+ 
++#if LIBAVCODEC_VERSION_MAJOR >= 58
++  if (aCodecId == AV_CODEC_ID_H264) {
++    // Allow matched live-stream trials of the two bundled software encoders.
++    const char* override = aLowDelay ? getenv("AGENTFOX_H264_ENCODER") : nullptr;
++    if (!override || strcmp(override, "libopenh264") != 0) {
++      if (AVCodec* codec = aLib->avcodec_find_encoder_by_name("libx264")) {
++        return codec;
++      }
++    }
++    return aLib->avcodec_find_encoder_by_name("libopenh264");
++  }
++#endif
++
+   // We use this instead of MOZ_USE_HWDECODE because it is possible to disable
+   // support for hardware encoding in Firefox, while the system ffmpeg library
+   // still exposes the hardware codecs.
+@@ -77,13 +91,6 @@ AVCodec* FFmpegDataEncoder<LIBAV_VER>::FindSoftwareEncoder(
+       continue;
+     }
+ 
+-    // AgentFox ships an FFmpeg without GPL parts: H.264 is OpenH264, built
+-    // from source, and never libx264 even where a system FFmpeg has it.
+-    if (aCodecId == AV_CODEC_ID_H264 &&
+-        strcmp(codec->name, "libopenh264") != 0) {
+-      continue;
+-    }
+-
+     if (codec->capabilities & AV_CODEC_CAP_EXPERIMENTAL) {
+       if (!fallbackCodec) {
+         fallbackCodec = codec;
+@@ -100,11 +107,6 @@ AVCodec* FFmpegDataEncoder<LIBAV_VER>::FindSoftwareEncoder(
+   }
+   return fallbackCodec;
+ #else
+-  // H.264 is OpenH264 only, as above.
+-  if (aCodecId == AV_CODEC_ID_H264) {
+-    return aLib->avcodec_find_encoder_by_name("libopenh264");
+-  }
+-
+   return aLib->avcodec_find_encoder(aCodecId);
+ #endif
+ }
+@@ -382,7 +384,7 @@ FFmpegDataEncoder<LIBAV_VER>::AllocateCodecContext(bool aHardware) {
+     codec = FindHardwareEncoder(mLib, mCodecID);
+ #endif
+   } else {
+-    codec = FindSoftwareEncoder(mLib, mCodecID);
++    codec = FindSoftwareEncoder(mLib, mCodecID, mConfig.mLowDelay);
+   }
+   if (!codec) {
+     return Err(MediaResult(
+diff --git a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.h b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.h
+index 9067500..1c6b691 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.h
+@@ -30,7 +30,7 @@ class FFmpegDataEncoder<LIBAV_VER> : public MediaDataEncoder {
+ 
+  public:
+   static AVCodec* FindSoftwareEncoder(const FFmpegLibWrapper* aLib,
+-                                      AVCodecID aCodecId);
++                                      AVCodecID aCodecId, bool aLowDelay = false);
+ #ifdef MOZ_USE_HWDECODE
+   static AVCodec* FindHardwareEncoder(const FFmpegLibWrapper* aLib,
+                                       AVCodecID aCodecId);
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+index 3aa2708..41a073d 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+@@ -9,6 +9,10 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#ifdef XP_LINUX
++#  include <sched.h>
++#endif
++
+ #include "AnnexB.h"
+ #include "BufferReader.h"
+ #include "EncoderConfig.h"
+@@ -315,7 +319,7 @@ RefPtr<MediaDataEncoder::InitPromise> FFmpegVideoEncoder<LIBAV_VER>::Init() {
+ 
+ nsCString FFmpegVideoEncoder<LIBAV_VER>::GetDescriptionName() const {
+   // The embedder's live view names the encoder FFmpeg picked, such as
+-  // h264_vaapi or libopenh264. It asks on the encoder's queue once Init
++  // h264_vaapi, libx264 or libopenh264. It asks on the encoder's queue once Init
+   // resolved.
+   if (mConfig.mLowDelay && !mCodecName.IsEmpty()) {
+     return mCodecName;
+@@ -584,7 +588,27 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::InitEncoderInternal(bool aHardware) {
+       mLib->av_opt_set(mCodecContext->priv_data, pair.first.get(),
+                        pair.second.get(), 0);
+     }
+-    if (mConfig.mLowDelay && mCodecName.Equals("libopenh264"_ns)) {
++    if (mConfig.mLowDelay && mCodecName.Equals("libx264"_ns)) {
++      mLib->av_opt_set(mCodecContext->priv_data, "preset", "ultrafast", 0);
++      mLib->av_opt_set(mCodecContext->priv_data, "tune", "zerolatency", 0);
++      mLib->av_opt_set(mCodecContext->priv_data, "rc-lookahead", "0", 0);
++      mLib->av_opt_set(mCodecContext->priv_data, "forced-idr", "1", 0);
++      mCodecContext->max_b_frames = 0;
++      mCodecContext->thread_type = FF_THREAD_SLICE;
++      int cpus = AssertedCast<int>(GetNumberOfProcessors());
++#ifdef XP_LINUX
++      cpu_set_t affinity;
++      if (sched_getaffinity(0, sizeof(affinity), &affinity) == 0) {
++        cpus = CPU_COUNT(&affinity);
++      }
++#endif
++      // Leave capacity for the compositor and content processes.
++      mCodecContext->thread_count = std::clamp(cpus / 2, 1, 4);
++      // SetContextBitrate gives both encoders the same target and maximum.
++      // x264 needs a VBV size to enforce that maximum; buffer one second of
++      // bits in the rate model, without delaying any output pictures.
++      mCodecContext->rc_buffer_size = AssertedCast<int>(mConfig.mBitrate);
++    } else if (mConfig.mLowDelay && mCodecName.Equals("libopenh264"_ns)) {
+       // OpenH264 has no lookahead or B frames, so each picture comes out as
+       // it goes in. Its threads encode one slice each of the same picture,
+       // and it never skips a picture to meet the bitrate.
+@@ -783,8 +807,8 @@ static void ReleaseAgentFoxFrame(void* aOpaque, uint8_t* aData) {
+   static_cast<::mozilla::agentfox::FrameImage*>(aOpaque)->Release();
+ }
+ 
+-// AgentFox's live view hands OpenH264 I420 planes the GPU converted. The frame
+-// points at them and holds the picture until OpenH264 copied it in.
++// AgentFox's live view hands the encoder I420 planes the GPU converted. The
++// frame points at them and keeps the picture alive while FFmpeg needs it.
+ Result<MediaDataEncoder::EncodedData, MediaResult>
+ FFmpegVideoEncoder<LIBAV_VER>::EncodeAgentFoxFrame(
+     const VideoData& aSample, ::mozilla::agentfox::FrameImage& aFrame) {
+@@ -836,7 +860,6 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeAgentFoxFrame(
+ #  endif
+   Duration(mFrame) = aSample.mDuration.ToMicroseconds();
+   auto encoded = FFmpegDataEncoder<LIBAV_VER>::EncodeWithModernAPIs();
+-  // OpenH264 copied the picture in, so it can be drawn into again.
+   mLib->av_frame_unref(mFrame);
+   return encoded;
+ }
+@@ -849,7 +872,7 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeAgentFoxFrame(
+   }
+ #  endif
+   if (mCodecContext && mConfig.mLowDelay &&
+-      mCodecName.Equals("libopenh264"_ns) &&
++      (mCodecName.Equals("libx264"_ns) || mCodecName.Equals("libopenh264"_ns)) &&
+       mCodecContext->pix_fmt == ffmpeg::FFMPEG_PIX_FMT_YUV420P) {
+     return ::mozilla::agentfox::Packing::I420;
+   }
+@@ -1646,16 +1669,15 @@ FFmpegVideoEncoder<LIBAV_VER>::H264Settings FFmpegVideoEncoder<
+   keyValuePairs.AppendElement(std::make_pair("level"_ns, level->mString));
+ 
+   if (mCodecName.Equals("libx264"_ns)) {
+-    // Set format: libx264's default format is annexb.
+-    if (aH264Specific.mFormat == H264BitStreamFormat::AVC) {
+-      keyValuePairs.AppendElement(std::make_pair("x264-params"_ns, "annexb=0"));
+-      // mCodecContext->flags |= AV_CODEC_FLAG_GLOBAL_HEADER
+-      // if we don't want to append SPS/PPS data in all keyframe
+-      // (LIBAVCODEC_VERSION_MAJOR >= 57 only).
+-    } else {
+-      // Set annexb explicitly even if it's default format.
+-      keyValuePairs.AppendElement(std::make_pair("x264-params"_ns, "annexb=1"));
++    nsCString params(aH264Specific.mFormat == H264BitStreamFormat::AVC
++                         ? "annexb=0"_ns
++                         : "annexb=1"_ns);
++    if (mConfig.mLowDelay) {
++      // A viewer can join or recover at any host-requested IDR.
++      params.AppendLiteral(":repeat-headers=1");
+     }
++    keyValuePairs.AppendElement(
++        std::make_pair("x264-params"_ns, std::move(params)));
+   }
+ 
+   return H264Settings{.mProfile = profile->mValue,
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index f62918b..05d9bcd 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -1311,7 +1311,7 @@ void Stream::EncodeNext() {
+       Retry(restart);
+       return;
+     }
+-    // A keyframe needs no new encoder: an I picture from OpenH264 or
++    // A keyframe needs no new encoder: an I picture from x264, OpenH264 or
+     // h264_vaapi is an IDR and repeats its parameter sets; Media Foundation
+     // forces an IDR for a key picture (CODECAPI_AVEncVideoForceKeyFrame in
+     // MFTEncoder::Encode) and VideoToolbox does too
