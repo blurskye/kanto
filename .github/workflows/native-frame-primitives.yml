@@ -1,0 +1,27 @@
+name: IOSurface CoreVideo handoff
+on:
+  push:
+    branches: [kanto/zc-local-iosurface-corevideo-ci]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Transfer and reuse an IOSurface through CoreVideo and Metal
+        shell: bash
+        run: |
+          set -o pipefail
+          {
+            xcrun clang++ -std=c++17 -fobjc-arc agentfox/engine/tests/local-iosurface-smoke.mm \
+              -framework Foundation -framework IOSurface -framework CoreVideo -framework Metal -lbsm \
+              -o "$RUNNER_TEMP/iosurface-smoke" &&
+            "$RUNNER_TEMP/iosurface-smoke"
+          } 2>&1 | tee "$RUNNER_TEMP/iosurface.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iosurface-log
+          path: ${{ runner.temp }}/iosurface.log
