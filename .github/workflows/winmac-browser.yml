@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-playback]
+    branches: [kanto/zc-native-playback-windows-warm]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: windows-x86_64,macos-arm64
+          TARGETS: windows-x86_64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -262,17 +262,8 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/engine-restore-$OS-p$PHASE.log"
           df -h "$WORK" | tee "$log"
-          if MSYS=winsymlinks:native bash scripts/winmac/engine.sh \
-              "$WORK" unpack "$WORK/incoming/source.tar.zst" 2>&1 | tee -a "$log"; then
-            echo "Restored the previous engine build." | tee -a "$log"
-          elif [[ $OS == windows-* && $PHASE == 1 ]]; then
-            # The job owns this disposable build tree. A partial extraction is
-            # unusable, and can otherwise consume disk needed by the cold build.
-            echo "::warning::warm Windows extraction failed; starting a fresh engine build"
-            rm -rf -- "$WORK/source"
-          else
-            exit 1
-          fi
+          bash scripts/winmac/engine.sh "$WORK" unpack "$WORK/incoming/source.tar.zst" 2>&1 |
+            tee -a "$log"
           df -h "$WORK" | tee -a "$log"
           rm -rf -- "$WORK/incoming"
       - uses: actions/upload-artifact@v4
@@ -289,7 +280,10 @@ jobs:
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
         # job's six hours.
         timeout-minutes: 90
-        run: bash scripts/winmac/engine.sh "$WORK" bootstrap
+        run: |
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" bootstrap 2>&1 |
+            tee "$RUNNER_TEMP/engine-bootstrap-$OS-p$PHASE.log"
       - name: Restore sccache
         if: steps.go.outputs.run == 'yes'
         uses: actions/cache/restore@v4
@@ -304,11 +298,21 @@ jobs:
         run: |
           minutes=$(( 290 - ($(date +%s) - JOB_START) / 60 ))
           status=0
-          bash scripts/winmac/engine.sh "$WORK" build "$minutes" || status=$?
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" build "$minutes" 2>&1 |
+            tee "$RUNNER_TEMP/engine-build-$OS-p$PHASE.log" || status=$?
           state=$(cat "$WORK/state" 2> /dev/null || echo failed)
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "- engine on $OS, phase $PHASE: $state after $(( ($(date +%s) - JOB_START) / 60 )) min" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.go.outputs.run == 'yes' }}
+        with:
+          name: engine-compile-${{ matrix.os }}-p${{ env.PHASE }}
+          path: |
+            ${{ runner.temp }}/engine-bootstrap-${{ matrix.os }}-p${{ env.PHASE }}.log
+            ${{ runner.temp }}/engine-build-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: warn
       - name: Save sccache
         if: always() && steps.go.outputs.run == 'yes' && env.WORK != ''
         continue-on-error: true
