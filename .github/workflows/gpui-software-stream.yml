@@ -75,6 +75,22 @@ jobs:
           mkdir -p playback release
           for archive in inputs/*.tar; do tar -xf "$archive" -C release; done
           pkg=$PWD/release/pkg-x86_64
+          # This pinned daemon predates the libva selection fix. Its FFmpeg
+          # references vaMapBuffer2 even when Firefox encodes on the CPU.
+          va="$RUNNER_TEMP/benchmark-va"
+          mkdir "$va"
+          for library in libva.so.2 libva-drm.so.2; do
+            test -f "$pkg/browser/lib/newer-wins/$library"
+            ln -s "$pkg/browser/lib/newer-wins/$library" "$va/$library"
+          done
+          for template in "$pkg"/browser/share/{environment,fallback/environment}; do
+            if [[ -f "$template" ]]; then
+              grep -q '^LD_LIBRARY_PATH=' "$template"
+              sed -i "s|^LD_LIBRARY_PATH=|LD_LIBRARY_PATH=$va:|" "$template"
+            fi
+          done
+          mv "$pkg/bundle.json" release/original-bundle.json
+          "$pkg/kanto-daemon" --write-package-manifest "$pkg"
           cage=$RUNNER_TEMP/benchmark-cage
           cat > "$cage" <<BASH
           #!/usr/bin/env bash
