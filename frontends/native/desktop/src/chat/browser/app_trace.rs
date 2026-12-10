@@ -2,7 +2,7 @@
 //! notes there, one JSON line each, when page input left this window, when each live
 //! picture arrived (`received_picture`), was taken to show with the decoding pipeline's
 //! counts so far (`taken_picture`) and drawn (`picture`), where the page shows, and which
-//! encoder and decoder carry the picture. Times use the engine and runtime's shared
+//! encoder, decoder, and rendering device carry the picture. Times use the shared
 //! monotonic clock, so they line up across processes.
 use gpui::{canvas, prelude::*, AnyElement, Bounds, Pixels, Window};
 use kanto_contracts::browser::{
@@ -208,6 +208,12 @@ fn area(page: Bounds<Pixels>, window: &Window) {
     let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
     if trace.area == Some(area) {
         return;
+    }
+    if trace.area.is_none() {
+        if let Some(gpu) = window.gpu_specs() {
+            let line = json!({ "gpu": gpu });
+            let _ = writeln!(trace.file, "{line}");
+        }
     }
     trace.area = Some(area);
     let [x, y, width, height, window_width, window_height] = area;

@@ -296,6 +296,14 @@ impl MetalRenderer {
         self.layer.as_ptr()
     }
 
+    pub(crate) fn gpu_specs(&self) -> crate::GpuSpecs {
+        crate::GpuSpecs {
+            device_name: self.device.name().to_owned(),
+            driver_name: "Metal".to_owned(),
+            ..Default::default()
+        }
+    }
+
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
     }

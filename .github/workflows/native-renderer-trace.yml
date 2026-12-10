@@ -1,0 +1,45 @@
+name: GPUI playback desktop with renderer tracing
+on:
+  push:
+    branches: [kanto/zc-native-renderer-trace]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
+    steps:
+      - name: Keep repository line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+        if: runner.os == 'Windows'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the instrumented GPUI desktop
+        run: |
+          set -o pipefail
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
+          exe=
+          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
+          tar -C target/daemon -cf "$RUNNER_TEMP/desktop.tar" "kanto-desktop-native$exe"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gpui-renderer-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/desktop.tar
+            ${{ runner.temp }}/gpui.log
+          if-no-files-found: error
