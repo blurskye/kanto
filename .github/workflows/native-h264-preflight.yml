@@ -1,7 +1,7 @@
 name: Windows GPUI H.264 harness preflight
 on:
   push:
-    branches: [kanto/zc-native-h264-preflight]
+    branches: [kanto/zc-native-h264-trace]
 permissions:
   contents: read
   actions: read
@@ -44,10 +44,19 @@ jobs:
             --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
           python -m pip install Pillow psutil pyautogui
           powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion' > playback/adapter.txt
-          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
-            "$RUNNER_TEMP/package" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native.exe" \
-            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
-            --h264-preflight 2>&1 | tee playback/runner.log
+          desktop="$RUNNER_TEMP/kanto/bins/kanto-desktop-native.exe"
+          video="$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm"
+          script="$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py"
+          native() {
+            PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$script" \
+              "$RUNNER_TEMP/package" "$desktop" "$video" "$RUNNER_TEMP/playback" "$@"
+          }
+          status=0
+          native --h264-preflight 2>&1 | tee playback/runner.log || status=$?
+          if [[ $status != 0 ]]; then
+            native --h264-preflight --diagnose-warp 2>&1 | tee playback/warp.log || true
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
