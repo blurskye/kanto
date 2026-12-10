@@ -1,0 +1,33 @@
+name: macOS native engine diagnostic
+on:
+  push:
+    branches: [kanto/zc-macos-native-engine-log]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  engine-log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Retrieve the owned macOS engine job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _ in {1..12}; do
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/actions/jobs/149524401599" --jq .status) == completed ]] && break
+            sleep 20
+          done
+          curl --fail --silent --show-error --location \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/149524401599/logs" \
+            -o "$RUNNER_TEMP/macos-engine.log"
+          grep -Ei -C 4 'error:|fatal:|undefined symbols|clang:|build failed|exit code' \
+            "$RUNNER_TEMP/macos-engine.log" > "$RUNNER_TEMP/macos-compile.log" || true
+          tail -n 160 "$RUNNER_TEMP/macos-compile.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-engine-compile
+          path: ${{ runner.temp }}/macos-compile.log
