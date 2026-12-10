@@ -1,0 +1,35 @@
+name: macOS accelerated CGL capture capability
+on:
+  push:
+    branches: [kanto/zc-native-macos-cgl-capability]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test the OpenGL context used by WebRender
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            uname -a
+            sw_vers
+            xcrun clang -Wall -Wextra -Wno-deprecated-declarations scripts/tests/native-macos-cgl.c \
+              -framework OpenGL -o "$RUNNER_TEMP/native-macos-cgl"
+            "$RUNNER_TEMP/native-macos-cgl"
+          } 2>&1 | tee "$RUNNER_TEMP/cgl.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cgl-capability-${{ matrix.os }}
+          path: ${{ runner.temp }}/cgl.log
+          if-no-files-found: error
