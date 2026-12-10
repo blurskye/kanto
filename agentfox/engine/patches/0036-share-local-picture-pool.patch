@@ -1,0 +1,610 @@
+Subject: [PATCH] Share the local picture pool across viewers
+
+diff --git a/dom/media/gtest/TestAgentFoxFrame.cpp b/dom/media/gtest/TestAgentFoxFrame.cpp
+index 6ad65e1ac428fcca4bb6e0999c9b40108e8bd22c..4ecb85996d4aeee6f524f60fab1676a7df23a4a2 100644
+--- a/dom/media/gtest/TestAgentFoxFrame.cpp
++++ b/dom/media/gtest/TestAgentFoxFrame.cpp
+@@ -107,6 +107,45 @@ TEST(AgentFoxFrame, Slots)
+   EXPECT_EQ(many->Count(), agentfox::FrameSlots::kMaxSlots);
+ }
+ 
++TEST(AgentFoxFrame, SharedSlotWaitsForEveryViewer)
++{
++  RefPtr<agentfox::FrameTargets> targets =
++      new agentfox::FrameTargets(gfx::IntSize(64, 32), 1);
++  ASSERT_EQ(targets->mSlots->Take(), 0);
++  RefPtr<agentfox::FrameImage> first =
++      new agentfox::FrameImage(targets, 0, nullptr);
++  RefPtr<agentfox::FrameImage> second = first;
++  first = nullptr;
++  EXPECT_EQ(targets->mSlots->Take(), -1);
++  second = nullptr;
++  EXPECT_EQ(targets->mSlots->Take(), 0);
++}
++
++class FailedFence final : public agentfox::FrameFence {
++ public:
++  explicit FailedFence(int& aWaits) : mWaits(aWaits) {}
++  bool Wait(uint32_t) override {
++    mWaits++;
++    return false;
++  }
++
++ private:
++  int& mWaits;
++};
++
++TEST(AgentFoxFrame, SharedFenceRemembersFailure)
++{
++  int waits = 0;
++  RefPtr<agentfox::FrameTargets> targets =
++      new agentfox::FrameTargets(gfx::IntSize(64, 32), 1);
++  ASSERT_EQ(targets->mSlots->Take(), 0);
++  RefPtr<agentfox::FrameImage> picture =
++      new agentfox::FrameImage(targets, 0, MakeUnique<FailedFence>(waits));
++  EXPECT_FALSE(picture->WaitReady(50));
++  EXPECT_FALSE(picture->WaitReady(50));
++  EXPECT_EQ(waits, 1);
++}
++
+ TEST(AgentFoxFrame, Hello)
+ {
+   nsTArray<uint8_t> hello;
+diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
+index 4eb3030fb2a422b3a22a52cee41065a3869e4bba..c9be6459b3f3fd6f5130671ba7105667a5bbd61a 100644
+--- a/dom/media/platforms/AgentFoxFrame.h
++++ b/dom/media/platforms/AgentFoxFrame.h
+@@ -14,6 +14,7 @@
+ #include "ImageContainer.h"
+ #include "mozilla/Assertions.h"
+ #include "mozilla/Atomics.h"
++#include "mozilla/Mutex.h"
+ #include "mozilla/RefPtr.h"
+ #include "mozilla/UniquePtr.h"
+ #include "mozilla/gfx/Point.h"
+@@ -410,14 +411,14 @@ class FrameImage final : public layers::Image {
+   // Target pictures.
+   FrameTargets* Targets() const { return mTargets; }
+   uint32_t Slot() const { return uint32_t(mSlot); }
+-  // Waits for the GPU once; false when it did not finish.
++  // Each reader sees the same result before it can sample the shared slot.
+   bool WaitReady(uint32_t aTimeoutMs) {
+-    if (!mFence) {
+-      return true;
++    MutexAutoLock lock(mFenceLock);
++    if (mFence) {
++      mReady = mFence->Wait(aTimeoutMs);
++      mFence = nullptr;
+     }
+-    bool ready = mFence->Wait(aTimeoutMs);
+-    mFence = nullptr;
+-    return ready;
++    return mReady;
+   }
+ 
+   // YUV pictures.
+@@ -449,7 +450,9 @@ class FrameImage final : public layers::Image {
+   RefPtr<FrameTargets> mTargets;
+   RefPtr<FrameSlots> mSlots;
+   int32_t mSlot = -1;
+-  UniquePtr<FrameFence> mFence;
++  Mutex mFenceLock{"AgentFoxFrameFence"};
++  UniquePtr<FrameFence> mFence MOZ_GUARDED_BY(mFenceLock);
++  bool mReady MOZ_GUARDED_BY(mFenceLock) = true;
+ };
+ 
+ }  // namespace mozilla::agentfox
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+index c8da8bbbef41bd6f1a5c556b4dd050fe6ac9ccf5..fb3931c1aeb75fb59cb9bdbf54eb85f32aac48ec 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+@@ -13,6 +13,8 @@
+ #include <sys/sysmacros.h>
+ #include <unistd.h>
+ 
++#include <utility>
++
+ #include "AgentFoxSocket.h"
+ #include "mozilla/Logging.h"
+ #include "nsPrintfCString.h"
+@@ -75,7 +77,7 @@ void Seal(nsTArray<uint8_t>& aMessage) {
+ }  // namespace
+ 
+ LocalViewer::LocalViewer(int aFd, uint64_t aId,
+-                         void (*aReport)(uint64_t, bool), void (*aRepaint)())
++                         void (*aReport)(LocalViewer*, bool), void (*aRepaint)())
+     : mId(aId), mReport(aReport), mRepaint(aRepaint), mFd(aFd) {}
+ 
+ LocalViewer::~LocalViewer() {
+@@ -128,16 +130,26 @@ bool LocalViewer::Ready(uint32_t* aMajor, uint32_t* aMinor,
+   return true;
+ }
+ 
+-void LocalViewer::Send(RefPtr<agentfox::FrameImage>&& aImage,
++void LocalViewer::Send(agentfox::FrameImage* aImage,
+                        agentfox::FrameTargets* aTargets, uint32_t aGeneration,
+-                       uint64_t aCaptured, nsTArray<uint8_t>&& aBlock) {
++                       uint64_t aCaptured, const nsTArray<uint8_t>& aBlock) {
+   {
+     MutexAutoLock lock(mMutex);
+     if (mClosing || mGone) {
+       return;
+     }
+-    mPictures.AppendElement(Picture{std::move(aImage), aTargets, aGeneration,
+-                                    aCaptured, std::move(aBlock)});
++    if (mOfferedGeneration != aGeneration) {
++      mOfferedGeneration = aGeneration;
++      mOutstanding = 0;
++      mSkipped = false;
++    }
++    if (mOutstanding == kMaxOutstanding) {
++      mSkipped = true;
++      return;
++    }
++    mOutstanding++;
++    mPictures.AppendElement(
++        Picture{aImage, aTargets, aGeneration, aCaptured, aBlock.Clone()});
+   }
+   Wake();
+ }
+@@ -165,11 +177,6 @@ void LocalViewer::Close() {
+   Wake();
+ }
+ 
+-bool LocalViewer::Gone() {
+-  MutexAutoLock lock(mMutex);
+-  return mGone || mClosing;
+-}
+-
+ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+   switch (aMessage[0]) {
+     case kHello: {
+@@ -181,6 +188,9 @@ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+         return false;
+       }
+       MutexAutoLock lock(mMutex);
++      if (mHello) {
++        return false;
++      }
+       mMajor = GetU32(aMessage + 1);
+       mMinor = GetU32(aMessage + 5);
+       mModifiers.Clear();
+@@ -199,14 +209,24 @@ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+       uint32_t generation = GetU32(aMessage + 1);
+       uint32_t slot = aMessage[5];
+       if (slot >= agentfox::FrameSlots::kMaxSlots ||
+-          generation != mAnnouncedGeneration) {
+-        return true;  // A picture of earlier targets, already let go.
++          generation != mAnnouncedGeneration || !mHeld[slot]) {
++        return true;  // Already released or from older targets.
++      }
++      bool skipped = false;
++      {
++        MutexAutoLock lock(mMutex);
++        if (generation == mOfferedGeneration) {
++          mOutstanding--;
++          skipped = std::exchange(mSkipped, false);
++        }
+       }
+-      // Its slot goes back to the render thread.
+       mHeld[slot] = nullptr;
++      if (skipped) {
++        mRepaint();
++      }
+       if (!mDrawing) {
+         mDrawing = true;
+-        mReport(mId, true);
++        mReport(this, true);
+       }
+       return true;
+     }
+@@ -242,7 +262,8 @@ void LocalViewer::Io() {
+     for (Picture& picture : pictures) {
+       // The viewer's GPU reads what this one wrote: wait until it is written.
+       if (!picture.mImage->WaitReady(kFenceTimeoutMs)) {
+-        continue;
++        Fail("the GPU did not finish a shared picture"_ns);
++        break;
+       }
+       uint32_t slot = picture.mImage->Slot();
+       if (picture.mGeneration != mAnnouncedGeneration) {
+@@ -365,17 +386,20 @@ void LocalViewer::Io() {
+       input.RemoveElementsAt(0, std::min(used, input.Length()));
+     }
+   }
++  // Releasing a slot may call back into Stream. Drop pictures unlocked.
++  nsTArray<Picture> dropped;
+   {
+     MutexAutoLock lock(mMutex);
+     mGone = true;
+-    mPictures.Clear();
++    dropped = std::move(mPictures);
+   }
++  dropped.Clear();
+   mOut.Clear();
+   for (auto& held : mHeld) {
+     held = nullptr;
+   }
+   shutdown(mFd, SHUT_RDWR);
+-  mReport(mId, false);
++  mReport(this, false);
+ }
+ 
+ already_AddRefed<agentfox::FrameTargets> AllocateLocalTargets(
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.h b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+index 6f87ef6bd292ea0d9573f91e90d4ac030a7cec22..f93c28087d977e681b00bf1aebf53d9177b89db8 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.h
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+@@ -42,7 +42,7 @@ class LocalViewer final {
+   // Takes aFd. aReport runs on the viewer's own thread: true once the viewer
+   // gave a picture back (it draws them), false when it is gone. aRepaint runs
+   // there once it said what it takes, so a still page sends it a picture.
+-  LocalViewer(int aFd, uint64_t aId, void (*aReport)(uint64_t, bool),
++  LocalViewer(int aFd, uint64_t aId, void (*aReport)(LocalViewer*, bool),
+               void (*aRepaint)());
+   // Starts the viewer's thread; false when none starts.
+   bool Start();
+@@ -54,14 +54,13 @@ class LocalViewer final {
+              nsTArray<uint64_t>* aModifiers);
+   // aImage was drawn into a slot of aTargets, the targets of aGeneration;
+   // aBlock is the picture's scroll block. Sent once the GPU finished it.
+-  void Send(RefPtr<agentfox::FrameImage>&& aImage,
++  void Send(agentfox::FrameImage* aImage,
+             agentfox::FrameTargets* aTargets, uint32_t aGeneration,
+-            uint64_t aCaptured, nsTArray<uint8_t>&& aBlock);
++            uint64_t aCaptured, const nsTArray<uint8_t>& aBlock);
+   // Gives up on this viewer, which goes back to video.
+   void Fail(const nsACString& aReason);
+   // Any thread.
+   void Close();
+-  bool Gone();
+ 
+  private:
+   ~LocalViewer();
+@@ -85,7 +84,7 @@ class LocalViewer final {
+   };
+ 
+   const uint64_t mId;
+-  void (*const mReport)(uint64_t, bool);
++  void (*const mReport)(LocalViewer*, bool);
+   void (*const mRepaint)();
+   int mFd;
+   int mWake[2] = {-1, -1};
+@@ -99,6 +98,11 @@ class LocalViewer final {
+   bool mGone MOZ_GUARDED_BY(mMutex) = false;
+   nsCString mFailure MOZ_GUARDED_BY(mMutex);
+   nsTArray<Picture> mPictures MOZ_GUARDED_BY(mMutex);
++  // One viewer may hold only part of the shared pool.
++  static constexpr uint32_t kMaxOutstanding = 4;
++  uint32_t mOfferedGeneration MOZ_GUARDED_BY(mMutex) = 0;
++  uint32_t mOutstanding MOZ_GUARDED_BY(mMutex) = 0;
++  bool mSkipped MOZ_GUARDED_BY(mMutex) = false;
+ 
+   // The viewer's thread only.
+   nsTArray<Out> mOut;
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 8d5f746dd4c185a16b43ad974c9cdbb51415cf84..26908d5112ca016c1502b657990ceada7f99067b 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -349,11 +349,11 @@ class Stream final {
+   void Sound(uint64_t aMicros, const int16_t* aSamples, uint32_t aFrames);
+ #ifdef MOZ_WIDGET_GTK
+   // The viewer on this machine that takes pictures as dmabufs, if any.
+-  already_AddRefed<LocalViewer> Local();
++  nsTArray<RefPtr<LocalViewer>> LocalViewers();
+   // Whether pictures are encoded for viewers that decode them.
+   bool VideoWanted();
+   // Any thread: a local viewer drawing pictures, or gone.
+-  void LocalState(uint64_t aViewer, bool aDrawing);
++  void LocalState(LocalViewer* aViewer, bool aDrawing);
+ #endif
+ 
+   // Layers. Render thread.
+@@ -427,7 +427,7 @@ class Stream final {
+   // Pictures are encoded (kVideo).
+   bool mVideo MOZ_GUARDED_BY(mMutex) = true;
+ #ifdef MOZ_WIDGET_GTK
+-  RefPtr<LocalViewer> mLocal MOZ_GUARDED_BY(mMutex);
++  nsTArray<RefPtr<LocalViewer>> mLocals MOZ_GUARDED_BY(mMutex);
+ #endif
+   bool mRestart MOZ_GUARDED_BY(mMutex) = true;
+   bool mRepaint MOZ_GUARDED_BY(mMutex) = false;
+@@ -562,7 +562,7 @@ void Stream::Io() {
+       MutexAutoLock lock(mMutex);
+       bool local = false;
+ #ifdef MOZ_WIDGET_GTK
+-      local = mLocal && !mLocal->Gone();
++      local = !mLocals.IsEmpty();
+ #endif
+       if (mRepaint && (mActive || mLayers || local)) {
+         mRepaint = false;
+@@ -714,10 +714,10 @@ void Stream::Disconnected() {
+   mVideo = true;
+ #ifdef MOZ_WIDGET_GTK
+   // The host that checked the viewer is gone.
+-  if (mLocal) {
+-    mLocal->Close();
+-    mLocal = nullptr;
++  for (const auto& viewer : mLocals) {
++    viewer->Close();
+   }
++  mLocals.Clear();
+ #endif
+   VLOG("AgentFoxVideo: disconnected");
+ }
+@@ -821,35 +821,32 @@ void Stream::AttachLocal(int aFd, uint64_t aViewer) {
+     return;
+   }
+   RefPtr<LocalViewer> viewer = new LocalViewer(
+-      aFd, aViewer, [](uint64_t aId, bool aDrawing) {
++      aFd, aViewer, [](LocalViewer* aLocal, bool aDrawing) {
+         if (Stream* stream = Stream::Get()) {
+-          stream->LocalState(aId, aDrawing);
++          stream->LocalState(aLocal, aDrawing);
+         }
+       },
+       SlotFreed);
+-  if (!viewer->Start()) {
+-    return;
+-  }
+-  RefPtr<LocalViewer> old;
+   {
+     MutexAutoLock lock(mMutex);
+-    // One viewer on this machine at a time: the newest.
+-    old = std::move(mLocal);
+-    mLocal = viewer;
++    for (const auto& existing : mLocals) {
++      if (existing->Id() == aViewer) {
++        return;
++      }
++    }
++    if (!viewer->Start()) {
++      return;
++    }
++    // A new thread can report right away; keep the lock until it is registered.
++    mLocals.AppendElement(viewer);
+     mRepaint = true;
+   }
+-  if (old) {
+-    old->Close();
+-  }
+   VLOG("AgentFoxVideo: a viewer on this machine takes dmabufs");
+ }
+ 
+-already_AddRefed<LocalViewer> Stream::Local() {
++nsTArray<RefPtr<LocalViewer>> Stream::LocalViewers() {
+   MutexAutoLock lock(mMutex);
+-  if (!mLocal || mLocal->Gone()) {
+-    return nullptr;
+-  }
+-  return do_AddRef(mLocal);
++  return mLocals.Clone();
+ }
+ 
+ bool Stream::VideoWanted() {
+@@ -857,17 +854,25 @@ bool Stream::VideoWanted() {
+   return mActive && mVideo;
+ }
+ 
+-void Stream::LocalState(uint64_t aViewer, bool aDrawing) {
++void Stream::LocalState(LocalViewer* aViewer, bool aDrawing) {
+   nsTArray<uint8_t> message = Message(kLocalState);
+-  PutU64(message, aViewer);
++  PutU64(message, aViewer->Id());
+   message.AppendElement(aDrawing ? 1 : 0);
+-  Queue(std::move(message), false);
+-  if (!aDrawing) {
++  Seal(message);
++  {
+     MutexAutoLock lock(mMutex);
+-    if (mLocal && mLocal->Id() == aViewer && mLocal->Gone()) {
+-      mLocal = nullptr;
++    // A thread from the previous host connection can finish after reconnection.
++    auto index = mLocals.IndexOf(aViewer);
++    if (index == mLocals.NoIndex) {
++      return;
++    }
++    if (!aDrawing) {
++      mLocals.RemoveElementAt(index);
+     }
++    mOutgoingBytes += message.Length();
++    mOutgoing.AppendElement(std::move(message));
+   }
++  Wake();
+ }
+ #endif
+ 
+@@ -943,7 +948,7 @@ bool Stream::Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+   }
+   bool local = false;
+ #ifdef MOZ_WIDGET_GTK
+-  local = mLocal && !mLocal->Gone();
++  local = !mLocals.IsEmpty();
+ #endif
+   if (!mActive && !local) {
+     return false;
+@@ -1428,7 +1433,7 @@ void Stream::Repaint() {
+     MutexAutoLock lock(mMutex);
+     bool local = false;
+ #ifdef MOZ_WIDGET_GTK
+-    local = mLocal && !mLocal->Gone();
++    local = !mLocals.IsEmpty();
+ #endif
+     if (!mActive && !local) {
+       return;
+@@ -1885,16 +1890,16 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+                  offer.mSize == picture.mSize;
+ 
+ #ifdef MOZ_WIDGET_GTK
+-  // A viewer on this machine draws the picture itself: one blit into a dmabuf
+-  // it shares, no encoder or decoder.
+-  if (RefPtr<LocalViewer> local = stream->Local()) {
++  // Every local viewer samples the same blit, with no encoder or decoder.
++  auto locals = stream->LocalViewers();
++  if (!locals.IsEmpty()) {
+     nsTArray<uint8_t> block;
+     PutStamp(block, picture);
+     PutU32(block, uint32_t(page.y));
+     PutU32(block, uint32_t(page.height));
+-    DrawLocal(local, compositor, from, aWindowSize, topLeft, picture.mSize,
++    DrawLocal(locals, compositor, from, aWindowSize, topLeft, picture.mSize,
+               picture.mCaptureMicros, std::move(block));
+-  } else if (mLocalViewer) {
++  } else if (mLocalGL) {
+     DestroyLocal(true);
+   }
+   if (!stream->VideoWanted()) {
+@@ -2131,23 +2136,20 @@ void VideoStreamGrabber::Process(RendererOGL* aRenderer, bool aAll) {
+ }
+ 
+ #ifdef MOZ_WIDGET_GTK
+-void VideoStreamGrabber::DrawLocal(LocalViewer* aViewer,
+-                                   RenderCompositor* aCompositor,
+-                                   const gfx::IntRect& aFrom,
+-                                   const gfx::IntSize& aWindowSize,
+-                                   bool aTopLeft, const gfx::IntSize& aSize,
+-                                   uint64_t aCaptured,
+-                                   nsTArray<uint8_t>&& aBlock) {
+-  uint32_t major = 0;
+-  uint32_t minor = 0;
+-  nsTArray<uint64_t> modifiers;
+-  if (!aViewer->Ready(&major, &minor, &modifiers)) {
+-    return;  // It has not said what it takes yet.
+-  }
++void VideoStreamGrabber::DrawLocal(
++    const nsTArray<RefPtr<LocalViewer>>& aViewers, RenderCompositor* aCompositor,
++    const gfx::IntRect& aFrom, const gfx::IntSize& aWindowSize, bool aTopLeft,
++    const gfx::IntSize& aSize, uint64_t aCaptured,
++    const nsTArray<uint8_t>& aBlock) {
++  auto failAll = [&](const nsACString& aReason) {
++    for (const auto& viewer : aViewers) {
++      viewer->Fail(aReason);
++    }
++  };
+   gl::GLContext* gl = aCompositor->gl();
+   if (!gl || aCompositor->UseLayerCompositor() ||
+       aCompositor->ShouldUseNativeCompositor()) {
+-    aViewer->Fail("WebRender does not draw with GL into one framebuffer"_ns);
++    failAll("WebRender does not draw with GL into one framebuffer"_ns);
+     return;
+   }
+   if (!mLocalGL && !mLocalGLFailed) {
+@@ -2160,45 +2162,71 @@ void VideoStreamGrabber::DrawLocal(LocalViewer* aViewer,
+     }
+     if (!mLocalGL) {
+       mLocalGLFailed = true;
+-      aViewer->Fail(reason);
++      failAll(reason);
+       return;
+     }
+   }
+   if (!mLocalGL) {
+-    aViewer->Fail("GL cannot draw into dmabufs"_ns);
++    failAll("GL cannot draw into dmabufs"_ns);
+     return;
+   }
+-  if (mLocalViewer != aViewer || !mLocalTargets ||
+-      mLocalTargets->mSize != aSize) {
++  if (mLocalTargets && mLocalTargets->mSize != aSize) {
+     mLocalGL->ForgetTargets();
+     mLocalTargets = nullptr;
+-    nsAutoCString failure;
+-    mLocalTargets = AllocateLocalTargets(aSize, kTargets, major, minor,
+-                                         modifiers, mLocalGL->Modifiers(),
+-                                         SlotFreed, failure);
++  }
++  nsTArray<RefPtr<LocalViewer>> recipients;
++  for (const auto& viewer : aViewers) {
++    uint32_t major = 0;
++    uint32_t minor = 0;
++    nsTArray<uint64_t> modifiers;
++    if (!viewer->Ready(&major, &minor, &modifiers)) {
++      continue;
++    }
+     if (!mLocalTargets) {
+-      aViewer->Fail(failure);
+-      return;
++      nsAutoCString failure;
++      mLocalTargets = AllocateLocalTargets(
++          aSize, agentfox::FrameSlots::kMaxSlots, major, minor, modifiers,
++          mLocalGL->Modifiers(), SlotFreed, failure);
++      if (!mLocalTargets) {
++        viewer->Fail(failure);
++        continue;
++      }
++      mLocalMajor = major;
++      mLocalMinor = minor;
++      mLocalGeneration++;
++    }
++    bool compatible = major == mLocalMajor && minor == mLocalMinor;
++    for (uint32_t slot = 0; compatible && slot < mLocalTargets->mSlots->Count();
++         slot++) {
++      compatible = modifiers.Contains(mLocalTargets->Get(slot).mLayer.mModifier);
++    }
++    if (compatible) {
++      recipients.AppendElement(viewer);
++    } else {
++      viewer->Fail("the shared picture pool uses a different render node or layout"_ns);
+     }
+-    mLocalViewer = aViewer;
+-    mLocalGeneration++;
++  }
++  if (recipients.IsEmpty()) {
++    return;
+   }
+   nsAutoCString failure;
+   RefPtr<agentfox::FrameImage> image = mLocalGL->DrawTarget(
+       mLocalTargets, aFrom, aWindowSize, aTopLeft, failure);
+   if (!image) {
+     if (!failure.IsEmpty()) {
+-      aViewer->Fail(failure);
++      failAll(failure);
+     }
+-    // Every picture is with the viewer: the next one back repaints.
++    // Every slot is held; the next one back repaints.
+     return;
+   }
+-  aViewer->Send(std::move(image), mLocalTargets, mLocalGeneration, aCaptured,
+-                std::move(aBlock));
++  // Every recipient owns a reference to the same slot. It goes back to the
++  // pool only after all references (including queued sends) are gone.
++  for (const auto& viewer : recipients) {
++    viewer->Send(image, mLocalTargets, mLocalGeneration, aCaptured, aBlock);
++  }
+ }
+ 
+ void VideoStreamGrabber::DestroyLocal(bool aCurrent) {
+-  mLocalViewer = nullptr;
+   mLocalTargets = nullptr;
+   if (mLocalGL) {
+     if (aCurrent) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 68d0a693696d47178a19bc6ebcc6b20efea6e8e6..22af5c23be79423ed917de85b35a22c647247c8d 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -84,10 +84,11 @@ class VideoStreamGrabber final {
+   void Process(RendererOGL* aRenderer, bool aAll);
+   bool UseGL(RenderCompositor* aCompositor);
+   // Draws the picture into a dmabuf of the viewer on this machine.
+-  void DrawLocal(LocalViewer* aViewer, RenderCompositor* aCompositor,
+-                 const gfx::IntRect& aFrom, const gfx::IntSize& aWindowSize,
+-                 bool aTopLeft, const gfx::IntSize& aSize,
+-                 uint64_t aCaptured, nsTArray<uint8_t>&& aBlock);
++  void DrawLocal(const nsTArray<RefPtr<LocalViewer>>& aViewers,
++                 RenderCompositor* aCompositor, const gfx::IntRect& aFrom,
++                 const gfx::IntSize& aWindowSize, bool aTopLeft,
++                 const gfx::IntSize& aSize, uint64_t aCaptured,
++                 const nsTArray<uint8_t>& aBlock);
+   void DestroyLocal(bool aCurrent);
+ 
+   nsTArray<Pending> mPending;
+@@ -103,7 +104,8 @@ class VideoStreamGrabber final {
+   // stay, and the dmabufs shared with it.
+   UniquePtr<VideoGL> mLocalGL;
+   bool mLocalGLFailed = false;
+-  RefPtr<LocalViewer> mLocalViewer;
++  uint32_t mLocalMajor = 0;
++  uint32_t mLocalMinor = 0;
+   RefPtr<::mozilla::agentfox::FrameTargets> mLocalTargets;
+   uint32_t mLocalGeneration = 0;
+ };
