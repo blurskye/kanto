@@ -1,0 +1,29 @@
+name: Engine restore diagnosis
+on:
+  push:
+    branches: [kanto/zc-engine-restore-log]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restore-log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve the owned Windows engine job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/jobs/149524401744/logs" \
+            -o "$RUNNER_TEMP/windows-engine.log"
+          grep -Ei 'unpack|(^|[[:space:]])tar:|zstd:|no space|permission denied|cannot create' \
+            "$RUNNER_TEMP/windows-engine.log" > "$RUNNER_TEMP/windows-restore.log"
+          tail -n 100 "$RUNNER_TEMP/windows-restore.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-engine-restore
+          path: ${{ runner.temp }}/windows-restore.log
