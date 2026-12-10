@@ -1,0 +1,30 @@
+name: Inspect the staged macOS engine smoke failure
+on:
+  push:
+    branches: [kanto/zc-native-macos-staged-smoke-log]
+permissions:
+  actions: read
+jobs:
+  smoke-log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve the smoke output from the completed engine job
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/149587979705/logs" > "$RUNNER_TEMP/engine-job.log"
+          awk '/##\[group\]Run bash scripts\/winmac\/engine\.sh.*smoke/ { seen=1 }
+               seen && /##\[endgroup\]/ { output=1; next }
+               output { print }
+               output && /##\[error\]Process completed/ { exit }' \
+            "$RUNNER_TEMP/engine-job.log" > "$RUNNER_TEMP/engine-smoke.log"
+          test -s "$RUNNER_TEMP/engine-smoke.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-staged-engine-smoke-log
+          path: ${{ runner.temp }}/engine-smoke.log
+          if-no-files-found: error
