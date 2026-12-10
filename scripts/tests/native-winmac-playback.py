@@ -212,11 +212,21 @@ def configure_engine_logging(post, data, out, mode):
     (folder / "user.js").write_text("\n".join(prefs) + "\n", encoding="utf-8")
 
 
+def wheel_down():
+    if launch.WINDOWS:
+        # One Windows wheel detent has 120 units. PyAutoGUI passes its
+        # argument through as raw dwData, rather than converting detents.
+        ctypes.windll.user32.mouse_event(0x0800, 0, 0, -120, 0)
+    else:
+        gui.scroll(-1)
+
+
 def run_trial(package, app, mode, out, video):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kzb-") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
         url, positions, match_rows = fixture(video, stack)
+        stack.callback(lambda: (out / "positions.json").write_text(json.dumps(positions)))
         env = {key: value for key, value in os.environ.items() if not key.startswith("KANTO_")}
         config = work / "config" / "kanto"
         config.mkdir(parents=True)
@@ -314,7 +324,7 @@ def run_trial(package, app, mode, out, video):
             delay = (start + round(index * 1_000_000 / HZ) - now_us()) / 1_000_000
             if delay > 0:
                 time.sleep(delay)
-            gui.scroll(-1)
+            wheel_down()
         end = now_us()
         after = sum(cpu.cpu_times()[:2])
         if positions[-1]["y"] < 1000:
@@ -357,7 +367,6 @@ def run_trial(package, app, mode, out, video):
                 raise RuntimeError(f"only {reused} ordered native release/reuse cycles observed")
         else:
             reused = 0
-        (out / "positions.json").write_text(json.dumps(positions))
         result = {
             "mode": mode, "area": area, "fixture": positions[-1],
             "ordered_native_slot_reuses": reused,
@@ -384,16 +393,29 @@ def row_edges(path):
         if dark and not dark_before:
             edges.append(y)
         dark_before = dark
-    return image.size, edges
+    colors = []
+    for a, b in zip([0, *edges], [*edges, height]):
+        if b - a >= 10:
+            mid = (a + b) // 2
+            colors.append(tuple(
+                round(statistics.median(image.getpixel((x, mid))[channel] for x in columns))
+                for channel in range(3)
+            ))
+    return image.size, edges, colors
 
 
 def compare_rows(local, encoded):
-    lsize, lrows = row_edges(local)
-    esize, erows = row_edges(encoded)
+    lsize, lrows, lcolors = row_edges(local)
+    esize, erows, ecolors = row_edges(encoded)
     if lsize != esize or len(lrows) < 4 or len(lrows) != len(erows):
         raise RuntimeError(f"non-matching screenshot row coverage: {lsize, lrows} vs {esize, erows}")
     if any(abs(a - b) > 1 for a, b in zip(lrows, erows)):
         raise RuntimeError(f"local rows {lrows} do not match H.264 rows {erows}")
+    if len(lcolors) != len(ecolors) or any(
+        max(abs(a - b) for a, b in zip(local_color, encoded_color)) > 35
+        for local_color, encoded_color in zip(lcolors, ecolors)
+    ):
+        raise RuntimeError(f"the two screenshots show different rows: {lcolors} vs {ecolors}")
 
 
 def main():
@@ -415,7 +437,7 @@ def main():
         out = args.output.resolve() / mode
         result = run_trial(args.package.resolve(), args.desktop.resolve(),
                            mode, out, args.video.read_bytes())
-        _, rows = row_edges(out / "browser.png")
+        _, rows, _ = row_edges(out / "browser.png")
         if len(rows) < 4:
             raise RuntimeError(f"the H.264 GPUI screenshot did not show enough fixture rows: {rows}")
         print(json.dumps(result), flush=True)
