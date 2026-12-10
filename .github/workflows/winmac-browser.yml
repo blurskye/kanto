@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-playback-macos15]
+    branches: [kanto/zc-native-playback-macos26]
 
 permissions:
   contents: read
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.systems.outputs.include) }}
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -284,28 +284,6 @@ jobs:
       - name: Source and patches
         if: steps.go.outputs.run == 'yes'
         run: bash scripts/winmac/engine.sh "$WORK" prepare
-      - name: Pin Firefox's required macOS SDK on the Sequoia runner
-        if: steps.go.outputs.run == 'yes'
-        run: |
-          sdk_version=$(xcrun --sdk macosx --show-sdk-version)
-          if [[ $(printf '%s\n' "$sdk_version" 26.4 | sort -V | tail -n 1) != "$sdk_version" ]]; then
-            src="$WORK/source"
-            sdk=MacOSX26.4.sdk
-            # Read the same Apple CDN URL and SHA-512 used by Firefox's
-            # toolchain. The SDK is needed only in this build, not the upload.
-            pin="$src/taskcluster/kinds/toolchain/macos-sdk.yml"
-            mapfile -t sdk_source < <(
-              sed -n '/^macosx64-sdk-26\.4:/,/^ios-sdk-/p' "$pin" |
-                sed -n '/arguments:/,+3p' | sed -n '2,4s/^ *- //p'
-            )
-            test "${#sdk_source[@]}" -eq 3
-            mkdir -p "$WORK/sdk/$sdk"
-            PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$src/python/mozbuild" \
-              python "$src/taskcluster/scripts/misc/unpack-sdk.py" \
-              "${sdk_source[0]}" "${sdk_source[1]}" "${sdk_source[2]}" "$WORK/sdk/$sdk"
-            test -f "$WORK/sdk/$sdk/SDKSettings.plist"
-            echo "MACOS_SDK_DIR=$WORK/sdk/$sdk" >> "$GITHUB_ENV"
-          fi
       - name: Bootstrap
         if: steps.go.outputs.run == 'yes'
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
@@ -397,7 +375,7 @@ jobs:
     needs: [systems, engine]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -409,7 +387,7 @@ jobs:
     needs: [systems, engine-p2]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
