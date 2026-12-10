@@ -1,6 +1,7 @@
 """Measure the real GPUI window with the same playing page and wheel load in both modes."""
 
 import argparse
+import colorsys
 from contextlib import ExitStack
 import ctypes
 import http.cookiejar
@@ -17,7 +18,7 @@ import threading
 import time
 import urllib.request
 
-from PIL import ImageGrab
+from PIL import Image, ImageGrab
 import psutil
 import pyautogui as gui
 
@@ -139,6 +140,12 @@ def app_window(pid):
         user.EnumWindows(visit, 0)
         return max(found, key=lambda rect: rect[2] * rect[3], default=None)
 
+    window = mac_window(pid)
+    if window:
+        return window[0]
+
+
+def mac_window(pid):
     import Quartz
 
     windows = Quartz.CGWindowListCopyWindowInfo(
@@ -147,7 +154,9 @@ def app_window(pid):
     for window in windows:
         if window.get("kCGWindowOwnerPID") == pid and window.get("kCGWindowLayer") == 0:
             rect = window["kCGWindowBounds"]
-            return tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
+            bounds = tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
+            if bounds[2] > 300 and bounds[3] > 300:
+                return bounds, window["kCGWindowNumber"]
 
 
 def diagnose_window(process, out):
@@ -162,17 +171,42 @@ def diagnose_window(process, out):
         print(f"Could not save the GPUI window for diagnosis: {error}", flush=True)
 
 
-def page_rect(process, area):
-    x, y, width, height = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+def page_rect(window, area):
+    x, y, width, height = window
     scale_x = width / area["windowWidth"]
     scale_y = height / area["windowHeight"]
+    content_y = y
+    if not launch.WINDOWS:
+        # Quartz reports the frame including the title bar. The GPUI viewport
+        # starts below it, with the same backing scale on both axes.
+        scale_y = scale_x
+        content_y += height - round(area["windowHeight"] * scale_y)
     left = x + round(area["x"] * scale_x)
-    top = y + round(area["y"] * scale_y)
+    top = content_y + round(area["y"] * scale_y)
     right = left + round(area["width"] * scale_x)
     bottom = top + round(area["height"] * scale_y)
     if not (x <= left < right <= x + width and y <= top < bottom <= y + height):
         raise RuntimeError(f"the GPUI page {area} does not fit its window {(x, y, width, height)}")
     return left, top, right, bottom
+
+
+def capture_page(process, area, path):
+    if launch.WINDOWS:
+        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+        ImageGrab.grab(bbox=page_rect(window, area)).save(path)
+        return
+
+    window, window_id = wait(lambda: mac_window(process.pid), "GPUI has no visible window")
+    # Capture the app window by itself so system dialogs cannot cover its pixels.
+    whole = path.with_name("gpui-window.png")
+    subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{window_id}", str(whole)],
+                   check=True, timeout=8)
+    with Image.open(whole) as image:
+        x, y, width, height = window
+        left, top, right, bottom = page_rect(window, area)
+        scale_x, scale_y = image.width / width, image.height / height
+        image.crop((round((left - x) * scale_x), round((top - y) * scale_y),
+                    round((right - x) * scale_x), round((bottom - y) * scale_y))).save(path)
 
 
 def leader(key):
@@ -318,7 +352,8 @@ def run_trial(package, app, mode, out, video):
             picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
             for row in trace(app_trace) if (picture := row.get("picture"))
         ), f"the GPUI window did not draw a timed {expected} frame")
-        left, top, right, bottom = page_rect(process, area)
+        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+        left, top, right, bottom = page_rect(window, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
         cpu = psutil.Process(process.pid)
         before = sum(cpu.cpu_times()[:2])
@@ -351,7 +386,19 @@ def run_trial(package, app, mode, out, video):
             for row in trace(app_trace) if (picture := row.get("picture"))
         ), "the desktop did not paint a live frame after the fixture matched rows")
         area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
-        ImageGrab.grab(bbox=page_rect(process, area)).save(out / "browser.png")
+        screenshot = out / "browser.png"
+
+        def painted_rows():
+            capture_page(process, area, screenshot)
+            try:
+                matched_rows(screenshot)
+            except RuntimeError:
+                return False
+            return True
+
+        # A newly captured frame can still contain the previous scroll position.
+        # The screenshot must show the fixture rows, not just have a fresh timestamp.
+        wait(painted_rows, "the GPUI window did not show the common screenshot rows", 12)
 
         records = trace(app_trace)
         pictures = {}
@@ -390,8 +437,11 @@ def run_trial(package, app, mode, out, video):
             "mode": mode, "area": area, "fixture": positions[-1],
             "viewport_after_wheel": scrolled,
             "renderer": next((row["gpu"] for row in records if "gpu" in row), None),
-            "wheel_events_sent": sum(event["kind"] == "wheel" and start <= event["sent"] < end
-                                     for row in records if (event := row.get("input"))),
+            "wheel_events_sent": sum(
+                event["kind"] == "wheel" and start <= event["sent"] < end
+                for row in records if (event := row.get("input"))
+            ),
+            "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
@@ -403,9 +453,8 @@ def run_trial(package, app, mode, out, video):
 
 
 def row_edges(path):
-    from PIL import Image
-
-    image = Image.open(path).convert("RGB")
+    with Image.open(path) as source:
+        image = source.convert("RGB")
     width, height = image.size
     columns = (width * 2 // 3, width * 3 // 4, width * 4 // 5)
     # The fixture has full-width two-pixel black rules between brightly colored rows.
@@ -428,10 +477,23 @@ def row_edges(path):
     return image.size, edges, colors
 
 
+def matched_rows(path):
+    size, edges, colors = row_edges(path)
+    if len(edges) < 4:
+        raise RuntimeError(f"{path} did not show enough fixture rows: {edges}")
+    first_row = FINAL_Y // 64
+    for index, color in enumerate(colors, first_row):
+        h, lightness = (index * 29 % 360) / 360, (54 + index % 5 * 6) / 100
+        expected = colorsys.hls_to_rgb(h, lightness, 0.65)
+        if max(abs(actual - reference * 255) for actual, reference in zip(color, expected)) > 35:
+            raise RuntimeError(f"{path} does not show fixture row {index}: {color}")
+    return size, edges, colors
+
+
 def compare_rows(local, encoded):
-    lsize, lrows, lcolors = row_edges(local)
-    esize, erows, ecolors = row_edges(encoded)
-    if lsize != esize or len(lrows) < 4 or len(lrows) != len(erows):
+    lsize, lrows, lcolors = matched_rows(local)
+    esize, erows, ecolors = matched_rows(encoded)
+    if lsize != esize or len(lrows) != len(erows):
         raise RuntimeError(f"non-matching screenshot row coverage: {lsize, lrows} vs {esize, erows}")
     if any(abs(a - b) > 1 for a, b in zip(lrows, erows)):
         raise RuntimeError(f"local rows {lrows} do not match H.264 rows {erows}")
@@ -461,32 +523,45 @@ def main():
         out = args.output.resolve() / mode
         result = run_trial(args.package.resolve(), args.desktop.resolve(),
                            mode, out, args.video.read_bytes())
-        _, rows, _ = row_edges(out / "browser.png")
-        if len(rows) < 4:
-            raise RuntimeError(f"the H.264 GPUI screenshot did not show enough fixture rows: {rows}")
+        matched_rows(out / "browser.png")
         print(json.dumps(result), flush=True)
         return
+    package = args.package.resolve()
+    desktop = args.desktop.resolve()
+    output = args.output.resolve()
+    video = args.video.read_bytes()
+    try:
+        run_pairs(package, desktop, output, video, args.pairs)
+    finally:
+        refusal = run_trial(package, desktop, "refusal", output / "refusal", video)
+        encoded = output / "1/h264/browser.png"
+        if encoded.is_file():
+            compare_rows(output / "refusal/browser.png", encoded)
+        print(json.dumps(refusal), flush=True)
+
+
+def run_pairs(package, desktop, output, video, pairs):
     results = []
-    for index in range(args.pairs):
-        order = ("local", "h264") if index % 2 == 0 else ("h264", "local")
-        records = {}
-        for mode in order:
-            out = args.output.resolve() / str(index + 1) / mode
-            records[mode] = run_trial(args.package.resolve(), args.desktop.resolve(),
-                                      mode, out, args.video.read_bytes())
-        pair = args.output.resolve() / str(index + 1)
+    for index in range(pairs):
+        order = ("h264", "local") if index % 2 == 0 else ("local", "h264")
+        pair = output / str(index + 1)
+        records = {
+            mode: run_trial(package, desktop, mode, pair / mode, video)
+            for mode in order
+        }
         compare_rows(pair / "local/browser.png", pair / "h264/browser.png")
         local = records["local"]["fixture"]
-        video = records["h264"]["fixture"]
-        if any(local[key] != video[key] for key in ("width", "height", "dpr", "y")):
-            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {video}")
+        encoded = records["h264"]["fixture"]
+        if any(local[key] != encoded[key] for key in ("width", "height", "dpr", "y")):
+            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {encoded}")
+        renderer = records["local"]["renderer"]
+        if not renderer or not renderer["device_name"]:
+            raise RuntimeError("GPUI did not report the renderer for the matched trials")
+        if renderer != records["h264"]["renderer"]:
+            raise RuntimeError("GPUI used different renderers for the two playback paths")
         results.append(records)
         print(json.dumps(records), flush=True)
-    (args.output / "pairs.json").write_text(json.dumps(results, indent=2))
-    refusal = run_trial(args.package.resolve(), args.desktop.resolve(), "refusal",
-                        args.output.resolve() / "refusal", args.video.read_bytes())
-    compare_rows(args.output / "refusal/browser.png", args.output / "1/h264/browser.png")
-    print(json.dumps(refusal), flush=True)
+    (output / "pairs.json").write_text(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

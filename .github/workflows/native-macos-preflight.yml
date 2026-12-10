@@ -1,7 +1,7 @@
 name: macOS GPUI H.264 preflight with matched engine and daemon
 on:
   push:
-    branches: [kanto/zc-native-macos-h264-preflight]
+    branches: [kanto/zc-native-macos-window-capture-preflight]
 permissions:
   contents: read
   actions: read
@@ -50,6 +50,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-h264-preflight-macos
+          name: gpui-h264-window-preflight-macos
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
