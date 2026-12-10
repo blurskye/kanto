@@ -147,6 +147,18 @@ def app_window(pid):
             return tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
 
 
+def diagnose_window(process, out):
+    if (out / "browser.png").is_file():
+        return
+    try:
+        window = app_window(process.pid)
+        if window:
+            x, y, width, height = window
+            ImageGrab.grab(bbox=(x, y, x + width, y + height)).save(out / "window-on-failure.png")
+    except Exception as error:
+        print(f"Could not save the GPUI window for diagnosis: {error}", flush=True)
+
+
 def page_rect(process, area):
     x, y, width, height = wait(lambda: app_window(process.pid), "GPUI has no visible window")
     scale_x = width / area["windowWidth"]
@@ -175,6 +187,31 @@ def open_page(url):
     gui.press("enter")
 
 
+def configure_engine_logging(post, data, out, mode):
+    profiles = post("/api/browser/profiles", {})["Ok"]
+    defaults = next(profile for profile in profiles["profiles"]
+                    if profile["id"] == profiles["default_profile"])
+    folder = Path(defaults["folder_path"]).resolve()
+    if not folder.is_relative_to(data / "browser" / "profiles"):
+        raise RuntimeError(f"the test profile is outside its disposable data directory: {folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = json.dumps(str(out / "engine.log"))
+    # The daemon deliberately clears its environment before starting the helper.
+    # Firefox's own logging prefs apply to the test profile before its first paint.
+    prefs = [
+        'user_pref("logging.config.clear_on_startup", false);',
+        f'user_pref("logging.config.LOG_FILE", {log_path});',
+        'user_pref("logging.config.add_timestamp", true);',
+        'user_pref("logging.AgentFoxVideo", 5);',
+    ]
+    if mode == "diagnose-warp":
+        prefs += [
+            'user_pref("gfx.webrender.all", true);',
+            'user_pref("layers.d3d11.force-warp", true);',
+        ]
+    (folder / "user.js").write_text("\n".join(prefs) + "\n", encoding="utf-8")
+
+
 def run_trial(package, app, mode, out, video):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kzb-") as tmp, ExitStack() as stack:
@@ -188,11 +225,10 @@ def run_trial(package, app, mode, out, video):
             HOME=str(work), XDG_CONFIG_HOME=str(config.parent),
             XDG_CACHE_HOME=str(work / "cache"), XDG_STATE_HOME=str(work / "state"),
             KANTO_DATA_DIR=str(work / "data"), KANTO_DAEMON_PORT=str(launch.free_port()),
-            KANTO_BROWSER_LOCAL_FRAMES="0" if mode == "h264" else "1",
+            KANTO_BROWSER_LOCAL_FRAMES="0" if mode in ("h264", "diagnose-warp") else "1",
             KANTO_DAEMON_EXE=str(package / f"kanto-daemon{launch.EXE}"),
             KANTO_BROWSER_APP_TRACE=str(out / "app.jsonl"),
-            MOZ_LOG="AgentFoxVideo:5", MOZ_LOG_FILE=str(out / "engine.log"),
-            RUST_LOG="info",
+            RUST_LOG="info,kanto_runtime::execution::browser::screen=debug",
         )
         if mode == "refusal":
             env["KANTO_BENCH_REFUSE_NATIVE_FRAMES"] = "1"
@@ -228,6 +264,7 @@ def run_trial(package, app, mode, out, video):
             "x-kanto-principal": binding["principal_id"],
             "x-kanto-session": binding["session_id"],
         })
+        configure_engine_logging(post, Path(env["KANTO_DATA_DIR"]), out, mode)
         provider = LoopbackReasoningProvider(name="Native frame benchmark").start()
         stack.callback(provider.stop)
         account = post("/api/provider/accounts/connect", {"request": {
@@ -244,6 +281,7 @@ def run_trial(package, app, mode, out, video):
         process = subprocess.Popen([str(app)], env=env, cwd=work,
                                    stdout=desktop_log, stderr=desktop_log, **options)
         stack.callback(launch.stop, process)
+        stack.callback(diagnose_window, process, out)
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
         time.sleep(5)
@@ -262,6 +300,11 @@ def run_trial(package, app, mode, out, video):
             wait(lambda: "unsupported native frame greeting"
                  in (out / "desktop.log").read_text(errors="replace"),
                  "the engine did not explicitly refuse the admitted desktop")
+        expected = "local" if mode == "local" else "h264"
+        wait(lambda: any(
+            picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
+            for row in trace(app_trace) if (picture := row.get("picture"))
+        ), f"the GPUI window did not draw a timed {expected} frame")
         left, top, right, bottom = page_rect(process, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
         cpu = psutil.Process(process.pid)
@@ -288,7 +331,6 @@ def run_trial(package, app, mode, out, video):
             if picture and picture["captured"] and start <= picture["drawn"] < end:
                 pictures.setdefault(picture["captured"], picture)
         paths = {"local" if picture["relayed"] == 0 else "h264" for picture in pictures.values()}
-        expected = "local" if mode == "local" else "h264"
         if paths != {expected} or len(pictures) < 10:
             raise RuntimeError(f"expected sustained {expected} GPUI playback; saw {paths} and {len(pictures)} paints")
         ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
@@ -361,10 +403,23 @@ def main():
     parser.add_argument("video", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--h264-preflight", action="store_true")
+    parser.add_argument("--diagnose-warp", action="store_true")
     args = parser.parse_args()
     gui.PAUSE = 0
+    gui.FAILSAFE = False  # The cursor on a disposable hosted desktop starts in a corner.
     if launch.WINDOWS:
         ctypes.windll.user32.SetProcessDPIAware()
+    if args.h264_preflight:
+        mode = "diagnose-warp" if args.diagnose_warp else "h264"
+        out = args.output.resolve() / mode
+        result = run_trial(args.package.resolve(), args.desktop.resolve(),
+                           mode, out, args.video.read_bytes())
+        _, rows = row_edges(out / "browser.png")
+        if len(rows) < 4:
+            raise RuntimeError(f"the H.264 GPUI screenshot did not show enough fixture rows: {rows}")
+        print(json.dumps(result), flush=True)
+        return
     results = []
     for index in range(args.pairs):
         order = ("local", "h264") if index % 2 == 0 else ("h264", "local")

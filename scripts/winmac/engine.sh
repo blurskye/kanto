@@ -259,7 +259,13 @@ case $step in
     rm -f "$arg"
     ;;
   package)
-    "$build" package < /dev/null
+    if [[ $os == macos ]]; then
+      # The archive step takes the staged .app. Skip the disk image and its
+      # second compression pass so the runtime bundle can be uploaded directly.
+      "$build" build browser/installer/prepare-package < /dev/null
+    else
+      "$build" package < /dev/null
+    fi
     program
     ;;
   archive)
