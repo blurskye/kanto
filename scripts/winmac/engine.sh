@@ -28,8 +28,6 @@ set -euo pipefail
 work=$1
 step=$2
 
-WINDOWS_PROFILE=(USERPROFILE HOMEDRIVE HOMEPATH APPDATA LOCALAPPDATA)
-
 # GitHub starts Windows steps in Git's bash. The source steps need make, rsync and zstd
 # from MSYS2 (setup-msys2, at MSYS2_ROOT); mach needs MozillaBuild's own shell.
 if [[ $(uname -s) == MINGW* && -z ${KANTO_ENGINE_SHELL:-} ]]; then
@@ -44,11 +42,22 @@ if [[ $(uname -s) == MINGW* && -z ${KANTO_ENGINE_SHELL:-} ]]; then
   # directory to carry on in.
   self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
   KANTO_ENGINE_CWD=$(cygpath -m "$PWD")
-  # The login shell dropped the Windows profile variables Windows Python takes the home
-  # folder from (mach reads it); they go along under other names and come back below.
-  for name in "${WINDOWS_PROFILE[@]}"; do export "KANTO_SAVED_$name=${!name:-}"; done
   export KANTO_ENGINE_SHELL=1 KANTO_ENGINE_CWD CHERE_INVOKING=1 MSYS2_PATH_TYPE=inherit MSYSTEM=MSYS
-  exec "$shell" -l "$(cygpath -m "$self")" "$@"
+  # Git's bash and the other shell run on separate MSYS runtimes. Exec'd straight from
+  # Git's, the shell started with almost none of the environment: no USERPROFILE, no
+  # PROCESSOR_ARCHITECTURE, none of the workflow's variables. Configure then took the host
+  # from config.guess ("x86_64-pc-msys": Unknown OS) and bootstrap hung. Started by a
+  # native program (setup-python's Python), the shell gets the whole Windows environment.
+  if ! launcher=$(command -v python); then
+    echo "no native Python on PATH to start $shell with this environment" >&2
+    exit 1
+  fi
+  # It names itself, so stop_build's sweep of python.exe spares it.
+  exec "$launcher" -c '
+import os, subprocess, sys
+os.environ["KANTO_ENGINE_LAUNCHER_PID"] = str(os.getpid())
+sys.exit(subprocess.call(sys.argv[1:]))' \
+    "$(cygpath -w "$shell")" -l "$(cygpath -m "$self")" "$@"
 fi
 if [[ -n ${KANTO_ENGINE_CWD:-} ]]; then cd "$KANTO_ENGINE_CWD"; fi
 shift 2
@@ -74,18 +83,15 @@ case "$(uname -s)" in
           exit 1
         fi
         echo "python3: $python"
-        for name in "${WINDOWS_PROFILE[@]}"; do
-          saved=KANTO_SAVED_$name
-          if [[ -z ${!name:-} && -n ${!saved:-} ]]; then
-            export "$name=${!saved}"
-            echo "restored $name"
+        # Windows Python takes its home folder from USERPROFILE, and configure the host
+        # from PROCESSOR_ARCHITECTURE; a shell without them fails here, not hours later.
+        for name in USERPROFILE LOCALAPPDATA PROCESSOR_ARCHITECTURE; do
+          if [[ -z ${!name:-} ]]; then
+            echo "this shell lost the Windows environment: no $name" >&2
+            exit 1
           fi
         done
-        if [[ -z ${USERPROFILE:-} ]]; then
-          USERPROFILE=$(cygpath -w "$HOME")
-          export USERPROFILE
-        fi
-        echo "home for Python: $USERPROFILE"
+        echo "home for Python: $USERPROFILE, host: $PROCESSOR_ARCHITECTURE"
         ;;
     esac
     ;;
@@ -125,6 +131,22 @@ export PYTHONUNBUFFERED=1
 # is no Dev Drive anyway. Every mach step also gets an empty stdin, so a prompt fails
 # at once instead of waiting.
 export MACH_HIDE_DEV_DRIVE_SUGGESTION=1
+# Configure gives the build the bootstrapped Visual Studio files (MOZBUILD/vs) in
+# INCLUDE and LIB. A Rust build script's cc-rs searches for Visual Studio itself unless
+# the environment says one is set up; it found the runner's newer one (VS 18, MSVC 14.52,
+# whose STL wants Clang 22 where Mozilla's is 20) and put that one's INCLUDE in instead.
+# VCINSTALLDIR, the target and cl.exe on PATH, all from the bootstrapped files, keep
+# cc-rs (and rustc's search for link.exe) on the build's own.
+if [[ $os == windows && -d $mozbuild/vs/VC/Tools/MSVC ]]; then
+  msvc=$(find "$mozbuild/vs/VC/Tools/MSVC" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+  VCINSTALLDIR="$(cygpath -w "$mozbuild/vs/VC")\\"
+  export VCINSTALLDIR VSCMD_ARG_TGT_ARCH=x64
+  PATH=$PATH:$msvc/bin/Hostx64/x64
+  if [[ ! -x $msvc/bin/Hostx64/x64/cl.exe ]]; then
+    echo "the bootstrapped Visual Studio files have no cl.exe in $msvc/bin/Hostx64/x64" >&2
+    exit 1
+  fi
+fi
 
 # What a prepared tree was made from. A restored tree with the same stamp needs nothing.
 stamp() {
@@ -190,10 +212,37 @@ trim() {
 stop_build() {
   "$mozbuild/sccache/sccache" --stop-server > /dev/null 2>&1 || true
   if [[ $os == windows ]]; then
+    local spare=()
+    if [[ -n ${KANTO_ENGINE_LAUNCHER_PID:-} ]]; then
+      spare=(//FI "PID ne $KANTO_ENGINE_LAUNCHER_PID")
+    fi
     for program in python.exe rustc.exe cargo.exe clang-cl.exe clang.exe lld-link.exe \
       link.exe mozmake.exe make.exe nsinstall.exe; do
-      taskkill //F //IM "$program" > /dev/null 2>&1 || true
+      taskkill //F //IM "$program" "${spare[@]}" > /dev/null 2>&1 || true
     done
+  fi
+}
+
+# Runs the rest for at most MINUTES: 0 or the command's own status when it ends in time,
+# 124 or 137 when it was stopped. macOS: INT, then KILL five minutes later. Windows:
+# MozillaBuild's timeout cannot fork there (msys-iconv-2.dll "Loaded to different
+# address" in the child), and an MSYS signal never reached the native mach anyway, so
+# native Python ends the whole process tree, and stop_build sweeps what got away.
+limited() {
+  local minutes=$1
+  shift
+  if [[ $os == windows ]]; then
+    python3 -c '
+import subprocess, sys
+build = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL)
+try:
+    sys.exit(build.wait(timeout=int(sys.argv[1]) * 60))
+except subprocess.TimeoutExpired:
+    subprocess.call(["taskkill", "/T", "/F", "/PID", str(build.pid)])
+    build.wait()
+    sys.exit(137)' "$minutes" "$(cygpath -w "$BASH")" "$(cygpath -m "$1")" "${@:2}"
+  else
+    timeout --signal=INT --kill-after=5m "${minutes}m" "$@" < /dev/null
   fi
 }
 
@@ -231,7 +280,7 @@ case $step in
     status=0
     # The engine alone; the package step comes after, so a failure there still leaves
     # this finished tree to pack.
-    timeout --signal=INT --kill-after=5m "${minutes}m" "$build" compile < /dev/null || status=$?
+    limited "$minutes" "$build" compile || status=$?
     case $status in
       0) echo 'done' > "$work/state" ;;
       # Out of time: stopped by INT (124) or, five minutes later, by KILL (137).

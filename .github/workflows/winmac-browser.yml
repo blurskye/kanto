@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-playback-windows-warm]
+    branches: [kanto/zc-native-windows-bootstrap-retry]
 
 permissions:
   contents: read
@@ -228,7 +228,7 @@ jobs:
           "$HOME/.cargo/bin/rustup" default stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-python@v5
-        if: steps.go.outputs.run == 'yes' && runner.os == 'macOS'
+        if: steps.go.outputs.run == 'yes'
         with:
           python-version: "3.12"
       - name: MSYS2 for the source steps (Windows)
@@ -279,7 +279,7 @@ jobs:
         if: steps.go.outputs.run == 'yes'
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
         # job's six hours.
-        timeout-minutes: 90
+        timeout-minutes: 35
         run: |
           set -o pipefail
           bash scripts/winmac/engine.sh "$WORK" bootstrap 2>&1 |
@@ -321,10 +321,21 @@ jobs:
           path: ${{ env.WORK }}/sccache
           key: sccache-${{ matrix.os }}-${{ github.run_id }}-p${{ env.PHASE }}
       - name: Package the engine
+        id: package
+        timeout-minutes: 20
         if: steps.build.outputs.state == 'done'
         run: |
-          bash scripts/winmac/engine.sh "$WORK" package
-          bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+          set -o pipefail
+          {
+            bash scripts/winmac/engine.sh "$WORK" package
+            bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+          } 2>&1 | tee "$RUNNER_TEMP/engine-package-$OS-p$PHASE.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.package.outcome != 'skipped' }}
+        with:
+          name: engine-package-${{ matrix.os }}-p${{ env.PHASE }}
+          path: ${{ runner.temp }}/engine-package-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: steps.build.outputs.state == 'done'
         with:
@@ -385,200 +396,3 @@ jobs:
       PHASE: "3"
       PREVIOUS: "2"
     steps: *engine-steps
-
-  kanto:
-    needs: systems
-    strategy: *systems
-    runs-on: ${{ matrix.os == 'macos-26' && 'macos-15' || matrix.os }}
-    timeout-minutes: 180
-    steps:
-      - name: Git keeps line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: ilammy/setup-nasm@v1
-        if: runner.os == 'Windows'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: Swatinem/rust-cache@v2
-      - uses: cargo-bins/cargo-binstall@main
-      - name: dx (the workspace pins dioxus 0.7.10)
-        run: cargo binstall -y --force dioxus-cli@0.7.10
-      # sync-temp-repo.sh trims Cargo.lock without cargo; cargo settles it once here (it
-      # only drops what the trimmed workspace no longer needs), then everything is locked.
-      - name: Cargo.lock as cargo settles it
-        run: |
-          cargo metadata --format-version 1 > /dev/null
-          if ! git diff --quiet Cargo.lock; then
-            echo "::warning::cargo changed the trimmed Cargo.lock"
-            git diff --stat Cargo.lock
-          fi
-      - name: Dependencies
-        run: cargo fetch --locked
-      # dx strips the daemon with the toolchain's rust-objcopy. On macOS that loads
-      # @rpath/libLLVM.dylib from rustlib/<host>/lib, but the toolchain keeps LLVM in its
-      # own lib (dx's LD_LIBRARY_PATH hint means nothing to macOS), so it gets a link there.
-      - name: rust-objcopy finds LLVM (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          sysroot=$(rustc --print sysroot)
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          objcopy=$sysroot/lib/rustlib/$host/bin/rust-objcopy
-          if ! "$objcopy" --version > /dev/null 2>&1; then
-            llvm=$(find "$sysroot/lib" -name 'libLLVM*.dylib' ! -path "*/rustlib/$host/lib/*" | sort | head -n 1)
-            if [[ -z $llvm ]]; then
-              echo "::error::no libLLVM dylib under $sysroot/lib for rust-objcopy"
-              exit 1
-            fi
-            mkdir -p "$sysroot/lib/rustlib/$host/lib"
-            ln -sf "$llvm" "$sysroot/lib/rustlib/$host/lib/libLLVM.dylib"
-          fi
-          "$objcopy" --version | head -n 1
-      - name: Daemon
-        run: |
-          dx build --package kanto-web --platform web --renderer web --release --profile daemon \
-            --frozen --fullstack true --force-sequential --codesign false
-          # The bundle goes to the check job, which packages it with the browser; pkg is the
-          # daemon alone, for this job's audit.
-          mkdir -p "$RUNNER_TEMP/kanto"
-          cp -R target/dx/kanto-web/release/web "$RUNNER_TEMP/kanto/bundle"
-          python -I scripts/winmac/package-daemon.py "$RUNNER_TEMP/kanto/bundle" "$RUNNER_TEMP/kanto/pkg"
-      - name: agentfox and kanto-browser-latency
-        if: ${{ !cancelled() }}
-        run: |
-          exe='' out=target/daemon
-          if [[ $RUNNER_OS == Windows ]]; then
-            # These two carry the C runtime inside them (no DLLs beside agentfox in browser/).
-            # The daemon cannot: ort-sys's prebuilt ONNX Runtime is built for the DLL runtime,
-            # so package-daemon.py puts those DLLs beside it. With --target, RUSTFLAGS
-            # leaves build scripts alone.
-            exe=.exe out=target/x86_64-pc-windows-msvc/daemon
-            RUSTFLAGS='-C target-feature=+crt-static' cargo build --locked --profile daemon \
-              --target x86_64-pc-windows-msvc -p agentfox -p kanto-browser-latency
-          else
-            cargo build --locked --profile daemon -p agentfox -p kanto-browser-latency
-          fi
-          mkdir -p "$RUNNER_TEMP/kanto/bins"
-          cp "$out/agentfox$exe" "$out/kanto-browser-latency$exe" "$RUNNER_TEMP/kanto/bins/"
-      - name: Native GPUI desktop
-        if: ${{ !cancelled() }}
-        env:
-          KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
-        run: |
-          set -o pipefail
-          cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
-          exe=''
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
-          mkdir -p "$RUNNER_TEMP/kanto/bins"
-          cp "target/daemon/kanto-desktop-native$exe" "$RUNNER_TEMP/kanto/bins/"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: gpui-build-${{ matrix.os }}
-          path: ${{ runner.temp }}/gpui.log
-      # One tarball keeps the executables' permissions, which artifacts drop.
-      - name: Pack
-        id: pack
-        run: tar -C "$RUNNER_TEMP" -cf kanto.tar kanto
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kanto-${{ matrix.os }}
-          path: kanto.tar
-          if-no-files-found: error
-          retention-days: 7
-      # Last, so the check job still gets the programs when this finds something.
-      - name: Nothing loaded from outside the app but the OS
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
-        run: python -I scripts/winmac/bundle-audit.py "$RUNNER_TEMP/kanto"
-
-  check:
-    needs: [systems, engine, engine-p2, engine-p3, kanto]
-    if: ${{ !cancelled() && needs.kanto.result == 'success' }}
-    strategy: *systems
-    runs-on: ${{ matrix.os == 'macos-26' && 'macos-15' || matrix.os }}
-    timeout-minutes: 75
-    env:
-      OS: ${{ matrix.os }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Git keeps line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: actions/download-artifact@v4
-        with:
-          name: kanto-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/kanto
-      - name: The engine
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/engine
-          run-id: ${{ github.run_id }}
-          github-token: ${{ github.token }}
-      # The package as it ships (ZC7): the daemon's folder with browser/ next to the daemon,
-      # on Windows browser\agentfox.exe and browser\engine\ (the engine's own folder), on
-      # macOS browser/agentfox and browser/AgentFox.app. The daemon finds it from its own
-      # path. The latency tool is the check's, not the package's.
-      - name: The package
-        run: |
-          cd "$RUNNER_TEMP"
-          tar -xf download/kanto/kanto.tar
-          mkdir -p engine
-          tar -xzf download/engine/engine.tar.gz -C engine
-          exe=
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
-          pkg=$RUNNER_TEMP/package/kanto-$TARGET
-          mkdir -p "$RUNNER_TEMP/package"
-          if [[ $RUNNER_OS == Windows ]]; then engine_in=engine/agentfox; else engine_in=engine/AgentFox.app; fi
-          # The same layout as Linux's package-daemon.sh: share/licenses/,
-          # runtime-dependencies.txt and bundle.json (written last, listing browser/ too).
-          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle "$pkg" \
-            --agentfox "kanto/bins/agentfox$exe" --engine "$engine_in"
-          count() { find "$1" -type f | wc -l | tr -d ' '; }
-          daemon=$(count kanto/pkg) engine=$(count engine) total=$(count "$pkg")
-          echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-          ls -la "$pkg" "$pkg/browser"
-          tar -C "$RUNNER_TEMP/package" -czf "$RUNNER_TEMP/kanto-$TARGET.tar.gz" "kanto-$TARGET"
-          echo "- $TARGET archive (side note): $(( $(wc -c < "$RUNNER_TEMP/kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
-          { echo "PACKAGE=$pkg"; echo "EXE=$exe"; echo "DRIVER=$pkg/browser/agentfox$exe"; } >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ matrix.target }}
-          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-      - name: Machine
-        run: |
-          uname -a
-          if [[ $RUNNER_OS == macOS ]]; then
-            sw_vers
-            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-            system_profiler SPDisplaysDataType
-          else
-            powershell -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion'
-          fi
-      - name: Desktop automation dependencies
-        run: python -m pip install Pillow psutil pyautogui
-      - name: GPUI playback, paired local and H.264 trials
-        run: |
-          set -o pipefail
-          mkdir -p "$RUNNER_TEMP/playback"
-          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B scripts/tests/native-winmac-playback.py \
-            "$PACKAGE" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native$EXE" \
-            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
-            2>&1 | tee "$RUNNER_TEMP/playback/runner.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gpui-playback-${{ matrix.os }}
-          path: ${{ runner.temp }}/playback
-          if-no-files-found: warn
-          retention-days: 14
