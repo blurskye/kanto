@@ -1,16 +1,12 @@
 name: GPUI playback desktop with renderer tracing
 on:
   push:
-    branches: [kanto/zc-native-renderer-trace]
+    branches: [kanto/zc-native-windows-renderer-package]
 permissions:
   contents: read
 jobs:
   desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-26]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2025
     timeout-minutes: 90
     defaults:
       run:
@@ -25,21 +21,21 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/setup-nasm@v1
-        if: runner.os == 'Windows'
       - uses: Swatinem/rust-cache@v2
       - name: Build the instrumented GPUI desktop
         run: |
           set -o pipefail
           cargo metadata --format-version 1 > /dev/null
           cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
-          exe=
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
-          tar -C target/daemon -cf "$RUNNER_TEMP/desktop.tar" "kanto-desktop-native$exe"
+      - name: Archive the Windows desktop executable
+        run: |
+          tar -C target/daemon -cf desktop.tar kanto-desktop-native.exe
+          tar -tf desktop.tar
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: gpui-renderer-${{ matrix.os }}
+          name: gpui-renderer-windows-2025
           path: |
-            ${{ runner.temp }}/desktop.tar
+            desktop.tar
             ${{ runner.temp }}/gpui.log
           if-no-files-found: error
