@@ -1,6 +1,7 @@
 """Measure the real GPUI window with the same playing page and wheel load in both modes."""
 
 import argparse
+import colorsys
 from contextlib import ExitStack
 import ctypes
 import http.cookiejar
@@ -73,7 +74,10 @@ const mark = () => navigator.sendBeacon('/position', JSON.stringify({
   video:document.querySelector('video').currentTime
 }));
 addEventListener('scroll', mark); setInterval(mark, 200);
-fetch('/match-rows').then(r => r.text()).then(y => scrollTo(0, Number(y)));
+fetch('/match-rows').then(r => r.text()).then(y => {
+  scrollTo({top:Number(y), behavior:'instant'});
+  mark();
+});
 </script>"""
 
     class Handler(BaseHTTPRequestHandler):
@@ -147,6 +151,18 @@ def app_window(pid):
             return tuple(int(rect[key]) for key in ("X", "Y", "Width", "Height"))
 
 
+def diagnose_window(process, out):
+    if (out / "browser.png").is_file():
+        return
+    try:
+        window = app_window(process.pid)
+        if window:
+            x, y, width, height = window
+            ImageGrab.grab(bbox=(x, y, x + width, y + height)).save(out / "window-on-failure.png")
+    except Exception as error:
+        print(f"Could not save the GPUI window for diagnosis: {error}", flush=True)
+
+
 def page_rect(process, area):
     x, y, width, height = wait(lambda: app_window(process.pid), "GPUI has no visible window")
     scale_x = width / area["windowWidth"]
@@ -175,11 +191,46 @@ def open_page(url):
     gui.press("enter")
 
 
+def configure_engine_logging(post, data, out, mode):
+    profiles = post("/api/browser/profiles", {})["Ok"]
+    defaults = next(profile for profile in profiles["profiles"]
+                    if profile["id"] == profiles["default_profile"])
+    folder = Path(defaults["folder_path"]).resolve()
+    if not folder.is_relative_to(data / "browser" / "profiles"):
+        raise RuntimeError(f"the test profile is outside its disposable data directory: {folder}")
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = json.dumps(str(out / "engine.log"))
+    # The daemon deliberately clears its environment before starting the helper.
+    # Firefox's own logging prefs apply to the test profile before its first paint.
+    prefs = [
+        'user_pref("logging.config.clear_on_startup", false);',
+        f'user_pref("logging.config.LOG_FILE", {log_path});',
+        'user_pref("logging.config.add_timestamp", true);',
+        'user_pref("logging.AgentFoxVideo", 5);',
+    ]
+    if mode == "diagnose-warp":
+        prefs += [
+            'user_pref("gfx.webrender.all", true);',
+            'user_pref("layers.d3d11.force-warp", true);',
+        ]
+    (folder / "user.js").write_text("\n".join(prefs) + "\n", encoding="utf-8")
+
+
+def wheel_down():
+    if launch.WINDOWS:
+        # One Windows wheel detent has 120 units. PyAutoGUI passes its
+        # argument through as raw dwData, rather than converting detents.
+        ctypes.windll.user32.mouse_event(0x0800, 0, 0, -120, 0)
+    else:
+        gui.scroll(-1)
+
+
 def run_trial(package, app, mode, out, video):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kzb-") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
         url, positions, match_rows = fixture(video, stack)
+        stack.callback(lambda: (out / "positions.json").write_text(json.dumps(positions)))
         env = {key: value for key, value in os.environ.items() if not key.startswith("KANTO_")}
         config = work / "config" / "kanto"
         config.mkdir(parents=True)
@@ -188,11 +239,10 @@ def run_trial(package, app, mode, out, video):
             HOME=str(work), XDG_CONFIG_HOME=str(config.parent),
             XDG_CACHE_HOME=str(work / "cache"), XDG_STATE_HOME=str(work / "state"),
             KANTO_DATA_DIR=str(work / "data"), KANTO_DAEMON_PORT=str(launch.free_port()),
-            KANTO_BROWSER_LOCAL_FRAMES="0" if mode == "h264" else "1",
+            KANTO_BROWSER_LOCAL_FRAMES="0" if mode in ("h264", "diagnose-warp") else "1",
             KANTO_DAEMON_EXE=str(package / f"kanto-daemon{launch.EXE}"),
             KANTO_BROWSER_APP_TRACE=str(out / "app.jsonl"),
-            MOZ_LOG="AgentFoxVideo:5", MOZ_LOG_FILE=str(out / "engine.log"),
-            RUST_LOG="info",
+            RUST_LOG="info,kanto_runtime::execution::browser::screen=debug",
         )
         if mode == "refusal":
             env["KANTO_BENCH_REFUSE_NATIVE_FRAMES"] = "1"
@@ -228,6 +278,7 @@ def run_trial(package, app, mode, out, video):
             "x-kanto-principal": binding["principal_id"],
             "x-kanto-session": binding["session_id"],
         })
+        configure_engine_logging(post, Path(env["KANTO_DATA_DIR"]), out, mode)
         provider = LoopbackReasoningProvider(name="Native frame benchmark").start()
         stack.callback(provider.stop)
         account = post("/api/provider/accounts/connect", {"request": {
@@ -244,6 +295,7 @@ def run_trial(package, app, mode, out, video):
         process = subprocess.Popen([str(app)], env=env, cwd=work,
                                    stdout=desktop_log, stderr=desktop_log, **options)
         stack.callback(launch.stop, process)
+        stack.callback(diagnose_window, process, out)
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
         time.sleep(5)
@@ -262,6 +314,11 @@ def run_trial(package, app, mode, out, video):
             wait(lambda: "unsupported native frame greeting"
                  in (out / "desktop.log").read_text(errors="replace"),
                  "the engine did not explicitly refuse the admitted desktop")
+        expected = "local" if mode == "local" else "h264"
+        wait(lambda: any(
+            picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
+            for row in trace(app_trace) if (picture := row.get("picture"))
+        ), f"the GPUI window did not draw a timed {expected} frame")
         left, top, right, bottom = page_rect(process, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
         cpu = psutil.Process(process.pid)
@@ -271,24 +328,39 @@ def run_trial(package, app, mode, out, video):
             delay = (start + round(index * 1_000_000 / HZ) - now_us()) / 1_000_000
             if delay > 0:
                 time.sleep(delay)
-            gui.scroll(-1)
+            wheel_down()
         end = now_us()
         after = sum(cpu.cpu_times()[:2])
-        if positions[-1]["y"] < 1000:
-            raise RuntimeError(f"the timed wheel load did not scroll: {positions[-1]}")
-        match_rows.set()
-        wait(lambda: len(positions) >= 3 and all(p["y"] == FINAL_Y for p in positions[-3:]),
-             "the page did not reach the common screenshot position")
-        time.sleep(0.3)
-        ImageGrab.grab(bbox=(left, top, right, bottom)).save(out / "browser.png")
+        def settled_position():
+            recent = positions[-4:]
+            if (len(recent) == 4 and recent[0]["at"] > end
+                    and recent[-1]["at"] - recent[0]["at"] >= 450_000
+                    and all(p["y"] == recent[-1]["y"] for p in recent)):
+                return recent[-1]
 
+        # The GPUI input queue can still send wheel events after the injection loop.
+        # Let those finish before jumping to the common position for screenshots.
+        scrolled = wait(settled_position, "the wheel load did not settle", 10)
+        if scrolled["y"] < 1000:
+            raise RuntimeError(f"the timed wheel load did not scroll: {scrolled}")
+        match_rows.set()
+        matched = wait(lambda: positions[-1] if positions[-1]["y"] == FINAL_Y else None,
+                       "the page did not reach the common screenshot position")
+        wait(lambda: any(
+            picture.get("captured") and picture["captured"] > matched["at"]
+            and (picture["relayed"] == 0) == (expected == "local")
+            for row in trace(app_trace) if (picture := row.get("picture"))
+        ), "the desktop did not paint a live frame after the fixture matched rows")
+        area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
+        ImageGrab.grab(bbox=page_rect(process, area)).save(out / "browser.png")
+
+        records = trace(app_trace)
         pictures = {}
-        for row in trace(app_trace):
+        for row in records:
             picture = row.get("picture")
             if picture and picture["captured"] and start <= picture["drawn"] < end:
                 pictures.setdefault(picture["captured"], picture)
         paths = {"local" if picture["relayed"] == 0 else "h264" for picture in pictures.values()}
-        expected = "local" if mode == "local" else "h264"
         if paths != {expected} or len(pictures) < 10:
             raise RuntimeError(f"expected sustained {expected} GPUI playback; saw {paths} and {len(pictures)} paints")
         ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
@@ -315,9 +387,15 @@ def run_trial(package, app, mode, out, video):
                 raise RuntimeError(f"only {reused} ordered native release/reuse cycles observed")
         else:
             reused = 0
-        (out / "positions.json").write_text(json.dumps(positions))
         result = {
             "mode": mode, "area": area, "fixture": positions[-1],
+            "viewport_after_wheel": scrolled,
+            "renderer": next((row["gpu"] for row in records if "gpu" in row), None),
+            "wheel_events_sent": sum(
+                event["kind"] == "wheel" and start <= event["sent"] < end
+                for row in records if (event := row.get("input"))
+            ),
+            "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
@@ -338,20 +416,47 @@ def row_edges(path):
     edges = []
     dark_before = False
     for y in range(5, height - 5):
-        dark = all(max(image.getpixel((x, y))) < 40 for x in columns)
+        # A two-pixel source rule can be filtered down to one gray display pixel.
+        dark = all(max(image.getpixel((x, y))) < 75 for x in columns)
         if dark and not dark_before:
             edges.append(y)
         dark_before = dark
-    return image.size, edges
+    colors = []
+    for a, b in zip([0, *edges], [*edges, height]):
+        if b - a >= 10:
+            mid = (a + b) // 2
+            colors.append(tuple(
+                round(statistics.median(image.getpixel((x, mid))[channel] for x in columns))
+                for channel in range(3)
+            ))
+    return image.size, edges, colors
+
+
+def matched_rows(path):
+    size, edges, colors = row_edges(path)
+    if len(edges) < 4:
+        raise RuntimeError(f"{path} did not show enough fixture rows: {edges}")
+    first_row = FINAL_Y // 64
+    for index, color in enumerate(colors, first_row):
+        h, lightness = (index * 29 % 360) / 360, (54 + index % 5 * 6) / 100
+        expected = colorsys.hls_to_rgb(h, lightness, 0.65)
+        if max(abs(actual - reference * 255) for actual, reference in zip(color, expected)) > 35:
+            raise RuntimeError(f"{path} does not show fixture row {index}: {color}")
+    return size, edges, colors
 
 
 def compare_rows(local, encoded):
-    lsize, lrows = row_edges(local)
-    esize, erows = row_edges(encoded)
-    if lsize != esize or len(lrows) < 4 or len(lrows) != len(erows):
+    lsize, lrows, lcolors = matched_rows(local)
+    esize, erows, ecolors = matched_rows(encoded)
+    if lsize != esize or len(lrows) != len(erows):
         raise RuntimeError(f"non-matching screenshot row coverage: {lsize, lrows} vs {esize, erows}")
     if any(abs(a - b) > 1 for a, b in zip(lrows, erows)):
         raise RuntimeError(f"local rows {lrows} do not match H.264 rows {erows}")
+    if len(lcolors) != len(ecolors) or any(
+        max(abs(a - b) for a, b in zip(local_color, encoded_color)) > 35
+        for local_color, encoded_color in zip(lcolors, ecolors)
+    ):
+        raise RuntimeError(f"the two screenshots show different rows: {lcolors} vs {ecolors}")
 
 
 def main():
@@ -361,31 +466,57 @@ def main():
     parser.add_argument("video", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--h264-preflight", action="store_true")
+    parser.add_argument("--diagnose-warp", action="store_true")
     args = parser.parse_args()
     gui.PAUSE = 0
+    gui.FAILSAFE = False  # The cursor on a disposable hosted desktop starts in a corner.
     if launch.WINDOWS:
         ctypes.windll.user32.SetProcessDPIAware()
+    if args.h264_preflight:
+        mode = "diagnose-warp" if args.diagnose_warp else "h264"
+        out = args.output.resolve() / mode
+        result = run_trial(args.package.resolve(), args.desktop.resolve(),
+                           mode, out, args.video.read_bytes())
+        matched_rows(out / "browser.png")
+        print(json.dumps(result), flush=True)
+        return
+    package = args.package.resolve()
+    desktop = args.desktop.resolve()
+    output = args.output.resolve()
+    video = args.video.read_bytes()
+    try:
+        run_pairs(package, desktop, output, video, args.pairs)
+    finally:
+        refusal = run_trial(package, desktop, "refusal", output / "refusal", video)
+        encoded = output / "1/h264/browser.png"
+        if encoded.is_file():
+            compare_rows(output / "refusal/browser.png", encoded)
+        print(json.dumps(refusal), flush=True)
+
+
+def run_pairs(package, desktop, output, video, pairs):
     results = []
-    for index in range(args.pairs):
-        order = ("local", "h264") if index % 2 == 0 else ("h264", "local")
-        records = {}
-        for mode in order:
-            out = args.output.resolve() / str(index + 1) / mode
-            records[mode] = run_trial(args.package.resolve(), args.desktop.resolve(),
-                                      mode, out, args.video.read_bytes())
-        pair = args.output.resolve() / str(index + 1)
+    for index in range(pairs):
+        order = ("h264", "local") if index % 2 == 0 else ("local", "h264")
+        pair = output / str(index + 1)
+        records = {
+            mode: run_trial(package, desktop, mode, pair / mode, video)
+            for mode in order
+        }
         compare_rows(pair / "local/browser.png", pair / "h264/browser.png")
         local = records["local"]["fixture"]
-        video = records["h264"]["fixture"]
-        if any(local[key] != video[key] for key in ("width", "height", "dpr", "y")):
-            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {video}")
+        encoded = records["h264"]["fixture"]
+        if any(local[key] != encoded[key] for key in ("width", "height", "dpr", "y")):
+            raise RuntimeError(f"the two trials did not have a matched viewport: {local}, {encoded}")
+        renderer = records["local"]["renderer"]
+        if not renderer or not renderer["device_name"]:
+            raise RuntimeError("GPUI did not report the renderer for the matched trials")
+        if renderer != records["h264"]["renderer"]:
+            raise RuntimeError("GPUI used different renderers for the two playback paths")
         results.append(records)
         print(json.dumps(records), flush=True)
-    (args.output / "pairs.json").write_text(json.dumps(results, indent=2))
-    refusal = run_trial(args.package.resolve(), args.desktop.resolve(), "refusal",
-                        args.output.resolve() / "refusal", args.video.read_bytes())
-    compare_rows(args.output / "refusal/browser.png", args.output / "1/h264/browser.png")
-    print(json.dumps(refusal), flush=True)
+    (output / "pairs.json").write_text(json.dumps(results, indent=2))
 
 
 if __name__ == "__main__":

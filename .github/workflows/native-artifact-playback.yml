@@ -1,0 +1,70 @@
+name: macOS GPUI native browser playback from CI artifacts
+on:
+  push:
+    branches: [kanto/zc-native-macos-artifact-playback]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  playback:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DAEMON_RUN: '48653913990'
+      ENGINE_RUN: '48659740428'
+      RENDERER_RUN: '48669493139'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Use the current GPUI desktop and daemon artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kanto-macos-26
+          path: ${{ runner.temp }}/download/kanto
+          run-id: ${{ env.DAEMON_RUN }}
+          github-token: ${{ github.token }}
+      - name: Use the successfully compiled native engine
+        uses: actions/download-artifact@v4
+        with:
+          name: engine-macos-26
+          path: ${{ runner.temp }}/download/engine
+          run-id: ${{ env.ENGINE_RUN }}
+          github-token: ${{ github.token }}
+      - name: Download the GPUI desktop with renderer tracing
+        uses: actions/download-artifact@v4
+        with:
+          name: gpui-renderer-macos-26
+          path: ${{ runner.temp }}/download/desktop
+          run-id: ${{ env.RENDERER_RUN }}
+          github-token: ${{ github.token }}
+      - name: Assemble the package and record GPUI playback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine desktop playback
+          tar -xf download/kanto/kanto.tar
+          tar -xzf download/engine/engine.tar.gz -C engine
+          tar -xf download/desktop/desktop.tar -C desktop
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox kanto/bins/agentfox --engine engine/AgentFox.app
+          python -m pip install Pillow psutil pyautogui
+          {
+            uname -a
+            sw_vers
+            system_profiler SPDisplaysDataType
+          } > playback/adapter.txt
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/desktop/kanto-desktop-native" \
+            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            2>&1 | tee playback/runner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-native-artifact-playback-macos
+          path: ${{ runner.temp }}/playback
+          if-no-files-found: warn
