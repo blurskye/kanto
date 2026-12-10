@@ -1,7 +1,7 @@
-name: Windows GPUI H.264 harness preflight
+name: Windows GPUI H.264 preflight with matched engine and daemon
 on:
   push:
-    branches: [kanto/zc-native-h264-trace]
+    branches: [kanto/zc-native-h264-matched-preflight]
 permissions:
   contents: read
   actions: read
@@ -26,6 +26,13 @@ jobs:
           path: ${{ runner.temp }}/download/kanto
           run-id: '48653913990'
           github-token: ${{ github.token }}
+      - name: Download the daemon that matches the encoded-only engine
+        uses: actions/download-artifact@v4
+        with:
+          name: kanto-windows-2025
+          path: ${{ runner.temp }}/download/matched
+          run-id: '48227810178'
+          github-token: ${{ github.token }}
       - name: Download the previously built H.264 engine
         uses: actions/download-artifact@v4
         with:
@@ -37,11 +44,12 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          mkdir -p engine playback
+          mkdir -p engine playback matched
           tar -xf download/kanto/kanto.tar
+          tar -C matched -xf download/matched/kanto.tar
           tar -xzf download/engine/engine.tar.gz -C engine
-          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
-            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" matched/kanto/bundle package \
+            --agentfox matched/kanto/bins/agentfox.exe --engine engine/agentfox
           python -m pip install Pillow psutil pyautogui
           powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion' > playback/adapter.txt
           desktop="$RUNNER_TEMP/kanto/bins/kanto-desktop-native.exe"
@@ -60,6 +68,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-h264-preflight-windows
+          name: gpui-h264-matched-preflight-windows
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
