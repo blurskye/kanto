@@ -533,10 +533,9 @@ def main():
     try:
         run_pairs(package, desktop, output, video, args.pairs)
     finally:
+        # Refusal has its own strict fixture screenshot and timed H.264 paints.
+        # It need not share the matched pair's window size.
         refusal = run_trial(package, desktop, "refusal", output / "refusal", video)
-        encoded = output / "1/h264/browser.png"
-        if encoded.is_file():
-            compare_rows(output / "refusal/browser.png", encoded)
         print(json.dumps(refusal), flush=True)
 
 
