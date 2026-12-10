@@ -1,0 +1,43 @@
+name: AgentFox local frames release
+on:
+  push:
+    branches: [kanto/zc-local-ci]
+permissions:
+  contents: read
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Make room for the Firefox toolchain and objdir
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /opt/microsoft /opt/az
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          df -h
+      - uses: cachix/install-nix-action@v31
+      - name: Build, package and smoke AgentFox with the pinned mozconfig
+        run: |
+          mkdir -p /tmp/claude-1000
+          flock /tmp/claude-1000/kanto-engine-build.lock nice -n 10 \
+            bash scripts/linux-ci/engine.sh x86_64 "$RUNNER_TEMP/af" run 325
+          bash scripts/linux-ci/engine.sh x86_64 "$RUNNER_TEMP/af" collect "$RUNNER_TEMP/engine"
+          (
+            cd "$RUNNER_TEMP/engine"
+            sha256sum agentfox-engine-linux-x86_64.tar.zst > SHA256SUMS
+            cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          )
+          PHASE=3 bash scripts/linux-ci/engine.sh x86_64 "$RUNNER_TEMP/af" verdict
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: agentfox-zc-local-linux-x86_64
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/engine
+            ${{ runner.temp }}/af/engine-x86_64.log
+            ${{ runner.temp }}/af/target/agentfox-engine/source/objdir/dist/agentfox-*.tar.xz
