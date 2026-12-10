@@ -73,7 +73,10 @@ const mark = () => navigator.sendBeacon('/position', JSON.stringify({
   video:document.querySelector('video').currentTime
 }));
 addEventListener('scroll', mark); setInterval(mark, 200);
-fetch('/match-rows').then(r => r.text()).then(y => scrollTo(0, Number(y)));
+fetch('/match-rows').then(r => r.text()).then(y => {
+  scrollTo({top:Number(y), behavior:'instant'});
+  mark();
+});
 </script>"""
 
     class Handler(BaseHTTPRequestHandler):
@@ -327,16 +330,32 @@ def run_trial(package, app, mode, out, video):
             wheel_down()
         end = now_us()
         after = sum(cpu.cpu_times()[:2])
-        if positions[-1]["y"] < 1000:
-            raise RuntimeError(f"the timed wheel load did not scroll: {positions[-1]}")
-        match_rows.set()
-        wait(lambda: len(positions) >= 3 and all(p["y"] == FINAL_Y for p in positions[-3:]),
-             "the page did not reach the common screenshot position")
-        time.sleep(0.3)
-        ImageGrab.grab(bbox=(left, top, right, bottom)).save(out / "browser.png")
+        def settled_position():
+            recent = positions[-4:]
+            if (len(recent) == 4 and recent[0]["at"] > end
+                    and recent[-1]["at"] - recent[0]["at"] >= 450_000
+                    and all(p["y"] == recent[-1]["y"] for p in recent)):
+                return recent[-1]
 
+        # The GPUI input queue can still send wheel events after the injection loop.
+        # Let those finish before jumping to the common position for screenshots.
+        scrolled = wait(settled_position, "the wheel load did not settle", 10)
+        if scrolled["y"] < 1000:
+            raise RuntimeError(f"the timed wheel load did not scroll: {scrolled}")
+        match_rows.set()
+        matched = wait(lambda: positions[-1] if positions[-1]["y"] == FINAL_Y else None,
+                       "the page did not reach the common screenshot position")
+        wait(lambda: any(
+            picture.get("captured") and picture["captured"] > matched["at"]
+            and (picture["relayed"] == 0) == (expected == "local")
+            for row in trace(app_trace) if (picture := row.get("picture"))
+        ), "the desktop did not paint a live frame after the fixture matched rows")
+        area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
+        ImageGrab.grab(bbox=page_rect(process, area)).save(out / "browser.png")
+
+        records = trace(app_trace)
         pictures = {}
-        for row in trace(app_trace):
+        for row in records:
             picture = row.get("picture")
             if picture and picture["captured"] and start <= picture["drawn"] < end:
                 pictures.setdefault(picture["captured"], picture)
@@ -369,6 +388,10 @@ def run_trial(package, app, mode, out, video):
             reused = 0
         result = {
             "mode": mode, "area": area, "fixture": positions[-1],
+            "viewport_after_wheel": scrolled,
+            "renderer": next((row["gpu"] for row in records if "gpu" in row), None),
+            "wheel_events_sent": sum(event["kind"] == "wheel" and start <= event["sent"] < end
+                                     for row in records if (event := row.get("input"))),
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
@@ -389,7 +412,8 @@ def row_edges(path):
     edges = []
     dark_before = False
     for y in range(5, height - 5):
-        dark = all(max(image.getpixel((x, y))) < 40 for x in columns)
+        # A two-pixel source rule can be filtered down to one gray display pixel.
+        dark = all(max(image.getpixel((x, y))) < 75 for x in columns)
         if dark and not dark_before:
             edges.append(y)
         dark_before = dark

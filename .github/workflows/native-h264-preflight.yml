@@ -1,7 +1,7 @@
 name: Windows GPUI H.264 preflight with matched engine and daemon
 on:
   push:
-    branches: [kanto/zc-native-h264-wheel-preflight]
+    branches: [kanto/zc-native-h264-settled-preflight]
 permissions:
   contents: read
   actions: read
@@ -68,6 +68,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-h264-matched-preflight-windows
+          name: gpui-h264-settled-preflight-windows
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
