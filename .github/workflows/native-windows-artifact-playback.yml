@@ -51,7 +51,7 @@ jobs:
           mkdir -p engine desktop playback
           tar -xf download/kanto/kanto.tar
           tar -xzf download/engine/engine.tar.gz -C engine
-          tar -xf download/desktop/desktop.tar -C desktop
+          tar -xf download/desktop/kanto/kanto/desktop.tar -C desktop
           python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
             --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
           python -m pip install Pillow psutil pyautogui
