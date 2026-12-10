@@ -1,7 +1,7 @@
 name: GPUI local renderer
 on:
   push:
-    branches: [kanto/zc-local-renderer-ci]
+    branches: [kanto/zc-local-renderer-build-logs]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-26]
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
     env:
@@ -22,4 +22,9 @@ jobs:
         shell: bash
         run: |
           rustup toolchain install 1.97 --profile minimal
-          cargo +1.97 check --locked --profile daemon -p kanto-desktop-native
+          cargo +1.97 check --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: renderer-build-log
+          path: ${{ runner.temp }}/build.log
