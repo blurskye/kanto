@@ -1,0 +1,67 @@
+name: Headed fingerprint stock loader
+on:
+  push:
+    branches: [kanto/zc-local-stock-loader-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  headed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/download-artifact@v4
+        with:
+          name: agentfox-zc-local-linux-x86_64
+          run-id: 48595921622
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/release
+      - name: Verify the existing x86_64 release and run the headed comparison
+        shell: bash
+        working-directory: agentfox
+        run: |
+          set -euo pipefail
+          archive=$(find "$RUNNER_TEMP/release" -name agentfox-engine-linux-x86_64.tar.zst -print -quit)
+          echo "ae120a9c72cc85d3ce7dc81c5f981a7fdee0e84413e40dcf536abc43c9c44ba6  $archive" | sha256sum -c
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          mkdir -p /tmp/claude-1000 "$RUNNER_TEMP/result"
+          flock /tmp/claude-1000/kanto-engine-build.lock nice -n 10 \
+            nix develop .#engine -c bash -s "$archive" "$RUNNER_TEMP/result" 2>&1 <<'BASH' | tee "$RUNNER_TEMP/result/headed.log"
+          set -euo pipefail
+          archive=$1 result=$2
+          arch=x86_64
+          stage=$(mktemp -d /tmp/afstock.XXXXXX)
+          trap 'rmdir "$stage" 2>/dev/null || :' EXIT
+          run="$stage/run"
+          runtime="$stage/agentfox"
+          engine="$run/browser/engine/agentfox"
+          DOWNLOAD_DIR="$stage/download"
+          staged=1
+          require() { (( $1 )) || { echo "$2" >&2; return 1; }; }
+          runs_here() { return 0; }
+          cd engine
+          eval "$(sed -n '/^make_runnable() (/,/^)/p; /^prepare_stock() (/,/^)/p' scripts/builder-engine.sh)"
+          tar --zstd -xf "$archive" -C "$stage"
+          make_runnable
+          prepare_stock
+          unshare -Urn bash -s "$engine" "$stage/stock/firefox/firefox" "$result" <<'NETWORK'
+          set -euo pipefail
+          ip link set lo up
+          export XDG_RUNTIME_DIR=$(mktemp -d /tmp/afws.XXXXXX) WAYLAND_DISPLAY=shields-smoke
+          export GDK_BACKEND=wayland MOZ_ENABLE_WAYLAND=1
+          unset MOZ_HEADLESS DISPLAY
+          weston --backend=headless --renderer=pixman --socket="$WAYLAND_DISPLAY" \
+            --width=1920 --height=1080 --no-config --idle-time=0 --log="$3/weston.log" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || :; wait "$pid" 2>/dev/null || :' EXIT
+          for ((i=0;i<60;i++)); do [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break; sleep 0.1; done
+          node tests/network-fingerprint-smoke.mjs "$1" --headed --stock "$2"
+          NETWORK
+          BASH
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: headed-stock-loader-logs
+          path: ${{ runner.temp }}/result
