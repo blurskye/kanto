@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-frame-stamp]
+    branches: [kanto/zc-int2-linux-engine-timing]
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: x86_64,aarch64
+          TARGETS: x86_64
           NIX_RUN_ID: '48705110321'
           ENGINE_RUN_ID: ''
         run: |

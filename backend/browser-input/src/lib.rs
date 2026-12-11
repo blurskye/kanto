@@ -185,8 +185,23 @@ impl Output {
     fn apply(&mut self, ops: &[Op], traced: Option<u64>) {
         match self {
             #[cfg(target_os = "linux")]
-            Output::Devices(devices) => devices.apply(ops, event_time()),
-            Output::Engine(engine) => engine.apply(ops, traced),
+            Output::Devices(devices) => {
+                let time = event_time();
+                devices.apply(ops, time);
+                if let Some(stamp) = traced {
+                    append(|at| {
+                        Some(format!(
+                            "{{\"trace\":{stamp},\"stage\":\"injected\",\"at\":{at},\"display_ms\":{time}}}\n"
+                        ))
+                    });
+                }
+            }
+            Output::Engine(engine) => {
+                engine.apply(ops, traced);
+                if let Some(stamp) = traced {
+                    trace(stamp, "injected");
+                }
+            }
         }
     }
 
@@ -239,9 +254,6 @@ fn run(mut output: Output, mut translator: Translator, inbox: mpsc::Receiver<Com
             }
         };
         output.apply(&ops, traced);
-        if let Some(stamp) = traced {
-            trace(stamp, "injected");
-        }
     }
     let ops = translator.release(Instant::now());
     output.apply(&ops, None);
