@@ -323,11 +323,13 @@ struct Watch {
     pipeline: Arc<Pipeline>,
     seen: Arc<Mutex<Seen>>,
     reader: tokio::task::JoinHandle<()>,
+    peer: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.reader.abort();
+        self.peer.abort();
     }
 }
 
@@ -351,9 +353,36 @@ impl Watch {
             .browser_session_stream(profile.to_owned())
             .await
             .map_err(|error| Missed::new("stream", "request_failed", format!("{error:?}")))?;
+        let Ok(Ok(Some(BrowserStreamEvent::Status {
+            view,
+            viewer: Some(viewer),
+            ..
+        }))) = tokio::time::timeout(COMMAND_LIMIT, events.next()).await
+        else {
+            return Err(Missed::new(
+                "stream",
+                "no_viewer",
+                "the session did not identify its viewer",
+            ));
+        };
+        if view.phase != BrowserPhase::Running {
+            return Err(Missed::new(
+                "stream",
+                "not_running",
+                view.detail.unwrap_or_default(),
+            ));
+        }
+        // A passive subscription gets status and stills. The live peer makes this
+        // viewer active for recording, without taking the browser's input lease.
+        let (channel, peer) =
+            browser_live::open(connection.clone(), profile.to_owned(), view.session, viewer);
         let runtime = tokio::runtime::Handle::current();
         let (key_connection, key_profile) = (connection.clone(), profile.to_owned());
+        let key_channel = channel.clone();
         let want_key = move || {
+            if key_channel.want_key() {
+                return;
+            }
             drop(runtime.spawn(browser_live::request_key_picture(
                 key_connection.clone(),
                 key_profile.clone(),
@@ -396,6 +425,22 @@ impl Watch {
             }
             noted.lock().expect("watch").ended = true;
         });
+        let watch = Self {
+            pipeline,
+            seen,
+            reader,
+            peer: tokio::spawn(peer),
+        };
+        if wait(Duration::from_secs(20), || channel.is_open().then_some(()))
+            .await
+            .is_none()
+        {
+            return Err(Missed::new(
+                "signalling",
+                "no_live_peer",
+                "the live input channel did not open for the launch watcher",
+            ));
+        }
         let resize = BrowserSessionAction::Resize {
             width: WIDTH,
             height: HEIGHT,
@@ -403,11 +448,7 @@ impl Watch {
         };
         // A panel that cannot fit the page still shows it; the pictures decide.
         let _ = call(connection, profile, resize, COMMAND_LIMIT).await;
-        Ok(Self {
-            pipeline,
-            seen,
-            reader,
-        })
+        Ok(watch)
     }
 
     /// A picture decoded at or after `after`, waiting at most `limit`.
