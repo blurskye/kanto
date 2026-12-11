@@ -148,6 +148,8 @@ pub struct Latency {
     pub samples: Vec<f64>,
     pub sent: usize,
     pub stages: Vec<Stages>,
+    /// Exact stamps for joining a measured input to renderer and encoder traces.
+    pub sample_timestamps: Vec<Value>,
     pub note: String,
 }
 
@@ -383,6 +385,7 @@ impl Report {
                 "p50_ms": percentile(&l.samples, 0.5),
                 "p95_ms": percentile(&l.samples, 0.95),
                 "samples_ms": l.samples,
+                "sample_timestamps_us": l.sample_timestamps,
                 "stage_medians_ms": stages(&l.stages),
                 "stage_p95_ms": p95(&l.stages),
                 "note": l.note,
@@ -690,6 +693,7 @@ mod tests {
             samples: vec![20.0; 20],
             sent: 20,
             stages: vec![],
+            sample_timestamps: vec![],
             note: String::new(),
         };
         assert!(quick.failure().is_none());

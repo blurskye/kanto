@@ -1,7 +1,7 @@
-name: Trace desktop browser input to display
+name: Desktop software presentation A/B
 on:
   push:
-    branches: [kanto/zc-int2-linux-desktop-stage-trace]
+    branches: [kanto/zc-int2-linux-desktop-present-ab]
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ defaults:
 jobs:
   trace-desktop-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 180
     env:
       ARCH: x86_64
     steps:
@@ -137,11 +137,50 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
             libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
-      - name: Measure the desktop with engine and Wayland traces
+      - name: Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ github.token }}
+      - name: The settled Cargo.lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: cargo-lock
+          ARTIFACT_PATH: /af/lock
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+        run: *verify-zip
+      - name: Compatible toolchains
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: nix-store
+          ARTIFACT_PATH: /af/nix-ci
+          ARTIFACT_RUN: '48705110321'
+        run: *verify-zip
+      - name: Build the traced desktop and latency tool
+        run: |
+          bash scripts/linux-ci/nix-store.sh use /af/nix-ci
+          cp /af/lock/Cargo.lock Cargo.lock
+          triple=x86_64-unknown-linux-gnu
+          nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-browser-latency
+          nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-desktop-native
+          app=/af/in/app-x86_64/kanto-desktop-native
+          patcher=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#patchelf)/bin/patchelf
+          interpreter=$("$patcher" --print-interpreter "$app")
+          install -m755 "target/$triple/release/kanto-desktop-native" "$app"
+          # shellcheck disable=SC2016
+          "$patcher" --set-interpreter "$interpreter" --set-rpath '$ORIGIN/lib' "$app"
+          tool=/af/in/bins-x86_64/kanto-browser-latency
+          install -m755 "target/$triple/release/kanto-browser-latency" "$tool"
+          for program in "$app" "$tool"; do
+            strings "$program" > /af/strings.txt
+            if grep -F /nix/store/ /af/strings.txt; then exit 1; fi
+          done
+          python3 -B scripts/package_libraries.py check /af/in/app-x86_64
+      - name: Compare redundant software draws on the same runner
         run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-stage-x86_64
+          name: desktop-present-ab-x86_64
           path: /af/out/desktop-stage
           if-no-files-found: error

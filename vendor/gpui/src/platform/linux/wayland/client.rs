@@ -42,6 +42,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
     self, ZwpPrimarySelectionOfferV1,
 };
@@ -101,6 +102,8 @@ const UNKNOWN_KEYBOARD_LAYOUT_NAME: SharedString = SharedString::new_static("unk
 
 #[derive(Clone)]
 pub struct Globals {
+    pub presentation: Option<wp_presentation::WpPresentation>,
+    pub presentation_clock: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub qh: QueueHandle<WaylandClientStatePtr>,
     pub activation: Option<xdg_activation_v1::XdgActivationV1>,
     pub compositor: wl_compositor::WlCompositor,
@@ -127,7 +130,15 @@ impl Globals {
         qh: QueueHandle<WaylandClientStatePtr>,
         seat: wl_seat::WlSeat,
     ) -> Self {
+        let presentation_clock = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
+        let presentation = if std::env::var_os("KANTO_BROWSER_APP_TRACE").is_some() {
+            globals.bind(&qh, 1..=1, presentation_clock.clone()).ok()
+        } else {
+            None
+        };
         Globals {
+            presentation,
+            presentation_clock,
             activation: globals.bind(&qh, 1..=1, ()).ok(),
             compositor: globals
                 .bind(
@@ -950,6 +961,51 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+
+impl Dispatch<wp_presentation::WpPresentation, std::sync::Arc<std::sync::atomic::AtomicU32>>
+    for WaylandClientStatePtr
+{
+    fn event(
+        _: &mut Self,
+        _: &wp_presentation::WpPresentation,
+        event: wp_presentation::Event,
+        clock: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation::Event::ClockId { clk_id } = event {
+            clock.store(clk_id, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(super) type PresentationFeedback = std::sync::Mutex<Option<Box<dyn FnOnce(u64) + Send>>>;
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationFeedback>
+    for WaylandClientStatePtr
+{
+    fn event(
+        _: &mut Self,
+        _: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        callback: &PresentationFeedback,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_presentation_feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            ..
+        } = event
+        {
+            let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+            if let Some(callback) = callback.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                callback(seconds * 1_000_000 + u64::from(tv_nsec) / 1_000);
+            }
+        }
+    }
+}
 
 impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
     fn event(

@@ -849,6 +849,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    frame_submitted_callbacks: RefCell<Vec<Box<dyn FnOnce()>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -1024,6 +1025,10 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let keep_display_awake = platform_window
+                .gpu_specs()
+                .is_none_or(|gpu| !gpu.is_software_emulated)
+                || std::env::var_os("GPUI_TEST_SOFTWARE_KEEPALIVE").is_some();
             move |request_frame_options| {
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
@@ -1037,10 +1042,12 @@ impl Window {
                 }
 
                 // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // last input to prevent the display from underclocking its refresh rate.
+                // An unchanged software scene would compete with input and video for CPU.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
+                    || (keep_display_awake
+                        && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
@@ -1229,6 +1236,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            frame_submitted_callbacks: RefCell::default(),
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -1647,6 +1655,19 @@ impl Window {
         RefCell::borrow_mut(&self.next_frame_callbacks).push(Box::new(callback));
     }
 
+    /// Called after the platform draw returns for the frame being painted.
+    pub fn on_frame_submitted(&self, callback: impl FnOnce() + 'static) {
+        self.frame_submitted_callbacks
+            .borrow_mut()
+            .push(Box::new(callback));
+    }
+
+    /// Requests compositor feedback for the frame being painted. If supported,
+    /// the callback receives a presentation timestamp in monotonic microseconds.
+    pub fn on_frame_presented(&self, callback: impl FnOnce(u64) + Send + 'static) {
+        self.platform_window.on_frame_presented(Box::new(callback));
+    }
+
     /// Schedule a frame to be drawn on the next animation frame.
     ///
     /// This is useful for elements that need to animate continuously, such as a video player or an animated GIF.
@@ -2008,6 +2029,9 @@ impl Window {
     #[profiling::function]
     fn present(&self) {
         self.platform_window.draw(&self.rendered_frame.scene);
+        for callback in self.frame_submitted_callbacks.take() {
+            callback();
+        }
         self.needs_present.set(false);
         profiling::finish_frame!();
     }
