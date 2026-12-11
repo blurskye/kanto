@@ -119,6 +119,8 @@ let
     ${lib.optionalString c.arch.runsHere "export COMPAT_RUNNABLE='build_script_*' # cargo build scripts run here"}
     export CC=$AGENTFOX_ENGINE_COMPAT/bin/${t}-clang CXX=$AGENTFOX_ENGINE_COMPAT/bin/${t}-clang++
     export HOST_CC=$AGENTFOX_ENGINE_COMPAT/bin/cc HOST_CXX=$AGENTFOX_ENGINE_COMPAT/bin/c++
+    # Firefox's packager uses configure's STRIP, which can otherwise pick the host tool.
+    export STRIP=$AGENTFOX_ENGINE_COMPAT/bin/llvm-strip
     export WASM_CC=$AGENTFOX_ENGINE_COMPAT/bin/${wasm.targetPrefix}cc
     export WASM_CXX=$AGENTFOX_ENGINE_COMPAT/bin/${wasm.targetPrefix}c++
     export PKG_CONFIG=$AGENTFOX_ENGINE_COMPAT/bin/${t}-pkg-config

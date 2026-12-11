@@ -119,8 +119,8 @@ unsafe fn modifiers(
     };
     let mut all = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
     let count = {
-        let mut list =
-            vk::DrmFormatModifierPropertiesListEXT::default().drm_format_modifier_properties(&mut all);
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut all);
         let mut properties = vk::FormatProperties2::default().push_next(&mut list);
         instance.get_physical_device_format_properties2(phd, vk_format, &mut properties);
         list.drm_format_modifier_count as usize
@@ -182,7 +182,10 @@ impl super::Context {
         format: crate::TextureFormat,
         size: crate::Extent,
     ) -> Result<DmabufTexture, String> {
-        let support = self.dmabuf.as_ref().ok_or("no dmabuf import on this device")?;
+        let support = self
+            .dmabuf
+            .as_ref()
+            .ok_or("no dmabuf import on this device")?;
         if !support.can_sample(format, plane.modifier) {
             return Err(format!(
                 "{format:?} with modifier {:#x} can't be sampled here",
@@ -293,8 +296,8 @@ impl super::Context {
             &vk::ImageMemoryRequirementsInfo2::default().image(image),
             &mut requirements,
         );
-        let types = requirements.memory_requirements.memory_type_bits
-            & fd_properties.memory_type_bits;
+        let types =
+            requirements.memory_requirements.memory_type_bits & fd_properties.memory_type_bits;
         if types == 0 {
             return Err("no memory type fits both the image and the fd".to_string());
         }

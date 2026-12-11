@@ -719,6 +719,8 @@ impl BladeRenderer {
         );
 
         profiling::scope!("render pass");
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let mut local_draws = smallvec::SmallVec::<[Arc<dyn Fn() + Send + Sync>; 1]>::new();
         for batch in scene.batches() {
             match batch {
                 PrimitiveBatch::Quads(quads) => {
@@ -885,6 +887,11 @@ impl BladeRenderer {
                                 },
                             );
                             _encoder.draw(0, 4, 0, 1);
+                            if let crate::SurfaceSource::Dmabuf(dmabuf) = &surface.source
+                                && let Some(drawn) = &dmabuf.drawn
+                            {
+                                local_draws.push(drawn.clone());
+                            }
                         }
 
                         #[cfg(target_os = "macos")]
@@ -988,6 +995,10 @@ impl BladeRenderer {
         {
             self.surfaces.submit_video_access();
             drop(video_submission);
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        for drawn in local_draws {
+            drawn();
         }
 
         profiling::scope!("finish");

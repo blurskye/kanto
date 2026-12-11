@@ -300,8 +300,7 @@ fn decode_loop(
         };
         let newer = show && slot.queued_shown.fetch_sub(1, Ordering::SeqCst) > 1;
         // A picture with a key picture queued after it is not needed: dropped undecoded.
-        if part != BrowserVideoPart::Config && number < slot.stale_before.load(Ordering::SeqCst)
-        {
+        if part != BrowserVideoPart::Config && number < slot.stale_before.load(Ordering::SeqCst) {
             drop(data);
             slot.queued.fetch_sub(1, Ordering::SeqCst);
             slot.stale.fetch_add(1, Ordering::SeqCst);
@@ -400,7 +399,11 @@ mod tests {
             Ok(())
         }
 
-        fn decode(&mut self, unit: &AccessUnit<'_>, want: bool) -> Result<Option<Picture>, DecodeError> {
+        fn decode(
+            &mut self,
+            unit: &AccessUnit<'_>,
+            want: bool,
+        ) -> Result<Option<Picture>, DecodeError> {
             self.clock.fetch_add(20_000, Ordering::SeqCst);
             lock(&self.units).push(unit.key);
             Ok(want.then(|| bgra(1)))
@@ -449,7 +452,11 @@ mod tests {
             &inbox,
             &slot,
             clock,
-            &|| shown.borrow_mut().push(lock(&slot.frame).take().unwrap().decoded),
+            &|| {
+                shown
+                    .borrow_mut()
+                    .push(lock(&slot.frame).take().unwrap().decoded)
+            },
             &|| panic!("nothing here needs a new key picture"),
         );
         // Every picture shows while the rest still wait: none is held back for the queue
@@ -480,7 +487,10 @@ mod tests {
         // The viewer takes nothing: the first picture waits in the slot, the middle ones
         // decode without being handed out, and the newest replaces the first.
         decode_loop(&mut stream, &inbox, &slot, clock, &|| {}, &|| {});
-        assert_eq!(lock(&slot.frame).as_ref().map(|frame| frame.decoded), Some(100_000));
+        assert_eq!(
+            lock(&slot.frame).as_ref().map(|frame| frame.decoded),
+            Some(100_000)
+        );
         assert_eq!(slot.withheld.load(Ordering::SeqCst), 3);
         assert_eq!(slot.replaced.load(Ordering::SeqCst), 1);
         assert_eq!(stream.stats().decoded, 5);

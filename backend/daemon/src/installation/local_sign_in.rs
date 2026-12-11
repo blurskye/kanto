@@ -9,7 +9,10 @@ use dioxus::server::axum::{
     routing::get,
     Form, Json, Router,
 };
-use kanto_api::auth::{http::{HttpState, LocalIngress}, session_response, LoginResponse};
+use kanto_api::auth::{
+    http::{HttpState, LocalIngress},
+    session_response, LoginResponse,
+};
 use kanto_contracts::daemon::WebSignIn;
 use kanto_runtime::identity::{Principal, SESSION_SECONDS};
 use serde::Deserialize;

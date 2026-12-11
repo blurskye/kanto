@@ -1575,8 +1575,6 @@ impl BrowserView {
                                     });
                                     match shown {
                                         Ok(true) => {
-                                            #[cfg(target_os = "linux")]
-                                            frames.drew();
                                             skip_video.store(frames.drawing(), std::sync::atomic::Ordering::Relaxed);
                                         }
                                         Ok(false) => {}

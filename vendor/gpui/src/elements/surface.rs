@@ -192,6 +192,8 @@ pub struct DmabufSurface {
     pub range: YuvRange,
     /// Keeps the fds open and the picture from being written over while it is drawn.
     pub keep_alive: Arc<dyn std::any::Any + Send + Sync>,
+    /// Acknowledges that the renderer submitted a draw sampling this picture.
+    pub drawn: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-verified]
+    branches: [kanto/zc-int2-linux-fixed]
 
 permissions:
   contents: read
@@ -52,10 +52,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.pick.outputs.targets }}
+      nix-run: ${{ steps.pick.outputs.nix-run }}
     steps:
       - id: pick
         env:
-          TARGETS: ${{ 'x86_64,aarch64' }}
+          TARGETS: x86_64,aarch64
+          NIX_RUN_ID: '48705110321'
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -65,6 +67,7 @@ jobs:
               elif ($names | length) == 0 then $all
               else $all | map(select(. as $t | $names | index($t))) end')
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "nix-run=$NIX_RUN_ID" >> "$GITHUB_OUTPUT"
           echo "targets: $targets"
           if [[ $targets == '["aarch64"]' ]]; then
             echo "::warning::the aarch64 package needs the x86_64 one (its daemon writes bundle.json); this run makes no aarch64 package"
@@ -72,6 +75,7 @@ jobs:
 
   nix:
     needs: plan
+    if: needs.plan.outputs.nix-run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -365,18 +369,18 @@ jobs:
           ARTIFACT_PATH: ${{ runner.temp }}/previous
         run: *verify-zip
       - name: The earlier run's states
-        if: env.PHASE == '1' && '48227566257' != ''
+        if: env.PHASE == '1' && '48705110321' != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_PATTERN: engine-state-${{ env.ARCH }}-p*
           ARTIFACT_PATH: ${{ runner.temp }}/earlier
-          ARTIFACT_RUN: ${{ '48227566257' }}
+          ARTIFACT_RUN: ${{ '48705110321' }}
         run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ '48227566257' }}
+          RESUME_RUN: ${{ '48705110321' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID
@@ -416,7 +420,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: nix-store
           ARTIFACT_PATH: /af/nix-ci
-          ARTIFACT_RUN: ${{ '' != '' && '' || github.run_id }}
+          ARTIFACT_RUN: ${{ needs.plan.outputs.nix-run || github.run_id }}
         run: *verify-zip
       - name: Use it
         if: steps.go.outputs.run == 'yes'
@@ -827,7 +831,16 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
             libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Headed ML-off and fingerprint smokes from the integrated package
+        run: |
+          sudo apt-get install -y -q --no-install-recommends weston openssl iproute2
+          bash scripts/linux-ci/zc-int2-hosted-linux-smoke.sh \
+            "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
       - name: The package's checks on the runner
+        if: ${{ !cancelled() }}
         run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
       - *report
 
