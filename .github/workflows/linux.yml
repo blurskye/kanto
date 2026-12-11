@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-present-product]
+    branches: [kanto/zc-int2-linux-present-release]
 
 permissions:
   contents: read
@@ -620,7 +620,7 @@ jobs:
 
   desktop-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_DESKTOP == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -648,7 +648,7 @@ jobs:
 
   desktop-aarch64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_DESKTOP == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -844,6 +844,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48802642847'
         run: *verify-zip
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so

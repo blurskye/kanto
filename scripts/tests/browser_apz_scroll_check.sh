@@ -43,6 +43,7 @@ chmod 755 "$work/engine"
 
 export HOME="$work/home" TMPDIR="$work" XDG_RUNTIME_DIR="$work/run"
 export AGENTFOX_VIDEO_SOCKET="$work/video.sock" AGENTFOX_SCROLL_GUARD_INPUT="$input"
+export XKB_CONFIG_ROOT="$browser/share/xkb"
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1
 unset DISPLAY WAYLAND_DISPLAY
 if [[ -z ${WLR_RENDERER:-} ]]; then
