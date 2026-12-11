@@ -1,7 +1,7 @@
-name: Desktop software presentation A/B
+name: Linux launch recovery and descriptor check
 on:
   push:
-    branches: [kanto/zc-int2-linux-desktop-present-ab]
+    branches: [kanto/zc-int2-linux-launch-fds]
 
 permissions:
   contents: read
@@ -12,7 +12,7 @@ env:
   RUST_BACKTRACE: "1"
   NIX_EXPORT: /af/nix-ci
   OUT: /af/out
-  PORTABLE_RUN: '48740249893'
+  PORTABLE_RUN: '48761913317'
   DESKTOP_RUN: '48744297124'
   BASELINE_RUN: '48227566257'
 
@@ -21,11 +21,18 @@ defaults:
     shell: bash
 
 jobs:
-  trace-desktop-x86_64:
-    runs-on: ubuntu-24.04
+  launch:
+    name: launch-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     env:
-      ARCH: x86_64
+      ARCH: ${{ matrix.arch }}
     steps:
       -
         name: Room on the runner
@@ -124,13 +131,6 @@ jobs:
           ARTIFACT_PATH: /af/in
           ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
         run: *verify-zip
-      - name: Packaged desktop
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
-        run: *verify-zip
       - name: Unpack verified artifacts and install host libraries
         run: |
           for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
@@ -156,31 +156,34 @@ jobs:
           ARTIFACT_PATH: /af/nix-ci
           ARTIFACT_RUN: '48705110321'
         run: *verify-zip
-      - name: Build the traced desktop and latency tool
+      - name: Build and test the launch check
         run: |
-          bash scripts/linux-ci/nix-store.sh use /af/nix-ci
-          cp /af/lock/Cargo.lock Cargo.lock
-          triple=x86_64-unknown-linux-gnu
-          nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-browser-latency
-          nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-desktop-native
-          app=/af/in/app-x86_64/kanto-desktop-native
-          patcher=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#patchelf)/bin/patchelf
-          interpreter=$("$patcher" --print-interpreter "$app")
-          install -m755 "target/$triple/release/kanto-desktop-native" "$app"
-          # shellcheck disable=SC2016
-          "$patcher" --set-interpreter "$interpreter" --set-rpath '$ORIGIN/lib' "$app"
-          tool=/af/in/bins-x86_64/kanto-browser-latency
-          install -m755 "target/$triple/release/kanto-browser-latency" "$tool"
-          for program in "$app" "$tool"; do
-            strings "$program" > /af/strings.txt
+          set -euo pipefail
+          mkdir -p "$OUT/launch"
+          (
+            set -eu
+            bash scripts/linux-ci/nix-store.sh use /af/nix-ci
+            cp /af/lock/Cargo.lock Cargo.lock
+            export RUST_BACKTRACE=1
+            triple="$ARCH-unknown-linux-gnu"
+            nix develop .#linux-compat -c cargo test --locked --profile daemon --target "$triple" -p kanto-browser-latency
+            nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-browser-latency
+            tool="/af/in/bins-$ARCH/kanto-browser-latency"
+            install -m755 "target/$triple/release/kanto-browser-latency" "$tool"
+            strings "$tool" > /af/strings.txt
             if grep -F /nix/store/ /af/strings.txt; then exit 1; fi
-          done
-          python3 -B scripts/package_libraries.py check /af/in/app-x86_64
-      - name: Compare redundant software draws on the same runner
-        run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
+          ) 2>&1 | tee "$OUT/launch/build.log"
+      - name: Exercise all process recovery paths with the unchanged leak limits
+        run: |
+          set -euo pipefail
+          pkg="/af/in/pkg-$ARCH"
+          tool="/af/in/bins-$ARCH/kanto-browser-latency"
+          python3 -I scripts/tests/browser_launch_check.py "$pkg" "$tool" "$OUT/launch/host" \
+            --label "gh-$ARCH-leak-check" --cycles 50 --rounds 3 --picture-p95-ms 15000 \
+            2>&1 | tee "$OUT/launch/host.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-present-ab-x86_64
-          path: /af/out/desktop-stage
+          name: launch-fds-${{ env.ARCH }}
+          path: /af/out/launch
           if-no-files-found: error
