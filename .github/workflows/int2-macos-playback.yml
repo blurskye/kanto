@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-int2-macos-playback]
+    branches: [kanto/zc-int2-macos-playback-prompts]
 permissions:
   contents: read
   actions: read
@@ -94,6 +94,10 @@ jobs:
           ARTIFACT_PATH: ${{ runner.temp }}/download/engine
           ARTIFACT_RUN: ${{ env.DAEMON_RUN }}
         run: *verify-zip
+      - name: Check the prompt fixtures are present
+        run: |
+          test -s scripts/tests/macos-local-network-prompt.png
+          test -s scripts/tests/macos-deny-local-network.png
       - name: Assemble the package and record GPUI playback
         shell: bash
         run: |
