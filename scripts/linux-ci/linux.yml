@@ -775,11 +775,11 @@ jobs:
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
       # the desktop app's run can draw with lavapipe.
-      - name: Mesa
+      - name: Mesa, VA-API loader and FFmpeg fixtures
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers ffmpeg
       - name: The package's checks on the runner
         run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
       - *report

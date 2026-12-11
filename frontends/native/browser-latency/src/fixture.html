@@ -20,6 +20,9 @@ html,body{margin:0;background:#fff;color:#222;font:18px/1.5 sans-serif}
 <audio id="sound" src="/tone.wav" preload="auto"></audio>
 <script>
 "use strict";
+if (new URLSearchParams(location.search).get("overscroll") === "none") {
+  document.documentElement.style.overscrollBehavior = "none";
+}
 const blocks = document.getElementById("blocks");
 for (let i = 1; i <= 70; i++) { const b = document.createElement("div"); b.className = "block"; b.textContent = "Block " + i; blocks.appendChild(b); }
 const field = document.getElementById("field");

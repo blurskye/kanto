@@ -542,6 +542,17 @@ impl Process {
         self.frames.as_mut()?.recv().await
     }
 
+    /// A browser helper's compositor is its process-group leader. An inherited
+    /// stdout pipe can stay open after that leader is killed.
+    pub(crate) async fn next_browser_frame(&mut self) -> Option<Result<QueuedFrame>> {
+        let frames = self.frames.as_mut()?;
+        tokio::select! {
+            biased;
+            frame = frames.recv() => frame,
+            _ = self.group.wait_for_exit(&mut self.child) => None,
+        }
+    }
+
     /// The next engine frame, or `None` once the engine closed its output.
     pub(crate) async fn next_frame(&mut self) -> Option<Result<Value>> {
         let frame = self
@@ -636,6 +647,31 @@ mod tests {
         assert_eq!(last_lines("abcdefghij", 4), "ghij");
         assert_eq!(last_lines("ééé", 3), "é");
         assert_eq!(last_lines("", 10), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_leader_exit_does_not_wait_for_inherited_stdout() {
+        let mut process = Process::start(
+            Path::new("/bin/sh"),
+            &["-c".into(), "sleep 60 & printf '{}\\n'; read line".into()],
+            &std::env::temp_dir(),
+            &[("PATH", std::env::var("PATH").unwrap_or_default())],
+        )
+        .unwrap();
+        let greeting = tokio::time::timeout(Duration::from_secs(5), process.next_browser_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(greeting.decode().unwrap(), serde_json::json!({}));
+        process.child.start_kill().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), process.next_browser_frame())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(unix)]

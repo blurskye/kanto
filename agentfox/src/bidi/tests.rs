@@ -58,6 +58,17 @@ fn test_root(name: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn closing_the_browser_transport_notifies_live_event_subscribers() {
+    let (pipe, event_browser, command_browser) = test_bidi_pipe();
+    let _events = pipe.subscribe_events();
+    drop(event_browser);
+    drop(command_browser);
+    tokio::time::timeout(Duration::from_secs(5), pipe.transport_closed())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn broadcasts_forwarded_events_without_retaining_them_in_command_queue() {
     let (pipe, mut event_browser, _command_browser) = test_bidi_pipe();
     let mut events = pipe.subscribe_events();

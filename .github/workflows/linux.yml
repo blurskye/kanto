@@ -1,7 +1,7 @@
 name: Linux container and host smoke retry
 on:
   push:
-    branches: [kanto/zc-int2-linux-smoke-fix]
+    branches: [kanto/zc-int2-linux-smoke-verified]
 
 permissions:
   contents: read
@@ -13,6 +13,7 @@ env:
   NIX_EXPORT: /af/nix-ci
   OUT: /af/out
   PORTABLE_RUN: '48740249893'
+  PACKAGE_RUN: '48761913317'
   DESKTOP_RUN: '48744297124'
 
 defaults:
@@ -197,7 +198,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: pkg-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_RUN: ${{ env.PACKAGE_RUN }}
         run: *verify-zip
       - &get-bins
         name: The launch and latency tool
@@ -249,11 +250,12 @@ jobs:
           ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
         run: *verify-zip
       - *unpack
-      - name: Mesa and headless display dependencies
+      - name: Mesa, VA-API loader, FFmpeg fixtures and headless display dependencies
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers libnss3-tools openssl iproute2
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers \
+            ffmpeg libnss3-tools openssl iproute2
       - uses: actions/setup-node@v4
         with:
           node-version: 22

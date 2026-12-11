@@ -401,9 +401,9 @@ case $job in
       "$report/launch" --label "gh-$arch" --summary "$summary" --time-limit 50
     step probe-video 45m bash scripts/check-browser-package.sh "$pkg" "$report/probe" \
       --input "$bins/kanto-browser-input"
-    tolerate="1:a latency budget missed, without a GPU"
+    if [[ $gpu == no ]]; then tolerate="1:latency checks failed on the CPU-only runner"; fi
     step latency-viewer 45m python3 -I scripts/tests/browser_latency_check.py "$pkg" \
-      "$bins/kanto-browser-latency" "$report/latency-viewer" --label "gh-$arch"
+      "$bins/kanto-browser-latency" "$report/latency-viewer" --label "gh-$arch" --ffmpeg ffmpeg
     cage=
     if [[ -n $app && -f $app/kanto-desktop-native ]]; then
       # The app's cage is the package's, with the browser's libraries and keyboard data;
@@ -421,7 +421,7 @@ case $job in
       } > "$cage"
       chmod 0755 "$cage"
       step latency-app 45m python3 -I scripts/tests/browser_latency_check.py "$pkg" \
-        "$bins/kanto-browser-latency" "$report/latency-app" --label "gh-app-$arch" \
+        "$bins/kanto-browser-latency" "$report/latency-app" --label "gh-app-$arch" --ffmpeg ffmpeg \
         --app "$(realpath "$app")/kanto-desktop-native" --cage "$cage" --injector "$bins/kanto-browser-input"
     else
       skip latency-app "no desktop app folder"

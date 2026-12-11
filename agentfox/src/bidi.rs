@@ -1046,6 +1046,12 @@ impl BidiConnection {
         self.event_sender.subscribe()
     }
 
+    /// The transport actor can exit while connection handles still keep the
+    /// event broadcaster alive.
+    pub(crate) async fn transport_closed(&self) {
+        self.requests.closed().await;
+    }
+
     async fn acquire_permit(&self) -> Result<OwnedSemaphorePermit, String> {
         tokio::time::timeout(COMMAND_TIMEOUT, self.permits.clone().acquire_owned())
             .await

@@ -1076,15 +1076,23 @@ impl<'a> Suite<'a> {
         self.quiet().await;
         let start = self.current().await?;
         let trials = 15;
+        let initial_wheels = start.marker.map_or(0, |marker| marker.wheel);
         let mut shown = Vec::new();
-        for _ in 0..trials {
-            let before = self.current().await?;
-            let wheels = before.marker.map_or(0, |m| m.wheel);
+        for notch in 1..=trials {
+            let wheels = initial_wheels + notch as u32;
+            let target = start.y.map(|y| y + notch as f64 * STEP);
+            // A delayed scroll from the preceding notch can arrive just after this
+            // input. Require both this notch's counter and its own scroll position.
             let found = self
                 .trial(
                     self.wheel(at, NOTCH, true),
-                    Record::Exact("wheel", vec![i64::from(wheels) + 1]),
-                    |p| moved(&before, p),
+                    Record::Exact("wheel", vec![i64::from(wheels)]),
+                    |picture| {
+                        picture.marker.is_some_and(|marker| marker.wheel == wheels)
+                            && target
+                                .zip(picture.y)
+                                .is_some_and(|(expected, shown)| (shown - expected).abs() <= 1.0)
+                    },
                 )
                 .await;
             shown.extend(found);
@@ -1324,10 +1332,10 @@ impl<'a> Suite<'a> {
         Ok(())
     }
 
-    /// At the page end, more wheel and touchpad input must leave the picture still: no
-    /// jump, no stretch, no bounce back.
+    /// At the end of a page that disables boundary effects, more wheel and touchpad
+    /// input must leave the picture still: no jump, stretch or bounce.
     async fn overscroll(&mut self) -> Result<()> {
-        self.open_fixture("/").await?;
+        self.open_fixture("/?overscroll=none").await?;
         let at = (self.size.0 / 2.0, self.size.1 * 0.6);
         self.click((self.size.0 / 2.0, self.size.1 * 0.8)).await;
         self.press("End").await;

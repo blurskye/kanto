@@ -376,7 +376,7 @@ async fn dispatch(
                 }
                 None => return,
             },
-            frame = process.next_raw_frame() => match frame {
+            frame = process.next_browser_frame() => match frame {
                 Some(Ok(frame)) => {
                     let value = match frame.decode() {
                         Ok(value) => value,
