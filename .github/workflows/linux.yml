@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-portable]
+    branches: [kanto/zc-int2-linux-lifetime]
 
 permissions:
   contents: read
@@ -833,6 +833,7 @@ jobs:
     steps: &host-steps
       - *room
       - *checkout
+      - *install-nix
       - *pkg-get
       - *bins-get
       - name: The desktop app
@@ -855,9 +856,9 @@ jobs:
           node-version: 22
       - name: Headed ML-off and fingerprint smokes from the integrated package
         run: |
-          sudo apt-get install -y -q --no-install-recommends weston openssl iproute2
-          bash scripts/linux-ci/zc-int2-hosted-linux-smoke.sh \
-            "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
+          sudo apt-get install -y -q --no-install-recommends ffmpeg libnss3-tools openssl iproute2
+          nix shell --inputs-from . nixpkgs#weston -c \
+            bash scripts/linux-ci/headed-browser.sh "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
       - name: The package's checks on the runner
         if: ${{ !cancelled() }}
         run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
