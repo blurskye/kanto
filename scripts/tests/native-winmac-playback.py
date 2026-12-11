@@ -239,8 +239,11 @@ def configure_engine_logging(post, data, out, mode):
         'user_pref("logging.config.clear_on_startup", false);',
         f'user_pref("logging.config.LOG_FILE", {log_path});',
         'user_pref("logging.config.add_timestamp", true);',
+        'user_pref("logging.config.sync", true);',
         'user_pref("logging.AgentFoxVideo", 5);',
     ]
+    if mode != "diagnose-warp":
+        prefs.append('user_pref("gfx.webrender.software", true);')
     if mode == "diagnose-warp":
         prefs += [
             'user_pref("gfx.webrender.all", true);',
@@ -416,6 +419,8 @@ def run_trial(package, app, mode, out, video):
             engine = "\n".join(p.read_text(errors="replace") for p in out.glob("engine.log*"))
             if LOCAL_GREETING not in engine or LOCAL_DRAW not in engine:
                 raise RuntimeError("missing native negotiation or renderer confirmation in the engine log")
+            if "using the software WebRender native BGRA pool" not in engine:
+                raise RuntimeError("the native frame did not use the software WebRender pool")
             released = set()
             reused = 0
             for operation, viewer, generation, slot in re.findall(
@@ -434,7 +439,8 @@ def run_trial(package, app, mode, out, video):
         else:
             reused = 0
         result = {
-            "mode": mode, "area": area, "fixture": positions[-1],
+            "mode": mode, "browser_renderer": "software WebRender",
+            "area": area, "fixture": positions[-1],
             "viewport_after_wheel": scrolled,
             "renderer": next((row["gpu"] for row in records if "gpu" in row), None),
             "wheel_events_sent": sum(
@@ -534,9 +540,7 @@ def main():
         run_pairs(package, desktop, output, video, args.pairs)
     finally:
         refusal = run_trial(package, desktop, "refusal", output / "refusal", video)
-        encoded = output / "1/h264/browser.png"
-        if encoded.is_file():
-            compare_rows(output / "refusal/browser.png", encoded)
+        matched_rows(output / "refusal/browser.png")
         print(json.dumps(refusal), flush=True)
 
 
