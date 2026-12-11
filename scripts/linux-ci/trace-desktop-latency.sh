@@ -30,13 +30,13 @@ chmod 0755 "$cage"
 } > "$report/runner.txt"
 # Leave all single-input budgets unchanged. Both lanes use the same binary and fixtures.
 failed=0
-for lane in redraw-current skip-unchanged; do
+for lane in redraw-on-selection-response skip-unchanged-selection; do
     dir="$report/$lane"
     mkdir "$dir"
     launch="$dir/launch-desktop"
     printf '#!/bin/sh\n' > "$launch"
-    if [[ $lane == redraw-current ]]; then
-        echo 'export GPUI_TEST_SOFTWARE_KEEPALIVE=1' >> "$launch"
+    if [[ $lane == redraw-on-selection-response ]]; then
+        echo 'export KANTO_TEST_SELECTION_REDRAW=1' >> "$launch"
     fi
     printf 'exec %s "$@"\n' "$app/kanto-desktop-native" >> "$launch"
     chmod 755 "$launch"

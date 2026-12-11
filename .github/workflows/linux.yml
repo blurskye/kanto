@@ -1,7 +1,7 @@
-name: Desktop software presentation A/B
+name: Desktop click selection redraw A/B
 on:
   push:
-    branches: [kanto/zc-int2-linux-desktop-present-ab]
+    branches: [kanto/zc-int2-linux-click-redraw]
 
 permissions:
   contents: read
@@ -176,11 +176,11 @@ jobs:
             if grep -F /nix/store/ /af/strings.txt; then exit 1; fi
           done
           python3 -B scripts/package_libraries.py check /af/in/app-x86_64
-      - name: Compare redundant software draws on the same runner
+      - name: Compare selection completion redraws on the same runner
         run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-present-ab-x86_64
+          name: desktop-click-redraw-x86_64
           path: /af/out/desktop-stage
           if-no-files-found: error

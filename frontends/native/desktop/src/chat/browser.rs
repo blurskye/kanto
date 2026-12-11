@@ -644,14 +644,22 @@ impl BrowserView {
                         Ok(text) => cx.emit(BrowserEvent::Quote(text)),
                         Err(notice) => crate::toast::show(notice, cx),
                     }
+                    cx.notify();
                 } else {
-                    this.selection.available = match text {
+                    let available = match text {
                         Ok(Some(text)) => !text.is_empty(),
                         Err(SELECTION_TOO_LARGE) => true,
                         _ => false,
                     };
+                    // An empty selection usually changes no controls. Avoid a
+                    // full window draw between this click and the next one.
+                    if this.selection.available != available
+                        || std::env::var_os("KANTO_TEST_SELECTION_REDRAW").is_some()
+                    {
+                        this.selection.available = available;
+                        cx.notify();
+                    }
                 }
-                cx.notify();
             },
         );
     }
@@ -971,8 +979,12 @@ impl BrowserView {
         });
         if pressed {
             self.live_buttons |= 1 << button;
+            let selection_was_visible = self.selection.available;
             self.selection.invalidate();
             self.address_invalid = false;
+            if selection_was_visible {
+                cx.notify();
+            }
         } else if left {
             live_fallback("click");
             self.page_input(BrowserCommand::ClickAt { x, y }, cx);
