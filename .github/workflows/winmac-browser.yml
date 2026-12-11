@@ -1,4 +1,4 @@
-name: winmac-browser
+name: macos-native-disconnect
 
 # The browser launch check on Windows and macOS. The AgentFox engine builds with Mozilla's
 # bootstrap; the daemon, the agentfox launcher and kanto-browser-latency build with cargo;
@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-int2-macos-vt-live]
+    branches: [kanto/zc-int2-macos-disconnect]
 
 permissions:
   contents: read
@@ -143,14 +143,6 @@ jobs:
             system_profiler SPDisplaysDataType
           } > playback/adapter.txt
           touch "$RUNNER_TEMP/playback/started"
-      - name: Record matched native and H.264 playback
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
-            "$RUNNER_TEMP/package" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native" \
-            "$GITHUB_WORKSPACE/scripts/winmac/windows-gpu/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
-            2>&1 | tee playback/runner.log
       - name: Disconnect the native viewer while AgentFox is running
         if: ${{ !cancelled() && steps.prepare-playback.outcome == 'success' }}
         run: |
@@ -185,6 +177,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-integrated-playback-macos
+          name: macos-native-disconnect
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
