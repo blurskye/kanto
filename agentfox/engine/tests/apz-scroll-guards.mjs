@@ -8,7 +8,6 @@ export async function checkScrollGuards(call, context, { check, sleep, scrollY }
     await call("browsingContext.navigate", {
       context, url: "data:text/html," + encodeURIComponent(html), wait: "complete",
     });
-    await sleep(350);
   }
 
   async function evaluate(expression) {
@@ -30,8 +29,25 @@ export async function checkScrollGuards(call, context, { check, sleep, scrollY }
       check(!answer.done && JSON.parse(answer.value).ok, `input failed: ${answer.value}`);
     }
     try {
+      await evaluate(`(() => {
+        window.scrollGuardPointerReady = false;
+        addEventListener("pointermove", () => {
+          window.scrollGuardPointerReady = true;
+        }, { once: true });
+        return true;
+      })()`);
       await send({area: {x: 0, y: 0, width: 1000, height: 1000, windowWidth: 1000, windowHeight: 1000}});
-      await send({event: {kind: "move", x: 0.5, y: 0.5}});
+      // The injector acknowledges writing to Wayland. Wait for delivery to
+      // the new document before starting the single gesture under test.
+      let pointerReady = false;
+      const deadline = Date.now() + 4_000;
+      for (let sample = 0; Date.now() < deadline; sample++) {
+        await send({event: {kind: "move", x: sample % 2 === 0 ? 0.45 : 0.5, y: 0.5}});
+        await sleep(50);
+        pointerReady = await evaluate("window.scrollGuardPointerReady");
+        if (pointerReady) break;
+      }
+      check(pointerReady, "the new document did not receive virtual pointer motion");
       for (let sample = 0; sample < 6; sample++) {
         await send({event: {kind: "wheel", x: 0.5, y: 0.5, dx: 0, dy: 42, notch: false}});
         await sleep(20);

@@ -1,0 +1,145 @@
+name: linux-apz-input-proof
+
+on:
+  push:
+    branches: [kanto/zc-int2-linux-apz-input-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scroll:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      ARCH: ${{ matrix.arch }}
+      WLR_RENDERER: pixman
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare runner
+        run: |
+          sudo mkdir -p /af/in
+          sudo chown -R "$(id -u):$(id -g)" /af
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Download the sealed package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48805674972'
+        run: &verify-zip |
+          python_bin=python3
+          if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
+          "$python_bin" - <<'PY'
+          """Use the public Actions digest to verify every ZIP before extraction."""
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              run = os.environ.get("ARTIFACT_RUN") or os.environ["GITHUB_RUN_ID"]
+              destination = Path(os.environ["ARTIFACT_PATH"])
+              name = os.environ.get("ARTIFACT_NAME")
+              pattern = os.environ.get("ARTIFACT_PATTERN")
+              curl = ["curl", "-fsSL", "--retry", "3", "--max-time", "1200",
+                      "-H", f"Authorization: Bearer {os.environ['GH_TOKEN']}",
+                      "-H", "Accept: application/vnd.github+json"]
+              page = 1
+              matches = []
+              while True:
+                  url = f"{api}/runs/{run}/artifacts?per_page=100&page={page}"
+                  artifacts = json.loads(subprocess.check_output([*curl, url]))["artifacts"]
+                  for artifact in artifacts:
+                      artifact_name = artifact["name"]
+                      matches_name = artifact_name == name if name else fnmatch.fnmatchcase(artifact_name, pattern)
+                      if not artifact["expired"] and matches_name:
+                          matches.append(artifact)
+                  if len(artifacts) < 100:
+                      break
+                  page += 1
+
+              if not matches or (name and len(matches) != 1):
+                  raise SystemExit(f"Expected artifacts matching {name or pattern!r} in run {run}, got {len(matches)}")
+              destination.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+                  archive = Path(work) / "artifact.zip"
+                  for artifact in matches:
+                      artifact_name = artifact["name"]
+                      identifier = artifact["id"]
+                      expected = artifact["digest"]
+                      if not expected or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+                          raise SystemExit(f"GitHub has not provided a SHA-256 digest for {artifact_name} ({identifier})")
+                      subprocess.run([*curl, "-o", str(archive), f"{api}/artifacts/{identifier}/zip"], check=True)
+                      with archive.open("rb") as data:
+                          actual = "sha256:" + hashlib.file_digest(data, "sha256").hexdigest()
+                      if actual != expected:
+                          raise SystemExit(f"{artifact_name} ({identifier}) expected {expected}, got {actual}")
+                      print(f"Verified {artifact_name} ({identifier}): {expected}", flush=True)
+                      target = destination / artifact_name if pattern else destination
+                      with zipfile.ZipFile(archive) as package:
+                          package.extractall(target)
+                      archive.unlink()
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: Download matching input tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48785393708'
+        run: *verify-zip
+      - name: Verify packaged scroll assertions with and without pointer readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
+          package="/af/in/pkg-$ARCH"
+          input="/af/in/bins-$ARCH/kanto-browser-input"
+          strings -a "$input" > "$RUNNER_TEMP/input.strings"
+          if grep -F /nix/store/ "$RUNNER_TEMP/input.strings"; then exit 1; fi
+          mkdir -p /af/report
+          fixture=agentfox/engine/tests/apz-scroll-guards.mjs
+          cp "$fixture" "$RUNNER_TEMP/scroll-candidate"
+          git show "HEAD^:$fixture" > "$RUNNER_TEMP/scroll-original"
+          failures=0
+          for attempt in 1 2 3; do
+            for variant in original candidate; do
+              cp "$RUNNER_TEMP/scroll-$variant" "$fixture"
+              output="/af/report/$variant-$attempt"
+              mkdir -p "$output"
+              status=0
+              MOZ_LOG="timestamp,AgentFoxApzTiming:5,AgentFoxVideo:4" MOZ_LOG_FILE="$output/gecko" \
+                bash scripts/tests/browser_apz_scroll_check.sh "$package" "$input" "$output" || status=$?
+              printf '%s %s EXIT=%s\n' "$variant" "$attempt" "$status" | tee -a /af/report/steps.txt
+              if [[ $variant == candidate && $status != 0 ]]; then failures=$((failures + 1)); fi
+            done
+          done
+          test "$failures" = 0
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: report-apz-${{ env.ARCH }}
+          path: /af/report
+          if-no-files-found: error
+          retention-days: 7
