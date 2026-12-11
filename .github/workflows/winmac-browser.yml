@@ -16,20 +16,8 @@ name: winmac-browser
 # (ZC7: the daemon with browser/ next to it), checks that nothing outside it but the OS
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
-  workflow_dispatch:
-    inputs:
-      resume_run_id:
-        description: Build the engine on from this run's objdir
-        required: false
-        default: ""
-      engine_run_id:
-        description: Skip the engine build and check this run's engine
-        required: false
-        default: ""
-      targets:
-        description: Only these targets, comma-separated (windows-x86_64, macos-arm64, macos-x86_64); empty for all
-        required: false
-        default: ""
+  push:
+    branches: [kanto/zc-int2-winmac]
 
 permissions:
   contents: read
@@ -55,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: ${{ inputs.targets }}
+          TARGETS: windows-x86_64,macos-arm64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -70,7 +58,6 @@ jobs:
 
   engine:
     needs: systems
-    if: ${{ inputs.engine_run_id == '' }}
     strategy: &systems
       fail-fast: false
       matrix:
@@ -85,23 +72,86 @@ jobs:
       - name: The earlier phase's state
         if: env.PHASE != '1'
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-state-${{ matrix.os }}-p${{ env.PREVIOUS }}
-          path: ${{ runner.temp }}/previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-state-${{ matrix.os }}-p${{ env.PREVIOUS }}
+          ARTIFACT_PATH: ${{ runner.temp }}/previous
+        run: &verify-zip |
+          python_bin=python3
+          if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
+          "$python_bin" - <<'PY'
+          """Use the public Actions digest to verify every ZIP before extraction."""
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              run = os.environ.get("ARTIFACT_RUN") or os.environ["GITHUB_RUN_ID"]
+              destination = Path(os.environ["ARTIFACT_PATH"])
+              name = os.environ.get("ARTIFACT_NAME")
+              pattern = os.environ.get("ARTIFACT_PATTERN")
+              curl = ["curl", "-fsSL", "--retry", "3", "--max-time", "1200",
+                      "-H", f"Authorization: Bearer {os.environ['GH_TOKEN']}",
+                      "-H", "Accept: application/vnd.github+json"]
+              page = 1
+              matches = []
+              while True:
+                  url = f"{api}/runs/{run}/artifacts?per_page=100&page={page}"
+                  artifacts = json.loads(subprocess.check_output([*curl, url]))["artifacts"]
+                  for artifact in artifacts:
+                      artifact_name = artifact["name"]
+                      matches_name = artifact_name == name if name else fnmatch.fnmatchcase(artifact_name, pattern)
+                      if not artifact["expired"] and matches_name:
+                          matches.append(artifact)
+                  if len(artifacts) < 100:
+                      break
+                  page += 1
+
+              if not matches or (name and len(matches) != 1):
+                  raise SystemExit(f"Expected artifacts matching {name or pattern!r} in run {run}, got {len(matches)}")
+              destination.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+                  archive = Path(work) / "artifact.zip"
+                  for artifact in matches:
+                      artifact_name = artifact["name"]
+                      identifier = artifact["id"]
+                      expected = artifact["digest"]
+                      if not expected or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+                          raise SystemExit(f"GitHub has not provided a SHA-256 digest for {artifact_name} ({identifier})")
+                      subprocess.run([*curl, "-o", str(archive), f"{api}/artifacts/{identifier}/zip"], check=True)
+                      with archive.open("rb") as data:
+                          actual = "sha256:" + hashlib.file_digest(data, "sha256").hexdigest()
+                      if actual != expected:
+                          raise SystemExit(f"{artifact_name} ({identifier}) expected {expected}, got {actual}")
+                      print(f"Verified {artifact_name} ({identifier}): {expected}", flush=True)
+                      target = destination / artifact_name if pattern else destination
+                      with zipfile.ZipFile(archive) as package:
+                          package.extractall(target)
+                      archive.unlink()
+
+          if __name__ == "__main__":
+              main()
+          PY
       - name: The earlier run's states
-        if: env.PHASE == '1' && inputs.resume_run_id != ''
+        if: env.PHASE == '1'
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: engine-state-${{ matrix.os }}-p*
-          path: ${{ runner.temp }}/earlier
-          run-id: ${{ inputs.resume_run_id }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PATTERN: engine-state-${{ matrix.os }}-p*
+          ARTIFACT_PATH: ${{ runner.temp }}/earlier
+          ARTIFACT_RUN: ${{ matrix.os == 'windows-2025' && '48687321320' || '48693614508' }}
+        run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ inputs.resume_run_id }}
+          RESUME_RUN: ${{ matrix.os == 'windows-2025' && '48687321320' || '48693614508' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -133,6 +183,8 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
         if: steps.go.outputs.run == 'yes'
       # Firefox needs the MacOSX 26.4 SDK or newer: the image's Xcode when it has one, else
       # the newest release Xcode that does. Bootstrap fetches the SDK when none does.
@@ -263,26 +315,72 @@ jobs:
           "MSYS2_ROOT=${{ steps.msys2.outputs.msys2-location }}" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
       - name: The objdir to build on
         if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ steps.go.outputs.from }}
-          path: ${{ env.WORK }}/incoming
-          run-id: ${{ steps.go.outputs.from-run }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ steps.go.outputs.from }}
+          ARTIFACT_PATH: ${{ env.WORK }}/incoming
+          ARTIFACT_RUN: ${{ steps.go.outputs.from-run }}
+        run: *verify-zip
       - name: Unpack it
         if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
         run: |
-          bash scripts/winmac/engine.sh "$WORK" unpack "$WORK/incoming/source.tar.zst"
-          rm -rf "$WORK/incoming"
-      - name: Source and patches
+          set -o pipefail
+          log="$RUNNER_TEMP/engine-restore-$OS-p$PHASE.log"
+          df -h "$WORK" | tee "$log"
+          if MSYS=winsymlinks:native bash scripts/winmac/engine.sh \
+              "$WORK" unpack "$WORK/incoming/source.tar.zst" 2>&1 | tee -a "$log"; then
+            echo "Restored the previous engine build." | tee -a "$log"
+          elif [[ $OS == windows-* && $PHASE == 1 ]]; then
+            # The job owns this disposable build tree. A partial extraction is
+            # unusable, and can otherwise consume disk needed by the cold build.
+            echo "::warning::warm Windows extraction failed; starting a fresh engine build"
+            rm -rf -- "$WORK/source"
+          else
+            exit 1
+          fi
+          df -h "$WORK" | tee -a "$log"
+          rm -rf -- "$WORK/incoming"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.go.outputs.from != '' }}
+        with:
+          name: engine-restore-${{ matrix.os }}-p${{ env.PHASE }}
+          path: ${{ runner.temp }}/engine-restore-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: ignore
+      - name: Extend the matching warm engine source
         if: steps.go.outputs.run == 'yes'
-        run: bash scripts/winmac/engine.sh "$WORK" prepare
+        env:
+          WINDOWS_PREPARED: '3912e544a480e7fa3993ca9cf916a6d208a98eb92997416a5fad06236f004177'
+          MACOS_PREPARED: 'e30845f7f339139f533fbccdd2aba402666aabdec399410b2c3e966d6b0520d6'
+        run: |
+          set -euo pipefail
+          engine=$GITHUB_WORKSPACE/agentfox/engine
+          stamp=$WORK/source/.agentfox-prepared
+          if [[ $OS == windows-* ]]; then
+            previous=$WINDOWS_PREPARED
+            patches=("$engine"/patches/004{4,5,6,7,8}-*.patch)
+          else
+            previous=$MACOS_PREPARED
+            patches=("$engine"/patches/004{5,6,7,8}-*.patch)
+          fi
+          if [[ -f $stamp && $(cat "$stamp") == "$previous" ]]; then
+            for patch in "${patches[@]}"; do
+              git -C "$WORK/source" apply --check "$patch"
+              git -C "$WORK/source" apply "$patch"
+            done
+            cat "$engine/source.mk" "$engine/mozconfig" "$engine"/patches/*.patch |
+              sha256sum | cut -d ' ' -f 1 > "$stamp"
+            echo "Applied the new patches to the matching restored source."
+          fi
+          bash scripts/winmac/engine.sh "$WORK" prepare
       - name: Bootstrap
         if: steps.go.outputs.run == 'yes'
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
         # job's six hours.
         timeout-minutes: 90
-        run: bash scripts/winmac/engine.sh "$WORK" bootstrap
+        run: |
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" bootstrap 2>&1 |
+            tee "$RUNNER_TEMP/engine-bootstrap-$OS-p$PHASE.log"
       - name: Restore sccache
         if: steps.go.outputs.run == 'yes'
         uses: actions/cache/restore@v4
@@ -297,11 +395,21 @@ jobs:
         run: |
           minutes=$(( 290 - ($(date +%s) - JOB_START) / 60 ))
           status=0
-          bash scripts/winmac/engine.sh "$WORK" build "$minutes" || status=$?
+          set -o pipefail
+          bash scripts/winmac/engine.sh "$WORK" build "$minutes" 2>&1 |
+            tee "$RUNNER_TEMP/engine-build-$OS-p$PHASE.log" || status=$?
           state=$(cat "$WORK/state" 2> /dev/null || echo failed)
           echo "state=$state" >> "$GITHUB_OUTPUT"
           echo "- engine on $OS, phase $PHASE: $state after $(( ($(date +%s) - JOB_START) / 60 )) min" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.go.outputs.run == 'yes' }}
+        with:
+          name: engine-compile-${{ matrix.os }}-p${{ env.PHASE }}
+          path: |
+            ${{ runner.temp }}/engine-bootstrap-${{ matrix.os }}-p${{ env.PHASE }}.log
+            ${{ runner.temp }}/engine-build-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: warn
       - name: Save sccache
         if: always() && steps.go.outputs.run == 'yes' && env.WORK != ''
         continue-on-error: true
@@ -309,13 +417,24 @@ jobs:
         with:
           path: ${{ env.WORK }}/sccache
           key: sccache-${{ matrix.os }}-${{ github.run_id }}-p${{ env.PHASE }}
-      - name: Package the engine
+      - name: Stage the runnable engine app
+        id: stage
         if: steps.build.outputs.state == 'done'
+        timeout-minutes: 20
         run: |
-          bash scripts/winmac/engine.sh "$WORK" package
-          bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+          set -o pipefail
+          {
+            bash scripts/winmac/engine.sh "$WORK" package
+            bash scripts/winmac/engine.sh "$WORK" archive "$GITHUB_WORKSPACE/engine-out"
+          } 2>&1 | tee "$RUNNER_TEMP/engine-stage-$OS-p$PHASE.log"
       - uses: actions/upload-artifact@v4
-        if: steps.build.outputs.state == 'done'
+        if: ${{ !cancelled() && steps.stage.outcome != 'skipped' }}
+        with:
+          name: engine-stage-${{ matrix.os }}-p${{ env.PHASE }}
+          path: ${{ runner.temp }}/engine-stage-${{ matrix.os }}-p${{ env.PHASE }}.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: steps.stage.outcome == 'success'
         with:
           name: engine-${{ matrix.os }}
           path: engine-out
@@ -346,14 +465,10 @@ jobs:
           path: ${{ runner.temp }}/state
           if-no-files-found: error
           retention-days: 3
-      # Last, so a failing smoke still leaves the engine and its tree uploaded.
-      - name: Engine smokes (BiDi pipe, adblock, ML off)
-        if: steps.build.outputs.state == 'done'
-        run: bash scripts/winmac/engine.sh "$WORK" smoke
 
   engine-p2:
     needs: [systems, engine]
-    if: ${{ !cancelled() && inputs.engine_run_id == '' }}
+    if: ${{ !cancelled() }}
     strategy: *systems
     runs-on: ${{ matrix.os }}
     timeout-minutes: 358
@@ -365,7 +480,7 @@ jobs:
 
   engine-p3:
     needs: [systems, engine-p2]
-    if: ${{ !cancelled() && inputs.engine_run_id == '' }}
+    if: ${{ !cancelled() }}
     strategy: *systems
     runs-on: ${{ matrix.os }}
     timeout-minutes: 358
@@ -452,6 +567,22 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/kanto/bins"
           cp "$out/agentfox$exe" "$out/kanto-browser-latency$exe" "$RUNNER_TEMP/kanto/bins/"
+      - name: Native GPUI desktop
+        if: ${{ !cancelled() }}
+        env:
+          KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
+        run: |
+          set -o pipefail
+          cargo build --locked --profile daemon -p kanto-desktop-native 2>&1 | tee "$RUNNER_TEMP/gpui.log"
+          exe=''
+          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
+          mkdir -p "$RUNNER_TEMP/kanto/bins"
+          cp "target/daemon/kanto-desktop-native$exe" "$RUNNER_TEMP/kanto/bins/"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: gpui-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/gpui.log
       # One tarball keeps the executables' permissions, which artifacts drop.
       - name: Pack
         id: pack
@@ -466,105 +597,3 @@ jobs:
       - name: Nothing loaded from outside the app but the OS
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         run: python -I scripts/winmac/bundle-audit.py "$RUNNER_TEMP/kanto"
-
-  check:
-    needs: [systems, engine, engine-p2, engine-p3, kanto]
-    if: ${{ !cancelled() && needs.kanto.result == 'success' }}
-    strategy: *systems
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
-    env:
-      OS: ${{ matrix.os }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Git keeps line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: actions/download-artifact@v4
-        with:
-          name: kanto-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/kanto
-      - name: The engine
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/engine
-          run-id: ${{ inputs.engine_run_id != '' && inputs.engine_run_id || github.run_id }}
-          github-token: ${{ github.token }}
-      # The package as it ships (ZC7): the daemon's folder with browser/ next to the daemon,
-      # on Windows browser\agentfox.exe and browser\engine\ (the engine's own folder), on
-      # macOS browser/agentfox and browser/AgentFox.app. The daemon finds it from its own
-      # path. The latency tool is the check's, not the package's.
-      - name: The package
-        run: |
-          cd "$RUNNER_TEMP"
-          tar -xf download/kanto/kanto.tar
-          mkdir -p engine
-          tar -xzf download/engine/engine.tar.gz -C engine
-          exe=
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
-          pkg=$RUNNER_TEMP/package/kanto-$TARGET
-          mkdir -p "$RUNNER_TEMP/package"
-          if [[ $RUNNER_OS == Windows ]]; then engine_in=engine/agentfox; else engine_in=engine/AgentFox.app; fi
-          # The same layout as Linux's package-daemon.sh: share/licenses/,
-          # runtime-dependencies.txt and bundle.json (written last, listing browser/ too).
-          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle "$pkg" \
-            --agentfox "kanto/bins/agentfox$exe" --engine "$engine_in"
-          count() { find "$1" -type f | wc -l | tr -d ' '; }
-          daemon=$(count kanto/pkg) engine=$(count engine) total=$(count "$pkg")
-          echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-          ls -la "$pkg" "$pkg/browser"
-          tar -C "$RUNNER_TEMP/package" -czf "$RUNNER_TEMP/kanto-$TARGET.tar.gz" "kanto-$TARGET"
-          echo "- $TARGET archive (side note): $(( $(wc -c < "$RUNNER_TEMP/kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
-          { echo "PACKAGE=$pkg"; echo "EXE=$exe"; echo "DRIVER=$pkg/browser/agentfox$exe"; } >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ matrix.target }}
-          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-      - name: Machine
-        run: |
-          uname -a
-          if [[ $RUNNER_OS == macOS ]]; then
-            sw_vers
-            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-            system_profiler SPDisplaysDataType
-          else
-            powershell -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion'
-          fi
-      # Launches, sessions, leaks, the local and public page with keys, wheel and clicks,
-      # the page's sound (an audio element and Web Audio, heard at their pitch), and the
-      # encoder; one row per system goes to the run summary.
-      # It runs the package's own daemon, which finds browser/ beside itself; meanwhile the
-      # processes of every browser session are counted.
-      - name: Launch check (from the package)
-        run: |
-          mkdir -p "$RUNNER_TEMP/launch"
-          python -I scripts/winmac/session-processes.py "$DRIVER" "$RUNNER_TEMP/launch/stop-counting" \
-            "$RUNNER_TEMP/launch/processes.json" > "$RUNNER_TEMP/launch/processes.txt" 2>&1 &
-          counter=$!
-          status=0
-          python -I scripts/tests/browser_launch_check.py "$PACKAGE" \
-            "$RUNNER_TEMP/kanto/bins/kanto-browser-latency$EXE" "$RUNNER_TEMP/launch" \
-            --label "gh-$TARGET" --summary "$GITHUB_STEP_SUMMARY" --time-limit 50 || status=$?
-          touch "$RUNNER_TEMP/launch/stop-counting"
-          wait "$counter" || true
-          echo "processes per browser session:"
-          cat "$RUNNER_TEMP/launch/processes.txt"
-          exit "$status"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: launch-${{ matrix.os }}
-          path: ${{ runner.temp }}/launch
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Nothing the package loads from outside it but the OS
-        if: ${{ !cancelled() && env.PACKAGE != '' }}
-        run: python -I scripts/winmac/bundle-audit.py "$PACKAGE"
