@@ -226,16 +226,21 @@ def dismiss_local_network_prompt():
     # fixture uses loopback, so deny that prompt without granting LAN access.
     folder = Path(__file__).parent
     screen = ImageGrab.grab()
+    for title in ("macos-local-network-prompt.png", "macos-local-network-short-title.png"):
+        try:
+            sentence = gui.locate(str(folder / title), screen, grayscale=True, confidence=0.95)
+        except gui.ImageNotFoundException:
+            continue
+        if sentence is not None:
+            break
+    else:
+        return False
+    left = max(0, sentence.left - 48)
+    top = sentence.top + 55
+    region = screen.crop((left, top, sentence.left + 120, sentence.top + 130))
     try:
-        sentence = gui.locate(str(folder / "macos-local-network-prompt.png"), screen,
-                              grayscale=True)
-        if sentence is None:
-            return False
-        left = max(0, sentence.left - 35)
-        top = sentence.top + 55
-        region = screen.crop((left, top, sentence.left + 120, sentence.top + 130))
         button = gui.locate(str(folder / "macos-deny-local-network.png"), region,
-                            grayscale=True)
+                            grayscale=True, confidence=0.95)
     except gui.ImageNotFoundException:
         return False
     if button is None:
@@ -333,7 +338,18 @@ def run_trial(package, app, mode, out, video):
         env["KANTO_PUBLIC_ORIGIN"] = f"http://localhost:{env['KANTO_DAEMON_PORT']}"
         log = stack.enter_context((out / "daemon.log").open("w"))
         daemon = launch.spawn_daemon(package, work, env, log)
-        stack.callback(launch.stop, daemon)
+        process = None
+
+        def stop_trial():
+            # Keep the native viewer connected until the engine has shut down.
+            # Otherwise its departure starts an encoder during browser teardown.
+            try:
+                launch.stop(daemon)
+            finally:
+                if process is not None:
+                    launch.stop(process)
+
+        stack.callback(stop_trial)
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
@@ -378,7 +394,6 @@ def run_trial(package, app, mode, out, video):
                    else {"start_new_session": True})
         process = subprocess.Popen([str(app)], env=env, cwd=work,
                                    stdout=desktop_log, stderr=desktop_log, **options)
-        stack.callback(launch.stop, process)
         stack.callback(diagnose_window, process, out)
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
@@ -388,12 +403,12 @@ def run_trial(package, app, mode, out, video):
         open_page(url)
         app_trace = out / "app.jsonl"
         def playing():
-            if positions and positions[-1]["video"] > 0:
-                return True
             if not launch.WINDOWS and dismiss_local_network_prompt():
-                time.sleep(0.5)
-                navigate(url)
-            return False
+                if not positions or positions[-1]["video"] <= 0:
+                    time.sleep(0.5)
+                    navigate(url)
+                return False
+            return bool(positions and positions[-1]["video"] > 0)
 
         wait(playing, "the GPUI browser did not navigate to the playing fixture", 45)
         area = wait(lambda: next((row["area"] for row in reversed(trace(app_trace))
@@ -425,10 +440,25 @@ def run_trial(package, app, mode, out, video):
                     and all((p["width"], p["height"]) == capture_size
                             and (p["relayed"] == 0) == (expected == "local") for p in recent))
 
+        def point_at_browser():
+            window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+            area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
+            left, top, right, bottom = page_rect(window, area)
+            gui.moveTo((left + right) // 2, (top + bottom) // 2)
+
         wait(settled_capture, f"the {expected} capture never settled at {capture_size}")
-        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
-        left, top, right, bottom = page_rect(window, area)
-        gui.moveTo((left + right) // 2, (top + bottom) // 2)
+        point_at_browser()
+        if not launch.WINDOWS:
+            def wheel_reaches_page():
+                if dismiss_local_network_prompt():
+                    point_at_browser()
+                if positions and positions[-1]["y"] > 0:
+                    return True
+                wheel_down()
+                return False
+
+            wait(wheel_reaches_page, "the browser did not receive a preflight wheel event", 15)
+        wait(settled_capture, f"the {expected} capture changed before measurement")
         cpu = psutil.Process(process.pid)
         before = sum(cpu.cpu_times()[:2])
         start = now_us()

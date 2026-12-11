@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-int2-macos-fixed-tip]
+    branches: [kanto/zc-int2-macos-input]
 permissions:
   contents: read
   actions: read
@@ -97,6 +97,7 @@ jobs:
       - name: Check the prompt fixtures are present
         run: |
           test -s scripts/tests/macos-local-network-prompt.png
+          test -s scripts/tests/macos-local-network-short-title.png
           test -s scripts/tests/macos-deny-local-network.png
       - name: Assemble the package and record GPUI playback
         shell: bash
@@ -108,7 +109,7 @@ jobs:
           tar -xzf download/engine/engine.tar.gz -C engine
           python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
             --agentfox kanto/bins/agentfox --engine engine/AgentFox.app
-          python -m pip install Pillow psutil pyautogui
+          python -m pip install Pillow psutil pyautogui opencv-python-headless==4.12.0.88
           {
             uname -a
             sw_vers
