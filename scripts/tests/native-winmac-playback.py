@@ -261,6 +261,23 @@ def wheel_down():
         gui.scroll(-1)
 
 
+def fix_macos_viewport(pid):
+    # The desktop normally fills the runner display. The usable bounds can
+    # change slightly as the shell updates the menu bar or Dock between trials.
+    target_height = 620
+    for _ in range(3):
+        frame = wait(lambda: app_window(pid), "the GPUI window is not visible")
+        x, y, width, height = frame
+        if height == target_height:
+            return
+        gui.moveTo(x + width // 2, y + height - 2)
+        gui.dragRel(0, target_height - height, duration=0.5, button="left")
+        time.sleep(0.4)
+    frame = app_window(pid)
+    if not frame or frame[3] != target_height:
+        raise RuntimeError(f"could not set the fixed GPUI window height: {frame}")
+
+
 def run_trial(package, app, mode, out, video):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kzb-") as tmp, ExitStack() as stack:
@@ -335,6 +352,8 @@ def run_trial(package, app, mode, out, video):
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
         time.sleep(5)
+        if not launch.WINDOWS:
+            fix_macos_viewport(process.pid)
         open_page(url)
         app_trace = out / "app.jsonl"
         wait(lambda: positions and positions[-1]["video"] > 0,
@@ -439,7 +458,8 @@ def run_trial(package, app, mode, out, video):
         else:
             reused = 0
         result = {
-            "mode": mode, "browser_renderer": "software WebRender",
+            "mode": mode, "browser_renderer": ("WARP diagnostic" if mode == "diagnose-warp"
+                                 else "software WebRender"),
             "area": area, "fixture": positions[-1],
             "viewport_after_wheel": scrolled,
             "renderer": next((row["gpu"] for row in records if "gpu" in row), None),

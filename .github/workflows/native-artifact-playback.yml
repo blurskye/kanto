@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-native-macos-software-playback]
+    branches: [kanto/zc-native-macos-software-bindings-playback]
 permissions:
   contents: read
   actions: read
@@ -74,6 +74,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-software-playback-macos
+          name: gpui-software-bindings-playback-macos
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
