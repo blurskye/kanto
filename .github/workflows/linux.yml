@@ -1,7 +1,7 @@
 name: Linux desktop Vulkan draw timing
 on:
   push:
-    branches: [kanto/zc-int2-linux-vulkan-timing]
+    branches: [kanto/zc-int2-linux-vulkan-arm]
 
 permissions:
   contents: read
@@ -12,8 +12,8 @@ env:
   RUST_BACKTRACE: "1"
   NIX_EXPORT: /af/nix-ci
   OUT: /af/out
-  PORTABLE_RUN: '48740249893'
-  DESKTOP_RUN: '48744297124'
+  PORTABLE_RUN: '48761913317'
+  DESKTOP_RUN: '48761913317'
   BASELINE_RUN: '48227566257'
 
 defaults:
@@ -21,20 +21,13 @@ defaults:
     shell: bash
 
 jobs:
-  trace-desktop:
-    name: trace-desktop-${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
+  build-aarch64:
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      ARCH: ${{ matrix.arch }}
+      ARCH: aarch64
     steps:
-      -
+      - &room
         name: Room on the runner
         run: |
           for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
@@ -53,14 +46,14 @@ jobs:
           fi
           sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
           df -h / /mnt 2> /dev/null || df -h /
-      -
+      - &checkout
         uses: actions/checkout@v4
-      - name: Packaged daemon
+      - name: Packaged desktop
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
         run: &verify-zip |
           python_bin=python3
           if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
@@ -124,26 +117,6 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-      - name: Browser latency and input tools
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
-        run: *verify-zip
-      - name: Packaged desktop
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
-        run: *verify-zip
-      - name: Unpack verified artifacts and install host libraries
-        run: |
-          for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
       - name: Nix
         uses: cachix/install-nix-action@v31
         with:
@@ -165,6 +138,7 @@ jobs:
         run: *verify-zip
       - name: Build the traced desktop and latency tool
         run: |
+          tar -C /af/in -xf "/af/in/app-$ARCH.tar"
           bash scripts/linux-ci/nix-store.sh use /af/nix-ci
           cp /af/lock/Cargo.lock Cargo.lock
           triple="$ARCH-unknown-linux-gnu"
@@ -176,14 +150,72 @@ jobs:
           install -m755 "target/$triple/release/kanto-desktop-native" "$app"
           # shellcheck disable=SC2016
           "$patcher" --set-interpreter "$interpreter" --set-rpath '$ORIGIN/lib' "$app"
-          tool=/af/in/bins-$ARCH/kanto-browser-latency
+          tool=/af/in/kanto-browser-latency
           install -m755 "target/$triple/release/kanto-browser-latency" "$tool"
           for program in "$app" "$tool"; do
             strings "$program" > /af/strings.txt
             if grep -F /nix/store/ /af/strings.txt; then exit 1; fi
           done
           python3 -B scripts/package_libraries.py check "/af/in/app-$ARCH"
+      - name: Archive the checked ARM64 desktop and tool
+        run: |
+          tar -C /af/in -cf /af/traced-arm.tar app-aarch64 kanto-browser-latency
+      - uses: actions/upload-artifact@v4
+        with:
+          name: traced-desktop-aarch64
+          path: /af/traced-arm.tar
+          if-no-files-found: error
+
+  trace-aarch64:
+    needs: build-aarch64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 100
+    env:
+      ARCH: aarch64
+    steps:
+      - *room
+      - *checkout
+      - name: Packaged daemon
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+        run: *verify-zip
+      - name: Browser latency and input tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+        run: *verify-zip
+      - name: Cross-built traced app and tool
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: traced-desktop-aarch64
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
+      - name: Unpack verified artifacts and install host libraries
+        run: |
+          for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
+      - name: Verify launch cleanup with the unchanged descriptor and startup limits
+        run: |
+          mkdir -p "$OUT/launch"
+          install -m755 /af/in/kanto-browser-latency /af/in/bins-aarch64/kanto-browser-latency
+          python3 -I scripts/tests/browser_launch_check.py /af/in/pkg-aarch64 \
+            /af/in/kanto-browser-latency "$OUT/launch" --label gh-aarch64-leak-check \
+            --cycles 50 --rounds 3 --picture-p95-ms 15000 2>&1 | tee "$OUT/launch/harness.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launch-fds-aarch64
+          path: /af/out/launch
+          if-no-files-found: ignore
       - name: Compare keepalive and solid fills on the same runner
+        if: ${{ !cancelled() }}
         run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
       - uses: actions/upload-artifact@v4
         if: always()
