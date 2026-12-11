@@ -37,10 +37,10 @@ jobs:
           curl --fail --silent --show-error --location --retry 2 --max-time 480 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/blurskye/kanto/actions/artifacts/16476286495/zip" \
+            "https://api.github.com/repos/blurskye/kanto/actions/artifacts/16478885402/zip" \
             --output download/engine.zip
-          printf '%s  %s\n' 'c54088833d50110c5f7e83a9d73fd029133a97db43094efac47adb171f4162f7' 'download/engine.zip' | sha256sum -c -
-          printf 'GitHub artifact %s sha256:%s\n' '16476286495' 'c54088833d50110c5f7e83a9d73fd029133a97db43094efac47adb171f4162f7' |
+          printf '%s  %s\n' '3719fc75cd575deda4a47af8e0aa747787a64136d6120131da59472a21a1a551' 'download/engine.zip' | sha256sum -c -
+          printf 'GitHub artifact %s sha256:%s\n' '16478885402' '3719fc75cd575deda4a47af8e0aa747787a64136d6120131da59472a21a1a551' |
             tee playback/engine.verified
           python -m zipfile -e download/engine.zip download/engine
       - name: Download the GPUI desktop with renderer tracing
