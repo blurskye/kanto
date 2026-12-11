@@ -2906,7 +2906,7 @@ impl BrowserView {
         #[cfg(target_os = "linux")]
         if let Some(window) = self.decode_present_window {
             cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| window.present_pending_frame(cx));
+                let _ = window.update(cx, |_, window, cx| window.present_live_frame(cx));
             });
         }
         replaced

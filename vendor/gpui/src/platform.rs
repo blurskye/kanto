@@ -457,6 +457,12 @@ pub(crate) struct RequestFrameOptions {
     pub(crate) force_render: bool,
 }
 
+pub(crate) enum ImmediateFrame {
+    Unsupported,
+    AwaitingPresentation,
+    Ready,
+}
+
 pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
     fn is_maximized(&self) -> bool;
@@ -548,8 +554,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
-    fn begin_immediate_frame(&self) -> bool {
-        false
+    fn begin_immediate_frame(&self) -> ImmediateFrame {
+        ImmediateFrame::Unsupported
     }
 
     fn on_frame_presented(&self, _callback: Box<dyn FnOnce(u64) + Send>) {}

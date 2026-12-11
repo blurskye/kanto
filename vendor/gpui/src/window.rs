@@ -53,10 +53,40 @@ use uuid::Uuid;
 
 mod prompts;
 
-use crate::util::atomic_incr_if_not_zero;
+use crate::{platform::ImmediateFrame, util::atomic_incr_if_not_zero};
 pub use prompts::*;
 
 pub(crate) const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1536.), px(864.));
+
+fn keepalive_due(input_age: Duration, live_frame_age: Option<Duration>) -> bool {
+    // Allow short gaps in the stream without submitting another copy of the
+    // same picture. Resume the normal display keepalive when the stream idles.
+    input_age < Duration::from_secs(1)
+        && live_frame_age.is_none_or(|age| age >= Duration::from_millis(200))
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn live_frames_suppress_redundant_redraws_even_across_a_short_stall() {
+        let recent_input = Duration::from_millis(100);
+        assert!(keepalive_due(recent_input, None));
+        assert!(!keepalive_due(recent_input, Some(Duration::ZERO)));
+        assert!(!keepalive_due(
+            recent_input,
+            Some(Duration::from_millis(100))
+        ));
+    }
+
+    #[test]
+    fn keepalive_resumes_when_streaming_stops_and_expires_after_input() {
+        let idle_stream = Some(Duration::from_millis(200));
+        assert!(keepalive_due(Duration::from_millis(200), idle_stream));
+        assert!(!keepalive_due(Duration::from_secs(1), idle_stream));
+    }
+}
 
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
@@ -866,6 +896,7 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     pub(crate) last_input_timestamp: Rc<Cell<Instant>>,
+    last_live_frame: Rc<Cell<Option<Instant>>>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
@@ -995,6 +1026,7 @@ impl Window {
         let needs_present = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let last_input_timestamp = Rc::new(Cell::new(Instant::now()));
+        let last_live_frame = Rc::new(Cell::new(None::<Instant>));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -1025,6 +1057,7 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let last_live_frame = last_live_frame.clone();
             let keep_display_awake = platform_window
                 .gpu_specs()
                 .is_none_or(|gpu| !gpu.is_software_emulated);
@@ -1042,12 +1075,16 @@ impl Window {
 
                 // Keep presenting the current scene for 1 extra second since the
                 // last input to prevent the display from underclocking its refresh rate.
-                // An unchanged software scene would compete with input and video for CPU.
+                // Regular live pictures already keep the display awake. Repeating a
+                // scene in between competes with the decoder and the next picture.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
                     || (keep_display_awake
                         && active.get()
-                        && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
+                        && keepalive_due(
+                            last_input_timestamp.get().elapsed(),
+                            last_live_frame.get().map(|frame| frame.elapsed()),
+                        ));
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     measure("frame duration", || {
@@ -1255,6 +1292,7 @@ impl Window {
             hovered,
             needs_present,
             last_input_timestamp,
+            last_live_frame,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
             focus: None,
@@ -1667,15 +1705,24 @@ impl Window {
         self.platform_window.on_frame_presented(Box::new(callback));
     }
 
-    /// Submits an already invalidated window between frame callbacks.
+    /// Submits a new live picture between frame callbacks when possible.
     ///
     /// Call this after the update that invalidated the window has returned.
-    pub fn present_pending_frame(&mut self, cx: &mut App) {
-        if self.is_window_active()
-            && self.invalidator.not_drawing()
-            && self.invalidator.is_dirty()
-            && self.platform_window.begin_immediate_frame()
+    pub fn present_live_frame(&mut self, cx: &mut App) {
+        if !self.is_window_active()
+            || !self.invalidator.not_drawing()
+            || !self.invalidator.is_dirty()
         {
+            return;
+        }
+        let frame = self.platform_window.begin_immediate_frame();
+        if matches!(frame, ImmediateFrame::Unsupported) {
+            return;
+        }
+        // A picture waiting for the compositor still counts as live. Avoid a
+        // keepalive draw of the previous picture while waiting for its callback.
+        self.last_live_frame.set(Some(Instant::now()));
+        if matches!(frame, ImmediateFrame::Ready) {
             let arena = self.draw(cx);
             self.present();
             self.complete_frame();

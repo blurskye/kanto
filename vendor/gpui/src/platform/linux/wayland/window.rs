@@ -33,7 +33,7 @@ use crate::{
 use crate::{
     Capslock,
     platform::{
-        PlatformAtlas, PlatformInputHandler, PlatformWindow,
+        ImmediateFrame, PlatformAtlas, PlatformInputHandler, PlatformWindow,
         blade::{BladeContext, BladeRenderer, BladeSurfaceConfig},
         linux::wayland::{display::WaylandDisplay, serial::SerialKind},
     },
@@ -1125,17 +1125,20 @@ impl PlatformWindow for WaylandWindow {
         }
     }
 
-    fn begin_immediate_frame(&self) -> bool {
+    fn begin_immediate_frame(&self) -> ImmediateFrame {
         let mut state = self.borrow_mut();
+        if !state.has_presentation_pacing {
+            return ImmediateFrame::Unsupported;
+        }
         // Only the out-of-band draw waits for feedback. The regular frame
         // clock still runs when a buffer or its feedback is delayed.
-        if !state.has_presentation_pacing || !state.frame_pacing.can_submit_early() {
-            return false;
+        if !state.frame_pacing.can_submit_early() {
+            return ImmediateFrame::AwaitingPresentation;
         }
         // Tie the next callback to this buffer, so an older callback cannot
         // draw another scene before the compositor has used it.
         state.request_frame_callback();
-        true
+        ImmediateFrame::Ready
     }
 
     fn on_frame_presented(&self, callback: Box<dyn FnOnce(u64) + Send>) {
