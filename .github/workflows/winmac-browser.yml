@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-software-engines]
+    branches: [kanto/zc-native-macos-software-bindings-engine]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: windows-x86_64,macos-arm64
+          TARGETS: macos-arm64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -83,12 +83,12 @@ jobs:
         with:
           pattern: engine-state-${{ matrix.os }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: ${{ matrix.os == 'windows-2025' && '48670919534' || '48683415345' }}
+          run-id: '48687321320'
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ matrix.os == 'windows-2025' && '48670919534' || '48683415345' }}
+          RESUME_RUN: '48687321320'
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -286,19 +286,13 @@ jobs:
       - name: Extend the matching warm engine source
         if: steps.go.outputs.run == 'yes'
         env:
-          WINDOWS_PREPARED: '6ae43ea189ee39d8260fcd6d630534bdd159dceca86f32697243d62974bdc2d6'
-          MACOS_PREPARED: '82ff478b51beb6529fa440347fb44e7a4c3d75f68cf9f7d05fbcc833ed022452'
+          PREVIOUS_PREPARED: '3912e544a480e7fa3993ca9cf916a6d208a98eb92997416a5fad06236f004177'
         run: |
           set -euo pipefail
           engine=$GITHUB_WORKSPACE/agentfox/engine
           stamp=$WORK/source/.agentfox-prepared
-          if [[ $OS == windows-* ]]; then
-            previous=$WINDOWS_PREPARED
-            patches=("$engine"/patches/004{1,2,3}-*.patch)
-          else
-            previous=$MACOS_PREPARED
-            patches=("$engine"/patches/0043-*.patch)
-          fi
+          previous=$PREVIOUS_PREPARED
+          patches=("$engine"/patches/0044-*.patch)
           if [[ -f $stamp && $(cat "$stamp") == "$previous" ]]; then
             for patch in "${patches[@]}"; do
               git -C "$WORK/source" apply --check "$patch"
