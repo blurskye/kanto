@@ -1,7 +1,7 @@
-name: Trace desktop browser input to display
+name: Software rasterization probe
 on:
   push:
-    branches: [kanto/zc-int2-linux-desktop-stage-trace]
+    branches: [kanto/zc-int2-linux-software-raster-probe]
 
 permissions:
   contents: read
@@ -21,11 +21,18 @@ defaults:
     shell: bash
 
 jobs:
-  trace-desktop-x86_64:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 50
+  trace-desktop:
+    name: trace-desktop-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
     env:
-      ARCH: x86_64
+      ARCH: ${{ matrix.arch }}
     steps:
       -
         name: Room on the runner
@@ -142,6 +149,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-stage-x86_64
+          name: software-raster-probe-${{ env.ARCH }}
           path: /af/out/desktop-stage
           if-no-files-found: error
