@@ -46,8 +46,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          DESKTOP_ID: 'DESKTOP_ARTIFACT_ID'
-          DESKTOP_SHA256: 'DESKTOP_ARTIFACT_DIGEST'
+          DESKTOP_ID: '16481373268'
+          DESKTOP_SHA256: 'bbe5930988409feddb367c8e535e6c1c0d817b1e1401bd18aa0885292ad4cc2a'
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
