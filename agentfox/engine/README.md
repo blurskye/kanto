@@ -239,6 +239,7 @@ missing browser-level capabilities.
 | `0047` | latest eligible APZ pan in streamed software frames |
 | `0048` | NVENC input through CUDA/GL and ordered Linux encoder fallback |
 | `0049` | require a submitted Linux local draw before stopping H.264 |
+| `0050` | retire VideoToolbox sessions before replacing them and retain readback mappings |
 
 See [`patches/README.md`](patches/README.md) and
 [`docs/architecture.md`](docs/architecture.md) for the protocol boundaries.

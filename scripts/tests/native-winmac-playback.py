@@ -226,16 +226,21 @@ def dismiss_local_network_prompt():
     # fixture uses loopback, so deny that prompt without granting LAN access.
     folder = Path(__file__).parent
     screen = ImageGrab.grab()
+    for title in ("macos-local-network-prompt.png", "macos-local-network-short-title.png"):
+        try:
+            sentence = gui.locate(str(folder / title), screen, grayscale=True, confidence=0.95)
+        except gui.ImageNotFoundException:
+            continue
+        if sentence is not None:
+            break
+    else:
+        return False
+    left = max(0, sentence.left - 48)
+    top = sentence.top + 55
+    region = screen.crop((left, top, sentence.left + 120, sentence.top + 130))
     try:
-        sentence = gui.locate(str(folder / "macos-local-network-prompt.png"), screen,
-                              grayscale=True)
-        if sentence is None:
-            return False
-        left = max(0, sentence.left - 35)
-        top = sentence.top + 55
-        region = screen.crop((left, top, sentence.left + 120, sentence.top + 130))
         button = gui.locate(str(folder / "macos-deny-local-network.png"), region,
-                            grayscale=True)
+                            grayscale=True, confidence=0.95)
     except gui.ImageNotFoundException:
         return False
     if button is None:
@@ -292,10 +297,9 @@ def wheel_down():
         gui.scroll(-1)
 
 
-def fix_macos_viewport(pid):
+def fix_macos_viewport(pid, target_height=620):
     # The desktop normally fills the runner display. The usable bounds can
     # change slightly as the shell updates the menu bar or Dock between trials.
-    target_height = 620
     for _ in range(3):
         frame = wait(lambda: app_window(pid), "the GPUI window is not visible")
         x, y, width, height = frame
@@ -309,7 +313,64 @@ def fix_macos_viewport(pid):
         raise RuntimeError(f"could not set the fixed GPUI window height: {frame}")
 
 
-def run_trial(package, app, mode, out, video):
+def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
+    engine_log = next(path for path in out.glob("engine.log-main.*.moz_log")
+                      if LOCAL_DRAW in path.read_text(errors="replace"))
+    pid = int(engine_log.name.split(".")[-2])
+    engine = psutil.Process(pid)
+    initial_log = engine_log.read_text(errors="replace")
+    if "packet capture=" not in initial_log:
+        raise RuntimeError("the browser did not encode video before the native handoff")
+
+    def pictures_since(start, native):
+        pictures = {}
+        for row in trace(app_trace):
+            picture = row.get("picture", {})
+            if (picture.get("captured", 0) > start
+                    and (picture["relayed"] == 0) == native):
+                pictures.setdefault(picture["captured"], picture)
+        return list(pictures.values())
+
+    # Resize while native so the encoder active before the handoff is no
+    # longer configured for the viewport when the viewer disconnects.
+    resize_started = now_us()
+    fix_macos_viewport(process.pid, 683)
+
+    def resized_native():
+        pictures = pictures_since(resize_started, native=True)
+        sizes = {(p["width"], p["height"]) for p in pictures[-10:]}
+        if len(pictures) >= 10 and len(sizes) == 1 and previous_size not in sizes:
+            return sizes.pop()
+
+    size = wait(resized_native, "the native viewer did not paint the resized browser")
+    retirement = "retired the previous VideoToolbox encoder"
+    count_before = engine_log.read_text(errors="replace").count(retirement)
+    dropped_at = now_us()
+    trigger.touch()
+    wait(lambda: "benchmark native viewer disconnected"
+         in (out / "desktop.log").read_text(errors="replace"),
+         "GPUI did not disconnect its native viewer")
+
+    def restarted():
+        if not engine.is_running() or engine.status() == psutil.STATUS_ZOMBIE:
+            raise RuntimeError(f"AgentFox process {pid} died after native disconnect")
+        frames = pictures_since(dropped_at, native=False)
+        if len(frames) >= 30 and frames[-1]["drawn"] - frames[0]["drawn"] >= 1_000_000:
+            return frames
+
+    frames = wait(restarted, "the same AgentFox process did not resume H.264 playback")
+    log = engine_log.read_text(errors="replace")
+    if log.count(retirement) <= count_before:
+        raise RuntimeError("disconnect did not exercise replacement of the old encoder")
+    if any((p["width"], p["height"]) != size for p in frames):
+        raise RuntimeError(f"H.264 did not paint the resized viewport {size}")
+    result = {"engine_pid": pid, "capture_size": size, "resumed_h264_paints": len(frames),
+              "native_disconnect": True, "video_encoder_replaced": True}
+    (out / "disconnect.json").write_text(json.dumps(result, indent=2) + "\\n")
+    print("Native disconnect regression:", json.dumps(result), flush=True)
+
+
+def run_trial(package, app, mode, out, video, *, disconnect=False):
     out.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="kzb-") as tmp, ExitStack() as stack:
         work = Path(tmp).resolve()
@@ -330,10 +391,24 @@ def run_trial(package, app, mode, out, video):
         )
         if mode == "refusal":
             env["KANTO_BENCH_REFUSE_NATIVE_FRAMES"] = "1"
+        if disconnect:
+            trigger = work / "disconnect-native"
+            env["KANTO_BENCH_DISCONNECT_NATIVE_FRAMES"] = str(trigger)
         env["KANTO_PUBLIC_ORIGIN"] = f"http://localhost:{env['KANTO_DAEMON_PORT']}"
         log = stack.enter_context((out / "daemon.log").open("w"))
         daemon = launch.spawn_daemon(package, work, env, log)
-        stack.callback(launch.stop, daemon)
+        process = None
+
+        def stop_trial():
+            # Keep the native viewer connected until the engine has shut down.
+            # Otherwise its departure starts an encoder during browser teardown.
+            try:
+                launch.stop(daemon)
+            finally:
+                if process is not None:
+                    launch.stop(process)
+
+        stack.callback(stop_trial)
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
@@ -378,7 +453,6 @@ def run_trial(package, app, mode, out, video):
                    else {"start_new_session": True})
         process = subprocess.Popen([str(app)], env=env, cwd=work,
                                    stdout=desktop_log, stderr=desktop_log, **options)
-        stack.callback(launch.stop, process)
         stack.callback(diagnose_window, process, out)
         x, y, w, h = wait(lambda: app_window(process.pid), "the GPUI window did not start", 60)
         gui.click(x + w // 2, y + min(50, h // 2))
@@ -388,12 +462,12 @@ def run_trial(package, app, mode, out, video):
         open_page(url)
         app_trace = out / "app.jsonl"
         def playing():
-            if positions and positions[-1]["video"] > 0:
-                return True
             if not launch.WINDOWS and dismiss_local_network_prompt():
-                time.sleep(0.5)
-                navigate(url)
-            return False
+                if not positions or positions[-1]["video"] <= 0:
+                    time.sleep(0.5)
+                    navigate(url)
+                return False
+            return bool(positions and positions[-1]["video"] > 0)
 
         wait(playing, "the GPUI browser did not navigate to the playing fixture", 45)
         area = wait(lambda: next((row["area"] for row in reversed(trace(app_trace))
@@ -408,13 +482,42 @@ def run_trial(package, app, mode, out, video):
                  in (out / "desktop.log").read_text(errors="replace"),
                  "the engine did not explicitly refuse the admitted desktop")
         expected = "local" if mode == "local" else "h264"
-        wait(lambda: any(
-            picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
-            for row in trace(app_trace) if (picture := row.get("picture"))
-        ), f"the GPUI window did not draw a timed {expected} frame")
-        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
-        left, top, right, bottom = page_rect(window, area)
-        gui.moveTo((left + right) // 2, (top + bottom) // 2)
+        capture_size = (500, 840) if launch.WINDOWS else (500, 622)
+
+        def settled_capture():
+            pictures = {}
+            for row in trace(app_trace):
+                picture = row.get("picture", {})
+                if picture.get("captured"):
+                    pictures.setdefault(picture["captured"], picture)
+            if not pictures:
+                return False
+            newest = next(reversed(pictures.values()))["drawn"]
+            recent = [p for p in pictures.values() if p["drawn"] >= newest - 900_000]
+            return (len(recent) >= 10 and newest - recent[0]["drawn"] >= 700_000
+                    and now_us() - newest < 500_000
+                    and all((p["width"], p["height"]) == capture_size
+                            and (p["relayed"] == 0) == (expected == "local") for p in recent))
+
+        def point_at_browser():
+            window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+            area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
+            left, top, right, bottom = page_rect(window, area)
+            gui.moveTo((left + right) // 2, (top + bottom) // 2)
+
+        wait(settled_capture, f"the {expected} capture never settled at {capture_size}")
+        point_at_browser()
+        if not launch.WINDOWS:
+            def wheel_reaches_page():
+                if dismiss_local_network_prompt():
+                    point_at_browser()
+                if positions and positions[-1]["y"] > 0:
+                    return True
+                wheel_down()
+                return False
+
+            wait(wheel_reaches_page, "the browser did not receive a preflight wheel event", 15)
+        wait(settled_capture, f"the {expected} capture changed before measurement")
         cpu = psutil.Process(process.pid)
         before = sum(cpu.cpu_times()[:2])
         start = now_us()
@@ -469,6 +572,9 @@ def run_trial(package, app, mode, out, video):
         paths = {"local" if picture["relayed"] == 0 else "h264" for picture in pictures.values()}
         if paths != {expected} or len(pictures) < 10:
             raise RuntimeError(f"expected sustained {expected} GPUI playback; saw {paths} and {len(pictures)} paints")
+        sizes = {(p["width"], p["height"]) for p in pictures.values()}
+        if sizes != {capture_size}:
+            raise RuntimeError(f"{mode} capture changed from {capture_size} to {sorted(sizes)}")
         ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
         if min(ages) < 0:
             raise RuntimeError("the capture and paint clocks differ")
@@ -506,7 +612,7 @@ def run_trial(package, app, mode, out, video):
                 event["kind"] == "wheel" and start <= event["sent"] < end
                 for row in records if (event := row.get("input"))
             ),
-            "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
+            "capture_sizes": [capture_size],
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
@@ -517,6 +623,8 @@ def run_trial(package, app, mode, out, video):
             (out / "unpaired-measurements.json").write_text(json.dumps(result, indent=2))
             raise RuntimeError(reuse_failure)
         (out / "measurements.json").write_text(json.dumps(result, indent=2))
+        if disconnect:
+            verify_native_disconnect(process, out, app_trace, trigger, capture_size)
         return result
 
 
@@ -580,6 +688,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--h264-preflight", action="store_true")
+    parser.add_argument("--disconnect-regression", action="store_true")
     parser.add_argument("--diagnose-warp", action="store_true")
     args = parser.parse_args()
     gui.PAUSE = 0
@@ -598,6 +707,12 @@ def main():
     desktop = args.desktop.resolve()
     output = args.output.resolve()
     video = args.video.read_bytes()
+    if args.disconnect_regression:
+        if launch.WINDOWS:
+            parser.error("--disconnect-regression requires macOS")
+        for trial in range(1, 4):
+            run_trial(package, desktop, "local", output / str(trial), video, disconnect=True)
+        return
     try:
         run_pairs(package, desktop, output, video, args.pairs)
     finally:

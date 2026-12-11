@@ -50,4 +50,16 @@ lib.foldl' (env: c: env // forArch c) {
   CLANG_PATH = "${compat.x86_64.toolchain.llvm.clang-unwrapped}/bin/clang";
   # scripts/package-browser.sh strips the driver with it (either architecture).
   KANTO_LLVM_STRIP = "${compat.x86_64.toolchain}/bin/llvm-strip";
+  shellHook = ''
+    # LTO can resolve standard-library panic locations to the installed rust-src
+    # tree. Keep them readable without embedding a Nix store path in the binaries.
+    rust_src="$(rustc --print sysroot)/lib/rustlib/src/rust"
+    rust_src_remap="--remap-path-prefix=$rust_src=/rustc/std"
+    if [[ -v CARGO_ENCODED_RUSTFLAGS ]]; then
+      export CARGO_ENCODED_RUSTFLAGS="''${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\x1f'}$rust_src_remap"
+    else
+      export RUSTFLAGS="''${RUSTFLAGS:+$RUSTFLAGS }$rust_src_remap"
+    fi
+    unset rust_src rust_src_remap
+  '';
 } (lib.attrValues compat)

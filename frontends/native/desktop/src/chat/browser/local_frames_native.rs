@@ -203,6 +203,27 @@ async fn run(
         result = receive(reader, platform, state, clock, ready) => result,
         result = control(writer, outgoing) => result,
         _ = state.failure.notified() => Err(io::Error::other("the renderer could not draw a local picture")),
+        result = benchmark_disconnect() => result,
+    }
+}
+
+async fn benchmark_disconnect() -> io::Result<()> {
+    // Keep the ordinary viewer subscribed while the test closes its native stream.
+    let path = if cfg!(target_os = "macos")
+        && option_env!("KANTO_BUILD_NATIVE_FRAME_BENCHMARK").is_some()
+    {
+        std::env::var_os("KANTO_BENCH_DISCONNECT_NATIVE_FRAMES")
+    } else {
+        None
+    };
+    let Some(path) = path.map(PathBuf::from) else {
+        return std::future::pending().await;
+    };
+    loop {
+        if tokio::fs::try_exists(&path).await? {
+            return Err(io::Error::other("benchmark native viewer disconnected"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
