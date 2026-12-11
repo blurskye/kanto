@@ -306,7 +306,10 @@ impl BladePipelines {
                 },
                 depth_stencil: None,
                 fragment: Some(shader.at("fs_surface")),
-                color_targets,
+                color_targets: &[gpu::ColorTargetState {
+                    blend: std::env::var_os("GPUI_TEST_BLEND_SURFACES").map(|_| blend_mode),
+                    ..color_targets[0]
+                }],
                 multisample_state: gpu::MultisampleState::default(),
             }),
         }
@@ -726,7 +729,7 @@ impl BladeRenderer {
                 gpu::AlphaMode::Ignored | gpu::AlphaMode::PostMultiplied => 0,
                 gpu::AlphaMode::PreMultiplied => 1,
             },
-            pad: u32::from(std::env::var_os("GPUI_TEST_FULL_QUAD_SHADER").is_some()),
+            pad: u32::from(std::env::var_os("GPUI_TEST_BLEND_SURFACES").is_some()),
         };
 
         let mut pass = self.command_encoder.render(

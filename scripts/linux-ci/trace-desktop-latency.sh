@@ -30,16 +30,13 @@ chmod 0755 "$cage"
 } > "$report/runner.txt"
 # Leave all single-input budgets unchanged. Both lanes use the same binary and fixtures.
 failed=0
-for lane in redraw-current skip-unchanged solid-rectangle; do
+for lane in blend-surfaces opaque-surfaces; do
     dir="$report/$lane"
     mkdir "$dir"
     launch="$dir/launch-desktop"
     printf '#!/bin/sh\n' > "$launch"
-    if [[ $lane == redraw-current ]]; then
-        echo 'export GPUI_TEST_SOFTWARE_KEEPALIVE=1' >> "$launch"
-    fi
-    if [[ $lane != solid-rectangle ]]; then
-        echo 'export GPUI_TEST_FULL_QUAD_SHADER=1' >> "$launch"
+    if [[ $lane == blend-surfaces ]]; then
+        echo 'export GPUI_TEST_BLEND_SURFACES=1' >> "$launch"
     fi
     printf 'exec %s "$@"\n' "$app/kanto-desktop-native" >> "$launch"
     chmod 755 "$launch"

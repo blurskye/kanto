@@ -1,7 +1,7 @@
-name: Linux desktop Vulkan draw timing
+name: Linux desktop opaque video A/B
 on:
   push:
-    branches: [kanto/zc-int2-linux-vulkan-timing]
+    branches: [kanto/zc-int2-linux-opaque-video]
 
 permissions:
   contents: read
@@ -21,18 +21,11 @@ defaults:
     shell: bash
 
 jobs:
-  trace-desktop:
-    name: trace-desktop-${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
+  trace-desktop-x86_64:
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      ARCH: ${{ matrix.arch }}
+      ARCH: x86_64
     steps:
       -
         name: Room on the runner
@@ -183,11 +176,11 @@ jobs:
             if grep -F /nix/store/ /af/strings.txt; then exit 1; fi
           done
           python3 -B scripts/package_libraries.py check "/af/in/app-$ARCH"
-      - name: Compare keepalive and solid fills on the same runner
+      - name: Compare alpha blending for opaque video on the same runner
         run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: desktop-vulkan-timing-${{ env.ARCH }}
+          name: desktop-opaque-video-x86_64
           path: /af/out/desktop-stage
           if-no-files-found: error
