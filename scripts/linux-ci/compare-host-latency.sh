@@ -33,9 +33,8 @@ for lane in baseline integrated; do
         echo "  '$package/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT \"\$@\""
     } > "$cage"
     chmod 0755 "$cage"
-    # Both control packages predate the VA compatibility selection fix. Give
-    # each engine its own bundled VA pair so its packaged FFmpeg can load on
-    # Ubuntu 24.04. Leave the daemon and desktop executables byte-identical.
+    # Keep the bundled VA pair on both sides, as in the previous matched
+    # comparison. The older baseline cannot choose it on Ubuntu 24.04.
     engine="$package/browser/engine/agentfox"
     codec_lib="$package/browser/lib/newer-wins"
     test -f "$codec_lib/libva.so.2"

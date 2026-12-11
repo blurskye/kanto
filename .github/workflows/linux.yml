@@ -1,7 +1,7 @@
-name: Linux int-zc latency comparison
+name: Linux corrected-package latency comparison
 on:
   push:
-    branches: [kanto/zc-int2-linux-latency-control-va]
+    branches: [kanto/zc-int2-linux-sealed-latency]
 
 permissions:
   contents: read
@@ -12,8 +12,9 @@ env:
   RUST_BACKTRACE: "1"
   NIX_EXPORT: /af/nix-ci
   OUT: /af/out
-  PORTABLE_RUN: '48740249893'
-  DESKTOP_RUN: '48744297124'
+  PACKAGE_RUN: '48793270567'
+  PROGRAMS_RUN: '48785393708'
+  DESKTOP_RUN: '48785393708'
   BASELINE_RUN: '48227566257'
   BASELINE_PACKAGE_RUN: '48760566521'
 
@@ -38,12 +39,6 @@ jobs:
       -
         name: Room on the runner
         run: |
-          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
-            /usr/local/share/powershell /opt/microsoft /opt/az; do
-            if [[ -e $dir ]]; then sudo rm -rf "$dir" & fi
-          done
-          wait
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           room() { df --output=avail -B1G "$1" | tail -n 1 | tr -d ' '; }
           sudo mkdir -p /af
@@ -153,14 +148,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: pkg-${{ env.ARCH }}
           ARTIFACT_PATH: /af/integrated
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_RUN: ${{ env.PACKAGE_RUN }}
         run: *verify-zip
       - name: The integrated helper programs
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: bins-${{ env.ARCH }}
           ARTIFACT_PATH: /af/integrated
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_RUN: ${{ env.PROGRAMS_RUN }}
         run: *verify-zip
       - name: The integrated desktop app
         env:
