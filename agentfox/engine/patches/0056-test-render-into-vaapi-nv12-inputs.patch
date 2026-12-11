@@ -1,0 +1,487 @@
+Subject: [PATCH] Measure rendering into VA-API NV12 encoder inputs
+
+diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
+index 3bd4a0f8ac069c6d57fc68d3cade7bb14720bc85..69190443499d477ad4f964a0240e384bde60d122 100644
+--- a/dom/media/platforms/AgentFoxFrame.h
++++ b/dom/media/platforms/AgentFoxFrame.h
+@@ -336,26 +336,42 @@ class FrameTargets final {
+     TargetLayer mLayer;
+     uint64_t mCudaAddress = 0;
+     uint32_t mCudaPitch = 0;
++    TargetLayer mChroma;
+   };
+ 
+   void Add(uintptr_t aHandle, const TargetLayer& aLayer) {
+-    mTargets.AppendElement(Target{aHandle, aLayer});
++    mTargets.AppendElement(Target{aHandle, aLayer, 0, 0, {}});
+   }
+   // CUDA targets hold AVFrames from the encoder's own GPU pool. The handle
+   // owns the allocation; only the address and pitch are used by WebRender.
+   void SetCuda(int aDevice, const void* aOwner,
+                void (*aRelease)(const void*, uintptr_t)) {
+     mCudaDevice = aDevice;
+-    mCudaOwner = aOwner;
+-    mReleaseCuda = aRelease;
++    mOwner = aOwner;
++    mRelease = aRelease;
+   }
+   void AddCuda(uintptr_t aHandle, uint64_t aAddress, uint32_t aPitch) {
+     MOZ_ASSERT(IsCuda());
+-    mTargets.AppendElement(Target{aHandle, {}, aAddress, aPitch});
++    mTargets.AppendElement(Target{aHandle, {}, aAddress, aPitch, {}});
+   }
+   bool IsCuda() const { return mCudaDevice >= 0; }
+   int CudaDevice() const { return mCudaDevice; }
+ 
++  // NV12 targets hold frames from the encoder's VA-API pool. WebRender
++  // renders to the separately exported luma and interleaved chroma layers.
++  void SetVaapiNv12(const void* aOwner,
++                    void (*aRelease)(const void*, uintptr_t)) {
++    mVaapiNv12 = true;
++    mOwner = aOwner;
++    mRelease = aRelease;
++  }
++  void AddVaapiNv12(uintptr_t aHandle, const TargetLayer& aLuma,
++                    const TargetLayer& aChroma) {
++    MOZ_ASSERT(IsVaapiNv12());
++    mTargets.AppendElement(Target{aHandle, aLuma, 0, 0, aChroma});
++  }
++  bool IsVaapiNv12() const { return mVaapiNv12; }
++
+   // Complete once it has one target for each slot.
+   bool IsComplete() const { return mTargets.Length() == mSlots->Count(); }
+   const Target& Get(uint32_t aSlot) const { return mTargets[aSlot]; }
+@@ -367,27 +383,27 @@ class FrameTargets final {
+ 
+  private:
+   ~FrameTargets() {
+-    if (mReleaseCuda) {
+-      for (const Target& target : mTargets) {
+-        mReleaseCuda(mCudaOwner, target.mHandle);
+-      }
+-      return;
+-    }
+-#ifdef XP_UNIX
+     for (const Target& target : mTargets) {
+-      for (uint32_t i = 0; i < target.mLayer.mPlanes; i++) {
+-        if (target.mLayer.mFds[i] >= 0) {
+-          close(target.mLayer.mFds[i]);
++#ifdef XP_UNIX
++      for (const TargetLayer* layer : {&target.mLayer, &target.mChroma}) {
++        for (uint32_t i = 0; i < layer->mPlanes; i++) {
++          if (layer->mFds[i] >= 0) {
++            close(layer->mFds[i]);
++          }
+         }
+       }
+-    }
+ #endif
++      if (mRelease) {
++        mRelease(mOwner, target.mHandle);
++      }
++    }
+   }
+ 
+   nsTArray<Target> mTargets;
+   int mCudaDevice = -1;
+-  const void* mCudaOwner = nullptr;
+-  void (*mReleaseCuda)(const void*, uintptr_t) = nullptr;
++  bool mVaapiNv12 = false;
++  const void* mOwner = nullptr;
++  void (*mRelease)(const void*, uintptr_t) = nullptr;
+ };
+ 
+ // A live picture an encoder takes as it is: a slot of its own FrameTargets
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8e240965d 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+@@ -1242,22 +1242,37 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeVAAPI(const VideoData& aSample) {
+     return Err(
+         MediaResult(NS_ERROR_OUT_OF_MEMORY, "failed to allocate frames"_ns));
+   }
+-  if (int ret = mLib->av_hwframe_get_buffer(mCodecContext->hw_frames_ctx,
+-                                            mFrame, 0);
+-      ret < 0) {
+-    return Err(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+-                           RESULT_DETAIL("no VA-API NV12 surface: %s",
+-                                         MakeErrorString(mLib, ret).get())));
++  auto* frame = aSample.mImage->AsAgentFoxFrame();
++  const bool directNv12 =
++      frame &&
++      frame->GetKind() == ::mozilla::agentfox::FrameImage::Kind::Target &&
++      frame->Targets()->IsVaapiNv12();
++  if (!directNv12) {
++    if (int ret = mLib->av_hwframe_get_buffer(mCodecContext->hw_frames_ctx,
++                                              mFrame, 0);
++        ret < 0) {
++      return Err(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
++                             RESULT_DETAIL("no VA-API NV12 surface: %s",
++                                           MakeErrorString(mLib, ret).get())));
++    }
+   }
++  // Allow reuse of the render slot when the codec drops the last reference.
++  auto unrefDirect = MakeScopeExit([&] {
++    if (directNv12) {
++      mLib->av_frame_unref(mFrame);
++    }
++  });
+   MediaResult rv = NS_OK;
+-  ::mozilla::agentfox::FrameImage* frame = aSample.mImage->AsAgentFoxFrame();
+-  if (!frame) {
++  if (directNv12) {
++    rv = WrapVaapiNv12(*frame);
++  } else if (!frame) {
+     rv = UploadVAAPI(aSample, upload);
+     if (NS_SUCCEEDED(rv.Code())) {
+       rv = ConvertWithVAAPI(static_cast<VASurfaceID>(
+           reinterpret_cast<uintptr_t>(upload->data[3])));
+     }
+-  } else if (frame->GetKind() == ::mozilla::agentfox::FrameImage::Kind::Target) {
++  } else if (frame->GetKind() ==
++             ::mozilla::agentfox::FrameImage::Kind::Target) {
+     rv = ConvertTargetWithVAAPI(*frame);
+     if (mVAAPITestRing && NS_SUCCEEDED(rv.Code())) {
+       auto*& previous = mVAAPIRecentTargets[mVAAPINextTarget];
+@@ -1366,6 +1381,36 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::UploadNV12WithVAAPI(
+   return NS_OK;
+ }
+ 
++MediaResult FFmpegVideoEncoder<LIBAV_VER>::WrapVaapiNv12(
++    ::mozilla::agentfox::FrameImage& aFrame) {
++  if (aFrame.Targets() != mAgentFoxTargets ||
++      aFrame.Slot() >= aFrame.Targets()->mSlots->Count()) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
++                       "an NV12 picture drawn for another encoder"_ns);
++  }
++  const auto* surface = reinterpret_cast<const AVFrame*>(
++      aFrame.Targets()->Get(aFrame.Slot()).mHandle);
++  // The stream has waited for the renderer's fence. FFmpeg's buffer reference
++  // carries the WebRender slot lease through any delayed hardware encoding.
++  RefPtr<::mozilla::agentfox::FrameImage> held = &aFrame;
++  mFrame->buf[0] =
++      mLib->av_buffer_create(surface->data[3], 0, ReleaseAgentFoxFrame,
++                             held.get(), AV_BUFFER_FLAG_READONLY);
++  if (!mFrame->buf[0]) {
++    return MediaResult(NS_ERROR_OUT_OF_MEMORY, "no NV12 picture reference"_ns);
++  }
++  (void)held.forget().take();
++  mFrame->hw_frames_ctx = mLib->av_buffer_ref(surface->hw_frames_ctx);
++  if (!mFrame->hw_frames_ctx) {
++    return MediaResult(NS_ERROR_OUT_OF_MEMORY, "no VA-API frame context"_ns);
++  }
++  mFrame->data[3] = surface->data[3];
++  mFrame->format = AV_PIX_FMT_VAAPI;
++  mFrame->width = surface->width;
++  mFrame->height = surface->height;
++  return NS_OK;
++}
++
+ // A picture the browser drew into one of our own BGRX surfaces: the video
+ // processor reads it in place, with no upload.
+ MediaResult FFmpegVideoEncoder<LIBAV_VER>::ConvertTargetWithVAAPI(
+@@ -1455,6 +1500,12 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+     aReason.AssignLiteral("the encoder has no VA-API surfaces to share");
+     return nullptr;
+   }
++  const char* option = std::getenv("AGENTFOX_TEST_VAAPI");
++  if (option && nsDependentCString(option).EqualsLiteral("direct-nv12")) {
++    mAgentFoxTargets =
++        VaapiNv12Targets(std::min(aCount, 4u), aOnFreed, aReason);
++    return do_AddRef(mAgentFoxTargets);
++  }
+   VADisplay display = VAAPIDisplay();
+   uint32_t count =
+       std::clamp<uint32_t>(aCount, 1, ::mozilla::agentfox::FrameSlots::kMaxSlots);
+@@ -1556,6 +1607,87 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+   return targets.forget();
+ }
+ 
++already_AddRefed<::mozilla::agentfox::FrameTargets>
++FFmpegVideoEncoder<LIBAV_VER>::VaapiNv12Targets(uint32_t aCount,
++                                                void (*aOnFreed)(),
++                                                nsACString& aReason) {
++  using namespace ::mozilla::agentfox;
++  RefPtr targets =
++      new FrameTargets(mConfig.mSize, aCount, aOnFreed, mVAAPIRenderDevice);
++  targets->SetVaapiNv12(mLib, [](const void* aLib, uintptr_t aHandle) {
++    auto* frame = reinterpret_cast<AVFrame*>(aHandle);
++    static_cast<const FFmpegLibWrapper*>(aLib)->av_frame_free(&frame);
++  });
++  for (uint32_t slot = 0; slot < targets->mSlots->Count(); ++slot) {
++    AVFrame* frame = mLib->av_frame_alloc();
++    auto freeFrame = MakeScopeExit([&] { mLib->av_frame_free(&frame); });
++    if (!frame || mLib->av_hwframe_get_buffer(mCodecContext->hw_frames_ctx,
++                                              frame, 0) < 0) {
++      aReason.AssignLiteral("could not allocate a VA-API NV12 input surface");
++      return nullptr;
++    }
++    VADRMPRIMESurfaceDescriptor desc{};
++    VAStatus status = vaExportSurfaceHandle(
++        VAAPIDisplay(),
++        VASurfaceID(reinterpret_cast<uintptr_t>(frame->data[3])),
++        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++        VA_EXPORT_SURFACE_WRITE_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
++        &desc);
++    if (status != VA_STATUS_SUCCESS) {
++      aReason = nsPrintfCString("VA-API cannot share NV12 for writing: %s",
++                                vaErrorStr(status));
++      return nullptr;
++    }
++    const uint32_t objectCount = std::min<uint32_t>(desc.num_objects, 4);
++    auto closeExport = MakeScopeExit([&] {
++      for (uint32_t object = 0; object < objectCount; ++object) {
++        close(desc.objects[object].fd);
++      }
++    });
++    TargetLayer planes[2];
++    auto closePlanes = MakeScopeExit([&] {
++      for (const TargetLayer& plane : planes) {
++        if (plane.mFds[0] >= 0) {
++          close(plane.mFds[0]);
++        }
++      }
++    });
++    // DRM_FORMAT_R8 and DRM_FORMAT_GR88. Validate separately so an export
++    // with a driver-specific plane layout can safely fall back to readback.
++    constexpr uint32_t kPlaneFourcc[] = {0x20203852, 0x38385247};
++    if (desc.fourcc != VA_FOURCC_NV12 || desc.num_layers != 2) {
++      aReason.AssignLiteral("VA-API did not export two NV12 layers");
++      return nullptr;
++    }
++    for (unsigned index = 0; index < 2; ++index) {
++      const auto& layer = desc.layers[index];
++      const unsigned object = layer.object_index[0];
++      if (layer.drm_format != kPlaneFourcc[index] || layer.num_planes != 1 ||
++          object >= objectCount) {
++        aReason.AssignLiteral("VA-API did not export R8 and GR88 NV12 layers");
++        return nullptr;
++      }
++      const auto& buffer = desc.objects[object];
++      auto& plane = planes[index];
++      plane.mFds[0] = fcntl(buffer.fd, F_DUPFD_CLOEXEC, 0);
++      if (plane.mFds[0] < 0) {
++        aReason.AssignLiteral("could not retain a VA-API NV12 plane");
++        return nullptr;
++      }
++      plane.mFourcc = layer.drm_format;
++      plane.mModifier = buffer.drm_format_modifier;
++      plane.mPlanes = 1;
++      plane.mOffsets[0] = layer.offset[0];
++      plane.mPitches[0] = layer.pitch[0];
++    }
++    targets->AddVaapiNv12(reinterpret_cast<uintptr_t>(frame), planes[0],
++                          planes[1]);
++    closePlanes.release();
++    freeFrame.release();
++  }
++  return targets.forget();
++}
++
+ void FFmpegVideoEncoder<LIBAV_VER>::ShutdownHardware() {
+   if (mVAAPIDevice) {
+     VADisplay display = VAAPIDisplay();
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+index bcd66fd508348c8f6e46948b4e714f15ed51e517..1eb02392c12c98954afc4e45f0a70b220c9f0121 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+@@ -83,6 +83,9 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+   MediaResult UploadVAAPI(const VideoData& aSample, AVFrame* aUpload);
+   MediaResult UploadNV12WithVAAPI(
+       const ::mozilla::agentfox::FrameImage& aFrame);
++  MediaResult WrapVaapiNv12(::mozilla::agentfox::FrameImage& aFrame);
++  already_AddRefed<::mozilla::agentfox::FrameTargets> VaapiNv12Targets(
++      uint32_t aCount, void (*aOnFreed)(), nsACString& aReason);
+   MediaResult ConvertTargetWithVAAPI(
+       const ::mozilla::agentfox::FrameImage& aFrame);
+   MediaResult ConvertWithVAAPI(VASurfaceID aSource);
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+index aaeccacd6a57ad8186672488cbcc7c59a9737036..78fe730dc664aaa4ae886ec966f1ed6ed5d2cc57 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+@@ -215,7 +215,7 @@ void main() {
+ // block. BT.601 limited range, as libyuv and the VA-API path convert.
+ constexpr char kFragment[] = R"(
+ uniform highp sampler2D uSource;
+-uniform int uPacking;  // 0 NV12, 1 I420
++uniform int uPacking;  // 0 packed NV12, 1 packed I420, 2 luma, 3 chroma
+ out vec4 oColor;
+ const vec3 kY = vec3(0.2578125, 0.50390625, 0.09765625);
+ const vec3 kU = vec3(-0.1484375, -0.2890625, 0.4375);
+@@ -226,7 +226,14 @@ vec3 Pixel(int aX, int aY, int aLast) {
+ void main() {
+   ivec2 size = textureSize(uSource, 0);
+   ivec2 at = ivec2(gl_FragCoord.xy);
+-  if (at.y < size.y) {
++  if (uPacking == 2) {
++    float y = dot(texelFetch(uSource, at, 0).rgb, kY) + 16.0 / 255.0;
++    oColor = vec4(y, 0.0, 0.0, 1.0);
++  } else if (uPacking == 3) {
++    vec3 rgb = texture(uSource, vec2(at * 2 + 1) / vec2(size)).rgb;
++    vec2 uv = vec2(dot(rgb, kU), dot(rgb, kV)) + 128.0 / 255.0;
++    oColor = vec4(uv, 0.0, 1.0);
++  } else if (at.y < size.y) {
+     int x = at.x * 4;
+     int last = size.x - 1;
+     oColor = vec4(dot(Pixel(x, at.y, last), kY), dot(Pixel(x + 1, at.y, last), kY),
+@@ -670,14 +677,23 @@ bool VideoGL::ImportTargets(agentfox::FrameTargets* aTargets,
+        LOCAL_EGL_DMA_BUF_PLANE3_PITCH_EXT,
+        LOCAL_EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+        LOCAL_EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT}};
+-  for (uint32_t slot = 0; slot < aTargets->mSlots->Count(); slot++) {
+-    const agentfox::TargetLayer& layer = aTargets->Get(slot).mLayer;
++  const uint32_t layers = aTargets->IsVaapiNv12() ? 2 : 1;
++  for (uint32_t index = 0; index < aTargets->mSlots->Count() * layers;
++       ++index) {
++    const auto& target = aTargets->Get(index / layers);
++    const bool chroma = index % layers == 1;
++    const agentfox::TargetLayer& layer =
++        chroma ? target.mChroma : target.mLayer;
++    const auto size = aTargets->mSize;
++    const int divisor = chroma ? 2 : 1;
+     // Six image attributes, up to ten per plane, and the terminator.
+     AutoTArray<EGLint, 6 + 10 * agentfox::TargetLayer::kMaxPlanes + 1> attribs;
+-    const EGLint imageAttribs[] = {
+-        LOCAL_EGL_WIDTH, aTargets->mSize.width, LOCAL_EGL_HEIGHT,
+-        aTargets->mSize.height, LOCAL_EGL_LINUX_DRM_FOURCC_EXT,
+-        EGLint(layer.mFourcc)};
++    const EGLint imageAttribs[] = {LOCAL_EGL_WIDTH,
++                                   size.width / divisor,
++                                   LOCAL_EGL_HEIGHT,
++                                   size.height / divisor,
++                                   LOCAL_EGL_LINUX_DRM_FOURCC_EXT,
++                                   EGLint(layer.mFourcc)};
+     attribs.AppendElements(Span<const EGLint>(imageAttribs));
+     for (uint32_t p = 0; p < layer.mPlanes; p++) {
+       const EGLint planeAttribs[] = {kPlane[p][0], layer.mFds[p], kPlane[p][1],
+@@ -757,6 +773,10 @@ already_AddRefed<agentfox::FrameImage> VideoGL::DrawTarget(
+   if (aTargets->IsCuda()) {
+     return DrawCuda(aTargets, aSource, aWindow, aTopLeft, aFailure);
+   }
++  if (aTargets->IsVaapiNv12() && !mCanReadBack) {
++    aFailure = mReadbackFailure;
++    return nullptr;
++  }
+   if (aTargets != mTargets && !ImportTargets(aTargets, aFailure)) {
+     return nullptr;
+   }
+@@ -765,7 +785,13 @@ already_AddRefed<agentfox::FrameImage> VideoGL::DrawTarget(
+     return nullptr;
+   }
+   (void)mGL->fGetError();
+-  {
++  if (aTargets->IsVaapiNv12()) {
++    auto layout =
++        agentfox::YuvLayout::For(agentfox::Packing::Nv12, aTargets->mSize);
++    PackYuv(aSource, aWindow, aTopLeft, layout,
++            mImports[size_t(slot) * 2].mFramebuffer,
++            mImports[size_t(slot) * 2 + 1].mFramebuffer);
++  } else {
+     gl::ScopedBindFramebuffer bind(mGL);
+     ScopedPlainState plain(mGL);
+     Blit(aSource, aWindow, aTopLeft, mImports[size_t(slot)].mFramebuffer,
+@@ -782,7 +808,9 @@ already_AddRefed<agentfox::FrameImage> VideoGL::DrawTarget(
+ }
+ 
+ void VideoGL::PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+-                      bool aTopLeft, const agentfox::YuvLayout& aLayout) {
++                      bool aTopLeft, const agentfox::YuvLayout& aLayout,
++                      uint32_t aLumaFramebuffer, uint32_t aChromaFramebuffer) {
++  MOZ_ASSERT(bool(aLumaFramebuffer) == bool(aChromaFramebuffer));
+   gfx::IntSize picture(aLayout.mWidth, aLayout.mHeight);
+   gfx::IntSize packed(aLayout.mTexels, aLayout.mRows);
+   gl::ScopedBindFramebuffer bind(mGL);
+@@ -795,7 +823,7 @@ void VideoGL::PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+                                LOCAL_GL_TEXTURE_2D, mScratch, 0);
+     mScratchSize = picture;
+   }
+-  if (packed != mPackedSize) {
++  if (!aLumaFramebuffer && packed != mPackedSize) {
+ #ifdef MOZ_WIDGET_GTK
+     if (mCuda) {
+       mCuda->ForgetTexture();
+@@ -810,11 +838,16 @@ void VideoGL::PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+   }
+   Blit(aSource, aWindow, aTopLeft, mScratchFramebuffer, picture);
+ 
+-  mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mPackedFramebuffer);
+-  // WebRender sets the viewport itself, so GLContext's cached one may be
+-  // stale: set another first so this one is never skipped.
+-  mGL->fViewport(0, 0, 1, 1);
+-  mGL->fViewport(0, 0, packed.width, packed.height);
++  const auto draw = [&](GLuint aFramebuffer, const gfx::IntSize& aSize,
++                        GLint aPacking) {
++    mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, aFramebuffer);
++    // WebRender sets the viewport itself, so GLContext's cached one may be
++    // stale: set another first so this one is never skipped.
++    mGL->fViewport(0, 0, 1, 1);
++    mGL->fViewport(0, 0, aSize.width, aSize.height);
++    mGL->fUniform1i(mPackingUniform, aPacking);
++    mGL->fDrawArrays(LOCAL_GL_TRIANGLES, 0, 3);
++  };
+   {
+     gl::ScopedBindTextureUnit unit(mGL, LOCAL_GL_TEXTURE0);
+     gl::ScopedBindTexture texture(mGL, mScratch);
+@@ -823,10 +856,15 @@ void VideoGL::PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+     mGL->fGetIntegerv(LOCAL_GL_CURRENT_PROGRAM, &program);
+     mGL->fGetIntegerv(LOCAL_GL_VERTEX_ARRAY_BINDING, &vertexArray);
+     mGL->fUseProgram(mProgram);
+-    mGL->fUniform1i(mPackingUniform,
+-                    aLayout.mPacking == agentfox::Packing::I420 ? 1 : 0);
+     mGL->fBindVertexArray(mVertexArray);
+-    mGL->fDrawArrays(LOCAL_GL_TRIANGLES, 0, 3);
++    if (aLumaFramebuffer) {
++      draw(aLumaFramebuffer, picture, 2);
++      draw(aChromaFramebuffer,
++           gfx::IntSize(picture.width / 2, picture.height / 2), 3);
++    } else {
++      draw(mPackedFramebuffer, packed,
++           aLayout.mPacking == agentfox::Packing::I420 ? 1 : 0);
++    }
+     mGL->fBindVertexArray(GLuint(vertexArray));
+     mGL->fUseProgram(GLuint(program));
+   }
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.h b/gfx/webrender_bindings/AgentFoxVideoGL.h
+index d5f4b335b9156cdc0cdf4084d52fe9fc05a1ee94..23ec11b5f4292bd02f2c9fb1ec548bf56e5ad9f6 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.h
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.h
+@@ -143,7 +143,8 @@ class VideoGL final {
+             bool aTopLeft, uint32_t aFramebuffer, const gfx::IntSize& aSize);
+   UniquePtr<agentfox::FrameFence> Fence();
+   void PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+-               bool aTopLeft, const agentfox::YuvLayout& aLayout);
++               bool aTopLeft, const agentfox::YuvLayout& aLayout,
++               uint32_t aLumaFramebuffer = 0, uint32_t aChromaFramebuffer = 0);
+   already_AddRefed<agentfox::FrameImage> DrawCuda(
+       agentfox::FrameTargets* aTargets, const gfx::IntRect& aSource,
+       const gfx::IntSize& aWindow, bool aTopLeft, nsACString& aFailure);
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 55745e57724e786b8e5885da2e82046d326f4932..ddcc52e5ffd5cc45ce27f5a971a990db2b024a84 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -2231,18 +2231,20 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+       RefPtr<agentfox::FrameImage> image =
+           mGL->DrawTarget(offer.mTargets, from, aWindowSize, topLeft, failure);
+       if (image) {
+-        const char* path = "dmabuf";
++        const bool nv12 = offer.mTargets->IsVaapiNv12();
++        const char* path = nv12 ? "dmabuf-nv12" : "dmabuf";
+ #ifdef MOZ_WIDGET_GTK
+-        if (ShareEncoderPicture(locals, image, picture.mCaptureMicros, block)) {
++        if (!nv12 &&
++            ShareEncoderPicture(locals, image, picture.mCaptureMicros, block)) {
+           localOnExit.release();
+           path = "dmabuf-shared";
+         }
+ #endif
+         picture.mImage = std::move(image);
+         picture.mOffer = offer.mSerial;
+-        // One blit into the encoder's own surface, which its video processor
+-        // converts. A local viewer may sample that same surface.
+-        picture.mCopies = agentfox::FrameCopies{path, 2, 0, false};
++        // One crop/scale blit, then a pass per NV12 plane or one VPP pass.
++        picture.mCopies =
++            agentfox::FrameCopies{path, uint8_t(nv12 ? 3 : 2), 0, false};
+         stream->Submit(std::move(picture));
+         return;
+       }
