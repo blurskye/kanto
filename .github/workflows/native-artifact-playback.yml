@@ -11,7 +11,6 @@ jobs:
     timeout-minutes: 45
     env:
       DAEMON_RUN: '48653913990'
-      ENGINE_RUN: '48687321320'
       RENDERER_RUN: '48669493139'
     steps:
       - uses: actions/checkout@v4
@@ -27,13 +26,23 @@ jobs:
           path: ${{ runner.temp }}/download/kanto
           run-id: ${{ env.DAEMON_RUN }}
           github-token: ${{ github.token }}
-      - name: Use the successfully compiled native engine
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-macos-26
-          path: ${{ runner.temp }}/download/engine
-          run-id: ${{ env.ENGINE_RUN }}
-          github-token: ${{ github.token }}
+      - name: Download and verify the engine ZIP before opening it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p download/engine playback
+          curl --fail --silent --show-error --location --retry 2 --max-time 480 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/blurskye/kanto/actions/artifacts/16476286495/zip" \
+            --output download/engine.zip
+          printf '%s  %s\n' 'c54088833d50110c5f7e83a9d73fd029133a97db43094efac47adb171f4162f7' 'download/engine.zip' | sha256sum -c -
+          printf 'GitHub artifact %s sha256:%s\n' '16476286495' 'c54088833d50110c5f7e83a9d73fd029133a97db43094efac47adb171f4162f7' |
+            tee playback/engine.verified
+          python -m zipfile -e download/engine.zip download/engine
       - name: Download the GPUI desktop with renderer tracing
         uses: actions/download-artifact@v4
         with:
