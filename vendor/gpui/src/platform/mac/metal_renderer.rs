@@ -1251,6 +1251,12 @@ impl MetalRenderer {
             command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
             if let Some(local) = local {
                 leases.push((local.lease.clone(), local.drawn.clone()));
+                // Metal keeps the submitted textures alive through completion.
+                // Do not also keep a producer's surface in CoreVideo's cache
+                // after the picture and its GPU lease have both gone away.
+                drop(chroma);
+                drop(color);
+                self.core_video_texture_cache.flush(0);
             }
             *instance_offset = next_offset;
         }

@@ -2924,7 +2924,9 @@ impl BrowserView {
             width,
             height,
         });
-        let surface = picture.into_surface();
+        let Some(surface) = picture.into_surface() else {
+            return;
+        };
         self.present(size, rows, trace, cx, |shown, cx| {
             shown.replace_local(surface, cx);
             None

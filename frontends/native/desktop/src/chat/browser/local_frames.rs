@@ -44,8 +44,8 @@ impl LocalPicture {
         (self.surface.width, self.surface.height)
     }
 
-    pub(super) fn into_surface(self) -> gpui::SurfaceSource {
-        gpui::SurfaceSource::Dmabuf(self.surface)
+    pub(super) fn into_surface(self) -> Option<gpui::SurfaceSource> {
+        Some(gpui::SurfaceSource::Dmabuf(self.surface))
     }
 }
 

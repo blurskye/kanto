@@ -5,11 +5,11 @@ use core_foundation::{
     dictionary::CFDictionary,
     string::CFString,
 };
-use core_video::pixel_buffer::{
-    kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferKeys, CVPixelBufferRef,
-};
+use core_video::pixel_buffer::{kCVPixelFormatType_32BGRA, CVPixelBuffer, CVPixelBufferKeys};
 use gpui::{LeasedPixelBuffer, SurfaceSource};
-use io_surface::{IOSurface, IOSurfaceRef};
+use io_surface::{
+    IOSurface, IOSurfaceGetHeight, IOSurfaceGetPixelFormat, IOSurfaceGetWidth, IOSurfaceRef,
+};
 use mach2::{
     mach_port::{mach_port_allocate, mach_port_deallocate, mach_port_mod_refs},
     message::*,
@@ -214,22 +214,17 @@ impl Shares {
             if surface.is_null() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
+            // SAFETY: this is the live IOSurface obtained from the checked send right.
+            let valid = unsafe {
+                IOSurfaceGetPixelFormat(surface) as u32 == kCVPixelFormatType_32BGRA
+                    && (IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface))
+                        == (size.0 as usize, size.1 as usize)
+            };
             let surface = unsafe { IOSurface::wrap_under_create_rule(surface) };
-            let compatible = CFString::from(CVPixelBufferKeys::MetalCompatibility);
-            let attrs = CFDictionary::<CFString, CFType>::from_CFType_pairs(&[(
-                compatible,
-                CFBoolean::true_value().as_CFType(),
-            )]);
-            let buffer = CVPixelBuffer::from_io_surface(&surface, Some(&attrs))
-                .map_err(|status| io::Error::other(format!("IOSurface pixel buffer: {status}")))?;
-            if buffer.get_pixel_format() != kCVPixelFormatType_32BGRA
-                || (buffer.get_width(), buffer.get_height()) != (size.0 as usize, size.1 as usize)
-            {
+            if !valid {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            let retained = buffer.as_concrete_TypeRef();
-            std::mem::forget(buffer);
-            Ok(Buffer { retained, size })
+            Ok(Buffer { surface, size })
         })
         .await
         .map_err(io::Error::other)?
@@ -237,12 +232,12 @@ impl Shares {
 }
 
 pub(super) struct Buffer {
-    retained: CVPixelBufferRef,
+    surface: IOSurface,
     pub(super) size: (u32, u32),
 }
 
-// SAFETY: CF reference counts are thread-safe. The buffer's bytes are only sampled
-// under the slot lease; this wrapper never changes its attachments or bytes.
+// SAFETY: CF reference counts are thread-safe. The surface is immutable here
+// and its bytes are only sampled while a frame lease keeps the producer away.
 unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
@@ -251,20 +246,20 @@ impl Buffer {
         &self,
         lease: Arc<dyn Any + Send + Sync>,
         drawn: Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> SurfaceSource {
-        // SAFETY: self owns a reference to the live pixel buffer.
-        let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(self.retained) };
-        SurfaceSource::LeasedPixelBuffer(LeasedPixelBuffer {
+    ) -> io::Result<SurfaceSource> {
+        // A CVPixelBuffer marks the IOSurface in use. Keep it with this frame,
+        // rather than pinning the producer's CoreVideo pool through the binding.
+        let compatible = CFString::from(CVPixelBufferKeys::MetalCompatibility);
+        let attrs = CFDictionary::<CFString, CFType>::from_CFType_pairs(&[(
+            compatible,
+            CFBoolean::true_value().as_CFType(),
+        )]);
+        let buffer = CVPixelBuffer::from_io_surface(&self.surface, Some(&attrs))
+            .map_err(|status| io::Error::other(format!("IOSurface pixel buffer: {status}")))?;
+        Ok(SurfaceSource::LeasedPixelBuffer(LeasedPixelBuffer {
             buffer,
             lease,
             drawn,
-        })
-    }
-}
-
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        // SAFETY: drop the reference retained when importing the IOSurface.
-        unsafe { core_foundation::base::CFRelease(self.retained.cast()) };
+        }))
     }
 }

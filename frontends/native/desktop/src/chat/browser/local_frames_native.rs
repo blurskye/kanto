@@ -44,18 +44,26 @@ impl LocalPicture {
         self.buffer.size
     }
 
-    pub(super) fn into_surface(self) -> gpui::SurfaceSource {
+    pub(super) fn into_surface(self) -> Option<gpui::SurfaceSource> {
         let state = self.lease.state.clone();
-        self.buffer.surface(
+        let draw_state = state.clone();
+        match self.buffer.surface(
             self.lease,
             Arc::new(move |ok| {
                 if !ok {
-                    state.fail();
-                } else if !state.drawing.swap(true, Ordering::SeqCst) {
-                    state.send(Control::Drawn);
+                    draw_state.fail();
+                } else if !draw_state.drawing.swap(true, Ordering::SeqCst) {
+                    draw_state.send(Control::Drawn);
                 }
             }),
-        )
+        ) {
+            Ok(surface) => Some(surface),
+            Err(error) => {
+                tracing::warn!(%error, "could not prepare a native browser picture");
+                state.fail();
+                None
+            }
+        }
     }
 }
 

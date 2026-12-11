@@ -1,7 +1,7 @@
 name: GPUI playback desktop with renderer tracing
 on:
   push:
-    branches: [kanto/zc-native-renderer-trace]
+    branches: [kanto/zc-native-macos-software-release-desktop]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025, macos-26]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:

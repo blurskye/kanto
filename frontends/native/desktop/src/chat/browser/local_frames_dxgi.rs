@@ -110,8 +110,8 @@ impl Buffer {
         &self,
         lease: Arc<dyn Any + Send + Sync>,
         drawn: Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> SurfaceSource {
-        SurfaceSource::D3d11(D3d11Surface {
+    ) -> io::Result<SurfaceSource> {
+        Ok(SurfaceSource::D3d11(D3d11Surface {
             key: self.key,
             handle: self.handle.as_raw_handle() as isize,
             adapter: self.adapter,
@@ -123,6 +123,6 @@ impl Buffer {
             range: YuvRange::Full,
             keep_alive: lease,
             drawn: Some(drawn),
-        })
+        }))
     }
 }
