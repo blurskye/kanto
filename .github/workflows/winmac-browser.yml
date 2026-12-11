@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-ml-off-prompt-sync-smoke]
+    branches: [kanto/zc-native-software-engines]
 
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: macos-arm64
+          TARGETS: windows-x86_64,macos-arm64
         run: |
           all='[{"os":"windows-2025","target":"windows-x86_64"},{"os":"macos-26","target":"macos-arm64"},{"os":"macos-26-intel","target":"macos-x86_64"}]'
           include=$(jq -c --arg only "$TARGETS" '
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.systems.outputs.include) }}
-    runs-on: macos-26
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -83,12 +83,12 @@ jobs:
         with:
           pattern: engine-state-${{ matrix.os }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: '48668497955'
+          run-id: ${{ matrix.os == 'windows-2025' && '48670919534' || '48683415345' }}
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: '48668497955'
+          RESUME_RUN: ${{ matrix.os == 'windows-2025' && '48670919534' || '48683415345' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -230,7 +230,7 @@ jobs:
           "$HOME/.cargo/bin/rustup" default stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-python@v5
-        if: steps.go.outputs.run == 'yes' && runner.os == 'macOS'
+        if: steps.go.outputs.run == 'yes'
         with:
           python-version: "3.12"
       - name: MSYS2 for the source steps (Windows)
@@ -283,27 +283,30 @@ jobs:
           name: engine-restore-${{ matrix.os }}-p${{ env.PHASE }}
           path: ${{ runner.temp }}/engine-restore-${{ matrix.os }}-p${{ env.PHASE }}.log
           if-no-files-found: ignore
-      - name: Apply the prompt sync patch to the matching warm source
+      - name: Extend the matching warm engine source
         if: steps.go.outputs.run == 'yes'
+        env:
+          WINDOWS_PREPARED: '6ae43ea189ee39d8260fcd6d630534bdd159dceca86f32697243d62974bdc2d6'
+          MACOS_PREPARED: '82ff478b51beb6529fa440347fb44e7a4c3d75f68cf9f7d05fbcc833ed022452'
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE"
-          engine=$PWD/agentfox/engine
-          patch=$engine/patches/0042-no-smart-window-prompt-sync.patch
+          engine=$GITHUB_WORKSPACE/agentfox/engine
           stamp=$WORK/source/.agentfox-prepared
-          previous=$({
-            git show HEAD^:agentfox/engine/source.mk
-            cat "$engine/mozconfig"
-            for old_patch in "$engine"/patches/*.patch; do
-              if [[ $old_patch != "$patch" ]]; then cat "$old_patch"; fi
-            done
-          } | sha256sum | cut -d ' ' -f 1)
+          if [[ $OS == windows-* ]]; then
+            previous=$WINDOWS_PREPARED
+            patches=("$engine"/patches/004{1,2,3}-*.patch)
+          else
+            previous=$MACOS_PREPARED
+            patches=("$engine"/patches/0043-*.patch)
+          fi
           if [[ -f $stamp && $(cat "$stamp") == "$previous" ]]; then
-            git -C "$WORK/source" apply --check "$patch"
-            git -C "$WORK/source" apply "$patch"
+            for patch in "${patches[@]}"; do
+              git -C "$WORK/source" apply --check "$patch"
+              git -C "$WORK/source" apply "$patch"
+            done
             cat "$engine/source.mk" "$engine/mozconfig" "$engine"/patches/*.patch |
               sha256sum | cut -d ' ' -f 1 > "$stamp"
-            echo "Applied the new patch to the matching restored source."
+            echo "Applied the new patches to the matching restored source."
           fi
           bash scripts/winmac/engine.sh "$WORK" prepare
       - name: Bootstrap
@@ -354,7 +357,7 @@ jobs:
       - name: Stage the runnable engine app
         id: stage
         if: steps.build.outputs.state == 'done'
-        timeout-minutes: 15
+        timeout-minutes: 20
         run: |
           set -o pipefail
           {
@@ -374,21 +377,6 @@ jobs:
           path: engine-out
           if-no-files-found: error
           retention-days: 7
-      - name: Run the ML-off smoke on the staged engine
-        id: ml-off
-        if: steps.stage.outcome == 'success'
-        timeout-minutes: 8
-        run: |
-          set -o pipefail
-          node agentfox/engine/tests/ml-off-smoke.mjs \
-            "$WORK/source/objdir/dist/agentfox/AgentFox.app/Contents/MacOS/agentfox" \
-            2>&1 | tee "$RUNNER_TEMP/ml-off-$OS.log"
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.ml-off.outcome != 'skipped' }}
-        with:
-          name: ml-off-smoke-${{ matrix.os }}
-          path: ${{ runner.temp }}/ml-off-${{ matrix.os }}.log
-          if-no-files-found: error
       # A finished tree is kept too, so the next run's resume_run_id rebuilds only changes;
       # also when packaging or the compile failed, so a fix does not rebuild the whole engine.
       # Later phases of this run go on only from "resume".
@@ -419,7 +407,7 @@ jobs:
     needs: [systems, engine]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: macos-26
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
@@ -431,7 +419,7 @@ jobs:
     needs: [systems, engine-p2]
     if: ${{ !cancelled() }}
     strategy: *systems
-    runs-on: macos-26
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 358
     env:
       OS: ${{ matrix.os }}
