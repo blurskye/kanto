@@ -1,5 +1,5 @@
 From 0235d55d3274d84f5a9224a53c05e7c4690a2611 Mon Sep 17 00:00:00 2001
-From: blurskye <blurskye@users.noreply.github.com>
+From: blurskye <blurskye@proton.me>
 Date: Mon, 23 Nov 2026 08:58:31 +0600
 Subject: [PATCH] Report zero click count for WebDriver pointer moves
 

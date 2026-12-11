@@ -1,4 +1,4 @@
-From: blurskye <blurskye@users.noreply.github.com>
+From: Kanto contributors <kanto@users.noreply.github.com>
 Subject: [PATCH] Confirm Linux local draws before stopping video
 
 diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp

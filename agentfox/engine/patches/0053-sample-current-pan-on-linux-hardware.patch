@@ -1,29 +1,23 @@
-Subject: [PATCH] Test the current APZ pan sample on hardware
+Subject: [PATCH] Sample current streamed pan offsets on Linux hardware
+
+Keep the existing GTK direct-pan checks for animation, main-thread effects,
+snapping and checkerboarding. The extra sample is unnecessary on hardware
+when the new offset can safely be used in the frame already being built.
 
 diff --git a/gfx/layers/apz/src/AsyncPanZoomController.cpp b/gfx/layers/apz/src/AsyncPanZoomController.cpp
 --- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
 +++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
-@@ -6,6 +6,7 @@
- 
- #include "AsyncPanZoomController.h"  // for AsyncPanZoomController, etc
- 
-+#include <cstdlib>
- #include <math.h>       // for fabsf, fabs, atan2
- #include <stdint.h>     // for uint32_t, uint64_t
- #include <sys/types.h>  // for int32_t
-@@ -5031,9 +5032,14 @@
-   // A streamed software frame can take several vsync intervals to draw.
+@@ -5028,12 +5028,11 @@ bool AsyncPanZoomController::UpdateAnimation(
+   // scrolling or a compositor animation.
+   bool needComposite = SampleCompositedAsyncTransform(aProofOfLock);
+ #ifdef MOZ_WIDGET_GTK
+-  // A streamed software frame can take several vsync intervals to draw.
    // A direct pan with no main-thread scroll effect can use its new sample
    // in this frame, without asking for a second frame just to show the sample.
-+  static const bool testCurrentHardwarePan = [] {
-+    const char* requested = std::getenv("AGENTFOX_TEST_CURRENT_HARDWARE_PAN");
-+    return requested && requested[0] == '1' && requested[1] == '\0';
-+  }();
    const bool showCurrentPan =
        needComposite && !mAnimation && IsPanningState(mState) &&
 -      agentfox::Enabled() && gfx::gfxVars::UseSoftwareWebRender() &&
 +      agentfox::Enabled() &&
-+      (gfx::gfxVars::UseSoftwareWebRender() || testCurrentHardwarePan) &&
        !mScrollMetadata.HasScrollLinkedEffect() &&
        !mScrollMetadata.GetSnapInfo().HasScrollSnapping() &&
        !apz::AboutToCheckerboard(mLastContentPaintMetrics, Metrics());

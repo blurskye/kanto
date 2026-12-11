@@ -1,4 +1,4 @@
-From: blurskye <blurskye@users.noreply.github.com>
+From: Kanto contributors <kanto@users.noreply.github.com>
 Subject: [PATCH] Drain VideoToolbox before replacing the live encoder
 
 diff --git a/dom/media/platforms/apple/AppleVTEncoder.cpp b/dom/media/platforms/apple/AppleVTEncoder.cpp

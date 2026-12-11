@@ -1,5 +1,46 @@
-Subject: [PATCH] Measure rendering into VA-API NV12 encoder inputs
+Subject: [PATCH] Render directly into VA-API NV12 encoder inputs
 
+diff --git a/dom/media/gtest/TestAgentFoxFrame.cpp b/dom/media/gtest/TestAgentFoxFrame.cpp
+index 4ecb85996d4aeee6f524f60fab1676a7df23a4a2..4c626dfc6e13873e13abaa7b4a701af8df3ba4a4 100644
+--- a/dom/media/gtest/TestAgentFoxFrame.cpp
++++ b/dom/media/gtest/TestAgentFoxFrame.cpp
+@@ -300,4 +300,36 @@ TEST(AgentFoxFrame, TargetsCloseTheirPlanes)
+   EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
+   EXPECT_EQ(fcntl(fds[1], F_GETFD), -1);
+ }
++
++TEST(AgentFoxFrame, Nv12InputKeepsBothPlanesAndTheEncoderAllocationAlive)
++{
++  int fds[2];
++  ASSERT_EQ(pipe(fds), 0);
++  uintptr_t released = 0;
++  RefPtr<agentfox::FrameTargets> targets =
++      new agentfox::FrameTargets(gfx::IntSize(64, 32), 1);
++  targets->SetVaapiNv12(&released, [](const void* owner, uintptr_t handle) {
++    *static_cast<uintptr_t*>(const_cast<void*>(owner)) = handle;
++  });
++  agentfox::TargetLayer luma;
++  luma.mPlanes = 1;
++  luma.mFds[0] = fds[0];
++  agentfox::TargetLayer chroma = luma;
++  chroma.mFds[0] = fds[1];
++  targets->AddVaapiNv12(42, luma, chroma);
++  ASSERT_EQ(targets->mSlots->Take(), 0);
++  RefPtr<agentfox::FrameImage> picture =
++      new agentfox::FrameImage(targets, 0, nullptr);
++
++  EXPECT_TRUE(picture->Targets()->IsVaapiNv12());
++  targets = nullptr;
++  EXPECT_EQ(released, 0u);
++  EXPECT_NE(fcntl(fds[0], F_GETFD), -1);
++  EXPECT_NE(fcntl(fds[1], F_GETFD), -1);
++
++  picture = nullptr;
++  EXPECT_EQ(released, 42u);
++  EXPECT_EQ(fcntl(fds[0], F_GETFD), -1);
++  EXPECT_EQ(fcntl(fds[1], F_GETFD), -1);
++}
+ #endif
 diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
 index 3bd4a0f8ac069c6d57fc68d3cade7bb14720bc85..69190443499d477ad4f964a0240e384bde60d122 100644
 --- a/dom/media/platforms/AgentFoxFrame.h
@@ -92,11 +133,24 @@ index 3bd4a0f8ac069c6d57fc68d3cade7bb14720bc85..69190443499d477ad4f964a0240e384b
  };
  
  // A live picture an encoder takes as it is: a slot of its own FrameTargets
+diff --git a/dom/media/platforms/PlatformEncoderModule.h b/dom/media/platforms/PlatformEncoderModule.h
+index ec65a6259bdedcde22a58783053dc37a38d0ff36..e978b95cefcd61dc7b62f48ef48aff6af26607da 100644
+--- a/dom/media/platforms/PlatformEncoderModule.h
++++ b/dom/media/platforms/PlatformEncoderModule.h
+@@ -146,7 +146,7 @@ class MediaDataEncoder {
+   // after Init.
+   virtual already_AddRefed<::mozilla::agentfox::FrameTargets> AgentFoxTargets(
+       uint32_t aCount, const nsTArray<uint64_t>& aModifiers, void (*aOnFreed)(),
+-      nsACString& aReason) {
++      bool aAllowNv12, nsACString& aReason) {
+     aReason.AssignLiteral("this encoder takes pictures in memory");
+     return nullptr;
+   }
 diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
-index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8e240965d 100644
+index 08a0b7065e9c84219f96a4a4c6efc71929741f2f..a6f0f3634ac629c83ac267029f5e1f3dee28d35d 100644
 --- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
 +++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
-@@ -1242,22 +1242,37 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeVAAPI(const VideoData& aSample) {
+@@ -1226,22 +1226,37 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeVAAPI(const VideoData& aSample) {
      return Err(
          MediaResult(NS_ERROR_OUT_OF_MEMORY, "failed to allocate frames"_ns));
    }
@@ -141,15 +195,15 @@ index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8
 +  } else if (frame->GetKind() ==
 +             ::mozilla::agentfox::FrameImage::Kind::Target) {
      rv = ConvertTargetWithVAAPI(*frame);
-     if (mVAAPITestRing && NS_SUCCEEDED(rv.Code())) {
-       auto*& previous = mVAAPIRecentTargets[mVAAPINextTarget];
-@@ -1366,6 +1381,36 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::UploadNV12WithVAAPI(
+   } else if (frame->GetKind() == ::mozilla::agentfox::FrameImage::Kind::Yuv) {
+     rv = UploadNV12WithVAAPI(*frame);
+@@ -1344,6 +1359,36 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::UploadNV12WithVAAPI(
    return NS_OK;
  }
  
 +MediaResult FFmpegVideoEncoder<LIBAV_VER>::WrapVaapiNv12(
 +    ::mozilla::agentfox::FrameImage& aFrame) {
-+  if (aFrame.Targets() != mAgentFoxTargets ||
++  if (aFrame.Targets() != mVAAPINv12Targets ||
 +      aFrame.Slot() >= aFrame.Targets()->mSlots->Count()) {
 +    return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
 +                       "an NV12 picture drawn for another encoder"_ns);
@@ -180,20 +234,36 @@ index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8
  // A picture the browser drew into one of our own BGRX surfaces: the video
  // processor reads it in place, with no upload.
  MediaResult FFmpegVideoEncoder<LIBAV_VER>::ConvertTargetWithVAAPI(
-@@ -1455,6 +1500,12 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+@@ -1420,8 +1465,11 @@ struct AgentFoxModifierList {
+ already_AddRefed<::mozilla::agentfox::FrameTargets>
+ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+     uint32_t aCount, const nsTArray<uint64_t>& aModifiers, void (*aOnFreed)(),
+-    nsACString& aReason) {
++    bool aAllowNv12, nsACString& aReason) {
+   MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
++  if (aAllowNv12 && mVAAPINv12Targets) {
++    return do_AddRef(mVAAPINv12Targets);
++  }
+   if (mAgentFoxTargets) {
+     return do_AddRef(mAgentFoxTargets);
+   }
+@@ -1433,6 +1481,15 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
      aReason.AssignLiteral("the encoder has no VA-API surfaces to share");
      return nullptr;
    }
-+  const char* option = std::getenv("AGENTFOX_TEST_VAAPI");
-+  if (option && nsDependentCString(option).EqualsLiteral("direct-nv12")) {
-+    mAgentFoxTargets =
++  if (aAllowNv12 && mConfig.mSize.width % 2 == 0 &&
++      mConfig.mSize.height % 2 == 0) {
++    mVAAPINv12Targets =
 +        VaapiNv12Targets(std::min(aCount, 4u), aOnFreed, aReason);
-+    return do_AddRef(mAgentFoxTargets);
++    if (mVAAPINv12Targets) {
++      return do_AddRef(mVAAPINv12Targets);
++    }
++    aReason.Truncate();
 +  }
    VADisplay display = VAAPIDisplay();
    uint32_t count =
        std::clamp<uint32_t>(aCount, 1, ::mozilla::agentfox::FrameSlots::kMaxSlots);
-@@ -1556,6 +1607,87 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+@@ -1534,6 +1591,87 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
    return targets.forget();
  }
  
@@ -243,7 +313,7 @@ index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8
 +      }
 +    });
 +    // DRM_FORMAT_R8 and DRM_FORMAT_GR88. Validate separately so an export
-+    // with a driver-specific plane layout can safely fall back to readback.
++    // with a driver-specific plane layout can safely fall back to BGRX.
 +    constexpr uint32_t kPlaneFourcc[] = {0x20203852, 0x38385247};
 +    if (desc.fourcc != VA_FOURCC_NV12 || desc.num_layers != 2) {
 +      aReason.AssignLiteral("VA-API did not export two NV12 layers");
@@ -281,10 +351,27 @@ index 6981d6e24ea1eb94440c0e75d8846799b6c9018c..6cc4878e84aa43737b9dc251a0d9ece8
  void FFmpegVideoEncoder<LIBAV_VER>::ShutdownHardware() {
    if (mVAAPIDevice) {
      VADisplay display = VAAPIDisplay();
+@@ -1551,6 +1689,7 @@ void FFmpegVideoEncoder<LIBAV_VER>::ShutdownHardware() {
+   }
+   mVAAPITargets.Clear();
+   mAgentFoxTargets = nullptr;
++  mVAAPINv12Targets = nullptr;
+   mVAAPIRenderDevice = 0;
+   mVAAPIContext = VA_INVALID_ID;
+   mVAAPIConfig = VA_INVALID_ID;
 diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
-index bcd66fd508348c8f6e46948b4e714f15ed51e517..1eb02392c12c98954afc4e45f0a70b220c9f0121 100644
+index c514ccf1be9fc9141c84a39b22646604da4dc245..530393232344df2f3e823405f1ed881d6c5a87cb 100644
 --- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
 +++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+@@ -57,7 +57,7 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
+   already_AddRefed<::mozilla::agentfox::FrameTargets> AgentFoxTargets(
+       uint32_t aCount, const nsTArray<uint64_t>& aModifiers, void (*aOnFreed)(),
+-      nsACString& aReason) override;
++      bool aAllowNv12, nsACString& aReason) override;
+ #endif
+ 
+  protected:
 @@ -83,6 +83,9 @@ class FFmpegVideoEncoder<LIBAV_VER> final
    MediaResult UploadVAAPI(const VideoData& aSample, AVFrame* aUpload);
    MediaResult UploadNV12WithVAAPI(
@@ -295,6 +382,14 @@ index bcd66fd508348c8f6e46948b4e714f15ed51e517..1eb02392c12c98954afc4e45f0a70b22
    MediaResult ConvertTargetWithVAAPI(
        const ::mozilla::agentfox::FrameImage& aFrame);
    MediaResult ConvertWithVAAPI(VASurfaceID aSource);
+@@ -141,6 +144,7 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+   // the video processor reads in place of an upload.
+   nsTArray<VASurfaceID> mVAAPITargets;
+   RefPtr<::mozilla::agentfox::FrameTargets> mAgentFoxTargets;
++  RefPtr<::mozilla::agentfox::FrameTargets> mVAAPINv12Targets;
+   uint64_t mVAAPIRenderDevice = 0;
+ #endif
+ };
 diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
 index aaeccacd6a57ad8186672488cbcc7c59a9737036..78fe730dc664aaa4ae886ec966f1ed6ed5d2cc57 100644
 --- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
@@ -456,10 +551,128 @@ index d5f4b335b9156cdc0cdf4084d52fe9fc05a1ee94..23ec11b5f4292bd02f2c9fb1ec548bf5
        agentfox::FrameTargets* aTargets, const gfx::IntRect& aSource,
        const gfx::IntSize& aWindow, bool aTopLeft, nsACString& aFailure);
 diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
-index 55745e57724e786b8e5885da2e82046d326f4932..ddcc52e5ffd5cc45ce27f5a971a990db2b024a84 100644
+index b9cea9788609278ad00c89901fb232db837e4a81..db88dc1d835f1348cbe9a67dc2170389926a0c31 100644
 --- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
 +++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
-@@ -2231,18 +2231,20 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+@@ -379,6 +379,7 @@ class Stream final {
+   // Any thread.
+   void Repaint();
+   void PathFailed(const char* aPath, const nsACString& aCause);
++  void FallBackToBgrx(uint32_t aOffer, const nsACString& aCause);
+   void SendVerdict(const layers::agentfox::Verdict& aVerdict);
+   void Ack(uint32_t aSeq);
+   void Sound(uint64_t aMicros, const int16_t* aSamples, uint32_t aFrames);
+@@ -480,6 +481,7 @@ class Stream final {
+   // Drawing into the encoder's own pictures failed once in this browser, so
+   // they are not offered again.
+   bool mZeroCopyFailed MOZ_GUARDED_BY(mMutex) = false;
++  bool mNv12TargetsFailed MOZ_GUARDED_BY(mMutex) = false;
+ 
+   // Layers: whether the host watches them, needs a full copy, or is behind
+   // (layer messages are dropped until that copy), and the window it watches.
+@@ -504,6 +506,7 @@ class Stream final {
+   // what failed once in this browser is not tried again.
+   size_t mStep = 0;
+   gfx::IntSize mEncoderSize;
++  CopyableTArray<uint64_t> mEncoderModifiers;
+   uint64_t mEncoderGeneration = 0;
+   bool mBusy = false;
+   bool mGaveUp = false;
+@@ -1491,18 +1494,26 @@ void Stream::EncodeNext() {
+ // pictures, or as YUV in memory.
+ bool Stream::Publish(const Picture& aStarter) {
+   bool failed;
++  bool allowNv12;
+   {
+     MutexAutoLock lock(mMutex);
+     failed = mZeroCopyFailed;
++    allowNv12 = !mNv12TargetsFailed;
++#ifdef MOZ_WIDGET_GTK
++    // When local viewers are already watching, keep sharing the BGRX
++    // capture with them rather than drawing into a separate GBM pool.
++    allowNv12 = allowNv12 && mLocals.IsEmpty();
++#endif
+   }
++  mEncoderModifiers = aStarter.mModifiers;
+   RefPtr<agentfox::FrameTargets> targets;
+   bool cuda =
+       kEncoderSteps[mStep].mCodec == EncoderConfig::LiveEncoder::Nvenc;
+   if (cuda || (!failed && aStarter.mDrawTargets)) {
+     nsAutoCString reason;
+     targets = mEncoder->AgentFoxTargets(agentfox::FrameSlots::kMaxSlots,
+-                                        aStarter.mModifiers,
+-                                        SlotFreed, reason);
++                                        mEncoderModifiers, SlotFreed, allowNv12,
++                                        reason);
+     if (!targets) {
+       MOZ_LOG(sVideoLog, LogLevel::Info,
+               ("AgentFoxVideo: no pictures of the encoder's own: %s",
+@@ -1549,6 +1560,50 @@ void Stream::Repaint() {
+   Wake();
+ }
+ 
++// A VA-API export can still be rejected by EGL or fail at render time.
++// Replace that offer on the encoder's queue, keeping the current session and
++// its normal BGRX conversion. A resize or restart can supersede the offer.
++void Stream::FallBackToBgrx(uint32_t aOffer, const nsACString& aCause) {
++  uint32_t replacement;
++  {
++    MutexAutoLock lock(mMutex);
++    if (mOffer.mSerial != aOffer || !mOffer.mTargets ||
++        !mOffer.mTargets->IsVaapiNv12()) {
++      return;
++    }
++    mNv12TargetsFailed = true;
++    mOffer.mTargets = nullptr;
++    replacement = mOffer.mSerial = ++mOfferSerial;
++  }
++  const nsAutoCString cause(aCause);
++  MOZ_LOG(sVideoLog, LogLevel::Warning,
++          ("AgentFoxVideo: NV12 target: %s; switching to BGRX", cause.get()));
++  RefPtr<Stream> self = this;
++  (void)mQueue->Dispatch(NS_NewRunnableFunction(
++      "AgentFoxVideo::FallBackToBgrx", [self, replacement]() {
++        {
++          MutexAutoLock lock(self->mMutex);
++          if (!self->mEncoder || self->mOffer.mSerial != replacement) {
++            return;
++          }
++        }
++        nsAutoCString reason;
++        RefPtr<agentfox::FrameTargets> targets =
++            self->mEncoder->AgentFoxTargets(agentfox::FrameSlots::kMaxSlots,
++                                            self->mEncoderModifiers, SlotFreed,
++                                            false, reason);
++        {
++          MutexAutoLock lock(self->mMutex);
++          if (self->mOffer.mSerial != replacement) {
++            return;
++          }
++          self->mOffer.mTargets = std::move(targets);
++          self->mOffer.mSerial = ++self->mOfferSerial;
++        }
++        self->Retry(false);
++      }));
++}
++
+ // A path stopped working: say why, once, as an encoder fallback is said, and
+ // go on with the next one. The greeting before the next picture names it.
+ void Stream::PathFailed(const char* aPath, const nsACString& aCause) {
+@@ -1696,7 +1751,12 @@ void Stream::Encode(Picture aPicture, bool aKeyframe) {
+                          "the GPU did not finish the NVENC picture in time"_ns),
+              false);
+     } else {
+-      PathFailed("dmabuf", "the GPU did not finish a picture in time"_ns);
++      if (drawn->Targets()->IsVaapiNv12()) {
++        FallBackToBgrx(aPicture.mOffer,
++                       "the GPU did not finish an NV12 picture in time"_ns);
++      } else {
++        PathFailed("dmabuf", "the GPU did not finish a picture in time"_ns);
++      }
+       Retry(aKeyframe);
+     }
+     return;
+@@ -2224,24 +2284,30 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
        RefPtr<agentfox::FrameImage> image =
            mGL->DrawTarget(offer.mTargets, from, aWindowSize, topLeft, failure);
        if (image) {
@@ -485,3 +698,13 @@ index 55745e57724e786b8e5885da2e82046d326f4932..ddcc52e5ffd5cc45ce27f5a971a990db
          stream->Submit(std::move(picture));
          return;
        }
+       if (failure.IsEmpty()) {
+         return;  // Every picture is in use; the next one back repaints.
+       }
++      if (offer.mTargets->IsVaapiNv12()) {
++        stream->FallBackToBgrx(offer.mSerial, failure);
++        return;
++      }
+       stream->PathFailed("dmabuf", failure);
+     } else if (!offer.mTargets) {
+       mGL->ForgetTargets();

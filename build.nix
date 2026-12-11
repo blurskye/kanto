@@ -20,6 +20,32 @@ let
   # ARM64 is the device package; x86_64 runs the same application in the owned
   # hardware-accelerated Android emulator used for native acceptance.
   androidRust = rust.override { targets = [ "aarch64-linux-android" "x86_64-linux-android" ]; };
+  cachedRustc = pkgs.writeShellScript "kanto-cached-rustc" ''
+    # Cargo tools such as dx can supply a proxy in place of rustc. sccache
+    # needs the real compiler, and its client rejects explicit incremental mode.
+    if [[ "''${1##*/}" != rustc || "''${KANTO_NO_SCCACHE:-}" == 1 ||
+          "''${CARGO_INCREMENTAL:-}" == 1 || "''${CARGO_BUILD_INCREMENTAL:-}" == 1 ]]; then
+      exec "$@"
+    fi
+    exec ${pkgs.sccache}/bin/sccache "$@"
+  '';
+  localRustCache = ''
+    # The VPS worker provides its own sccache client and compiler wrapper.
+    if [[ "''${KANTO_NO_SCCACHE:-}" != 1 && -z "''${CI:-}" &&
+          -z "''${BUILDER_COMPILER_WRAPPER:-}" &&
+          ! -v RUSTC_WRAPPER && ! -v CARGO_BUILD_RUSTC_WRAPPER &&
+          -x ${pkgs.sccache}/bin/sccache ]]; then
+      cache_dir="''${SCCACHE_DIR:-$HOME/.cache/kanto-sccache}"
+      if mkdir -p -- "$cache_dir"; then
+        export SCCACHE_DIR="$cache_dir"
+        export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-150G}"
+        export SCCACHE_SERVER_UDS="''${SCCACHE_SERVER_UDS:-$cache_dir/server.sock}"
+        export PATH="${pkgs.sccache}/bin:$PATH"
+        export RUSTC_WRAPPER="${cachedRustc}"
+      fi
+      unset cache_dir
+    fi
+  '';
   dx = pkgs.stdenvNoCC.mkDerivation {
     pname = "dioxus-cli";
     version = dioxusVersion;
@@ -129,6 +155,7 @@ let
 in
 rec {
   linux = pkgs.mkShell {
+    shellHook = localRustCache;
     packages = [
       rust
       dx
@@ -194,5 +221,6 @@ rec {
       pkgs.zlib
     ];
     LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
+    shellHook = localRustCache;
   });
 }

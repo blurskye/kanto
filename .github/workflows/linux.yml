@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-direct-nv12]
+    branches: [kanto/zc-int2-linux-nv12-release]
 
 permissions:
   contents: read
@@ -374,18 +374,18 @@ jobs:
           ARTIFACT_PATH: ${{ runner.temp }}/previous
         run: *verify-zip
       - name: The earlier run's states
-        if: env.PHASE == '1' && '48818708111' != ''
+        if: env.PHASE == '1' && '48829469264' != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_PATTERN: engine-state-${{ env.ARCH }}-p*
           ARTIFACT_PATH: ${{ runner.temp }}/earlier
-          ARTIFACT_RUN: ${{ '48818708111' }}
+          ARTIFACT_RUN: ${{ '48829469264' }}
         run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ '48818708111' }}
+          RESUME_RUN: ${{ '48829469264' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID

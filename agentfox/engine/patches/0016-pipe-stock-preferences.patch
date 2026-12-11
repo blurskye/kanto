@@ -1,5 +1,5 @@
 From 392d990214d285eb25cf24748f78f10d30e8baa1 Mon Sep 17 00:00:00 2001
-From: blurskye <blurskye@users.noreply.github.com>
+From: blurskye <blurskye@proton.me>
 Date: Mon, 23 Nov 2026 08:58:26 +0600
 Subject: [PATCH] Limit pipe startup preferences to chrome and control
  requirements

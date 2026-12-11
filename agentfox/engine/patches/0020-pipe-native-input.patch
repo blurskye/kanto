@@ -1,5 +1,5 @@
 From f31b133a9d3f9b1ba70d29fb6f713a08ecb21790 Mon Sep 17 00:00:00 2001
-From: blurskye <blurskye@users.noreply.github.com>
+From: AgentFox <agentfox@localhost>
 Date: Mon, 23 Nov 2026 15:55:59 +0600
 Subject: [PATCH] Route pipe mouse and wheel through the parent widget
 
