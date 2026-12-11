@@ -317,6 +317,8 @@ def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
     pid = int(engine_log.name.split(".")[-2])
     engine = psutil.Process(pid)
     initial_log = engine_log.read_text(errors="replace")
+    if LOCAL_GREETING not in initial_log:
+        raise RuntimeError("the native viewer did not authenticate before disconnect")
     if "packet capture=" not in initial_log:
         raise RuntimeError("the browser did not encode video before the native handoff")
 
@@ -514,6 +516,11 @@ def run_trial(package, app, mode, out, video, *, disconnect=False):
             gui.moveTo((left + right) // 2, (top + bottom) // 2)
 
         wait(settled_capture, f"the {expected} capture never settled at {capture_size}")
+        if disconnect:
+            # The moving video drives the handoff. Matched screenshots and wheel
+            # measurements belong to the paired playback trials.
+            return verify_native_disconnect(process, out, app_trace, trigger, capture_size)
+
         point_at_browser()
         if not launch.WINDOWS:
             def wheel_reaches_page():
@@ -631,8 +638,6 @@ def run_trial(package, app, mode, out, video, *, disconnect=False):
             (out / "unpaired-measurements.json").write_text(json.dumps(result, indent=2))
             raise RuntimeError(reuse_failure)
         (out / "measurements.json").write_text(json.dumps(result, indent=2))
-        if disconnect:
-            verify_native_disconnect(process, out, app_trace, trigger, capture_size)
         return result
 
 

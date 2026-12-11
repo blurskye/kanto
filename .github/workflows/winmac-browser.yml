@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-int2-macos-vt-settle]
+    branches: [kanto/zc-int2-macos-vt-live]
 
 permissions:
   contents: read
