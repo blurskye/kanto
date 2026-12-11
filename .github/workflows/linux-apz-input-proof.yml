@@ -2,7 +2,7 @@ name: linux-apz-input-proof
 
 on:
   push:
-    branches: [kanto/zc-int2-linux-apz-input-proof]
+    branches: [kanto/zc-int2-linux-apz-input-proof-retry]
 
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -33,6 +33,9 @@ jobs:
           sudo mkdir -p /af/in
           sudo chown -R "$(id -u):$(id -g)" /af
           sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 \
+            libegl-mesa0 libgl1-mesa-dri libva-drm2 mesa-va-drivers
       - name: Download the sealed package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,7 +124,7 @@ jobs:
           mkdir -p /af/report
           fixture=agentfox/engine/tests/apz-scroll-guards.mjs
           cp "$fixture" "$RUNNER_TEMP/scroll-candidate"
-          git show "HEAD^:$fixture" > "$RUNNER_TEMP/scroll-original"
+          git show "HEAD~2:$fixture" > "$RUNNER_TEMP/scroll-original"
           failures=0
           for attempt in 1 2 3; do
             for variant in original candidate; do
