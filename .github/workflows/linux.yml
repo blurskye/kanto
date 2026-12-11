@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux]
+    branches: [kanto/zc-int2-linux-verified]
 
 permissions:
   contents: read
@@ -192,10 +192,73 @@ jobs:
       - *install-nix
       - &lock-get
         name: The settled Cargo.lock
-        uses: actions/download-artifact@v4
-        with:
-          name: cargo-lock
-          path: /af/lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: cargo-lock
+          ARTIFACT_PATH: /af/lock
+        run: &verify-zip |
+          python_bin=python3
+          if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
+          "$python_bin" - <<'PY'
+          """Use the public Actions digest to verify every ZIP before extraction."""
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              run = os.environ.get("ARTIFACT_RUN") or os.environ["GITHUB_RUN_ID"]
+              destination = Path(os.environ["ARTIFACT_PATH"])
+              name = os.environ.get("ARTIFACT_NAME")
+              pattern = os.environ.get("ARTIFACT_PATTERN")
+              curl = ["curl", "-fsSL", "--retry", "3", "--max-time", "1200",
+                      "-H", f"Authorization: Bearer {os.environ['GH_TOKEN']}",
+                      "-H", "Accept: application/vnd.github+json"]
+              page = 1
+              matches = []
+              while True:
+                  url = f"{api}/runs/{run}/artifacts?per_page=100&page={page}"
+                  artifacts = json.loads(subprocess.check_output([*curl, url]))["artifacts"]
+                  for artifact in artifacts:
+                      artifact_name = artifact["name"]
+                      matches_name = artifact_name == name if name else fnmatch.fnmatchcase(artifact_name, pattern)
+                      if not artifact["expired"] and matches_name:
+                          matches.append(artifact)
+                  if len(artifacts) < 100:
+                      break
+                  page += 1
+
+              if not matches or (name and len(matches) != 1):
+                  raise SystemExit(f"Expected artifacts matching {name or pattern!r} in run {run}, got {len(matches)}")
+              destination.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+                  archive = Path(work) / "artifact.zip"
+                  for artifact in matches:
+                      artifact_name = artifact["name"]
+                      identifier = artifact["id"]
+                      expected = artifact["digest"]
+                      if not expected or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+                          raise SystemExit(f"GitHub has not provided a SHA-256 digest for {artifact_name} ({identifier})")
+                      subprocess.run([*curl, "-o", str(archive), f"{api}/artifacts/{identifier}/zip"], check=True)
+                      with archive.open("rb") as data:
+                          actual = "sha256:" + hashlib.file_digest(data, "sha256").hexdigest()
+                      if actual != expected:
+                          raise SystemExit(f"{artifact_name} ({identifier}) expected {expected}, got {actual}")
+                      print(f"Verified {artifact_name} ({identifier}): {expected}", flush=True)
+                      target = destination / artifact_name if pattern else destination
+                      with zipfile.ZipFile(archive) as package:
+                          package.extractall(target)
+                      archive.unlink()
+
+          if __name__ == "__main__":
+              main()
+          PY
       - &lock-use
         name: Use it
         run: cp /af/lock/Cargo.lock Cargo.lock
@@ -203,10 +266,11 @@ jobs:
       - &frb-get
         name: The regenerated FRB glue
         if: needs.frb.result == 'success'
-        uses: actions/download-artifact@v4
-        with:
-          name: frb
-          path: ${{ runner.temp }}/frb
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: frb
+          ARTIFACT_PATH: ${{ runner.temp }}/frb
+        run: *verify-zip
       - &frb-use
         name: Lay it over the checkout
         if: needs.frb.result == 'success'
@@ -295,19 +359,20 @@ jobs:
       - name: The earlier phase's state
         if: env.PHASE != '1'
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-state-${{ env.ARCH }}-p${{ env.PREVIOUS }}
-          path: ${{ runner.temp }}/previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-state-${{ env.ARCH }}-p${{ env.PREVIOUS }}
+          ARTIFACT_PATH: ${{ runner.temp }}/previous
+        run: *verify-zip
       - name: The earlier run's states
         if: env.PHASE == '1' && '48227566257' != ''
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: engine-state-${{ env.ARCH }}-p*
-          path: ${{ runner.temp }}/earlier
-          run-id: ${{ '48227566257' }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PATTERN: engine-state-${{ env.ARCH }}-p*
+          ARTIFACT_PATH: ${{ runner.temp }}/earlier
+          ARTIFACT_RUN: ${{ '48227566257' }}
+        run: *verify-zip
       - name: Phase
         id: go
         env:
@@ -347,23 +412,23 @@ jobs:
       - name: The run's Nix store export
         if: steps.go.outputs.run == 'yes'
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with: &nix-export-with
-          name: nix-store
-          path: /af/nix-ci
-          run-id: ${{ '' != '' && '' || github.run_id }}
-          github-token: ${{ github.token }}
+        env: &nix-export-with
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: nix-store
+          ARTIFACT_PATH: /af/nix-ci
+          ARTIFACT_RUN: ${{ '' != '' && '' || github.run_id }}
+        run: *verify-zip
       - name: Use it
         if: steps.go.outputs.run == 'yes'
         run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
       - name: The objdir to build on
         if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ steps.go.outputs.from }}
-          path: /af/incoming
-          run-id: ${{ steps.go.outputs.from-run }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ steps.go.outputs.from }}
+          ARTIFACT_PATH: /af/incoming
+          ARTIFACT_RUN: ${{ steps.go.outputs.from-run }}
+        run: *verify-zip
       - name: Unpack it
         if: steps.go.outputs.run == 'yes' && steps.go.outputs.from != ''
         run: bash scripts/linux-ci/engine.sh "$ARCH" /af/work unpack /af/incoming/source.tar.zst
@@ -502,8 +567,8 @@ jobs:
       - &nix-export-get
         name: The run's Nix store export
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with: *nix-export-with
+        env: *nix-export-with
+        run: *verify-zip
       - &nix-export-use
         name: Use it
         run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
@@ -623,28 +688,31 @@ jobs:
       - *nix-export-get
       - *nix-export-use
       - name: The engine
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-${{ env.ARCH }}
-          path: /af/in/engine
-          run-id: ${{ '' != '' && '' || github.run_id }}
-          github-token: ${{ github.token }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in/engine
+          ARTIFACT_RUN: ${{ '' != '' && '' || github.run_id }}
+        run: *verify-zip
       - name: The programs
-        uses: actions/download-artifact@v4
-        with:
-          name: bins-${{ env.ARCH }}
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - name: The daemon
-        uses: actions/download-artifact@v4
-        with:
-          name: web-${{ env.ARCH }}
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: web-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - name: The x86_64 package, whose daemon writes this one's bundle.json
         if: env.WRITER != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: pkg-x86_64
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: pkg-x86_64
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - &unpack
         name: Unpack
         run: for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
@@ -696,16 +764,18 @@ jobs:
       - *install-nix
       - &pkg-get
         name: The package
-        uses: actions/download-artifact@v4
-        with:
-          name: pkg-${{ env.ARCH }}
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - &bins-get
         name: The latency and input tools
-        uses: actions/download-artifact@v4
-        with:
-          name: bins-${{ env.ARCH }}
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - *unpack
       - name: Clean-container proof
         run: bash scripts/linux-ci/round.sh proof "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "$IMAGE"
@@ -744,10 +814,11 @@ jobs:
       - *bins-get
       - name: The desktop app
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: app-${{ env.ARCH }}
-          path: /af/in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: app-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+        run: *verify-zip
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
       # the desktop app's run can draw with lavapipe.
@@ -780,10 +851,11 @@ jobs:
     steps:
       - name: Every job's reports
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          pattern: report-*
-          path: reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PATTERN: report-*
+          ARTIFACT_PATH: reports
+        run: *verify-zip
       - name: The counts, glibc floors and processes per session
         run: |
           shopt -s nullglob
