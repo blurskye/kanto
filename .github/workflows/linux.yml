@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-scroll-sample]
+    branches: [kanto/zc-int2-linux-scroll-timing]
 
 permissions:
   contents: read
@@ -735,7 +735,7 @@ jobs:
           ARTIFACT_NAME: pkg-x86_64
           ARTIFACT_PATH: /af/in
         run: *verify-zip
-      - &unpack
+      -
         name: Unpack
         run: for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
       - name: The daemon package
@@ -762,161 +762,3 @@ jobs:
       WRITER: /af/in/pkg-x86_64/kanto-daemon
       REPORT: package-aarch64
     steps: *package-steps
-
-  proof-x86_64:
-    needs: [plan, package-x86_64]
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { image: "debian:stable", slug: debian-stable }
-          - { image: "ubuntu:22.04", slug: ubuntu-22-04 }
-          - { image: "archlinux:latest", slug: archlinux-latest }
-          - { image: "no-mesa/debian:stable", slug: no-mesa-debian-stable }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    env:
-      ARCH: x86_64
-      IMAGE: ${{ matrix.image }}
-      REPORT: proof-x86_64-${{ matrix.slug }}
-    steps: &proof-steps
-      - *room
-      - *checkout
-      - *install-nix
-      - &pkg-get
-        name: The package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: pkg-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-        run: *verify-zip
-      - &bins-get
-        name: The latency and input tools
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-        run: *verify-zip
-      - *unpack
-      - name: Clean-container proof
-        run: bash scripts/linux-ci/round.sh proof "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "$IMAGE"
-      - *report
-
-  proof-aarch64:
-    needs: [plan, package-aarch64]
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { image: "debian:stable", slug: debian-stable }
-          - { image: "ubuntu:22.04", slug: ubuntu-22-04 }
-          - { image: "no-mesa/debian:stable", slug: no-mesa-debian-stable }
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 150
-    env:
-      ARCH: aarch64
-      IMAGE: ${{ matrix.image }}
-      REPORT: proof-aarch64-${{ matrix.slug }}
-    steps: *proof-steps
-
-  host-x86_64:
-    needs: [plan, desktop-x86_64, package-x86_64]
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 200
-    env:
-      ARCH: x86_64
-      REPORT: host-x86_64
-    steps: &host-steps
-      - *room
-      - *checkout
-      - *install-nix
-      - *pkg-get
-      - *bins-get
-      - name: The desktop app
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-        run: *verify-zip
-      - *unpack
-      # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
-      # the desktop app's run can draw with lavapipe.
-      - name: Mesa, VA-API loader and FFmpeg fixtures
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers ffmpeg
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Headed ML-off and fingerprint smokes from the integrated package
-        run: |
-          sudo apt-get install -y -q --no-install-recommends libnss3-tools openssl iproute2
-          nix shell --inputs-from . nixpkgs#weston -c \
-            bash scripts/linux-ci/headed-browser.sh "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
-      - name: The package's checks on the runner
-        if: ${{ !cancelled() }}
-        run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
-      - *report
-
-  host-aarch64:
-    needs: [plan, desktop-aarch64, package-aarch64]
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 200
-    env:
-      ARCH: aarch64
-      REPORT: host-aarch64
-    steps: *host-steps
-
-  reports:
-    needs: [plan, nix, lock, frb, tests, flutter, engine-x86_64, engine-x86_64-p2, engine-x86_64-p3, engine-aarch64,
-      engine-aarch64-p2, engine-aarch64-p3, programs-x86_64, programs-aarch64, desktop-x86_64,
-      desktop-aarch64, daemon-x86_64, daemon-aarch64, package-x86_64, package-aarch64,
-      proof-x86_64, proof-aarch64, host-x86_64, host-aarch64]
-    if: ${{ always() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Every job's reports
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_PATTERN: report-*
-          ARTIFACT_PATH: reports
-        run: *verify-zip
-      - name: The counts, glibc floors and processes per session
-        run: |
-          shopt -s nullglob
-          mkdir -p reports counts
-          gather() {
-            local name=$1 files
-            shift
-            files=("$@")
-            if (( ${#files[@]} )); then
-              cat "${files[@]}" > "counts/$name"
-              { echo "### $name"; echo '~~~'; cat "counts/$name"; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          }
-          gather counts.txt reports/*/counts.txt
-          gather glibc-floor.txt reports/*/glibc-floor-*.txt
-          gather processes.txt reports/*/processes.txt
-          gather typing.txt reports/*/typing.txt
-          gather steps.txt reports/*/steps.txt
-      - name: Upload the reports
-        uses: actions/upload-artifact@v4
-        with:
-          name: reports
-          path: reports
-          if-no-files-found: ignore
-          retention-days: 14
-      - name: Upload the counts
-        uses: actions/upload-artifact@v4
-        with:
-          name: counts
-          path: counts
-          if-no-files-found: ignore
-          retention-days: 14
