@@ -30,13 +30,13 @@ chmod 0755 "$cage"
 } > "$report/runner.txt"
 # Leave all single-input budgets unchanged. Both lanes use the same binary and fixtures.
 failed=0
-for lane in blend-surfaces opaque-surfaces; do
+for lane in full-backdrop clipped-backdrop; do
     dir="$report/$lane"
     mkdir "$dir"
     launch="$dir/launch-desktop"
     printf '#!/bin/sh\n' > "$launch"
-    if [[ $lane == blend-surfaces ]]; then
-        echo 'export GPUI_TEST_BLEND_SURFACES=1' >> "$launch"
+    if [[ $lane == clipped-backdrop ]]; then
+        echo 'export GPUI_TEST_CLIP_VIDEO_BACKDROP=1' >> "$launch"
     fi
     printf 'exec %s "$@"\n' "$app/kanto-desktop-native" >> "$launch"
     chmod 755 "$launch"

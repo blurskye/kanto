@@ -745,6 +745,46 @@ impl BladeRenderer {
         );
 
         profiling::scope!("render pass");
+        #[cfg(target_os = "linux")]
+        let opaque_surface = match scene.surfaces.as_slice() {
+            [surface]
+                if std::env::var_os("GPUI_TEST_CLIP_VIDEO_BACKDROP").is_some()
+                    && self.gpu.device_information().is_software_emulated
+                    && self.surfaces.sampled(&surface.source).is_some() =>
+            {
+                let size = self.surface_config.size;
+                let clip = surface.bounds.intersect(&surface.content_mask.bounds);
+                // Leave a margin inside the actual opaque coverage. Scissors
+                // use integer coordinates; the video bounds can be fractional.
+                let left =
+                    ((clip.left().0.ceil() as i32).saturating_add(1)).clamp(0, size.width as i32);
+                let top =
+                    ((clip.top().0.ceil() as i32).saturating_add(1)).clamp(0, size.height as i32);
+                let right =
+                    ((clip.right().0.floor() as i32).saturating_sub(1)).clamp(0, size.width as i32);
+                let bottom = ((clip.bottom().0.floor() as i32).saturating_sub(1))
+                    .clamp(0, size.height as i32);
+                let rect = |x, y, right: i32, bottom: i32| gpu::ScissorRect {
+                    x,
+                    y,
+                    w: (right - x) as u32,
+                    h: (bottom - y) as u32,
+                };
+                (left < right && top < bottom).then(|| {
+                    (
+                        surface.order,
+                        rect(0, 0, size.width as i32, size.height as i32),
+                        [
+                            rect(0, 0, size.width as i32, top),
+                            rect(0, top, left, bottom),
+                            rect(right, top, size.width as i32, bottom),
+                            rect(0, bottom, size.width as i32, size.height as i32),
+                        ],
+                    )
+                })
+            }
+            _ => None,
+        };
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         let mut local_draws = smallvec::SmallVec::<[Arc<dyn Fn() + Send + Sync>; 1]>::new();
         for batch in scene.batches() {
@@ -759,6 +799,17 @@ impl BladeRenderer {
                             b_quads: instance_buf,
                         },
                     );
+                    #[cfg(target_os = "linux")]
+                    if let Some((surface_order, full, visible)) = &opaque_surface
+                        && quads.last().is_some_and(|quad| quad.order < *surface_order)
+                    {
+                        for rect in visible.iter().filter(|rect| rect.w != 0 && rect.h != 0) {
+                            encoder.set_scissor_rect(rect);
+                            encoder.draw(0, 4, 0, quads.len() as u32);
+                        }
+                        encoder.set_scissor_rect(full);
+                        continue;
+                    }
                     encoder.draw(0, 4, 0, quads.len() as u32);
                 }
                 PrimitiveBatch::Shadows(shadows) => {
@@ -1055,9 +1106,23 @@ impl BladeRenderer {
             Some(submitted),
             Some(wait_started),
             Some(waited),
-        ) = (trace, acquire_started, acquired, submit_started, submitted, wait_started, waited)
-        {
-            trace.finish(acquire_started, acquired, submit_started, submitted, wait_started, waited);
+        ) = (
+            trace,
+            acquire_started,
+            acquired,
+            submit_started,
+            submitted,
+            wait_started,
+            waited,
+        ) {
+            trace.finish(
+                acquire_started,
+                acquired,
+                submit_started,
+                submitted,
+                wait_started,
+                waited,
+            );
         }
     }
 }
