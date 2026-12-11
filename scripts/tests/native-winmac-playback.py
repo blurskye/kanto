@@ -51,11 +51,9 @@ def wait(check, description, timeout=30):
 def trace(path):
     if not path.exists():
         return []
-    return [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.endswith("}")
-    ]
+    # The desktop may be writing the final record as we read the trace.
+    complete_records = path.read_bytes().split(b"\n")[:-1]
+    return [json.loads(line) for line in complete_records]
 
 
 def fixture(video, stack):
