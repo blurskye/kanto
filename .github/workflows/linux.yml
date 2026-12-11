@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-fixed]
+    branches: [kanto/zc-int2-linux-package-remap]
 
 permissions:
   contents: read
@@ -580,6 +580,19 @@ jobs:
       - *lock-use
       - name: agentfox, the latency tool, the input tool and hwprobe
         run: bash scripts/linux-ci/round.sh programs "$ARCH" "$OUT"
+      - name: Check stripped Linux release binaries for Nix store paths
+        run: |
+          set -euo pipefail
+          for binary in agentfox kanto-browser-latency kanto-browser-input hwprobe; do
+            file="$OUT/bins-$ARCH/$binary"
+            test -x "$file"
+            strings -a "$file" > "$RUNNER_TEMP/$binary.strings"
+            if grep -F /nix/store/ "$RUNNER_TEMP/$binary.strings"; then
+              echo "::error::$ARCH $binary contains a Nix store path"
+              exit 1
+            fi
+            echo "$ARCH $binary: no Nix store paths"
+          done
       - name: Upload them
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
