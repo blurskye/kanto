@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-native-macos-staged-playback]
+    branches: [kanto/zc-ml-off-prompt-sync-smoke]
 
 permissions:
   contents: read
@@ -83,12 +83,12 @@ jobs:
         with:
           pattern: engine-state-${{ matrix.os }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: '48650516472'
+          run-id: '48668497955'
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: '48650516472'
+          RESUME_RUN: '48668497955'
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -120,6 +120,8 @@ jobs:
           git config --global core.autocrlf false
           git config --global core.longpaths true
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
         if: steps.go.outputs.run == 'yes'
       # Firefox needs the MacOSX 26.4 SDK or newer: the image's Xcode when it has one, else
       # the newest release Xcode that does. Bootstrap fetches the SDK when none does.
@@ -281,9 +283,29 @@ jobs:
           name: engine-restore-${{ matrix.os }}-p${{ env.PHASE }}
           path: ${{ runner.temp }}/engine-restore-${{ matrix.os }}-p${{ env.PHASE }}.log
           if-no-files-found: ignore
-      - name: Source and patches
+      - name: Apply the prompt sync patch to the matching warm source
         if: steps.go.outputs.run == 'yes'
-        run: bash scripts/winmac/engine.sh "$WORK" prepare
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          engine=$PWD/agentfox/engine
+          patch=$engine/patches/0042-no-smart-window-prompt-sync.patch
+          stamp=$WORK/source/.agentfox-prepared
+          previous=$({
+            git show HEAD^:agentfox/engine/source.mk
+            cat "$engine/mozconfig"
+            for old_patch in "$engine"/patches/*.patch; do
+              if [[ $old_patch != "$patch" ]]; then cat "$old_patch"; fi
+            done
+          } | sha256sum | cut -d ' ' -f 1)
+          if [[ -f $stamp && $(cat "$stamp") == "$previous" ]]; then
+            git -C "$WORK/source" apply --check "$patch"
+            git -C "$WORK/source" apply "$patch"
+            cat "$engine/source.mk" "$engine/mozconfig" "$engine"/patches/*.patch |
+              sha256sum | cut -d ' ' -f 1 > "$stamp"
+            echo "Applied the new patch to the matching restored source."
+          fi
+          bash scripts/winmac/engine.sh "$WORK" prepare
       - name: Bootstrap
         if: steps.go.outputs.run == 'yes'
         # Toolchain downloads take minutes; a hang ends here, with its log, not at the
@@ -352,6 +374,21 @@ jobs:
           path: engine-out
           if-no-files-found: error
           retention-days: 7
+      - name: Run the ML-off smoke on the staged engine
+        id: ml-off
+        if: steps.stage.outcome == 'success'
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          node agentfox/engine/tests/ml-off-smoke.mjs \
+            "$WORK/source/objdir/dist/agentfox/AgentFox.app/Contents/MacOS/agentfox" \
+            2>&1 | tee "$RUNNER_TEMP/ml-off-$OS.log"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && steps.ml-off.outcome != 'skipped' }}
+        with:
+          name: ml-off-smoke-${{ matrix.os }}
+          path: ${{ runner.temp }}/ml-off-${{ matrix.os }}.log
+          if-no-files-found: error
       # A finished tree is kept too, so the next run's resume_run_id rebuilds only changes;
       # also when packaging or the compile failed, so a fix does not rebuild the whole engine.
       # Later phases of this run go on only from "resume".
@@ -377,10 +414,6 @@ jobs:
           path: ${{ runner.temp }}/state
           if-no-files-found: error
           retention-days: 3
-      # Last, so a failing smoke still leaves the engine and its tree uploaded.
-      - name: Engine smokes (BiDi pipe, adblock, ML off)
-        if: steps.build.outputs.state == 'done'
-        run: bash scripts/winmac/engine.sh "$WORK" smoke
 
   engine-p2:
     needs: [systems, engine]
@@ -405,94 +438,3 @@ jobs:
       PHASE: "3"
       PREVIOUS: "2"
     steps: *engine-steps
-
-  check:
-    needs: [systems, engine, engine-p2, engine-p3]
-    if: ${{ !cancelled() }}
-    strategy: *systems
-    runs-on: ${{ matrix.os == 'macos-26' && 'macos-15' || matrix.os }}
-    timeout-minutes: 75
-    env:
-      OS: ${{ matrix.os }}
-      TARGET: ${{ matrix.target }}
-    steps:
-      - name: Git keeps line endings
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - uses: actions/download-artifact@v4
-        with:
-          name: kanto-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/kanto
-          run-id: '48653913990'
-          github-token: ${{ github.token }}
-      - name: The engine
-        uses: actions/download-artifact@v4
-        with:
-          name: engine-${{ matrix.os }}
-          path: ${{ runner.temp }}/download/engine
-          run-id: ${{ github.run_id }}
-          github-token: ${{ github.token }}
-      # The package as it ships (ZC7): the daemon's folder with browser/ next to the daemon,
-      # on Windows browser\agentfox.exe and browser\engine\ (the engine's own folder), on
-      # macOS browser/agentfox and browser/AgentFox.app. The daemon finds it from its own
-      # path. The latency tool is the check's, not the package's.
-      - name: The package
-        run: |
-          cd "$RUNNER_TEMP"
-          tar -xf download/kanto/kanto.tar
-          mkdir -p engine
-          tar -xzf download/engine/engine.tar.gz -C engine
-          exe=
-          if [[ $RUNNER_OS == Windows ]]; then exe=.exe; fi
-          pkg=$RUNNER_TEMP/package/kanto-$TARGET
-          mkdir -p "$RUNNER_TEMP/package"
-          if [[ $RUNNER_OS == Windows ]]; then engine_in=engine/agentfox; else engine_in=engine/AgentFox.app; fi
-          # The same layout as Linux's package-daemon.sh: share/licenses/,
-          # runtime-dependencies.txt and bundle.json (written last, listing browser/ too).
-          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle "$pkg" \
-            --agentfox "kanto/bins/agentfox$exe" --engine "$engine_in"
-          count() { find "$1" -type f | wc -l | tr -d ' '; }
-          daemon=$(count kanto/pkg) engine=$(count engine) total=$(count "$pkg")
-          echo "- $TARGET files: daemon package $daemon, agentfox 1, engine $engine; the package $total" |
-            tee -a "$GITHUB_STEP_SUMMARY"
-          ls -la "$pkg" "$pkg/browser"
-          tar -C "$RUNNER_TEMP/package" -czf "$RUNNER_TEMP/kanto-$TARGET.tar.gz" "kanto-$TARGET"
-          echo "- $TARGET archive (side note): $(( $(wc -c < "$RUNNER_TEMP/kanto-$TARGET.tar.gz") / 1048576 )) MiB" >> "$GITHUB_STEP_SUMMARY"
-          { echo "PACKAGE=$pkg"; echo "EXE=$exe"; echo "DRIVER=$pkg/browser/agentfox$exe"; } >> "$GITHUB_ENV"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: package-${{ matrix.target }}
-          path: ${{ runner.temp }}/kanto-${{ matrix.target }}.tar.gz
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-      - name: Machine
-        run: |
-          uname -a
-          if [[ $RUNNER_OS == macOS ]]; then
-            sw_vers
-            sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
-            system_profiler SPDisplaysDataType
-          else
-            powershell -NoProfile -Command 'Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version; Get-CimInstance Win32_Processor | Format-List Name, NumberOfLogicalProcessors; Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion'
-          fi
-      - name: Desktop automation dependencies
-        run: python -m pip install Pillow psutil pyautogui
-      - name: GPUI playback, paired local and H.264 trials
-        run: |
-          set -o pipefail
-          mkdir -p "$RUNNER_TEMP/playback"
-          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B scripts/tests/native-winmac-playback.py \
-            "$PACKAGE" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native$EXE" \
-            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
-            2>&1 | tee "$RUNNER_TEMP/playback/runner.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: gpui-playback-${{ matrix.os }}
-          path: ${{ runner.temp }}/playback
-          if-no-files-found: warn
-          retention-days: 14

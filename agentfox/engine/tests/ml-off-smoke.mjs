@@ -268,6 +268,18 @@ try {
     failures.push("the ML engine did not refuse to start: " + engine);
   }
 
+  // Check the explicit request as well as the background changes poll below.
+  const prompts = await inChrome([
+    "(async () => {",
+    "  const { RemoteSettings } = ChromeUtils.importESModule(",
+    '    "resource://services-settings/remote-settings.sys.mjs");',
+    '  const client = RemoteSettings("ai-window-prompts");',
+    "  await client.sync();",
+    "  return (await client.get({ forceSync: true })).length;",
+    "})()",
+  ]);
+  assert.equal(prompts, 0, "Smart Window prompts are unavailable with ML off");
+
   // A page, an address form and a PDF, in several tabs.
   const tabs = {};
   for (const path of ["/", "/form", "/doc.pdf", "/", "/form"]) {
