@@ -170,13 +170,14 @@ pub async fn run(options: Options) -> Result<bool> {
         audio: Audio::default(),
         stream_encoder: None,
     };
-    run.sequential().await;
+    run.sequential().await?;
     run.parallel().await;
     run.same_profile().await;
     run.kill_part("kill_engine", false).await;
     run.kill_part("kill_cage", true).await;
     run.while_streaming().await;
     // Counted before the daemon is killed: its new self starts from nothing.
+    run.reconnect_for_counts().await?;
     run.leaks.after = run.counts_after().await;
     run.daemon_kill().await;
     run.page_check(&fixture).await;
@@ -837,6 +838,16 @@ impl Run {
         .await;
     }
 
+    /// Compare a fresh test connection on both sides of the launch workload.
+    /// Parallel requests leave extra idle connections in the client's HTTP pool.
+    /// Dropping that pool lets the daemon close its peers before we count.
+    async fn reconnect_for_counts(&mut self) -> Result<()> {
+        self.connection = connect()
+            .await
+            .context("Could not renew the launch check connection")?;
+        Ok(())
+    }
+
     /// The daemon's counts once they stopped changing, at most [`SETTLE_LIMIT`].
     async fn settled_counts(&self) -> Option<Counts> {
         let deadline = Instant::now() + SETTLE_LIMIT;
@@ -867,7 +878,7 @@ impl Run {
         }
     }
 
-    async fn sequential(&mut self) {
+    async fn sequential(&mut self) -> Result<()> {
         let mut scenario = Scenario::new("sequential");
         let profile = self.profiles[0].clone();
         for cycle in 0..self.options.cycles {
@@ -884,6 +895,7 @@ impl Run {
             let sample = (cycle + 1).is_multiple_of(10);
             if cycle == 0 {
                 // After the first browser, so what a daemon makes once does not count.
+                self.reconnect_for_counts().await?;
                 self.leaks.before = self.settled_counts().await;
             } else if sample {
                 if let Some(counts) = procs::counts(self.daemon) {
@@ -900,6 +912,7 @@ impl Run {
             }
         }
         self.scenarios.push(scenario);
+        Ok(())
     }
 
     async fn parallel(&mut self) {

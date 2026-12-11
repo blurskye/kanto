@@ -1,7 +1,7 @@
-name: Linux container and host smoke retry
+name: Linux supervised package recovery matrix
 on:
   push:
-    branches: [kanto/zc-int2-linux-smoke-verified]
+    branches: [kanto/zc-int2-linux-recovery-matrix]
 
 permissions:
   contents: read
@@ -14,7 +14,7 @@ env:
   OUT: /af/out
   PORTABLE_RUN: '48740249893'
   PACKAGE_RUN: '48761913317'
-  DESKTOP_RUN: '48744297124'
+  DESKTOP_RUN: '48761913317'
 
 defaults:
   run:
