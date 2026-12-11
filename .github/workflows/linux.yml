@@ -30,29 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [linux-ci]
-  workflow_dispatch:
-    inputs:
-      targets:
-        description: Only these architectures, comma-separated (x86_64, aarch64); empty for both
-        required: false
-        default: ""
-      tests:
-        description: Run the cargo and Python tests
-        type: boolean
-        default: true
-      resume_run_id:
-        description: Build the engines on from this run's objdirs
-        required: false
-        default: ""
-      engine_run_id:
-        description: Skip the engine builds and package this run's engines
-        required: false
-        default: ""
-      nix_run_id:
-        description: Use this run's Nix store export instead of making one
-        required: false
-        default: ""
+    branches: [kanto/zc-int2-linux]
 
 permissions:
   contents: read
@@ -71,14 +49,13 @@ defaults:
 jobs:
   # The architectures this run covers: both, or the ones named in "targets".
   plan:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.pick.outputs.targets }}
     steps:
       - id: pick
         env:
-          TARGETS: ${{ inputs.targets }}
+          TARGETS: ${{ 'x86_64,aarch64' }}
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -95,7 +72,6 @@ jobs:
 
   nix:
     needs: plan
-    if: inputs.nix_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -201,7 +177,7 @@ jobs:
 
   tests:
     needs: [plan, lock, frb]
-    if: ${{ !cancelled() && inputs.tests && needs.lock.result == 'success' }}
+    if: ${{ !cancelled() && true && needs.lock.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -256,7 +232,7 @@ jobs:
   # without the shell's Android SDK.
   flutter:
     needs: [plan, frb]
-    if: ${{ !cancelled() && inputs.tests }}
+    if: ${{ !cancelled() && true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -307,7 +283,7 @@ jobs:
 
   engine-x86_64:
     needs: [plan, nix]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -324,18 +300,18 @@ jobs:
           name: engine-state-${{ env.ARCH }}-p${{ env.PREVIOUS }}
           path: ${{ runner.temp }}/previous
       - name: The earlier run's states
-        if: env.PHASE == '1' && inputs.resume_run_id != ''
+        if: env.PHASE == '1' && '48227566257' != ''
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: engine-state-${{ env.ARCH }}-p*
           path: ${{ runner.temp }}/earlier
-          run-id: ${{ inputs.resume_run_id }}
+          run-id: ${{ '48227566257' }}
           github-token: ${{ github.token }}
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ inputs.resume_run_id }}
+          RESUME_RUN: ${{ '48227566257' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID
@@ -375,7 +351,7 @@ jobs:
         with: &nix-export-with
           name: nix-store
           path: /af/nix-ci
-          run-id: ${{ inputs.nix_run_id != '' && inputs.nix_run_id || github.run_id }}
+          run-id: ${{ '' != '' && '' || github.run_id }}
           github-token: ${{ github.token }}
       - name: Use it
         if: steps.go.outputs.run == 'yes'
@@ -453,7 +429,7 @@ jobs:
 
   engine-x86_64-p2:
     needs: [plan, engine-x86_64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -465,7 +441,7 @@ jobs:
 
   engine-x86_64-p3:
     needs: [plan, engine-x86_64-p2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -477,7 +453,7 @@ jobs:
 
   engine-aarch64:
     needs: [plan, nix]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -489,7 +465,7 @@ jobs:
 
   engine-aarch64-p2:
     needs: [plan, engine-aarch64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -501,7 +477,7 @@ jobs:
 
   engine-aarch64-p3:
     needs: [plan, engine-aarch64-p2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.engine_run_id == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -651,7 +627,7 @@ jobs:
         with:
           name: engine-${{ env.ARCH }}
           path: /af/in/engine
-          run-id: ${{ inputs.engine_run_id != '' && inputs.engine_run_id || github.run_id }}
+          run-id: ${{ '' != '' && '' || github.run_id }}
           github-token: ${{ github.token }}
       - name: The programs
         uses: actions/download-artifact@v4
