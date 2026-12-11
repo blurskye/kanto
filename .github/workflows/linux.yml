@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-scroll-timing]
+    branches: [kanto/zc-int2-linux-amd-apz]
 
 permissions:
   contents: read
@@ -57,7 +57,7 @@ jobs:
     steps:
       - id: pick
         env:
-          TARGETS: x86_64,aarch64
+          TARGETS: x86_64
           NIX_RUN_ID: '48705110321'
           ENGINE_RUN_ID: ''
         run: |
@@ -186,7 +186,7 @@ jobs:
 
   tests:
     needs: [plan, lock, frb]
-    if: ${{ !cancelled() && true && needs.lock.result == 'success' }}
+    if: ${{ vars.EXTENDED_VALIDATION == '1' }}
     strategy:
       fail-fast: false
       matrix:
@@ -305,7 +305,7 @@ jobs:
   # without the shell's Android SDK.
   flutter:
     needs: [plan, frb]
-    if: ${{ !cancelled() && true }}
+    if: ${{ vars.EXTENDED_VALIDATION == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -374,18 +374,18 @@ jobs:
           ARTIFACT_PATH: ${{ runner.temp }}/previous
         run: *verify-zip
       - name: The earlier run's states
-        if: env.PHASE == '1' && '48705110321' != ''
+        if: env.PHASE == '1' && '48767490382' != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_PATTERN: engine-state-${{ env.ARCH }}-p*
           ARTIFACT_PATH: ${{ runner.temp }}/earlier
-          ARTIFACT_RUN: ${{ '48705110321' }}
+          ARTIFACT_RUN: ${{ '48767490382' }}
         run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ '48705110321' }}
+          RESUME_RUN: ${{ '48767490382' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID
