@@ -218,6 +218,37 @@ def leader(key):
 
 def open_page(url):
     leader("n")
+    navigate(url)
+
+
+def dismiss_local_network_prompt():
+    # The hosted agent sometimes asks to discover LAN peers. Our owned
+    # fixture uses loopback, so deny that prompt without granting LAN access.
+    folder = Path(__file__).parent
+    screen = ImageGrab.grab()
+    try:
+        sentence = gui.locate(str(folder / "macos-local-network-prompt.png"), screen,
+                              grayscale=True)
+        if sentence is None:
+            return False
+        left = max(0, sentence.left - 35)
+        top = sentence.top + 55
+        region = screen.crop((left, top, sentence.left + 120, sentence.top + 130))
+        button = gui.locate(str(folder / "macos-deny-local-network.png"), region,
+                            grayscale=True)
+    except gui.ImageNotFoundException:
+        return False
+    if button is None:
+        return False
+    x, y = gui.center(button)
+    size = gui.size()
+    gui.click(round((left + x) * size.width / screen.width),
+              round((top + y) * size.height / screen.height))
+    print("Dismissed the hosted local-network prompt without granting access.", flush=True)
+    return True
+
+
+def navigate(url):
     leader("a")
     gui.hotkey("ctrl" if launch.WINDOWS else "command", "a")
     gui.write(url, interval=0.02)
@@ -356,8 +387,15 @@ def run_trial(package, app, mode, out, video):
             fix_macos_viewport(process.pid)
         open_page(url)
         app_trace = out / "app.jsonl"
-        wait(lambda: positions and positions[-1]["video"] > 0,
-             "the GPUI browser did not navigate to the playing fixture", 45)
+        def playing():
+            if positions and positions[-1]["video"] > 0:
+                return True
+            if not launch.WINDOWS and dismiss_local_network_prompt():
+                time.sleep(0.5)
+                navigate(url)
+            return False
+
+        wait(playing, "the GPUI browser did not navigate to the playing fixture", 45)
         area = wait(lambda: next((row["area"] for row in reversed(trace(app_trace))
                                   if "area" in row), None), "GPUI did not show the browser panel")
         if mode == "local":

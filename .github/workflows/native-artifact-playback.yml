@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-native-macos-software-bindings-playback]
+    branches: [kanto/zc-native-macos-software-bindings-retry]
 permissions:
   contents: read
   actions: read
@@ -71,6 +71,17 @@ jobs:
             "$RUNNER_TEMP/package" "$RUNNER_TEMP/desktop/kanto-desktop-native" \
             "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
             2>&1 | tee playback/runner.log
+      - name: Collect recent AgentFox and GPUI crash reports
+        if: always()
+        shell: bash
+        run: |
+          directory="$HOME/Library/Logs/DiagnosticReports"
+          if [[ -d $directory ]]; then
+            mkdir -p "$RUNNER_TEMP/playback/crashes"
+            find "$directory" -maxdepth 2 -type f -mmin -30 \
+              \( -iname 'agentfox*' -o -iname 'kanto*' \) \
+              -exec cp {} "$RUNNER_TEMP/playback/crashes/" \;
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
