@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-present-release]
+    branches: [kanto/zc-int2-linux-stream-keepalive]
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
         env:
           TARGETS: x86_64,aarch64
           NIX_RUN_ID: '48705110321'
-          ENGINE_RUN_ID: ''
+          ENGINE_RUN_ID: '48805674972'
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -620,7 +620,7 @@ jobs:
 
   desktop-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ vars.REBUILD_SEALED_LINUX_DESKTOP == '1' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.lock.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -648,7 +648,7 @@ jobs:
 
   desktop-aarch64:
     needs: [plan, nix, lock]
-    if: ${{ vars.REBUILD_SEALED_LINUX_DESKTOP == '1' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.lock.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -696,7 +696,7 @@ jobs:
 
   package-x86_64:
     needs: [plan, nix, engine-x86_64, engine-x86_64-p2, engine-x86_64-p3, programs-x86_64, daemon-x86_64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -756,7 +756,7 @@ jobs:
 
   package-aarch64:
     needs: [plan, nix, engine-aarch64, engine-aarch64-p2, engine-aarch64-p3, programs-aarch64, daemon-aarch64, package-x86_64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -787,11 +787,12 @@ jobs:
       - *checkout
       - *install-nix
       - &pkg-get
-        name: The package
+        name: The sealed production package
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: pkg-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48805674972'
         run: *verify-zip
       - &bins-get
         name: The latency and input tools
@@ -825,8 +826,8 @@ jobs:
     steps: *proof-steps
 
   host-x86_64:
-    needs: [plan, desktop-x86_64, package-x86_64]
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
+    needs: [plan, desktop-x86_64]
+    if: ${{ !cancelled() && needs.desktop-x86_64.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
@@ -839,12 +840,10 @@ jobs:
       - *pkg-get
       - *bins-get
       - name: The desktop app
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: '48802642847'
         run: *verify-zip
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
@@ -868,8 +867,8 @@ jobs:
       - *report
 
   host-aarch64:
-    needs: [plan, desktop-aarch64, package-aarch64]
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
+    needs: [plan, desktop-aarch64]
+    if: ${{ !cancelled() && needs.desktop-aarch64.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 200
     env:
