@@ -1,7 +1,7 @@
 name: GPUI playback desktop with renderer tracing
 on:
   push:
-    branches: [kanto/zc-native-macos-software-release-desktop]
+    branches: [kanto/zc-native-macos-software-release-desktop-retry]
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,7 @@ jobs:
         shell: bash
     env:
       KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
+      CARGO_TERM_COLOR: never
     steps:
       - name: Keep repository line endings
         run: git config --global core.autocrlf false

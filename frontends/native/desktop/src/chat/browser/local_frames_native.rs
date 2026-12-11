@@ -59,7 +59,7 @@ impl LocalPicture {
         ) {
             Ok(surface) => Some(surface),
             Err(error) => {
-                tracing::warn!(%error, "could not prepare a native browser picture");
+                eprintln!("browser: could not prepare a native picture: {error}");
                 state.fail();
                 None
             }
