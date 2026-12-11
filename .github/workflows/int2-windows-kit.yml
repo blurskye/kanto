@@ -2,7 +2,7 @@ name: Windows GPU rental kit and software dry-run
 
 on:
   push:
-    branches: [kanto/zc-int2-windows-kit]
+    branches: [kanto/zc-int2-windows-kit-tip]
 
 permissions:
   contents: read
@@ -22,82 +22,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13.9"
-      - name: Use the integrated Windows daemon and GPUI app
+      # The source tip differs from the integrated build only in observe.py.
+      - name: Download and verify the unchanged integrated binaries
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: kanto-windows-2025
-          ARTIFACT_PATH: ${{ runner.temp }}/inputs/daemon
-          ARTIFACT_RUN: '48705319789'
-        run: &verify-zip |
-          python_bin=python3
-          if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
-          "$python_bin" - <<'PY'
-          """Use the public Actions digest to verify every ZIP before extraction."""
-          import fnmatch
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          import tempfile
-          import zipfile
-          from pathlib import Path
-
-          def main():
-              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
-              run = os.environ.get("ARTIFACT_RUN") or os.environ["GITHUB_RUN_ID"]
-              destination = Path(os.environ["ARTIFACT_PATH"])
-              name = os.environ.get("ARTIFACT_NAME")
-              pattern = os.environ.get("ARTIFACT_PATTERN")
-              curl = ["curl", "-fsSL", "--retry", "3", "--max-time", "1200",
-                      "-H", f"Authorization: Bearer {os.environ['GH_TOKEN']}",
-                      "-H", "Accept: application/vnd.github+json"]
-              page = 1
-              matches = []
-              while True:
-                  url = f"{api}/runs/{run}/artifacts?per_page=100&page={page}"
-                  artifacts = json.loads(subprocess.check_output([*curl, url]))["artifacts"]
-                  for artifact in artifacts:
-                      artifact_name = artifact["name"]
-                      matches_name = artifact_name == name if name else fnmatch.fnmatchcase(artifact_name, pattern)
-                      if not artifact["expired"] and matches_name:
-                          matches.append(artifact)
-                  if len(artifacts) < 100:
-                      break
-                  page += 1
-
-              if not matches or (name and len(matches) != 1):
-                  raise SystemExit(f"Expected artifacts matching {name or pattern!r} in run {run}, got {len(matches)}")
-              destination.mkdir(parents=True, exist_ok=True)
-              with tempfile.TemporaryDirectory(dir=destination.parent) as work:
-                  archive = Path(work) / "artifact.zip"
-                  for artifact in matches:
-                      artifact_name = artifact["name"]
-                      identifier = artifact["id"]
-                      expected = artifact["digest"]
-                      if not expected or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
-                          raise SystemExit(f"GitHub has not provided a SHA-256 digest for {artifact_name} ({identifier})")
-                      subprocess.run([*curl, "-o", str(archive), f"{api}/artifacts/{identifier}/zip"], check=True)
-                      with archive.open("rb") as data:
-                          actual = "sha256:" + hashlib.file_digest(data, "sha256").hexdigest()
-                      if actual != expected:
-                          raise SystemExit(f"{artifact_name} ({identifier}) expected {expected}, got {actual}")
-                      print(f"Verified {artifact_name} ({identifier}): {expected}", flush=True)
-                      target = destination / artifact_name if pattern else destination
-                      with zipfile.ZipFile(archive) as package:
-                          package.extractall(target)
-                      archive.unlink()
-
-          if __name__ == "__main__":
-              main()
-          PY
-      - name: Use the integrated Windows engine
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: engine-windows-2025
-          ARTIFACT_PATH: ${{ runner.temp }}/inputs/engine
-          ARTIFACT_RUN: '48705319789'
-        run: *verify-zip
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p inputs
+          download() {
+            local id=$1 digest=$2 dest=$3
+            curl -fsSL --retry 2 --max-time 480 -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/blurskye/kanto/actions/artifacts/$id/zip" -o "inputs/$dest.zip"
+            printf '%s  %s\n' "$digest" "inputs/$dest.zip" | sha256sum -c -
+            python -m zipfile -e "inputs/$dest.zip" "inputs/$dest"
+          }
+          download 16488110240 c3c4c327dfc8e50139924ad9366021068ab2b234b9243dcb682d2296a09913af engine
+          download 16485603307 72702d694e18c39a9552dcbdf0775abb94fc77acf9c68951f25259b32e139700 daemon
       - name: Assemble the self-contained Windows kit
         run: |
           set -euo pipefail

@@ -205,7 +205,28 @@ def configure_engine_logging(post, data, out, software):
     (folder / "user.js").write_text("\n".join(prefs) + "\n", encoding="utf-8")
 
 
-def measure(cpu, app_trace, expected, workload):
+def settled_capture_size(app_trace, expected):
+    pictures = {}
+    for row in trace(app_trace):
+        picture = row.get("picture", {})
+        if picture.get("captured"):
+            pictures.setdefault(picture["captured"], picture)
+    if not pictures:
+        return None
+
+    latest = next(reversed(pictures.values()))["drawn"]
+    recent = [p for p in pictures.values() if p["drawn"] >= latest - 1_250_000]
+    if latest - recent[0]["drawn"] < 700_000 or now_us() - latest >= 500_000:
+        return None
+    if any((p["relayed"] == 0) != (expected == "local") for p in recent):
+        return None
+    sizes = {(p["width"], p["height"]) for p in recent}
+    if len(sizes) == 1:
+        return sizes.pop()
+    return None
+
+
+def measure(cpu, app_trace, expected, workload, capture_size):
     before = sum(cpu.cpu_times()[:2])
     start = now_us()
     if workload == "scroll+video":
@@ -230,6 +251,9 @@ def measure(cpu, app_trace, expected, workload):
     if paths != {expected} or len(pictures) < 10:
         raise RuntimeError(f"{workload}: expected sustained {expected} playback; "
                            f"saw {paths} and {len(pictures)} paints")
+    sizes = {(p["width"], p["height"]) for p in pictures.values()}
+    if sizes != {capture_size}:
+        raise RuntimeError(f"{workload}: capture changed from {capture_size} to {sorted(sizes)}")
     ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
     if min(ages) < 0:
         raise RuntimeError("the capture and paint clocks differ")
@@ -239,7 +263,7 @@ def measure(cpu, app_trace, expected, workload):
             event["kind"] == "wheel" and start <= event["sent"] < end
             for row in records if (event := row.get("input"))
         ),
-        "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
+        "capture_sizes": [capture_size],
         "paints_per_second": len(pictures) * 1_000_000 / (end - start),
         "capture_to_paint_ms_p50": statistics.median(ages),
         "capture_to_paint_ms_p95": statistics.quantiles(ages, n=20, method="inclusive")[18],
@@ -345,21 +369,19 @@ def run_trial(package, app, mode, out, video, software):
                  in (out / "desktop.log").read_text(errors="replace"),
                  "the engine did not explicitly refuse the admitted desktop")
         expected = "local" if mode == "local" else "h264"
-        wait(lambda: any(
-            picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
-            for row in trace(app_trace) if (picture := row.get("picture"))
-        ), f"the GPUI window did not draw a timed {expected} frame")
+        capture_size = wait(lambda: settled_capture_size(app_trace, expected),
+                            f"the {expected} capture did not settle at one size")
         window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
         left, top, right, bottom = page_rect(window, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
         cpu = psutil.Process(process.pid)
         start_video = positions[-1]["video"]
-        idle_end, idle = measure(cpu, app_trace, expected, "idle+video")
+        idle_end, idle = measure(cpu, app_trace, expected, "idle+video", capture_size)
         idle_page = wait(lambda: positions[-1] if positions[-1]["at"] >= idle_end else None,
                          "no idle video progress sample")
         if idle_page["video"] == start_video or idle["wheel_events_sent"]:
             raise RuntimeError("idle trial did not play video without wheel input")
-        end, scroll = measure(cpu, app_trace, expected, "scroll+video")
+        end, scroll = measure(cpu, app_trace, expected, "scroll+video", capture_size)
 
         def settled_position():
             recent = positions[-4:]
@@ -505,6 +527,8 @@ def run_pairs(package, desktop, output, video, software):
             raise RuntimeError("the two trials did not have a matched viewport")
         if local["renderer"] != encoded["renderer"]:
             raise RuntimeError("GPUI used different renderers for the two paths")
+        if local["phases"]["scroll+video"]["capture_sizes"] != encoded["phases"]["scroll+video"]["capture_sizes"]:
+            raise RuntimeError("the two trials did not use the same capture size")
         results.append(records)
         (output / "pairs.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
         print(f"Pair {index + 1}: viewport, row-750 screenshots and native release/reuse passed.",
@@ -535,11 +559,6 @@ def summarize(output, pairs, refusal, issues):
                   f"Matched row-750 screenshot pairs: {len(pairs)}",
                   "Ordered native slot reuses: "
                   + str(sum(pair["local"]["ordered_native_slot_reuses"] for pair in pairs))]
-        variable = sum(any(pair["local"]["phases"][phase]["capture_sizes"]
-                           != pair["h264"]["phases"][phase]["capture_sizes"]
-                           for phase in ("idle+video", "scroll+video")) for pair in pairs)
-        if variable:
-            table.append(f"Capture size varied between paths in {variable} pair(s); see pairs.json.")
     if refusal:
         table.append("Explicit refusal: H.264 continued painting and passed its own row-750 screenshot.")
     for mode in ("h264", "refusal"):
