@@ -144,6 +144,7 @@ pub(super) fn taken(
 }
 
 /// A live picture on its way to the screen: the engine's times, then this window's.
+#[derive(Clone)]
 pub(super) struct Picture {
     pub(super) timing: Option<BrowserVideoTiming>,
     pub(super) received: u64,
@@ -153,6 +154,37 @@ pub(super) struct Picture {
     pub(super) skipped: u32,
     pub(super) width: u32,
     pub(super) height: u32,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn direct_feedback(picture: &Picture) -> Option<Box<dyn FnOnce(u64) + Send>> {
+    let capture = picture.timing.as_ref()?.captured;
+    Some(Box::new(move |at| {
+        write(&json!({ "presented": { "captured": capture, "at": at } }))
+    }))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn direct_submission(picture: Option<&Picture>, at: u64) {
+    let Some(picture) = picture else { return };
+    let timing = picture.timing.as_ref();
+    if let Some(timing) = timing {
+        write(&json!({ "submitted": { "captured": timing.captured, "at": at, "direct": true } }));
+    }
+    write(&json!({ "picture": {
+        "captured": timing.map(|timing| timing.captured),
+        "encoded": timing.map(|timing| timing.encoded),
+        "relayed": timing.map(|timing| timing.relayed),
+        "received": picture.received,
+        "decode_started": picture.decode_started,
+        "decoded": picture.decoded,
+        "taken": picture.taken,
+        "drawn": at,
+        "direct": true,
+        "skipped": picture.skipped,
+        "width": picture.width,
+        "height": picture.height,
+    } }));
 }
 
 /// While tracing, an element that notes when it is painted the picture as drawn, and

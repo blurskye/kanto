@@ -3266,6 +3266,15 @@ impl Window {
     ///
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, source: crate::SurfaceSource) {
+        self.paint_video_surface(bounds, source, None);
+    }
+
+    pub(crate) fn paint_video_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        source: crate::SurfaceSource,
+        live_stream: Option<u64>,
+    ) {
         use crate::PaintSurface;
 
         self.invalidator.debug_assert_paint();
@@ -3278,7 +3287,37 @@ impl Window {
             bounds,
             content_mask,
             source,
+            live_stream,
         });
+    }
+
+    /// Offers a decoded frame to a separately presented platform surface. Returns
+    /// false when the caller should invalidate the element and draw it normally.
+    #[cfg(target_os = "linux")]
+    pub fn present_live_dmabuf(
+        &mut self,
+        view: EntityId,
+        stream: u64,
+        picture: crate::DmabufSurface,
+        submitted: Box<dyn FnOnce(Option<u64>)>,
+        presented: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> bool {
+        if !self.is_window_active()
+            || self.invalidator.is_dirty()
+            || !self.invalidator.not_drawing()
+        {
+            return false;
+        }
+        let accepted = self
+            .platform_window
+            .present_live_dmabuf(stream, picture, submitted, presented);
+        if accepted {
+            self.last_live_frame.set(Some(Instant::now()));
+            // Refresh the canvas snapshot on the next parent draw, including
+            // when newly painted chrome has to take over the video region.
+            self.mark_view_dirty(view);
+        }
+        accepted
     }
 
     /// What this window can draw as surfaces besides CoreVideo buffers: dmabufs from

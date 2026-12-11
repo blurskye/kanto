@@ -254,6 +254,14 @@ struct PaintGate {
 }
 
 impl PaintGate {
+    fn painted(&self) {
+        if self.awaiting.replace(false) {
+            if let Some(wake) = self.wake.borrow().as_ref() {
+                wake();
+            }
+        }
+    }
+
     /// While a taken picture waits to be drawn, an element that opens the gate as it is
     /// painted.
     fn element(gate: &Rc<Self>) -> Option<AnyElement> {
@@ -261,18 +269,9 @@ impl PaintGate {
             return None;
         }
         let gate = gate.clone();
-        let element = canvas(
-            |_, _, _| {},
-            move |_, _, _, _| {
-                if gate.awaiting.replace(false) {
-                    if let Some(wake) = gate.wake.borrow().as_ref() {
-                        wake();
-                    }
-                }
-            },
-        )
-        .absolute()
-        .size_full();
+        let element = canvas(|_, _, _| {}, move |_, _, _, _| gate.painted())
+            .absolute()
+            .size_full();
         Some(element.into_any_element())
     }
 }
@@ -2837,6 +2836,12 @@ impl BrowserView {
         replace: impl FnOnce(&mut BrowserPicture, &mut Context<BrowserPicture>) -> Option<Picture>,
     ) -> Option<Picture> {
         let first = !self.picture_live;
+        #[cfg(target_os = "linux")]
+        let same_layout = !first
+            && self
+                .frame_size
+                .is_some_and(|previous| previous.pixels == size.pixels)
+            && self.picture.read(cx).rows == rows;
         if capture_frame_trace() {
             eprintln!(
                 "browser-frame: present viewport={:?} pixels={:?} first={first}",
@@ -2853,14 +2858,60 @@ impl BrowserView {
         let replaced = self.picture.update(cx, |picture, cx| {
             picture.rows = rows;
             picture.trace = trace;
-            let replaced = replace(picture, cx);
-            cx.notify();
-            replaced
+            replace(picture, cx)
         });
+        #[cfg(target_os = "linux")]
+        if same_layout && self.present_live_dmabuf(cx) {
+            return replaced;
+        }
+        self.picture.update(cx, |_, cx| cx.notify());
         if first {
             cx.notify();
         }
         replaced
+    }
+
+    #[cfg(target_os = "linux")]
+    fn present_live_dmabuf(&self, cx: &mut Context<Self>) -> bool {
+        let Some(window) = self.decode_present_window else {
+            return false;
+        };
+        let view = self.picture.read(cx);
+        let Some((stream, surface)) = view.surfaces.live_dmabuf() else {
+            return false;
+        };
+        let surface = surface.clone();
+        let offered = surface.clone();
+        let trace = view.trace.clone();
+        let presented = trace.as_ref().and_then(app_trace::direct_feedback);
+        let picture = self.picture.downgrade();
+        let view = self.picture.entity_id();
+        let mut app = cx.to_async();
+        let submitted = Box::new(move |submitted| {
+            if let Some(at) = submitted {
+                app_trace::direct_submission(trace.as_ref(), at);
+            }
+            let _ = picture.update(&mut app, |picture, cx| {
+                if picture.surfaces.live_dmabuf() != Some((stream, &offered)) {
+                    return;
+                }
+                if submitted.is_some() {
+                    picture.gate.painted();
+                } else {
+                    picture.trace = trace;
+                    cx.notify();
+                }
+            });
+        });
+        let accepted = window
+            .update(cx, |_, window, _| {
+                window.present_live_dmabuf(view, stream, surface, submitted, presented)
+            })
+            .unwrap_or(false);
+        if accepted {
+            self.picture.update(cx, |picture, _| picture.trace = None);
+        }
+        accepted
     }
 
     /// Shows a decoded live picture, cropped to the page's own rows. Returns a picture to
@@ -3659,6 +3710,8 @@ impl Render for BrowserView {
         div()
             .size_full()
             .bg(theme.bg)
+            // Leave the rounded workspace corners to the chrome below the page.
+            .pb(px(crate::theme::RADIUS_PANEL))
             .text_size(px(13.))
             .flex()
             .flex_col()

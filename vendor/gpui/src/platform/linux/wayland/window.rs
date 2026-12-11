@@ -13,7 +13,10 @@ use futures::channel::oneshot::Receiver;
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
 use wayland_client::WEnum;
-use wayland_client::{Proxy, protocol::wl_surface};
+use wayland_client::{
+    Proxy,
+    protocol::{wl_buffer, wl_surface},
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -24,6 +27,7 @@ use wayland_protocols::{
 };
 use wayland_protocols_plasma::blur::client::org_kde_kwin_blur;
 
+use super::video::{Placement, VideoFrame, VideoSurface};
 use crate::{
     AnyWindowHandle, Bounds, Decorations, Globals, GpuSpecs, Modifiers, Output, Pixels,
     PlatformDisplay, PlatformInput, Point, PromptButton, PromptLevel, RequestFrameOptions,
@@ -38,7 +42,10 @@ use crate::{
         linux::wayland::{display::WaylandDisplay, serial::SerialKind},
     },
 };
-use crate::{WindowKind, scene::Scene};
+use crate::{
+    WindowKind,
+    scene::{PaintOperation, Primitive, Scene},
+};
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -99,6 +106,10 @@ pub struct WaylandWindowState {
     surface_queued: bool,
     frame_pacing: FramePacing<ObjectId>,
     has_presentation_pacing: bool,
+    video: Option<VideoSurface>,
+    retired_video: Vec<VideoSurface>,
+    video_placement_frame: Option<ObjectId>,
+    video_disabled: bool,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -183,6 +194,115 @@ mod frame_pacing_tests {
 }
 
 impl WaylandWindowState {
+    fn close_video(&mut self) {
+        if let Some(video) = self.video.take() {
+            video.close(&self.globals);
+        }
+        self.video_placement_frame = None;
+    }
+
+    fn retire_video(&mut self) {
+        if let Some(video) = self.video.take() {
+            // The old video must stay visible until the buffer carrying the
+            // replacement chrome or canvas is committed on the parent.
+            video.hide_on_parent_commit();
+            self.retired_video.push(video);
+        }
+        self.video_placement_frame = None;
+    }
+
+    fn close_retired_video(&mut self) {
+        for video in self.retired_video.drain(..) {
+            video.close(&self.globals);
+        }
+    }
+
+    fn layout_video(&mut self, scene: &Scene) {
+        if self.video_disabled || !self.has_presentation_pacing {
+            return;
+        }
+        let candidate = scene
+            .paint_operations
+            .iter()
+            .enumerate()
+            .find_map(|(index, operation)| {
+                let PaintOperation::Primitive(Primitive::Surface(surface)) = operation else {
+                    return None;
+                };
+                let stream = surface.live_stream?;
+                let crate::SurfaceSource::Dmabuf(picture) = &surface.source else {
+                    return None;
+                };
+                if !VideoSurface::supports(&self.globals, picture) {
+                    return None;
+                }
+                let clip = &surface.content_mask.bounds;
+                let visible = surface.bounds.intersect(clip);
+                // A Wayland child cannot interleave with primitives inside the
+                // parent's buffer. Use the canvas when a later paint (IME,
+                // selection controls, dialogs) could cover the video.
+                let obscured = scene.paint_operations[index + 1..].iter().find_map(|operation| {
+                    let PaintOperation::Primitive(primitive) = operation else {
+                        return None;
+                    };
+                    let clipped = primitive
+                        .bounds()
+                        .intersect(&primitive.content_mask().bounds)
+                        .intersect(&visible);
+                    if clipped.is_empty() {
+                        return None;
+                    }
+                    if let Primitive::Quad(quad) = primitive {
+                        if quad.background.is_transparent() {
+                            if quad.border_color.is_transparent() {
+                                return None;
+                            }
+                            // Style::paint emits border strips on all four sides
+                            // even for a straight border with only one painted edge.
+                            // Include the shader's half-pixel antialiasing band.
+                            if quad.corner_radii == Default::default() {
+                                let edge = |width: crate::ScaledPixels, distance: crate::ScaledPixels| {
+                                    width.0 > 0.0 && distance.0 < width.0 + 0.5
+                                };
+                                let widths = &quad.border_widths;
+                                let bounds = &quad.bounds;
+                                if !edge(widths.left, clipped.left() - bounds.left())
+                                    && !edge(widths.right, bounds.right() - clipped.right())
+                                    && !edge(widths.top, clipped.top() - bounds.top())
+                                    && !edge(widths.bottom, bounds.bottom() - clipped.bottom())
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    Some(clipped)
+                });
+                if obscured.is_some() {
+                    return None;
+                }
+                let placement =
+                    Placement::new(&surface.bounds, clip, self.scale, (picture.width, picture.height))?;
+                Some((stream, placement, picture))
+            });
+        if let Some((stream, placement, picture)) = candidate {
+            let picture_size = (picture.width, picture.height);
+            if self.video.as_mut().is_some_and(|video| {
+                video.stream == stream
+                    && video.placement() == placement
+                    && video.picture_size == picture_size
+                    && video.accepts_scene_picture(picture)
+            }) {
+                return;
+            }
+            self.retire_video();
+            self.video =
+                VideoSurface::new(&self.globals, &self.surface, stream, placement, picture);
+        } else {
+            self.retire_video();
+        }
+    }
+
     fn request_frame_callback(&mut self) {
         let callback = self.surface.frame(&self.globals.qh, self.surface.id());
         self.frame_pacing.callback = Some(callback.id());
@@ -240,6 +360,10 @@ impl WaylandWindowState {
             surface_queued: false,
             frame_pacing: FramePacing::new(),
             has_presentation_pacing,
+            video: None,
+            retired_video: Vec::new(),
+            video_placement_frame: None,
+            video_disabled: false,
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
@@ -306,6 +430,8 @@ impl Drop for WaylandWindow {
         let surface_id = state.surface.id();
         let client = state.client.clone();
 
+        state.close_video();
+        state.close_retired_video();
         state.renderer.destroy();
         if let Some(decoration) = &state.decoration {
             decoration.destroy();
@@ -446,11 +572,40 @@ impl WaylandWindowStatePtr {
         }
     }
 
-    pub fn presentation_done(&self, feedback: &ObjectId) {
-        self.state
-            .borrow_mut()
-            .frame_pacing
-            .presentation_done(feedback);
+    pub fn presentation_done(&self, feedback: &ObjectId, presented: bool) {
+        let mut state = self.state.borrow_mut();
+        state.frame_pacing.presentation_done(feedback);
+        if state.video_placement_frame.as_ref() == Some(feedback) {
+            state.video_placement_frame = None;
+            // A child position takes effect on the parent commit. Wait
+            // until the parent has put the matching layout on screen.
+            if presented && let Some(video) = state.video.as_mut() {
+                video.ready = true;
+            }
+        }
+    }
+
+    pub(super) fn video_imported(&self, params: &ObjectId, buffer: Option<wl_buffer::WlBuffer>) {
+        let mut state = self.state.borrow_mut();
+        let globals = state.globals.clone();
+        let parent = state.surface.id();
+        if let Some(video) = state.video.as_mut() {
+            if !video.imported(&globals, &parent, params, buffer) {
+                state.video_disabled = true;
+                state.close_video();
+            }
+        } else if let Some(buffer) = buffer {
+            buffer.destroy();
+        }
+    }
+
+    pub(super) fn video_presented(&self, feedback: &ObjectId) {
+        let mut state = self.state.borrow_mut();
+        let globals = state.globals.clone();
+        let parent = state.surface.id();
+        if let Some(video) = state.video.as_mut() {
+            video.presentation_done(&globals, &parent, feedback);
+        }
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -1107,6 +1262,7 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
+        state.layout_video(scene);
         let feedback = if state.has_presentation_pacing
             && let Some(presentation) = &state.globals.presentation
         {
@@ -1121,8 +1277,41 @@ impl PlatformWindow for WaylandWindow {
         };
         state.surface_queued = state.renderer.draw(scene);
         if state.surface_queued {
+            state.close_retired_video();
+            if state.video.as_ref().is_some_and(|video| !video.ready) {
+                state.video_placement_frame.clone_from(&feedback);
+            }
             state.frame_pacing.pending = feedback;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn present_live_dmabuf(
+        &self,
+        stream: u64,
+        picture: crate::DmabufSurface,
+        submitted: Box<dyn FnOnce(Option<u64>)>,
+        presented: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> bool {
+        let mut state = self.borrow_mut();
+        let globals = state.globals.clone();
+        let parent = state.surface.id();
+        state.video.as_mut().is_some_and(|video| {
+            video.ready
+                && video.stream == stream
+                && video.picture_size == (picture.width, picture.height)
+                && video
+                    .offer(
+                        &globals,
+                        &parent,
+                        VideoFrame {
+                            picture,
+                            submitted,
+                            presented,
+                        },
+                    )
+                    .is_ok()
+        })
     }
 
     fn begin_immediate_frame(&self) -> ImmediateFrame {

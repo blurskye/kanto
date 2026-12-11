@@ -659,6 +659,7 @@ pub(crate) struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub source: crate::SurfaceSource,
+    pub live_stream: Option<u64>,
 }
 
 impl From<PaintSurface> for Primitive {

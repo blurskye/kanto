@@ -357,6 +357,7 @@ pub struct Surface {
     source: SurfaceSource,
     object_fit: ObjectFit,
     style: StyleRefinement,
+    live_stream: Option<u64>,
 }
 
 /// Create a new surface element.
@@ -365,10 +366,18 @@ pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
         source: source.into(),
         object_fit: ObjectFit::Contain,
         style: Default::default(),
+        live_stream: None,
     }
 }
 
 impl Surface {
+    /// Allow the platform to present this live video separately while the
+    /// element is visible in the window's scene.
+    pub fn live_video(mut self, stream: u64) -> Self {
+        self.live_stream = Some(stream);
+        self
+    }
+
     /// Set the object fit for the image.
     pub fn object_fit(mut self, object_fit: ObjectFit) -> Self {
         self.object_fit = object_fit;
@@ -424,7 +433,7 @@ impl Element for Surface {
     ) {
         let new_bounds = self.object_fit.get_bounds(bounds, self.source.size());
         // TODO: Add support for corner_radii
-        window.paint_surface(new_bounds, self.source.clone());
+        window.paint_video_surface(new_bounds, self.source.clone(), self.live_stream);
     }
 }
 

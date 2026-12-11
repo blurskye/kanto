@@ -33,14 +33,20 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
+};
+use wayland_protocols::wp::color_representation::v1::client::{
+    wp_color_representation_manager_v1, wp_color_representation_surface_v1,
 };
 use wayland_protocols::wp::cursor_shape::v1::client::{
     wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
@@ -68,6 +74,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::WaylandDisplay,
+    video::{BufferLease, NV12, Nv12Modifiers, VideoColorSupport, presentation_micros},
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
@@ -115,6 +122,12 @@ pub struct Globals {
     pub shm: wl_shm::WlShm,
     pub seat: wl_seat::WlSeat,
     pub viewporter: Option<wp_viewporter::WpViewporter>,
+    pub(super) subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+    pub(super) video_dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
+    pub(super) video_modifiers: Nv12Modifiers,
+    pub(super) video_color:
+        Option<wp_color_representation_manager_v1::WpColorRepresentationManagerV1>,
+    pub(super) video_color_support: VideoColorSupport,
     pub fractional_scale_manager:
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -132,6 +145,10 @@ impl Globals {
     ) -> Self {
         let presentation_clock = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
         let presentation = globals.bind(&qh, 1..=1, presentation_clock.clone()).ok();
+        let video_modifiers = Nv12Modifiers::default();
+        let video_dmabuf = globals.bind(&qh, 3..=3, video_modifiers.clone()).ok();
+        let video_color_support = VideoColorSupport::default();
+        let video_color = globals.bind(&qh, 1..=1, video_color_support.clone()).ok();
         Globals {
             presentation,
             presentation_clock,
@@ -157,6 +174,11 @@ impl Globals {
             seat,
             wm_base: globals.bind(&qh, 2..=5, ()).unwrap(),
             viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            subcompositor: globals.bind(&qh, 1..=1, ()).ok(),
+            video_dmabuf,
+            video_modifiers,
+            video_color,
+            video_color_support,
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -949,6 +971,9 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_primary_selection_device_manage
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm::WlShm);
 delegate_noop!(WaylandClientStatePtr: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(WaylandClientStatePtr: ignore wl_buffer::WlBuffer);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(WaylandClientStatePtr: ignore wl_subsurface::WlSubsurface);
+delegate_noop!(WaylandClientStatePtr: ignore wp_color_representation_surface_v1::WpColorRepresentationSurfaceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_region::WlRegion);
 delegate_noop!(WaylandClientStatePtr: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
@@ -957,6 +982,101 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
 delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
+
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, Nv12Modifiers> for WaylandClientStatePtr {
+    fn event(
+        _: &mut Self,
+        _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        event: zwp_linux_dmabuf_v1::Event,
+        modifiers: &Nv12Modifiers,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier {
+            format: NV12,
+            modifier_hi,
+            modifier_lo,
+        } = event
+        {
+            modifiers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert((u64::from(modifier_hi) << 32) | u64::from(modifier_lo));
+        }
+    }
+}
+
+impl Dispatch<wp_color_representation_manager_v1::WpColorRepresentationManagerV1, VideoColorSupport>
+    for WaylandClientStatePtr
+{
+    fn event(
+        _: &mut Self,
+        _: &wp_color_representation_manager_v1::WpColorRepresentationManagerV1,
+        event: wp_color_representation_manager_v1::Event,
+        support: &VideoColorSupport,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use wp_color_representation_surface_v1::{Coefficients, Range};
+        if let wp_color_representation_manager_v1::Event::SupportedCoefficientsAndRanges {
+            coefficients: WEnum::Value(Coefficients::Bt601),
+            range: WEnum::Value(Range::Limited),
+        } = event
+        {
+            support.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, BufferLease> for WaylandClientStatePtr {
+    fn event(
+        _: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        data: &BufferLease,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            data.0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            buffer.destroy();
+        }
+    }
+}
+
+impl Dispatch<zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, ObjectId>
+    for WaylandClientStatePtr
+{
+    event_created_child!(WaylandClientStatePtr, zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1, [
+        zwp_linux_buffer_params_v1::EVT_CREATED_OPCODE => (wl_buffer::WlBuffer, BufferLease::default())
+    ]);
+
+    fn event(
+        client: &mut Self,
+        params: &zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1,
+        event: zwp_linux_buffer_params_v1::Event,
+        parent: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let buffer = match event {
+            zwp_linux_buffer_params_v1::Event::Created { buffer } => Some(buffer),
+            zwp_linux_buffer_params_v1::Event::Failed => None,
+            _ => return,
+        };
+        let params_id = params.id();
+        params.destroy();
+        let window = get_window(&mut client.get_client().borrow_mut(), parent);
+        if let Some(window) = window {
+            window.video_imported(&params_id, buffer);
+        } else if let Some(buffer) = buffer {
+            buffer.destroy();
+        }
+    }
+}
 
 impl Dispatch<wp_presentation::WpPresentation, std::sync::Arc<std::sync::atomic::AtomicU32>>
     for WaylandClientStatePtr
@@ -978,6 +1098,11 @@ impl Dispatch<wp_presentation::WpPresentation, std::sync::Arc<std::sync::atomic:
 pub(super) enum PresentationFeedback {
     Callback(std::sync::Mutex<Option<Box<dyn FnOnce(u64) + Send>>>),
     Frame(ObjectId),
+    Video(
+        ObjectId,
+        u32,
+        std::sync::Mutex<Option<Box<dyn FnOnce(u64) + Send>>>,
+    ),
 }
 
 impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationFeedback>
@@ -1008,13 +1133,43 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, PresentationFeed
             }
             (
                 PresentationFeedback::Frame(surface_id),
-                wp_presentation_feedback::Event::Presented { .. }
-                | wp_presentation_feedback::Event::Discarded,
+                event @ (wp_presentation_feedback::Event::Presented { .. }
+                | wp_presentation_feedback::Event::Discarded),
             ) => {
                 let client = client.get_client();
                 let window = get_window(&mut client.borrow_mut(), surface_id);
                 if let Some(window) = window {
-                    window.presentation_done(&feedback.id());
+                    window.presentation_done(
+                        &feedback.id(),
+                        matches!(event, wp_presentation_feedback::Event::Presented { .. }),
+                    );
+                }
+            }
+            (PresentationFeedback::Video(parent, clock, callback), event) => {
+                if let wp_presentation_feedback::Event::Presented {
+                    tv_sec_hi,
+                    tv_sec_lo,
+                    tv_nsec,
+                    ..
+                } = event
+                {
+                    let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                    if let Some(at) = presentation_micros(
+                        *clock,
+                        seconds * 1_000_000 + u64::from(tv_nsec) / 1_000,
+                    ) && let Some(callback) = callback
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take()
+                    {
+                        callback(at);
+                    }
+                } else if !matches!(event, wp_presentation_feedback::Event::Discarded) {
+                    return;
+                }
+                let window = get_window(&mut client.get_client().borrow_mut(), parent);
+                if let Some(window) = window {
+                    window.video_presented(&feedback.id());
                 }
             }
             _ => {}

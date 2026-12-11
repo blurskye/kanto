@@ -504,6 +504,16 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);
+    #[cfg(target_os = "linux")]
+    fn present_live_dmabuf(
+        &self,
+        _stream: u64,
+        _picture: crate::DmabufSurface,
+        _submitted: Box<dyn FnOnce(Option<u64>)>,
+        _presented: Option<Box<dyn FnOnce(u64) + Send>>,
+    ) -> bool {
+        false
+    }
     fn completed_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 

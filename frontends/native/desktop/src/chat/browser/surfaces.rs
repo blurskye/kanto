@@ -226,9 +226,25 @@ impl Surfaces {
 
     /// The shown picture as an element.
     pub(super) fn element(&self) -> Option<Surface> {
-        self.shown
+        let shown = self.shown.as_ref()?;
+        let surface = gpui::surface(shown.source.clone());
+        #[cfg(target_os = "linux")]
+        if shown.way == Way::Dmabuf {
+            return Some(surface.live_video(self.key));
+        }
+        Some(surface)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn live_dmabuf(&self) -> Option<(u64, &gpui::DmabufSurface)> {
+        let shown = self
+            .shown
             .as_ref()
-            .map(|shown| gpui::surface(shown.source.clone()))
+            .filter(|shown| shown.way == Way::Dmabuf)?;
+        let SurfaceSource::Dmabuf(surface) = &shown.source else {
+            return None;
+        };
+        Some((self.key, surface))
     }
 
     /// Before each draw: asks the window what it draws (once), gets a new picture ready,
