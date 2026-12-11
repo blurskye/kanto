@@ -401,6 +401,8 @@ case $job in
       "$report/launch" --label "gh-$arch" --summary "$summary" --time-limit 50
     step probe-video 45m bash scripts/check-browser-package.sh "$pkg" "$report/probe" \
       --input "$bins/kanto-browser-input"
+    step apz-scroll-guards 5m bash scripts/tests/browser_apz_scroll_check.sh \
+      "$pkg" "$bins/kanto-browser-input" "$report/apz-scroll-guards"
     if [[ $gpu == no ]]; then tolerate="1:latency checks failed on the CPU-only runner"; fi
     step latency-viewer 45m python3 -I scripts/tests/browser_latency_check.py "$pkg" \
       "$bins/kanto-browser-latency" "$report/latency-viewer" --label "gh-$arch" --ffmpeg ffmpeg

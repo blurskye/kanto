@@ -153,6 +153,8 @@ pub struct BrowserView {
     closed: bool,
     active: bool,
     picture: Entity<BrowserPicture>,
+    #[cfg(target_os = "linux")]
+    decode_present_window: Option<gpui::AnyWindowHandle>,
     frame_size: Option<FrameSize>,
     /// The picture shown belongs to the bound page as it is now. Nothing on screen depends
     /// on it: the last picture stays until a new one replaces it, as in a browser.
@@ -522,6 +524,8 @@ impl BrowserView {
             closed: false,
             active: true,
             picture: cx.new(|_| BrowserPicture::new(bounds.clone())),
+            #[cfg(target_os = "linux")]
+            decode_present_window: None,
             frame_size: None,
             picture_live: false,
             picture_site: None,
@@ -2888,7 +2892,7 @@ impl BrowserView {
             width,
             height,
         });
-        match picture {
+        let replaced = match picture {
             Picture::Bgra { pixels, .. } => {
                 let pixels = image::RgbaImage::from_raw(width, height, pixels)?;
                 let frame = RenderImage::new([image::Frame::new(pixels)]);
@@ -2898,7 +2902,14 @@ impl BrowserView {
             picture => self.present(size, rows, trace, cx, |shown, cx| {
                 shown.replace_surface(picture, cx)
             }),
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(window) = self.decode_present_window {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| window.present_pending_frame(cx));
+            });
         }
+        replaced
     }
 
     /// Shows the browser engine's own picture of the page, drawn where the engine wrote
@@ -3259,6 +3270,13 @@ impl BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        {
+            self.decode_present_window = window
+                .gpu_specs()
+                .filter(|gpu| !gpu.is_software_emulated)
+                .map(|_| window.window_handle());
+        }
         let theme = Theme::for_appearance(window.appearance());
         if !self.opened {
             self.opened = true;

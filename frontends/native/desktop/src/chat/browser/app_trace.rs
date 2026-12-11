@@ -1,8 +1,9 @@
 //! Latency checks only. When `KANTO_BROWSER_APP_TRACE` names a file, the live browser
 //! notes there, one JSON line each, when page input left this window, when each live
 //! picture arrived (`received_picture`), was taken to show with the decoding pipeline's
-//! counts so far (`taken_picture`) and drawn (`picture`), where the page shows, and which
-//! encoder, decoder, and rendering device carry the picture. Times use the shared
+//! counts so far (`taken_picture`), and drawn into the scene (`picture`). It also notes
+//! when platform draw returns (`submitted`) and compositor feedback (`presented`).
+//! Also records the page area, encoder, decoder and renderer. Times use the shared
 //! monotonic clock, so they line up across processes.
 use gpui::{canvas, prelude::*, AnyElement, Bounds, Pixels, Window};
 use kanto_contracts::browser::{
@@ -169,6 +170,14 @@ pub(super) fn drawn(picture: Option<Picture>, page: Option<Bounds<Pixels>>) -> O
             }
             if let Some(picture) = picture {
                 let timing = picture.timing.as_ref();
+                if let Some(captured) = timing.map(|timing| timing.captured) {
+                    window.on_frame_submitted(move || {
+                        write(&json!({ "submitted": { "captured": captured, "at": now() } }));
+                    });
+                    window.on_frame_presented(move |at| {
+                        write(&json!({ "presented": { "captured": captured, "at": at } }));
+                    });
+                }
                 write(&json!({ "picture": {
                     "captured": timing.map(|timing| timing.captured),
                     "encoded": timing.map(|timing| timing.encoded),

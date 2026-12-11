@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkScrollGuards } from "./apz-scroll-guards.mjs";
 
 // The embedding-host view module: tab state, change events, mute, and one
 // native wheel notch or touchpad-pan sample per call.
@@ -128,10 +129,7 @@ async function until(read, accept, label, timeout = 8_000) {
 
 const tabOf = (state, context) => state.tabs.find(tab => tab.context === context);
 
-try {
-  await call("session.new", { capabilities: { alwaysMatch: {} } });
-  const target = (await call("browsingContext.getTree")).contexts[0]?.context;
-  check(target, "initial browsing context is missing");
+async function checkView(target) {
   await call("session.subscribe", { events: ["agentfox:view.changed"] });
   const watching = await call("agentfox:view.watch");
   check(watching.windows === 1, `expected one watched window, got ${watching.windows}`);
@@ -198,6 +196,19 @@ try {
       pan: { requested: 240, scrolled: afterPan - settled },
     })
   );
+}
+
+try {
+  await call("session.new", { capabilities: { alwaysMatch: {} } });
+  const target = (await call("browsingContext.getTree")).contexts[0]?.context;
+  check(target, "initial browsing context is missing");
+  if (process.argv.includes("--scroll-guards")) {
+    check(headed && process.env.AGENTFOX_SCROLL_GUARD_INPUT, "scroll guards require a headed display and a native input tool");
+    check(process.env.AGENTFOX_VIDEO_SOCKET, "scroll guards require an active stream");
+    await checkScrollGuards(call, target, { check, sleep, scrollY });
+  } else {
+    await checkView(target);
+  }
   await call("browser.close");
 } finally {
   child.stdio[3].end();

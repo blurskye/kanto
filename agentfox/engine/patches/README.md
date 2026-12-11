@@ -269,6 +269,8 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
     including frames rendered outside a vsync.
 52. `0052-reset-unpublished-scroll-sample.patch` — replace an APZ sample when
     the preceding transaction did not publish a frame.
+53. `0053-sample-current-pan-on-linux-hardware.patch` — use the current GTK
+    pan sample on hardware streams under the same existing scroll guards.
 
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay

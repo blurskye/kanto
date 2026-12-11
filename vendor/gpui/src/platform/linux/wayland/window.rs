@@ -97,6 +97,8 @@ pub struct WaylandWindowState {
     globals: Globals,
     renderer: BladeRenderer,
     surface_queued: bool,
+    frame_pacing: FramePacing<ObjectId>,
+    has_presentation_pacing: bool,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -123,7 +125,69 @@ pub struct WaylandWindowStatePtr {
     callbacks: Rc<RefCell<Callbacks>>,
 }
 
+struct FramePacing<Id> {
+    callback: Option<Id>,
+    pending: Option<Id>,
+}
+
+impl<Id: PartialEq> FramePacing<Id> {
+    fn new() -> Self {
+        Self {
+            callback: None,
+            pending: None,
+        }
+    }
+
+    fn callback_is_current(&self, callback: &Id) -> bool {
+        self.callback.as_ref() == Some(callback)
+    }
+
+    fn can_submit_early(&self) -> bool {
+        self.pending.is_none()
+    }
+
+    fn presentation_done(&mut self, feedback: &Id) {
+        if self.pending.as_ref() == Some(feedback) {
+            self.pending = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_pacing_tests {
+    use super::FramePacing;
+
+    #[test]
+    fn only_the_latest_callback_drives_the_clock() {
+        let mut pacing = FramePacing::new();
+        pacing.callback = Some(1);
+        assert!(pacing.callback_is_current(&1));
+        pacing.callback = Some(2);
+        assert!(!pacing.callback_is_current(&1));
+        assert!(pacing.callback_is_current(&2));
+    }
+
+    #[test]
+    fn only_feedback_for_the_latest_buffer_unblocks_an_early_draw() {
+        let mut pacing = FramePacing::new();
+        assert!(pacing.can_submit_early());
+
+        pacing.pending = Some(1);
+        assert!(!pacing.can_submit_early());
+        pacing.pending = Some(2);
+        pacing.presentation_done(&1);
+        assert!(!pacing.can_submit_early());
+        pacing.presentation_done(&2);
+        assert!(pacing.can_submit_early());
+    }
+}
+
 impl WaylandWindowState {
+    fn request_frame_callback(&mut self) {
+        let callback = self.surface.frame(&self.globals.qh, self.surface.id());
+        self.frame_pacing.callback = Some(callback.id());
+    }
+
     pub(crate) fn new(
         handle: AnyWindowHandle,
         surface: wl_surface::WlSurface,
@@ -158,6 +222,8 @@ impl WaylandWindowState {
             BladeRenderer::new(gpu_context, &raw_window, config)?
         };
 
+        let has_presentation_pacing =
+            globals.presentation.is_some() && !renderer.gpu_specs().is_software_emulated;
         Ok(Self {
             xdg_surface,
             acknowledged_first_configure: false,
@@ -172,6 +238,8 @@ impl WaylandWindowState {
             display: None,
             renderer,
             surface_queued: false,
+            frame_pacing: FramePacing::new(),
+            has_presentation_pacing,
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
@@ -357,7 +425,7 @@ impl WaylandWindowStatePtr {
 
     pub fn frame(&self) {
         let mut state = self.state.borrow_mut();
-        state.surface.frame(&state.globals.qh, state.surface.id());
+        state.request_frame_callback();
         state.resize_throttle = false;
         drop(state);
 
@@ -365,6 +433,24 @@ impl WaylandWindowStatePtr {
         if let Some(fun) = cb.request_frame.as_mut() {
             fun(Default::default());
         }
+    }
+
+    pub fn frame_done(&self, callback: &ObjectId) {
+        let is_current = self
+            .state
+            .borrow()
+            .frame_pacing
+            .callback_is_current(callback);
+        if is_current {
+            self.frame();
+        }
+    }
+
+    pub fn presentation_done(&self, feedback: &ObjectId) {
+        self.state
+            .borrow_mut()
+            .frame_pacing
+            .presentation_done(feedback);
     }
 
     pub fn handle_xdg_surface_event(&self, event: xdg_surface::Event) {
@@ -1021,7 +1107,54 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
+        let feedback = if state.has_presentation_pacing
+            && let Some(presentation) = &state.globals.presentation
+        {
+            let feedback = presentation.feedback(
+                &state.surface,
+                &state.globals.qh,
+                super::client::PresentationFeedback::Frame(state.surface.id()),
+            );
+            Some(feedback.id())
+        } else {
+            None
+        };
         state.surface_queued = state.renderer.draw(scene);
+        if state.surface_queued {
+            state.frame_pacing.pending = feedback;
+        }
+    }
+
+    fn begin_immediate_frame(&self) -> bool {
+        let mut state = self.borrow_mut();
+        // Only the out-of-band draw waits for feedback. The regular frame
+        // clock still runs when a buffer or its feedback is delayed.
+        if !state.has_presentation_pacing || !state.frame_pacing.can_submit_early() {
+            return false;
+        }
+        // Tie the next callback to this buffer, so an older callback cannot
+        // draw another scene before the compositor has used it.
+        state.request_frame_callback();
+        true
+    }
+
+    fn on_frame_presented(&self, callback: Box<dyn FnOnce(u64) + Send>) {
+        let state = self.borrow();
+        if let Some(presentation) = &state.globals.presentation
+            && state
+                .globals
+                .presentation_clock
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == libc::CLOCK_MONOTONIC as u32
+        {
+            presentation.feedback(
+                &state.surface,
+                &state.globals.qh,
+                super::client::PresentationFeedback::Callback(std::sync::Mutex::new(Some(
+                    callback,
+                ))),
+            );
+        }
     }
 
     fn completed_frame(&self) {
