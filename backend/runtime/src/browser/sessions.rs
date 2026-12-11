@@ -2896,7 +2896,7 @@ async fn start_on(
 
 /// Starts the helper and its browser. A display that died or said nothing on the GPU is
 /// tried once more in software, and a profile that a stopped Kanto's browser still
-/// holds is freed and tried once more.
+/// holds is freed and tried once more. A dying engine gets time to release its own lock.
 #[allow(clippy::too_many_arguments)]
 async fn start_browser(
     task: &Task,
@@ -2951,6 +2951,20 @@ async fn start_browser(
                 progress.retry(&failure, progress.renderer);
                 continue;
             }
+        }
+        #[cfg(target_os = "linux")]
+        if failure.cause == Cause::EngineProfileLocked
+            && !freed_profile
+            && super::sweep::wait_for_engine_unlock(
+                &task.dirs.profile,
+                task.deadline.budget(HOLDER_EXIT_WAIT),
+            )
+            .await
+            && !task.deadline.expired()
+        {
+            freed_profile = true;
+            progress.retry(&failure, progress.renderer);
+            continue;
         }
         return Err(failure.into());
     }

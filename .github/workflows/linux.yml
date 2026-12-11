@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-frame-stamp]
+    branches: [kanto/zc-int2-linux-final-pickups]
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
         env:
           TARGETS: x86_64,aarch64
           NIX_RUN_ID: '48705110321'
-          ENGINE_RUN_ID: ''
+          ENGINE_RUN_ID: '48767490382'
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
