@@ -103,7 +103,7 @@ impl CapturedHttpClient {
             )
         })?;
         let mut capture = self.clone();
-        capture.client = reqwest::Client::builder()
+        capture.client = kanto_platform::http::client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -406,7 +406,7 @@ impl NetworkSettings {
         };
         let websocket = websocket_egress(&plan);
         let refuses_redirects = matches!(target.consumer.as_ref(), Some(NetworkScope::Mcp(_)));
-        let mut builder = reqwest::Client::builder()
+        let mut builder = kanto_platform::http::client_builder()
             .connect_timeout(Duration::from_secs(120))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())

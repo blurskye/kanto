@@ -30,7 +30,7 @@ subtle = { workspace = true }
 tokio = { workspace = true }
 kanto-contracts = { workspace = true }
 kanto-browser-input = { workspace = true }
-kanto-platform = { workspace = true, features = ["saved-avatar"] }
+kanto-platform = { workspace = true, features = ["saved-avatar", "http-client"] }
 fastembed = { workspace = true }
 qdrant-edge = { workspace = true }
 zstd = { workspace = true }

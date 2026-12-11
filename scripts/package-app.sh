@@ -30,6 +30,7 @@ for extra in share/licenses runtime-dependencies.txt; do
     cp -R --dereference "$runtime/$extra" "$out/$extra"
   fi
 done
+install -Dm644 "$root/licenses/mozilla-root-certs.txt" "$out/share/licenses/mozilla-root-certs.txt"
 chmod -R u+w,go-w "$out"
 cp "$app" "$out/kanto-desktop-native"
 chmod 0755 "$out/kanto-desktop-native"

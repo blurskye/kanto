@@ -72,6 +72,7 @@ licenses="$out/share/licenses"
 mkdir -p "$licenses"
 # QuickJS is linked into the daemon itself, so its notice ships with it.
 cp "$root/licenses/quickjs.txt" "$licenses/quickjs.txt"
+cp "$root/licenses/mozilla-root-certs.txt" "$licenses/mozilla-root-certs.txt"
 # Include the license for the provider icons embedded in the binary.
 cp "$root/backend/api/src/providers/LICENSE-Lobe-Icons" "$licenses/lobe-icons.txt"
 # SDK is a separate opt-in helper installation.

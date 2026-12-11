@@ -918,7 +918,7 @@ async fn redirect_owned(
         .ok_or_else(|| anyhow::anyhow!("Provider sign-in has no authorization URL."))?;
     let callback = validated_loopback_callback(authorization_url, redirect_url)
         .map_err(|error| AccountRefused(format!("OAuth callback was not sent: {error}")))?;
-    let client = reqwest::Client::builder()
+    let client = kanto_platform::http::client_builder()
         .no_proxy()
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())

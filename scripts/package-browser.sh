@@ -47,10 +47,6 @@ for clearkey in "$browser"/engine/gmp-clearkey/*/libclearkey.so; do
   [[ -f $clearkey ]] || continue
   "${PATCHELF:-patchelf}" --set-rpath '$ORIGIN:$ORIGIN/../..:$ORIGIN/../../../lib' "$clearkey"
 done
-if [[ -d "$browser/engine/fonts" ]]; then
-  # Fontconfig otherwise writes a .uuid beside the fonts and invalidates the bundle manifest.
-  chmod a-w -- "$browser/engine/fonts"
-fi
 # The engine's licences join the others; its desktop entry, icon and installer
 # are for the standalone engine, not Kanto's.
 mkdir -p "$browser/share/licenses/agentfox-engine"
@@ -67,7 +63,7 @@ fi
 # One row per engine file (the native runtime's rows cover everything else,
 # the driver included).
 python3 -I - "$browser" <<'PY'
-import configparser, pathlib, sys
+import configparser, hashlib, pathlib, sys, uuid
 
 browser = pathlib.Path(sys.argv[1])
 ini = configparser.ConfigParser(interpolation=None)
@@ -102,6 +98,27 @@ for path in sorted((browser / "engine").rglob("*")):
     lines.append("\t".join((relative, "agentfox-engine", version, spdx or "MPL-2.0", URLS.get(name, f"{firefox} {kanto}"))))
 with rows.open("a", encoding="utf-8") as handle:
     handle.write("".join(line + "\n" for line in lines))
+
+# Fontconfig 2.13 creates .uuid beside the fonts independently of its cache
+# directory, including for Gecko's app fonts. Put those markers in the package
+# inventory before installation; cache data still goes into the session's XDG
+# cache. A marker changes when its directory's fonts change.
+with rows.open("a", encoding="utf-8") as handle:
+    for fonts in (browser / "engine/fonts", browser / "share/fonts"):
+        if not fonts.is_dir():
+            continue
+        directories = [fonts, *(path for path in sorted(fonts.rglob("*")) if path.is_dir())]
+        for directory in directories:
+            relative = directory.relative_to(browser).as_posix()
+            digest = hashlib.sha256()
+            for path in sorted(directory.iterdir()):
+                if path.is_file():
+                    digest.update(path.name.encode() + b"\0")
+                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+            marker = directory / ".uuid"
+            with marker.open("x", encoding="ascii") as stream:
+                stream.write(str(uuid.uuid5(uuid.NAMESPACE_URL, f"{kanto}/{relative}/{digest.hexdigest()}")))
+            handle.write(f"{relative}/.uuid\tagentfox\t-\tApache-2.0\t{kanto}\n")
 PY
 count=$(python3 -I agentfox/compat/runtime/check.py "$browser" --machine "$machine" --loader "$loader" \
   --search lib/newer-wins --search lib --external libvulkan.so.1 --rows)

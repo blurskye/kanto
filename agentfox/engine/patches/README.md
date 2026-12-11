@@ -259,6 +259,11 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
     drawing locally; `R` releases a slot and can also discard an unused
     picture. The engine logs greeting, first draw, and slot sends and releases.
 
+50. `0050-drain-videotoolbox-before-encoder-restart.patch` — finish pending
+    VideoToolbox frames before invalidating the encoder and wait for shutdown
+    before starting its replacement. Keep a readback surface mapped until
+    VideoToolbox releases its pixel buffer.
+
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay
 the series to the tree in `source.mk` before publication. Patch files are

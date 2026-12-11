@@ -10,6 +10,8 @@ pub mod clock;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod device_records;
+#[cfg(all(feature = "http-client", not(target_arch = "wasm32")))]
+pub mod http;
 pub mod private_file;
 pub mod request_identity;
 pub mod selected_file;

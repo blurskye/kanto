@@ -41,6 +41,16 @@ let
     urls = [ "https://github.com/blurskye/kanto" ];
     licenses = [ "${agentfoxLicense}/agentfox" ];
   };
+  # This GdkPixbuf build matches the streamed GTK resource via GIO's MIME
+  # database, even when it already has a working PNG module and loader cache.
+  pngMime = pkgs.runCommand "agentfox-png-mime" {
+    nativeBuildInputs = [ pkgs.shared-mime-info ];
+  } ''
+    mkdir -p mime/packages
+    cp ${./runtime/png-mime.xml} mime/packages/agentfox.xml
+    update-mime-database mime
+    install -Dm644 mime/mime.cache "$out/mime.cache"
+  '';
   cage = own native.cage "cage" "MIT" [
     native.wlroots
     native.pixman
@@ -253,6 +263,10 @@ let
         {
           source = "${./runtime/loaders.cache.in}";
           target = "share/gdk-pixbuf/loaders.cache.in";
+        }
+        {
+          source = "${pngMime}/mime.cache";
+          target = "share/mime/mime.cache";
         }
       ]
     );

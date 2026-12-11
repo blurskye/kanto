@@ -197,7 +197,7 @@ impl LocalInstallation {
         #[cfg(unix)]
         let builder = {
             self.directory.check_socket()?;
-            reqwest::Client::builder().unix_socket(self.directory.socket_path())
+            kanto_platform::http::client_builder().unix_socket(self.directory.socket_path())
         };
         #[cfg(windows)]
         let builder = reqwest::Client::builder().windows_named_pipe(self.directory.pipe_name()?);

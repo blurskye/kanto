@@ -48,7 +48,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = []
 # Explicit native HTTP connection. No backend execution or canonical storage.
-native-client = ["dep:reqwest", "dep:tokio"]
+native-client = ["dep:reqwest", "dep:tokio", "kanto-platform/http-client"]
 # Private installation files and client directory resolution (Unix).
 native-files = ["kanto-platform/installation"]
 # Local daemon discovery/attach/start plus protected native credentials.

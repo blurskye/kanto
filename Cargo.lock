@@ -7266,7 +7266,10 @@ dependencies = [
  "kanto-contracts",
  "libc",
  "rand 0.10.2",
+ "reqwest 0.13.4",
  "rustix 1.1.4",
+ "rustls-native-certs",
+ "webpki-root-certs",
  "windows-sys 0.61.2",
 ]
 

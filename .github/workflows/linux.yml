@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-package-remap]
+    branches: [kanto/zc-int2-linux-portable]
 
 permissions:
   contents: read
@@ -53,11 +53,14 @@ jobs:
     outputs:
       targets: ${{ steps.pick.outputs.targets }}
       nix-run: ${{ steps.pick.outputs.nix-run }}
+      engine-run: ${{ steps.pick.outputs.engine-run }}
     steps:
       - id: pick
         env:
           TARGETS: x86_64,aarch64
           NIX_RUN_ID: '48705110321'
+          # Patch 0050 only changes macOS; reuse the previously audited Linux engines.
+          ENGINE_RUN_ID: '48725333700'
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -66,8 +69,11 @@ jobs:
             | if ($unknown | length) > 0 then error("unknown targets: \($unknown | join(", "))")
               elif ($names | length) == 0 then $all
               else $all | map(select(. as $t | $names | index($t))) end')
-          echo "targets=$targets" >> "$GITHUB_OUTPUT"
-          echo "nix-run=$NIX_RUN_ID" >> "$GITHUB_OUTPUT"
+          {
+            echo "targets=$targets"
+            echo "nix-run=$NIX_RUN_ID"
+            echo "engine-run=$ENGINE_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
           echo "targets: $targets"
           if [[ $targets == '["aarch64"]' ]]; then
             echo "::warning::the aarch64 package needs the x86_64 one (its daemon writes bundle.json); this run makes no aarch64 package"
@@ -351,7 +357,7 @@ jobs:
 
   engine-x86_64:
     needs: [plan, nix]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -498,7 +504,7 @@ jobs:
 
   engine-x86_64-p2:
     needs: [plan, engine-x86_64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -510,7 +516,7 @@ jobs:
 
   engine-x86_64-p3:
     needs: [plan, engine-x86_64-p2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -522,7 +528,7 @@ jobs:
 
   engine-aarch64:
     needs: [plan, nix]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -534,7 +540,7 @@ jobs:
 
   engine-aarch64-p2:
     needs: [plan, engine-aarch64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -546,7 +552,7 @@ jobs:
 
   engine-aarch64-p3:
     needs: [plan, engine-aarch64-p2]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && '' == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.engine-run == '' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 358
     env:
@@ -709,7 +715,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: engine-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in/engine
-          ARTIFACT_RUN: ${{ '' != '' && '' || github.run_id }}
+          ARTIFACT_RUN: ${{ needs.plan.outputs.engine-run || github.run_id }}
         run: *verify-zip
       - name: The programs
         env:

@@ -111,7 +111,7 @@ async fn check_list(url: &str) -> BrowserResult<()> {
     let unreachable = || BrowserError::Failed {
         detail: "Couldn't download that list.".into(),
     };
-    let client = reqwest::Client::builder()
+    let client = kanto_platform::http::client_builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(LIST_CHECK)

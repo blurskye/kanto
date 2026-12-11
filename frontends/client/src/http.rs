@@ -59,7 +59,7 @@ impl HttpConnection {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {session_token}"))
             .map_err(|_| ClientError::InvalidRequest)?;
         authorization.set_sensitive(true);
-        let client = Client::builder()
+        let client = kanto_platform::http::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .retry(reqwest::retry::never())
