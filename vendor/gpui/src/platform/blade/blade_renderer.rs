@@ -672,7 +672,7 @@ impl BladeRenderer {
         }
     }
 
-    pub fn draw(&mut self, scene: &Scene) {
+    pub fn draw(&mut self, scene: &Scene) -> bool {
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
 
@@ -1011,7 +1011,12 @@ impl BladeRenderer {
         // The previous draw is done now: what it sampled can go.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.surfaces.retire(&self.gpu);
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let surface_queued = sync_point.surface_queued();
+        #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+        let surface_queued = true;
         self.last_sync_point = Some(sync_point);
+        surface_queued
     }
 }
 

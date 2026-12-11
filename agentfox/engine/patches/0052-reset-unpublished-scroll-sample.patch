@@ -1,0 +1,15 @@
+Subject: [PATCH] Replace the APZ scroll sample when WebRender did not publish
+
+diff --git a/gfx/layers/apz/src/APZSampler.cpp b/gfx/layers/apz/src/APZSampler.cpp
+--- a/gfx/layers/apz/src/APZSampler.cpp
++++ b/gfx/layers/apz/src/APZSampler.cpp
+@@ -96,6 +96,9 @@ void APZSampler::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
+     SampleTime now = SampleTime::FromNow();
+     sampleTime = mSampleTime.IsNull() ? now : mSampleTime;
+   }
++  // WebRender can sample before it has a renderable scene. In that case it
++  // never publishes this sample, and the next transaction must replace it.
++  mAgentFoxStamp.reset();
+   if (agentfox::Enabled()) {
+     mAgentFoxStamp.emplace();
+     mAgentFoxScrolls.Clear();

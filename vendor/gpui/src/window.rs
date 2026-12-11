@@ -1024,6 +1024,9 @@ impl Window {
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
             let last_input_timestamp = last_input_timestamp.clone();
+            let keep_display_awake = platform_window
+                .gpu_specs()
+                .is_none_or(|gpu| !gpu.is_software_emulated);
             move |request_frame_options| {
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
@@ -1037,10 +1040,12 @@ impl Window {
                 }
 
                 // Keep presenting the current scene for 1 extra second since the
-                // last input to prevent the display from underclocking the refresh rate.
+                // last input to prevent the display from underclocking its refresh rate.
+                // An unchanged software scene would compete with input and video for CPU.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || (active.get()
+                    || (keep_display_awake
+                        && active.get()
                         && last_input_timestamp.get().elapsed() < Duration::from_secs(1));
 
                 if invalidator.is_dirty() || request_frame_options.force_render {

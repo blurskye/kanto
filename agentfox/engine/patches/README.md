@@ -267,6 +267,8 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
 51. `0051-stamp-scroll-by-published-frame.patch` — pair root and layer scroll
     positions with the same WebRender frame that supplies the streamed pixels,
     including frames rendered outside a vsync.
+52. `0052-reset-unpublished-scroll-sample.patch` — replace an APZ sample when
+    the preceding transaction did not publish a frame.
 
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay

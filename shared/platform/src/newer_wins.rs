@@ -15,6 +15,7 @@
 //! a tie stays with the system's copy, the one its driver was built with. A library the
 //! system lacks is ours. Libraries of one source package go together (GROUPS): the
 //! system's copies only when the system's wins for each of them.
+//! VA-API also checks for the entry point required by the bundled FFmpeg.
 //!
 //! A choice is used as a folder of links, one per soname to the copy chosen, first on
 //! LD_LIBRARY_PATH (`Choice::link`). No RUNPATH names `lib/newer-wins/`, so a
@@ -270,7 +271,7 @@ fn decide(soname: String, ours: PathBuf, system: &System, package: &Path) -> Dec
     let (used, why) = match (&mine, &found) {
         (None, _) => (Used::System, "ours is not a library for this machine"),
         (Some(_), None) => (Used::Ours, "the system has none"),
-        (Some(mine), Some((_, theirs))) => compare(mine, theirs),
+        (Some(mine), Some((_, theirs))) => compare(&soname, mine, theirs),
     };
     Decision {
         soname,
@@ -282,8 +283,16 @@ fn decide(soname: String, ours: PathBuf, system: &System, package: &Path) -> Dec
     }
 }
 
-fn compare(ours: &Library, system: &Library) -> (Used, &'static str) {
+fn compare(soname: &str, ours: &Library, system: &Library) -> (Used, &'static str) {
     if let (Some(ours), Some(system)) = (&ours.symbols, &system.symbols) {
+        // Older distribution builds can export symbols that ours doesn't.
+        // Those additions don't make them compatible with bundled libavutil.
+        if soname == "libva.so.2"
+            && ours.contains("vaMapBuffer2@")
+            && !system.contains("vaMapBuffer2@")
+        {
+            return (Used::Ours, "the system's lacks FFmpeg's vaMapBuffer2");
+        }
         if ours.is_subset(system) {
             return (Used::System, "the system's has every symbol ours has");
         }
@@ -932,6 +941,8 @@ mod tests {
 
     #[test]
     fn the_copy_with_more_symbols_wins_and_file_names_break_ties() {
+        let compare =
+            |ours: &Library, system: &Library| super::compare("libtest.so.2", ours, system);
         let library = |symbols: &[&str], version: &[u64]| Library {
             symbols: set(symbols),
             version: Some(version.to_vec()),
@@ -986,12 +997,13 @@ mod tests {
             MACHINE,
             &["XML_Parse@", "XML_New@"],
         );
-        // One of a group is newer here, so both are ours.
-        ship("libva.so.2", &["vaInitialize@VA_API_0.32.0"]);
+        // The older system VA library has a symbol our build doesn't export.
+        // FFmpeg still needs vaMapBuffer2, and libva-drm must come with libva.
         ship(
-            "libva-drm.so.2",
-            &["vaGetDisplayDRM@VA_API_0.32.0", "vaNew@VA_API_1.0.0"],
+            "libva.so.2",
+            &["vaInitialize@VA_API_0.32.0", "vaMapBuffer2@"],
         );
+        ship("libva-drm.so.2", &["vaGetDisplayDRM@VA_API_0.32.0"]);
         install(
             &trusted,
             "libva.so.2.2000.0",
@@ -1049,8 +1061,12 @@ mod tests {
                 ("libdrm.so.2", Used::Ours, more),
                 ("libexpat.so.1", Used::System, fewer),
                 ("libffi.so.7", Used::System, fewer),
-                ("libva-drm.so.2", Used::Ours, more),
-                ("libva.so.2", Used::Ours, "with the rest of its group"),
+                ("libva-drm.so.2", Used::Ours, "with the rest of its group"),
+                (
+                    "libva.so.2",
+                    Used::Ours,
+                    "the system's lacks FFmpeg's vaMapBuffer2"
+                ),
                 ("libz.so.1", Used::Ours, "the system has none"),
                 (
                     "notes.so.1",

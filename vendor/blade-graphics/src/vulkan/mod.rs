@@ -356,6 +356,14 @@ pub struct PipelineEncoder<'a, 'p> {
 #[derive(Clone, Debug)]
 pub struct SyncPoint {
     progress: u64,
+    surface_queued: bool,
+}
+
+impl SyncPoint {
+    /// The swapchain accepted this submission for presentation.
+    pub fn surface_queued(&self) -> bool {
+        self.surface_queued
+    }
 }
 
 #[hidden_trait::expose]
@@ -583,6 +591,7 @@ impl crate::traits::CommandDevice for Context {
         let ret = submit();
         encoder.check_gpu_crash(ret);
 
+        let mut surface_queued = false;
         if let Some(presentation) = encoder.present.take() {
             let khr_swapchain = self.device.swapchain.as_ref().unwrap();
             let swapchains = [presentation.swapchain];
@@ -593,10 +602,13 @@ impl crate::traits::CommandDevice for Context {
                 .image_indices(&image_indices)
                 .wait_semaphores(&wait_semaphores);
             let ret = unsafe { khr_swapchain.queue_present(queue.raw, &present_info) };
-            let _ = encoder.check_gpu_crash(ret);
+            surface_queued = encoder.check_gpu_crash(ret).is_some();
         }
 
-        SyncPoint { progress }
+        SyncPoint {
+            progress,
+            surface_queued,
+        }
     }
 
     fn wait_for(&self, sp: &SyncPoint, timeout_ms: u32) -> bool {

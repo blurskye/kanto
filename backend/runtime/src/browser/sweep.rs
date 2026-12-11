@@ -303,6 +303,53 @@ fn end_users(dir: &Path) -> usize {
 #[cfg(target_os = "linux")]
 const PROFILE_LOCK: &str = ".agentfox.lock";
 
+/// A killed engine can briefly retain its POSIX profile lock after the
+/// compositor exits. Wait for the lock itself, which the kernel releases.
+#[cfg(target_os = "linux")]
+pub(super) async fn wait_for_engine_unlock(profile: &Path, budget: std::time::Duration) -> bool {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::fd::AsRawFd;
+    use tokio::time::{sleep_until, Instant};
+
+    let file = match open(
+        profile.join(".parentlock"),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => std::fs::File::from(file),
+        Err(rustix::io::Errno::NOENT) => return true,
+        Err(_) => return false,
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return false;
+    }
+    let until = Instant::now() + budget;
+    loop {
+        // F_GETLK writes the conflict (or F_UNLCK) into this initialized flock.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_GETLK,
+                &mut lock as *mut libc::flock,
+            )
+        } == -1
+        {
+            return false;
+        }
+        if i32::from(lock.l_type) == libc::F_UNLCK {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= until {
+            return false;
+        }
+        sleep_until(until.min(now + std::time::Duration::from_millis(50))).await;
+    }
+}
+
 /// Ends the AgentFox helper holding `profile` when the daemon that started it is gone,
 /// with everything else still using its display folder. Returns the holder's pid. A
 /// holder whose daemon still runs, this one included, is left alone.

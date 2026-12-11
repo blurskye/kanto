@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-frame-stamp]
+    branches: [kanto/zc-int2-linux-scroll-sample]
 
 permissions:
   contents: read
