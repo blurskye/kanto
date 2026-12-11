@@ -1,7 +1,7 @@
 name: Linux int-zc latency comparison
 on:
   push:
-    branches: [kanto/zc-int2-linux-latency-control-bin]
+    branches: [kanto/zc-int2-linux-latency-control-va]
 
 permissions:
   contents: read

@@ -33,6 +33,22 @@ for lane in baseline integrated; do
         echo "  '$package/browser/cage' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT \"\$@\""
     } > "$cage"
     chmod 0755 "$cage"
+    # Both control packages predate the VA compatibility selection fix. Give
+    # each engine its own bundled VA pair so its packaged FFmpeg can load on
+    # Ubuntu 24.04. Leave the daemon and desktop executables byte-identical.
+    engine="$package/browser/engine/agentfox"
+    codec_lib="$package/browser/lib/newer-wins"
+    test -f "$codec_lib/libva.so.2"
+    test -f "$codec_lib/libva-drm.so.2"
+    mv "$engine" "$engine-control"
+    {
+        echo '#!/bin/sh'
+        printf 'export LD_PRELOAD="%s/libva.so.2:%s/libva-drm.so.2"\n' "$codec_lib" "$codec_lib"
+        echo 'exec "$0-control" "$@"'
+    } > "$engine"
+    chmod 0755 "$engine"
+    mv "$package/bundle.json" "$input/bundle-original.json"
+    "$package/kanto-daemon" --write-package-manifest "$package"
     for client in viewer desktop; do
         args=()
         if [[ $client == desktop ]]; then
