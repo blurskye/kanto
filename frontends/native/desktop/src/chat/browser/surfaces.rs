@@ -373,6 +373,7 @@ impl Surfaces {
                     format: gpui::DmabufFormat::Nv12,
                     range: gpui::YuvRange::Limited,
                     keep_alive: dmabuf.keep_alive,
+                    drawn: None,
                 };
                 Ok((SurfaceSource::Dmabuf(surface), Way::Dmabuf))
             }

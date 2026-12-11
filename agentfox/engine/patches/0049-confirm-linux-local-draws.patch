@@ -1,0 +1,100 @@
+From: Kanto contributors <kanto@users.noreply.github.com>
+Subject: [PATCH] Confirm Linux local draws before stopping video
+
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+index c877268934c673d41a3cb06a17f6f2765ead5d60..f35c3fb2ab7aca8b6f53b1c595d21efe654b9653 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+@@ -30,6 +30,7 @@ static LazyLogModule sLocalLog("AgentFoxVideo");
+ namespace {
+ 
+ constexpr uint8_t kHello = 'H';
++constexpr uint8_t kDrawn = 'D';
+ constexpr uint8_t kRelease = 'R';
+ constexpr uint8_t kBuffer = 'B';
+ constexpr uint8_t kFrame = 'F';
+@@ -194,9 +195,23 @@ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+       }
+       mHello = true;
+       MutexAutoUnlock unlock(mMutex);
++      MOZ_LOG(sLocalLog, LogLevel::Info,
++              ("AgentFoxVideo: DMA-BUF viewer %llu greeted",
++               static_cast<unsigned long long>(mId)));
+       mRepaint();
+       return true;
+     }
++    case kDrawn: {
++      if (aLength != 1 || !mSentPicture || mDrawing) {
++        return false;
++      }
++      mDrawing = true;
++      MOZ_LOG(sLocalLog, LogLevel::Info,
++              ("AgentFoxVideo: DMA-BUF viewer %llu drew its first picture",
++               static_cast<unsigned long long>(mId)));
++      mReport(this, true);
++      return true;
++    }
+     case kRelease: {
+       if (aLength != 6) {
+         return false;
+@@ -215,14 +230,13 @@ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+         mOutstanding--;
+         skipped = std::exchange(mSkipped, false);
+       }
++      MOZ_LOG(sLocalLog, LogLevel::Debug,
++              ("AgentFoxVideo: DMA-BUF release viewer=%llu generation=%u slot=%u",
++               static_cast<unsigned long long>(mId), generation, slot));
+       mHeld.RemoveElementAt(held - mHeld.begin());
+       if (skipped) {
+         mRepaint();
+       }
+-      if (!mDrawing) {
+-        mDrawing = true;
+-        mReport(this, true);
+-      }
+       return true;
+     }
+     default:
+@@ -328,6 +342,14 @@ void LocalViewer::Io() {
+       if (out.mWritten < out.mBytes.Length()) {
+         break;
+       }
++      const uint8_t* message = out.mBytes.Elements();
++      if (message[4] == kFrame) {
++        mSentPicture = true;
++        MOZ_LOG(sLocalLog, LogLevel::Debug,
++                ("AgentFoxVideo: DMA-BUF send viewer=%llu generation=%u slot=%u",
++                 static_cast<unsigned long long>(mId), GetU32(message + 5),
++                 uint32_t(message[9])));
++      }
+       mOut.RemoveElementAt(0);
+     }
+     if (lost) {
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.h b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+index 51acd7b84a8d2e7a721d7b6071f5532580d7188f..2836959768b8a643a5eb72e190cea6bb92fccf3f 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.h
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+@@ -29,6 +29,7 @@ inline constexpr uint32_t kLocalDrmXrgb8888 = 0x34325258;  // XR24
+  * the rest, a kind byte and its fields:
+  *   viewer: 'H' u32 render node major, u32 minor, u16 count, count x u64:
+  *           the layouts it can sample XRGB8888 in, one plane each;
++ *           'D': drew the first local picture;
+  *           'R' u32 generation, u8 slot: done with that picture.
+  *   engine: 'B' u32 generation, u8 slot, u16 width, u16 height, u32 fourcc,
+  *           u64 modifier, u32 offset, u32 pitch, with the dmabuf's fd;
+@@ -42,7 +43,7 @@ class LocalViewer final {
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(LocalViewer)
+ 
+   // Takes aFd. aReport runs on the viewer's own thread: true once the viewer
+-  // gave a picture back (it draws them), false when it is gone. aRepaint runs
++  // drew its first picture, false when it is gone. aRepaint runs
+   // there once it said what it takes, so a still page sends it a picture.
+   LocalViewer(int aFd, uint64_t aId, void (*aReport)(LocalViewer*, bool),
+               void (*aRepaint)());
+@@ -116,5 +117,6 @@ class LocalViewer final {
+     RefPtr<agentfox::FrameImage> mImage;
+   };
+   nsTArray<Held> mHeld;
++  bool mSentPicture = false;
+   bool mDrawing = false;
+ };

@@ -18,7 +18,9 @@ use crate::{
         browser::{
             helper::{CallCancelled, Helper, NoHello, Refused},
             host::{Host, Renderer, RendererChoice, HELPER_SIZES_WINDOW},
-            screen::{self, LocalOffers, Packet, PageRect, ResizeFailed, Screen, SocketPathTooLong},
+            screen::{
+                self, LocalOffers, Packet, PageRect, ResizeFailed, Screen, SocketPathTooLong,
+            },
             BrowserRuntime,
         },
         json_process::{last_lines, LOG_TAIL},
@@ -390,7 +392,10 @@ impl Subscription {
                 if let Some(viewer) = state.viewers.get(&self.viewer) {
                     view.holds_input = state.holds_input(&viewer.client, view);
                     if viewer.local_ingress && view.phase == BrowserPhase::Running {
-                        *local = state.local.as_ref().and_then(|offers| offers.offer(self.viewer));
+                        *local = state
+                            .local
+                            .as_ref()
+                            .and_then(|offers| offers.offer(self.viewer));
                     }
                 }
             }
@@ -3850,12 +3855,15 @@ mod tests {
         let offer = offers.offer(local.viewer).unwrap();
         shared.lock().local = Some(offers);
         for _ in 0..2 {
-            assert!(matches!(local.next().await, Some(BrowserStreamEvent::Status {
+            assert!(
+                matches!(local.next().await, Some(BrowserStreamEvent::Status {
                 local: Some(ref advertised), ..
-            }) if advertised.socket == offer.socket && advertised.nonce == offer.nonce));
-            assert!(matches!(remote.next().await, Some(BrowserStreamEvent::Status {
-                local: None, ..
-            })));
+            }) if advertised.socket == offer.socket && advertised.nonce == offer.nonce)
+            );
+            assert!(matches!(
+                remote.next().await,
+                Some(BrowserStreamEvent::Status { local: None, .. })
+            ));
             shared.publish(&mut shared.lock());
         }
     }

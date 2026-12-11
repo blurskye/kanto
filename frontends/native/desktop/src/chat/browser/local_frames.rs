@@ -7,9 +7,9 @@
 //! the connection, and the runtime sends video again.
 //!
 //! Messages are a u32 little-endian length of the rest, a kind byte and its fields (the
-//! engine's AgentFoxLocalFrames.h): this side sends 'H' (render node, layouts) and 'R'
-//! (generation, slot: done with it); the engine sends 'B' (a dmabuf, with its fd), 'F' (a
-//! picture in one) and 'N' (why it cannot).
+//! engine's AgentFoxLocalFrames.h): this side sends 'H' (render node, layouts), 'D' (first
+//! draw), and 'R' (generation, slot: done with it); the engine sends 'B' (a dmabuf, with
+//! its fd), 'F' (a picture in one) and 'N' (why it cannot).
 
 use super::local_frame_wire::{parse_nonce, scroll, u16_at, u32_at, u64_at};
 use kanto_contracts::browser::{BrowserVideoScroll, BrowserVideoTiming};
@@ -70,6 +70,20 @@ struct Shared {
     /// The window drew one of its pictures: video is not needed while this holds.
     drawing: AtomicBool,
     ended: AtomicBool,
+}
+
+impl Shared {
+    fn drew(&self) {
+        if self.drawing.load(Ordering::SeqCst) || self.ended.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if writer.write_all(b"\x01\0\0\0D").is_ok() {
+            self.drawing.store(true, Ordering::SeqCst);
+        } else {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 /// Gives a picture back to the engine once the window let go of it.
@@ -168,11 +182,6 @@ impl LocalFrames {
             .take()
     }
 
-    /// Notes that the window drew one of these pictures.
-    pub(super) fn drew(&self) {
-        self.shared.drawing.store(true, Ordering::SeqCst);
-    }
-
     /// The window draws these pictures: video is not needed.
     pub(super) fn drawing(&self) -> bool {
         self.shared.drawing.load(Ordering::SeqCst) && !self.shared.ended.load(Ordering::SeqCst)
@@ -252,6 +261,8 @@ fn read(
     ready: &dyn Fn(),
 ) -> String {
     static KEYS: AtomicU64 = AtomicU64::new(1 << 48);
+    let drawing = shared.clone();
+    let drawn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || drawing.drew());
     let mut buffers: [Option<Buffer>; 8] = Default::default();
     let mut fds = VecDeque::new();
     let mut input = Vec::new();
@@ -330,6 +341,7 @@ fn read(
                             format: gpui::DmabufFormat::Xrgb8888,
                             range: gpui::YuvRange::Full,
                             keep_alive: Arc::new(release),
+                            drawn: Some(drawn.clone()),
                         },
                         timing: BrowserVideoTiming {
                             captured: u64_at(body, 6),
@@ -388,6 +400,9 @@ mod tests {
     #[test]
     fn pictures_and_their_dmabufs_arrive_and_go_back_once_dropped() {
         let (ours, mut engine) = UnixStream::pair().unwrap();
+        engine
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let shared = Arc::new(Shared {
             newest: Mutex::new(None),
             writer: Mutex::new(ours.try_clone().unwrap()),
@@ -428,13 +443,16 @@ mod tests {
         }
         let length = (frame.len() - 4) as u32;
         frame[..4].copy_from_slice(&length.to_le_bytes());
+        let take_picture = || {
+            (0..200)
+                .find_map(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    shared.newest.lock().unwrap().take()
+                })
+                .expect("picture arrived")
+        };
         engine.write_all(&frame).unwrap();
-        let picture = (0..200)
-            .find_map(|_| {
-                std::thread::sleep(Duration::from_millis(5));
-                shared.newest.lock().unwrap().take()
-            })
-            .expect("picture arrived");
+        let picture = take_picture();
         assert_eq!((picture.surface.width, picture.surface.height), (1280, 981));
         assert_eq!(picture.surface.planes[0].pitch, 5120);
         assert_eq!(picture.timing.captured, 100);
@@ -450,6 +468,20 @@ mod tests {
         engine.read_exact(&mut release).unwrap();
         assert_eq!(release[4], b'R');
         assert_eq!((u32_at(&release, 5), release[9]), (5, 2));
+        assert!(!shared.drawing.load(Ordering::SeqCst));
+
+        engine.write_all(&frame).unwrap();
+        let picture = take_picture();
+        let drawn = picture.surface.drawn.as_ref().unwrap();
+        drawn();
+        drawn();
+        let mut confirm = [0u8; 5];
+        engine.read_exact(&mut confirm).unwrap();
+        assert_eq!(&confirm, b"\x01\0\0\0D");
+        assert!(shared.drawing.load(Ordering::SeqCst));
+        drop(picture);
+        engine.read_exact(&mut release).unwrap();
+        assert_eq!(release[4], b'R');
         drop(engine);
         assert_eq!(reader.join().unwrap(), "the engine closed the connection");
     }

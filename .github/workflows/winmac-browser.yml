@@ -17,7 +17,7 @@ name: winmac-browser
 # is loaded, and runs the launch check from it with no KANTO_BROWSER_* override.
 on:
   push:
-    branches: [kanto/zc-int2-winmac]
+    branches: [kanto/zc-int2-winmac-final]
 
 permissions:
   contents: read
@@ -146,12 +146,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_PATTERN: engine-state-${{ matrix.os }}-p*
           ARTIFACT_PATH: ${{ runner.temp }}/earlier
-          ARTIFACT_RUN: ${{ matrix.os == 'windows-2025' && '48687321320' || '48693614508' }}
+          ARTIFACT_RUN: '48705319789'
         run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ matrix.os == 'windows-2025' && '48687321320' || '48693614508' }}
+          RESUME_RUN: '48705319789'
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID work=''
@@ -349,27 +349,18 @@ jobs:
       - name: Extend the matching warm engine source
         if: steps.go.outputs.run == 'yes'
         env:
-          WINDOWS_PREPARED: '3912e544a480e7fa3993ca9cf916a6d208a98eb92997416a5fad06236f004177'
-          MACOS_PREPARED: 'e30845f7f339139f533fbccdd2aba402666aabdec399410b2c3e966d6b0520d6'
+          PREPARED_48: '04ea155cefd4a33c4a507426dae7cc3a02400d54f3bbcf8ee286c9b330c2c4eb'
         run: |
           set -euo pipefail
           engine=$GITHUB_WORKSPACE/agentfox/engine
           stamp=$WORK/source/.agentfox-prepared
-          if [[ $OS == windows-* ]]; then
-            previous=$WINDOWS_PREPARED
-            patches=("$engine"/patches/004{4,5,6,7,8}-*.patch)
-          else
-            previous=$MACOS_PREPARED
-            patches=("$engine"/patches/004{5,6,7,8}-*.patch)
-          fi
-          if [[ -f $stamp && $(cat "$stamp") == "$previous" ]]; then
-            for patch in "${patches[@]}"; do
-              git -C "$WORK/source" apply --check "$patch"
-              git -C "$WORK/source" apply "$patch"
-            done
+          patch=("$engine"/patches/0049-*.patch)
+          if [[ -f $stamp && $(cat "$stamp") == "$PREPARED_48" ]]; then
+            git -C "$WORK/source" apply --check "${patch[0]}"
+            git -C "$WORK/source" apply "${patch[0]}"
             cat "$engine/source.mk" "$engine/mozconfig" "$engine"/patches/*.patch |
               sha256sum | cut -d ' ' -f 1 > "$stamp"
-            echo "Applied the new patches to the matching restored source."
+            echo "Applied patch 0049 to the restored integrated source."
           fi
           bash scripts/winmac/engine.sh "$WORK" prepare
       - name: Bootstrap
@@ -597,3 +588,162 @@ jobs:
       - name: Nothing loaded from outside the app but the OS
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         run: python -I scripts/winmac/bundle-audit.py "$RUNNER_TEMP/kanto"
+
+  macos-playback:
+    needs: [kanto, engine-p3]
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DAEMON_RUN: ${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Use the current GPUI desktop and daemon artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: kanto-macos-26
+          ARTIFACT_PATH: ${{ runner.temp }}/download/kanto
+          ARTIFACT_RUN: ${{ env.DAEMON_RUN }}
+        run: *verify-zip
+      - name: Use the integrated macOS engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-macos-26
+          ARTIFACT_PATH: ${{ runner.temp }}/download/engine
+          ARTIFACT_RUN: ${{ env.DAEMON_RUN }}
+        run: *verify-zip
+      - name: Check the prompt fixtures are present
+        run: |
+          test -s scripts/tests/macos-local-network-prompt.png
+          test -s scripts/tests/macos-deny-local-network.png
+      - name: Assemble the package and record GPUI playback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine playback
+          tar -xf download/kanto/kanto.tar
+          tar -xzf download/engine/engine.tar.gz -C engine
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox kanto/bins/agentfox --engine engine/AgentFox.app
+          python -m pip install Pillow psutil pyautogui
+          {
+            uname -a
+            sw_vers
+            system_profiler SPDisplaysDataType
+          } > playback/adapter.txt
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/kanto/bins/kanto-desktop-native" \
+            "$GITHUB_WORKSPACE/scripts/winmac/windows-gpu/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            2>&1 | tee playback/runner.log
+      - name: Collect recent AgentFox and GPUI crash reports
+        if: always()
+        shell: bash
+        run: |
+          directory="$HOME/Library/Logs/DiagnosticReports"
+          if [[ -d $directory ]]; then
+            mkdir -p "$RUNNER_TEMP/playback/crashes"
+            find "$directory" -maxdepth 2 -type f -mmin -30 \
+              \( -iname 'agentfox*' -o -iname 'kanto*' \) \
+              -exec cp {} "$RUNNER_TEMP/playback/crashes/" \;
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-integrated-playback-macos
+          path: ${{ runner.temp }}/playback
+          if-no-files-found: warn
+
+  windows-kit:
+    needs: [kanto, engine-p3]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.9"
+      - name: Use the integrated Windows daemon and GPUI app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: kanto-windows-2025
+          ARTIFACT_PATH: ${{ runner.temp }}/inputs/daemon
+          ARTIFACT_RUN: ${{ github.run_id }}
+        run: *verify-zip
+      - name: Use the integrated Windows engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-windows-2025
+          ARTIFACT_PATH: ${{ runner.temp }}/inputs/engine
+          ARTIFACT_RUN: ${{ github.run_id }}
+        run: *verify-zip
+      - name: Assemble the self-contained Windows kit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine kit/{desktop,python,tools/tests} output
+          tar -xf inputs/daemon/kanto.tar
+          tar -xzf inputs/engine/engine.tar.gz -C engine
+          cp kanto/bins/kanto-desktop-native.exe kit/desktop/
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle kit/package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          cp kit/package/*.dll kit/desktop/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/{observe.py,native-playback-loop.webm} kit/tools/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/run-kanto-gpu-test.ps1 kit/
+          cp "$GITHUB_WORKSPACE"/scripts/tests/{browser_launch_check,native_app_fixture,thinking_fixture}.py kit/tools/tests/
+          touch kit/tools/tests/__init__.py
+          if [[ -f kanto/bins/kanto-browser-latency.exe ]]; then
+            cp kanto/bins/kanto-browser-latency.exe kit/tools/
+          fi
+          curl -fsSL --retry 2 https://www.python.org/ftp/python/3.13.9/python-3.13.9-embed-amd64.zip -o inputs/python.zip
+          printf '%s  %s\n' 91d828c2da3a029b41699e918674a0cb379c02cf20dab9c501306885f837402a inputs/python.zip | sha256sum -c -
+          python -m zipfile -e inputs/python.zip kit/python
+          python -m pip install --target kit/python/Lib/site-packages Pillow==12.0.0 psutil==7.1.3 PyAutoGUI==0.9.54
+          printf 'python313.zip\n.\nLib\\site-packages\n..\\tools\n' > kit/python/python313._pth
+          python -c 'import shutil; shutil.make_archive("output/kanto-windows-gpu-kit", "zip", "kit")'
+          sha256sum output/kanto-windows-gpu-kit.zip | tee output/kanto-windows-gpu-kit.sha256
+      - name: Run the packaged PowerShell entry point in hosted software mode
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'output\kanto-windows-gpu-kit.zip'
+          $kit = Join-Path $env:RUNNER_TEMP 'extracted-kit'
+          $results = Join-Path $env:RUNNER_TEMP 'gpu-results'
+          Expand-Archive -LiteralPath $source -DestinationPath $kit
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$kit\run-kanto-gpu-test.ps1" -Software -OutputDirectory $results
+          $code = $LASTEXITCODE
+          if (-not (Test-Path "$results\kanto-gpu-results.zip")) { throw 'No results ZIP' }
+          if (-not (Test-Path "$results\kanto-gpu-summary.md")) { throw 'No summary' }
+          Get-Content "$results\kanto-gpu-summary.md" -Encoding UTF8 | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { exit $code }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-gpu-kit-dry-run
+          path: ${{ runner.temp }}/gpu-results
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        id: kit
+        with:
+          path: ${{ runner.temp }}/output/kanto-windows-gpu-kit.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+      - name: Confirm GitHub published the kit ZIP unchanged
+        env:
+          PUBLISHED_SHA: ${{ steps.kit.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          expected=$(cut -d ' ' -f 1 output/kanto-windows-gpu-kit.sha256)
+          [[ ${PUBLISHED_SHA#sha256:} == "$expected" ]]
+          printf 'Kit SHA-256: %s\n' "$expected" >> "$GITHUB_STEP_SUMMARY"

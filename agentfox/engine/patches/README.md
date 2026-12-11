@@ -254,6 +254,11 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
     Encoded and local viewers keep separate pools when they cannot share a
     capture surface; in particular, CUDA input does not replace local DMA-BUF.
 
+49. `0049-confirm-linux-local-draws.patch` — Linux viewers send `D` after
+    submitting their first DMA-BUF draw. Only `D` confirms that the viewer is
+    drawing locally; `R` releases a slot and can also discard an unused
+    picture. The engine logs greeting, first draw, and slot sends and releases.
+
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay
 the series to the tree in `source.mk` before publication. Patch files are

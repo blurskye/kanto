@@ -8,11 +8,10 @@ use super::{
     update_buffer,
 };
 use crate::{D3d11Format, D3d11Surface, Nv12Surface, PaintSurface, SurfaceSource, SurfaceSupport};
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use collections::FxHashMap;
 use std::{any::Any, sync::Arc};
 use windows::{
-    core::{Interface, HRESULT},
     Win32::{
         Foundation::{HANDLE, LUID},
         Graphics::{
@@ -21,6 +20,7 @@ use windows::{
             Dxgi::{Common::*, *},
         },
     },
+    core::{HRESULT, Interface},
 };
 
 /// Draws a shared texture or a texture pair may go unused before it is let go. The
