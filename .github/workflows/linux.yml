@@ -1,7 +1,7 @@
-name: Linux container and host smoke retry
+name: Linux int-zc latency comparison
 on:
   push:
-    branches: [kanto/zc-int2-linux-smoke-fix]
+    branches: [kanto/zc-int2-linux-latency-compare]
 
 permissions:
   contents: read
@@ -14,24 +14,20 @@ env:
   OUT: /af/out
   PORTABLE_RUN: '48740249893'
   DESKTOP_RUN: '48744297124'
+  BASELINE_RUN: '48227566257'
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  tools:
-    name: tools-${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [x86_64, aarch64]
+  baseline-x86_64:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      ARCH: ${{ matrix.arch }}
-      REPORT: tools-${{ matrix.arch }}
-    steps:
+      ARCH: x86_64
+      WRITER: ''
+    steps: &baseline-steps
       - &room
         name: Room on the runner
         run: |
@@ -53,7 +49,7 @@ jobs:
           df -h / /mnt 2> /dev/null || df -h /
       - &checkout
         uses: actions/checkout@v4
-      - &install-nix
+      -
         name: Nix
         uses: cachix/install-nix-action@v31
         with:
@@ -134,96 +130,78 @@ jobs:
           PY
       - name: Use the Nix store export
         run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
-      - name: The settled Cargo.lock
+      - name: Check out the source from int-zc's Linux CI
+        uses: actions/checkout@v4
+        with:
+          ref: c5fb1b6088591771d4066159fbe7bb0b911500e8
+          path: int-zc
+      - name: The baseline's settled Cargo.lock
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: cargo-lock
-          ARTIFACT_PATH: /af/lock
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_PATH: /af/baseline-in
+          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
-      - name: Get the audited programs
+      - name: The baseline engine
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+          ARTIFACT_NAME: engine-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/baseline-in
+          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
-      - name: Rebuild the launch and latency tool
+      - name: The baseline daemon and web assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: web-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/baseline-in
+          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
+        run: *verify-zip
+      - name: The x86-64 manifest writer for the ARM64 package
+        if: env.WRITER != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: baseline-x86_64
+          ARTIFACT_PATH: /af/baseline-in
+        run: *verify-zip
+      - name: Package the baseline with the current strict audits
         run: |
-          cp /af/lock/Cargo.lock Cargo.lock
+          set -euo pipefail
+          for tar in /af/baseline-in/*.tar; do tar -C /af/baseline-in -xf "$tar"; done
+          cp /af/baseline-in/Cargo.lock int-zc/Cargo.lock
           triple="$ARCH-unknown-linux-gnu"
-          nix develop .#linux-compat -c cargo build --locked --release --target "$triple" -p kanto-browser-latency
-          mkdir -p "$OUT"
-          tar -C /af/in -xf "/af/in/bins-$ARCH.tar"
-          cp "target/$triple/release/kanto-browser-latency" "/af/in/bins-$ARCH/"
-          if strings "/af/in/bins-$ARCH/kanto-browser-latency" | grep -F /nix/store/ > "$OUT/store-paths.txt"; then
-            cat "$OUT/store-paths.txt"
-            exit 1
-          fi
-          tar -C /af/in -cf "$OUT/bins-$ARCH.tar" "bins-$ARCH"
+          # The original CI failed audit on the launcher rust-src path. Rebuild
+          # only that binary from its exact source, using the current path remap.
+          # shellcheck disable=SC2016 # expanded by bash inside the compat shell
+          nix develop .#linux-compat -c bash -c 'cd int-zc; cargo build --locked --release --target "$1" -p agentfox' _ "$triple"
+          bash scripts/linux-ci/round.sh package "$ARCH" "$OUT" \
+            "/af/baseline-in/agentfox-engine-linux-$ARCH.tar.zst" \
+            "int-zc/target/$triple/release" /af/baseline-in/web ${WRITER:+"$WRITER"}
+          mv "$OUT/pkg-$ARCH" "$OUT/baseline-$ARCH"
+          tar -C "$OUT" -cf "$OUT/baseline-$ARCH.tar" "baseline-$ARCH"
       - uses: actions/upload-artifact@v4
         with:
-          name: bins-${{ env.ARCH }}
-          path: /af/out/bins-${{ env.ARCH }}.tar
+          name: baseline-${{ env.ARCH }}
+          path: /af/out/baseline-${{ env.ARCH }}.tar
           if-no-files-found: error
-
-  container:
-    name: proof-${{ matrix.arch }}-${{ matrix.slug }}
-    needs: tools
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04, image: 'debian:stable', slug: debian-stable }
-          - { arch: x86_64, runner: ubuntu-24.04, image: 'ubuntu:22.04', slug: ubuntu-22-04 }
-          - { arch: x86_64, runner: ubuntu-24.04, image: 'archlinux:latest', slug: arch }
-          - { arch: x86_64, runner: ubuntu-24.04, image: 'no-mesa/debian:stable', slug: no-mesa }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'debian:stable', slug: debian-stable }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'ubuntu:22.04', slug: ubuntu-22-04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm, image: 'no-mesa/debian:stable', slug: no-mesa }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
-    env:
-      ARCH: ${{ matrix.arch }}
-      IMAGE: ${{ matrix.image }}
-      REPORT: proof-${{ matrix.arch }}-${{ matrix.slug }}
-    steps:
-      - *room
-      - *checkout
-      - *install-nix
-      - &get-package
-        name: The audited daemon package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: pkg-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
-        run: *verify-zip
-      - &get-bins
-        name: The launch and latency tool
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
-        run: *verify-zip
-      - &unpack
-        name: Unpack
-        run: for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
-      - name: Clean-container proof
-        run: bash scripts/linux-ci/round.sh proof "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "$IMAGE"
-      - &report
-        name: Reports
+      - uses: actions/upload-artifact@v4
         if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: report-${{ env.REPORT }}
+          name: report-baseline-package-${{ env.ARCH }}
           path: /af/out/report
           if-no-files-found: ignore
-          retention-days: 14
 
-  host:
-    name: host-${{ matrix.arch }}
-    needs: tools
+  baseline-aarch64:
+    needs: baseline-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      ARCH: aarch64
+      WRITER: /af/baseline-in/baseline-x86_64/kanto-daemon
+    steps: *baseline-steps
+
+  compare:
+    name: compare-${{ matrix.arch }}
+    needs: [baseline-x86_64, baseline-aarch64]
     strategy:
       fail-fast: false
       matrix:
@@ -231,37 +209,68 @@ jobs:
           - { arch: x86_64, runner: ubuntu-24.04 }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 200
+    timeout-minutes: 180
     env:
       ARCH: ${{ matrix.arch }}
-      REPORT: host-${{ matrix.arch }}
     steps:
       - *room
       - *checkout
-      - *install-nix
-      - *get-package
-      - *get-bins
-      - name: The audited desktop app
+      - name: The reconstructed baseline package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: baseline-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/baseline
+        run: *verify-zip
+      - name: The baseline helper programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/baseline
+          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
+        run: *verify-zip
+      - name: The baseline desktop app
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/in
+          ARTIFACT_PATH: /af/baseline
+          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
+        run: *verify-zip
+      - name: The integrated package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/integrated
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+        run: *verify-zip
+      - name: The integrated helper programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: bins-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/integrated
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
+        run: *verify-zip
+      - name: The integrated desktop app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: app-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/integrated
           ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
         run: *verify-zip
-      - *unpack
-      - name: Mesa and headless display dependencies
+      - name: Extract
+        run: |
+          for lane in baseline integrated; do
+            for tar in /af/"$lane"/*.tar; do tar -C "/af/$lane" -xf "$tar"; done
+          done
+      - name: Install runner GPU libraries and generate the AV fixture with FFmpeg
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers libnss3-tools openssl iproute2
-      - uses: actions/setup-node@v4
+          sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+      - name: Compare against int-zc on the same runner
+        run: bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency"
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          node-version: 22
-      - name: Headed ML-off and fingerprint smokes
-        run: |
-          nix shell --inputs-from . nixpkgs#weston -c \
-            bash scripts/linux-ci/headed-browser.sh "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
-      - name: The package's checks on the runner
-        if: ${{ !cancelled() }}
-        run: bash scripts/linux-ci/round.sh host "$ARCH" "$OUT" "/af/in/pkg-$ARCH" "/af/in/bins-$ARCH" "/af/in/app-$ARCH"
-      - *report
+          name: latency-comparison-${{ env.ARCH }}
+          path: /af/out/latency
+          if-no-files-found: error
