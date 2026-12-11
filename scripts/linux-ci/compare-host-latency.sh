@@ -2,6 +2,7 @@
 set -euo pipefail
 arch=$1
 report=$2
+ffmpeg=$3
 mkdir -p "$report"
 {
     uname -a
@@ -39,7 +40,7 @@ for lane in baseline integrated; do
         fi
         status=0
         python3 -I scripts/tests/browser_latency_check.py "$package" "$bins/kanto-browser-latency" \
-            "$report/$lane/$client" --label "$lane-$arch-$client" --ffmpeg ffmpeg "${args[@]}" || status=$?
+            "$report/$lane/$client" --label "$lane-$arch-$client" --ffmpeg "$ffmpeg" "${args[@]}" || status=$?
         echo "$lane $client $status" | tee -a "$report/status.txt"
         if ((status != 0)) && [[ $lane == integrated ]]; then failed=1; fi
     done

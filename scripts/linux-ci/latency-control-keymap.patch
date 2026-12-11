@@ -1,0 +1,27 @@
+diff --git a/vendor/gpui/src/platform/linux/wayland/client.rs b/vendor/gpui/src/platform/linux/wayland/client.rs
+index 1ebdda3a2..365597a48 100644
+--- a/vendor/gpui/src/platform/linux/wayland/client.rs
++++ b/vendor/gpui/src/platform/linux/wayland/client.rs
+@@ -1266,3 +1266,6 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+
+-                let keymap_state = state.keymap_state.as_mut().unwrap();
++                // A compositor can send focus and modifiers before it has a keymap.
++                let Some(keymap_state) = state.keymap_state.as_mut() else {
++                    return;
++                };
+                 let old_layout =
+@@ -1270,5 +1273,5 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
+-                state.modifiers = Modifiers::from_xkb(keymap_state);
+-                let keymap_state = state.keymap_state.as_mut().unwrap();
++                let modifiers = Modifiers::from_xkb(keymap_state);
+                 state.capslock = Capslock::from_xkb(keymap_state);
++                state.modifiers = modifiers;
+
+@@ -1301,3 +1304,5 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
+
+-                let keymap_state = state.keymap_state.as_ref().unwrap();
++                let Some(keymap_state) = state.keymap_state.as_ref() else {
++                    return;
++                };
+                 let keycode = Keycode::from(key + MIN_KEYCODE);

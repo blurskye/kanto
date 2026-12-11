@@ -1,7 +1,7 @@
 name: Linux int-zc latency comparison
 on:
   push:
-    branches: [kanto/zc-int2-linux-latency-compare]
+    branches: [kanto/zc-int2-linux-latency-control]
 
 permissions:
   contents: read
@@ -15,19 +15,24 @@ env:
   PORTABLE_RUN: '48740249893'
   DESKTOP_RUN: '48744297124'
   BASELINE_RUN: '48227566257'
+  BASELINE_PACKAGE_RUN: '48760566521'
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  baseline-x86_64:
+  desktop-control:
+    name: desktop-control-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
-      ARCH: x86_64
-      WRITER: ''
-    steps: &baseline-steps
+      ARCH: ${{ matrix.arch }}
+    steps:
       - &room
         name: Room on the runner
         run: |
@@ -49,7 +54,7 @@ jobs:
           df -h / /mnt 2> /dev/null || df -h /
       - &checkout
         uses: actions/checkout@v4
-      -
+      - &install-nix
         name: Nix
         uses: cachix/install-nix-action@v31
         with:
@@ -142,66 +147,43 @@ jobs:
           ARTIFACT_PATH: /af/baseline-in
           ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
-      - name: The baseline engine
+      - name: Baseline desktop app runtime
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: engine-${{ env.ARCH }}
+          ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/baseline-in
           ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
-      - name: The baseline daemon and web assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: web-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: The x86-64 manifest writer for the ARM64 package
-        if: env.WRITER != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: baseline-x86_64
-          ARTIFACT_PATH: /af/baseline-in
-        run: *verify-zip
-      - name: Package the baseline with the current strict audits
+      - name: Rebuild the baseline desktop with only the Wayland keymap guard
         run: |
           set -euo pipefail
-          for tar in /af/baseline-in/*.tar; do tar -C /af/baseline-in -xf "$tar"; done
+          git -C int-zc apply ../scripts/linux-ci/latency-control-keymap.patch
           cp /af/baseline-in/Cargo.lock int-zc/Cargo.lock
+          tar -C /af/baseline-in -xf "/af/baseline-in/app-$ARCH.tar"
           triple="$ARCH-unknown-linux-gnu"
-          # The original CI failed audit on the launcher rust-src path. Rebuild
-          # only that binary from its exact source, using the current path remap.
-          # shellcheck disable=SC2016 # expanded by bash inside the compat shell
-          nix develop .#linux-compat -c bash -c 'cd int-zc; cargo build --locked --release --target "$1" -p agentfox' _ "$triple"
-          bash scripts/linux-ci/round.sh package "$ARCH" "$OUT" \
-            "/af/baseline-in/agentfox-engine-linux-$ARCH.tar.zst" \
-            "int-zc/target/$triple/release" /af/baseline-in/web ${WRITER:+"$WRITER"}
-          mv "$OUT/pkg-$ARCH" "$OUT/baseline-$ARCH"
-          tar -C "$OUT" -cf "$OUT/baseline-$ARCH.tar" "baseline-$ARCH"
+          # shellcheck disable=SC2016
+          nix develop .#linux-compat -c bash -c 'cd int-zc; cargo build --locked --release --target "$1" -p kanto-desktop-native' _ "$triple"
+          app="/af/baseline-in/app-$ARCH/kanto-desktop-native"
+          patcher=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#patchelf)/bin/patchelf
+          interpreter=$("$patcher" --print-interpreter "$app")
+          install -m755 "int-zc/target/$triple/release/kanto-desktop-native" "$app"
+          # shellcheck disable=SC2016
+          "$patcher" --set-interpreter "$interpreter" --set-rpath '$ORIGIN/lib' "$app"
+          if LC_ALL=C strings "$app" | grep -F /nix/store/ > "$OUT-store-paths.txt"; then
+            cat "$OUT-store-paths.txt"
+            exit 1
+          fi
+          python3 -B scripts/package_libraries.py check "/af/baseline-in/app-$ARCH"
+          tar -C /af/baseline-in -cf "/af/app-$ARCH.tar" "app-$ARCH"
       - uses: actions/upload-artifact@v4
         with:
-          name: baseline-${{ env.ARCH }}
-          path: /af/out/baseline-${{ env.ARCH }}.tar
+          name: desktop-control-${{ env.ARCH }}
+          path: /af/app-${{ env.ARCH }}.tar
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: report-baseline-package-${{ env.ARCH }}
-          path: /af/out/report
-          if-no-files-found: ignore
-
-  baseline-aarch64:
-    needs: baseline-x86_64
-    runs-on: ubuntu-24.04
-    timeout-minutes: 355
-    env:
-      ARCH: aarch64
-      WRITER: /af/baseline-in/baseline-x86_64/kanto-daemon
-    steps: *baseline-steps
 
   compare:
     name: compare-${{ matrix.arch }}
-    needs: [baseline-x86_64, baseline-aarch64]
+    needs: desktop-control
     strategy:
       fail-fast: false
       matrix:
@@ -215,11 +197,13 @@ jobs:
     steps:
       - *room
       - *checkout
+      - *install-nix
       - name: The reconstructed baseline package
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: baseline-${{ env.ARCH }}
           ARTIFACT_PATH: /af/baseline
+          ARTIFACT_RUN: ${{ env.BASELINE_PACKAGE_RUN }}
         run: *verify-zip
       - name: The baseline helper programs
         env:
@@ -228,12 +212,11 @@ jobs:
           ARTIFACT_PATH: /af/baseline
           ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
-      - name: The baseline desktop app
+      - name: The baseline desktop app with the Wayland keymap guard
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
+          ARTIFACT_NAME: desktop-control-${{ env.ARCH }}
           ARTIFACT_PATH: /af/baseline
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
         run: *verify-zip
       - name: The integrated package
         env:
@@ -261,13 +244,15 @@ jobs:
           for lane in baseline integrated; do
             for tar in /af/"$lane"/*.tar; do tar -C "/af/$lane" -xf "$tar"; done
           done
-      - name: Install runner GPU libraries and generate the AV fixture with FFmpeg
+      - name: Install the runner's Mesa and VA-API libraries
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+          sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
       - name: Compare against int-zc on the same runner
-        run: bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency"
+        run: |
+          ffmpeg=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#ffmpeg)/bin/ffmpeg
+          bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency" "$ffmpeg"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
