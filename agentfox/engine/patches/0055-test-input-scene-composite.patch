@@ -1,0 +1,103 @@
+Subject: [PATCH] Test a prompt composite for a fresh streamed input scene
+
+diff --git a/gfx/layers/wr/WebRenderBridgeParent.cpp b/gfx/layers/wr/WebRenderBridgeParent.cpp
+index a58c4d3..1b0fabe 100644
+--- a/gfx/layers/wr/WebRenderBridgeParent.cpp
++++ b/gfx/layers/wr/WebRenderBridgeParent.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "mozilla/layers/WebRenderBridgeParent.h"
+ 
++#include <cstdlib>
++
+ #include "mozmemory.h"
+ #include "CompositableHost.h"
+ #include "gfxEnv.h"
+@@ -16,6 +18,7 @@
+ #include "nsExceptionHandler.h"
+ #include "mozilla/CheckedInt.h"
+ #include "mozilla/Range.h"
++#include "mozilla/Logging.h"
+ #include "mozilla/EnumeratedRange.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/StaticPrefs_webgl.h"
+@@ -26,6 +29,7 @@
+ #include "mozilla/layers/AnimationHelper.h"
+ #include "mozilla/layers/APZSampler.h"
+ #include "mozilla/layers/APZUpdater.h"
++#include "mozilla/layers/AgentFoxScroll.h"
+ #include "mozilla/layers/Compositor.h"
+ #include "mozilla/layers/CompositorBridgeParent.h"
+ #include "mozilla/layers/CompositorManagerParent.h"
+@@ -2726,6 +2730,57 @@ void WebRenderBridgeParent::ScheduleFrameAfterSceneBuild(
+   // kick of a late composite.
+   TimeStamp lastVsync = mLateInit->mCompositorScheduler->GetLastVsyncTime();
+   VsyncId lastVsyncId = mLateInit->mCompositorScheduler->GetLastVsyncId();
++#ifdef MOZ_WIDGET_GTK
++  // Test a fresh input scene without relaxing the normal compositor scheduler
++  // or putting unbounded work on the renderer between vsyncs.
++  static const bool sStreamInputComposite = [] {
++    const char* option = std::getenv("AGENTFOX_TEST_INPUT_COMPOSITE");
++    return option && option[0] == '1' && option[1] == '\0';
++  }();
++  const TimeStamp now = TimeStamp::Now();
++  const TimeDuration interval = GetVsyncInterval();
++  if (sStreamInputComposite && agentfox::Enabled() &&
++      !gfx::gfxVars::UseSoftwareWebRender() && !interval.IsZero() &&
++      (!mLastStreamInputComposite ||
++       now - mLastStreamInputComposite >= interval) &&
++      !wr::RenderThread::Get()->TooManyPendingFrames(mLateInit->mApi->GetId())) {
++    TimeStamp newestInput;
++    for (const auto& epoch : aInfo->Raw().epochs) {
++      WebRenderBridgeParent* bridge =
++          epoch.pipeline_id == PipelineId()
++              ? this
++              : mLateInit->mAsyncImageManager->GetWrBridge(epoch.pipeline_id);
++      if (!bridge) {
++        continue;
++      }
++      for (const auto& txn : bridge->mPendingTransactionIds) {
++        if (txn.mEpoch.mHandle != epoch.epoch.mHandle) {
++          continue;
++        }
++        for (const auto& payload : txn.mPayloads) {
++          if ((payload.mType == CompositionPayloadType::eKeyPress ||
++               payload.mType ==
++                   CompositionPayloadType::eMouseUpFollowedByClick) &&
++              payload.mTimeStamp && payload.mTimeStamp <= now &&
++              now - payload.mTimeStamp <= interval * 2 &&
++              (!mLastStreamInputAt ||
++               payload.mTimeStamp > mLastStreamInputAt) &&
++              (!newestInput || payload.mTimeStamp > newestInput)) {
++            newestInput = payload.mTimeStamp;
++          }
++        }
++      }
++    }
++    if (newestInput) {
++      mLastStreamInputAt = newestInput;
++      mLastStreamInputComposite = now;
++      static LazyLogModule sLog("AgentFoxInputTiming");
++      MOZ_LOG(sLog, LogLevel::Verbose, ("input scene composite"));
++      CompositeToTarget(lastVsyncId, wr::RenderReasons::SCENE, nullptr, nullptr);
++      return;
++    }
++  }
++#endif
+   if (lastVsyncId == VsyncId() || !mMostRecentComposite ||
+       mMostRecentComposite >= lastVsync ||
+       ((TimeStamp::Now() - lastVsync).ToMilliseconds() >
+diff --git a/gfx/layers/wr/WebRenderBridgeParent.h b/gfx/layers/wr/WebRenderBridgeParent.h
+index 1299f10..8d9b1ea 100644
+--- a/gfx/layers/wr/WebRenderBridgeParent.h
++++ b/gfx/layers/wr/WebRenderBridgeParent.h
+@@ -524,5 +524,9 @@ class WebRenderBridgeParent final : public PWebRenderBridgeParent,
+   nsCString mInitError;
+ 
+   TimeStamp mMostRecentComposite;
++#ifdef MOZ_WIDGET_GTK
++  TimeStamp mLastStreamInputAt;
++  TimeStamp mLastStreamInputComposite;
++#endif
+ 
+   RefPtr<WebRenderBridgeParentRef> mWebRenderBridgeRef;
