@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-native-macos-software-bindings-retry]
+    branches: [kanto/zc-native-macos-software-release-playback]
 permissions:
   contents: read
   actions: read
@@ -11,7 +11,6 @@ jobs:
     timeout-minutes: 45
     env:
       DAEMON_RUN: '48653913990'
-      RENDERER_RUN: '48669493139'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -43,13 +42,24 @@ jobs:
           printf 'GitHub artifact %s sha256:%s\n' '16478885402' '3719fc75cd575deda4a47af8e0aa747787a64136d6120131da59472a21a1a551' |
             tee playback/engine.verified
           python -m zipfile -e download/engine.zip download/engine
-      - name: Download the GPUI desktop with renderer tracing
-        uses: actions/download-artifact@v4
-        with:
-          name: gpui-renderer-macos-26
-          path: ${{ runner.temp }}/download/desktop
-          run-id: ${{ env.RENDERER_RUN }}
-          github-token: ${{ github.token }}
+      - name: Download and verify the GPUI desktop ZIP before opening it
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_ID: 'DESKTOP_ARTIFACT_ID'
+          DESKTOP_SHA256: 'DESKTOP_ARTIFACT_DIGEST'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p download/desktop playback
+          curl --fail --silent --show-error --location --retry 2 --max-time 480 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/blurskye/kanto/actions/artifacts/$DESKTOP_ID/zip" \
+            --output download/desktop.zip
+          printf '%s  %s\n' "$DESKTOP_SHA256" 'download/desktop.zip' | sha256sum -c -
+          printf 'GitHub artifact %s sha256:%s\n' "$DESKTOP_ID" "$DESKTOP_SHA256" |
+            tee playback/desktop.verified
+          python -m zipfile -e download/desktop.zip download/desktop
       - name: Assemble the package and record GPUI playback
         shell: bash
         run: |

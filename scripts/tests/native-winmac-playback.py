@@ -472,6 +472,7 @@ def run_trial(package, app, mode, out, video):
         ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
         if min(ages) < 0:
             raise RuntimeError("the capture and paint clocks differ")
+        reuse_failure = None
         if mode == "local":
             engine = "\n".join(p.read_text(errors="replace") for p in out.glob("engine.log*"))
             if LOCAL_GREETING not in engine or LOCAL_DRAW not in engine:
@@ -492,7 +493,7 @@ def run_trial(package, app, mode, out, video):
                     released.remove(key)
                     reused += 1
             if reused < 3:
-                raise RuntimeError(f"only {reused} ordered native release/reuse cycles observed")
+                reuse_failure = f"only {reused} ordered native release/reuse cycles observed"
         else:
             reused = 0
         result = {
@@ -512,6 +513,9 @@ def run_trial(package, app, mode, out, video):
             "capture_to_paint_ms_p95": statistics.quantiles(ages, n=20, method="inclusive")[18],
             "gpui_cpu_percent_one_core": (after - before) * 100_000_000 / (end - start),
         }
+        if reuse_failure:
+            (out / "unpaired-measurements.json").write_text(json.dumps(result, indent=2))
+            raise RuntimeError(reuse_failure)
         (out / "measurements.json").write_text(json.dumps(result, indent=2))
         return result
 
