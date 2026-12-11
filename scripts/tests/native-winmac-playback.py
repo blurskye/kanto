@@ -189,14 +189,33 @@ def page_rect(window, area):
 
 
 def capture_page(process, area, path):
+    window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
+    bounds = page_rect(window, area)
     if launch.WINDOWS:
-        window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
-        ImageGrab.grab(bbox=page_rect(window, area)).save(path)
+        ImageGrab.grab(bbox=bounds).save(path)
         return
 
+    # Read the composited display. An isolated WindowServer capture can show
+    # older GPUI state even while the desktop is presenting fresh Metal frames.
+    with ImageGrab.grab() as display:
+        desktop = gui.size()
+        scale_x, scale_y = display.width / desktop.width, display.height / desktop.height
+
+        def pixels(rect):
+            left, top, right, bottom = rect
+            return (round(left * scale_x), round(top * scale_y),
+                    round(right * scale_x), round(bottom * scale_y))
+
+        x, y, width, height = window
+        display.crop(pixels((x, y, x + width, y + height))).save(path.with_name("gpui-window.png"))
+        display.crop(pixels(bounds)).save(path)
+
+
+def compare_window_capture(process, area, screenshot):
+    """Archive the old capture method alongside the matching display capture."""
     window, window_id = wait(lambda: mac_window(process.pid), "GPUI has no visible window")
-    # Capture the app window by itself so system dialogs cannot cover its pixels.
-    whole = path.with_name("gpui-window.png")
+    whole = screenshot.with_name("isolated-window.png")
+    crop = screenshot.with_name("isolated-browser.png")
     subprocess.run(["/usr/sbin/screencapture", "-x", "-o", f"-l{window_id}", str(whole)],
                    check=True, timeout=8)
     with Image.open(whole) as image:
@@ -204,7 +223,8 @@ def capture_page(process, area, path):
         left, top, right, bottom = page_rect(window, area)
         scale_x, scale_y = image.width / width, image.height / height
         image.crop((round((left - x) * scale_x), round((top - y) * scale_y),
-                    round((right - x) * scale_x), round((bottom - y) * scale_y))).save(path)
+                    round((right - x) * scale_x), round((bottom - y) * scale_y))).save(crop)
+    compare_rows(screenshot, crop)
 
 
 def leader(key):
@@ -563,20 +583,35 @@ def run_trial(package, app, mode, out, video, *, disconnect=False):
             and (picture["relayed"] == 0) == (expected == "local")
             for row in trace(app_trace) if (picture := row.get("picture"))
         ), "the desktop did not paint a live frame after the fixture matched rows")
-        area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
         screenshot = out / "browser.png"
+        screenshot_error = None
 
         def painted_rows():
+            nonlocal screenshot_error
+            area = next(row["area"] for row in reversed(trace(app_trace)) if "area" in row)
             capture_page(process, area, screenshot)
             try:
                 matched_rows(screenshot)
-            except RuntimeError:
-                return False
-            return True
+            except RuntimeError as error:
+                screenshot_error = str(error)
+                if not launch.WINDOWS:
+                    dismiss_local_network_prompt()
+                return None
+            return area
 
         # A newly captured frame can still contain the previous scroll position.
-        # The screenshot must show the fixture rows, not just have a fresh timestamp.
-        wait(painted_rows, "the GPUI window did not show the common screenshot rows", 12)
+        # Validate the actual rows before comparing the two playback paths.
+        try:
+            area = wait(painted_rows, "the GPUI window did not show the common screenshot rows", 12)
+        except RuntimeError as error:
+            if screenshot_error is not None:
+                raise RuntimeError(f"{error}: {screenshot_error}") from error
+            raise
+        if not launch.WINDOWS:
+            try:
+                compare_window_capture(process, area, screenshot)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"{out}: isolated-window diagnostic disagreed with the display: {error}", flush=True)
 
         records = trace(app_trace)
         pictures = {}
