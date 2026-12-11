@@ -69,6 +69,13 @@ const TYPED_KEYS: [Option<(&str, &str)>; 9] = [
 /// is refusing where there is one.
 const YOUTUBE_CONSENT: &str = "ytd-consent-bump-v2-lightbox button[aria-label^='Reject'], form[action*='consent'] button[aria-label^='Reject'], ytd-consent-bump-v2-lightbox button[aria-label^='Accept'], form[action*='consent'] button";
 
+#[derive(Clone, Copy)]
+pub enum Checks {
+    All,
+    SingleInputs,
+    Typing,
+}
+
 pub struct Options {
     pub out: PathBuf,
     pub trace: Option<PathBuf>,
@@ -80,8 +87,7 @@ pub struct Options {
     pub client: String,
     /// The process trees whose CPU use the loads report.
     pub cpu: Vec<cpu::Root>,
-    /// Only the typing check (--only typing).
-    pub typing_only: bool,
+    pub checks: Checks,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -137,12 +143,52 @@ struct Trace {
     received: Option<u64>,
     dequeued: Option<u64>,
     injected: Option<u64>,
+    display_ms: Option<u64>,
+    dispatched: Option<u64>,
 }
 
 struct Shown {
     stamp: u64,
     picture: Picture,
     record: Record,
+}
+
+struct StageSample {
+    input: u64,
+    app_sent: Option<u64>,
+    daemon: Trace,
+    engine_event: Option<u64>,
+    page_raf: Option<u64>,
+    timing: Option<kanto_contracts::browser::BrowserVideoTiming>,
+    drawn: Option<crate::app::Drawn>,
+}
+
+impl StageSample {
+    fn timestamps(&self) -> Value {
+        let timing = self.timing;
+        let drawn = self.drawn;
+        serde_json::json!({
+            "input": self.input,
+            "gpui_sent": self.app_sent,
+            "daemon_received": self.daemon.received,
+            "daemon_dequeued": self.daemon.dequeued,
+            "input_injected": self.daemon.injected,
+            "engine_display_ms": self.daemon.display_ms,
+            "engine_dispatched": self.daemon.dispatched,
+            "engine_event": self.engine_event,
+            "page_raf": self.page_raf,
+            "matching_capture": timing.map(|timing| timing.captured),
+            "gpui_capture": drawn.map(|picture| picture.captured),
+            "gpui_relayed": drawn.and_then(|picture| picture.relayed),
+            "gpui_received": drawn.map(|picture| picture.received),
+            "decode_started": drawn.and_then(|picture| picture.decode_started),
+            "decoded": drawn.map(|picture| picture.decoded),
+            "taken": drawn.map(|picture| picture.taken),
+            "drawn": drawn.map(|picture| picture.drawn),
+            "submitted": drawn.and_then(|picture| picture.submitted),
+            "presented": drawn.and_then(|picture| picture.presented),
+        })
+    }
 }
 
 pub struct Suite<'a> {
@@ -373,12 +419,12 @@ impl<'a> Suite<'a> {
             ("real sites", 4),
         ];
         let app = self.viewer.is_app();
-        let parts = if self.options.typing_only {
-            Vec::new()
-        } else {
-            parts.to_vec()
+        let parts = match self.options.checks {
+            Checks::All => &parts[..],
+            Checks::SingleInputs => &parts[..1],
+            Checks::Typing => &[],
         };
-        for (name, part) in parts {
+        for &(name, part) in parts {
             // Sound and real sites do not go through the app's input or pictures.
             if app && part >= 3 {
                 continue;
@@ -401,7 +447,7 @@ impl<'a> Suite<'a> {
                 break;
             }
         }
-        if !self.viewer.ended() {
+        if !matches!(self.options.checks, Checks::SingleInputs) && !self.viewer.ended() {
             Box::pin(self.typing()).await;
         }
         self.explain_refresh();
@@ -745,7 +791,11 @@ impl<'a> Suite<'a> {
             match entry["stage"].as_str() {
                 Some("received") => trace.received = Some(at),
                 Some("dequeued") => trace.dequeued = Some(at),
-                Some("injected") => trace.injected = Some(at),
+                Some("injected") => {
+                    trace.injected = Some(at);
+                    trace.display_ms = entry["display_ms"].as_u64();
+                }
+                Some("dispatched") => trace.dispatched = Some(at),
                 _ => {}
             }
         }
@@ -758,7 +808,7 @@ impl<'a> Suite<'a> {
         records: &[PageRecord],
         traces: &HashMap<u64, Trace>,
         app: Option<&AppTrace>,
-    ) -> Stages {
+    ) -> (Stages, StageSample) {
         // Timing the app, the runtime knows an input by the stamp the app gave it.
         let app_sent = app
             .zip(self.viewer.kind_of(shown.stamp))
@@ -801,7 +851,7 @@ impl<'a> Suite<'a> {
         let (received, decoded) = drawn.map_or((picture.received, picture.decoded), |drawn| {
             (drawn.received, drawn.decoded)
         });
-        [
+        let spans = [
             span(Some(shown.stamp), app_sent.map(|(at, _)| at)),
             span(sent, trace.received),
             span(trace.received, trace.dequeued),
@@ -811,11 +861,28 @@ impl<'a> Suite<'a> {
             span(painted, captured),
             span(captured, encoded),
             span(encoded, relayed),
-            span(relayed, Some(received)),
+            // The app can skip the matching frame and draw a later one. The
+            // transport span must use the relay and receive times of one frame.
+            span(
+                drawn.map_or(relayed, |picture| picture.relayed),
+                Some(received),
+            ),
             span(Some(received), Some(decoded)),
             drawn.map(|drawn| ms(drawn.decoded, drawn.drawn)),
             span(trace.injected, captured),
-        ]
+        ];
+        (
+            spans,
+            StageSample {
+                input: shown.stamp,
+                app_sent: app_sent.map(|(at, _)| at),
+                daemon: trace,
+                engine_event: event,
+                page_raf: painted,
+                timing,
+                drawn,
+            },
+        )
     }
 
     async fn latency(
@@ -838,10 +905,13 @@ impl<'a> Suite<'a> {
         let traces = self.traces();
         let app = self.app_trace();
         let app = app.as_ref();
-        let stages = shown
+        let (stages, sample_timestamps) = shown
             .iter()
-            .map(|shown| self.stages(shown, &records, &traces, app))
-            .collect();
+            .map(|shown| {
+                let (stages, sample) = self.stages(shown, &records, &traces, app);
+                (stages, sample.timestamps())
+            })
+            .unzip();
         self.report.latencies.push(Latency {
             name: name.into(),
             budget,
@@ -851,6 +921,7 @@ impl<'a> Suite<'a> {
                 .collect(),
             sent,
             stages,
+            sample_timestamps,
             note,
         });
         self.mark = now_us();
@@ -1638,7 +1709,7 @@ impl<'a> Suite<'a> {
         let traces = self.traces();
         let stages = sampled
             .iter()
-            .map(|shown| self.stages(shown, &records, &traces, app))
+            .map(|shown| self.stages(shown, &records, &traces, app).0)
             .collect();
         self.report.loads.push(Load {
             name,

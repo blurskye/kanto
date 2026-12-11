@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result};
 use kanto_contracts::browser::BrowserInputEvent;
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     io::{BufRead as _, BufReader, Write as _},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
@@ -119,10 +120,14 @@ pub fn kind(event: &BrowserInputEvent) -> &'static str {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Drawn {
     pub captured: u64,
+    pub relayed: Option<u64>,
     pub received: u64,
+    pub decode_started: Option<u64>,
     pub decoded: u64,
     pub taken: u64,
     pub drawn: u64,
+    pub submitted: Option<u64>,
+    pub presented: Option<u64>,
 }
 
 /// One live input the app sent.
@@ -173,6 +178,8 @@ impl AppTrace {
             }
         };
         let mut trace = Self::default();
+        let mut submissions = HashMap::new();
+        let mut presentations = HashMap::new();
         for entry in &entries {
             let input = &entry["input"];
             if let (Some(kind), Some(sent)) = (input["kind"].as_str(), input["sent"].as_u64()) {
@@ -193,11 +200,26 @@ impl AppTrace {
             ) {
                 trace.pictures.push(Drawn {
                     captured,
+                    relayed: stamp("relayed"),
                     received: local(received),
+                    decode_started: stamp("decode_started").map(local),
                     decoded: local(decoded),
                     taken: local(taken),
                     drawn: local(drawn),
+                    submitted: None,
+                    presented: None,
                 });
+            }
+            for (name, frames) in [
+                ("submitted", &mut submissions),
+                ("presented", &mut presentations),
+            ] {
+                let frame = &entry[name];
+                if let (Some(captured), Some(at)) =
+                    (frame["captured"].as_u64(), frame["at"].as_u64())
+                {
+                    frames.entry(captured).or_insert_with(|| local(at));
+                }
             }
             let area = &entry["area"];
             let place = |name: &str| area[name].as_i64();
@@ -225,6 +247,10 @@ impl AppTrace {
             .pictures
             .sort_by_key(|picture| (picture.captured, picture.drawn));
         trace.pictures.dedup_by_key(|picture| picture.captured);
+        for picture in &mut trace.pictures {
+            picture.submitted = submissions.get(&picture.captured).copied();
+            picture.presented = presentations.get(&picture.captured).copied();
+        }
         trace
     }
 
@@ -325,7 +351,9 @@ mod tests {
                 "{\"decoder\":{\"name\":\"webcodecs\",\"hardware\":null,\"detail\":\"hardware likely\"}}\n",
                 "{\"decoder\":{\"name\":\"webcodecs\"}}\n",
                 "{\"input\":{\"kind\":\"wheel\",\"sent\":1700000000001000}}\n",
-                "{\"picture\":{\"captured\":5000,\"received\":1700000000005100,\"decoded\":1700000000005200,\"taken\":1700000000005300,\"drawn\":1700000000005400}}\n",
+                "{\"picture\":{\"captured\":5000,\"received\":1700000000005100,\"decode_started\":1700000000005150,\"decoded\":1700000000005200,\"taken\":1700000000005300,\"drawn\":1700000000005400}}\n",
+                "{\"submitted\":{\"captured\":5000,\"at\":1700000000005500}}\n",
+                "{\"presented\":{\"captured\":5000,\"at\":1700000000005600}}\n",
             ),
             offset,
         );
@@ -337,10 +365,14 @@ mod tests {
             trace.drawn(5000),
             Some(Drawn {
                 captured: 5000,
+                relayed: None,
                 received: 5100,
+                decode_started: Some(5150),
                 decoded: 5200,
                 taken: 5300,
                 drawn: 5400,
+                submitted: Some(5500),
+                presented: Some(5600),
             })
         );
         assert_eq!(

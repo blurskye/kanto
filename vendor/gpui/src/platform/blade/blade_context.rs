@@ -26,6 +26,7 @@ impl BladeContext {
                 gpu::Context::init(gpu::ContextDesc {
                     presentation: true,
                     validation: false,
+                    timing: std::env::var_os("KANTO_TRACE_PLATFORM_DRAW").is_some(),
                     device_id: device_id_forced.unwrap_or(0),
                     ..Default::default()
                 })

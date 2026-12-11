@@ -159,6 +159,8 @@ def start_app(args, package, state, env, output):
         "KANTO_DAEMON_EXE": str(package / "kanto-daemon"),
         "KANTO_BROWSER_APP_TRACE": str(trace),
     })
+    if "KANTO_TRACE_PLATFORM_DRAW" in os.environ:
+        app_env["KANTO_TRACE_PLATFORM_DRAW"] = os.environ["KANTO_TRACE_PLATFORM_DRAW"]
     if args.app_library_path:
         app_env["LD_LIBRARY_PATH"] = args.app_library_path
     log = (output / "app.log").open("w")
@@ -409,7 +411,9 @@ def main():
     parser.add_argument("--web-software", action="store_true")
     parser.add_argument("--phone-bridge", action="store_true")
     parser.add_argument("--tool-library-path")
-    parser.add_argument("--typing-only", action="store_true")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--typing-only", action="store_true")
+    selection.add_argument("--single-inputs", action="store_true")
     args = parser.parse_args()
     if sum(map(bool, (args.app, args.web, args.phone_bridge))) > 1:
         parser.error("--app, --web and --phone-bridge are different clients; pick one")
@@ -448,7 +452,9 @@ def main():
                    "--client", client]
         if args.typing_only:
             command += ["--only", "typing"]
-        if args.ffmpeg and not args.typing_only:
+        elif args.single_inputs:
+            command += ["--only", "single-inputs"]
+        if args.ffmpeg and not (args.typing_only or args.single_inputs):
             video = state / "sync.webm"
             try:
                 sync_video(args.ffmpeg, video)

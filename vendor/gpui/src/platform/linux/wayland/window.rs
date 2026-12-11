@@ -96,6 +96,7 @@ pub struct WaylandWindowState {
     display: Option<(ObjectId, Output)>,
     globals: Globals,
     renderer: BladeRenderer,
+    surface_queued: bool,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -170,6 +171,7 @@ impl WaylandWindowState {
             outputs: HashMap::default(),
             display: None,
             renderer,
+            surface_queued: false,
             bounds: options.bounds,
             scale: 1.0,
             input_handler: None,
@@ -1019,12 +1021,33 @@ impl PlatformWindow for WaylandWindow {
 
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
-        state.renderer.draw(scene);
+        state.surface_queued = state.renderer.draw(scene);
+    }
+
+    fn on_frame_presented(&self, callback: Box<dyn FnOnce(u64) + Send>) {
+        let state = self.borrow();
+        if let Some(presentation) = &state.globals.presentation
+            && state
+                .globals
+                .presentation_clock
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == libc::CLOCK_MONOTONIC as u32
+        {
+            presentation.feedback(
+                &state.surface,
+                &state.globals.qh,
+                super::client::PresentationFeedback::new(Some(callback)),
+            );
+        }
     }
 
     fn completed_frame(&self) {
-        let state = self.borrow();
-        state.surface.commit();
+        let mut state = self.borrow_mut();
+        // Vulkan's Wayland present commits the buffer and the pending frame
+        // callback together. A second, empty commit can discard its feedback.
+        if !std::mem::take(&mut state.surface_queued) {
+            state.surface.commit();
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
