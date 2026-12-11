@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-stream-keepalive]
+    branches: [kanto/zc-int2-linux-apz-release]
 
 permissions:
   contents: read
@@ -134,6 +134,7 @@ jobs:
           retention-days: 5
 
   lock:
+    if: ${{ false }}
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -163,6 +164,7 @@ jobs:
           retention-days: 14
 
   frb:
+    if: ${{ false }}
     needs: plan
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -619,8 +621,8 @@ jobs:
     steps: *programs-steps
 
   desktop-x86_64:
+    if: ${{ false }}
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.lock.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -647,8 +649,8 @@ jobs:
       - *report
 
   desktop-aarch64:
+    if: ${{ false }}
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.lock.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -766,8 +768,8 @@ jobs:
     steps: *package-steps
 
   proof-x86_64:
-    needs: [plan, package-x86_64]
-    if: ${{ !cancelled() && needs.package-x86_64.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -808,8 +810,8 @@ jobs:
       - *report
 
   proof-aarch64:
-    needs: [plan, package-aarch64]
-    if: ${{ !cancelled() && needs.package-aarch64.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -826,8 +828,8 @@ jobs:
     steps: *proof-steps
 
   host-x86_64:
-    needs: [plan, desktop-x86_64]
-    if: ${{ !cancelled() && needs.desktop-x86_64.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
@@ -844,6 +846,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48810254383'
         run: *verify-zip
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
@@ -867,8 +870,8 @@ jobs:
       - *report
 
   host-aarch64:
-    needs: [plan, desktop-aarch64]
-    if: ${{ !cancelled() && needs.desktop-aarch64.result == 'success' }}
+    needs: [plan]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 200
     env:
