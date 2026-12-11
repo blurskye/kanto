@@ -334,7 +334,7 @@ def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
     # Resize while native so the encoder active before the handoff is no
     # longer configured for the viewport when the viewer disconnects.
     resize_started = now_us()
-    fix_macos_viewport(process.pid, 683)
+    fix_macos_viewport(process.pid, 560)
 
     def resized_native():
         pictures = pictures_since(resize_started, native=True)
@@ -355,7 +355,7 @@ def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
         if not engine.is_running() or engine.status() == psutil.STATUS_ZOMBIE:
             raise RuntimeError(f"AgentFox process {pid} died after native disconnect")
         frames = pictures_since(dropped_at, native=False)
-        if len(frames) >= 30 and frames[-1]["drawn"] - frames[0]["drawn"] >= 1_000_000:
+        if len(frames) >= 60 and frames[-1]["drawn"] - frames[0]["drawn"] >= 3_000_000:
             return frames
 
     frames = wait(restarted, "the same AgentFox process did not resume H.264 playback")
@@ -366,7 +366,7 @@ def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
         raise RuntimeError(f"H.264 did not paint the resized viewport {size}")
     result = {"engine_pid": pid, "capture_size": size, "resumed_h264_paints": len(frames),
               "native_disconnect": True, "video_encoder_replaced": True}
-    (out / "disconnect.json").write_text(json.dumps(result, indent=2) + "\\n")
+    (out / "disconnect.json").write_text(json.dumps(result, indent=2) + "\n")
     print("Native disconnect regression:", json.dumps(result), flush=True)
 
 
