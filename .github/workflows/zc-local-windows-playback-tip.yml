@@ -1,0 +1,77 @@
+name: windows software WebRender GPUI local and H.264 comparison
+on:
+  push:
+    branches: [kanto/zc-local-windows-playback-tip]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  playback:
+    runs-on: windows-2025
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: bash
+    env:
+      KANTO_BUILD_NATIVE_FRAME_BENCHMARK: '1'
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ilammy/setup-nasm@v1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the branch-tip GPUI desktop
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/playback"
+          cargo metadata --format-version 1 > /dev/null
+          cargo build --locked --profile daemon -p kanto-desktop-native \
+            2>&1 | tee "$RUNNER_TEMP/playback/gpui-build.log"
+      - name: Verify the compatible engine and daemon ZIPs before extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p download
+          download() {
+            local id=$1 digest=$2 name=$3
+            curl -fsSL --retry 2 --max-time 480 -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/blurskye/kanto/actions/artifacts/$id/zip" -o "download/$name.zip"
+            printf '%s  %s\n' "$digest" "download/$name.zip" | sha256sum -c -
+            printf 'GitHub artifact %s sha256:%s\n' "$id" "$digest" | tee "playback/$name.verified"
+            python -m zipfile -e "download/$name.zip" "download/$name"
+          }
+          download 16476008442 aed78501ccd01e2dfdddff220ba22e4756ec36323e2379fe348740e1c6fc34a2 engine
+          download 16464896379 21d83445a398a75a9cc9e69e0789a5e9b45f327a82705151c4e2d459f027c4f6 kanto
+      - name: Assemble the package
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine desktop playback
+          tar -xf download/kanto/kanto.tar
+          tar -xzf download/engine/engine.tar.gz -C engine
+          cp "$GITHUB_WORKSPACE/target/daemon/kanto-desktop-native.exe" desktop/
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          python -m pip install Pillow psutil pyautogui
+          powershell -NoProfile -Command 'Get-CimInstance Win32_VideoController | Format-List Name, DriverVersion' > playback/adapter.txt
+      - name: Compare production local and H.264 GPUI playback
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP"
+          PYTHONPATH="$GITHUB_WORKSPACE/scripts" python -B "$GITHUB_WORKSPACE/scripts/tests/native-winmac-playback.py" \
+            "$RUNNER_TEMP/package" "$RUNNER_TEMP/desktop/kanto-desktop-native.exe" \
+            "$GITHUB_WORKSPACE/scripts/tests/native-playback-loop.webm" "$RUNNER_TEMP/playback" \
+            2>&1 | tee playback/runner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-fixed-playback-windows
+          path: ${{ runner.temp }}/playback
+          if-no-files-found: warn
