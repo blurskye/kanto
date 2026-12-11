@@ -1,0 +1,161 @@
+name: Windows GPU rental kit and software dry-run
+
+on:
+  push:
+    branches: [kanto/zc-int2-windows-kit]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  kit:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.9"
+      - name: Use the integrated Windows daemon and GPUI app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: kanto-windows-2025
+          ARTIFACT_PATH: ${{ runner.temp }}/inputs/daemon
+          ARTIFACT_RUN: '48705319789'
+        run: &verify-zip |
+          python_bin=python3
+          if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
+          "$python_bin" - <<'PY'
+          """Use the public Actions digest to verify every ZIP before extraction."""
+          import fnmatch
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions"
+              run = os.environ.get("ARTIFACT_RUN") or os.environ["GITHUB_RUN_ID"]
+              destination = Path(os.environ["ARTIFACT_PATH"])
+              name = os.environ.get("ARTIFACT_NAME")
+              pattern = os.environ.get("ARTIFACT_PATTERN")
+              curl = ["curl", "-fsSL", "--retry", "3", "--max-time", "1200",
+                      "-H", f"Authorization: Bearer {os.environ['GH_TOKEN']}",
+                      "-H", "Accept: application/vnd.github+json"]
+              page = 1
+              matches = []
+              while True:
+                  url = f"{api}/runs/{run}/artifacts?per_page=100&page={page}"
+                  artifacts = json.loads(subprocess.check_output([*curl, url]))["artifacts"]
+                  for artifact in artifacts:
+                      artifact_name = artifact["name"]
+                      matches_name = artifact_name == name if name else fnmatch.fnmatchcase(artifact_name, pattern)
+                      if not artifact["expired"] and matches_name:
+                          matches.append(artifact)
+                  if len(artifacts) < 100:
+                      break
+                  page += 1
+
+              if not matches or (name and len(matches) != 1):
+                  raise SystemExit(f"Expected artifacts matching {name or pattern!r} in run {run}, got {len(matches)}")
+              destination.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+                  archive = Path(work) / "artifact.zip"
+                  for artifact in matches:
+                      artifact_name = artifact["name"]
+                      identifier = artifact["id"]
+                      expected = artifact["digest"]
+                      if not expected or not re.fullmatch(r"sha256:[0-9a-f]{64}", expected):
+                          raise SystemExit(f"GitHub has not provided a SHA-256 digest for {artifact_name} ({identifier})")
+                      subprocess.run([*curl, "-o", str(archive), f"{api}/artifacts/{identifier}/zip"], check=True)
+                      with archive.open("rb") as data:
+                          actual = "sha256:" + hashlib.file_digest(data, "sha256").hexdigest()
+                      if actual != expected:
+                          raise SystemExit(f"{artifact_name} ({identifier}) expected {expected}, got {actual}")
+                      print(f"Verified {artifact_name} ({identifier}): {expected}", flush=True)
+                      target = destination / artifact_name if pattern else destination
+                      with zipfile.ZipFile(archive) as package:
+                          package.extractall(target)
+                      archive.unlink()
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: Use the integrated Windows engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: engine-windows-2025
+          ARTIFACT_PATH: ${{ runner.temp }}/inputs/engine
+          ARTIFACT_RUN: '48705319789'
+        run: *verify-zip
+      - name: Assemble the self-contained Windows kit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine kit/{desktop,python,tools/tests} output
+          tar -xf inputs/daemon/kanto.tar
+          tar -xzf inputs/engine/engine.tar.gz -C engine
+          cp kanto/bins/kanto-desktop-native.exe kit/desktop/
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle kit/package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          cp kit/package/*.dll kit/desktop/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/{observe.py,native-playback-loop.webm} kit/tools/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/run-kanto-gpu-test.ps1 kit/
+          cp "$GITHUB_WORKSPACE"/scripts/tests/{browser_launch_check,native_app_fixture,thinking_fixture}.py kit/tools/tests/
+          touch kit/tools/tests/__init__.py
+          if [[ -f kanto/bins/kanto-browser-latency.exe ]]; then
+            cp kanto/bins/kanto-browser-latency.exe kit/tools/
+          fi
+          curl -fsSL --retry 2 https://www.python.org/ftp/python/3.13.9/python-3.13.9-embed-amd64.zip -o inputs/python.zip
+          printf '%s  %s\n' 91d828c2da3a029b41699e918674a0cb379c02cf20dab9c501306885f837402a inputs/python.zip | sha256sum -c -
+          python -m zipfile -e inputs/python.zip kit/python
+          python -m pip install --target kit/python/Lib/site-packages Pillow==12.0.0 psutil==7.1.3 PyAutoGUI==0.9.54
+          printf 'python313.zip\n.\nLib\\site-packages\n..\\tools\n' > kit/python/python313._pth
+          python -c 'import shutil; shutil.make_archive("output/kanto-windows-gpu-kit", "zip", "kit")'
+          sha256sum output/kanto-windows-gpu-kit.zip | tee output/kanto-windows-gpu-kit.sha256
+      - name: Run the packaged PowerShell entry point in hosted software mode
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'output\kanto-windows-gpu-kit.zip'
+          $kit = Join-Path $env:RUNNER_TEMP 'extracted-kit'
+          $results = Join-Path $env:RUNNER_TEMP 'gpu-results'
+          Expand-Archive -LiteralPath $source -DestinationPath $kit
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$kit\run-kanto-gpu-test.ps1" -Software -OutputDirectory $results
+          $code = $LASTEXITCODE
+          if (-not (Test-Path "$results\kanto-gpu-results.zip")) { throw 'No results ZIP' }
+          if (-not (Test-Path "$results\kanto-gpu-summary.md")) { throw 'No summary' }
+          Get-Content "$results\kanto-gpu-summary.md" -Encoding UTF8 | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { exit $code }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-gpu-kit-dry-run
+          path: ${{ runner.temp }}/gpu-results
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        id: kit
+        with:
+          path: ${{ runner.temp }}/output/kanto-windows-gpu-kit.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+      - name: Confirm GitHub published the kit ZIP unchanged
+        env:
+          PUBLISHED_SHA: ${{ steps.kit.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          expected=$(cut -d ' ' -f 1 output/kanto-windows-gpu-kit.sha256)
+          [[ ${PUBLISHED_SHA#sha256:} == "$expected" ]]
+          printf 'Kit SHA-256: %s\n' "$expected" >> "$GITHUB_STEP_SUMMARY"
