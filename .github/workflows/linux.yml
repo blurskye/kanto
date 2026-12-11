@@ -1,7 +1,7 @@
-name: Linux int-zc latency comparison
+name: Trace desktop browser input to display
 on:
   push:
-    branches: [kanto/zc-int2-linux-latency-compare]
+    branches: [kanto/zc-int2-linux-desktop-stage-trace]
 
 permissions:
   contents: read
@@ -21,14 +21,13 @@ defaults:
     shell: bash
 
 jobs:
-  baseline-x86_64:
+  trace-desktop-x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
+    timeout-minutes: 50
     env:
       ARCH: x86_64
-      WRITER: ''
-    steps: &baseline-steps
-      - &room
+    steps:
+      -
         name: Room on the runner
         run: |
           for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
@@ -47,24 +46,14 @@ jobs:
           fi
           sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
           df -h / /mnt 2> /dev/null || df -h /
-      - &checkout
-        uses: actions/checkout@v4
       -
-        name: Nix
-        uses: cachix/install-nix-action@v31
-        with:
-          github_access_token: ${{ github.token }}
-          extra_nix_config: |
-            max-jobs = auto
-            cores = 0
-            download-buffer-size = 268435456
-      - name: Verify the previous Nix store export
-        continue-on-error: true
+        uses: actions/checkout@v4
+      - name: Packaged daemon
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: nix-store
-          ARTIFACT_PATH: /af/nix-ci
-          ARTIFACT_RUN: '48705110321'
+          ARTIFACT_NAME: pkg-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
         run: &verify-zip |
           python_bin=python3
           if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
@@ -128,149 +117,31 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-      - name: Use the Nix store export
-        run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
-      - name: Check out the source from int-zc's Linux CI
-        uses: actions/checkout@v4
-        with:
-          ref: c5fb1b6088591771d4066159fbe7bb0b911500e8
-          path: int-zc
-      - name: The baseline's settled Cargo.lock
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: cargo-lock
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: The baseline engine
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: engine-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: The baseline daemon and web assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: web-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: The x86-64 manifest writer for the ARM64 package
-        if: env.WRITER != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: baseline-x86_64
-          ARTIFACT_PATH: /af/baseline-in
-        run: *verify-zip
-      - name: Package the baseline with the current strict audits
-        run: |
-          set -euo pipefail
-          for tar in /af/baseline-in/*.tar; do tar -C /af/baseline-in -xf "$tar"; done
-          cp /af/baseline-in/Cargo.lock int-zc/Cargo.lock
-          triple="$ARCH-unknown-linux-gnu"
-          # The original CI failed audit on the launcher rust-src path. Rebuild
-          # only that binary from its exact source, using the current path remap.
-          # shellcheck disable=SC2016 # expanded by bash inside the compat shell
-          nix develop .#linux-compat -c bash -c 'cd int-zc; cargo build --locked --release --target "$1" -p agentfox' _ "$triple"
-          bash scripts/linux-ci/round.sh package "$ARCH" "$OUT" \
-            "/af/baseline-in/agentfox-engine-linux-$ARCH.tar.zst" \
-            "int-zc/target/$triple/release" /af/baseline-in/web ${WRITER:+"$WRITER"}
-          mv "$OUT/pkg-$ARCH" "$OUT/baseline-$ARCH"
-          tar -C "$OUT" -cf "$OUT/baseline-$ARCH.tar" "baseline-$ARCH"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: baseline-${{ env.ARCH }}
-          path: /af/out/baseline-${{ env.ARCH }}.tar
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: report-baseline-package-${{ env.ARCH }}
-          path: /af/out/report
-          if-no-files-found: ignore
-
-  baseline-aarch64:
-    needs: baseline-x86_64
-    runs-on: ubuntu-24.04
-    timeout-minutes: 355
-    env:
-      ARCH: aarch64
-      WRITER: /af/baseline-in/baseline-x86_64/kanto-daemon
-    steps: *baseline-steps
-
-  compare:
-    name: compare-${{ matrix.arch }}
-    needs: [baseline-x86_64, baseline-aarch64]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    env:
-      ARCH: ${{ matrix.arch }}
-    steps:
-      - *room
-      - *checkout
-      - name: The reconstructed baseline package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: baseline-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline
-        run: *verify-zip
-      - name: The baseline helper programs
+      - name: Browser latency and input tools
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
+          ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
         run: *verify-zip
-      - name: The baseline desktop app
+      - name: Packaged desktop
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: The integrated package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: pkg-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/integrated
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
-        run: *verify-zip
-      - name: The integrated helper programs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: bins-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/integrated
-          ARTIFACT_RUN: ${{ env.PORTABLE_RUN }}
-        run: *verify-zip
-      - name: The integrated desktop app
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/integrated
+          ARTIFACT_PATH: /af/in
           ARTIFACT_RUN: ${{ env.DESKTOP_RUN }}
         run: *verify-zip
-      - name: Extract
+      - name: Unpack verified artifacts and install host libraries
         run: |
-          for lane in baseline integrated; do
-            for tar in /af/"$lane"/*.tar; do tar -C "/af/$lane" -xf "$tar"; done
-          done
-      - name: Install runner GPU libraries and generate the AV fixture with FFmpeg
-        run: |
+          for tar in /af/in/*.tar; do tar -C /af/in -xf "$tar"; done
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends ffmpeg libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
-      - name: Compare against int-zc on the same runner
-        run: bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency"
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
+      - name: Measure the desktop with engine and Wayland traces
+        run: bash scripts/linux-ci/trace-desktop-latency.sh "$ARCH" "$OUT/desktop-stage"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: latency-comparison-${{ env.ARCH }}
-          path: /af/out/latency
+          name: desktop-stage-x86_64
+          path: /af/out/desktop-stage
           if-no-files-found: error
