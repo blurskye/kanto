@@ -1,0 +1,403 @@
+Subject: [PATCH] Let local viewers sample the VA-API input blit
+
+diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
+index c9be6459b3f3fd6f5130671ba7105667a5bbd61a..5d63a0014da2266858bea9375ed0a252bb920e43 100644
+--- a/dom/media/platforms/AgentFoxFrame.h
++++ b/dom/media/platforms/AgentFoxFrame.h
+@@ -321,8 +321,10 @@ class FrameTargets final {
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(FrameTargets)
+ 
+   FrameTargets(const gfx::IntSize& aSize, uint32_t aCount,
+-               void (*aOnFreed)() = nullptr)
+-      : mSize(aSize), mSlots(new FrameSlots(aCount, aOnFreed)) {}
++               void (*aOnFreed)() = nullptr, uint64_t aRenderDevice = 0)
++      : mSize(aSize),
++        mSlots(new FrameSlots(aCount, aOnFreed)),
++        mRenderDevice(aRenderDevice) {}
+ 
+   struct Target {
+     uintptr_t mHandle;  // the encoder's own, a VASurfaceID on Linux
+@@ -338,6 +340,8 @@ class FrameTargets final {
+ 
+   const gfx::IntSize mSize;
+   const RefPtr<FrameSlots> mSlots;
++  // Device number of the VA-API render node, when explicitly selected.
++  const uint64_t mRenderDevice;
+ 
+  private:
+   ~FrameTargets() {
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+index 3aa27087144ea97a3c352570a0ddbd620317a0dd..3e656bd009d848d935af3bb7612c81946224d279 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+@@ -31,6 +31,7 @@
+ #endif
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
+ #  include <fcntl.h>
++#  include <sys/stat.h>
+ #  include <unistd.h>
+ 
+ #  include "libavutil/hwcontext.h"
+@@ -894,6 +895,10 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::InitVAAPI() {
+                       node.IsEmpty() ? "any render node" : node.get(),
+                       MakeErrorString(mLib, ret).get()));
+   }
++  struct stat device;
++  if (!node.IsEmpty() && stat(node.get(), &device) == 0 && S_ISCHR(device.st_mode)) {
++    mVAAPIRenderDevice = uint64_t(device.st_rdev);
++  }
+   AVBufferRef* encoderFrames = nullptr;
+   auto releaseFrames =
+       MakeScopeExit([&] { mLib->av_buffer_unref(&encoderFrames); });
+@@ -1268,7 +1273,8 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+   mVAAPITargets = std::move(surfaces);
+ 
+   RefPtr<::mozilla::agentfox::FrameTargets> targets =
+-      new ::mozilla::agentfox::FrameTargets(mConfig.mSize, count, aOnFreed);
++      new ::mozilla::agentfox::FrameTargets(mConfig.mSize, count, aOnFreed,
++                                            mVAAPIRenderDevice);
+   for (VASurfaceID surface : mVAAPITargets) {
+     VADRMPRIMESurfaceDescriptor desc{};
+     status = vaExportSurfaceHandle(
+@@ -1342,6 +1348,7 @@ void FFmpegVideoEncoder<LIBAV_VER>::ShutdownHardware() {
+   }
+   mVAAPITargets.Clear();
+   mAgentFoxTargets = nullptr;
++  mVAAPIRenderDevice = 0;
+   mVAAPIContext = VA_INVALID_ID;
+   mVAAPIConfig = VA_INVALID_ID;
+   if (mVAAPIUpload) {
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+index 2f311d15a61c16f247cad5d311042766b4eaacc0..70392d35e6a3271d53826a15c42cc011fee25d00 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+@@ -137,6 +137,7 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+   // the video processor reads in place of an upload.
+   nsTArray<VASurfaceID> mVAAPITargets;
+   RefPtr<::mozilla::agentfox::FrameTargets> mAgentFoxTargets;
++  uint64_t mVAAPIRenderDevice = 0;
+ #endif
+ };
+ 
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+index fb3931c1aeb75fb59cb9bdbf54eb85f32aac48ec..c877268934c673d41a3cb06a17f6f2765ead5d60 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.cpp
+@@ -13,6 +13,7 @@
+ #include <sys/sysmacros.h>
+ #include <unistd.h>
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "AgentFoxSocket.h"
+@@ -33,7 +34,6 @@ constexpr uint8_t kRelease = 'R';
+ constexpr uint8_t kBuffer = 'B';
+ constexpr uint8_t kFrame = 'F';
+ constexpr uint8_t kCannot = 'N';
+-constexpr uint32_t kDrmXrgb8888 = 0x34325258;  // 'XR24'
+ constexpr uint64_t kModifierInvalid = 0x00ffffffffffffffULL;
+ // A hello names at most this many layouts.
+ constexpr uint32_t kMaxModifiers = 256;
+@@ -138,11 +138,6 @@ void LocalViewer::Send(agentfox::FrameImage* aImage,
+     if (mClosing || mGone) {
+       return;
+     }
+-    if (mOfferedGeneration != aGeneration) {
+-      mOfferedGeneration = aGeneration;
+-      mOutstanding = 0;
+-      mSkipped = false;
+-    }
+     if (mOutstanding == kMaxOutstanding) {
+       mSkipped = true;
+       return;
+@@ -208,19 +203,19 @@ bool LocalViewer::Parse(const uint8_t* aMessage, size_t aLength) {
+       }
+       uint32_t generation = GetU32(aMessage + 1);
+       uint32_t slot = aMessage[5];
+-      if (slot >= agentfox::FrameSlots::kMaxSlots ||
+-          generation != mAnnouncedGeneration || !mHeld[slot]) {
+-        return true;  // Already released or from older targets.
++      auto held = std::find_if(mHeld.begin(), mHeld.end(), [&](const Held& aHeld) {
++        return generation == aHeld.mGeneration && slot == aHeld.mImage->Slot();
++      });
++      if (held == mHeld.end()) {
++        return true;  // Already released or not sent.
+       }
+       bool skipped = false;
+       {
+         MutexAutoLock lock(mMutex);
+-        if (generation == mOfferedGeneration) {
+-          mOutstanding--;
+-          skipped = std::exchange(mSkipped, false);
+-        }
++        mOutstanding--;
++        skipped = std::exchange(mSkipped, false);
+       }
+-      mHeld[slot] = nullptr;
++      mHeld.RemoveElementAt(held - mHeld.begin());
+       if (skipped) {
+         mRepaint();
+       }
+@@ -267,10 +262,6 @@ void LocalViewer::Io() {
+       }
+       uint32_t slot = picture.mImage->Slot();
+       if (picture.mGeneration != mAnnouncedGeneration) {
+-        // New targets: the old ones' pictures are not coming back.
+-        for (auto& held : mHeld) {
+-          held = nullptr;
+-        }
+         mAnnouncedGeneration = picture.mGeneration;
+         mAnnounced = 0;
+       }
+@@ -299,7 +290,8 @@ void LocalViewer::Io() {
+       frame.AppendElements(picture.mBlock);
+       Seal(frame);
+       mOut.AppendElement(Out{std::move(frame), -1, nullptr, 0});
+-      mHeld[slot] = std::move(picture.mImage);
++      mHeld.AppendElement(
++          Held{picture.mGeneration, std::move(picture.mImage)});
+     }
+     // Write what fits.
+     while (!mOut.IsEmpty()) {
+@@ -395,9 +387,7 @@ void LocalViewer::Io() {
+   }
+   dropped.Clear();
+   mOut.Clear();
+-  for (auto& held : mHeld) {
+-    held = nullptr;
+-  }
++  mHeld.Clear();
+   shutdown(mFd, SHUT_RDWR);
+   mReport(this, false);
+ }
+@@ -452,7 +442,7 @@ already_AddRefed<agentfox::FrameTargets> AllocateLocalTargets(
+       return nullptr;
+     }
+     agentfox::TargetLayer layer;
+-    layer.mFourcc = kDrmXrgb8888;
++    layer.mFourcc = kLocalDrmXrgb8888;
+     layer.mModifier = widget::GbmLib::GetModifier(bo);
+     layer.mPlanes = 1;
+     bool single = widget::GbmLib::GetPlaneCount(bo) == 1;
+diff --git a/gfx/webrender_bindings/AgentFoxLocalFrames.h b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+index f93c28087d977e681b00bf1aebf53d9177b89db8..51acd7b84a8d2e7a721d7b6071f5532580d7188f 100644
+--- a/gfx/webrender_bindings/AgentFoxLocalFrames.h
++++ b/gfx/webrender_bindings/AgentFoxLocalFrames.h
+@@ -15,6 +15,8 @@
+ namespace mozilla {
+ namespace wr {
+ 
++inline constexpr uint32_t kLocalDrmXrgb8888 = 0x34325258;  // XR24
++
+ /**
+  * A viewer on this machine that draws the window's live picture itself, with
+  * no encoder or decoder in between. The host checks the viewer and hands its
+@@ -100,7 +102,6 @@ class LocalViewer final {
+   nsTArray<Picture> mPictures MOZ_GUARDED_BY(mMutex);
+   // One viewer may hold only part of the shared pool.
+   static constexpr uint32_t kMaxOutstanding = 4;
+-  uint32_t mOfferedGeneration MOZ_GUARDED_BY(mMutex) = 0;
+   uint32_t mOutstanding MOZ_GUARDED_BY(mMutex) = 0;
+   bool mSkipped MOZ_GUARDED_BY(mMutex) = false;
+ 
+@@ -108,7 +109,13 @@ class LocalViewer final {
+   nsTArray<Out> mOut;
+   uint32_t mAnnouncedGeneration = 0;
+   uint32_t mAnnounced = 0;
+-  RefPtr<agentfox::FrameImage> mHeld[agentfox::FrameSlots::kMaxSlots];
++  // A switch between local and encoder targets can leave older pictures in
++  // use, even if the engine will later return to the same pool.
++  struct Held {
++    uint32_t mGeneration;
++    RefPtr<agentfox::FrameImage> mImage;
++  };
++  nsTArray<Held> mHeld;
+   bool mDrawing = false;
+ };
+ 
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 26908d5112ca016c1502b657990ceada7f99067b..79f163edf0a7aa737144f5e235f0de7ddbcc2a25 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "AgentFoxVideoStream.h"
+ #ifdef MOZ_WIDGET_GTK
++#  include <sys/sysmacros.h>
++
+ #  include "AgentFoxLocalFrames.h"
+ #endif
+ 
+@@ -31,6 +33,7 @@
+ #include "mozilla/Maybe.h"
+ #include "mozilla/MozPromise.h"
+ #include "mozilla/Mutex.h"
++#include "mozilla/ScopeExit.h"
+ #include "mozilla/StaticMutex.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/TaskQueue.h"
+@@ -138,7 +141,6 @@ constexpr uint32_t kDefaultBitrate = 12000000;
+ constexpr uint8_t kHardware = 1;  // the encoder runs on the video hardware
+ // Pictures of the encoder's own the GPU draws into, and how long the encoder
+ // waits for one to be drawn.
+-constexpr uint32_t kTargets = 4;
+ constexpr uint32_t kFenceTimeoutMs = 1000;
+ // The platform pictures VideoGL draws for an encoder that takes them.
+ #ifdef XP_WIN
+@@ -1399,7 +1401,8 @@ void Stream::Publish(const Picture& aStarter) {
+   RefPtr<agentfox::FrameTargets> targets;
+   if (!failed && aStarter.mDrawTargets) {
+     nsAutoCString reason;
+-    targets = mEncoder->AgentFoxTargets(kTargets, aStarter.mModifiers,
++    targets = mEncoder->AgentFoxTargets(agentfox::FrameSlots::kMaxSlots,
++                                        aStarter.mModifiers,
+                                         SlotFreed, reason);
+     if (!targets) {
+       MOZ_LOG(sVideoLog, LogLevel::Info,
+@@ -1890,18 +1893,23 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+                  offer.mSize == picture.mSize;
+ 
+ #ifdef MOZ_WIDGET_GTK
+-  // Every local viewer samples the same blit, with no encoder or decoder.
+   auto locals = stream->LocalViewers();
++  nsTArray<uint8_t> block;
+   if (!locals.IsEmpty()) {
+-    nsTArray<uint8_t> block;
+     PutStamp(block, picture);
+     PutU32(block, uint32_t(page.y));
+     PutU32(block, uint32_t(page.height));
+-    DrawLocal(locals, compositor, from, aWindowSize, topLeft, picture.mSize,
+-              picture.mCaptureMicros, std::move(block));
+-  } else if (mLocalGL) {
++  } else if (mLocalGL || mEncoderLocalTargets) {
+     DestroyLocal(true);
+   }
++  // Local-only, software encoding and incompatible VA-API allocations
++  // still use the separate GBM pool.
++  auto localOnExit = MakeScopeExit([&] {
++    if (!locals.IsEmpty()) {
++      DrawLocal(locals, compositor, from, aWindowSize, topLeft, picture.mSize,
++                picture.mCaptureMicros, block);
++    }
++  });
+   if (!stream->VideoWanted()) {
+     return;
+   }
+@@ -1939,11 +1947,18 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+       RefPtr<agentfox::FrameImage> image =
+           mGL->DrawTarget(offer.mTargets, from, aWindowSize, topLeft, failure);
+       if (image) {
++        const char* path = "dmabuf";
++#ifdef MOZ_WIDGET_GTK
++        if (ShareEncoderPicture(locals, image, picture.mCaptureMicros, block)) {
++          localOnExit.release();
++          path = "dmabuf-shared";
++        }
++#endif
+         picture.mImage = std::move(image);
+         picture.mOffer = offer.mSerial;
+         // One blit into the encoder's own surface, which its video processor
+-        // converts.
+-        picture.mCopies = agentfox::FrameCopies{"dmabuf", 2, 0, false};
++        // converts. A local viewer may sample that same surface.
++        picture.mCopies = agentfox::FrameCopies{path, 2, 0, false};
+         stream->Submit(std::move(picture));
+         return;
+       }
+@@ -2136,6 +2151,46 @@ void VideoStreamGrabber::Process(RendererOGL* aRenderer, bool aAll) {
+ }
+ 
+ #ifdef MOZ_WIDGET_GTK
++bool VideoStreamGrabber::ShareEncoderPicture(
++    const nsTArray<RefPtr<LocalViewer>>& aViewers, agentfox::FrameImage* aImage,
++    uint64_t aCaptured, const nsTArray<uint8_t>& aBlock) {
++  auto* targets = aImage->Targets();
++  if (aViewers.IsEmpty() || !targets->mRenderDevice) {
++    return false;
++  }
++  nsTArray<RefPtr<LocalViewer>> recipients;
++  for (const auto& viewer : aViewers) {
++    uint32_t major = 0;
++    uint32_t minor = 0;
++    nsTArray<uint64_t> modifiers;
++    if (!viewer->Ready(&major, &minor, &modifiers)) {
++      continue;
++    }
++    if (uint64_t(makedev(major, minor)) != targets->mRenderDevice) {
++      return false;
++    }
++    for (uint32_t slot = 0; slot < targets->mSlots->Count(); slot++) {
++      const auto& layer = targets->Get(slot).mLayer;
++      if (layer.mFourcc != kLocalDrmXrgb8888 || layer.mPlanes != 1 ||
++          !modifiers.Contains(layer.mModifier)) {
++        return false;
++      }
++    }
++    recipients.AppendElement(viewer);
++  }
++  if (recipients.IsEmpty()) {
++    return false;
++  }
++  if (mEncoderLocalTargets != targets) {
++    mEncoderLocalTargets = targets;
++    mEncoderLocalGeneration = ++mNextLocalGeneration;
++  }
++  for (const auto& viewer : recipients) {
++    viewer->Send(aImage, targets, mEncoderLocalGeneration, aCaptured, aBlock);
++  }
++  return true;
++}
++
+ void VideoStreamGrabber::DrawLocal(
+     const nsTArray<RefPtr<LocalViewer>>& aViewers, RenderCompositor* aCompositor,
+     const gfx::IntRect& aFrom, const gfx::IntSize& aWindowSize, bool aTopLeft,
+@@ -2193,7 +2248,7 @@ void VideoStreamGrabber::DrawLocal(
+       }
+       mLocalMajor = major;
+       mLocalMinor = minor;
+-      mLocalGeneration++;
++      mLocalGeneration = ++mNextLocalGeneration;
+     }
+     bool compatible = major == mLocalMajor && minor == mLocalMinor;
+     for (uint32_t slot = 0; compatible && slot < mLocalTargets->mSlots->Count();
+@@ -2227,6 +2282,7 @@ void VideoStreamGrabber::DrawLocal(
+ }
+ 
+ void VideoStreamGrabber::DestroyLocal(bool aCurrent) {
++  mEncoderLocalTargets = nullptr;
+   mLocalTargets = nullptr;
+   if (mLocalGL) {
+     if (aCurrent) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 22af5c23be79423ed917de85b35a22c647247c8d..60f4734e13ff1d1e53356bda0a48f442126236d5 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -16,6 +16,7 @@
+ namespace mozilla {
+ namespace agentfox {
+ enum class Packing : uint8_t;
++class FrameImage;
+ class FrameTargets;
+ }
+ namespace wr {
+@@ -89,6 +90,9 @@ class VideoStreamGrabber final {
+                  const gfx::IntSize& aWindowSize, bool aTopLeft,
+                  const gfx::IntSize& aSize, uint64_t aCaptured,
+                  const nsTArray<uint8_t>& aBlock);
++  bool ShareEncoderPicture(const nsTArray<RefPtr<LocalViewer>>& aViewers,
++                           ::mozilla::agentfox::FrameImage* aImage,
++                           uint64_t aCaptured, const nsTArray<uint8_t>& aBlock);
+   void DestroyLocal(bool aCurrent);
+ 
+   nsTArray<Pending> mPending;
+@@ -108,6 +112,9 @@ class VideoStreamGrabber final {
+   uint32_t mLocalMinor = 0;
+   RefPtr<::mozilla::agentfox::FrameTargets> mLocalTargets;
+   uint32_t mLocalGeneration = 0;
++  uint32_t mEncoderLocalGeneration = 0;
++  uint32_t mNextLocalGeneration = 0;
++  RefPtr<::mozilla::agentfox::FrameTargets> mEncoderLocalTargets;
+ };
+ 
+ }  // namespace wr

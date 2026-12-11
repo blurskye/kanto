@@ -1,0 +1,133 @@
+Subject: [PATCH] live-frame-timing.patch
+
+diff --git a/gfx/layers/apz/src/AgentFoxScroll.cpp b/gfx/layers/apz/src/AgentFoxScroll.cpp
+index 9a276dccfc5657d32d6456062f10cd5c70e5dc35..de1b5f08ad34d1fd2e454346d9b7dddf15cf76ad 100644
+--- a/gfx/layers/apz/src/AgentFoxScroll.cpp
++++ b/gfx/layers/apz/src/AgentFoxScroll.cpp
+@@ -4,9 +4,11 @@
+ 
+ #include "mozilla/layers/AgentFoxScroll.h"
+ 
++#include <inttypes.h>
+ #include <stdlib.h>
+ 
+ #include "mozilla/Atomics.h"
++#include "mozilla/Logging.h"
+ #include "mozilla/StaticMutex.h"
+ 
+ namespace mozilla {
+@@ -33,6 +35,7 @@ VerdictListener sListener MOZ_GUARDED_BY(sMutex) = nullptr;
+ Verdict* sLast MOZ_GUARDED_BY(sMutex) = nullptr;
+ 
+ Atomic<int32_t, Relaxed> sEnabled(0);
++LazyLogModule sAgentFoxScrollLog("AgentFoxScroll");
+ 
+ bool Same(const Verdict& aA, const Verdict& aB) {
+   return aA.mPointerX == aB.mPointerX && aA.mPointerY == aB.mPointerY &&
+@@ -70,6 +73,11 @@ bool Enabled() {
+ 
+ void RecordStamp(uint64_t aWindowId, uint64_t aVsyncId,
+                  const ScrollStamp& aStamp, nsTArray<ScrollStamp>&& aScrolls) {
++  MOZ_LOG(sAgentFoxScrollLog, LogLevel::Verbose,
++          ("sample window=%" PRIu64 " vsync=%" PRIu64 " valid=%d "
++           "y=%.2f dest=%.2f animating=%d",
++           aWindowId, aVsyncId, aStamp.mValid, aStamp.mY, aStamp.mDestY,
++           aStamp.mAnimating));
+   StaticMutexAutoLock lock(sMutex);
+   Entry& entry = sEntries[sNext % kEntries];
+   entry.mWindow = aWindowId;
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.cpp b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+index 3fa618d30fd2ba217493cf11ea0ea478179d5ece..a384848517fc17531d055845ee59c3a11d8cf875 100644
+--- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
++++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++#include <inttypes.h>
++
+ #include "AsyncPanZoomController.h"  // for AsyncPanZoomController, etc
+ 
+ #include <math.h>       // for fabsf, fabs, atan2
+@@ -94,6 +96,7 @@
+ #endif  // defined(MOZ_WIDGET_ANDROID)
+ 
+ static mozilla::LazyLogModule sApzCtlLog("apz.controller");
++static mozilla::LazyLogModule sAgentFoxApzTimingLog("AgentFoxApzTiming");
+ #define APZC_LOG(...) MOZ_LOG(sApzCtlLog, LogLevel::Debug, (__VA_ARGS__))
+ #define APZC_LOGV(...) MOZ_LOG(sApzCtlLog, LogLevel::Verbose, (__VA_ARGS__))
+ 
+@@ -2391,6 +2394,12 @@ void AsyncPanZoomController::AgentFoxFillStamp(
+   aStamp.mZoom = GetEffectiveZoom(eForCompositing, lock).scale;
+   aStamp.mX = offset.x;
+   aStamp.mY = offset.y;
++  MOZ_LOG(sAgentFoxApzTimingLog, LogLevel::Verbose,
++          ("AgentFox APZ scroll=%" PRIu64 " sampled=(%.2f,%.2f) "
++           "current=(%.2f,%.2f) animating=%d",
++           uint64_t(Metrics().GetScrollId()), double(offset.x), double(offset.y),
++           double(Metrics().GetVisualScrollOffset().x),
++           double(Metrics().GetVisualScrollOffset().y), destination.isSome()));
+   aStamp.mAnimating = destination.isSome();
+   aStamp.mDestX = destination ? destination->x : offset.x;
+   aStamp.mDestY = destination ? destination->y : offset.y;
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index fd95aa41358281f25f89ef440696f4a390a53a6d..da8845e33d57b4de478b6aee44e57ca7c8816562 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -2,6 +2,8 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
++#include <inttypes.h>
++
+ #include "AgentFoxVideoStream.h"
+ #ifdef MOZ_WIDGET_GTK
+ #  include <sys/sysmacros.h>
+@@ -1069,6 +1071,10 @@ void Stream::Submit(Picture&& aPicture) {
+     // The newest picture replaces one the encoder has not taken yet, so a
+     // slow encoder skips pictures but always ends on the latest one.
+     dropped = mNext.take();
++    MOZ_LOG(sVideoLog, LogLevel::Verbose,
++            ("submit capture=%" PRIu64 " at=%" PRIu64 " replaced=%" PRIu64,
++             aPicture.mCaptureMicros, AgentFoxMonotonicMicros(),
++             dropped ? dropped->mCaptureMicros : uint64_t(0)));
+     mNext = Some(std::move(aPicture));
+     if (mScheduled) {
+       return;
+@@ -1635,6 +1641,9 @@ void Stream::Encode(Picture aPicture, bool aKeyframe) {
+   // The encoder holds the picture itself as long as it needs it.
+   Picture stamp = aPicture;
+   stamp.mImage = nullptr;
++  MOZ_LOG(sVideoLog, LogLevel::Verbose,
++          ("encode capture=%" PRIu64 " at=%" PRIu64,
++           aPicture.mCaptureMicros, AgentFoxMonotonicMicros()));
+   mEncoder->Encode(frame)->Then(
+       mQueue, __func__,
+       [self, size, stamp](MediaDataEncoder::EncodedData aData) {
+@@ -1948,6 +1957,9 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   picture.mCaptureMicros = AgentFoxMonotonicMicros();
+   picture.mGeneration = generation;
+   picture.mStamp = layers::agentfox::StampFor(wr::AsUint64(window), mVsync);
++  MOZ_LOG(sVideoLog, LogLevel::Verbose,
++          ("capture window=%" PRIu64 " vsync=%" PRIu64 " at=%" PRIu64,
++           wr::AsUint64(window), mVsync, picture.mCaptureMicros));
+   picture.mSource = source;
+   bool current = offer.mSerial && offer.mGeneration == generation &&
+                  offer.mSize == picture.mSize;
+diff --git a/gfx/webrender_bindings/RenderThread.cpp b/gfx/webrender_bindings/RenderThread.cpp
+index 54f1e032f983dcfc348fda504919a499a1fb2ce7..de10d2fad772b5e9a17c9f6f0939be69261d1ef9 100644
+--- a/gfx/webrender_bindings/RenderThread.cpp
++++ b/gfx/webrender_bindings/RenderThread.cpp
+@@ -837,8 +837,10 @@ void RenderThread::UpdateAndRender(
+   if (renderer->IsPaused()) {
+     render = false;
+   }
+-  LOG("RenderThread::UpdateAndRender() aWindowId %" PRIx64 " aRender %d",
+-      AsUint64(aWindowId), render);
++  LOG("RenderThread::UpdateAndRender() aWindowId %" PRIx64
++      " aRender %d vsync=%" PRIu64 " sinceCompositeMs=%.2f",
++      AsUint64(aWindowId), render, uint64_t(aStartId.mId),
++      (start - aStartTime).ToMilliseconds());
+ 
+   layers::CompositorThread()->Dispatch(
+       NewRunnableFunction("NotifyDidStartRenderRunnable", &NotifyDidStartRender,

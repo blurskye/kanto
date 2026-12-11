@@ -1,0 +1,102 @@
+name: Windows GPU rental kit and software dry-run
+
+on:
+  push:
+    branches: [kanto/zc-windows-gpu-kit]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  kit:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13.9"
+      - name: Download and verify the release inputs before opening them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p inputs
+          download() {
+            local id=$1 digest=$2 dest=$3
+            curl -fsSL --retry 2 --max-time 480 -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/blurskye/kanto/actions/artifacts/$id/zip" -o "inputs/$dest.zip"
+            printf '%s  %s\n' "$digest" "inputs/$dest.zip" | sha256sum -c -
+            python -m zipfile -e "inputs/$dest.zip" "inputs/$dest"
+          }
+          download 16476008442 aed78501ccd01e2dfdddff220ba22e4756ec36323e2379fe348740e1c6fc34a2 engine
+          download 16464896379 21d83445a398a75a9cc9e69e0789a5e9b45f327a82705151c4e2d459f027c4f6 daemon
+          download 16468493935 0552fcb3d0127d802a6e84448ead998aa739af99390a8d178036c72e73fabf36 desktop
+      - name: Assemble the self-contained Windows kit
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p engine kit/{desktop,python,tools/tests} output
+          tar -xf inputs/daemon/kanto.tar
+          tar -xzf inputs/engine/engine.tar.gz -C engine
+          tar -xf inputs/desktop/kanto/kanto/desktop.tar -C kit/desktop
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle kit/package \
+            --agentfox kanto/bins/agentfox.exe --engine engine/agentfox
+          cp kit/package/*.dll kit/desktop/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/{observe.py,native-playback-loop.webm} kit/tools/
+          cp "$GITHUB_WORKSPACE"/scripts/winmac/windows-gpu/run-kanto-gpu-test.ps1 kit/
+          cp "$GITHUB_WORKSPACE"/scripts/tests/{browser_launch_check,native_app_fixture,thinking_fixture}.py kit/tools/tests/
+          touch kit/tools/tests/__init__.py
+          if [[ -f kanto/bins/kanto-browser-latency.exe ]]; then
+            cp kanto/bins/kanto-browser-latency.exe kit/tools/
+          fi
+          curl -fsSL --retry 2 https://www.python.org/ftp/python/3.13.9/python-3.13.9-embed-amd64.zip -o inputs/python.zip
+          printf '%s  %s\n' 91d828c2da3a029b41699e918674a0cb379c02cf20dab9c501306885f837402a inputs/python.zip | sha256sum -c -
+          python -m zipfile -e inputs/python.zip kit/python
+          python -m pip install --target kit/python/Lib/site-packages Pillow==12.0.0 psutil==7.1.3 PyAutoGUI==0.9.54
+          printf 'python313.zip\n.\nLib\\site-packages\n..\\tools\n' > kit/python/python313._pth
+          python -c 'import shutil; shutil.make_archive("output/kanto-windows-gpu-kit", "zip", "kit")'
+          sha256sum output/kanto-windows-gpu-kit.zip | tee output/kanto-windows-gpu-kit.sha256
+      - name: Run the packaged PowerShell entry point in hosted software mode
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'output\kanto-windows-gpu-kit.zip'
+          $kit = Join-Path $env:RUNNER_TEMP 'extracted-kit'
+          $results = Join-Path $env:RUNNER_TEMP 'gpu-results'
+          Expand-Archive -LiteralPath $source -DestinationPath $kit
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$kit\run-kanto-gpu-test.ps1" -Software -OutputDirectory $results
+          $code = $LASTEXITCODE
+          if (-not (Test-Path "$results\kanto-gpu-results.zip")) { throw 'No results ZIP' }
+          if (-not (Test-Path "$results\kanto-gpu-summary.md")) { throw 'No summary' }
+          Get-Content "$results\kanto-gpu-summary.md" -Encoding UTF8 | Add-Content $env:GITHUB_STEP_SUMMARY
+          if ($code -ne 0) { exit $code }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-gpu-kit-dry-run
+          path: ${{ runner.temp }}/gpu-results
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        id: kit
+        with:
+          path: ${{ runner.temp }}/output/kanto-windows-gpu-kit.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+      - name: Confirm GitHub published the kit ZIP unchanged
+        env:
+          PUBLISHED_SHA: ${{ steps.kit.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          expected=$(cut -d ' ' -f 1 output/kanto-windows-gpu-kit.sha256)
+          [[ ${PUBLISHED_SHA#sha256:} == "$expected" ]]
+          printf 'Kit SHA-256: %s\n' "$expected" >> "$GITHUB_STEP_SUMMARY"

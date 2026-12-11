@@ -1,0 +1,1456 @@
+diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
+index 5d63a0014da2266858bea9375ed0a252bb920e43..3ef4b46431dd5887331945e120363aa4a8cea6e9 100644
+--- a/dom/media/platforms/AgentFoxFrame.h
++++ b/dom/media/platforms/AgentFoxFrame.h
+@@ -10,6 +10,7 @@
+ #include <string.h>
+ 
+ #include <algorithm>
++#include <memory>
+ 
+ #include "ImageContainer.h"
+ #include "mozilla/Assertions.h"
+@@ -220,6 +221,9 @@ class FrameSlots final {
+   uint32_t Count() const { return mCount; }
+   bool InUse(uint32_t aSlot) const { return mBusy & (1u << aSlot); }
+   bool Starved() const { return mStarved; }
++  bool Retired() const { return mRetired; }
++  // A viewer went away while the GPU could still have commands in flight.
++  void Retire() { mRetired = true; }
+ 
+   // The first free slot from the one after the last taken, or -1.
+   int32_t Take() {
+@@ -258,6 +262,7 @@ class FrameSlots final {
+   uint32_t mNext = 0;  // taker only
+   Atomic<uint32_t> mBusy{0};
+   Atomic<bool> mStarved{false};
++  Atomic<bool> mRetired{false};
+ };
+ 
+ // Something the GPU signals once it wrote a picture. Waited once, on the
+@@ -394,12 +399,15 @@ class FrameImage final : public layers::Image {
+   // aNative is retained by the caller for this image and let go with
+   // aRelease.
+   FrameImage(const gfx::IntSize& aSize, void* aNative, void (*aRelease)(void*),
+-             FrameSlots* aSlots, int32_t aSlot)
++             FrameSlots* aSlots, int32_t aSlot,
++             std::shared_ptr<void> aHandle = {}, uint64_t aAdapter = 0)
+       : layers::Image(nullptr, ImageFormat::TEXTURE_WRAPPER),
+         mKind(Kind::Native),
+         mSize(aSize),
+         mNative(aNative),
+         mRelease(aRelease),
++        mNativeHandle(std::move(aHandle)),
++        mNativeAdapter(aAdapter),
+         mSlots(aSlots),
+         mSlot(aSlot) {}
+ 
+@@ -433,6 +441,11 @@ class FrameImage final : public layers::Image {
+ 
+   // Platform pictures.
+   void* Native() const { return mNative; }
++  const std::shared_ptr<void>& NativeShare() const { return mNativeHandle; }
++  void* NativeHandle() const { return mNativeHandle.get(); }
++  uint64_t NativeAdapter() const { return mNativeAdapter; }
++  void RetireNativePool() { mSlots->Retire(); }
++  bool NativePoolRetired() const { return mSlots->Retired(); }
+ 
+  private:
+   ~FrameImage() override {
+@@ -451,6 +464,8 @@ class FrameImage final : public layers::Image {
+   UniquePtr<uint8_t[]> mOwned;
+   void* mNative = nullptr;
+   void (*mRelease)(void*) = nullptr;
++  std::shared_ptr<void> mNativeHandle;
++  uint64_t mNativeAdapter = 0;
+   RefPtr<FrameTargets> mTargets;
+   RefPtr<FrameSlots> mSlots;
+   int32_t mSlot = -1;
+diff --git a/dom/media/platforms/wmf/AgentFoxD3D11Input.cpp b/dom/media/platforms/wmf/AgentFoxD3D11Input.cpp
+index c3fba973bd06936a20f68522f94e6318e44c3632..9e8f01b0182f5dc063b0600826753b951ec100f7 100644
+--- a/dom/media/platforms/wmf/AgentFoxD3D11Input.cpp
++++ b/dom/media/platforms/wmf/AgentFoxD3D11Input.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "AgentFoxD3D11Input.h"
+ 
++#include <d3d11_1.h>
+ #include <mftransform.h>
+ #include <string.h>
+ 
+@@ -198,7 +199,8 @@ bool D3D11Input::Start(bool aTextures, IMFMediaType* aType,
+ already_AddRefed<IMFSample> D3D11Input::Convert(layers::Image* aImage,
+                                                 MFTEncoder* aEncoder,
+                                                 nsACString& aFailure) {
+-  ID3D11VideoProcessorInputView* input = InputView(aImage, aFailure);
++  RefPtr<IDXGIKeyedMutex> mutex;
++  ID3D11VideoProcessorInputView* input = InputView(aImage, mutex, aFailure);
+   if (!input) {
+     return nullptr;
+   }
+@@ -243,6 +245,15 @@ already_AddRefed<IMFSample> D3D11Input::Convert(layers::Image* aImage,
+     return nullptr;
+   }
+ 
++  if (mutex && mutex->AcquireSync(0, 100) != S_OK) {
++    aFailure.AssignLiteral("the video processor could not acquire the BGRA slot");
++    return nullptr;
++  }
++  auto unlock = MakeScopeExit([&] {
++    if (mutex && FAILED(mutex->ReleaseSync(0))) {
++      aImage->AsAgentFoxFrame()->RetireNativePool();
++    }
++  });
+   D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+   stream.Enable = TRUE;
+   stream.pInputSurface = input;
+@@ -262,14 +273,18 @@ already_AddRefed<IMFSample> D3D11Input::Convert(layers::Image* aImage,
+   BOOL done = FALSE;
+   if (!layers::WaitForGPUQuery(mDevice.get(), mContext.get(), mQuery.get(),
+                                &done)) {
++    if (mutex) {
++      aImage->AsAgentFoxFrame()->RetireNativePool();
++    }
+     aFailure.AssignLiteral("the GPU did not convert a picture in time");
+     return nullptr;
+   }
+   return sample.forget();
+ }
+ 
+-ID3D11VideoProcessorInputView* D3D11Input::InputView(layers::Image* aImage,
+-                                                     nsACString& aFailure) {
++ID3D11VideoProcessorInputView* D3D11Input::InputView(
++    layers::Image* aImage, RefPtr<IDXGIKeyedMutex>& aMutex,
++    nsACString& aFailure) {
+   if (aImage->GetSize() != mSize) {
+     aFailure = nsPrintfCString(
+         "a %dx%d picture for a %dx%d encoder", aImage->GetSize().width,
+@@ -287,21 +302,35 @@ ID3D11VideoProcessorInputView* D3D11Input::InputView(layers::Image* aImage,
+     auto* source = static_cast<ID3D11Texture2D*>(frame->Native());
+     for (const Input& input : mInputs) {
+       if (input.mSource == source) {
++        aMutex = input.mMutex;
+         return input.mView;
+       }
+     }
+     // The render thread's texture, opened on this device.
+-    RefPtr<IDXGIResource> resource;
+-    HANDLE handle = nullptr;
+-    HRESULT hr =
+-        source->QueryInterface((IDXGIResource**)getter_AddRefs(resource));
+-    if (SUCCEEDED(hr)) {
+-      hr = resource->GetSharedHandle(&handle);
+-    }
+     RefPtr<ID3D11Texture2D> opened;
+-    if (SUCCEEDED(hr)) {
+-      hr = mDevice->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
+-                                       (void**)getter_AddRefs(opened));
++    HRESULT hr;
++    if (HANDLE handle = frame->NativeHandle()) {
++      RefPtr<ID3D11Device1> device;
++      hr = mDevice->QueryInterface(__uuidof(ID3D11Device1), getter_AddRefs(device));
++      if (SUCCEEDED(hr)) {
++        hr = device->OpenSharedResource1(handle, __uuidof(ID3D11Texture2D),
++                                         getter_AddRefs(opened));
++      }
++      if (SUCCEEDED(hr)) {
++        hr = opened->QueryInterface(__uuidof(IDXGIKeyedMutex),
++                                    getter_AddRefs(aMutex));
++      }
++    } else {
++      RefPtr<IDXGIResource> resource;
++      HANDLE legacy = nullptr;
++      hr = source->QueryInterface(__uuidof(IDXGIResource), getter_AddRefs(resource));
++      if (SUCCEEDED(hr)) {
++        hr = resource->GetSharedHandle(&legacy);
++      }
++      if (SUCCEEDED(hr)) {
++        hr = mDevice->OpenSharedResource(legacy, __uuidof(ID3D11Texture2D),
++                                         getter_AddRefs(opened));
++      }
+     }
+     RefPtr<ID3D11VideoProcessorInputView> view;
+     if (SUCCEEDED(hr)) {
+@@ -316,7 +345,7 @@ ID3D11VideoProcessorInputView* D3D11Input::InputView(layers::Image* aImage,
+     if (mInputs.Length() >= kD3D11Inputs) {
+       mInputs.RemoveElementAt(0);
+     }
+-    return mInputs.AppendElement(Input{source, view})->mView;
++    return mInputs.AppendElement(Input{source, view, aMutex})->mView;
+   }
+ 
+   // BGRA in memory, for an encoder that takes only textures.
+diff --git a/dom/media/platforms/wmf/AgentFoxD3D11Input.h b/dom/media/platforms/wmf/AgentFoxD3D11Input.h
+index a150b8dcf35dda06ada445accb11430c6f208000..3a1d33454a5af59e9f88f207ee56649f44b1dfb3 100644
+--- a/dom/media/platforms/wmf/AgentFoxD3D11Input.h
++++ b/dom/media/platforms/wmf/AgentFoxD3D11Input.h
+@@ -52,8 +52,9 @@ class D3D11Input final {
+  private:
+   explicit D3D11Input(const gfx::IntSize& aSize) : mSize(aSize) {}
+   bool Init(nsACString& aFailure);
+-  ID3D11VideoProcessorInputView* InputView(layers::Image* aImage,
+-                                           nsACString& aFailure);
++  ID3D11VideoProcessorInputView* InputView(
++      layers::Image* aImage, RefPtr<IDXGIKeyedMutex>& aMutex,
++      nsACString& aFailure);
+   ID3D11VideoProcessorOutputView* OutputView(ID3D11Texture2D* aTexture,
+                                              UINT aIndex, nsACString& aFailure);
+   already_AddRefed<IMFSample> ReadBack(MFTEncoder* aEncoder,
+@@ -64,6 +65,7 @@ class D3D11Input final {
+   struct Input {
+     RefPtr<ID3D11Texture2D> mSource;  // the render thread's, on its device
+     RefPtr<ID3D11VideoProcessorInputView> mView;
++    RefPtr<IDXGIKeyedMutex> mMutex;
+   };
+   struct Output {
+     RefPtr<ID3D11Texture2D> mTexture;
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..46b04497f67a47318acc5ab7609ae57a2c588b51
+--- /dev/null
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+@@ -0,0 +1,489 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "AgentFoxNativeFrames.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "mozilla/Logging.h"
++#include "mozilla/RandomNum.h"
++#include "mozilla/ScopeExit.h"
++#include "nsPrintfCString.h"
++#include "prthread.h"
++
++#ifdef XP_WIN
++#  include <windows.h>
++#elif defined(XP_MACOSX)
++#  include <CoreVideo/CoreVideo.h>
++#  include <IOSurface/IOSurface.h>
++#  include <mach/mach.h>
++#  include <servers/bootstrap.h>
++#  include <sys/socket.h>
++#  include <unistd.h>
++#endif
++
++namespace mozilla::wr {
++namespace {
++constexpr uint64_t kDeadlineMicros = 2000000;
++constexpr uint32_t kMaxOutstanding = 2;
++LazyLogModule sLocalLog("AgentFoxVideo");
++
++void Put(nsTArray<uint8_t>& aBytes, uint64_t aValue, unsigned aCount) {
++  for (unsigned i = 0; i < aCount; ++i) {
++    aBytes.AppendElement(uint8_t(aValue >> (8 * i)));
++  }
++}
++
++uint64_t Get(const uint8_t* aBytes, unsigned aCount) {
++  uint64_t value = 0;
++  for (unsigned i = 0; i < aCount; ++i) {
++    value |= uint64_t(aBytes[i]) << (8 * i);
++  }
++  return value;
++}
++
++#ifdef XP_MACOSX
++struct Request {
++  mach_msg_header_t mHeader;
++  std::array<uint64_t, 2> mProof;
++};
++// Mach messages are packed on 4-byte boundaries, including on arm64.
++static_assert(sizeof(Request) == 40);
++struct Right {
++  mach_msg_header_t mHeader;
++  mach_msg_body_t mBody;
++  mach_msg_port_descriptor_t mPort;
++  uint32_t mGeneration;
++  uint32_t mSlot;
++};
++static_assert(sizeof(Right) == 48);
++#endif
++}  // namespace
++
++#ifdef XP_WIN
++LocalViewer::LocalViewer(const nsACString& aPath, const uint8_t* aProof,
++                         uint32_t aPeer, uint64_t aId, Report aReport,
++                         void (*aRepaint)())
++    : mId(aId), mReport(aReport), mRepaint(aRepaint), mPeer(aPeer),
++      mPath(aPath) {
++  std::copy_n(aProof, mProof.size(), mProof.begin());
++}
++LocalViewer::~LocalViewer() = default;
++#else
++LocalViewer::LocalViewer(int aFd, uint64_t aId, Report aReport,
++                         void (*aRepaint)())
++    : mId(aId), mReport(aReport), mRepaint(aRepaint), mFd(aFd) {}
++LocalViewer::~LocalViewer() {
++  if (mFd >= 0) {
++    close(mFd);
++  }
++}
++#endif
++
++bool LocalViewer::Start() {
++  if (!mSocket.Init()) {
++    return false;
++  }
++#ifdef XP_MACOSX
++  uid_t uid;
++  gid_t gid;
++  pid_t pid = 0;
++  socklen_t length = sizeof(pid);
++  if (getpeereid(mFd, &uid, &gid) != 0 || uid != geteuid() ||
++      getsockopt(mFd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) != 0 ||
++      pid <= 0) {
++    return false;
++  }
++  mPeer = uint32_t(pid);
++  if (!mSocket.Adopt(std::exchange(mFd, -1))) {
++    return false;
++  }
++#endif
++  RefPtr<LocalViewer> self = this;
++  if (!PR_CreateThread(PR_USER_THREAD, IoMain, self.get(), PR_PRIORITY_NORMAL,
++                       PR_GLOBAL_THREAD, PR_UNJOINABLE_THREAD, 0)) {
++    return false;
++  }
++  (void)self.forget().take();
++  return true;
++}
++
++bool LocalViewer::Ready() {
++  MutexAutoLock lock(mMutex);
++  return mReady && !mClosing;
++}
++
++void LocalViewer::Send(agentfox::FrameImage* aImage, uint64_t aCaptured,
++                       const nsTArray<uint8_t>& aBlock) {
++  if (aImage->NativePoolRetired()) {
++    return;
++  }
++  {
++    MutexAutoLock lock(mMutex);
++    if (!mReady || mClosing) {
++      return;
++    }
++#ifdef XP_WIN
++    if (!aImage->NativeHandle() || aImage->NativeAdapter() != mAdapter) {
++      mFailure.AssignLiteral(
++          "the browser and viewer cannot share the same D3D11 adapter");
++      mClosing = true;
++      mSocket.Wake();
++      return;
++    }
++#endif
++    if (mOutstanding == kMaxOutstanding) {
++      mSkipped = true;
++      return;
++    }
++    ++mOutstanding;
++    mPending.AppendElement(Picture{aImage, aCaptured, aBlock.Clone()});
++  }
++  mSocket.Wake();
++}
++
++void LocalViewer::Fail(const nsACString& aReason) {
++  {
++    MutexAutoLock lock(mMutex);
++    if (mClosing) {
++      return;
++    }
++    mFailure = aReason;
++    mClosing = true;
++  }
++  mSocket.Wake();
++}
++
++void LocalViewer::Close() { Fail(""_ns); }
++
++void LocalViewer::IoMain(void* aArg) {
++  RefPtr<LocalViewer> self = dont_AddRef(static_cast<LocalViewer*>(aArg));
++  self->Io();
++}
++
++bool LocalViewer::Read(uint8_t* aBytes, size_t aLength, uint64_t aDeadline) {
++  while (aLength) {
++    if (AgentFoxMonotonicMicros() >= aDeadline) {
++      return false;
++    }
++    {
++      MutexAutoLock lock(mMutex);
++      if (mClosing) {
++        return false;
++      }
++    }
++    auto count = mSocket.Read(aBytes, aLength);
++    if (count < 0) {
++      return false;
++    }
++    aBytes += count;
++    aLength -= size_t(count);
++    if (!count) {
++      int seen = mSocket.Wait(false, 25);
++      if (seen < 0 || (seen & AgentFoxSocket::kLost)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++bool LocalViewer::Write(const uint8_t* aBytes, size_t aLength) {
++  uint64_t deadline = AgentFoxMonotonicMicros() + kDeadlineMicros;
++  while (aLength) {
++    auto count = mSocket.Write(aBytes, aLength);
++    if (count < 0 || AgentFoxMonotonicMicros() >= deadline) {
++      return false;
++    }
++    aBytes += count;
++    aLength -= size_t(count);
++    if (!count) {
++      int seen = mSocket.Wait(true, 25);
++      if (seen < 0 || (seen & AgentFoxSocket::kLost)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++bool LocalViewer::Message(nsTArray<uint8_t>& aBody) {
++  uint8_t length[] = {uint8_t(aBody.Length()), uint8_t(aBody.Length() >> 8),
++                      0, 0};
++  return Write(length, sizeof(length)) &&
++         Write(aBody.Elements(), aBody.Length());
++}
++
++bool LocalViewer::Handshake() {
++#ifdef XP_WIN
++  // The daemon only accepts this bridge after verifying its per-attach proof.
++  if (!mPeer || !mSocket.Connect(mPath) ||
++      !Write(mProof.data(), mProof.size())) {
++    return false;
++  }
++  constexpr uint32_t kHello = 9;
++#else
++  constexpr uint32_t kHello = 1;
++#endif
++  uint8_t hello[4 + kHello];
++  if (!Read(hello, sizeof(hello), AgentFoxMonotonicMicros() + kDeadlineMicros) ||
++      Get(hello, 4) != kHello || hello[4] != 'H') {
++    return false;
++  }
++
++  nsTArray<uint8_t> welcome;
++  welcome.AppendElement('J');
++#ifdef XP_WIN
++  mAdapter = Get(hello + 5, 8);
++  Put(welcome, GetCurrentProcessId(), 4);
++  return Message(welcome);
++#else
++  Put(welcome, getpid(), 4);
++  const std::array<uint64_t, 2> proof{RandomUint64OrDie(), RandomUint64OrDie()};
++  nsPrintfCString service("com.kanto.frames.%016llx%016llx",
++                         static_cast<unsigned long long>(proof[0]),
++                         static_cast<unsigned long long>(proof[1]));
++  mach_port_t server = MACH_PORT_NULL;
++  if (bootstrap_check_in(bootstrap_port, service.get(), &server) != KERN_SUCCESS) {
++    return false;
++  }
++  auto destroy = MakeScopeExit(
++      [&] { mach_port_destroy(mach_task_self(), server); });
++  // The name and proof travel only on the admitted Unix connection.
++  welcome.AppendElements(reinterpret_cast<const uint8_t*>(proof.data()), 16);
++  welcome.AppendElements(reinterpret_cast<const uint8_t*>(service.get()),
++                         service.Length());
++  if (!Message(welcome)) {
++    return false;
++  }
++  struct {
++    Request mRequest;
++    mach_msg_audit_trailer_t mAudit;
++  } received{};
++  auto& message = received.mRequest.mHeader;
++  if (mach_msg(&message,
++               MACH_RCV_MSG | MACH_RCV_TIMEOUT |
++                   MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
++               0, sizeof(received), server, 1000, MACH_PORT_NULL) != KERN_SUCCESS) {
++    return false;
++  }
++  // audit_token_t words 1 and 5 are the effective uid and pid.
++  if (message.msgh_size != sizeof(Request) ||
++      (message.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++      MACH_MSGH_BITS_REMOTE(message.msgh_bits) != MACH_MSG_TYPE_MOVE_SEND ||
++      !MACH_PORT_VALID(message.msgh_remote_port) ||
++      received.mAudit.msgh_trailer_size < sizeof(mach_msg_audit_trailer_t) ||
++      received.mAudit.msgh_audit.val[1] != geteuid() ||
++      received.mAudit.msgh_audit.val[5] != mPeer ||
++      received.mRequest.mProof != proof) {
++    mach_msg_destroy(&message);
++    return false;
++  }
++  mReply = message.msgh_remote_port;
++  return true;
++#endif
++}
++
++bool LocalViewer::Publish() {
++  {
++    MutexAutoLock lock(mMutex);
++    if (mPending.IsEmpty()) {
++      return true;
++    }
++    mHeld.AppendElement(std::move(mPending[0]));
++    mPending.RemoveElementAt(0);
++  }
++  Picture& picture = mHeld.LastElement();
++  auto* image = picture.mImage.get();
++  uint32_t slot = image->Slot();
++  Binding& binding = mBindings[slot];
++
++#ifdef XP_WIN
++  const auto& resource = image->NativeShare();
++  void* identity = resource.get();
++#else
++  auto surface = CVPixelBufferGetIOSurface(
++      static_cast<CVPixelBufferRef>(image->Native()));
++  if (!surface) {
++    return false;
++  }
++  void* identity = surface;
++#endif
++  if (binding.mResource.get() == identity) {
++    MOZ_LOG(sLocalLog, LogLevel::Debug,
++            ("AgentFoxVideo: native reuse viewer=%llu binding=%u slot=%u",
++             static_cast<unsigned long long>(mId), binding.mGeneration, slot));
++  } else {
++    binding.mGeneration = ++mGeneration;
++#ifdef XP_WIN
++    binding.mResource = resource;
++#else
++    CFRetain(surface);
++    binding.mResource = std::shared_ptr<void>(surface, [](void* aSurface) {
++      CFRelease(aSurface);
++    });
++    Right right{};
++    right.mHeader.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0) |
++                              MACH_MSGH_BITS_COMPLEX;
++    right.mHeader.msgh_size = sizeof(right);
++    right.mHeader.msgh_remote_port = mReply;
++    right.mBody.msgh_descriptor_count = 1;
++    right.mPort.name = IOSurfaceCreateMachPort(surface);
++    if (!MACH_PORT_VALID(right.mPort.name)) {
++      return false;
++    }
++    right.mPort.disposition = MACH_MSG_TYPE_MOVE_SEND;
++    right.mPort.type = MACH_MSG_PORT_DESCRIPTOR;
++    right.mGeneration = binding.mGeneration;
++    right.mSlot = slot;
++    if (mach_msg(&right.mHeader, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
++                 sizeof(right), 0, MACH_PORT_NULL, 1000, MACH_PORT_NULL) !=
++        KERN_SUCCESS) {
++      mach_port_deallocate(mach_task_self(), right.mPort.name);
++      return false;
++    }
++#endif
++    nsTArray<uint8_t> buffer;
++    buffer.AppendElement('B');
++    Put(buffer, binding.mGeneration, 4);
++    Put(buffer, slot, 1);
++    Put(buffer, image->GetSize().width, 2);
++    Put(buffer, image->GetSize().height, 2);
++#ifdef XP_WIN
++    // The viewer duplicates this read-only handle from the engine's pinned
++    // process. Keeping it here avoids leaving a remote handle behind on EOF.
++    Put(buffer, reinterpret_cast<uintptr_t>(identity), 8);
++#endif
++    if (!Message(buffer)) {
++      return false;
++    }
++  }
++
++  picture.mGeneration = binding.mGeneration;
++  nsTArray<uint8_t> frame;
++  frame.AppendElement('F');
++  Put(frame, picture.mGeneration, 4);
++  Put(frame, slot, 1);
++  Put(frame, picture.mCaptured, 8);
++  Put(frame, AgentFoxMonotonicMicros(), 8);
++  frame.AppendElements(picture.mBlock);
++  mSentPicture = Message(frame);
++  return mSentPicture;
++}
++
++bool LocalViewer::Parse(const uint8_t* aBytes, size_t aLength) {
++  if (aLength == 1 && aBytes[0] == 'D' && mSentPicture && !mDrawing) {
++    mDrawing = true;
++    MOZ_LOG(sLocalLog, LogLevel::Info,
++            ("AgentFoxVideo: native viewer %llu drew its first local picture",
++             static_cast<unsigned long long>(mId)));
++    mReport(this, true);
++    return true;
++  }
++  if (aLength != 6 || aBytes[0] != 'R') {
++    return false;
++  }
++  uint32_t generation = Get(aBytes + 1, 4);
++  for (size_t i = 0; i < mHeld.Length(); ++i) {
++    const auto& picture = mHeld[i];
++    if (picture.mGeneration == generation &&
++        picture.mImage->Slot() == aBytes[5]) {
++      MOZ_LOG(sLocalLog, LogLevel::Debug,
++              ("AgentFoxVideo: native release viewer=%llu binding=%u slot=%u",
++               static_cast<unsigned long long>(mId), generation,
++               unsigned(aBytes[5])));
++      mHeld.RemoveElementAt(i);
++      bool skipped;
++      {
++        MutexAutoLock lock(mMutex);
++        --mOutstanding;
++        skipped = std::exchange(mSkipped, false);
++      }
++      if (skipped) {
++        mRepaint();
++      }
++      return true;
++    }
++  }
++  return false;
++}
++
++void LocalViewer::Io() {
++  if (Handshake()) {
++    {
++      MutexAutoLock lock(mMutex);
++      mReady = true;
++    }
++    MOZ_LOG(sLocalLog, LogLevel::Info,
++            ("AgentFoxVideo: native local greeting viewer=%llu",
++             static_cast<unsigned long long>(mId)));
++    mRepaint();
++    for (;;) {
++      nsCString failure;
++      bool closing;
++      {
++        MutexAutoLock lock(mMutex);
++        closing = mClosing;
++        failure = mFailure;
++      }
++      if (closing) {
++        if (!failure.IsEmpty()) {
++          nsTArray<uint8_t> body;
++          body.AppendElement('N');
++          body.AppendElements(reinterpret_cast<const uint8_t*>(failure.get()),
++                              failure.Length());
++          Message(body);
++        }
++        break;
++      }
++      if (!Publish()) {
++        break;
++      }
++      bool more;
++      {
++        MutexAutoLock lock(mMutex);
++        more = !mPending.IsEmpty() || mClosing;
++      }
++      int seen = mSocket.Wait(false, more ? 0 : -1);
++      if (seen < 0 || (seen & AgentFoxSocket::kLost)) {
++        break;
++      }
++      if (seen & AgentFoxSocket::kReadable) {
++        uint8_t header[4], body[6];
++        uint64_t deadline = AgentFoxMonotonicMicros() + kDeadlineMicros;
++        if (!Read(header, sizeof(header), deadline)) {
++          break;
++        }
++        uint32_t length = Get(header, 4);
++        if (!length || length > sizeof(body) || !Read(body, length, deadline) ||
++            !Parse(body, length)) {
++          break;
++        }
++      }
++    }
++  }
++  mSocket.Close();
++#ifdef XP_MACOSX
++  if (MACH_PORT_VALID(mReply)) {
++    mach_port_deallocate(mach_task_self(), mReply);
++  }
++#endif
++  nsTArray<Picture> dropped;
++  {
++    MutexAutoLock lock(mMutex);
++    mClosing = true;
++    dropped.SwapElements(mPending);
++  }
++  // EOF is not GPU completion. Retire any pool with an unreleased picture
++  // before dropping the last producer-side references.
++  for (const Picture& picture : mHeld) {
++    picture.mImage->RetireNativePool();
++  }
++  mHeld.Clear();
++  mReport(this, false);
++  mRepaint();
++}
++
++}  // namespace mozilla::wr
+\ No newline at end of file
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.h b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..83f9bd9d17a953733b7794f2fdaccad8c1e592ff
+--- /dev/null
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+@@ -0,0 +1,93 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef mozilla_webrender_AgentFoxNativeFrames_h
++#define mozilla_webrender_AgentFoxNativeFrames_h
++
++#include <array>
++
++#include "AgentFoxFrame.h"
++#include "AgentFoxSocket.h"
++#include "mozilla/Mutex.h"
++#include "nsString.h"
++
++namespace mozilla::wr {
++
++// The daemon authenticates the private viewer before handing it to the engine.
++// This thread ships only metadata and resource capabilities. R releases a
++// picture; D separately confirms a successful sample by the renderer.
++class LocalViewer final {
++ public:
++  NS_INLINE_DECL_THREADSAFE_REFCOUNTING(LocalViewer)
++  using Report = void (*)(LocalViewer*, bool);
++
++#  ifdef XP_WIN
++  LocalViewer(const nsACString& aPath, const uint8_t* aProof, uint32_t aPeer,
++              uint64_t aId, Report aReport, void (*aRepaint)());
++#  else
++  LocalViewer(int aFd, uint64_t aId, Report aReport, void (*aRepaint)());
++#  endif
++  bool Start();
++  uint64_t Id() const { return mId; }
++  bool Ready();
++  void Send(agentfox::FrameImage* aImage, uint64_t aCaptured,
++            const nsTArray<uint8_t>& aBlock);
++  void Fail(const nsACString& aReason);
++  void Close();
++
++ private:
++  ~LocalViewer();
++  static void IoMain(void* aArg);
++  void Io();
++  bool Handshake();
++  bool Parse(const uint8_t* aBytes, size_t aLength);
++  bool Write(const uint8_t* aBytes, size_t aLength);
++  bool Message(nsTArray<uint8_t>& aBody);
++  bool Read(uint8_t* aBytes, size_t aLength, uint64_t aDeadline);
++  bool Publish();
++
++  struct Picture {
++    RefPtr<agentfox::FrameImage> mImage;
++    uint64_t mCaptured;
++    nsTArray<uint8_t> mBlock;
++    uint32_t mGeneration = 0;
++  };
++  struct Binding {
++    std::shared_ptr<void> mResource;
++    uint32_t mGeneration = 0;
++  };
++
++  const uint64_t mId;
++  const Report mReport;
++  void (*const mRepaint)();
++  AgentFoxSocket mSocket;
++  uint32_t mPeer = 0;
++#  ifdef XP_WIN
++  nsCString mPath;
++  std::array<uint8_t, 16> mProof;
++  uint64_t mAdapter = 0;
++#  else
++  int mFd;
++  uint32_t mReply = 0;  // a Mach send right
++#  endif
++  Mutex mMutex{"AgentFoxNativeViewer"};
++  bool mReady MOZ_GUARDED_BY(mMutex) = false;
++  bool mClosing MOZ_GUARDED_BY(mMutex) = false;
++  bool mSkipped MOZ_GUARDED_BY(mMutex) = false;
++  uint32_t mOutstanding MOZ_GUARDED_BY(mMutex) = 0;
++  nsCString mFailure MOZ_GUARDED_BY(mMutex);
++  nsTArray<Picture> mPending MOZ_GUARDED_BY(mMutex);
++
++  // The viewer thread owns the published leases and resource bindings. A
++  // binding may change while older generations still have unreleased leases.
++  nsTArray<Picture> mHeld;
++  std::array<Binding, agentfox::FrameSlots::kMaxSlots> mBindings;
++  uint32_t mGeneration = 0;
++  bool mSentPicture = false;
++  bool mDrawing = false;
++};
++
++}  // namespace mozilla::wr
++
++#endif
+\ No newline at end of file
+diff --git a/gfx/webrender_bindings/AgentFoxSocket.cpp b/gfx/webrender_bindings/AgentFoxSocket.cpp
+index bfe89719a861694377c3ec9e2fb5b926b12d3898..0dafb1aa795c277da15a43a1334ed4568519a71c 100644
+--- a/gfx/webrender_bindings/AgentFoxSocket.cpp
++++ b/gfx/webrender_bindings/AgentFoxSocket.cpp
+@@ -257,6 +257,20 @@ bool AgentFoxSocket::Connect(const nsACString& aPath) {
+   return true;
+ }
+ 
++#ifdef XP_MACOSX
++bool AgentFoxSocket::Adopt(int aFd) {
++  Close();
++  int on = 1;
++  if (!Private(aFd, true) ||
++      setsockopt(aFd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) != 0) {
++    close(aFd);
++    return false;
++  }
++  mSocket = aFd;
++  return true;
++}
++#endif
++
+ int AgentFoxSocket::Wait(bool aWantWrite, int aTimeoutMs) {
+   struct pollfd fds[2] = {
+       {mSocket, short(POLLIN | (aWantWrite ? POLLOUT : 0)), 0},
+diff --git a/gfx/webrender_bindings/AgentFoxSocket.h b/gfx/webrender_bindings/AgentFoxSocket.h
+index 443716aa389397957326bc91084e543c6cd6b7fb..84392157878cf4e34cdfbaddf7deff65660d4c0b 100644
+--- a/gfx/webrender_bindings/AgentFoxSocket.h
++++ b/gfx/webrender_bindings/AgentFoxSocket.h
+@@ -43,6 +43,10 @@ class AgentFoxSocket final {
+   bool Init();
+   // False when the host is not listening yet.
+   bool Connect(const nsACString& aPath);
++#ifdef XP_MACOSX
++  // Takes an accepted Unix stream handed to the engine by the host.
++  bool Adopt(int aFd);
++#endif
+   // Waits until the connection has bytes or is gone, Wake is called, the
+   // connection can take bytes again (aWantWrite), or aTimeoutMs pass (-1 for
+   // no limit). Returns what it saw, or -1 when waiting itself failed.
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+index fa2fe2b4f75b122a8f1f85006699f855cba93fc1..72175c770d257c18b18ae9f8512fc6cfc01267cf 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+@@ -22,7 +22,8 @@
+ #  include "GLLibraryEGL.h"
+ #endif
+ #ifdef XP_WIN
+-#  include <d3d11.h>
++#  include <d3d11_1.h>
++#  include <dxgi1_2.h>
+ #endif
+ #ifdef XP_MACOSX
+ #  include <CoreFoundation/CoreFoundation.h>
+@@ -710,12 +711,13 @@ void VideoGL::DropReadback(int32_t aSlot) { mReadSlots->Give(uint32_t(aSlot)); }
+ // on macOS, from a CoreVideo pool that hands out only surfaces nobody holds,
+ // the encoder included; on Windows one D3D11 texture a slot, shared with the
+ // encoder's device.
+-bool VideoGL::NativePool(const gfx::IntSize& aSize, nsACString& aFailure) {
++bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
++                         nsACString& aFailure) {
+ #if defined(XP_MACOSX)
+-  if (mPool && aSize == mPoolSize) {
++  if (mPool && aSize == mPoolSize && !mNativeSlots->Retired()) {
+     return true;
+   }
+-  ReleaseNative(true);
++  NewNativePool();
+   // Surfaces never age out, so the framebuffers onto them stay few.
+   double age = 0;
+   auto maxAge = CFTypeRefPtr<CFNumberRef>::WrapUnderCreateRule(
+@@ -747,10 +749,11 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, nsACString& aFailure) {
+   mPoolSize = aSize;
+   return true;
+ #elif defined(XP_WIN)
+-  if (!mBound.IsEmpty() && aSize == mPoolSize) {
++  if (!mBound.IsEmpty() && aSize == mPoolSize && aShare == mPoolShared &&
++      !mNativeSlots->Retired()) {
+     return true;
+   }
+-  ReleaseNative(true);
++  NewNativePool();
+   ID3D11Device* device = AngleDevice(mGL);
+   if (!device) {
+     aFailure.AssignLiteral("ANGLE has no D3D11 device");
+@@ -767,6 +770,21 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, nsACString& aFailure) {
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+   desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++  if (aShare) {
++    RefPtr<IDXGIDevice> dxgi;
++    RefPtr<IDXGIAdapter> adapter;
++    DXGI_ADAPTER_DESC adapterDesc{};
++    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), getter_AddRefs(dxgi))) ||
++        FAILED(dxgi->GetAdapter(getter_AddRefs(adapter))) ||
++        FAILED(adapter->GetDesc(&adapterDesc))) {
++      aFailure.AssignLiteral("ANGLE's D3D11 adapter could not be identified");
++      return false;
++    }
++    mPoolAdapter = uint64_t(uint32_t(adapterDesc.AdapterLuid.HighPart)) << 32 |
++                   adapterDesc.AdapterLuid.LowPart;
++    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE |
++                     D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++  }
+   for (uint32_t i = 0; i < kNativeSlots; i++) {
+     Bound bound;
+     ID3D11Texture2D* texture = nullptr;
+@@ -778,6 +796,22 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, nsACString& aFailure) {
+       return false;
+     }
+     bound.mSurface = texture;
++    if (aShare) {
++      RefPtr<IDXGIResource1> resource;
++      HANDLE handle = nullptr;
++      if (FAILED(texture->QueryInterface(__uuidof(IDXGIResource1),
++                                         getter_AddRefs(resource))) ||
++          FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ,
++                                              nullptr, &handle))) {
++        aFailure.AssignLiteral("the BGRA texture has no read-only NT handle");
++        DropBound(bound, true);
++        ReleaseNative(true);
++        return false;
++      }
++      bound.mHandle = std::shared_ptr<void>(handle, [](void* aHandle) {
++        CloseHandle(aHandle);
++      });
++    }
+     const EGLint attribs[] = {LOCAL_EGL_NONE};
+     bound.mImage =
+         egl->fCreateImage(EGL_NO_CONTEXT, LOCAL_EGL_D3D11_TEXTURE_ANGLE,
+@@ -807,6 +841,7 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, nsACString& aFailure) {
+     mBound.AppendElement(bound);
+   }
+   mPoolSize = aSize;
++  mPoolShared = aShare;
+   return true;
+ #else
+   aFailure.AssignLiteral("no platform pictures on this system");
+@@ -956,15 +991,54 @@ void VideoGL::ReleaseNative(bool aGL) {
+   mPoolSize = gfx::IntSize();
+ }
+ 
++void VideoGL::NewNativePool() {
++  ReleaseNative(true);
++#if defined(XP_MACOSX) || defined(XP_WIN)
++  mNativeSlots = new agentfox::FrameSlots(kNativeSlots, mOnFreed);
++#endif
++}
++
++bool VideoGL::UnlockNative(Native& aNative) {
++#ifdef XP_WIN
++  if (aNative.mMutex) {
++    auto* mutex = static_cast<IDXGIKeyedMutex*>(aNative.mMutex);
++    HRESULT result = mutex->ReleaseSync(0);
++    mutex->Release();
++    aNative.mMutex = nullptr;
++    return SUCCEEDED(result);
++  }
++#else
++  (void)aNative;
++#endif
++  return true;
++}
++
+ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+                              const gfx::IntSize& aWindow, bool aTopLeft,
+-                             const gfx::IntSize& aSize, nsACString& aFailure) {
++                             const gfx::IntSize& aSize, nsACString& aFailure,
++                             bool aShare) {
+   if (!mCanDrawNative) {
+     aFailure = mNativeFailure;
+     return -1;
+   }
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+-  if (!NativePool(aSize, aFailure)) {
++  // The render queue still addresses its pending captures by slot. Drain them
++  // before replacing the pool, even when the old frame is from another size.
++  bool changingPool = mPoolSize != aSize || mNativeSlots->Retired();
++#  ifdef XP_WIN
++  changingPool |= mPoolShared != aShare;
++#  endif
++  if (changingPool) {
++    for (const Native& native : mNatives) {
++      if (native.mPicture) {
++        if (mOnFreed) {
++          mOnFreed();
++        }
++        return -1;
++      }
++    }
++  }
++  if (!NativePool(aSize, aShare, aFailure)) {
+     return -1;
+   }
+   int32_t slot = mNativeSlots->Take();
+@@ -977,6 +1051,25 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+     mNativeSlots->Give(uint32_t(slot));
+     return -1;
+   }
++  Native native{picture, nullptr, aSize, {}, nullptr, 0};
++#  ifdef XP_WIN
++  if (aShare) {
++    RefPtr<IDXGIKeyedMutex> mutex;
++    auto* texture = static_cast<ID3D11Texture2D*>(picture);
++    if (FAILED(texture->QueryInterface(__uuidof(IDXGIKeyedMutex),
++                                       getter_AddRefs(mutex))) ||
++        mutex->AcquireSync(0, 5) != S_OK) {
++      mNativeSlots->Retire();
++      ReleasePicture(picture);
++      mNativeSlots->Give(uint32_t(slot));
++      aFailure.AssignLiteral("the BGRA capture slot could not be locked");
++      return -1;
++    }
++    native.mMutex = mutex.forget().take();
++    native.mHandle = mBound[size_t(slot)].mHandle;
++    native.mAdapter = mPoolAdapter;
++  }
++#  endif
+   (void)mGL->fGetError();
+   {
+     gl::ScopedBindFramebuffer bind(mGL);
+@@ -991,6 +1084,8 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+   // Other users of the picture see what GL drew once it is flushed.
+   mGL->fFlush();
+   if (!sync) {
++    mNativeSlots->Retire();
++    UnlockNative(native);
+     ReleasePicture(picture);
+     mNativeSlots->Give(uint32_t(slot));
+     if (error) {
+@@ -1001,7 +1096,8 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+     }
+     return -1;
+   }
+-  mNatives[slot] = Native{picture, sync, aSize};
++  native.mSync = sync;
++  mNatives[slot] = std::move(native);
+   return slot;
+ #else
+   aFailure.AssignLiteral("no platform pictures on this system");
+@@ -1017,15 +1113,18 @@ already_AddRefed<agentfox::FrameImage> VideoGL::FinishNative(
+   GLenum waited = mGL->fClientWaitSync(sync, LOCAL_GL_SYNC_FLUSH_COMMANDS_BIT,
+                                        kNativeWaitNs);
+   mGL->fDeleteSync(sync);
+-  if (waited != LOCAL_GL_ALREADY_SIGNALED &&
+-      waited != LOCAL_GL_CONDITION_SATISFIED) {
++  bool unlocked = UnlockNative(native);
++  if (!unlocked || (waited != LOCAL_GL_ALREADY_SIGNALED &&
++                     waited != LOCAL_GL_CONDITION_SATISFIED)) {
++    mNativeSlots->Retire();
+     ReleasePicture(native.mPicture);
+     mNativeSlots->Give(uint32_t(aSlot));
+     aFailure.AssignLiteral("the GPU did not finish a picture in time");
+     return nullptr;
+   }
+   return MakeAndAddRef<agentfox::FrameImage>(
+-      native.mSize, native.mPicture, ReleasePicture, mNativeSlots.get(), aSlot);
++      native.mSize, native.mPicture, ReleasePicture, mNativeSlots.get(), aSlot,
++      std::move(native.mHandle), native.mAdapter);
+ #else
+   aFailure.AssignLiteral("no platform pictures on this system");
+   return nullptr;
+@@ -1038,6 +1137,7 @@ void VideoGL::DropNative(int32_t aSlot) {
+   if (native.mSync) {
+     mGL->fDeleteSync(static_cast<GLsync>(native.mSync));
+   }
++  UnlockNative(native);
+   ReleasePicture(native.mPicture);
+ #endif
+   if (mNativeSlots) {
+@@ -1105,6 +1205,7 @@ void VideoGL::Abandon() {
+   ReleaseNative(false);
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   for (Native& native : mNatives) {
++    UnlockNative(native);
+     ReleasePicture(native.mPicture);
+     native = Native();
+   }
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.h b/gfx/webrender_bindings/AgentFoxVideoGL.h
+index 1f05a534b1685b618ca12eb3f57531c719175298..12c79e559ba910e29f5213aede46f127012f0ef5 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.h
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.h
+@@ -75,7 +75,7 @@ class VideoGL final {
+   // use, with the reason when this failed.
+   int32_t StartNative(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+                       bool aTopLeft, const gfx::IntSize& aSize,
+-                      nsACString& aFailure);
++                      nsACString& aFailure, bool aShare = false);
+   // Waits for the GPU to finish a started picture. Null, with the reason,
+   // when it did not.
+   already_AddRefed<agentfox::FrameImage> FinishNative(int32_t aSlot,
+@@ -104,6 +104,9 @@ class VideoGL final {
+     void* mPicture = nullptr;  // CVPixelBufferRef or ID3D11Texture2D, held
+     void* mSync = nullptr;     // GLsync
+     gfx::IntSize mSize;
++    std::shared_ptr<void> mHandle;
++    void* mMutex = nullptr;  // IDXGIKeyedMutex, acquired on the render thread
++    uint64_t mAdapter = 0;
+   };
+   // A framebuffer onto one picture of the pool.
+   struct Bound {
+@@ -111,6 +114,7 @@ class VideoGL final {
+     void* mImage = nullptr;          // EGLImage (Windows)
+     uint32_t mTexture = 0;           // a renderbuffer on Windows
+     uint32_t mFramebuffer = 0;
++    std::shared_ptr<void> mHandle;
+   };
+ 
+   VideoGL(gl::GLContext* aGL, void (*aOnFreed)());
+@@ -123,7 +127,9 @@ class VideoGL final {
+             bool aTopLeft, uint32_t aFramebuffer, const gfx::IntSize& aSize);
+   UniquePtr<agentfox::FrameFence> Fence();
+   void Unmap(Readback& aReadback);
+-  bool NativePool(const gfx::IntSize& aSize, nsACString& aFailure);
++  bool NativePool(const gfx::IntSize& aSize, bool aShare, nsACString& aFailure);
++  void NewNativePool();
++  static bool UnlockNative(Native& aNative);
+   uint32_t NativePicture(int32_t aSlot, void** aPicture, nsACString& aFailure);
+   uint32_t NativeFramebuffer(void* aPicture, nsACString& aFailure);
+   void DropBound(Bound& aBound, bool aGL);
+@@ -163,6 +169,8 @@ class VideoGL final {
+   nsCString mNativeFailure;
+   void* mPool = nullptr;  // CVPixelBufferPoolRef
+   gfx::IntSize mPoolSize;
++  bool mPoolShared = false;
++  uint64_t mPoolAdapter = 0;
+   nsTArray<Bound> mBound;
+   RefPtr<agentfox::FrameSlots> mNativeSlots;
+   Native mNatives[agentfox::FrameSlots::kMaxSlots];
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 79f163edf0a7aa737144f5e235f0de7ddbcc2a25..c912727de97054604fbf4dbbff0c80229a460d7b 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -7,6 +7,13 @@
+ #  include <sys/sysmacros.h>
+ 
+ #  include "AgentFoxLocalFrames.h"
++#elif defined(XP_MACOSX) || defined(XP_WIN)
++#  include "AgentFoxNativeFrames.h"
++#  define AGENTFOX_NATIVE_LOCAL
++#endif
++
++#if defined(MOZ_WIDGET_GTK) || defined(AGENTFOX_NATIVE_LOCAL)
++#  define AGENTFOX_LOCAL_PICTURES
+ #endif
+ 
+ #include <algorithm>
+@@ -76,6 +83,11 @@ constexpr uint8_t kVideo = 'O';
+ // u64 viewer, with the viewer's connection as a file descriptor: a viewer on
+ // this machine that takes the picture as dmabufs (AgentFoxLocalFrames.h).
+ constexpr uint8_t kLocal = 'Q';
++#ifdef XP_WIN
++// Viewer id, pipe client pid, bridge proof, and length-prefixed AF_UNIX path.
++constexpr uint8_t kLocalBridge = 'q';
++constexpr size_t kBridgeHeader = 30;
++#endif
+ // Engine messages: u32 length of the rest, one kind byte, then its fields.
+ constexpr uint8_t kHello = 'H';   // u8 version, u8 flags, the encoder's name
+                                   // and how pictures reach it (AppendHello)
+@@ -349,7 +361,7 @@ class Stream final {
+   void SendVerdict(const layers::agentfox::Verdict& aVerdict);
+   void Ack(uint32_t aSeq);
+   void Sound(uint64_t aMicros, const int16_t* aSamples, uint32_t aFrames);
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+   // The viewer on this machine that takes pictures as dmabufs, if any.
+   nsTArray<RefPtr<LocalViewer>> LocalViewers();
+   // Whether pictures are encoded for viewers that decode them.
+@@ -380,8 +392,9 @@ class Stream final {
+   static void IoMain(void* aArg);
+   void Io();
+   bool Apply(const uint8_t* aCommand, size_t aLength);
+-#ifdef MOZ_WIDGET_GTK
+-  void AttachLocal(int aFd, uint64_t aViewer);
++#ifdef AGENTFOX_LOCAL_PICTURES
++  void AttachLocal(RefPtr<LocalViewer> aViewer);
++  static void ReportLocal(LocalViewer* aViewer, bool aDrawing);
+ #endif
+   void Input(const uint8_t* aMessage, size_t aLength);
+   Maybe<wr::WindowId> TargetLocked() MOZ_REQUIRES(mMutex);
+@@ -428,7 +441,7 @@ class Stream final {
+   uint64_t mGeneration MOZ_GUARDED_BY(mMutex) = 1;
+   // Pictures are encoded (kVideo).
+   bool mVideo MOZ_GUARDED_BY(mMutex) = true;
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+   nsTArray<RefPtr<LocalViewer>> mLocals MOZ_GUARDED_BY(mMutex);
+ #endif
+   bool mRestart MOZ_GUARDED_BY(mMutex) = true;
+@@ -563,7 +576,7 @@ void Stream::Io() {
+     {
+       MutexAutoLock lock(mMutex);
+       bool local = false;
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+       local = !mLocals.IsEmpty();
+ #endif
+       if (mRepaint && (mActive || mLayers || local)) {
+@@ -622,6 +635,14 @@ void Stream::Io() {
+             case kLayers: need = 2; break;
+             case kVideo: need = 2; break;
+             case kLocal: need = 9; break;
++#ifdef XP_WIN
++            case kLocalBridge:
++              need = kBridgeHeader;
++              if (input.Length() - used >= kBridgeHeader) {
++                need += input[used + kBridgeHeader - 1];
++              }
++              break;
++#endif
+             default:
+               need = widget::agentfox::InputMessageLength(
+                   input.Elements() + used, input.Length() - used);
+@@ -638,14 +659,34 @@ void Stream::Io() {
+           if (live) {
+             Input(input.Elements() + used, need);
+           } else if (input[used] == kLocal) {
+-            // The descriptor came with the command's bytes.
+             int fd = mSocket.TakeFd();
+-#ifdef MOZ_WIDGET_GTK
+-            uint64_t viewer = uint64_t(GetU32(input.Elements() + used + 1)) |
+-                              (uint64_t(GetU32(input.Elements() + used + 5)) << 32);
+-            AttachLocal(fd, viewer);
++#if defined(MOZ_WIDGET_GTK) || defined(XP_MACOSX)
++            const uint8_t* command = input.Elements() + used;
++            uint64_t viewer = uint64_t(GetU32(command + 1)) |
++                              (uint64_t(GetU32(command + 5)) << 32);
++            if (fd >= 0) {
++              AttachLocal(new LocalViewer(fd, viewer, ReportLocal, SlotFreed));
++            }
++#elif defined(XP_UNIX)
++            if (fd >= 0) {
++              close(fd);
++            }
+ #else
+-            (void)fd;  // Only a Linux host hands viewers over.
++            (void)fd;
++#endif
++#ifdef XP_WIN
++          } else if (input[used] == kLocalBridge) {
++            const uint8_t* command = input.Elements() + used;
++            uint64_t viewer = uint64_t(GetU32(command + 1)) |
++                              (uint64_t(GetU32(command + 5)) << 32);
++            uint32_t peer = GetU32(command + 9);
++            nsDependentCSubstring path(reinterpret_cast<const char*>(command + kBridgeHeader),
++                                       need - kBridgeHeader);
++            if (!path.IsEmpty() && AgentFoxSocket::PathFits(path) &&
++                !memchr(path.BeginReading(), 0, path.Length())) {
++              AttachLocal(new LocalViewer(path, command + 13, peer, viewer,
++                                           ReportLocal, SlotFreed));
++            }
+ #endif
+           } else {
+             Apply(input.Elements() + used, need);
+@@ -714,7 +755,7 @@ void Stream::Disconnected() {
+   mLayerOverflow = false;
+   mLayerTarget.reset();
+   mVideo = true;
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+   // The host that checked the viewer is gone.
+   for (const auto& viewer : mLocals) {
+     viewer->Close();
+@@ -817,33 +858,29 @@ void Stream::Input(const uint8_t* aMessage, size_t aLength) {
+   }
+ }
+ 
+-#ifdef MOZ_WIDGET_GTK
+-void Stream::AttachLocal(int aFd, uint64_t aViewer) {
+-  if (aFd < 0) {
+-    return;
++#ifdef AGENTFOX_LOCAL_PICTURES
++void Stream::ReportLocal(LocalViewer* aViewer, bool aDrawing) {
++  if (Stream* stream = Stream::Get()) {
++    stream->LocalState(aViewer, aDrawing);
+   }
+-  RefPtr<LocalViewer> viewer = new LocalViewer(
+-      aFd, aViewer, [](LocalViewer* aLocal, bool aDrawing) {
+-        if (Stream* stream = Stream::Get()) {
+-          stream->LocalState(aLocal, aDrawing);
+-        }
+-      },
+-      SlotFreed);
++}
++
++void Stream::AttachLocal(RefPtr<LocalViewer> aViewer) {
+   {
+     MutexAutoLock lock(mMutex);
+     for (const auto& existing : mLocals) {
+-      if (existing->Id() == aViewer) {
++      if (existing->Id() == aViewer->Id()) {
+         return;
+       }
+     }
+-    if (!viewer->Start()) {
++    if (!aViewer->Start()) {
+       return;
+     }
+     // A new thread can report right away; keep the lock until it is registered.
+-    mLocals.AppendElement(viewer);
++    mLocals.AppendElement(std::move(aViewer));
+     mRepaint = true;
+   }
+-  VLOG("AgentFoxVideo: a viewer on this machine takes dmabufs");
++  VLOG("AgentFoxVideo: a viewer on this machine requested native pictures");
+ }
+ 
+ nsTArray<RefPtr<LocalViewer>> Stream::LocalViewers() {
+@@ -949,7 +986,7 @@ bool Stream::Wants(wr::WindowId aWindowId, const gfx::IntSize& aWindowSize,
+     mWindows.AppendElement(Window{aWindowId, aWindowSize});
+   }
+   bool local = false;
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+   local = !mLocals.IsEmpty();
+ #endif
+   if (!mActive && !local) {
+@@ -1435,7 +1472,7 @@ void Stream::Repaint() {
+   {
+     MutexAutoLock lock(mMutex);
+     bool local = false;
+-#ifdef MOZ_WIDGET_GTK
++#ifdef AGENTFOX_LOCAL_PICTURES
+     local = !mLocals.IsEmpty();
+ #endif
+     if (!mActive && !local) {
+@@ -1915,6 +1952,45 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   }
+ #endif
+ 
++#ifdef AGENTFOX_NATIVE_LOCAL
++  auto locals = stream->LocalViewers();
++  locals.RemoveElementsBy([](const auto& viewer) { return !viewer->Ready(); });
++  bool video = stream->VideoWanted();
++  bool nativeVideo = video && current && offer.mNative && !mNativeFailed;
++  bool useGL = UseGL(compositor);
++  if (!locals.IsEmpty()) {
++    nsAutoCString failure;
++    if (useGL && mGL->CanDrawNative()) {
++      int32_t slot = mGL->StartNative(from, aWindowSize, topLeft, picture.mSize,
++                                      failure, true);
++      if (slot >= 0) {
++        mPending.AppendElement(
++            Pending{AsyncScreenshotHandle{}, slot, agentfox::Packing::None,
++                    picture.mSize, picture.mCaptureMicros, generation, mFrame,
++                    picture.mStamp, source, nativeVideo ? offer.mSerial : 0,
++                    true, true, page.y, uint32_t(page.height)});
++        stream->Grabbed(window);
++        if (nativeVideo) {
++          return;
++        }
++      } else if (failure.IsEmpty() && nativeVideo) {
++        // A shared slot is still busy. Its release will repaint the window.
++        return;
++      }
++    } else {
++      failure.AssignLiteral("the browser compositor has no native BGRA capture pool");
++    }
++    if (!failure.IsEmpty()) {
++      for (const auto& viewer : locals) {
++        viewer->Fail(failure);
++      }
++    }
++  }
++  if (!video) {
++    return;
++  }
++#endif
++
+   // Software WebRender: the frame is in memory already.
+   const uint8_t* data = nullptr;
+   int32_t stride = 0;
+@@ -1933,7 +2009,11 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+     return;
+   }
+ 
++#ifdef AGENTFOX_NATIVE_LOCAL
++  if (useGL &&
++#else
+   if (UseGL(compositor) &&
++#endif
+       (mGL->CanDrawTargets() || (mGL->CanDrawNative() && !mNativeFailed) ||
+        (mGL->CanReadBack() && !mReadbackFailed))) {
+     if (!current) {
+@@ -2066,6 +2146,16 @@ void VideoStreamGrabber::Process(RendererOGL* aRenderer, bool aAll) {
+         image = mGL->FinishNative(pending.mSlot, failure);
+       }
+       if (!image) {
++#ifdef AGENTFOX_NATIVE_LOCAL
++        if (pending.mLocal && stream) {
++          for (const auto& viewer : stream->LocalViewers()) {
++            viewer->Fail(failure);
++          }
++          // A sharing failure does not disable the original encoder pool.
++          stream->Repaint();
++          continue;
++        }
++#endif
+         if (mGL && !mNativeFailed) {
+           mNativeFailed = true;
+           if (stream) {
+@@ -2074,9 +2164,23 @@ void VideoStreamGrabber::Process(RendererOGL* aRenderer, bool aAll) {
+         }
+         continue;
+       }
+-      picture.mImage = std::move(image);
+       picture.mSize = pending.mSize;
+       picture.mOffer = pending.mOffer;
++#ifdef AGENTFOX_NATIVE_LOCAL
++      if (pending.mLocal && stream) {
++        nsTArray<uint8_t> block;
++        PutStamp(block, picture);
++        PutU32(block, uint32_t(pending.mPageY));
++        PutU32(block, pending.mPageHeight);
++        for (const auto& viewer : stream->LocalViewers()) {
++          viewer->Send(image, picture.mCaptureMicros, block);
++        }
++        if (!pending.mOffer) {
++          continue;
++        }
++      }
++#endif
++      picture.mImage = std::move(image);
+       // One blit into a surface the encoder takes as it is.
+       picture.mCopies = agentfox::FrameCopies{kNativePath, 1, 0, false};
+       if (stream) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 60f4734e13ff1d1e53356bda0a48f442126236d5..134737e4339c6688918046a18d3b793a46819ffa 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -81,6 +81,9 @@ class VideoStreamGrabber final {
+     // The encoder offer the picture was drawn for.
+     uint32_t mOffer;
+     bool mNative = false;
++    bool mLocal = false;
++    int32_t mPageY = 0;
++    uint32_t mPageHeight = 0;
+   };
+   void Process(RendererOGL* aRenderer, bool aAll);
+   bool UseGL(RenderCompositor* aCompositor);
+diff --git a/gfx/webrender_bindings/moz.build b/gfx/webrender_bindings/moz.build
+index 3d10c7f9fdccec3e8619d74f0cb7e32cb90ad6ff..51be20e2645fd65ed864045e5a51a47bfca0c990 100644
+--- a/gfx/webrender_bindings/moz.build
++++ b/gfx/webrender_bindings/moz.build
+@@ -61,6 +61,9 @@ SOURCES += [
+     "AgentFoxVideoStream.cpp",
+ ]
+ 
++if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "windows"):
++    SOURCES += ["AgentFoxNativeFrames.cpp"]
++
+ if CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
+     EXPORTS.mozilla.webrender += [
+         "RenderCompositorNative.h",

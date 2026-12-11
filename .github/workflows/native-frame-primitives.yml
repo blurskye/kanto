@@ -1,0 +1,40 @@
+name: Native frame handoff primitives
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Duplicate and reuse a WARP texture across processes
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -property installationPath
+          $source = Join-Path $env:GITHUB_WORKSPACE 'agentfox\engine\tests\local-d3d11-smoke.cpp'
+          $script = Join-Path $env:RUNNER_TEMP 'warp-smoke.cmd'
+          @"
+          @echo off
+          call "$vs\Common7\Tools\VsDevCmd.bat" -arch=x64
+          if errorlevel 1 exit /b 1
+          cd /d "$env:RUNNER_TEMP"
+          cl /nologo /EHsc /std:c++17 "$source" /Fe:warp-smoke.exe d3d11.lib dxgi.lib
+          if errorlevel 1 exit /b 1
+          "%CD%\warp-smoke.exe"
+          "@ | Set-Content -Encoding ascii $script
+          cmd /d /c $script
+          exit $LASTEXITCODE
+  metal:
+    runs-on: macos-26
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Transfer and reuse an IOSurface across Metal processes
+        run: |
+          xcrun clang++ -std=c++17 -fobjc-arc agentfox/engine/tests/local-iosurface-smoke.mm \
+            -framework Foundation -framework IOSurface -framework CoreVideo -framework Metal -lbsm \
+            -o "$RUNNER_TEMP/iosurface-smoke"
+          "$RUNNER_TEMP/iosurface-smoke"
