@@ -548,6 +548,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
+    fn on_frame_presented(&self, _callback: Box<dyn FnOnce(u64) + Send>) {}
+
     /// What the renderer can draw as surfaces besides CoreVideo buffers.
     fn surface_support(&self) -> crate::SurfaceSupport {
         crate::SurfaceSupport::default()

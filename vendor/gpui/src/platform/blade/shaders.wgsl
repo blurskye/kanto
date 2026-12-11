@@ -496,6 +496,7 @@ struct QuadVarying {
     @location(3) @interpolate(flat) background_solid: vec4<f32>,
     @location(4) @interpolate(flat) background_color0: vec4<f32>,
     @location(5) @interpolate(flat) background_color1: vec4<f32>,
+    @location(6) @interpolate(flat) solid_rectangle: u32,
 }
 
 @vertex
@@ -512,7 +513,13 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
         quad.background.solid,
         quad.background.colors
     );
-    out.background_solid = gradient.solid;
+    let solid_rectangle = globals.pad == 0u && quad.background.tag == 0u &&
+        quad.corner_radii.top_left == 0.0 && quad.corner_radii.top_right == 0.0 &&
+        quad.corner_radii.bottom_left == 0.0 && quad.corner_radii.bottom_right == 0.0 &&
+        quad.border_widths.top == 0.0 && quad.border_widths.bottom == 0.0 &&
+        quad.border_widths.left == 0.0 && quad.border_widths.right == 0.0;
+    out.solid_rectangle = select(0u, 1u, solid_rectangle);
+    out.background_solid = select(gradient.solid, blend_color(gradient.solid, 1.0), solid_rectangle);
     out.background_color0 = gradient.color0;
     out.background_color1 = gradient.color1;
     out.border_color = hsla_to_rgba(quad.border_color);
@@ -526,6 +533,12 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Alpha clip first, since we don't have `clip_distance`.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
+    }
+
+    // Solid window fills need only the vertex color. In particular, a software
+    // GPU need not fetch the quad and evaluate its border for every pixel.
+    if (input.solid_rectangle != 0u) {
+        return input.background_solid;
     }
 
     let quad = b_quads[input.quad_id];

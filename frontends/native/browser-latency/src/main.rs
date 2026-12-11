@@ -5,7 +5,7 @@
 //!
 //! Usage: kanto-browser-latency --out DIR [--trace FILE] [--sync-video PATH]
 //!        [--loop-video PATH] [--profile NAME] [--label TEXT] [--no-sites]
-//!        [--client app|web|phone-bridge|viewer] [--cpu NAME=PID ...] [--only typing]
+//!        [--client app|web|phone-bridge|viewer] [--cpu NAME=PID ...] [--only typing|single-inputs]
 //!        [--app-display DIR --app-trace FILE --injector PATH [--app-area X,Y,W,H,WW,WH]]
 //! The daemon is the local one (KANTO_DATA_DIR, KANTO_DAEMON_PORT). --trace names the file
 //! the daemon was started with in KANTO_BROWSER_INPUT_TRACE, for the per-stage breakdown.
@@ -58,7 +58,7 @@ struct Args {
     app_area: Option<[i64; 6]>,
     client: Option<String>,
     cpu: Vec<cpu::Root>,
-    typing_only: bool,
+    checks: checks::Checks,
 }
 
 fn args() -> Result<Args> {
@@ -76,7 +76,7 @@ fn args() -> Result<Args> {
         app_area: None,
         client: None,
         cpu: Vec::new(),
-        typing_only: false,
+        checks: checks::Checks::All,
     };
     let mut given = std::env::args().skip(1);
     while let Some(arg) = given.next() {
@@ -98,11 +98,11 @@ fn args() -> Result<Args> {
             "--label" => args.label = value()?,
             "--no-sites" => args.sites = false,
             "--only" => {
-                let part = value()?;
-                if part != "typing" {
-                    bail!("--only {part}: only typing runs alone");
-                }
-                args.typing_only = true;
+                args.checks = match value()?.as_str() {
+                    "typing" => checks::Checks::Typing,
+                    "single-inputs" => checks::Checks::SingleInputs,
+                    part => bail!("--only {part}: expected typing or single-inputs"),
+                };
             }
             "--app-display" => args.app_display = Some(value()?.into()),
             "--app-trace" => args.app_trace = Some(value()?.into()),
@@ -225,7 +225,7 @@ async fn run() -> Result<bool> {
                 pid: std::process::id(),
             }])
             .collect(),
-        typing_only: args.typing_only,
+        checks: args.checks,
         app,
     };
     let mut suite = checks::Suite::new(&viewer, &fixture, &options, args.label);

@@ -9,7 +9,7 @@ mv "$engine" "$engine-traced"
 {
     echo '#!/bin/sh'
     echo "export MOZ_LOG_FILE='$report/engine'"
-    echo 'export MOZ_LOG=timestamp,AgentFoxVideo:5,AgentFoxApzTiming:5,apz.inputqueue:5'
+    echo 'export MOZ_LOG=timestamp,AgentFoxVideo:5,AgentFoxApzTiming:5'
     echo 'exec "$0-traced" "$@"'
 } > "$engine"
 chmod 0755 "$engine"
@@ -20,7 +20,7 @@ cage="$report/cage"
     echo '#!/bin/sh'
     echo '[ "$1" = -- ] && shift'
     echo "exec env WLR_RENDERER=pixman LD_LIBRARY_PATH='$pkg/browser/lib' XKB_CONFIG_ROOT='$pkg/browser/share/xkb' \\"
-    echo '  '"$pkg/browser/cage"' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT WAYLAND_DEBUG=client RUST_LOG=info "$@"'
+    echo '  '"$pkg/browser/cage"' -- env -u LD_LIBRARY_PATH -u XKB_CONFIG_ROOT KANTO_TRACE_PLATFORM_DRAW=1 RUST_LOG=info "$@"'
 } > "$cage"
 chmod 0755 "$cage"
 {
@@ -28,10 +28,29 @@ chmod 0755 "$cage"
     lscpu
     ls -l /dev/dri || :
 } > "$report/runner.txt"
-# The app run measures fixture input and never visits public sites.
-code=0
-python3 -I scripts/tests/browser_latency_check.py "$pkg" "$bins/kanto-browser-latency" "$report/desktop" \
-    --label "$arch-desktop-stage-trace" --ffmpeg ffmpeg --app "$app/kanto-desktop-native" \
-    --cage "$cage" --injector "$bins/kanto-browser-input" || code=$?
-echo "$code" > "$report/status.txt"
-exit "$code"
+# Leave all single-input budgets unchanged. Both lanes use the same binary and fixtures.
+failed=0
+for lane in redraw-current skip-unchanged solid-rectangle; do
+    dir="$report/$lane"
+    mkdir "$dir"
+    launch="$dir/launch-desktop"
+    printf '#!/bin/sh\n' > "$launch"
+    if [[ $lane == redraw-current ]]; then
+        echo 'export GPUI_TEST_SOFTWARE_KEEPALIVE=1' >> "$launch"
+    fi
+    if [[ $lane != solid-rectangle ]]; then
+        echo 'export GPUI_TEST_FULL_QUAD_SHADER=1' >> "$launch"
+    fi
+    printf 'exec %s "$@"\n' "$app/kanto-desktop-native" >> "$launch"
+    chmod 755 "$launch"
+    code=0
+    python3 -I scripts/tests/browser_latency_check.py "$pkg" "$bins/kanto-browser-latency" "$dir" \
+        --label "$arch-$lane" --app "$launch" --cage "$cage" \
+        --injector "$bins/kanto-browser-input" --single-inputs || code=$?
+    for log in "$report"/engine*m*log; do
+        if [[ -f $log ]]; then mv "$log" "$dir/"; fi
+    done
+    echo "$lane $code" | tee -a "$report/status.txt"
+    if (( code != 0 )); then failed=1; fi
+done
+exit "$failed"

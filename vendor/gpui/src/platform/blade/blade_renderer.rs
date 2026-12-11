@@ -673,13 +673,36 @@ impl BladeRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        #[cfg(target_os = "linux")]
+        let trace = DrawTrace::start();
         self.command_encoder.start();
+        #[cfg(target_os = "linux")]
+        if trace.is_some() {
+            let mut main = std::time::Duration::ZERO;
+            let mut paths = std::time::Duration::ZERO;
+            for (pass, elapsed) in self.command_encoder.timings() {
+                match pass.as_str() {
+                    "main" => main += *elapsed,
+                    "rasterize paths" => paths += *elapsed,
+                    _ => {}
+                }
+            }
+            eprintln!(
+                "gpui-vulkan-passes previous_main_us={} previous_paths_us={}",
+                main.as_micros(),
+                paths.as_micros(),
+            );
+        }
         self.atlas.before_frame(&mut self.command_encoder);
 
+        #[cfg(target_os = "linux")]
+        let acquire_started = trace.map(|_| std::time::Instant::now());
         let frame = {
             profiling::scope!("acquire frame");
             self.surface.acquire_frame()
         };
+        #[cfg(target_os = "linux")]
+        let acquired = trace.map(|_| std::time::Instant::now());
         #[cfg(target_os = "linux")]
         let video_device = scene
             .surfaces
@@ -703,7 +726,7 @@ impl BladeRenderer {
                 gpu::AlphaMode::Ignored | gpu::AlphaMode::PostMultiplied => 0,
                 gpu::AlphaMode::PreMultiplied => 1,
             },
-            pad: 0,
+            pad: u32::from(std::env::var_os("GPUI_TEST_FULL_QUAD_SHADER").is_some()),
         };
 
         let mut pass = self.command_encoder.render(
@@ -990,7 +1013,11 @@ impl BladeRenderer {
         self.surfaces.after_pass(&mut self.command_encoder);
 
         self.command_encoder.present(frame);
+        #[cfg(target_os = "linux")]
+        let submit_started = trace.map(|_| std::time::Instant::now());
         let sync_point = self.gpu.submit(&mut self.command_encoder);
+        #[cfg(target_os = "linux")]
+        let submitted = trace.map(|_| std::time::Instant::now());
         #[cfg(target_os = "linux")]
         {
             self.surfaces.submit_video_access();
@@ -1007,11 +1034,81 @@ impl BladeRenderer {
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.surfaces.after_frame(&sync_point);
 
+        #[cfg(target_os = "linux")]
+        let wait_started = trace.map(|_| std::time::Instant::now());
         self.wait_for_gpu();
+        #[cfg(target_os = "linux")]
+        let waited = trace.map(|_| std::time::Instant::now());
         // The previous draw is done now: what it sampled can go.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.surfaces.retire(&self.gpu);
         self.last_sync_point = Some(sync_point);
+        #[cfg(target_os = "linux")]
+        if let (
+            Some(trace),
+            Some(acquire_started),
+            Some(acquired),
+            Some(submit_started),
+            Some(submitted),
+            Some(wait_started),
+            Some(waited),
+        ) = (trace, acquire_started, acquired, submit_started, submitted, wait_started, waited)
+        {
+            trace.finish(acquire_started, acquired, submit_started, submitted, wait_started, waited);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct DrawTrace {
+    start: std::time::Instant,
+    monotonic_us: u128,
+}
+
+#[cfg(target_os = "linux")]
+impl DrawTrace {
+    fn start() -> Option<Self> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("KANTO_TRACE_PLATFORM_DRAW").is_some()) {
+            return None;
+        }
+        let start = std::time::Instant::now();
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // clock_gettime writes only the provided timespec.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+            return None;
+        }
+        Some(Self {
+            start,
+            monotonic_us: now.tv_sec as u128 * 1_000_000 + now.tv_nsec as u128 / 1_000,
+        })
+    }
+
+    fn finish(
+        self,
+        acquire_started: std::time::Instant,
+        acquired: std::time::Instant,
+        submit_started: std::time::Instant,
+        submitted: std::time::Instant,
+        wait_started: std::time::Instant,
+        waited: std::time::Instant,
+    ) {
+        let finished = std::time::Instant::now();
+        eprintln!(
+            "gpui-platform-draw start_us={} setup_us={} acquire_us={} record_us={} submit_us={} bookkeeping_us={} fence_us={} retire_us={}",
+            self.monotonic_us,
+            (acquire_started - self.start).as_micros(),
+            (acquired - acquire_started).as_micros(),
+            (submit_started - acquired).as_micros(),
+            (submitted - submit_started).as_micros(),
+            (wait_started - submitted).as_micros(),
+            (waited - wait_started).as_micros(),
+            (finished - waited).as_micros(),
+        );
     }
 }
 

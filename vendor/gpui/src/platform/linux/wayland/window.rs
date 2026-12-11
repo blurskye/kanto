@@ -1022,6 +1022,23 @@ impl PlatformWindow for WaylandWindow {
         state.renderer.draw(scene);
     }
 
+    fn on_frame_presented(&self, callback: Box<dyn FnOnce(u64) + Send>) {
+        let state = self.borrow();
+        if let Some(presentation) = &state.globals.presentation
+            && state
+                .globals
+                .presentation_clock
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == libc::CLOCK_MONOTONIC as u32
+        {
+            presentation.feedback(
+                &state.surface,
+                &state.globals.qh,
+                super::client::PresentationFeedback::new(Some(callback)),
+            );
+        }
+    }
+
     fn completed_frame(&self) {
         let state = self.borrow();
         state.surface.commit();
