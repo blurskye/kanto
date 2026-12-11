@@ -1,7 +1,7 @@
 name: Linux int-zc latency comparison
 on:
   push:
-    branches: [kanto/zc-int2-linux-latency-control]
+    branches: [kanto/zc-int2-linux-latency-control-bin]
 
 permissions:
   contents: read
@@ -22,18 +22,20 @@ defaults:
     shell: bash
 
 jobs:
-  desktop-control:
-    name: desktop-control-${{ matrix.arch }}
+  compare:
+    name: compare-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 355
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
     env:
       ARCH: ${{ matrix.arch }}
     steps:
-      - &room
+      -
         name: Room on the runner
         run: |
           for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
@@ -52,9 +54,9 @@ jobs:
           fi
           sudo chown "$(id -u):$(id -g)" /af "$GITHUB_WORKSPACE"
           df -h / /mnt 2> /dev/null || df -h /
-      - &checkout
+      -
         uses: actions/checkout@v4
-      - &install-nix
+      -
         name: Nix
         uses: cachix/install-nix-action@v31
         with:
@@ -63,13 +65,12 @@ jobs:
             max-jobs = auto
             cores = 0
             download-buffer-size = 268435456
-      - name: Verify the previous Nix store export
-        continue-on-error: true
+      - name: The reconstructed baseline package
         env:
           GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: nix-store
-          ARTIFACT_PATH: /af/nix-ci
-          ARTIFACT_RUN: '48705110321'
+          ARTIFACT_NAME: baseline-${{ env.ARCH }}
+          ARTIFACT_PATH: /af/baseline
+          ARTIFACT_RUN: ${{ env.BASELINE_PACKAGE_RUN }}
         run: &verify-zip |
           python_bin=python3
           if [[ $RUNNER_OS == Windows ]]; then python_bin=python; fi
@@ -133,78 +134,6 @@ jobs:
           if __name__ == "__main__":
               main()
           PY
-      - name: Use the Nix store export
-        run: bash scripts/linux-ci/nix-store.sh use "$NIX_EXPORT"
-      - name: Check out the source from int-zc's Linux CI
-        uses: actions/checkout@v4
-        with:
-          ref: c5fb1b6088591771d4066159fbe7bb0b911500e8
-          path: int-zc
-      - name: The baseline's settled Cargo.lock
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: cargo-lock
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: Baseline desktop app runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: app-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline-in
-          ARTIFACT_RUN: ${{ env.BASELINE_RUN }}
-        run: *verify-zip
-      - name: Rebuild the baseline desktop with only the Wayland keymap guard
-        run: |
-          set -euo pipefail
-          git -C int-zc apply ../scripts/linux-ci/latency-control-keymap.patch
-          cp /af/baseline-in/Cargo.lock int-zc/Cargo.lock
-          tar -C /af/baseline-in -xf "/af/baseline-in/app-$ARCH.tar"
-          triple="$ARCH-unknown-linux-gnu"
-          # shellcheck disable=SC2016
-          nix develop .#linux-compat -c bash -c 'cd int-zc; cargo build --locked --release --target "$1" -p kanto-desktop-native' _ "$triple"
-          app="/af/baseline-in/app-$ARCH/kanto-desktop-native"
-          patcher=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#patchelf)/bin/patchelf
-          interpreter=$("$patcher" --print-interpreter "$app")
-          install -m755 "int-zc/target/$triple/release/kanto-desktop-native" "$app"
-          # shellcheck disable=SC2016
-          "$patcher" --set-interpreter "$interpreter" --set-rpath '$ORIGIN/lib' "$app"
-          if LC_ALL=C strings "$app" | grep -F /nix/store/ > "$OUT-store-paths.txt"; then
-            cat "$OUT-store-paths.txt"
-            exit 1
-          fi
-          python3 -B scripts/package_libraries.py check "/af/baseline-in/app-$ARCH"
-          tar -C /af/baseline-in -cf "/af/app-$ARCH.tar" "app-$ARCH"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-control-${{ env.ARCH }}
-          path: /af/app-${{ env.ARCH }}.tar
-          if-no-files-found: error
-
-  compare:
-    name: compare-${{ matrix.arch }}
-    needs: desktop-control
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-24.04 }
-          - { arch: aarch64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
-    env:
-      ARCH: ${{ matrix.arch }}
-    steps:
-      - *room
-      - *checkout
-      - *install-nix
-      - name: The reconstructed baseline package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_NAME: baseline-${{ env.ARCH }}
-          ARTIFACT_PATH: /af/baseline
-          ARTIFACT_RUN: ${{ env.BASELINE_PACKAGE_RUN }}
-        run: *verify-zip
       - name: The baseline helper programs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -217,6 +146,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: desktop-control-${{ env.ARCH }}
           ARTIFACT_PATH: /af/baseline
+          ARTIFACT_RUN: '48767350657'
         run: *verify-zip
       - name: The integrated package
         env:
@@ -251,8 +181,15 @@ jobs:
             libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers
       - name: Compare against int-zc on the same runner
         run: |
-          ffmpeg=$(nix build --no-link --print-out-paths --inputs-from . nixpkgs#ffmpeg)/bin/ffmpeg
-          bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency" "$ffmpeg"
+          mkdir -p "$OUT/latency"
+          set -o pipefail
+          (
+            set -eu
+            ffmpeg=$(nix build --no-link --print-out-paths --inputs-from . 'nixpkgs#ffmpeg^bin')/bin/ffmpeg
+            test -x "$ffmpeg"
+            "$ffmpeg" -version
+            bash scripts/linux-ci/compare-host-latency.sh "$ARCH" "$OUT/latency" "$ffmpeg"
+          ) 2>&1 | tee "$OUT/latency/compare.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
