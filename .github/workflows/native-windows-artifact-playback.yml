@@ -1,7 +1,7 @@
-name: Windows production GPUI browser frame comparison
+name: windows software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-native-windows-artifact-playback]
+    branches: [kanto/zc-native-windows-software-playback]
 permissions:
   contents: read
   actions: read
@@ -13,7 +13,7 @@ jobs:
       run:
         shell: bash
     env:
-      ENGINE_RUN: '48670919534'
+      ENGINE_RUN: '48687321320'
       RENDERER_RUN: '48672101096'
       DAEMON_RUN: '48653913990'
     steps:
@@ -67,6 +67,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-native-artifact-playback-windows
+          name: gpui-software-playback-windows
           path: ${{ runner.temp }}/playback
           if-no-files-found: warn
