@@ -336,9 +336,19 @@ def verify_native_disconnect(process, out, app_trace, trigger, previous_size):
 
     def resized_native():
         pictures = pictures_since(resize_started, native=True)
-        sizes = {(p["width"], p["height"]) for p in pictures[-10:]}
-        if len(pictures) >= 10 and len(sizes) == 1 and previous_size not in sizes:
-            return sizes.pop()
+        if not pictures:
+            return
+        last = pictures[-1]
+        size = last["width"], last["height"]
+        if size == previous_size:
+            return
+        # The engine can paint several sizes as the window resize propagates.
+        # Wait for a continuous second at the final native capture size.
+        for picture in reversed(pictures[:-1]):
+            if (picture["width"], picture["height"]) != size:
+                break
+            if last["captured"] - picture["captured"] >= 1_000_000:
+                return size
 
     size = wait(resized_native, "the native viewer did not paint the resized browser")
     retirement = "retired the previous VideoToolbox encoder"
