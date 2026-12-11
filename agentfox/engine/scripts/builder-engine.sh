@@ -128,7 +128,7 @@ build() (
     remove_host_programs
     printf '%s\n' "$key" > "$configure_stamp"
   fi
-  scripts/build.sh build
+  scripts/build.sh build -j6
 )
 
 package_stage() (

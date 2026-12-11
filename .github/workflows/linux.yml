@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-lifetime]
+    branches: [kanto/zc-int2-linux-frame-stamp]
 
 permissions:
   contents: read
@@ -59,8 +59,7 @@ jobs:
         env:
           TARGETS: x86_64,aarch64
           NIX_RUN_ID: '48705110321'
-          # Patch 0050 only changes macOS; reuse the previously audited Linux engines.
-          ENGINE_RUN_ID: '48725333700'
+          ENGINE_RUN_ID: ''
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -846,17 +845,17 @@ jobs:
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
       # the desktop app's run can draw with lavapipe.
-      - name: Mesa
+      - name: Mesa, VA-API loader and FFmpeg fixtures
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends libegl1 libgles2 libgbm1 libegl-mesa0 \
-            libgl1-mesa-dri mesa-va-drivers mesa-vulkan-drivers
+            libgl1-mesa-dri libva-drm2 mesa-va-drivers mesa-vulkan-drivers ffmpeg
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Headed ML-off and fingerprint smokes from the integrated package
         run: |
-          sudo apt-get install -y -q --no-install-recommends ffmpeg libnss3-tools openssl iproute2
+          sudo apt-get install -y -q --no-install-recommends libnss3-tools openssl iproute2
           nix shell --inputs-from . nixpkgs#weston -c \
             bash scripts/linux-ci/headed-browser.sh "/af/in/pkg-$ARCH/browser" "$OUT/report/headed"
       - name: The package's checks on the runner

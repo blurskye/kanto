@@ -264,6 +264,10 @@ Patches apply to pristine Mozilla Firefox 152.0.4 in basename order:
     before starting its replacement. Keep a readback surface mapped until
     VideoToolbox releases its pixel buffer.
 
+51. `0051-stamp-scroll-by-published-frame.patch` — pair root and layer scroll
+    positions with the same WebRender frame that supplies the streamed pixels,
+    including frames rendered outside a vsync.
+
 Keep each patch limited to one engine concern. This repository does not replay
 or depend on another browser fork's patch stack. `make check-patches` must replay
 the series to the tree in `source.mk` before publication. Patch files are
