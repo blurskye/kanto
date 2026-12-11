@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-amd-apz]
+    branches: [kanto/zc-int2-linux-vaapi-latency]
 
 permissions:
   contents: read
@@ -374,18 +374,18 @@ jobs:
           ARTIFACT_PATH: ${{ runner.temp }}/previous
         run: *verify-zip
       - name: The earlier run's states
-        if: env.PHASE == '1' && '48767490382' != ''
+        if: env.PHASE == '1' && '48790729333' != ''
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_PATTERN: engine-state-${{ env.ARCH }}-p*
           ARTIFACT_PATH: ${{ runner.temp }}/earlier
-          ARTIFACT_RUN: ${{ '48767490382' }}
+          ARTIFACT_RUN: ${{ '48790729333' }}
         run: *verify-zip
       - name: Phase
         id: go
         env:
-          RESUME_RUN: ${{ '48767490382' }}
+          RESUME_RUN: ${{ '48790729333' }}
         run: |
           echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
           run=no from='' from_run=$GITHUB_RUN_ID
@@ -563,7 +563,7 @@ jobs:
 
   programs-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SCENE_EXPERIMENT_PACKAGES == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -620,7 +620,7 @@ jobs:
 
   desktop-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SCENE_EXPERIMENT_PACKAGES == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -658,7 +658,7 @@ jobs:
 
   daemon-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SCENE_EXPERIMENT_PACKAGES == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -696,7 +696,7 @@ jobs:
 
   package-x86_64:
     needs: [plan, nix, engine-x86_64, engine-x86_64-p2, engine-x86_64-p3, programs-x86_64, daemon-x86_64]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SCENE_EXPERIMENT_PACKAGES == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

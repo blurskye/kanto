@@ -1,0 +1,80 @@
+Subject: [PATCH] Measure VA-API conversion waits and low-latency options
+
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+index 08a0b70..6981d6e 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+@@ -35,4 +35,5 @@
+ #endif
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
++#  include <cstdlib>
+ #  include <fcntl.h>
+ #  include <sys/stat.h>
+@@ -1169,4 +1170,19 @@ MediaResult FFmpegVideoEncoder<LIBAV_VER>::InitVAAPI() {
+       static_cast<int64_t>(std::max(mConfig.mMaxBitrate, mConfig.mBitrate));
+ 
++  // Hosted timing lanes each change one feature; the product settings are
++  // the control. Record which values actually reached the driver with libva.
++  const char* option = std::getenv("AGENTFOX_TEST_VAAPI");
++  nsDependentCString experiment(option ? option : "");
++  if (experiment.EqualsLiteral("quality")) {
++    mLib->av_opt_set_int(mCodecContext->priv_data, "quality", 32, 0);
++  } else if (experiment.EqualsLiteral("slices")) {
++    mCodecContext->slices = 4;
++  } else if (experiment.EqualsLiteral("vbv") && mConfig.mFramerate > 0) {
++    mCodecContext->rc_buffer_size = static_cast<int>(std::clamp<int64_t>(
++        mCodecContext->rc_max_rate / mConfig.mFramerate, 1, INT32_MAX));
++  } else if (experiment.EqualsLiteral("ring")) {
++    mVAAPITestRing = true;
++  }
++
+   AVDictionary* options = nullptr;
+   int ret = OpenCodecContext(codec, &options);
+@@ -1244,4 +1260,10 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeVAAPI(const VideoData& aSample) {
+   } else if (frame->GetKind() == ::mozilla::agentfox::FrameImage::Kind::Target) {
+     rv = ConvertTargetWithVAAPI(*frame);
++    if (mVAAPITestRing && NS_SUCCEEDED(rv.Code())) {
++      auto*& previous = mVAAPIRecentTargets[mVAAPINextTarget];
++      mLib->av_buffer_unref(&previous);
++      previous = mLib->av_buffer_ref(mFrame->buf[0]);
++      mVAAPINextTarget = (mVAAPINextTarget + 1) % 3;
++    }
+   } else if (frame->GetKind() == ::mozilla::agentfox::FrameImage::Kind::Yuv) {
+     rv = UploadNV12WithVAAPI(*frame);
+@@ -1555,4 +1577,9 @@ void FFmpegVideoEncoder<LIBAV_VER>::ShutdownHardware() {
+   mVAAPIContext = VA_INVALID_ID;
+   mVAAPIConfig = VA_INVALID_ID;
++  for (auto*& target : mVAAPIRecentTargets) {
++    if (target) {
++      mLib->av_buffer_unref(&target);
++    }
++  }
+   if (mVAAPIUpload) {
+     mLib->av_buffer_unref(&mVAAPIUpload);
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+index c514ccf..bcd66fd 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+@@ -136,4 +136,9 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+   AVBufferRef* mVAAPIDevice = nullptr;
+   AVBufferRef* mVAAPIUpload = nullptr;
++  // Keep the three last NV12 outputs alive to rule out reusing an output
++  // while the fourth is being converted.
++  AVBufferRef* mVAAPIRecentTargets[3] = {};
++  uint32_t mVAAPINextTarget = 0;
++  bool mVAAPITestRing = false;
+   VAConfigID mVAAPIConfig = VA_INVALID_ID;
+   VAContextID mVAAPIContext = VA_INVALID_ID;
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 136dfef..55745e5 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -1499,4 +1499,8 @@ bool Stream::Publish(const Picture& aStarter) {
+   bool cuda =
+       kEncoderSteps[mStep].mCodec == EncoderConfig::LiveEncoder::Nvenc;
++#ifdef MOZ_WIDGET_GTK
++  const char* option = getenv("AGENTFOX_TEST_VAAPI");
++  failed |= option && nsDependentCString(option).EqualsLiteral("readback");
++#endif
+   if (cuda || (!failed && aStarter.mDrawTargets)) {
+     nsAutoCString reason;
