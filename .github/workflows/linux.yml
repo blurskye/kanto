@@ -30,7 +30,7 @@ name: linux
 # A push to linux-ci only registers the workflow; it runs from workflow_dispatch.
 on:
   push:
-    branches: [kanto/zc-int2-linux-scroll-incremental]
+    branches: [kanto/zc-int2-linux-sealed-launch]
 
 permissions:
   contents: read
@@ -59,7 +59,7 @@ jobs:
         env:
           TARGETS: x86_64,aarch64
           NIX_RUN_ID: '48705110321'
-          ENGINE_RUN_ID: ''
+          ENGINE_RUN_ID: '48786569424'
         run: |
           targets=$(jq -cn --arg only "$TARGETS" '
             ["x86_64", "aarch64"] as $all
@@ -563,7 +563,7 @@ jobs:
 
   programs-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -610,7 +610,7 @@ jobs:
 
   programs-aarch64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -620,7 +620,7 @@ jobs:
 
   desktop-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -648,7 +648,7 @@ jobs:
 
   desktop-aarch64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -658,7 +658,7 @@ jobs:
 
   daemon-x86_64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'x86_64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -686,7 +686,7 @@ jobs:
 
   daemon-aarch64:
     needs: [plan, nix, lock]
-    if: ${{ !cancelled() && needs.lock.result == 'success' && contains(fromJSON(needs.plan.outputs.targets), 'aarch64') }}
+    if: ${{ vars.REBUILD_SEALED_LINUX_PROGRAMS == '1' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -721,12 +721,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: bins-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48785393708'
         run: *verify-zip
       - name: The daemon
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: web-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48785393708'
         run: *verify-zip
       - name: The x86_64 package, whose daemon writes this one's bundle.json
         if: env.WRITER != ''
@@ -797,6 +799,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: bins-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48785393708'
         run: *verify-zip
       - *unpack
       - name: Clean-container proof
@@ -841,6 +844,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_NAME: app-${{ env.ARCH }}
           ARTIFACT_PATH: /af/in
+          ARTIFACT_RUN: '48785393708'
         run: *verify-zip
       - *unpack
       # What the containers get: Mesa's EGL, GLES, GBM, DRI, VA-API and Vulkan drivers, so
