@@ -1,7 +1,7 @@
 name: macos software WebRender GPUI local and H.264 comparison
 on:
   push:
-    branches: [kanto/zc-int2-macos-playback-prompts]
+    branches: [kanto/zc-int2-macos-fixed-tip]
 permissions:
   contents: read
   actions: read
@@ -10,7 +10,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     env:
-      DAEMON_RUN: '48705319789'
+      DAEMON_RUN: '48718999614'
     steps:
       - uses: actions/checkout@v4
         with:

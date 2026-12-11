@@ -408,10 +408,24 @@ def run_trial(package, app, mode, out, video):
                  in (out / "desktop.log").read_text(errors="replace"),
                  "the engine did not explicitly refuse the admitted desktop")
         expected = "local" if mode == "local" else "h264"
-        wait(lambda: any(
-            picture.get("captured") and (picture["relayed"] == 0) == (expected == "local")
-            for row in trace(app_trace) if (picture := row.get("picture"))
-        ), f"the GPUI window did not draw a timed {expected} frame")
+        capture_size = (500, 840) if launch.WINDOWS else (500, 622)
+
+        def settled_capture():
+            pictures = {}
+            for row in trace(app_trace):
+                picture = row.get("picture", {})
+                if picture.get("captured"):
+                    pictures.setdefault(picture["captured"], picture)
+            if not pictures:
+                return False
+            newest = next(reversed(pictures.values()))["drawn"]
+            recent = [p for p in pictures.values() if p["drawn"] >= newest - 900_000]
+            return (len(recent) >= 10 and newest - recent[0]["drawn"] >= 700_000
+                    and now_us() - newest < 500_000
+                    and all((p["width"], p["height"]) == capture_size
+                            and (p["relayed"] == 0) == (expected == "local") for p in recent))
+
+        wait(settled_capture, f"the {expected} capture never settled at {capture_size}")
         window = wait(lambda: app_window(process.pid), "GPUI has no visible window")
         left, top, right, bottom = page_rect(window, area)
         gui.moveTo((left + right) // 2, (top + bottom) // 2)
@@ -469,6 +483,9 @@ def run_trial(package, app, mode, out, video):
         paths = {"local" if picture["relayed"] == 0 else "h264" for picture in pictures.values()}
         if paths != {expected} or len(pictures) < 10:
             raise RuntimeError(f"expected sustained {expected} GPUI playback; saw {paths} and {len(pictures)} paints")
+        sizes = {(p["width"], p["height"]) for p in pictures.values()}
+        if sizes != {capture_size}:
+            raise RuntimeError(f"{mode} capture changed from {capture_size} to {sorted(sizes)}")
         ages = [(p["drawn"] - p["captured"]) / 1000 for p in pictures.values()]
         if min(ages) < 0:
             raise RuntimeError("the capture and paint clocks differ")
@@ -506,7 +523,7 @@ def run_trial(package, app, mode, out, video):
                 event["kind"] == "wheel" and start <= event["sent"] < end
                 for row in records if (event := row.get("input"))
             ),
-            "capture_sizes": sorted({(p["width"], p["height"]) for p in pictures.values()}),
+            "capture_sizes": [capture_size],
             "ordered_native_slot_reuses": reused,
             "paints_per_second": len(pictures) * 1_000_000 / (end - start),
             "capture_to_paint_ms_p50": statistics.median(ages),
