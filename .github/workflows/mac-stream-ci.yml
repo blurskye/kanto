@@ -1,0 +1,27 @@
+name: Kanto Chromium media on macOS
+on:
+  push:
+    branches: [kanto/zc-viz-mac-261213*]
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise IOSurface rights and VideoToolbox
+        run: |
+          clang++ -std=c++20 -fobjc-arc -fblocks -O2 chromium/src/mac/*.mm chromium/tests/mac-stream-smoke.mm \
+            -framework Foundation -framework IOSurface -framework CoreMedia -framework CoreVideo \
+            -framework VideoToolbox -framework CoreFoundation -lbsm -o "$RUNNER_TEMP/media"
+          "$RUNNER_TEMP/media"
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !cancelled() }}
+      - name: Build and test the embedded Chromium helper
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p kanto-chromium
+          cargo build --locked -p kanto-chromium
