@@ -1,0 +1,349 @@
+Subject: [PATCH] Stamp AgentFox scroll offsets by WebRender frame
+
+diff --git a/gfx/layers/apz/public/APZSampler.h b/gfx/layers/apz/public/APZSampler.h
+index 53014401fcbeb1471a4e81ce430175b642af3c3f..824b7642b49bc1a3cad0684d2526a85c855a6cce 100644
+--- a/gfx/layers/apz/public/APZSampler.h
++++ b/gfx/layers/apz/public/APZSampler.h
+@@ -9,6 +9,7 @@
+
+ #include "apz/src/APZCTreeManager.h"
+ #include "base/platform_thread.h"  // for PlatformThreadId
++#include "mozilla/layers/AgentFoxScroll.h"
+ #include "mozilla/layers/APZUtils.h"
+ #include "mozilla/layers/SampleTime.h"
+ #include "mozilla/StaticMutex.h"
+@@ -59,6 +60,9 @@ class APZSampler {
+                                  const uint64_t* aGeneratedFrameId,
+                                  wr::Transaction* aTransaction);
+
++  static void PublishAgentFoxScroll(const wr::WrWindowId& aWindowId,
++                                    uint64_t aFrameId);
++
+   void SetSampleTime(const SampleTime& aSampleTime);
+   void SampleForWebRender(const Maybe<VsyncId>& aGeneratedFrameId,
+                           wr::TransactionWrapper& aTxn);
+@@ -122,6 +126,9 @@ class APZSampler {
+  private:
+   RefPtr<APZCTreeManager> mApz;
+   bool mIsUsingWebRender;
++  // On the sampler thread, consumed when WebRender publishes the frame.
++  Maybe<agentfox::ScrollStamp> mAgentFoxStamp;
++  nsTArray<agentfox::ScrollStamp> mAgentFoxScrolls;
+
+   // Used to manage the mapping from a WR window id to APZSampler. These are
+   // only used if WebRender is enabled. Both sWindowIdMap and mWindowId should
+diff --git a/gfx/layers/apz/public/AgentFoxScroll.h b/gfx/layers/apz/public/AgentFoxScroll.h
+index 6e40f8295dd598da4b378fb7a8c277b27ea6d6e5..5b892b1c809763aa9acc998fb4cb9441b0c2521f 100644
+--- a/gfx/layers/apz/public/AgentFoxScroll.h
++++ b/gfx/layers/apz/public/AgentFoxScroll.h
+@@ -102,20 +102,20 @@ struct Verdict {
+ bool Enabled();
+
+ /**
+- * The stamp of the frame WebRender generated for aVsyncId, and every scroll
++ * The stamp of the frame WebRender published with aFrameId, and every scroll
+  * frame in it. Sampler thread.
+  */
+-void RecordStamp(uint64_t aWindowId, uint64_t aVsyncId,
++void RecordStamp(uint64_t aWindowId, uint64_t aFrameId,
+                  const ScrollStamp& aStamp, nsTArray<ScrollStamp>&& aScrolls);
+
+ /**
+- * The stamp of the frame rendered for aVsyncId, or of the newest one before
++ * The stamp of the frame rendered for aFrameId, or of the newest one before
+  * it when that frame generated nothing new. Render thread.
+  */
+-ScrollStamp StampFor(uint64_t aWindowId, uint64_t aVsyncId);
++ScrollStamp StampFor(uint64_t aWindowId, uint64_t aFrameId);
+
+ /** Every scroll frame of that same frame. Render thread. */
+-nsTArray<ScrollStamp> ScrollsFor(uint64_t aWindowId, uint64_t aVsyncId);
++nsTArray<ScrollStamp> ScrollsFor(uint64_t aWindowId, uint64_t aFrameId);
+
+ using VerdictListener = void (*)(const Verdict& aVerdict);
+ void SetVerdictListener(VerdictListener aListener);
+diff --git a/gfx/layers/apz/src/APZSampler.cpp b/gfx/layers/apz/src/APZSampler.cpp
+index 03965b4628e4d16f96633faab44c0f273d0eff60..44724276579569aa8f96b8d4a4aa29788a28612f 100644
+--- a/gfx/layers/apz/src/APZSampler.cpp
++++ b/gfx/layers/apz/src/APZSampler.cpp
+@@ -96,21 +96,26 @@ void APZSampler::SampleForWebRender(const Maybe<VsyncId>& aVsyncId,
+     SampleTime now = SampleTime::FromNow();
+     sampleTime = mSampleTime.IsNull() ? now : mSampleTime;
+   }
+-  // AgentFox: remember exactly where the root page is in this frame, for a
+-  // host that slides the live picture ahead of the page.
+-  agentfox::ScrollStamp stamp;
+-  nsTArray<agentfox::ScrollStamp> scrolls;
+-  Maybe<wr::WrWindowId> windowId;
+-  if (aVsyncId && agentfox::Enabled()) {
+-    StaticMutexAutoLock lock(sWindowIdLock);
+-    windowId = mWindowId;
++  if (agentfox::Enabled()) {
++    mAgentFoxStamp.emplace();
++    mAgentFoxScrolls.Clear();
+   }
+   mApz->SampleForWebRender(aVsyncId, aTxn, sampleTime,
+-                           windowId ? &stamp : nullptr,
+-                           windowId ? &scrolls : nullptr);
+-  if (windowId) {
+-    agentfox::RecordStamp(wr::AsUint64(*windowId), uint64_t(aVsyncId->mId),
+-                          stamp, std::move(scrolls));
++                           mAgentFoxStamp.ptrOr(nullptr),
++                           mAgentFoxStamp ? &mAgentFoxScrolls : nullptr);
++}
++
++/*static*/
++void APZSampler::PublishAgentFoxScroll(const wr::WrWindowId& aWindowId,
++                                       uint64_t aFrameId) {
++  if (RefPtr<APZSampler> sampler = GetSampler(aWindowId)) {
++    sampler->AssertOnSamplerThread();
++    if (sampler->mAgentFoxStamp) {
++      agentfox::RecordStamp(wr::AsUint64(aWindowId), aFrameId,
++                            *sampler->mAgentFoxStamp,
++                            std::move(sampler->mAgentFoxScrolls));
++      sampler->mAgentFoxStamp.reset();
++    }
+   }
+ }
+
+@@ -224,4 +229,11 @@ void apz_sample_transforms(mozilla::wr::WrWindowId aWindowId,
+                                                   aTransaction);
+ }
+
++void apz_publish_agentfox_scroll(mozilla::wr::WrWindowId aWindowId,
++                                 uint64_t aFrameId) {
++  if (mozilla::layers::agentfox::Enabled()) {
++    mozilla::layers::APZSampler::PublishAgentFoxScroll(aWindowId, aFrameId);
++  }
++}
++
+ void apz_deregister_sampler(mozilla::wr::WrWindowId aWindowId) {}
+diff --git a/gfx/layers/apz/src/AgentFoxScroll.cpp b/gfx/layers/apz/src/AgentFoxScroll.cpp
+index de1b5f08ad34d1fd2e454346d9b7dddf15cf76ad..31df766f6f69b395615daa76704ac344429b9004 100644
+--- a/gfx/layers/apz/src/AgentFoxScroll.cpp
++++ b/gfx/layers/apz/src/AgentFoxScroll.cpp
+@@ -19,7 +19,7 @@ namespace {
+
+ struct Entry {
+   uint64_t mWindow = 0;
+-  uint64_t mVsync = 0;
++  uint64_t mFrameId = 0;
+   ScrollStamp mStamp;
+   nsTArray<ScrollStamp> mScrolls;
+ };
+@@ -71,17 +71,17 @@ bool Enabled() {
+   return enabled == 1;
+ }
+
+-void RecordStamp(uint64_t aWindowId, uint64_t aVsyncId,
++void RecordStamp(uint64_t aWindowId, uint64_t aFrameId,
+                  const ScrollStamp& aStamp, nsTArray<ScrollStamp>&& aScrolls) {
+   MOZ_LOG(sAgentFoxScrollLog, LogLevel::Verbose,
+-          ("sample window=%" PRIu64 " vsync=%" PRIu64 " valid=%d "
++          ("sample window=%" PRIu64 " frame=%" PRIu64 " valid=%d "
+            "y=%.2f dest=%.2f animating=%d",
+-           aWindowId, aVsyncId, aStamp.mValid, aStamp.mY, aStamp.mDestY,
++           aWindowId, aFrameId, aStamp.mValid, aStamp.mY, aStamp.mDestY,
+            aStamp.mAnimating));
+   StaticMutexAutoLock lock(sMutex);
+   Entry& entry = sEntries[sNext % kEntries];
+   entry.mWindow = aWindowId;
+-  entry.mVsync = aVsyncId;
++  entry.mFrameId = aFrameId;
+   entry.mStamp = aStamp;
+   entry.mScrolls = std::move(aScrolls);
+   sNext++;
+@@ -89,15 +89,15 @@ void RecordStamp(uint64_t aWindowId, uint64_t aVsyncId,
+
+ namespace {
+
+-const Entry* FindLocked(uint64_t aWindowId, uint64_t aVsyncId)
++const Entry* FindLocked(uint64_t aWindowId, uint64_t aFrameId)
+     MOZ_REQUIRES(sMutex) {
+   const Entry* best = nullptr;
+   for (const Entry& entry : sEntries) {
+-    if (entry.mWindow != aWindowId || entry.mVsync == 0 ||
+-        (aVsyncId != 0 && entry.mVsync > aVsyncId)) {
++    if (entry.mWindow != aWindowId || entry.mFrameId == 0 ||
++        entry.mFrameId > aFrameId) {
+       continue;
+     }
+-    if (!best || entry.mVsync > best->mVsync) {
++    if (!best || entry.mFrameId > best->mFrameId) {
+       best = &entry;
+     }
+   }
+@@ -106,25 +106,15 @@ const Entry* FindLocked(uint64_t aWindowId, uint64_t aVsyncId)
+
+ }  // namespace
+
+-nsTArray<ScrollStamp> ScrollsFor(uint64_t aWindowId, uint64_t aVsyncId) {
++nsTArray<ScrollStamp> ScrollsFor(uint64_t aWindowId, uint64_t aFrameId) {
+   StaticMutexAutoLock lock(sMutex);
+-  const Entry* best = FindLocked(aWindowId, aVsyncId);
++  const Entry* best = FindLocked(aWindowId, aFrameId);
+   return best ? best->mScrolls.Clone() : nsTArray<ScrollStamp>();
+ }
+
+-ScrollStamp StampFor(uint64_t aWindowId, uint64_t aVsyncId) {
++ScrollStamp StampFor(uint64_t aWindowId, uint64_t aFrameId) {
+   StaticMutexAutoLock lock(sMutex);
+-  const Entry* best = nullptr;
+-  for (const Entry& entry : sEntries) {
+-    // A repaint of the last frame has no vsync: it shows the newest stamp.
+-    if (entry.mWindow != aWindowId || entry.mVsync == 0 ||
+-        (aVsyncId != 0 && entry.mVsync > aVsyncId)) {
+-      continue;
+-    }
+-    if (!best || entry.mVsync > best->mVsync) {
+-      best = &entry;
+-    }
+-  }
++  const Entry* best = FindLocked(aWindowId, aFrameId);
+   return best ? best->mStamp : ScrollStamp();
+ }
+
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 44ac555f84b87c45c4c109cd72f68acb18ec8895..2e69af58cd4d2c57f2882d865e1ad2ef0c2a2d7b 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -208,7 +208,7 @@ constexpr size_t kSoftwareStep = [] {
+
+ // The vsync of the frame being rendered, for the layer frame's scroll data.
+ // Render thread.
+-Atomic<uint64_t, Relaxed> sLayerVsync(0);
++Atomic<uint64_t, Relaxed> sLayerFrameId(0);
+
+ void PutU16(nsTArray<uint8_t>& aOut, uint32_t aValue) {
+   aOut.AppendElement(uint8_t(aValue));
+@@ -1256,12 +1256,12 @@ void Stream::LayerFrame(wr::WindowId aWindowId, const AgentFoxLayer* aLayers,
+     }
+   }
+   uint64_t window = wr::AsUint64(aWindowId);
+-  uint64_t vsync = sLayerVsync;
++  uint64_t frameId = sLayerFrameId;
+   Picture root;
+-  root.mStamp = layers::agentfox::StampFor(window, vsync);
++  root.mStamp = layers::agentfox::StampFor(window, frameId);
+   root.mSource = crop;
+   nsTArray<layers::agentfox::ScrollStamp> scrolls =
+-      layers::agentfox::ScrollsFor(window, vsync);
++      layers::agentfox::ScrollsFor(window, frameId);
+
+   nsTArray<uint8_t> message = Message(kLayerFrame);
+   PutU64(message, mLayerFrame++);
+@@ -2019,7 +2019,7 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   picture.mWindow = window;
+   picture.mCaptureMicros = AgentFoxMonotonicMicros();
+   picture.mGeneration = generation;
+-  picture.mStamp = layers::agentfox::StampFor(wr::AsUint64(window), mVsync);
++  picture.mStamp = layers::agentfox::StampFor(wr::AsUint64(window), mFrameId);
+   MOZ_LOG(sVideoLog, LogLevel::Verbose,
+           ("capture window=%" PRIu64 " vsync=%" PRIu64 " at=%" PRIu64,
+            wr::AsUint64(window), mVsync, picture.mCaptureMicros));
+@@ -2263,7 +2263,7 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+
+ void VideoStreamGrabber::SetVsync(uint64_t aVsync) {
+   mVsync = aVsync;
+-  sLayerVsync = aVsync;
++  sLayerFrameId = mFrameId;
+ }
+
+ void VideoStreamGrabber::MaybeProcess(RendererOGL* aRenderer) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 55ce657da2f7cf6e320f89a99750764a7e4f1582..a752af6708d3a45a97899f0fddb6b6924b42ff29 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -64,6 +64,7 @@ class VideoStreamGrabber final {
+   void Flush(RendererOGL* aRenderer);
+   void Destroy(RendererOGL* aRenderer);
+   /** The vsync of the frame about to be rendered, for its scroll stamp. */
++  void SetFrameId(uint64_t aFrameId) { mFrameId = aFrameId; }
+   void SetVsync(uint64_t aVsync);
+
+  private:
+@@ -107,6 +108,7 @@ class VideoStreamGrabber final {
+   nsTArray<Pending> mPending;
+   uint64_t mFrame = 0;
+   uint64_t mVsync = 0;
++  uint64_t mFrameId = 0;
+   UniquePtr<VideoGL> mGL;
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   // The same native slot pool without GL bindings, for software WebRender.
+diff --git a/gfx/webrender_bindings/RendererOGL.cpp b/gfx/webrender_bindings/RendererOGL.cpp
+index fbed072244bf99405129d28b0d535a42cd1a1bd1..1c9abd0b6469a581fcdbf15bdd05f16ec533b43b 100644
+--- a/gfx/webrender_bindings/RendererOGL.cpp
++++ b/gfx/webrender_bindings/RendererOGL.cpp
+@@ -154,6 +154,7 @@ wr::WrExternalImageHandler RendererOGL::GetExternalImageHandler() {
+ }
+
+ void RendererOGL::SetFramePublishId(FramePublishId aPublishId) {
++  mVideoGrabber.SetFrameId(aPublishId._0);
+   wr_renderer_set_target_frame_publish_id(mRenderer, aPublishId);
+ }
+
+diff --git a/gfx/webrender_bindings/src/bindings.rs b/gfx/webrender_bindings/src/bindings.rs
+index dc15226909cf71a4cf7a0f9c7df4fda99986806d..0fbee92839e6feee4a2aeebb8056a0e8a9b1c063 100644
+--- a/gfx/webrender_bindings/src/bindings.rs
++++ b/gfx/webrender_bindings/src/bindings.rs
+@@ -1116,6 +1116,7 @@ extern "C" {
+     // sampler thread)
+     fn apz_register_sampler(window_id: WrWindowId);
+     fn apz_sample_transforms(window_id: WrWindowId, generated_frame_id: *const u64, transaction: &mut Transaction);
++    fn apz_publish_agentfox_scroll(window_id: WrWindowId, frame_id: u64);
+     fn apz_deregister_sampler(window_id: WrWindowId);
+
+     fn omta_register_sampler(window_id: WrWindowId);
+@@ -1231,6 +1232,10 @@ impl AsyncPropertySampler for SamplerCallback {
+         transaction.get_frame_ops()
+     }
+
++    fn frame_published(&self, id: FramePublishId) {
++        unsafe { apz_publish_agentfox_scroll(self.window_id, id.0); }
++    }
++
+     fn deregister(&self) {
+         unsafe {
+             apz_deregister_sampler(self.window_id);
+diff --git a/gfx/webrender_bindings/webrender_ffi.h b/gfx/webrender_bindings/webrender_ffi.h
+index 34fa5bf2365fc9bbd66a7b20b9ce7901ffb93cd3..7ab93043e35e83555bd5113f13723b886e299fd3 100644
+--- a/gfx/webrender_bindings/webrender_ffi.h
++++ b/gfx/webrender_bindings/webrender_ffi.h
+@@ -85,6 +85,8 @@ void apz_register_sampler(mozilla::wr::WrWindowId aWindowId);
+ void apz_sample_transforms(mozilla::wr::WrWindowId aWindowId,
+                            const uint64_t* aGeneratedFrameId,
+                            mozilla::wr::Transaction* aTransaction);
++void apz_publish_agentfox_scroll(mozilla::wr::WrWindowId aWindowId,
++                                 uint64_t aFrameId);
+ void apz_deregister_sampler(mozilla::wr::WrWindowId aWindowId);
+
+ void omta_register_sampler(mozilla::wr::WrWindowId aWindowId);
+diff --git a/gfx/wr/webrender/src/render_backend.rs b/gfx/wr/webrender/src/render_backend.rs
+index 1b96058c9970bd9f1737238bb01bdbc6ac5868b9..53c700e61593837bee7d790b81e55e63d0ba9621 100644
+--- a/gfx/wr/webrender/src/render_backend.rs
++++ b/gfx/wr/webrender/src/render_backend.rs
+@@ -1663,6 +1663,11 @@ impl RenderBackend {
+
+             // Publish the frame
+             self.frame_publish_id.advance();
++            if requested_frame {
++                if let Some(ref sampler) = self.sampler {
++                    sampler.frame_published(self.frame_publish_id);
++                }
++            }
+             let msg = ResultMsg::PublishDocument(
+                 self.frame_publish_id,
+                 document_id,
+diff --git a/gfx/wr/webrender/src/renderer/init.rs b/gfx/wr/webrender/src/renderer/init.rs
+index ff1ae8a7b465a7dd4bb78ec4468473a42f15fbae..6a316968a6f3668eaa6ded1f06cdd48ccc5ee40b 100644
+--- a/gfx/wr/webrender/src/renderer/init.rs
++++ b/gfx/wr/webrender/src/renderer/init.rs
+@@ -108,6 +108,8 @@ pub trait AsyncPropertySampler {
+     /// (i.e. that will trigger a render). The list of frame messages returned
+     /// are processed as though they were part of the original transaction.
+     fn sample(&self, document_id: DocumentId, generated_frame_id: Option<u64>) -> Vec<FrameMsg>;
++    /// Pairs a transaction's sample with the frame it actually published.
++    fn frame_published(&self, _id: api::FramePublishId) {}
+     /// This is called exactly once, when the render backend thread is about to
+     /// terminate.
+     fn deregister(&self);

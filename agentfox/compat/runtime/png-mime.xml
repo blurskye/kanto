@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="image/png">
+    <magic>
+      <match type="string" value="\x89PNG\r\n\x1a\n" offset="0"/>
+    </magic>
+    <glob pattern="*.png"/>
+  </mime-type>
+</mime-info>

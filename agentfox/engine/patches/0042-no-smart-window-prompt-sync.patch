@@ -1,0 +1,56 @@
+Subject: [PATCH] Skip Smart Window Remote Settings when ML is off
+
+The packaged ai-window-prompts dump lets the Remote Settings poller create
+a client even with Smart Window disabled. Do not read or sync that
+collection while browser.ml.enable is off.
+
+diff --git a/services/settings/RemoteSettingsClient.sys.mjs b/services/settings/RemoteSettingsClient.sys.mjs
+index 99277f0..25a2114 100644
+--- a/services/settings/RemoteSettingsClient.sys.mjs
++++ b/services/settings/RemoteSettingsClient.sys.mjs
+@@ -391,6 +391,15 @@ export class RemoteSettingsClient extends EventEmitter {
+     );
+   }
+ 
++  get #smartWindowPromptsDisabled() {
++    // Polling can find the packaged prompt dump even when Smart Window is off
++    // and its Remote Settings client was never registered.
++    return (
++      this.collectionName === "ai-window-prompts" &&
++      !Services.prefs.getBoolPref("browser.ml.enable", true)
++    );
++  }
++
+   httpClient() {
+     const api = new lazy.KintoHttpClient(lazy.Utils.SERVER_URL, {
+       fetchFunc: lazy.Utils.fetch, // Use fetch() wrapper.
+@@ -446,6 +455,9 @@ export class RemoteSettingsClient extends EventEmitter {
+    */
+   // eslint-disable-next-line complexity
+   async get(options = {}) {
++    if (this.#smartWindowPromptsDisabled) {
++      return [];
++    }
+     const {
+       filters = {},
+       order = "", // not sorted by default.
+@@ -654,6 +666,9 @@ export class RemoteSettingsClient extends EventEmitter {
+    * @param {object} options See #maybeSync() options.
+    */
+   async sync(options) {
++    if (this.#smartWindowPromptsDisabled) {
++      return;
++    }
+     if (lazy.Utils.shouldSkipRemoteActivityDueToTests) {
+       lazy.console.debug(`${this.identifier} Skip sync() due to tests.`);
+       return;
+@@ -699,6 +714,9 @@ export class RemoteSettingsClient extends EventEmitter {
+    */
+   // eslint-disable-next-line complexity
+   async maybeSync(expectedTimestamp, options = {}) {
++    if (this.#smartWindowPromptsDisabled) {
++      return;
++    }
+     // Should the clients try to load JSON dump? (mainly disabled in tests)
+     const {
+       loadDump = lazy.Utils.LOAD_DUMPS,

@@ -1,0 +1,197 @@
+From: blurskye <blurskye@users.noreply.github.com>
+Subject: [PATCH] Drain VideoToolbox before replacing the live encoder
+
+diff --git a/dom/media/platforms/apple/AppleVTEncoder.cpp b/dom/media/platforms/apple/AppleVTEncoder.cpp
+index 13e3a54837cd735d2f3bb0e2e1c3c643768c57a7..e5944677375fd5a109349ea1c6a9447ca0e75d7b 100644
+--- a/dom/media/platforms/apple/AppleVTEncoder.cpp
++++ b/dom/media/platforms/apple/AppleVTEncoder.cpp
+@@ -14,6 +14,7 @@
+ #include "AnnexB.h"
+ #include "H264.h"
+ #include "ImageContainer.h"
++#include "mozilla/UniquePtr.h"
+ #include "mozilla/dom/BindingUtils.h"
+ #include "mozilla/dom/ImageUtils.h"
+ 
+@@ -815,6 +816,10 @@ void AppleVTEncoder::ProcessOutput(RefPtr<MediaRawData>&& aOutput,
+     return;
+   }
+ 
++  if (mShuttingDown) {
++    return;
++  }
++
+   if (aResult != EncodeResult::Success) {
+     switch (aResult) {
+       case EncodeResult::EncodeError:
+@@ -1032,9 +1037,8 @@ static size_t NumberOfPlanes(OSType aPixelFormat) {
+ 
+ using namespace layers;
+ 
+-static void ReleaseSurface(void* aReleaseRef, const void* aBaseAddress) {
+-  RefPtr<gfx::DataSourceSurface> released =
+-      dont_AddRef(static_cast<gfx::DataSourceSurface*>(aReleaseRef));
++static void ReleaseSurfaceMap(void* aReleaseRef, const void*) {
++  delete static_cast<gfx::DataSourceSurface::ScopedMap*>(aReleaseRef);
+ }
+ 
+ static void ReleaseImage(void* aImageGrip, const void* aDataPtr,
+@@ -1157,26 +1161,26 @@ CVPixelBufferRef AppleVTEncoder::CreateCVPixelBuffer(Image* aSource) {
+     return nullptr;
+   }
+ 
+-  gfx::DataSourceSurface::ScopedMap map(dataSurface,
+-                                        gfx::DataSourceSurface::READ);
+-  if (NS_WARN_IF(!map.IsMapped())) {
++  // VideoToolbox can read these bytes after this function returns. The
++  // pixel buffer must own the mapping as well as the surface.
++  auto map = MakeUnique<gfx::DataSourceSurface::ScopedMap>(
++      dataSurface, gfx::DataSourceSurface::READ);
++  if (NS_WARN_IF(!map->IsMapped())) {
+     LOGE("Failed to map DataSurface");
+     return nullptr;
+   }
+ 
+   CVPixelBufferRef buffer = nullptr;
+-  gfx::DataSourceSurface* dss = dataSurface.forget().take();
+   CVReturn rv = CVPixelBufferCreateWithBytes(
+-      kCFAllocatorDefault, dss->GetSize().Width(), dss->GetSize().Height(),
+-      pixelFormat, map.GetData(), map.GetStride(), ReleaseSurface, dss, nullptr,
+-      &buffer);
+-  if (rv == kCVReturnSuccess) {
+-    return buffer;
+-    // |dss| will be released in |ReleaseSurface()|.
+-  }
+-  LOGE("CVPIxelBufferCreateWithBytes error: %d", rv);
+-  RefPtr<gfx::DataSourceSurface> released = dont_AddRef(dss);
+-  return nullptr;
++      kCFAllocatorDefault, dataSurface->GetSize().Width(),
++      dataSurface->GetSize().Height(), pixelFormat, map->GetData(),
++      map->GetStride(), ReleaseSurfaceMap, map.get(), nullptr, &buffer);
++  if (rv != kCVReturnSuccess) {
++    LOGE("CVPixelBufferCreateWithBytes error: %d", rv);
++    return nullptr;
++  }
++  (void)map.release();
++  return buffer;
+ }
+ 
+ RefPtr<MediaDataEncoder::EncodePromise> AppleVTEncoder::Drain() {
+@@ -1220,7 +1224,19 @@ RefPtr<ShutdownPromise> AppleVTEncoder::Shutdown() {
+ RefPtr<ShutdownPromise> AppleVTEncoder::ProcessShutdown() {
+   LOGD("::ProcessShutdown");
+   AssertOnTaskQueue();
++  mShuttingDown = true;
++  if (mSession) {
++    // The session can still be emitting a frame on a VideoToolbox thread.
++    // Finish those frames while the session and callback target are alive;
++    // ProcessOutput discards them now that the encoder is closing.
++    OSStatus status =
++        VTCompressionSessionCompleteFrames(mSession, kCMTimeIndefinite);
++    if (status != noErr) {
++      LOGW("Could not finish pending frames during shutdown: %d", status);
++    }
++  }
+   InvalidateSessionIfNeeded();
++  mEncodedData.Clear();
+ 
+   mIsHardwareAccelerated = false;
+   mError = MediaResult(NS_ERROR_DOM_MEDIA_CANCELED, "Canceled in shutdown"_ns);
+diff --git a/dom/media/platforms/apple/AppleVTEncoder.h b/dom/media/platforms/apple/AppleVTEncoder.h
+index 90130b01bc9c93eebf9e40169c0964ef81904a6c..0d7520196f207dd728d758ca5bdd1f1ecf6fd5dc 100644
+--- a/dom/media/platforms/apple/AppleVTEncoder.h
++++ b/dom/media/platforms/apple/AppleVTEncoder.h
+@@ -105,6 +105,7 @@ class AppleVTEncoder final : public MediaDataEncoder {
+ 
+   // Written by Init() but used only in task queue.
+   AutoCFTypeRef<VTCompressionSessionRef> mSession;
++  bool mShuttingDown = false;  // Task queue only.
+   // Can be accessed on any thread, but only written on during init.
+   Atomic<bool> mIsHardwareAccelerated;
+   // Accessed only in mTaskQueue. Used for for OS versions < 11.
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index 44ac555f84b87c45c4c109cd72f68acb18ec8895..a2c4247e75464f59e68e7c639940e6e907fbea07 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -46,6 +46,9 @@
+ #include "mozilla/StaticMutex.h"
+ #include "mozilla/StaticPrefs_gfx.h"
+ #include "mozilla/TaskQueue.h"
++#ifdef XP_MACOSX
++#  include "mozilla/AppShutdown.h"
++#endif
+ #include "mozilla/Atomics.h"
+ #include "mozilla/Compression.h"
+ #include "mozilla/UniquePtrExtensions.h"
+@@ -1360,6 +1363,12 @@ void Stream::EncodeNext() {
+   if (mBusy) {
+     return;
+   }
++#ifdef XP_MACOSX
++  if (AppShutdown::IsShutdownImpending()) {
++    StopEncoder();
++    return;
++  }
++#endif
+   Maybe<Picture> next;
+   bool restart = false;
+   uint32_t bitrate = 0;
+@@ -1403,7 +1412,23 @@ void Stream::EncodeNext() {
+     Encode(std::move(*next), restart);
+     return;
+   }
++#ifdef XP_MACOSX
++  if (mEncoder) {
++    // Init() can run synchronously, but Shutdown() is queued. Keep the
++    // newest picture and finish the old VideoToolbox session before Init().
++    {
++      MutexAutoLock lock(mMutex);
++      if (!mNext && mActive && mVideo && next->mGeneration == mGeneration) {
++        mNext = std::move(next);
++      }
++      mRestart = mRestart || restart;
++    }
++    StopEncoder();
++    return;
++  }
++#else
+   StopEncoder();
++#endif
+   EncoderConfig config(
+       CodecType::H264, next->mSize, Usage::Realtime,
+       EncoderConfig::SampleFormat(dom::ImageBitmapFormat::BGRA32), framerate,
+@@ -1657,6 +1682,12 @@ already_AddRefed<MediaDataEncoder> Stream::CreateEncoder(
+ 
+ void Stream::Encode(Picture aPicture, bool aKeyframe) {
+   MOZ_ASSERT(mQueue->IsCurrentThreadIn());
++#ifdef XP_MACOSX
++  if (AppShutdown::IsShutdownImpending()) {
++    StopEncoder();
++    return;
++  }
++#endif
+   agentfox::FrameImage* drawn = aPicture.mImage->AsAgentFoxFrame();
+   if (drawn && drawn->GetKind() == agentfox::FrameImage::Kind::Target &&
+       !drawn->WaitReady(kFenceTimeoutMs)) {
+@@ -1825,9 +1856,21 @@ void Stream::Failed(const MediaResult& aError, bool aStarting) {
+ void Stream::StopEncoder() {
+   if (mEncoder) {
+     RefPtr<MediaDataEncoder> encoder = std::move(mEncoder);
++#ifdef XP_MACOSX
++    mBusy = true;
++    RefPtr<Stream> self = this;
++    encoder->Shutdown()->Then(
++        mQueue, __func__,
++        [self, encoder](const ShutdownPromise::ResolveOrRejectValue&) {
++          self->mBusy = false;
++          VLOG("AgentFoxVideo: retired the previous VideoToolbox encoder");
++          self->EncodeNext();
++        });
++#else
+     encoder->Shutdown()->Then(
+         mQueue, __func__,
+         [encoder](const ShutdownPromise::ResolveOrRejectValue&) {});
++#endif
+   }
+   mSentConfig = nullptr;
+   mGreeted = false;

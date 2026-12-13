@@ -1,0 +1,113 @@
+Subject: [PATCH] Keep local Mach bindings with their CoreVideo surfaces
+
+A recycled CoreVideo buffer can come back on a different capture slot.
+Keep each Mach binding keyed by its IOSurface and record the wire slot
+with the held frame so releases return the original capture lease.
+
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+index 2a29a55..102bafb 100644
+--- a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "AgentFoxNativeFrames.h"
+ 
++#include <algorithm>
++
+ #include <algorithm>
+ #include <utility>
+ 
+@@ -294,6 +296,29 @@ bool LocalViewer::Handshake() {
+ #endif
+ }
+ 
++#ifdef XP_MACOSX
++uint32_t LocalViewer::BindingSlot(void* aSurface) const {
++  // CoreVideo chooses a free surface independently of the capture slot.
++  // Keep the Mach binding with the surface so it can be sampled again
++  // without sending a new right when it comes back on another capture slot.
++  uint32_t available = mBindings.size();
++  for (uint32_t slot = 0; slot < mBindings.size(); ++slot) {
++    const auto& bound = mBindings[slot].mResource;
++    bool held = std::any_of(mHeld.begin(), mHeld.end(),
++                            [slot](const Picture& aPicture) {
++                              return aPicture.mBindingSlot == slot;
++                            });
++    if (bound.get() == aSurface) {
++      return held ? mBindings.size() : slot;
++    }
++    if (!held && (available == mBindings.size() || !bound)) {
++      available = slot;
++    }
++  }
++  return available;
++}
++#endif
++
+ bool LocalViewer::Publish() {
+   {
+     MutexAutoLock lock(mMutex);
+@@ -305,10 +330,8 @@ bool LocalViewer::Publish() {
+   }
+   Picture& picture = mHeld.LastElement();
+   auto* image = picture.mImage.get();
+-  uint32_t slot = image->Slot();
+-  Binding& binding = mBindings[slot];
+-
+ #ifdef XP_WIN
++  uint32_t slot = image->Slot();
+   const auto& resource = image->NativeShare();
+   void* identity = resource.get();
+ #else
+@@ -317,8 +340,13 @@ bool LocalViewer::Publish() {
+   if (!surface) {
+     return false;
+   }
++  uint32_t slot = BindingSlot(surface);
++  if (slot == mBindings.size()) {
++    return false;
++  }
+   void* identity = surface;
+ #endif
++  Binding& binding = mBindings[slot];
+   if (binding.mResource.get() == identity) {
+     MOZ_LOG(sLocalLog, LogLevel::Debug,
+             ("AgentFoxVideo: native reuse viewer=%llu binding=%u slot=%u",
+@@ -370,6 +398,7 @@ bool LocalViewer::Publish() {
+   }
+ 
+   picture.mGeneration = binding.mGeneration;
++  picture.mBindingSlot = slot;
+   nsTArray<uint8_t> frame;
+   frame.AppendElement('F');
+   Put(frame, picture.mGeneration, 4);
+@@ -397,7 +426,7 @@ bool LocalViewer::Parse(const uint8_t* aBytes, size_t aLength) {
+   for (size_t i = 0; i < mHeld.Length(); ++i) {
+     const auto& picture = mHeld[i];
+     if (picture.mGeneration == generation &&
+-        picture.mImage->Slot() == aBytes[5]) {
++        picture.mBindingSlot == aBytes[5]) {
+       MOZ_LOG(sLocalLog, LogLevel::Debug,
+               ("AgentFoxVideo: native release viewer=%llu binding=%u slot=%u",
+                static_cast<unsigned long long>(mId), generation,
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.h b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+index 5f8cfe1..1f5b5c6 100644
+--- a/gfx/webrender_bindings/AgentFoxNativeFrames.h
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+@@ -50,12 +50,16 @@ class LocalViewer final {
+   bool Message(nsTArray<uint8_t>& aBody);
+   bool Read(uint8_t* aBytes, size_t aLength, uint64_t aDeadline);
+   bool Publish();
++#  ifdef XP_MACOSX
++  uint32_t BindingSlot(void* aSurface) const;
++#  endif
+ 
+   struct Picture {
+     RefPtr<agentfox::FrameImage> mImage;
+     uint64_t mCaptured;
+     nsTArray<uint8_t> mBlock;
+     uint32_t mGeneration = 0;
++    uint32_t mBindingSlot = agentfox::FrameSlots::kMaxSlots;
+   };
+   struct Binding {
+     std::shared_ptr<void> mResource;

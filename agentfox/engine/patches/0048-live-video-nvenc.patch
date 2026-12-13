@@ -1,0 +1,1008 @@
+Subject: [PATCH] Encode Linux WebRender frames with NVENC
+
+Try CUDA/GL interop before VA-API, with x264 and OpenH264 as the
+software fallback. Keep admitted local viewers on their existing pool
+when CUDA pictures cannot be shared with them.
+
+diff --git a/dom/media/platforms/AgentFoxFrame.h b/dom/media/platforms/AgentFoxFrame.h
+index 3ef4b46431dd5887331945e120363aa4a8cea6e9..3bd4a0f8ac069c6d57fc68d3cade7bb14720bc85 100644
+--- a/dom/media/platforms/AgentFoxFrame.h
++++ b/dom/media/platforms/AgentFoxFrame.h
+@@ -334,11 +334,28 @@ class FrameTargets final {
+   struct Target {
+     uintptr_t mHandle;  // the encoder's own, a VASurfaceID on Linux
+     TargetLayer mLayer;
++    uint64_t mCudaAddress = 0;
++    uint32_t mCudaPitch = 0;
+   };
+ 
+   void Add(uintptr_t aHandle, const TargetLayer& aLayer) {
+     mTargets.AppendElement(Target{aHandle, aLayer});
+   }
++  // CUDA targets hold AVFrames from the encoder's own GPU pool. The handle
++  // owns the allocation; only the address and pitch are used by WebRender.
++  void SetCuda(int aDevice, const void* aOwner,
++               void (*aRelease)(const void*, uintptr_t)) {
++    mCudaDevice = aDevice;
++    mCudaOwner = aOwner;
++    mReleaseCuda = aRelease;
++  }
++  void AddCuda(uintptr_t aHandle, uint64_t aAddress, uint32_t aPitch) {
++    MOZ_ASSERT(IsCuda());
++    mTargets.AppendElement(Target{aHandle, {}, aAddress, aPitch});
++  }
++  bool IsCuda() const { return mCudaDevice >= 0; }
++  int CudaDevice() const { return mCudaDevice; }
++
+   // Complete once it has one target for each slot.
+   bool IsComplete() const { return mTargets.Length() == mSlots->Count(); }
+   const Target& Get(uint32_t aSlot) const { return mTargets[aSlot]; }
+@@ -350,6 +367,12 @@ class FrameTargets final {
+ 
+  private:
+   ~FrameTargets() {
++    if (mReleaseCuda) {
++      for (const Target& target : mTargets) {
++        mReleaseCuda(mCudaOwner, target.mHandle);
++      }
++      return;
++    }
+ #ifdef XP_UNIX
+     for (const Target& target : mTargets) {
+       for (uint32_t i = 0; i < target.mLayer.mPlanes; i++) {
+@@ -362,6 +385,9 @@ class FrameTargets final {
+   }
+ 
+   nsTArray<Target> mTargets;
++  int mCudaDevice = -1;
++  const void* mCudaOwner = nullptr;
++  void (*mReleaseCuda)(const void*, uintptr_t) = nullptr;
+ };
+ 
+ // A live picture an encoder takes as it is: a slot of its own FrameTargets
+diff --git a/dom/media/platforms/EncoderConfig.h b/dom/media/platforms/EncoderConfig.h
+index adfc4dbfbf2c2d2cd4d83bfe9a22bd5f16ac4a18..9cb7d82c88d4e444e3873448ea83d8dca9a2da1a 100644
+--- a/dom/media/platforms/EncoderConfig.h
++++ b/dom/media/platforms/EncoderConfig.h
+@@ -248,6 +248,11 @@ class EncoderConfig final {
+   // Set only by the embedder's live view: encode each picture as soon as it
+   // arrives, with no lookahead or frame reordering.
+   bool mLowDelay{false};
++  // The live stream tries these separately so a failed initialization can
++  // move on to the next encoder without changing ordinary FFmpeg callers.
++  enum class LiveEncoder : uint8_t { Default, Nvenc, Vaapi, X264, OpenH264 };
++  LiveEncoder mLiveEncoder{LiveEncoder::Default};
++  int mLiveCudaDevice = -1;
+   // Audio-only
+   uint32_t mNumberOfChannels{};
+   uint32_t mSampleRate{};
+diff --git a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
+index 9d0959ce4ff3c1a46f387bff6e57b615e9a41b39..127215dbee79815788e94c956c95ef5e6011a656 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegDataEncoder.cpp
+@@ -384,7 +384,18 @@ FFmpegDataEncoder<LIBAV_VER>::AllocateCodecContext(bool aHardware) {
+     codec = FindHardwareEncoder(mLib, mCodecID);
+ #endif
+   } else {
+-    codec = FindSoftwareEncoder(mLib, mCodecID, mConfig.mLowDelay);
++    using LiveEncoder = EncoderConfig::LiveEncoder;
++    switch (mConfig.mLiveEncoder) {
++      case LiveEncoder::X264:
++        codec = mLib->avcodec_find_encoder_by_name("libx264");
++        break;
++      case LiveEncoder::OpenH264:
++        codec = mLib->avcodec_find_encoder_by_name("libopenh264");
++        break;
++      default:
++        codec = FindSoftwareEncoder(mLib, mCodecID, mConfig.mLowDelay);
++        break;
++    }
+   }
+   if (!codec) {
+     return Err(MediaResult(
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+index 945850a9b03e47c879641f9c3a7094ead2ae37ef..08a0b7065e9c84219f96a4a4c6efc71929741f2f 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.cpp
+@@ -320,7 +320,8 @@ RefPtr<MediaDataEncoder::InitPromise> FFmpegVideoEncoder<LIBAV_VER>::Init() {
+ 
+ nsCString FFmpegVideoEncoder<LIBAV_VER>::GetDescriptionName() const {
+   // The embedder's live view names the encoder FFmpeg picked, such as
+-  // h264_vaapi, libx264 or libopenh264. It asks on the encoder's queue once Init
++  // h264_nvenc, h264_vaapi, libx264 or libopenh264. It asks on the encoder's
++  // queue once Init
+   // resolved.
+   if (mConfig.mLowDelay && !mCodecName.IsEmpty()) {
+     return mCodecName;
+@@ -367,6 +368,9 @@ bool FFmpegVideoEncoder<LIBAV_VER>::ShouldTryHardware() const {
+ 
+ MediaResult FFmpegVideoEncoder<LIBAV_VER>::InitEncoder() {
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
++  if (mConfig.mLiveEncoder == EncoderConfig::LiveEncoder::Nvenc) {
++    return InitNVENC();
++  }
+   // The embedder's live view asks for hardware or software itself and falls
+   // back on its own, so its hardware request gets VA-API or an error.
+   if (mConfig.mLowDelay &&
+@@ -702,6 +706,9 @@ Result<MediaDataEncoder::EncodedData, MediaResult> FFmpegVideoEncoder<
+                            "image width or height is invalid"_ns));
+   }
+ #  ifdef MOZ_FFMPEG_ENCODER_VAAPI
++  if (mConfig.mLiveEncoder == EncoderConfig::LiveEncoder::Nvenc) {
++    return EncodeNVENC(*sample);
++  }
+   if (mVAAPIContext != VA_INVALID_ID) {
+     return EncodeVAAPI(*sample);
+   }
+@@ -882,6 +889,175 @@ FFmpegVideoEncoder<LIBAV_VER>::EncodeAgentFoxFrame(
+ #endif  // if LIBAVCODEC_VERSION_MAJOR >= 58
+ 
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
++MediaResult FFmpegVideoEncoder<LIBAV_VER>::InitNVENC() {
++  MOZ_ASSERT(mTaskQueue->IsOnCurrentThread());
++  AVCodec* codec = mLib->avcodec_find_encoder_by_name("h264_nvenc");
++  if (!codec || mConfig.mLiveCudaDevice < 0 || mCodecID != AV_CODEC_ID_H264 ||
++      !mConfig.mCodecSpecific.is<H264Specific>() ||
++      !mLib->av_hwdevice_ctx_create || !mLib->av_hwframe_ctx_alloc ||
++      !mLib->av_hwframe_ctx_init || !mLib->av_hwframe_get_buffer ||
++      !mLib->av_buffer_ref || !mLib->av_buffer_unref) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                       "NVENC or its CUDA input is unavailable"_ns);
++  }
++
++  AVBufferRef* device = nullptr;
++  auto releaseDevice = MakeScopeExit([&] { mLib->av_buffer_unref(&device); });
++  AVDictionary* options = nullptr;
++  mLib->av_dict_set(&options, "primary_ctx", "1", 0);
++  nsPrintfCString ordinal("%d", mConfig.mLiveCudaDevice);
++  int ret = mLib->av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA,
++                                        ordinal.get(), options, 0);
++  mLib->av_dict_free(&options);
++  if (ret < 0) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                       RESULT_DETAIL("no CUDA device for WebRender: %s",
++                                     MakeErrorString(mLib, ret).get()));
++  }
++  mCodecContext = mLib->avcodec_alloc_context3(codec);
++  if (!mCodecContext) {
++    return MediaResult(NS_ERROR_OUT_OF_MEMORY, "no NVENC context"_ns);
++  }
++  mCodecName = codec->name;
++  mCodecContext->hw_frames_ctx = mLib->av_hwframe_ctx_alloc(device);
++  if (!mCodecContext->hw_frames_ctx) {
++    return MediaResult(NS_ERROR_OUT_OF_MEMORY, "no CUDA frames context"_ns);
++  }
++  auto* frames = reinterpret_cast<AVHWFramesContext*>(
++      mCodecContext->hw_frames_ctx->data);
++  frames->format = AV_PIX_FMT_CUDA;
++  frames->sw_format = AV_PIX_FMT_NV12;
++  frames->width = mConfig.mSize.width;
++  frames->height = mConfig.mSize.height;
++  if ((ret = mLib->av_hwframe_ctx_init(mCodecContext->hw_frames_ctx)) < 0) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                       RESULT_DETAIL("no NV12 CUDA pool: %s",
++                                     MakeErrorString(mLib, ret).get()));
++  }
++  mCodecContext->pix_fmt = AV_PIX_FMT_CUDA;
++  mCodecContext->width = frames->width;
++  mCodecContext->height = frames->height;
++  mCodecContext->time_base = AVRational{1, USECS_PER_S};
++  mCodecContext->framerate =
++      AVRational{AssertedCast<int>(mConfig.mFramerate), 1};
++#  if LIBAVCODEC_VERSION_MAJOR >= 60
++  mCodecContext->flags |= AV_CODEC_FLAG_FRAME_DURATION;
++#  endif
++  mCodecContext->gop_size = AssertedCast<int>(mConfig.mKeyframeInterval);
++  mCodecContext->max_b_frames = 0;
++  mCodecContext->bit_rate = mConfig.mBitrate;
++  mCodecContext->rc_min_rate = mConfig.mBitrate;
++  mCodecContext->rc_max_rate = mConfig.mBitrate;
++  mCodecContext->rc_buffer_size = AssertedCast<int>(mConfig.mBitrate);
++  mCodecContext->colorspace = AVCOL_SPC_SMPTE170M;
++  mCodecContext->color_primaries = AVCOL_PRI_SMPTE170M;
++  mCodecContext->color_trc = AVCOL_TRC_SMPTE170M;
++  mCodecContext->color_range = AVCOL_RANGE_MPEG;
++
++  // No global header: FFmpeg sets repeatSPSPPS for each IDR. The host's key
++  // request becomes an I picture, and forced-idr makes it independently decodable.
++  const char* settings[][2] = {
++      {"preset", "p1"}, {"tune", "ull"}, {"rc", "cbr"},
++      {"rc-lookahead", "0"}, {"zerolatency", "1"}, {"delay", "0"},
++      {"forced-idr", "1"}, {"profile", "baseline"},
++  };
++  for (const auto& setting : settings) {
++    if ((ret = mLib->av_opt_set(mCodecContext->priv_data, setting[0],
++                               setting[1], 0)) < 0) {
++      return MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                         RESULT_DETAIL("NVENC option %s failed: %s", setting[0],
++                                       MakeErrorString(mLib, ret).get()));
++    }
++  }
++  if ((ret = OpenCodecContext(codec, nullptr)) < 0) {
++    return MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                       RESULT_DETAIL("failed to open h264_nvenc: %s",
++                                     MakeErrorString(mLib, ret).get()));
++  }
++  mIsHardwareAccelerated = true;
++  return NS_OK;
++}
++
++already_AddRefed<::mozilla::agentfox::FrameTargets>
++FFmpegVideoEncoder<LIBAV_VER>::NVENCTargets(
++    uint32_t aCount, void (*aOnFreed)(), nsACString& aReason) {
++  auto size = mConfig.mSize;
++  const int32_t rowBytes = (size.width + 3) & ~3;
++  RefPtr targets = new ::mozilla::agentfox::FrameTargets(size, aCount, aOnFreed);
++  targets->SetCuda(mConfig.mLiveCudaDevice, mLib,
++                   [](const void* aLib, uintptr_t aHandle) {
++                     auto* frame = reinterpret_cast<AVFrame*>(aHandle);
++                     static_cast<const FFmpegLibWrapper*>(aLib)->av_frame_free(&frame);
++                   });
++  for (uint32_t i = 0; i < targets->mSlots->Count(); ++i) {
++    AVFrame* frame = mLib->av_frame_alloc();
++    if (!frame || mLib->av_hwframe_get_buffer(mCodecContext->hw_frames_ctx,
++                                             frame, 0) < 0) {
++      mLib->av_frame_free(&frame);
++      aReason.AssignLiteral("could not allocate an NVENC input image");
++      return nullptr;
++    }
++    if (frame->linesize[0] < rowBytes ||
++        frame->linesize[0] != frame->linesize[1] ||
++        uintptr_t(frame->data[1]) != uintptr_t(frame->data[0]) +
++                                        size_t(frame->linesize[0]) * size.height) {
++      mLib->av_frame_free(&frame);
++      aReason.AssignLiteral("NVENC CUDA input was not packed NV12");
++      return nullptr;
++    }
++    targets->AddCuda(reinterpret_cast<uintptr_t>(frame),
++                     reinterpret_cast<uintptr_t>(frame->data[0]),
++                     AssertedCast<uint32_t>(frame->linesize[0]));
++  }
++  return targets.forget();
++}
++
++Result<MediaDataEncoder::EncodedData, MediaResult>
++FFmpegVideoEncoder<LIBAV_VER>::EncodeNVENC(const VideoData& aSample) {
++  auto* frame = aSample.mImage->AsAgentFoxFrame();
++  if (!frame || frame->GetKind() != ::mozilla::agentfox::FrameImage::Kind::Target ||
++      frame->Targets() != mAgentFoxTargets.get() || !frame->Targets()->IsCuda()) {
++    return Err(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
++                           "NVENC requires a GPU picture from WebRender"_ns));
++  }
++  if (!PrepareFrame()) {
++    return Err(MediaResult(NS_ERROR_OUT_OF_MEMORY, "no NVENC frame"_ns));
++  }
++  auto unref = MakeScopeExit([&] { mLib->av_frame_unref(mFrame); });
++  auto* surface = reinterpret_cast<const AVFrame*>(
++      frame->Targets()->Get(frame->Slot()).mHandle);
++  RefPtr<::mozilla::agentfox::FrameImage> held = frame;
++  // Hold the WebRender slot until NVENC releases its reference. data[0] is
++  // a CUDA address, and the buffer destructor only drops the image.
++  const int size = surface->linesize[0] * (surface->height + surface->height / 2);
++  mFrame->buf[0] = mLib->av_buffer_create(
++      surface->data[0], size, ReleaseAgentFoxFrame, held.get(),
++      AV_BUFFER_FLAG_READONLY);
++  if (!mFrame->buf[0]) {
++    return Err(MediaResult(NS_ERROR_OUT_OF_MEMORY,
++                           "could not reference the NVENC picture"_ns));
++  }
++  (void)held.forget().take();
++  mFrame->hw_frames_ctx = mLib->av_buffer_ref(mCodecContext->hw_frames_ctx);
++  if (!mFrame->hw_frames_ctx) {
++    return Err(MediaResult(NS_ERROR_OUT_OF_MEMORY, "no CUDA frame context"_ns));
++  }
++  mFrame->format = AV_PIX_FMT_CUDA;
++  mFrame->width = surface->width;
++  mFrame->height = surface->height;
++  for (size_t plane = 0; plane < 2; ++plane) {
++    mFrame->data[plane] = surface->data[plane];
++    mFrame->linesize[plane] = surface->linesize[plane];
++  }
++  mFrame->pict_type = aSample.mKeyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
++#  if LIBAVCODEC_VERSION_MAJOR >= 59
++  mFrame->time_base = mCodecContext->time_base;
++#  endif
++  mFrame->pts = aSample.mTime.ToMicroseconds();
++  Duration(mFrame) = aSample.mDuration.ToMicroseconds();
++  return FFmpegDataEncoder<LIBAV_VER>::EncodeWithModernAPIs();
++}
++
+ // The live view's hardware path: h264_vaapi on the render node. Each BGRA
+ // picture is copied once into a BGRX surface, and the GPU's video processor
+ // turns that into the NV12 surface the encoder takes, so no colour conversion
+@@ -1249,6 +1425,10 @@ FFmpegVideoEncoder<LIBAV_VER>::AgentFoxTargets(
+   if (mAgentFoxTargets) {
+     return do_AddRef(mAgentFoxTargets);
+   }
++  if (mConfig.mLiveEncoder == EncoderConfig::LiveEncoder::Nvenc) {
++    mAgentFoxTargets = NVENCTargets(aCount, aOnFreed, aReason);
++    return do_AddRef(mAgentFoxTargets);
++  }
+   if (mVAAPIContext == VA_INVALID_ID || !mVAAPITargets.IsEmpty()) {
+     aReason.AssignLiteral("the encoder has no VA-API surfaces to share");
+     return nullptr;
+diff --git a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+index 70392d35e6a3271d53826a15c42cc011fee25d00..c514ccf1be9fc9141c84a39b22646604da4dc245 100644
+--- a/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
++++ b/dom/media/platforms/ffmpeg/FFmpegVideoEncoder.h
+@@ -74,6 +74,10 @@ class FFmpegVideoEncoder<LIBAV_VER> final
+ #endif
+ #ifdef MOZ_FFMPEG_ENCODER_VAAPI
+   MediaResult InitVAAPI();
++  MediaResult InitNVENC();
++  Result<EncodedData, MediaResult> EncodeNVENC(const VideoData& aSample);
++  already_AddRefed<::mozilla::agentfox::FrameTargets> NVENCTargets(
++      uint32_t aCount, void (*aOnFreed)(), nsACString& aReason);
+   MediaResult InitVAAPIFrames(AVBufferRef** aFrames, AVPixelFormat aFormat);
+   Result<EncodedData, MediaResult> EncodeVAAPI(const VideoData& aSample);
+   MediaResult UploadVAAPI(const VideoData& aSample, AVFrame* aUpload);
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+index 5cd7e83afd24b45b1fca6d119c415eb06df3d7ed..aaeccacd6a57ad8186672488cbcc7c59a9737036 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+@@ -17,6 +17,7 @@
+ #include "prinrval.h"
+ #include "prthread.h"
+ #ifdef MOZ_WIDGET_GTK
++#  include <dlfcn.h>
+ #  include <memory>
+ #endif
+ #if defined(MOZ_WIDGET_GTK) || defined(XP_WIN)
+@@ -42,6 +43,156 @@
+ namespace mozilla {
+ namespace wr {
+ 
++#ifdef MOZ_WIDGET_GTK
++// The stable CUDA Driver API types needed for GL texture interop. The NVIDIA
++// driver is optional and none of its symbols enter the engine's ELF imports.
++class CudaGL final {
++ public:
++  static UniquePtr<CudaGL> Create() {
++    auto cuda = MakeUnique<CudaGL>();
++    cuda->mLibrary = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
++    if (!cuda->mLibrary ||
++        !cuda->Load("cuInit", cuda->mInit) ||
++        !cuda->Load("cuGLGetDevices_v2", cuda->mGetDevices) ||
++        !cuda->Load("cuDevicePrimaryCtxRetain", cuda->mRetain) ||
++        !cuda->Load("cuDevicePrimaryCtxRelease_v2", cuda->mRelease) ||
++        !cuda->Load("cuCtxPushCurrent_v2", cuda->mPush) ||
++        !cuda->Load("cuCtxPopCurrent_v2", cuda->mPop) ||
++        !cuda->Load("cuGraphicsGLRegisterImage", cuda->mRegister) ||
++        !cuda->Load("cuGraphicsUnregisterResource", cuda->mUnregister) ||
++        !cuda->Load("cuGraphicsMapResources", cuda->mMap) ||
++        !cuda->Load("cuGraphicsUnmapResources", cuda->mUnmap) ||
++        !cuda->Load("cuGraphicsSubResourceGetMappedArray", cuda->mArray) ||
++        !cuda->Load("cuMemcpy2D_v2", cuda->mCopy) ||
++        !cuda->Load("cuStreamSynchronize", cuda->mSynchronize) || cuda->mInit(0)) {
++      return nullptr;
++    }
++    unsigned count = 0;
++    // CU_GL_DEVICE_LIST_ALL: refuse a context that renders on multiple GPUs.
++    int devices[2] = {-1, -1};
++    if (cuda->mGetDevices(&count, devices, 2, 1) || count != 1) {
++      return nullptr;
++    }
++    cuda->mDevice = devices[0];
++    return cuda;
++  }
++
++  ~CudaGL() {
++    ForgetTexture();
++    if (mContext) {
++      mRelease(mDevice);
++    }
++    if (mLibrary) {
++      dlclose(mLibrary);
++    }
++  }
++
++  int Device() const { return mDevice; }
++
++  void ForgetTexture() {
++    if (mResource && !mPush(mContext)) {
++      mUnregister(mResource);
++      void* current = nullptr;
++      mPop(&current);
++    }
++    mResource = nullptr;
++  }
++
++  int Copy(GLuint aTexture, const agentfox::YuvLayout& aLayout,
++           const agentfox::FrameTargets::Target& aTarget) {
++    // FFmpeg has opened the device and set the primary context's scheduling
++    // flags before handing out targets. Retaining it earlier blocks that setup.
++    if (!mContext) {
++      int result = mRetain(&mContext, mDevice);
++      if (result) {
++        return result;
++      }
++    }
++    int result = mPush(mContext);
++    if (result) {
++      return result;
++    }
++    auto pop = MakeScopeExit([&] {
++      void* current = nullptr;
++      mPop(&current);
++    });
++    // CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY. This packed texture is private to
++    // VideoGL and never reallocated while it is registered.
++    if (!mResource &&
++        (result = mRegister(&mResource, aTexture, LOCAL_GL_TEXTURE_2D, 1))) {
++      return result;
++    }
++    if ((result = mMap(1, &mResource, nullptr))) {
++      return result;
++    }
++    void* array = nullptr;
++    result = mArray(&array, mResource, 0, 0);
++    if (!result) {
++      Copy2D copy = {};
++      copy.srcMemoryType = MemoryType::Array;
++      copy.srcArray = array;
++      copy.dstMemoryType = MemoryType::Device;
++      copy.dstDevice = aTarget.mCudaAddress;
++      copy.dstPitch = aTarget.mCudaPitch;
++      // The shader packs both planes into the same image and the CUDA pool
++      // puts UV immediately after Y, with the same pitch.
++      copy.width = aLayout.mStride;
++      copy.height = aLayout.mRows;
++      result = mCopy(&copy);
++    }
++    int unmapped = mUnmap(1, &mResource, nullptr);
++    // NVENC submits from another thread. Publish the slot only once the
++    // device-to-device copy has completed, regardless of CUDA's copy mode.
++    int finished = mSynchronize(nullptr);
++    return result ? result : unmapped ? unmapped : finished;
++  }
++
++ private:
++  enum class MemoryType : unsigned { Device = 2, Array = 3 };
++  // CUDA_MEMCPY2D from the CUDA Driver API.
++  struct Copy2D {
++    size_t srcX, srcY;
++    MemoryType srcMemoryType;
++    const void* srcHost;
++    uint64_t srcDevice;
++    void* srcArray;
++    size_t srcPitch;
++    size_t dstX, dstY;
++    MemoryType dstMemoryType;
++    void* dstHost;
++    uint64_t dstDevice;
++    void* dstArray;
++    size_t dstPitch;
++    size_t width, height;
++  };
++
++  template <typename T>
++  bool Load(const char* aName, T& aFunction) {
++    aFunction = reinterpret_cast<T>(dlsym(mLibrary, aName));
++    return aFunction != nullptr;
++  }
++
++  void* mLibrary = nullptr;
++  int mDevice = -1;
++  void* mContext = nullptr;
++  void* mResource = nullptr;
++  int (*mInit)(unsigned) = nullptr;
++  int (*mGetDevices)(unsigned*, int*, unsigned, unsigned) = nullptr;
++  int (*mRetain)(void**, int) = nullptr;
++  int (*mRelease)(int) = nullptr;
++  int (*mPush)(void*) = nullptr;
++  int (*mPop)(void**) = nullptr;
++  int (*mRegister)(void**, unsigned, unsigned, unsigned) = nullptr;
++  int (*mUnregister)(void*) = nullptr;
++  int (*mMap)(unsigned, void**, void*) = nullptr;
++  int (*mUnmap)(unsigned, void**, void*) = nullptr;
++  int (*mArray)(void**, void*, unsigned, unsigned) = nullptr;
++  int (*mCopy)(const Copy2D*) = nullptr;
++  int (*mSynchronize)(void*) = nullptr;
++};
++
++#endif
++
+ namespace {
+ 
+ // Read backs in flight: one being drawn, one being mapped, one being encoded
+@@ -254,6 +405,11 @@ UniquePtr<VideoGL> VideoGL::Create(gl::GLContext* aGL, void (*aOnFreed)(),
+   video->mCanImport = video->InitImport(video->mImportFailure);
+   video->mCanDrawNative = video->InitNative(video->mNativeFailure);
+   video->mCanReadBack = video->InitReadback(video->mReadbackFailure);
++#ifdef MOZ_WIDGET_GTK
++  if (video->mCanReadBack && aGL->Vendor() == gl::GLVendor::NVIDIA) {
++    video->mCuda = CudaGL::Create();
++  }
++#endif
+   if (!video->mCanImport && !video->mCanDrawNative && !video->mCanReadBack) {
+     aReason = nsPrintfCString("%s; %s; %s", video->mImportFailure.get(),
+                               video->mNativeFailure.get(),
+@@ -598,6 +754,9 @@ void VideoGL::DropImports() {
+ already_AddRefed<agentfox::FrameImage> VideoGL::DrawTarget(
+     agentfox::FrameTargets* aTargets, const gfx::IntRect& aSource,
+     const gfx::IntSize& aWindow, bool aTopLeft, nsACString& aFailure) {
++  if (aTargets->IsCuda()) {
++    return DrawCuda(aTargets, aSource, aWindow, aTopLeft, aFailure);
++  }
+   if (aTargets != mTargets && !ImportTargets(aTargets, aFailure)) {
+     return nullptr;
+   }
+@@ -622,6 +781,108 @@ already_AddRefed<agentfox::FrameImage> VideoGL::DrawTarget(
+   return MakeAndAddRef<agentfox::FrameImage>(aTargets, uint32_t(slot), Fence());
+ }
+ 
++void VideoGL::PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
++                      bool aTopLeft, const agentfox::YuvLayout& aLayout) {
++  gfx::IntSize picture(aLayout.mWidth, aLayout.mHeight);
++  gfx::IntSize packed(aLayout.mTexels, aLayout.mRows);
++  gl::ScopedBindFramebuffer bind(mGL);
++  ScopedPlainState plain(mGL);
++  if (picture != mScratchSize) {
++    AllocateTexture(mGL, mScratch, picture);
++    gl::ScopedBindFramebuffer attach(mGL, mScratchFramebuffer);
++    mGL->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
++                               LOCAL_GL_COLOR_ATTACHMENT0,
++                               LOCAL_GL_TEXTURE_2D, mScratch, 0);
++    mScratchSize = picture;
++  }
++  if (packed != mPackedSize) {
++#ifdef MOZ_WIDGET_GTK
++    if (mCuda) {
++      mCuda->ForgetTexture();
++    }
++#endif
++    AllocateTexture(mGL, mPacked, packed);
++    gl::ScopedBindFramebuffer attach(mGL, mPackedFramebuffer);
++    mGL->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
++                               LOCAL_GL_COLOR_ATTACHMENT0,
++                               LOCAL_GL_TEXTURE_2D, mPacked, 0);
++    mPackedSize = packed;
++  }
++  Blit(aSource, aWindow, aTopLeft, mScratchFramebuffer, picture);
++
++  mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mPackedFramebuffer);
++  // WebRender sets the viewport itself, so GLContext's cached one may be
++  // stale: set another first so this one is never skipped.
++  mGL->fViewport(0, 0, 1, 1);
++  mGL->fViewport(0, 0, packed.width, packed.height);
++  {
++    gl::ScopedBindTextureUnit unit(mGL, LOCAL_GL_TEXTURE0);
++    gl::ScopedBindTexture texture(mGL, mScratch);
++    GLint program = 0;
++    GLint vertexArray = 0;
++    mGL->fGetIntegerv(LOCAL_GL_CURRENT_PROGRAM, &program);
++    mGL->fGetIntegerv(LOCAL_GL_VERTEX_ARRAY_BINDING, &vertexArray);
++    mGL->fUseProgram(mProgram);
++    mGL->fUniform1i(mPackingUniform,
++                    aLayout.mPacking == agentfox::Packing::I420 ? 1 : 0);
++    mGL->fBindVertexArray(mVertexArray);
++    mGL->fDrawArrays(LOCAL_GL_TRIANGLES, 0, 3);
++    mGL->fBindVertexArray(GLuint(vertexArray));
++    mGL->fUseProgram(GLuint(program));
++  }
++}
++
++int VideoGL::CudaDevice() const {
++#ifdef MOZ_WIDGET_GTK
++  if (mCuda) {
++    return mCuda->Device();
++  }
++#endif
++  return -1;
++}
++
++already_AddRefed<agentfox::FrameImage> VideoGL::DrawCuda(
++    agentfox::FrameTargets* aTargets, const gfx::IntRect& aSource,
++    const gfx::IntSize& aWindow, bool aTopLeft, nsACString& aFailure) {
++#ifdef MOZ_WIDGET_GTK
++  if (mCuda && aTargets->CudaDevice() == mCuda->Device() &&
++      aTargets->IsComplete()) {
++    int32_t slot = aTargets->mSlots->Take();
++    if (slot < 0) {
++      return nullptr;
++    }
++    auto layout = agentfox::YuvLayout::For(agentfox::Packing::Nv12,
++                                          aTargets->mSize);
++    (void)mGL->fGetError();
++    PackYuv(aSource, aWindow, aTopLeft, layout);
++    if (GLenum error = mGL->fGetError()) {
++      aFailure = nsPrintfCString("GL could not pack NV12 (error %x)",
++                                 unsigned(error));
++    } else {
++      mGL->fFlush();
++      int cudaError =
++          mCuda->Copy(mPacked, layout, aTargets->Get(uint32_t(slot)));
++      if (!cudaError) {
++        return MakeAndAddRef<agentfox::FrameImage>(aTargets, uint32_t(slot),
++                                                  nullptr);
++      }
++      aFailure = nsPrintfCString("GL to CUDA transfer failed (CUDA error %d)",
++                                 cudaError);
++      // A failed unmap can leave the texture owned by CUDA. Retire it before
++      // a fallback encoder uses the packing shader again.
++      mCuda = nullptr;
++      mGL->fDeleteTextures(1, &mPacked);
++      mGL->fGenTextures(1, &mPacked);
++      mPackedSize = {};
++    }
++    aTargets->mSlots->Give(uint32_t(slot));
++    return nullptr;
++  }
++#endif
++  aFailure.AssignLiteral("WebRender cannot draw into this CUDA pool");
++  return nullptr;
++}
++
+ int32_t VideoGL::StartReadback(const gfx::IntRect& aSource,
+                                const gfx::IntSize& aWindow, bool aTopLeft,
+                                agentfox::Packing aPacking,
+@@ -646,51 +907,10 @@ int32_t VideoGL::StartReadback(const gfx::IntRect& aSource,
+   }
+   Readback& readback = mReadbacks[size_t(slot)];
+   Unmap(readback);
+-  gfx::IntSize picture(layout.mWidth, layout.mHeight);
+-  gfx::IntSize packed(layout.mTexels, layout.mRows);
+   (void)mGL->fGetError();
++  PackYuv(aSource, aWindow, aTopLeft, layout);
+   {
+-    gl::ScopedBindFramebuffer bind(mGL);
+-    ScopedPlainState plain(mGL);
+-    if (picture != mScratchSize) {
+-      AllocateTexture(mGL, mScratch, picture);
+-      gl::ScopedBindFramebuffer attach(mGL, mScratchFramebuffer);
+-      mGL->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
+-                                 LOCAL_GL_COLOR_ATTACHMENT0,
+-                                 LOCAL_GL_TEXTURE_2D, mScratch, 0);
+-      mScratchSize = picture;
+-    }
+-    if (packed != mPackedSize) {
+-      AllocateTexture(mGL, mPacked, packed);
+-      gl::ScopedBindFramebuffer attach(mGL, mPackedFramebuffer);
+-      mGL->fFramebufferTexture2D(LOCAL_GL_FRAMEBUFFER,
+-                                 LOCAL_GL_COLOR_ATTACHMENT0,
+-                                 LOCAL_GL_TEXTURE_2D, mPacked, 0);
+-      mPackedSize = packed;
+-    }
+-    Blit(aSource, aWindow, aTopLeft, mScratchFramebuffer, picture);
+-
+-    mGL->fBindFramebuffer(LOCAL_GL_FRAMEBUFFER, mPackedFramebuffer);
+-    // WebRender sets the viewport itself, so GLContext's cached one may be
+-    // stale: set another first so this one is never skipped.
+-    mGL->fViewport(0, 0, 1, 1);
+-    mGL->fViewport(0, 0, packed.width, packed.height);
+-    {
+-      gl::ScopedBindTextureUnit unit(mGL, LOCAL_GL_TEXTURE0);
+-      gl::ScopedBindTexture texture(mGL, mScratch);
+-      GLint program = 0;
+-      GLint vertexArray = 0;
+-      mGL->fGetIntegerv(LOCAL_GL_CURRENT_PROGRAM, &program);
+-      mGL->fGetIntegerv(LOCAL_GL_VERTEX_ARRAY_BINDING, &vertexArray);
+-      mGL->fUseProgram(mProgram);
+-      mGL->fUniform1i(mPackingUniform,
+-                      aPacking == agentfox::Packing::I420 ? 1 : 0);
+-      mGL->fBindVertexArray(mVertexArray);
+-      mGL->fDrawArrays(LOCAL_GL_TRIANGLES, 0, 3);
+-      mGL->fBindVertexArray(GLuint(vertexArray));
+-      mGL->fUseProgram(GLuint(program));
+-    }
+-
++    gl::ScopedBindFramebuffer bind(mGL, mPackedFramebuffer);
+     gl::ScopedPackState pack(mGL);
+     mGL->fBindBuffer(LOCAL_GL_PIXEL_PACK_BUFFER, readback.mBuffer);
+     if (readback.mBytes != layout.mBytes) {
+@@ -698,7 +918,7 @@ int32_t VideoGL::StartReadback(const gfx::IntRect& aSource,
+                        nullptr, LOCAL_GL_STREAM_READ);
+       readback.mBytes = layout.mBytes;
+     }
+-    mGL->fReadPixels(0, 0, packed.width, packed.height, LOCAL_GL_RGBA,
++    mGL->fReadPixels(0, 0, layout.mTexels, layout.mRows, LOCAL_GL_RGBA,
+                      LOCAL_GL_UNSIGNED_BYTE, nullptr);
+   }
+   if (GLenum error = mGL->fGetError()) {
+@@ -1275,6 +1495,9 @@ void VideoGL::Unmap(Readback& aReadback) {
+ }
+ 
+ void VideoGL::Destroy() {
++#ifdef MOZ_WIDGET_GTK
++  mCuda = nullptr;
++#endif
+   DropImports();
+   ReleaseNative(true);
+   if (mReadSlots) {
+@@ -1321,6 +1544,9 @@ void VideoGL::Destroy() {
+ }
+ 
+ void VideoGL::Abandon() {
++#ifdef MOZ_WIDGET_GTK
++  mCuda = nullptr;
++#endif
+   ReleaseNative(false);
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   for (Native& native : mNatives) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.h b/gfx/webrender_bindings/AgentFoxVideoGL.h
+index 81f01038f0340b440d96bdeab572a4bfd9f6e539..d5f4b335b9156cdc0cdf4084d52fe9fc05a1ee94 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.h
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.h
+@@ -32,6 +32,8 @@ namespace wr {
+  * scratch texture that a shader packs as NV12 or I420 for one read back into
+  * a mapped buffer. Render thread only, with the window's GL context current.
+  */
++class CudaGL;
++
+ class VideoGL final {
+  public:
+   // Null, with the reason, when this context cannot do either. aOnFreed runs
+@@ -53,6 +55,7 @@ class VideoGL final {
+   // DRM_FORMAT_XRGB8888 (empty: any the driver picks).
+   bool CanDrawTargets() const { return mCanImport; }
+   const nsTArray<uint64_t>& Modifiers() const { return mModifiers; }
++  int CudaDevice() const;
+   bool CanReadBack() const { return mCanReadBack; }
+   // Why it cannot draw into dmabufs or read back YUV.
+   const nsCString& TargetsFailure() const { return mImportFailure; }
+@@ -139,6 +142,11 @@ class VideoGL final {
+   void Blit(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
+             bool aTopLeft, uint32_t aFramebuffer, const gfx::IntSize& aSize);
+   UniquePtr<agentfox::FrameFence> Fence();
++  void PackYuv(const gfx::IntRect& aSource, const gfx::IntSize& aWindow,
++               bool aTopLeft, const agentfox::YuvLayout& aLayout);
++  already_AddRefed<agentfox::FrameImage> DrawCuda(
++      agentfox::FrameTargets* aTargets, const gfx::IntRect& aSource,
++      const gfx::IntSize& aWindow, bool aTopLeft, nsACString& aFailure);
+   void Unmap(Readback& aReadback);
+   bool NativePool(const gfx::IntSize& aSize, bool aShare, nsACString& aFailure);
+   void NewNativePool();
+@@ -168,6 +176,9 @@ class VideoGL final {
+ 
+   // YUV read back: the cropped picture, the shader that packs it and what it
+   // packs into, and the buffers read into.
++#ifdef MOZ_WIDGET_GTK
++  UniquePtr<CudaGL> mCuda;
++#endif
+   bool mCanReadBack = false;
+   uint32_t mProgram = 0;
+   int32_t mPackingUniform = -1;
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index da8845e33d57b4de478b6aee44e57ca7c8816562..44ac555f84b87c45c4c109cd72f68acb18ec8895 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -168,6 +168,7 @@ constexpr char kNativePath[] = "iosurface";
+ struct EncoderStep {
+   HardwarePreference mPreference;
+   Usage mUsage;
++  EncoderConfig::LiveEncoder mCodec = EncoderConfig::LiveEncoder::Default;
+ };
+ #if defined(XP_WIN)
+ // Media Foundation: a hardware encoder, then its best one, then software.
+@@ -184,13 +185,26 @@ constexpr EncoderStep kEncoderSteps[] = {
+     {HardwarePreference::RequireHardware, Usage::Realtime},
+     {HardwarePreference::None, Usage::Record},
+     {HardwarePreference::RequireSoftware, Usage::Record}};
++#elif defined(MOZ_WIDGET_GTK) && defined(MOZ_FFMPEG)
++using LiveEncoder = EncoderConfig::LiveEncoder;
++constexpr EncoderStep kEncoderSteps[] = {
++    {HardwarePreference::RequireHardware, Usage::Realtime, LiveEncoder::Nvenc},
++    {HardwarePreference::RequireHardware, Usage::Realtime, LiveEncoder::Vaapi},
++    {HardwarePreference::RequireSoftware, Usage::Realtime, LiveEncoder::X264},
++    {HardwarePreference::RequireSoftware, Usage::Realtime, LiveEncoder::OpenH264}};
+ #else
+-// FFmpeg: VA-API, then OpenH264.
+ constexpr EncoderStep kEncoderSteps[] = {
+     {HardwarePreference::RequireHardware, Usage::Realtime},
+     {HardwarePreference::RequireSoftware, Usage::Realtime}};
+ #endif
+-constexpr size_t kSoftwareStep = std::size(kEncoderSteps) - 1;
++constexpr size_t kSoftwareStep = [] {
++  for (size_t i = 0; i < std::size(kEncoderSteps); ++i) {
++    if (kEncoderSteps[i].mPreference == HardwarePreference::RequireSoftware) {
++      return i;
++    }
++  }
++  return std::size(kEncoderSteps);
++}();
+ 
+ // The vsync of the frame being rendered, for the layer frame's scroll data.
+ // Render thread.
+@@ -247,6 +261,8 @@ struct Picture {
+   gfx::IntRect mSource;
+   // What the window can draw into, for the encoder this picture starts.
+   bool mDrawTargets = false;
++  int mCudaDevice = -1;
++  nsCString mCudaFailure;
+   CopyableTArray<uint64_t> mModifiers;
+ };
+ 
+@@ -411,7 +427,7 @@ class Stream final {
+   already_AddRefed<MediaDataEncoder> CreateEncoder(EncoderConfig& aConfig);
+   void Encode(Picture aPicture, bool aKeyframe);
+   void Retry(bool aKeyframe);
+-  void Publish(const Picture& aStarter);
++  bool Publish(const Picture& aStarter);
+   agentfox::FrameCopies Copies(const Picture& aPicture) const;
+   void Greet(const agentfox::FrameCopies& aCopies);
+ #if defined(XP_WIN) || defined(XP_MACOSX)
+@@ -1367,6 +1383,11 @@ void Stream::EncodeNext() {
+   }
+   if (mEncoder && next->mSize == mEncoderSize &&
+       next->mGeneration == mEncoderGeneration) {
++    if (next->mOffer == offer && !next->mCudaFailure.IsEmpty()) {
++      Failed(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, next->mCudaFailure),
++             false);
++      return;
++    }
+     if (!next->mImage || (next->mOffer && next->mOffer != offer)) {
+       // Drawn before this encoder said what it takes, or for what it took
+       // before: draw another.
+@@ -1394,6 +1415,7 @@ void Stream::EncodeNext() {
+                                                 H264BitStreamFormat::AVC)));
+   config.mKeyframeInterval = 100000;
+   config.mLowDelay = true;
++  config.mLiveCudaDevice = next->mCudaDevice;
+   mEncoder = CreateEncoder(config);
+   if (!mEncoder) {
+     mGaveUp = true;
+@@ -1414,8 +1436,15 @@ void Stream::EncodeNext() {
+         nsAutoCString unused;
+         self->mHardware = self->mEncoder->IsHardwareAccelerated(unused);
+         self->mFailures = 0;
+-        self->Publish(picture);
+-        if (picture.mImage && !picture.mOffer) {
++        if (!self->Publish(picture)) {
++          self->Failed(MediaResult(NS_ERROR_DOM_MEDIA_NOT_SUPPORTED_ERR,
++                                   "could not share NVENC input images"_ns),
++                       true);
++          self->EncodeNext();
++          return;
++        }
++        if (picture.mImage && !picture.mOffer &&
++            kEncoderSteps[self->mStep].mCodec != EncoderConfig::LiveEncoder::Nvenc) {
+           // Any encoder takes this one.
+           self->Encode(std::move(picture), true);
+           return;
+@@ -1435,14 +1464,16 @@ void Stream::EncodeNext() {
+ // Says what the new encoder takes, so the render thread draws for it: into
+ // its own pictures when the window can draw into them, into platform
+ // pictures, or as YUV in memory.
+-void Stream::Publish(const Picture& aStarter) {
++bool Stream::Publish(const Picture& aStarter) {
+   bool failed;
+   {
+     MutexAutoLock lock(mMutex);
+     failed = mZeroCopyFailed;
+   }
+   RefPtr<agentfox::FrameTargets> targets;
+-  if (!failed && aStarter.mDrawTargets) {
++  bool cuda =
++      kEncoderSteps[mStep].mCodec == EncoderConfig::LiveEncoder::Nvenc;
++  if (cuda || (!failed && aStarter.mDrawTargets)) {
+     nsAutoCString reason;
+     targets = mEncoder->AgentFoxTargets(agentfox::FrameSlots::kMaxSlots,
+                                         aStarter.mModifiers,
+@@ -1453,6 +1484,9 @@ void Stream::Publish(const Picture& aStarter) {
+                reason.get()));
+     }
+   }
++  if (cuda && (!targets || !targets->IsCuda())) {
++    return false;
++  }
+   agentfox::Packing packing = mEncoder->AgentFoxPacking();
+   mEncoderNative = mEncoder->AgentFoxNative();
+   MutexAutoLock lock(mMutex);
+@@ -1462,6 +1496,7 @@ void Stream::Publish(const Picture& aStarter) {
+   mOffer.mTargets = std::move(targets);
+   mOffer.mPacking = packing;
+   mOffer.mNative = mEncoderNative && !agentfox::gNativeFailed;
++  return true;
+ }
+ 
+ // The picture cannot go to the current encoder: draw another.
+@@ -1586,6 +1621,21 @@ already_AddRefed<MediaDataEncoder> Stream::CreateEncoder(
+   for (; mStep < std::size(kEncoderSteps); mStep++) {
+     aConfig.mHardwarePreference = kEncoderSteps[mStep].mPreference;
+     aConfig.mUsage = kEncoderSteps[mStep].mUsage;
++    aConfig.mLiveEncoder = kEncoderSteps[mStep].mCodec;
++#if defined(MOZ_WIDGET_GTK) && defined(MOZ_FFMPEG)
++    // An explicit CPU-path override is useful for comparing encoders on the
++    // same hardware, or operating a server without using its video engines.
++    const char* encoder = getenv("AGENTFOX_VIDEO_ENCODER");
++    const char* software = getenv("AGENTFOX_H264_ENCODER");
++    if ((aConfig.mLiveEncoder == LiveEncoder::Nvenc &&
++         aConfig.mLiveCudaDevice < 0) ||
++        (aConfig.mHardwarePreference == HardwarePreference::RequireHardware &&
++         encoder && !strcmp(encoder, "x264")) ||
++        (aConfig.mLiveEncoder == LiveEncoder::X264 && software &&
++         !strcmp(software, "libopenh264"))) {
++      continue;
++    }
++#endif
+ #if defined(XP_WIN) || defined(XP_MACOSX)
+     // These modules make an encoder for any config and fail later, so ask
+     // first; Media Foundation looks for a hardware one here.
+@@ -1610,8 +1660,14 @@ void Stream::Encode(Picture aPicture, bool aKeyframe) {
+   agentfox::FrameImage* drawn = aPicture.mImage->AsAgentFoxFrame();
+   if (drawn && drawn->GetKind() == agentfox::FrameImage::Kind::Target &&
+       !drawn->WaitReady(kFenceTimeoutMs)) {
+-    PathFailed("dmabuf", "the GPU did not finish a picture in time"_ns);
+-    Retry(aKeyframe);
++    if (drawn->Targets()->IsCuda()) {
++      Failed(MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
++                         "the GPU did not finish the NVENC picture in time"_ns),
++             false);
++    } else {
++      PathFailed("dmabuf", "the GPU did not finish a picture in time"_ns);
++      Retry(aKeyframe);
++    }
+     return;
+   }
+   agentfox::FrameCopies copies = Copies(aPicture);
+@@ -1721,6 +1777,9 @@ void Stream::Encoded(MediaDataEncoder::EncodedData&& aData, gfx::IntSize aSize,
+     PutU64(frame, encoded);
+     PutStamp(frame, aPicture);
+     frame.AppendElements(data->Data(), data->Size());
++    MOZ_LOG(sVideoLog, LogLevel::Verbose,
++            ("packet capture=%" PRIu64 " at=%" PRIu64 " bytes=%zu key=%d",
++             aPicture.mCaptureMicros, encoded, data->Size(), int(data->mKeyframe)));
+     Queue(std::move(frame), !data->mKeyframe);
+   }
+ }
+@@ -1729,16 +1788,20 @@ void Stream::Failed(const MediaResult& aError, bool aStarting) {
+   VLOG("AgentFoxVideo: encoder failed: %s", aError.Description().get());
+   StopEncoder();
+   nsAutoCString reason("encode");
+-  // An encoder that would not start gives way to the next step; hardware that
+-  // fails while encoding gives way to software.
+-  size_t next = aStarting ? mStep + 1 : mHardware ? kSoftwareStep : mStep;
++  // At runtime, CUDA failures must still try VA-API and x264 failures must
++  // still try OpenH264. Keep the other platforms' hardware-to-software path.
++  auto codec = kEncoderSteps[mStep].mCodec;
++  bool nextCodec = aStarting || codec == EncoderConfig::LiveEncoder::Nvenc ||
++                   codec == EncoderConfig::LiveEncoder::X264;
++  size_t next = nextCodec ? mStep + 1 : mHardware ? kSoftwareStep : mStep;
+   bool fallback = next > mStep && next < std::size(kEncoderSteps);
+   if (fallback) {
+     // What failed once is not tried again in this browser. The next encoder
+     // starts on a fresh picture, so a still page is not left without one.
+     mStep = next;
+     mHardware = false;
+-    reason.AssignLiteral("hardware: ");
++    reason.Assign(codec == EncoderConfig::LiveEncoder::X264 ? "software: "_ns
++                                                           : "hardware: "_ns);
+     reason.Append(aError.Description());
+     if (reason.Length() > 200) {
+       reason.Truncate(200);
+@@ -1987,6 +2050,27 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   }
+ #endif
+ 
++  if (current && offer.mTargets && offer.mTargets->IsCuda()) {
++    // NVENC accepts only WebRender's CUDA pictures. Never fall through to a
++    // screenshot or a CPU upload on this path.
++    nsAutoCString failure;
++    if (UseGL(compositor)) {
++      picture.mImage = mGL->DrawTarget(offer.mTargets, from, aWindowSize,
++                                      topLeft, failure);
++    } else {
++      failure.AssignLiteral("WebRender stopped drawing with NVIDIA GL");
++    }
++    if (!picture.mImage && failure.IsEmpty()) {
++      return;  // The next available slot requests a repaint.
++    }
++    picture.mOffer = offer.mSerial;
++    picture.mCudaFailure = failure;
++    // Crop/scale blit, NV12 shader, then one GPU texture-to-CUDA copy.
++    picture.mCopies = agentfox::FrameCopies{"cuda-gl", 3, 0, false};
++    stream->Submit(std::move(picture));
++    return;
++  }
++
+   // Software WebRender exposes its composited CPU framebuffer until EndFrame.
+   const uint8_t* data = nullptr;
+   int32_t stride = 0;
+@@ -2087,6 +2171,7 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+        (mGL->CanReadBack() && !mReadbackFailed))) {
+     if (!current) {
+       picture.mDrawTargets = mGL->CanDrawTargets();
++      picture.mCudaDevice = mGL->CudaDevice();
+       picture.mModifiers = mGL->Modifiers();
+       stream->Submit(std::move(picture));
+       return;

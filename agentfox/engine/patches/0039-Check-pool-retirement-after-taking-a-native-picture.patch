@@ -1,0 +1,22 @@
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+index 72175c770d257c18b18ae9f8512fc6cfc01267cf..dd3dfa46291454cc4afdc715023593ba964c4251 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+@@ -1051,6 +1051,17 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+     mNativeSlots->Give(uint32_t(slot));
+     return -1;
+   }
++  // A viewer can disconnect between the pool check and taking a picture.
++  // CoreVideo can return that viewer's former IOSurface even on a different
++  // slot. Observe retirement after taking both the slot and its resource.
++  if (mNativeSlots->Retired()) {
++    ReleasePicture(picture);
++    mNativeSlots->Give(uint32_t(slot));
++    if (mOnFreed) {
++      mOnFreed();
++    }
++    return -1;
++  }
+   Native native{picture, nullptr, aSize, {}, nullptr, 0};
+ #  ifdef XP_WIN
+   if (aShare) {

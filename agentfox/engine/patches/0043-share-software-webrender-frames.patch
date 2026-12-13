@@ -1,0 +1,819 @@
+Subject: [PATCH] Share one upload of software WebRender BGRA frames
+
+For the embedded software compositor, copy the cropped CPU framebuffer
+directly into an existing pool slot, using CoreVideo on macOS and a
+keyed-mutex D3D11 texture on Windows. Keep the GL path and reuse the
+same authenticated native transport, leases, and H.264 fallback.
+
+diff --git a/gfx/thebes/DeviceManagerDx.cpp b/gfx/thebes/DeviceManagerDx.cpp
+index dded46a..4f2725c 100644
+--- a/gfx/thebes/DeviceManagerDx.cpp
++++ b/gfx/thebes/DeviceManagerDx.cpp
+@@ -1209,21 +1209,66 @@ static HRESULT SetDebugName(T* d3d11Object, const char* debugString) {
+                                      strlen(debugString), debugString);
+ }
+ 
+-RefPtr<ID3D11Device> DeviceManagerDx::CreateMediaEngineDevice() {
+-  MutexAutoLock lock(mDeviceLock);
+-  // LoadD3D11() asserts D3D11_COMPOSITING is enabled, which may not hold in
+-  // the utility process (headless mode). Load the DLL directly if needed.
++// These separate devices are also useful when D3D11 compositing is disabled.
++bool DeviceManagerDx::LoadD3D11Library() {
++  if (sD3D11CreateDeviceFn) {
++    return true;
++  }
++  nsModuleHandle module(LoadLibrarySystem32(L"d3d11.dll"));
++  if (!module) {
++    return false;
++  }
++  sD3D11CreateDeviceFn = (decltype(D3D11CreateDevice)*)GetProcAddress(
++      module, "D3D11CreateDevice");
+   if (!sD3D11CreateDeviceFn) {
+-    nsModuleHandle module(LoadLibrarySystem32(L"d3d11.dll"));
+-    if (!module) {
+-      return nullptr;
+-    }
+-    sD3D11CreateDeviceFn = (decltype(D3D11CreateDevice)*)GetProcAddress(
+-        module, "D3D11CreateDevice");
+-    if (!sD3D11CreateDeviceFn) {
++    return false;
++  }
++  mD3D11Module.steal(module);
++  return true;
++}
++
++RefPtr<ID3D11Device> DeviceManagerDx::CreateAgentFoxCaptureDevice(
++    uint64_t aAdapter) {
++  MutexAutoLock lock(mDeviceLock);
++  if (!LoadD3D11Library() || !EnsureFactoryLocked()) {
++    return nullptr;
++  }
++  RefPtr<IDXGIFactory4> factory;
++  if (FAILED(mFactory->QueryInterface(__uuidof(IDXGIFactory4),
++                                      getter_AddRefs(factory)))) {
++    return nullptr;
++  }
++
++  // Create an engine-owned device on the authenticated viewer's adapter.
++  // A software compositor has no ANGLE device to borrow.
++  const LUID luid{DWORD(aAdapter), LONG(aAdapter >> 32)};
++  RefPtr<IDXGIAdapter1> adapter;
++  if (FAILED(factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1),
++                                        getter_AddRefs(adapter)))) {
++    DXGI_ADAPTER_DESC desc;
++    if (FAILED(factory->EnumWarpAdapter(__uuidof(IDXGIAdapter1),
++                                       getter_AddRefs(adapter))) ||
++        FAILED(adapter->GetDesc(&desc)) ||
++        desc.AdapterLuid.HighPart != luid.HighPart ||
++        desc.AdapterLuid.LowPart != luid.LowPart) {
+       return nullptr;
+     }
+-    mD3D11Module.steal(module);
++  }
++
++  HRESULT result;
++  RefPtr<ID3D11Device> device;
++  if (!CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN,
++                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, result, device) ||
++      FAILED(result)) {
++    return nullptr;
++  }
++  return device;
++}
++
++RefPtr<ID3D11Device> DeviceManagerDx::CreateMediaEngineDevice() {
++  MutexAutoLock lock(mDeviceLock);
++  if (!LoadD3D11Library()) {
++    return nullptr;
+   }
+ 
+   HRESULT hr;
+diff --git a/gfx/thebes/DeviceManagerDx.h b/gfx/thebes/DeviceManagerDx.h
+index b58cf56..5ca79e4 100644
+--- a/gfx/thebes/DeviceManagerDx.h
++++ b/gfx/thebes/DeviceManagerDx.h
+@@ -70,6 +70,7 @@ class DeviceManagerDx final {
+   RefPtr<ID3D11Device> GetVRDevice();
+   RefPtr<ID3D11Device> CreateDecoderDevice(DeviceFlagSet aFlags);
+   RefPtr<ID3D11Device> CreateMediaEngineDevice();
++  RefPtr<ID3D11Device> CreateAgentFoxCaptureDevice(uint64_t aAdapter);
+   IDirectDraw7* GetDirectDraw();
+ 
+   unsigned GetCompositorFeatureLevel() const;
+@@ -181,6 +182,7 @@ class DeviceManagerDx final {
+       MOZ_REQUIRES(mDeviceLock);
+ 
+   bool LoadD3D11();
++  bool LoadD3D11Library() MOZ_REQUIRES(mDeviceLock);
+   bool LoadDcomp();
+   void ReleaseD3D11() MOZ_REQUIRES(mDeviceLock);
+ 
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.h b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+index 83f9bd9..5f8cfe1 100644
+--- a/gfx/webrender_bindings/AgentFoxNativeFrames.h
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.h
+@@ -31,6 +31,10 @@ class LocalViewer final {
+   bool Start();
+   uint64_t Id() const { return mId; }
+   bool Ready();
++#ifdef XP_WIN
++  // Immutable after the handshake, published by Ready().
++  uint64_t Adapter() const { return mAdapter; }
++#endif
+   void Send(agentfox::FrameImage* aImage, uint64_t aCaptured,
+             const nsTArray<uint8_t>& aBlock);
+   void Fail(const nsACString& aReason);
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.cpp b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+index dd3dfa4..5cd7e83 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.cpp
+@@ -4,12 +4,14 @@
+ 
+ #include "AgentFoxVideoGL.h"
+ 
++#include <cstring>
+ #include <iterator>
+ #include <utility>
+ 
+ #include "GLContext.h"
+ #include "GLTypes.h"
+ #include "ScopedGLHelpers.h"
++#include "mozilla/ScopeExit.h"
+ #include "mozilla/Span.h"
+ #include "nsPrintfCString.h"
+ #include "prinrval.h"
+@@ -24,6 +26,8 @@
+ #ifdef XP_WIN
+ #  include <d3d11_1.h>
+ #  include <dxgi1_2.h>
++
++#  include "mozilla/gfx/DeviceManagerDx.h"
+ #endif
+ #ifdef XP_MACOSX
+ #  include <CoreFoundation/CoreFoundation.h>
+@@ -264,9 +268,33 @@ VideoGL::VideoGL(gl::GLContext* aGL, void (*aOnFreed)())
+     : mGL(aGL), mOnFreed(aOnFreed) {}
+ 
+ VideoGL::~VideoGL() {
++  if (!mGL) {
++    ReleaseNative(false);
++  }
+   MOZ_ASSERT(!mProgram && mImports.IsEmpty() && mBound.IsEmpty());
+ }
+ 
++#if defined(XP_MACOSX) || defined(XP_WIN)
++UniquePtr<VideoGL> VideoGL::CreateSoftware(void (*aOnFreed)(), uint64_t aAdapter,
++                                           nsACString& aFailure) {
++  UniquePtr<VideoGL> video(new VideoGL(nullptr, aOnFreed));
++#  ifdef XP_WIN
++  if (auto* manager = gfx::DeviceManagerDx::Get()) {
++    video->mSoftwareDevice = manager->CreateAgentFoxCaptureDevice(aAdapter);
++  }
++  if (!video->mSoftwareDevice) {
++    aFailure.AssignLiteral(
++        "the browser cannot create a D3D11 device on the viewer's adapter");
++    return nullptr;
++  }
++#  else
++  (void)aAdapter;
++#  endif
++  video->mNativeSlots = new agentfox::FrameSlots(kNativeSlots, aOnFreed);
++  return video;
++}
++#endif
++
+ bool VideoGL::InitImport(nsACString& aReason) {
+ #ifdef MOZ_WIDGET_GTK
+   if (mGL->GetContextType() != gl::GLContextType::EGL) {
+@@ -754,12 +782,11 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
+     return true;
+   }
+   NewNativePool();
+-  ID3D11Device* device = AngleDevice(mGL);
++  ID3D11Device* device = mGL ? AngleDevice(mGL) : mSoftwareDevice.get();
+   if (!device) {
+-    aFailure.AssignLiteral("ANGLE has no D3D11 device");
++    aFailure.AssignLiteral("the native pool has no D3D11 device");
+     return false;
+   }
+-  const auto& egl = gl::GLContextEGL::Cast(mGL)->mEgl;
+   D3D11_TEXTURE2D_DESC desc = {};
+   desc.Width = UINT(aSize.width);
+   desc.Height = UINT(aSize.height);
+@@ -777,7 +804,8 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
+     if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), getter_AddRefs(dxgi))) ||
+         FAILED(dxgi->GetAdapter(getter_AddRefs(adapter))) ||
+         FAILED(adapter->GetDesc(&adapterDesc))) {
+-      aFailure.AssignLiteral("ANGLE's D3D11 adapter could not be identified");
++      aFailure.AssignLiteral(
++          "the capture device's D3D11 adapter could not be identified");
+       return false;
+     }
+     mPoolAdapter = uint64_t(uint32_t(adapterDesc.AdapterLuid.HighPart)) << 32 |
+@@ -791,8 +819,8 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
+     HRESULT hr = device->CreateTexture2D(&desc, nullptr, &texture);
+     if (FAILED(hr)) {
+       aFailure = nsPrintfCString(
+-          "ANGLE's device cannot make shared textures (error %lx)", hr);
+-      ReleaseNative(true);
++          "the capture device cannot make shared textures (error %lx)", hr);
++      ReleaseNative(!!mGL);
+       return false;
+     }
+     bound.mSurface = texture;
+@@ -804,14 +832,19 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
+           FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ,
+                                               nullptr, &handle))) {
+         aFailure.AssignLiteral("the BGRA texture has no read-only NT handle");
+-        DropBound(bound, true);
+-        ReleaseNative(true);
++        DropBound(bound, !!mGL);
++        ReleaseNative(!!mGL);
+         return false;
+       }
+       bound.mHandle = std::shared_ptr<void>(handle, [](void* aHandle) {
+         CloseHandle(aHandle);
+       });
+     }
++    if (!mGL) {
++      mBound.AppendElement(std::move(bound));
++      continue;
++    }
++    const auto& egl = gl::GLContextEGL::Cast(mGL)->mEgl;
+     const EGLint attribs[] = {LOCAL_EGL_NONE};
+     bound.mImage =
+         egl->fCreateImage(EGL_NO_CONTEXT, LOCAL_EGL_D3D11_TEXTURE_ANGLE,
+@@ -849,10 +882,8 @@ bool VideoGL::NativePool(const gfx::IntSize& aSize, bool aShare,
+ #endif
+ }
+ 
+-// A picture for aSlot and the framebuffer onto it, or 0: with no reason when
+-// none is free.
+-uint32_t VideoGL::NativePicture(int32_t aSlot, void** aPicture,
+-                                nsACString& aFailure) {
++// Retain the slot's picture. No framebuffer is needed for a CPU upload.
++void* VideoGL::NativePicture(uint32_t aSlot, nsACString& aFailure) {
+ #if defined(XP_MACOSX)
+   CFTypeRefPtr<CFNumberRef> threshold = Number(kPoolSurfaces);
+   const void* keys[] = {kCVPixelBufferPoolAllocationThresholdKey};
+@@ -864,36 +895,27 @@ uint32_t VideoGL::NativePicture(int32_t aSlot, void** aPicture,
+       kCFAllocatorDefault, static_cast<CVPixelBufferPoolRef>(mPool),
+       limit.get(), &picture);
+   if (rv == kCVReturnWouldExceedAllocationThreshold) {
+-    // VideoToolbox still holds every surface. It lets one go within a picture
+-    // or two, so look again on the next frame.
++    // VideoToolbox still holds every surface. Look again on the next frame.
+     if (mOnFreed) {
+       mOnFreed();
+     }
+-    return 0;
++    return nullptr;
+   }
+   if (rv != kCVReturnSuccess || !picture) {
+     aFailure = nsPrintfCString(
+         "CoreVideo has no IOSurface to draw into (error %d)", int(rv));
+-    return 0;
+-  }
+-  GLuint framebuffer = NativeFramebuffer(picture, aFailure);
+-  if (!framebuffer) {
+-    ReleasePicture(picture);
+-    return 0;
++    return nullptr;
+   }
+-  *aPicture = picture;
+-  return framebuffer;
++  return picture;
+ #elif defined(XP_WIN)
+-  // The slot's own texture, which nobody else holds while the slot is taken.
+-  const Bound& bound = mBound[size_t(aSlot)];
++  const Bound& bound = mBound[aSlot];
+   auto* texture =
+       static_cast<ID3D11Texture2D*>(const_cast<void*>(bound.mSurface));
+   texture->AddRef();
+-  *aPicture = texture;
+-  return bound.mFramebuffer;
++  return texture;
+ #else
+   aFailure.AssignLiteral("no platform pictures on this system");
+-  return 0;
++  return nullptr;
+ #endif
+ }
+ 
+@@ -992,7 +1014,7 @@ void VideoGL::ReleaseNative(bool aGL) {
+ }
+ 
+ void VideoGL::NewNativePool() {
+-  ReleaseNative(true);
++  ReleaseNative(!!mGL);
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   mNativeSlots = new agentfox::FrameSlots(kNativeSlots, mOnFreed);
+ #endif
+@@ -1013,14 +1035,8 @@ bool VideoGL::UnlockNative(Native& aNative) {
+   return true;
+ }
+ 
+-int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+-                             const gfx::IntSize& aWindow, bool aTopLeft,
+-                             const gfx::IntSize& aSize, nsACString& aFailure,
+-                             bool aShare) {
+-  if (!mCanDrawNative) {
+-    aFailure = mNativeFailure;
+-    return -1;
+-  }
++int32_t VideoGL::TakeNative(const gfx::IntSize& aSize, bool aShare,
++                            Native& aNative, nsACString& aFailure) {
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   // The render queue still addresses its pending captures by slot. Drain them
+   // before replacing the pool, even when the old frame is from another size.
+@@ -1045,41 +1061,73 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+   if (slot < 0) {
+     return -1;
+   }
+-  void* picture = nullptr;
+-  GLuint framebuffer = NativePicture(slot, &picture, aFailure);
+-  if (!framebuffer) {
+-    mNativeSlots->Give(uint32_t(slot));
+-    return -1;
+-  }
+-  // A viewer can disconnect between the pool check and taking a picture.
+-  // CoreVideo can return that viewer's former IOSurface even on a different
+-  // slot. Observe retirement after taking both the slot and its resource.
+-  if (mNativeSlots->Retired()) {
+-    ReleasePicture(picture);
+-    mNativeSlots->Give(uint32_t(slot));
+-    if (mOnFreed) {
+-      mOnFreed();
++  auto discard = MakeScopeExit([&] {
++    UnlockNative(aNative);
++    if (aNative.mPicture) {
++      ReleasePicture(aNative.mPicture);
+     }
++    mNativeSlots->Give(uint32_t(slot));
++  });
++  aNative.mPicture = NativePicture(uint32_t(slot), aFailure);
++  if (!aNative.mPicture) {
+     return -1;
+   }
+-  Native native{picture, nullptr, aSize, {}, nullptr, 0};
++  aNative.mSize = aSize;
+ #  ifdef XP_WIN
+   if (aShare) {
+     RefPtr<IDXGIKeyedMutex> mutex;
+-    auto* texture = static_cast<ID3D11Texture2D*>(picture);
++    auto* texture = static_cast<ID3D11Texture2D*>(aNative.mPicture);
+     if (FAILED(texture->QueryInterface(__uuidof(IDXGIKeyedMutex),
+                                        getter_AddRefs(mutex))) ||
+         mutex->AcquireSync(0, 5) != S_OK) {
+       mNativeSlots->Retire();
+-      ReleasePicture(picture);
+-      mNativeSlots->Give(uint32_t(slot));
+       aFailure.AssignLiteral("the BGRA capture slot could not be locked");
+       return -1;
+     }
+-    native.mMutex = mutex.forget().take();
+-    native.mHandle = mBound[size_t(slot)].mHandle;
+-    native.mAdapter = mPoolAdapter;
++    aNative.mMutex = mutex.forget().take();
++    aNative.mHandle = mBound[size_t(slot)].mHandle;
++    aNative.mAdapter = mPoolAdapter;
++  }
++#  endif
++  // A viewer can disconnect while we are taking its pool's slot or resource.
++  // CoreVideo can even return that viewer's surface on a different slot.
++  if (mNativeSlots->Retired()) {
++    if (mOnFreed) {
++      mOnFreed();
++    }
++    return -1;
++  }
++  discard.release();
++  return slot;
++#else
++  aFailure.AssignLiteral("no platform pictures on this system");
++  return -1;
++#endif
++}
++
++int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
++                             const gfx::IntSize& aWindow, bool aTopLeft,
++                             const gfx::IntSize& aSize, nsACString& aFailure,
++                             bool aShare) {
++  if (!mCanDrawNative) {
++    aFailure = mNativeFailure;
++    return -1;
++  }
++#if defined(XP_MACOSX) || defined(XP_WIN)
++  Native native;
++  int32_t slot = TakeNative(aSize, aShare, native, aFailure);
++  if (slot < 0) {
++    return -1;
++  }
++#  ifdef XP_MACOSX
++  GLuint framebuffer = NativeFramebuffer(native.mPicture, aFailure);
++  if (!framebuffer) {
++    ReleasePicture(native.mPicture);
++    mNativeSlots->Give(uint32_t(slot));
++    return -1;
+   }
++#  else
++  GLuint framebuffer = mBound[size_t(slot)].mFramebuffer;
+ #  endif
+   (void)mGL->fGetError();
+   {
+@@ -1097,7 +1145,7 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+   if (!sync) {
+     mNativeSlots->Retire();
+     UnlockNative(native);
+-    ReleasePicture(picture);
++    ReleasePicture(native.mPicture);
+     mNativeSlots->Give(uint32_t(slot));
+     if (error) {
+       aFailure = nsPrintfCString(
+@@ -1116,21 +1164,81 @@ int32_t VideoGL::StartNative(const gfx::IntRect& aSource,
+ #endif
+ }
+ 
++#if defined(XP_MACOSX) || defined(XP_WIN)
++already_AddRefed<agentfox::FrameImage> VideoGL::UploadNative(
++    const uint8_t* aData, int32_t aStride, const gfx::IntSize& aSize,
++    nsACString& aFailure) {
++  MOZ_ASSERT(!mGL);
++  Native native;
++  int32_t slot = TakeNative(aSize, true, native, aFailure);
++  if (slot < 0) {
++    return nullptr;
++  }
++#  ifdef XP_MACOSX
++  auto picture = static_cast<CVPixelBufferRef>(native.mPicture);
++  CVReturn result = CVPixelBufferLockBaseAddress(picture, 0);
++  if (result == kCVReturnSuccess) {
++    auto* destination =
++        static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(picture));
++    const size_t stride = CVPixelBufferGetBytesPerRow(picture);
++    const size_t rowBytes = size_t(aSize.width) * 4;
++    if (destination && stride >= rowBytes) {
++      for (int32_t row = 0; row < aSize.height; ++row) {
++        memcpy(destination + size_t(row) * stride,
++               aData + ptrdiff_t(row) * aStride, rowBytes);
++      }
++    } else {
++      aFailure.AssignLiteral("CoreVideo gave a picture with no writable BGRA rows");
++    }
++    result = CVPixelBufferUnlockBaseAddress(picture, 0);
++  }
++  if (result != kCVReturnSuccess) {
++    aFailure = nsPrintfCString("CoreVideo cannot write the IOSurface (error %d)",
++                               int(result));
++  }
++#  else
++  RefPtr<ID3D11DeviceContext> context;
++  mSoftwareDevice->GetImmediateContext(getter_AddRefs(context));
++  auto* texture = static_cast<ID3D11Texture2D*>(native.mPicture);
++  context->UpdateSubresource(texture, 0, nullptr, aData, UINT(aStride), 0);
++  context->Flush();
++  HRESULT result = mSoftwareDevice->GetDeviceRemovedReason();
++  if (FAILED(result)) {
++    aFailure = nsPrintfCString("D3D11 could not upload the BGRA picture (error %lx)",
++                               result);
++  }
++#  endif
++  if (!aFailure.IsEmpty()) {
++    mNativeSlots->Retire();
++    UnlockNative(native);
++    ReleasePicture(native.mPicture);
++    mNativeSlots->Give(uint32_t(slot));
++    return nullptr;
++  }
++  mNatives[slot] = std::move(native);
++  return FinishNative(slot, aFailure);
++}
++#endif
++
+ already_AddRefed<agentfox::FrameImage> VideoGL::FinishNative(
+     int32_t aSlot, nsACString& aFailure) {
+ #if defined(XP_MACOSX) || defined(XP_WIN)
+   Native native = std::exchange(mNatives[size_t(aSlot)], Native());
+-  GLsync sync = static_cast<GLsync>(native.mSync);
+-  GLenum waited = mGL->fClientWaitSync(sync, LOCAL_GL_SYNC_FLUSH_COMMANDS_BIT,
+-                                       kNativeWaitNs);
+-  mGL->fDeleteSync(sync);
++  bool finished = true;
++  if (native.mSync) {
++    GLsync sync = static_cast<GLsync>(native.mSync);
++    GLenum waited = mGL->fClientWaitSync(sync, LOCAL_GL_SYNC_FLUSH_COMMANDS_BIT,
++                                         kNativeWaitNs);
++    mGL->fDeleteSync(sync);
++    finished = waited == LOCAL_GL_ALREADY_SIGNALED ||
++               waited == LOCAL_GL_CONDITION_SATISFIED;
++  }
+   bool unlocked = UnlockNative(native);
+-  if (!unlocked || (waited != LOCAL_GL_ALREADY_SIGNALED &&
+-                     waited != LOCAL_GL_CONDITION_SATISFIED)) {
++  if (!unlocked || !finished) {
+     mNativeSlots->Retire();
+     ReleasePicture(native.mPicture);
+     mNativeSlots->Give(uint32_t(aSlot));
+-    aFailure.AssignLiteral("the GPU did not finish a picture in time");
++    aFailure.AssignLiteral("the native BGRA picture could not be made ready");
+     return nullptr;
+   }
+   return MakeAndAddRef<agentfox::FrameImage>(
+diff --git a/gfx/webrender_bindings/AgentFoxVideoGL.h b/gfx/webrender_bindings/AgentFoxVideoGL.h
+index 12c79e5..81f0103 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoGL.h
++++ b/gfx/webrender_bindings/AgentFoxVideoGL.h
+@@ -13,6 +13,10 @@
+ #include "nsString.h"
+ #include "nsTArray.h"
+ 
++#ifdef XP_WIN
++struct ID3D11Device;
++#endif
++
+ namespace mozilla {
+ namespace gl {
+ class GLContext;
+@@ -36,6 +40,15 @@ class VideoGL final {
+                                    nsACString& aReason);
+   ~VideoGL();
+ 
++#if defined(XP_MACOSX) || defined(XP_WIN)
++  static UniquePtr<VideoGL> CreateSoftware(void (*aOnFreed)(), uint64_t aAdapter,
++                                           nsACString& aFailure);
++  // Copies one cropped BGRA frame directly into a platform pool slot.
++  already_AddRefed<agentfox::FrameImage> UploadNative(
++      const uint8_t* aData, int32_t aStride, const gfx::IntSize& aSize,
++      nsACString& aFailure);
++#endif
++
+   // Whether it can draw into dmabufs, and the layouts it can draw into as
+   // DRM_FORMAT_XRGB8888 (empty: any the driver picks).
+   bool CanDrawTargets() const { return mCanImport; }
+@@ -130,12 +143,17 @@ class VideoGL final {
+   bool NativePool(const gfx::IntSize& aSize, bool aShare, nsACString& aFailure);
+   void NewNativePool();
+   static bool UnlockNative(Native& aNative);
+-  uint32_t NativePicture(int32_t aSlot, void** aPicture, nsACString& aFailure);
++  int32_t TakeNative(const gfx::IntSize& aSize, bool aShare, Native& aNative,
++                     nsACString& aFailure);
++  void* NativePicture(uint32_t aSlot, nsACString& aFailure);
+   uint32_t NativeFramebuffer(void* aPicture, nsACString& aFailure);
+   void DropBound(Bound& aBound, bool aGL);
+   void ReleaseNative(bool aGL);
+ 
+   RefPtr<gl::GLContext> mGL;
++#ifdef XP_WIN
++  RefPtr<ID3D11Device> mSoftwareDevice;
++#endif
+   void (*const mOnFreed)();
+   bool mCanImport = false;
+   nsCString mImportFailure;
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.cpp b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+index c912727..93aa18f 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.cpp
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.cpp
+@@ -1895,6 +1895,29 @@ bool VideoStreamGrabber::UseGL(RenderCompositor* aCompositor) {
+   return !!mGL;
+ }
+ 
++#ifdef AGENTFOX_NATIVE_LOCAL
++already_AddRefed<agentfox::FrameImage> VideoStreamGrabber::UploadSoftwareLocal(
++    LocalViewer* aViewer, const uint8_t* aData, int32_t aStride,
++    const gfx::IntSize& aSize, nsACString& aFailure) {
++  uint64_t adapter = 0;
++#  ifdef XP_WIN
++  adapter = aViewer->Adapter();
++  if (mSoftwareAdapter != adapter) {
++    mSoftwareLocal = nullptr;
++    mSoftwareAdapter = adapter;
++  }
++#  endif
++  if (!mSoftwareLocal) {
++    mSoftwareLocal = VideoGL::CreateSoftware(SlotFreed, adapter, aFailure);
++    if (!mSoftwareLocal) {
++      return nullptr;
++    }
++    VLOG("AgentFoxVideo: using the software WebRender native BGRA pool");
++  }
++  return mSoftwareLocal->UploadNative(aData, aStride, aSize, aFailure);
++}
++#endif
++
+ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+                                    const gfx::IntSize& aWindowSize) {
+   Stream* stream = Stream::Get();
+@@ -1952,13 +1975,21 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   }
+ #endif
+ 
++  // Software WebRender exposes its composited CPU framebuffer until EndFrame.
++  const uint8_t* data = nullptr;
++  int32_t stride = 0;
++  gfx::IntRect mapped;
++  const bool inMemory = compositor->AgentFoxFrame(&data, &stride, &mapped);
++
+ #ifdef AGENTFOX_NATIVE_LOCAL
+   auto locals = stream->LocalViewers();
+   locals.RemoveElementsBy([](const auto& viewer) { return !viewer->Ready(); });
+   bool video = stream->VideoWanted();
+   bool nativeVideo = video && current && offer.mNative && !mNativeFailed;
+   bool useGL = UseGL(compositor);
+-  if (!locals.IsEmpty()) {
++  if (locals.IsEmpty()) {
++    mSoftwareLocal = nullptr;
++  } else {
+     nsAutoCString failure;
+     if (useGL && mGL->CanDrawNative()) {
+       int32_t slot = mGL->StartNative(from, aWindowSize, topLeft, picture.mSize,
+@@ -1977,8 +2008,39 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+         // A shared slot is still busy. Its release will repaint the window.
+         return;
+       }
+-    } else {
+-      failure.AssignLiteral("the browser compositor has no native BGRA capture pool");
++    } else if (inMemory && mapped.Contains(source)) {
++      // Local viewers can scale when drawing. Keep this capture unscaled so
++      // D3D11 needs no staging buffer before its one upload.
++      const gfx::IntSize size(source.width & ~1, source.height & ~1);
++      if (size.width > kMaxSide || size.height > kMaxSide) {
++        failure.AssignLiteral("the software BGRA capture is too large to share");
++      } else {
++        const uint8_t* origin = data + ptrdiff_t(source.y - mapped.y) * stride +
++                                ptrdiff_t(source.x - mapped.x) * 4;
++        RefPtr<agentfox::FrameImage> image = UploadSoftwareLocal(
++            locals[0], origin, stride, size, failure);
++        if (image) {
++          nsTArray<uint8_t> block;
++          PutStamp(block, picture);
++          PutU32(block, uint32_t(page.y));
++          PutU32(block, uint32_t(page.height));
++          for (const auto& viewer : locals) {
++            viewer->Send(image, picture.mCaptureMicros, block);
++          }
++          stream->Grabbed(window);
++          if (nativeVideo && picture.mSize == size) {
++            picture.mImage = std::move(image);
++            picture.mOffer = offer.mSerial;
++            picture.mCopies = agentfox::FrameCopies{kNativePath, 0, 1, false};
++            stream->Submit(std::move(picture));
++            return;
++          }
++        }
++      }
++    } else if (!compositor->swgl() || compositor->ShouldUseNativeCompositor() ||
++               compositor->UseLayerCompositor()) {
++      failure.AssignLiteral(
++          "the browser compositor has no native BGRA capture pool");
+     }
+     if (!failure.IsEmpty()) {
+       for (const auto& viewer : locals) {
+@@ -1991,12 +2053,7 @@ void VideoStreamGrabber::MaybeGrab(RendererOGL* aRenderer,
+   }
+ #endif
+ 
+-  // Software WebRender: the frame is in memory already.
+-  const uint8_t* data = nullptr;
+-  int32_t stride = 0;
+-  gfx::IntRect mapped;
+-  if (compositor->AgentFoxFrame(&data, &stride, &mapped) &&
+-      mapped.Contains(from)) {
++  if (inMemory && mapped.Contains(from)) {
+     if (current) {
+       const uint8_t* origin = data + ptrdiff_t(from.y - mapped.y) * stride +
+                               ptrdiff_t(from.x - mapped.x) * 4;
+@@ -2406,6 +2463,8 @@ void VideoStreamGrabber::Destroy(RendererOGL* aRenderer) {
+   }
+ #ifdef MOZ_WIDGET_GTK
+   DestroyLocal(aRenderer->GetCompositor()->MakeCurrent());
++#elif defined(AGENTFOX_NATIVE_LOCAL)
++  mSoftwareLocal = nullptr;
+ #endif
+   if (mGL) {
+     if (aRenderer->GetCompositor()->MakeCurrent()) {
+diff --git a/gfx/webrender_bindings/AgentFoxVideoStream.h b/gfx/webrender_bindings/AgentFoxVideoStream.h
+index 134737e..55ce657 100644
+--- a/gfx/webrender_bindings/AgentFoxVideoStream.h
++++ b/gfx/webrender_bindings/AgentFoxVideoStream.h
+@@ -41,7 +41,8 @@ class VideoGL;
+  * encoder owns (VideoGL) or into a platform picture it takes as it is (an
+  * IOSurface on macOS, a D3D11 texture on Windows), or a blit and a shader
+  * that packs YUV for one read back; with software WebRender, one pass from
+- * its frame in memory; otherwise WebRender's asynchronous screenshot (the one
++ * its frame in memory, including one upload into a native pool slot for a
++ * local viewer; otherwise WebRender's asynchronous screenshot (the one
+  * the profiler uses). Read backs and platform pictures are finished on a
+  * later frame, or shortly after the last one when the window stops changing.
+  * The process-wide stream encodes pictures with the system's H.264 encoder
+@@ -87,6 +88,11 @@ class VideoStreamGrabber final {
+   };
+   void Process(RendererOGL* aRenderer, bool aAll);
+   bool UseGL(RenderCompositor* aCompositor);
++#if defined(XP_MACOSX) || defined(XP_WIN)
++  already_AddRefed<::mozilla::agentfox::FrameImage> UploadSoftwareLocal(
++      LocalViewer* aViewer, const uint8_t* aData, int32_t aStride,
++      const gfx::IntSize& aSize, nsACString& aFailure);
++#endif
+   // Draws the picture into a dmabuf of the viewer on this machine.
+   void DrawLocal(const nsTArray<RefPtr<LocalViewer>>& aViewers,
+                  RenderCompositor* aCompositor, const gfx::IntRect& aFrom,
+@@ -102,6 +108,13 @@ class VideoStreamGrabber final {
+   uint64_t mFrame = 0;
+   uint64_t mVsync = 0;
+   UniquePtr<VideoGL> mGL;
++#if defined(XP_MACOSX) || defined(XP_WIN)
++  // The same native slot pool without GL bindings, for software WebRender.
++  UniquePtr<VideoGL> mSoftwareLocal;
++#  ifdef XP_WIN
++  uint64_t mSoftwareAdapter = 0;
++#  endif
++#endif
+   bool mGLTried = false;
+   bool mReadbackFailed = false;
+   bool mNativeFailed = false;
+diff --git a/gfx/webrender_bindings/RenderCompositor.cpp b/gfx/webrender_bindings/RenderCompositor.cpp
+index 942da15..3feb02d 100644
+--- a/gfx/webrender_bindings/RenderCompositor.cpp
++++ b/gfx/webrender_bindings/RenderCompositor.cpp
+@@ -19,6 +19,7 @@
+ 
+ #ifdef XP_WIN
+ #  include "mozilla/webrender/RenderCompositorANGLE.h"
++#  include "mozilla/widget/AgentFoxEmbedded.h"
+ #  include "mozilla/widget/WinCompositorWidget.h"
+ #endif
+ 
+@@ -206,6 +207,14 @@ UniquePtr<RenderCompositor> RenderCompositor::Create(
+     if (StaticPrefs::gfx_webrender_agentfox_layers_AtStartup()) {
+       return RenderCompositorSWGL::Create(aWidget, aError);
+     }
++#ifdef XP_WIN
++    // The layered D3D11 software compositor uploads individual SWGL tiles.
++    // The embedded browser needs one composited CPU framebuffer to share
++    // without first reading those tiles back from D3D11.
++    if (widget::IsAgentFoxEmbedded()) {
++      return RenderCompositorSWGL::Create(aWidget, aError);
++    }
++#endif
+ #ifdef XP_DARWIN
+     // Mac uses NativeLayerCA
+     if (!gfxPlatform::IsHeadless()) {
+diff --git a/gfx/webrender_bindings/RenderCompositorNative.cpp b/gfx/webrender_bindings/RenderCompositorNative.cpp
+index f60325f..f0892a1 100644
+--- a/gfx/webrender_bindings/RenderCompositorNative.cpp
++++ b/gfx/webrender_bindings/RenderCompositorNative.cpp
+@@ -663,10 +663,28 @@ bool RenderCompositorNativeSWGL::InitDefaultFramebuffer(
+     wr_swgl_init_default_framebuffer(mContext, aBounds.x, aBounds.y,
+                                      aBounds.width, aBounds.height,
+                                      mLayerStride, mLayerValidRectData);
++#ifdef XP_MACOSX
++    mDefaultFramebuffer = aBounds;
++#endif
+   }
+   return true;
+ }
+ 
++#ifdef XP_MACOSX
++bool RenderCompositorNativeSWGL::AgentFoxFrame(const uint8_t** aData,
++                                               int32_t* aStride,
++                                               gfx::IntRect* aRect) {
++  if (!mNativeLayerForEntireWindow || !mLayerValidRectData) {
++    return false;
++  }
++  wr_swgl_resolve_framebuffer(mContext, 0);
++  *aData = mLayerValidRectData;
++  *aStride = mLayerStride;
++  *aRect = mDefaultFramebuffer;
++  return true;
++}
++#endif
++
+ void RenderCompositorNativeSWGL::CancelFrame() {
+   if (mNativeLayerForEntireWindow && mLayerTarget) {
+     wr_swgl_init_default_framebuffer(mContext, 0, 0, 0, 0, 0, nullptr);
+diff --git a/gfx/webrender_bindings/RenderCompositorNative.h b/gfx/webrender_bindings/RenderCompositorNative.h
+index 150f6d6..1837d72 100644
+--- a/gfx/webrender_bindings/RenderCompositorNative.h
++++ b/gfx/webrender_bindings/RenderCompositorNative.h
+@@ -212,6 +212,11 @@ class RenderCompositorNativeSWGL : public RenderCompositorNative {
+ 
+   void* swgl() const override { return mContext; }
+ 
++#ifdef XP_MACOSX
++  bool AgentFoxFrame(const uint8_t** aData, int32_t* aStride,
++                     gfx::IntRect* aRect) override;
++#endif
++
+   bool MakeCurrent() override;
+ 
+   void CancelFrame() override;
+@@ -243,6 +248,9 @@ class RenderCompositorNativeSWGL : public RenderCompositorNative {
+   uint8_t* mLayerData = nullptr;
+   uint8_t* mLayerValidRectData = nullptr;
+   int32_t mLayerStride = 0;
++#ifdef XP_MACOSX
++  gfx::IntRect mDefaultFramebuffer;
++#endif
+ };
+ 
+ }  // namespace wr

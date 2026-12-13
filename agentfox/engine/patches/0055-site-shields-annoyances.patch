@@ -1,0 +1,148 @@
+diff --git a/browser/components/adblock/AgentFoxShields.sys.mjs b/browser/components/adblock/AgentFoxShields.sys.mjs
+--- a/browser/components/adblock/AgentFoxShields.sys.mjs
++++ b/browser/components/adblock/AgentFoxShields.sys.mjs
+@@ -102,6 +102,8 @@
+   });
+   #sites = new Map();
+   #privateSites = new Map();
++  #siteAnnoyances = new Map();
++  #privateSiteAnnoyances = new Map();
+   #enabledSites = 0;
+   #privateEnabledSites = 0;
+   #session = null;
+@@ -149,6 +151,7 @@
+   observe(subject, topic) {
+     if (topic === "last-pb-context-exited") {
+       this.#privateSites.clear();
++      this.#privateSiteAnnoyances.clear();
+       this.#privateEnabledSites = 0;
+       this.#changed();
+       return;
+@@ -268,19 +271,28 @@
+           journal.resetPage();
+           this.#notify();
+         }
+-        this.#requestTier(this.#tier(this.#level(browser, host(browser.currentURI))));
++        const site = host(browser.currentURI);
++        this.#requestTier(this.#tier(this.#level(browser, site), site, privateWindow(browser)));
+       },
+     };
+     tabs.addTabsProgressListener(listener);
+     window.addEventListener("unload", () => tabs.removeTabsProgressListener(listener), { once: true });
+   }
+ 
+-  #tier(level) {
++  #annoyanceMap(isPrivate) {
++    return isPrivate ? this.#privateSiteAnnoyances : this.#siteAnnoyances;
++  }
++
++  #hidesAnnoyances(level, site, isPrivate) {
++    return this.#annoyanceMap(isPrivate).get(site) ?? this.#annoyances ?? level === "aggressive";
++  }
++
++  #tier(level, site, isPrivate) {
+     if (level === "off") {
+       return 0;
+     }
+     // An explicit annoyances opt-in layers those lists onto either level.
+-    if (this.#annoyances ?? level === "aggressive") {
++    if (this.#hidesAnnoyances(level, site, isPrivate)) {
+       return level === "aggressive" ? 4 : 3;
+     }
+     return level === "aggressive" ? 2 : 1;
+@@ -304,6 +316,7 @@
+   policy(browser = null, site = host(browser?.currentURI)) {
+     const key = policyKey(this.#rememberBrowser(browser));
+     const level = this.#level(browser, site);
++    const isPrivate = privateWindow(browser);
+     return {
+       level, site,
+       contextLevel: key ? this.#overrides.get(key) ?? null : null,
+@@ -312,8 +325,9 @@
+       accountLevel: this.#account,
+       cosmetic: this.#cosmetic,
+       scriptlets: this.#scriptlets,
+-      annoyances: this.#annoyances ?? level === "aggressive",
+-      lists: this.#listState.get(this.#tier(level) || 1) ?? "missing",
++      annoyances: this.#hidesAnnoyances(level, site, isPrivate),
++      siteAnnoyances: this.#annoyanceMap(isPrivate).get(site) ?? null,
++      lists: this.#listState.get(this.#tier(level, site, isPrivate) || 1) ?? "missing",
+       customRules: this.#rules.length,
+     };
+   }
+@@ -329,10 +343,15 @@
+         (scope !== "session" || !SHIELDS_LEVELS.includes(accountLevel))) {
+       throw new TypeError("Invalid account default");
+     }
++    const isPrivate = privateWindow(browser);
+     if (scope === "site") {
+       const sites = this.#siteMap(browser);
+       if (!site) {
+         throw new TypeError("A site is required");
++      }
++      const options = this.#annoyanceMap(isPrivate);
++      if (annoyances != null && !options.has(site) && options.size >= MAX_SITES) {
++        throw new RangeError("Site annoyance policy limit reached");
+       }
+       const wasOn = sites.has(site) && sites.get(site) !== "off";
+       if (level === null) {
+@@ -342,6 +361,11 @@
+           throw new RangeError("Site policy limit reached");
+         }
+         sites.set(site, level);
++      }
++      if (annoyances === null) {
++        options.delete(site);
++      } else if (annoyances !== undefined) {
++        options.set(site, annoyances);
+       }
+       const delta = Number(sites.has(site) && sites.get(site) !== "off") - Number(wasOn);
+       if (sites === this.#sites) {
+@@ -381,11 +405,11 @@
+     } else {
+       throw new TypeError("Unknown Shields scope");
+     }
+-    if (annoyances !== undefined) {
++    if (scope !== "site" && annoyances !== undefined) {
+       this.#annoyances = annoyances;
+     }
+     this.#changed();
+-    this.#requestTier(this.#tier(this.#level(browser, site)), true);
++    this.#requestTier(this.#tier(this.#level(browser, site), site, isPrivate), true);
+     if (scope === "session") {
+       this.#maybeRequestLists();
+     }
+@@ -410,9 +434,11 @@
+ 
+   #maybeRequestLists() {
+     this.#requestTier(this.#tier(this.#session ?? this.#account));
+-    for (const sites of [this.#sites, this.#privateSites]) {
+-      for (const level of new Set(sites.values())) {
+-        this.#requestTier(this.#tier(level));
++    for (const [isPrivate, sites] of [[false, this.#sites], [true, this.#privateSites]]) {
++      const hosts = new Set([...sites.keys(), ...this.#annoyanceMap(isPrivate).keys()]);
++      for (const site of hosts) {
++        const level = sites.get(site) ?? this.#session ?? this.#account;
++        this.#requestTier(this.#tier(level, site, isPrivate));
+       }
+     }
+   }
+@@ -607,7 +633,8 @@
+     // window, or while a subframe preload races a remote top document swap.
+     const site = (document || earlyHint ? host(topDocument) : partition?.[2]) ??
+       host(topDocument) ?? host(source);
+-    const tier = this.#tier(this.#level(browser, site, !!attributes.privateBrowsingId));
++    const isPrivate = !!attributes.privateBrowsingId;
++    const tier = this.#tier(this.#level(browser, site, isPrivate), site, isPrivate);
+     if (!tier) {
+       return;
+     }
+@@ -656,7 +683,7 @@
+     const browser = context.top.embedderElement;
+     const uri = actor.manager.documentURI;
+     const site = host(context.top.currentWindowGlobal?.documentURI) ?? host(uri);
+-    const tier = this.#tier(this.#level(browser, site));
++    const tier = this.#tier(this.#level(browser, site), site, privateWindow(browser));
+     if (!tier || !http(uri) || !this.#native ||
+         (!this.#cosmetic && !this.#scriptlets)) {
+       return { selectors: [], script: "", enabled: false };

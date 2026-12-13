@@ -1,0 +1,22 @@
+diff --git a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+index 46b04497f67a47318acc5ab7609ae57a2c588b51..7d2712e7c07bebf48d93c1c07694b0b63edb8d9a 100644
+--- a/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
++++ b/gfx/webrender_bindings/AgentFoxNativeFrames.cpp
+@@ -228,8 +228,15 @@ bool LocalViewer::Handshake() {
+   constexpr uint32_t kHello = 1;
+ #endif
+   uint8_t hello[4 + kHello];
+-  if (!Read(hello, sizeof(hello), AgentFoxMonotonicMicros() + kDeadlineMicros) ||
+-      Get(hello, 4) != kHello || hello[4] != 'H') {
++  if (!Read(hello, sizeof(hello), AgentFoxMonotonicMicros() + kDeadlineMicros)) {
++    return false;
++  }
++  if (Get(hello, 4) != kHello || hello[4] != 'H') {
++    constexpr char reason[] = "unsupported native frame greeting";
++    nsTArray<uint8_t> refusal;
++    refusal.AppendElement('N');
++    refusal.AppendElements(reinterpret_cast<const uint8_t*>(reason), sizeof(reason) - 1);
++    Message(refusal);
+     return false;
+   }
+ 

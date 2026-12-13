@@ -1,0 +1,125 @@
+Subject: [PATCH] live-software-pan-sampling.patch
+
+diff --git a/gfx/layers/FrameMetrics.h b/gfx/layers/FrameMetrics.h
+index d81e3e4d1eacd4a2d14f699fcdbdd71a63a0a5be..99d43ad3310dc0052f8778313b1e3cf6f4815daa 100644
+--- a/gfx/layers/FrameMetrics.h
++++ b/gfx/layers/FrameMetrics.h
+@@ -803,6 +803,7 @@ struct ScrollMetadata {
+         mIsLayersIdRoot(false),
+         mIsAutoDirRootContentRTL(false),
+         mForceDisableApz(false),
++        mHasScrollLinkedEffect(false),
+         mResolutionUpdated(false),
+         mIsRDMTouchSimulationActive(false),
+         mDidContentGetPainted(true),
+@@ -819,6 +820,7 @@ struct ScrollMetadata {
+            mIsLayersIdRoot == aOther.mIsLayersIdRoot &&
+            mIsAutoDirRootContentRTL == aOther.mIsAutoDirRootContentRTL &&
+            mForceDisableApz == aOther.mForceDisableApz &&
++           mHasScrollLinkedEffect == aOther.mHasScrollLinkedEffect &&
+            mResolutionUpdated == aOther.mResolutionUpdated &&
+            mIsRDMTouchSimulationActive == aOther.mIsRDMTouchSimulationActive &&
+            mDidContentGetPainted == aOther.mDidContentGetPainted &&
+@@ -881,6 +883,10 @@ struct ScrollMetadata {
+     mForceDisableApz = aForceDisable;
+   }
+   bool IsApzForceDisabled() const { return mForceDisableApz; }
++  void SetHasScrollLinkedEffect(bool aHasEffect) {
++    mHasScrollLinkedEffect = aHasEffect;
++  }
++  bool HasScrollLinkedEffect() const { return mHasScrollLinkedEffect; }
+   void SetResolutionUpdated(bool aUpdated) { mResolutionUpdated = aUpdated; }
+   bool IsResolutionUpdated() const { return mResolutionUpdated; }
+ 
+@@ -1003,6 +1009,9 @@ struct ScrollMetadata {
+   // scrollframe.
+   bool mForceDisableApz : 1;
+ 
++  // Whether the document has main-thread effects linked to its scroll offset.
++  bool mHasScrollLinkedEffect : 1;
++
+   // Whether the pres shell resolution stored in mMetrics reflects a change
+   // originated by the main thread.
+   bool mResolutionUpdated : 1;
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.cpp b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+index a384848517fc17531d055845ee59c3a11d8cf875..68993ce4c46e257429acc0f361684f9a10ec34d0 100644
+--- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
++++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+@@ -5027,6 +5027,25 @@ bool AsyncPanZoomController::UpdateAnimation(
+   // so that e.g. a main-thread animation can stay in sync with user-driven
+   // scrolling or a compositor animation.
+   bool needComposite = SampleCompositedAsyncTransform(aProofOfLock);
++#ifdef MOZ_WIDGET_GTK
++  // A streamed software frame can take several vsync intervals to draw.
++  // A direct pan with no main-thread scroll effect can use its new sample
++  // in this frame, without asking for a second frame just to show the sample.
++  const bool showCurrentPan =
++      needComposite && !mAnimation && IsPanningState(mState) &&
++      agentfox::Enabled() && gfx::gfxVars::UseSoftwareWebRender() &&
++      !mScrollMetadata.HasScrollLinkedEffect() &&
++      !mScrollMetadata.GetSnapInfo().HasScrollSnapping() &&
++      !apz::AboutToCheckerboard(mLastContentPaintMetrics, Metrics());
++  if (showCurrentPan) {
++    MOZ_LOG(sAgentFoxApzTimingLog, LogLevel::Verbose,
++            ("showing current pan scroll=%" PRIu64,
++             uint64_t(Metrics().GetScrollId())));
++    AdvanceToNextSample();
++  }
++#else
++  constexpr bool showCurrentPan = false;
++#endif
+   APZC_LOGV_DETAIL("UpdateAnimation needComposite=%d mAnimation=%p\n", this,
+                    needComposite, mAnimation.get());
+ 
+@@ -5071,7 +5090,7 @@ bool AsyncPanZoomController::UpdateAnimation(
+     }
+     needComposite = true;
+   }
+-  return needComposite;
++  return needComposite && !showCurrentPan;
+ }
+ 
+ AsyncTransformComponentMatrix AsyncPanZoomController::GetOverscrollTransform(
+@@ -5906,6 +5925,8 @@ void AsyncPanZoomController::NotifyMainThreadTransaction(
+     Metrics().SetIsSoftwareKeyboardVisible(
+         aLayerMetrics.IsSoftwareKeyboardVisible());
+     mScrollMetadata.SetForceDisableApz(aScrollMetadata.IsApzForceDisabled());
++    mScrollMetadata.SetHasScrollLinkedEffect(
++        aScrollMetadata.HasScrollLinkedEffect());
+     mScrollMetadata.SetIsRDMTouchSimulationActive(
+         aScrollMetadata.GetIsRDMTouchSimulationActive());
+     mScrollMetadata.SetForceMousewheelAutodir(
+diff --git a/gfx/layers/ipc/LayersMessageUtils.h b/gfx/layers/ipc/LayersMessageUtils.h
+index 41f2c8ea1b3045fd6d8eb5724f9dc0622d811e0d..91391af7768195f8ae6090ecbc12e1eb69464693 100644
+--- a/gfx/layers/ipc/LayersMessageUtils.h
++++ b/gfx/layers/ipc/LayersMessageUtils.h
+@@ -621,6 +621,7 @@ struct ParamTraits<mozilla::layers::ScrollMetadata>
+     WriteParam(aWriter, aParam.mIsLayersIdRoot);
+     WriteParam(aWriter, aParam.mIsAutoDirRootContentRTL);
+     WriteParam(aWriter, aParam.mForceDisableApz);
++    WriteParam(aWriter, aParam.mHasScrollLinkedEffect);
+     WriteParam(aWriter, aParam.mResolutionUpdated);
+     WriteParam(aWriter, aParam.mIsRDMTouchSimulationActive);
+     WriteParam(aWriter, aParam.mDidContentGetPainted);
+@@ -657,6 +658,8 @@ struct ParamTraits<mozilla::layers::ScrollMetadata>
+                                 &paramType::SetIsAutoDirRootContentRTL) &&
+             ReadBoolForBitfield(aReader, aResult,
+                                 &paramType::SetForceDisableApz) &&
++            ReadBoolForBitfield(aReader, aResult,
++                                &paramType::SetHasScrollLinkedEffect) &&
+             ReadBoolForBitfield(aReader, aResult,
+                                 &paramType::SetResolutionUpdated) &&
+             ReadBoolForBitfield(aReader, aResult,
+diff --git a/layout/base/nsLayoutUtils.cpp b/layout/base/nsLayoutUtils.cpp
+index 46967151f9d91dd99b9ae4d026098abe05619537..3b3a10d19da50983d0ca2438bcf47864898f88a1 100644
+--- a/layout/base/nsLayoutUtils.cpp
++++ b/layout/base/nsLayoutUtils.cpp
+@@ -9036,6 +9036,8 @@ ScrollMetadata nsLayoutUtils::ComputeScrollMetadata(
+   }
+ 
+   metrics.SetPresShellId(presShell->GetPresShellId());
++  metadata.SetHasScrollLinkedEffect(
++      presContext->Document()->HasScrollLinkedEffect());
+ 
+   if (ShouldDisableApzForElement(aContent)) {
+     metadata.SetForceDisableApz(true);

@@ -1,0 +1,53 @@
+name: Kanto native macOS browser
+on:
+  push:
+    branches: [kanto/zc-browser-mac-gpui-261213]
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Resolve the reduced workspace
+        run: cargo metadata --format-version 1 > /dev/null
+      - name: Compile the current helper
+        run: cargo build --locked -p agentfox
+      - name: Package with the prior daemon and macOS engine from run 48718999614
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          get() {
+            gh api "/repos/$GITHUB_REPOSITORY/actions/artifacts/$1/zip" > "$1.zip"
+            echo "$2  $1.zip" | shasum -a 256 -c -
+            unzip -q "$1.zip" "$3"
+          }
+          get 16493003386 54074e1c7907d31761ba230910ca6ae15191234f4d8de088005a2372d6332ee9 kanto.tar
+          get 16490291755 4f8bc69859dc95264b6b54a6bf88723b2192e93c73d8f998bc2742e57bd94f8b engine.tar.gz
+          mkdir engine
+          tar -xf kanto.tar
+          tar -xzf engine.tar.gz -C engine
+          python -I "$GITHUB_WORKSPACE/scripts/winmac/package-daemon.py" kanto/bundle package \
+            --agentfox "$GITHUB_WORKSPACE/target/debug/agentfox" --engine engine/AgentFox.app
+      - name: Overlapping navigations, waits, edits and screenshots
+        run: python -I scripts/tests/browser_parallel_tabs.py "$RUNNER_TEMP/package"
+      - name: Native browser controls, Core Audio conversion and stream tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p kanto-desktop-native -- chat::browser::
+      - name: Build the GPUI desktop executable
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p kanto-desktop-native
