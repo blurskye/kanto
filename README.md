@@ -1,0 +1,1 @@
+# Kanto macOS Chromium helper checks\n
